@@ -15,13 +15,15 @@ use session::{Conversation, Turn};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 struct App {
     cfg: Config,
     llm: Llm,
     inner: Mutex<Inner>,
+    /// Where the panel's top-right anchor is persisted between runs.
+    anchor_file: std::path::PathBuf,
 }
 
 #[derive(Default)]
@@ -33,13 +35,23 @@ struct Inner {
     previous: Option<Conversation>,
     continued: bool,
     pinned: bool,
+    mode: PanelMode,
     /// When the panel was last shown; a focus loss right after showing is ignored.
     shown_at: Option<std::time::Instant>,
+    /// Top-right corner of the panel in physical pixels (right edge x, top y).
+    /// The panel grows/shrinks around it and the user can drag it anywhere.
+    anchor: Option<(i32, i32)>,
+    /// Bumped on every show, so a delayed hide never hides a newer panel.
+    show_gen: u64,
+    /// Set while the exit animation plays; `Some(restore_focus)`.
+    hide_pending: Option<bool>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PanelState {
+    /// "compact" (eye + input) or "card" (conversation).
+    mode: &'static str,
     snapshot: Snapshot,
     continued: bool,
     can_resume: bool,
@@ -54,6 +66,7 @@ impl App {
     fn panel_state(&self) -> PanelState {
         let g = self.inner.lock().unwrap();
         PanelState {
+            mode: g.mode.name(),
             snapshot: g.snapshot.clone(),
             continued: g.continued,
             can_resume: g.previous.as_ref().is_some_and(|c| !c.turns.is_empty()),
@@ -66,6 +79,83 @@ impl App {
     }
 }
 
+/// The panel has two sizes: a small launcher (Fairy eye + input) and the conversation card.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum PanelMode {
+    #[default]
+    Compact,
+    Card,
+}
+
+impl PanelMode {
+    fn name(self) -> &'static str {
+        match self {
+            PanelMode::Compact => "compact",
+            PanelMode::Card => "card",
+        }
+    }
+    /// Logical window size.
+    fn size(self) -> (f64, f64) {
+        match self {
+            PanelMode::Compact => (460.0, 196.0),
+            PanelMode::Card => (560.0, 520.0),
+        }
+    }
+}
+
+/// Resize while keeping the top-left corner fixed, so the eye's position in the
+/// small window lines up with the card's coordinates during the fly-in animation.
+fn apply_mode(win: &WebviewWindow, mode: PanelMode) {
+    let anchor = match (win.outer_position(), win.outer_size()) {
+        (Ok(p), Ok(s)) => (p.x + s.width as i32, p.y),
+        _ => return,
+    };
+    place_anchored(win, mode, anchor);
+}
+
+/// Size the window for `mode` and put its top-right corner at `anchor`,
+/// pulled back inside the monitor if the bigger card would spill over an edge.
+fn place_anchored(win: &WebviewWindow, mode: PanelMode, (right, top): (i32, i32)) {
+    let (w, h) = mode.size();
+    let _ = win.set_size(LogicalSize::new(w, h));
+    let monitor = win
+        .available_monitors()
+        .ok()
+        .and_then(|ms| {
+            ms.into_iter().find(|m| {
+                let (p, s) = (m.position(), m.size());
+                right - 1 >= p.x && right - 1 < p.x + s.width as i32 && top >= p.y && top < p.y + s.height as i32
+            })
+        })
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
+    let (mut x, mut y) = (right - pw, top);
+    if let Some(m) = monitor {
+        let (p, s) = (m.position(), m.size());
+        x = x.clamp(p.x, (p.x + s.width as i32 - pw).max(p.x));
+        y = y.clamp(p.y, (p.y + s.height as i32 - ph).max(p.y));
+    }
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+/// Default spot: top-right of the monitor under the cursor, below the menu bar.
+fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
+    let cursor = app.cursor_position().ok()?;
+    let m = app.monitor_from_point(cursor.x, cursor.y).ok()??;
+    let (p, s, k) = (m.position(), m.size(), m.scale_factor());
+    Some((p.x + s.width as i32 - (20.0 * k) as i32, p.y + (44.0 * k) as i32))
+}
+
+fn load_anchor(path: &std::path::Path) -> Option<(i32, i32)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some((v["right"].as_i64()? as i32, v["top"].as_i64()? as i32))
+}
+
+fn save_anchor(path: &std::path::Path, (right, top): (i32, i32)) {
+    let _ = std::fs::write(path, serde_json::json!({ "right": right, "top": top }).to_string());
+}
+
 fn panel(app: &AppHandle) -> WebviewWindow {
     app.get_webview_window("main").expect("main window")
 }
@@ -73,11 +163,12 @@ fn panel(app: &AppHandle) -> WebviewWindow {
 /// Hotkey: capture context first (before our window takes focus), then show the panel.
 fn on_hotkey(app: &AppHandle) {
     let win = panel(app);
-    if win.is_visible().unwrap_or(false) {
+    let state = app.state::<App>();
+    let hiding = state.inner.lock().unwrap().hide_pending.is_some();
+    if win.is_visible().unwrap_or(false) && !hiding {
         hide(app, true);
         return;
     }
-    let state = app.state::<App>();
     let (snap, prev) = context::capture();
     log!("captured: app={:?} title={:?} selection={} chars note={:?}",
         snap.app, snap.window_title, snap.selected_text.chars().count(), snap.note);
@@ -91,12 +182,20 @@ fn on_hotkey(app: &AppHandle) {
             }
         }
         g.continued = continues;
+        g.mode = if continues { PanelMode::Card } else { PanelMode::Compact };
+        g.show_gen += 1;
+        g.hide_pending = None;
+        if g.anchor.is_none() {
+            g.anchor = default_anchor(app);
+        }
+        if let Some(anchor) = g.anchor {
+            place_anchored(&win, g.mode, anchor);
+        }
         g.snapshot = snap;
         g.prev_focus = prev;
         g.shown_at = Some(std::time::Instant::now());
     }
     state.llm.prewarm(&state.cfg);
-    place_near_cursor(app, &win);
     show_window(app, &win);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
@@ -145,26 +244,79 @@ fn hide_window(app: &AppHandle, win: &WebviewWindow) {
     }
 }
 
-/// Horizontally centered on the cursor's monitor, in its upper third.
-fn place_near_cursor(app: &AppHandle, win: &WebviewWindow) {
-    let Ok(cursor) = app.cursor_position() else { return };
-    let Ok(Some(m)) = app.monitor_from_point(cursor.x, cursor.y) else { return };
-    let Ok(size) = win.outer_size() else { return };
-    let (mp, ms) = (m.position(), m.size());
-    let x = mp.x + (ms.width as i32 - size.width as i32) / 2;
-    let y = mp.y + (ms.height as f64 * 0.18) as i32;
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-}
-
+/// Start hiding: the frontend plays its exit animation (which also leaves a blank
+/// frame behind, so the next show never flashes stale content) and then calls
+/// `finish_hide`. A timer finishes the hide anyway if the frontend doesn't answer.
 fn hide(app: &AppHandle, restore: bool) {
     let state = app.state::<App>();
     state.llm.cancel();
+    let generation = {
+        let mut g = state.inner.lock().unwrap();
+        if g.hide_pending.is_some() {
+            return;
+        }
+        g.hide_pending = Some(restore);
+        g.show_gen
+    };
+    let _ = app.emit("panel:hide", ());
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        finish_hide_gen(&app, generation);
+    });
+}
+
+fn finish_hide_gen(app: &AppHandle, generation: u64) {
+    let state = app.state::<App>();
+    let (restore, prev, anchor) = {
+        let mut g = state.inner.lock().unwrap();
+        if g.show_gen != generation {
+            return; // shown again in the meantime
+        }
+        let Some(restore) = g.hide_pending.take() else { return };
+        (restore, g.prev_focus, g.anchor)
+    };
     hide_window(app, &panel(app));
+    if let Some(a) = anchor {
+        save_anchor(&state.anchor_file, a);
+    }
     // On macOS the panel never activates our app, so the user's app kept focus all along.
     if restore && !cfg!(target_os = "macos") {
-        let prev = state.inner.lock().unwrap().prev_focus;
         context::restore_focus(prev);
     }
+}
+
+/// A rounded rect (window points, top-left origin) that should get native blur.
+#[derive(serde::Deserialize)]
+struct BlurRegion {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+}
+
+/// macOS: put native vibrancy under these regions (the web surfaces above are
+/// translucent). No-op elsewhere for now.
+#[tauri::command]
+fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        let addr = ns_window_addr(&panel(&app));
+        let regions: Vec<panel_macos::Region> = regions
+            .iter()
+            .map(|r| panel_macos::Region { x: r.x, y: r.y, w: r.w, h: r.h, r: r.r })
+            .collect();
+        on_main(&app, move || panel_macos::set_regions(addr as *mut std::ffi::c_void, &regions, fade_ms));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, regions, fade_ms);
+}
+
+#[tauri::command]
+fn finish_hide(app: AppHandle, state: State<App>) {
+    let generation = state.inner.lock().unwrap().show_gen;
+    finish_hide_gen(&app, generation);
 }
 
 #[tauri::command]
@@ -175,6 +327,13 @@ fn frontend_log(msg: String) {
 #[tauri::command]
 fn panel_state(state: State<App>) -> PanelState {
     state.panel_state()
+}
+
+#[tauri::command]
+fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) {
+    let mode = if mode == "card" { PanelMode::Card } else { PanelMode::Compact };
+    state.inner.lock().unwrap().mode = mode;
+    apply_mode(&panel(&app), mode);
 }
 
 #[tauri::command]
@@ -262,7 +421,14 @@ pub fn run() {
             let cfg = Config::load(&app.path().app_config_dir()?);
             log!("config: {}", Config::path(&app.path().app_config_dir()?).display());
             let hotkey: Shortcut = cfg.hotkey.parse().map_err(|e| format!("bad hotkey {:?}: {e}", cfg.hotkey))?;
-            app.manage(App { llm: Llm::new(&cfg), cfg, inner: Mutex::new(Inner::default()) });
+            let anchor_file = app.path().app_config_dir()?.join("panel.json");
+            let anchor = load_anchor(&anchor_file);
+            app.manage(App {
+                llm: Llm::new(&cfg),
+                cfg,
+                inner: Mutex::new(Inner { anchor, ..Default::default() }),
+                anchor_file,
+            });
             context::ensure_permissions();
 
             app.handle().plugin(
@@ -285,7 +451,17 @@ pub fn run() {
             let win = panel(app.handle());
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
+            let win2 = win.clone();
             win.on_window_event(move |e| {
+                if let WindowEvent::Moved(p) = e {
+                    // User drags (and our own placements) define the new anchor.
+                    if win2.is_visible().unwrap_or(false) {
+                        if let Ok(size) = win2.outer_size() {
+                            let st = handle.state::<App>();
+                            st.inner.lock().unwrap().anchor = Some((p.x + size.width as i32, p.y));
+                        }
+                    }
+                }
                 if let WindowEvent::Focused(focused) = e {
                     let (pinned, since_show) = {
                         let st = handle.state::<App>();
@@ -304,6 +480,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             panel_state,
             frontend_log,
+            set_panel_mode,
+            finish_hide,
+            set_vibrancy,
             hide_panel,
             set_pinned,
             resume_previous,

@@ -81,3 +81,87 @@ pub fn hide(ns_window: *mut c_void) {
     }
 }
 
+
+// ---------- native blur ("vibrancy") under the translucent web surfaces ----------
+
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSAnimatablePropertyContainer, NSAnimationContext, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{kCACornerCurveContinuous, CAMediaTimingFunction};
+use std::cell::RefCell;
+
+/// A rounded rectangle in window points, origin top-left (web coordinates).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub r: f64,
+}
+
+thread_local! {
+    // Main-thread only: AppKit views plus the region each currently shows.
+    static BLURS: RefCell<Vec<(Retained<NSVisualEffectView>, Option<Region>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn new_blur(mtm: MainThreadMarker) -> Retained<NSVisualEffectView> {
+    let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::ZERO);
+    v.setMaterial(NSVisualEffectMaterial::Popover);
+    v.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    // Our app is never active (non-activating panel), so force the active look.
+    v.setState(NSVisualEffectState::Active);
+    v.setWantsLayer(true);
+    if let Some(layer) = v.layer() {
+        layer.setMasksToBounds(true);
+        layer.setCornerCurve(unsafe { kCACornerCurveContinuous }); // Apple's squircle corners
+    }
+    v.setAlphaValue(0.0);
+    v
+}
+
+/// Show native blur exactly under `regions`, fading views in/out over `fade_ms`.
+/// Must run on the main thread.
+pub fn set_regions(ns_window: *mut c_void, regions: &[Region], fade_ms: f64) {
+    let (Some(win), Some(mtm)) = (window(ns_window), MainThreadMarker::new()) else { return };
+    let Some(content) = win.contentView() else { return };
+    let height = content.bounds().size.height;
+    let flipped = content.isFlipped();
+    BLURS.with(|cell| {
+        let mut blurs = cell.borrow_mut();
+        while blurs.len() < regions.len() {
+            let v = new_blur(mtm);
+            // Below every existing subview, i.e. underneath the transparent webview.
+            content.addSubview_positioned_relativeTo(&v, NSWindowOrderingMode::Below, None);
+            blurs.push((v, None));
+        }
+        // Reposition outside the animation group so frames jump instead of sliding;
+        // a view that moves restarts its fade from transparent.
+        for (i, (view, current)) in blurs.iter_mut().enumerate() {
+            if let Some(r) = regions.get(i).copied() {
+                if *current != Some(r) {
+                    view.setAlphaValue(0.0);
+                    let y = if flipped { r.y } else { height - r.y - r.h };
+                    view.setFrame(NSRect::new(NSPoint::new(r.x, y), NSSize::new(r.w, r.h)));
+                    if let Some(layer) = view.layer() {
+                        layer.setCornerRadius(r.r);
+                    }
+                }
+            }
+        }
+        NSAnimationContext::beginGrouping();
+        let ctx = NSAnimationContext::currentContext();
+        ctx.setDuration(fade_ms / 1000.0);
+        ctx.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(0.32, 0.72, 0.0, 1.0)));
+        for (i, (view, current)) in blurs.iter_mut().enumerate() {
+            let region = regions.get(i).copied();
+            view.animator().setAlphaValue(if region.is_some() { 1.0 } else { 0.0 });
+            *current = region;
+        }
+        NSAnimationContext::endGrouping();
+    });
+}
