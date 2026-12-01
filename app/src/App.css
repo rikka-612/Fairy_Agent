@@ -122,19 +122,24 @@ button {
 .fairy .fairy-l3 { animation-name: fairy-pulse-3; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.045s); }
 .fairy .fairy-l2 { animation-name: fairy-pulse-2; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.09s); }
 .fairy .fairy-l1 { animation-name: fairy-pulse-1; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.18s); }
-.fairy[data-state="thinking"] .fairy-eye { clip-path: url(#fairy-thinking-clip); }
-.fairy .fairy-thinking-lid {
-  transform-box: view-box;
-  transform-origin: 80px 60px;
-  animation: fairy-thinking 0.72s cubic-bezier(0.72, 0, 0.28, 1) infinite alternate;
-  animation-delay: var(--fairy-pulse-phase, 0s);
+/* Working: the iris darts around the white like a reader scanning a page. */
+.fairy .fairy-iris { transform-box: view-box; transform-origin: 80px 80px; }
+.fairy[data-state="thinking"] .fairy-iris {
+  animation: fairy-scan 2.6s infinite;
+  animation-delay: var(--fairy-scan-phase, 0s);
 }
 @keyframes fairy-lids { to { transform: rotate(360deg); } }
 @keyframes fairy-pulse-outer { from { transform: scale(0.985); } to { transform: scale(0.91); } }
 @keyframes fairy-pulse-3 { from { transform: scale(1); } to { transform: scale(0.9); } }
 @keyframes fairy-pulse-2 { from { transform: scale(1); } to { transform: scale(0.87); } }
 @keyframes fairy-pulse-1 { from { transform: scale(1); } to { transform: scale(0.85); } }
-@keyframes fairy-thinking { from { transform: translateY(14.5px) scaleY(0.55); } to { transform: translateY(15.5px); } }
+@keyframes fairy-scan {
+  0%, 8% { transform: none; animation-timing-function: cubic-bezier(0.3, 0, 0.15, 1); }
+  14%, 30% { transform: translate(-10px, 1px); animation-timing-function: cubic-bezier(0.3, 0, 0.15, 1); }
+  38%, 54% { transform: translate(9px, -3px); animation-timing-function: cubic-bezier(0.3, 0, 0.15, 1); }
+  62%, 76% { transform: translate(2px, 7px); animation-timing-function: cubic-bezier(0.3, 0, 0.15, 1); }
+  86%, 100% { transform: none; }
+}
 
 /* ---------- compact launcher ---------- */
 .eye-slot,
@@ -744,3 +749,42 @@ button {
     transform: none;
   }
 }
+
+/* ---------- screenshot of the front window ---------- */
+.screen-thumb {
+  position: relative;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  cursor: pointer;
+  /* A small framed "photo" of the window, so it reads on any background. */
+  box-shadow: 0 0 0 2px var(--material-strong), 0 0 0 2.5px rgba(0, 0, 0, 0.12), 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+  opacity: 0.85;
+  transition: opacity 0.2s var(--spring), box-shadow 0.2s var(--spring), transform 0.3s var(--bounce);
+  animation: rise-in 0.45s var(--spring) both;
+}
+.screen-thumb img { display: block; height: 100%; max-width: 64px; object-fit: cover; border-radius: 7px; }
+.screen-thumb:hover { opacity: 0.95; }
+.screen-thumb.on { opacity: 1; box-shadow: 0 0 0 2px var(--accent), 0 4px 12px -4px rgba(0, 0, 0, 0.35); }
+.screen-thumb:active { transform: scale(0.94); }
+.screen-thumb.small { height: 20px; border-radius: 5px; margin-left: auto; animation: none; }
+.screen-thumb.small + .head-ctx { margin-left: 0; }
+.screen-thumb.small img { max-width: 48px; border-radius: 5px; }
+.screen-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 0 1.5px var(--material-strong);
+}
+.screen-look { display: flex; align-items: center; gap: 8px; margin: 2px 0 6px; font-size: 12px; color: var(--fg-3); }
+.screen-look img { height: 34px; max-width: 80px; object-fit: cover; border-radius: 5px; box-shadow: var(--edge); }
+.screen-note { align-self: flex-end; margin: -2px 2px 4px; font-size: 11px; color: var(--fg-3); text-align: right; }

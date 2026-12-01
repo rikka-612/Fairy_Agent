@@ -196,9 +196,11 @@ pub fn dock_recall(app: AppHandle) {
             g.shown_at = Some(std::time::Instant::now());
         }
         RECALLING.store(false, Ordering::SeqCst);
+        let front = context::front();
         let main = panel(&app);
         show_window(&app, &main);
         let _ = main.emit("panel:restore", ());
+        capture_screen(&app, front);
     });
 }
 

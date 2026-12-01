@@ -2,7 +2,8 @@ import { useState } from "react";
 import type React from "react";
 // Fairy — the big blue eye, ported from dsh-fairy-visual (mascot-eye-svg.js +
 // mascot-style.js). Kept: disc, rotating lids, breathing sclera/eyeball layers,
-// scanlines and the "thinking" eyelid. Dropped: glitch clones, flicker, power modes.
+// scanlines. Dropped: glitch clones, flicker, power modes. "thinking" (the agent or
+// model is working) is shown as the iris glancing around — an awake, reading look.
 
 export type FairyState = "idle" | "thinking";
 
@@ -28,6 +29,7 @@ const hlPeak = ratio(G.hlR / G.hlHalo);
 /** Animation cycle lengths (ms); see the .fairy rules in App.css. */
 const LIDS_MS = 15000;
 const PULSE_MS = 1440; // 0.72 s, alternating
+const SCAN_MS = 2600;
 
 export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; size?: number }) {
   // Phase-lock the idle animations to the wall clock: every eye (the panel's, the
@@ -40,6 +42,7 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
     return {
       "--fairy-lids-phase": `${-(now % LIDS_MS)}ms`,
       "--fairy-pulse-phase": `${-(now % PULSE_MS)}ms`,
+      "--fairy-scan-phase": `${-(now % SCAN_MS)}ms`,
     } as React.CSSProperties;
   });
   return (
@@ -80,10 +83,6 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
         <clipPath id="fairy-disc-clip">
           <circle cx="80" cy="80" r={G.outerDisc - 1} />
         </clipPath>
-        <clipPath id="fairy-thinking-clip">
-          <path className="fairy-thinking-lid" d="M20 60 Q80 90 140 60 V160 H20 Z" />
-          <rect x="0" y="108" width="160" height="52" />
-        </clipPath>
       </defs>
 
       <circle cx="80" cy="80" r={G.outerHalo} fill="url(#fairy-outer-halo)" />
@@ -98,6 +97,7 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
           <circle cx="80" cy="80" r={G.scleraHalo} fill="url(#fairy-sclera-halo)" />
           <circle cx="80" cy="80" r={G.sclera} fill="none" stroke="#fff" strokeWidth={G.scleraContact} strokeOpacity=".16" />
         </g>
+        <g className="fairy-iris">
         <circle className="fairy-l3" cx="80" cy="80" r="33" fill="#9daee0" />
         <circle className="fairy-l2" cx="80" cy="80" r="24.15" fill="#eef0f5" />
         <circle className="fairy-l2" cx="80" cy="80" r="23.5" fill="#317bcf" />
@@ -105,6 +105,7 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
         <g className="fairy-l2">
           <circle cx={G.hl.x} cy={G.hl.y} r={G.hlHalo} fill="url(#fairy-hl-halo)" />
           <circle cx={G.hl.x} cy={G.hl.y} r={G.hlR} fill="#f5f8fd" />
+        </g>
         </g>
       </g>
       <g clipPath="url(#fairy-disc-clip)" opacity=".42">

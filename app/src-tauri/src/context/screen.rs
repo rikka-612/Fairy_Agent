@@ -1,0 +1,77 @@
+//! Screenshot of the frontmost window, taken when the panel is summoned and kept in
+//! memory only. It is sent to the model only when the model asks for it
+//! (`look_at_screen`) or the user attaches it by hand.
+
+use base64::Engine;
+use image::{DynamicImage, ImageFormat};
+use std::io::Cursor;
+
+/// Longest edge sent to the model: enough to read UI text, few enough tokens.
+const MAX_EDGE: u32 = 1568;
+/// Longest edge of the thumbnail shown in the panel.
+const THUMB_EDGE: u32 = 320;
+
+/// A captured window, ready to send.
+#[derive(Clone)]
+pub struct Screenshot {
+    /// JPEG, at most `MAX_EDGE` on its long side.
+    pub jpeg: std::sync::Arc<Vec<u8>>,
+    /// Small JPEG as a data URL, for the panel.
+    pub thumb_url: String,
+}
+
+impl Screenshot {
+    pub fn base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.jpeg.as_slice())
+    }
+
+    pub fn data_url(&self) -> String {
+        format!("data:image/jpeg;base64,{}", self.base64())
+    }
+}
+
+/// Capture the window that was frontmost when the panel was summoned
+/// (`front` is that window/app as recorded by `capture`). Slow-ish (50–300 ms):
+/// call it off the UI path.
+pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
+    let started = std::time::Instant::now();
+    #[cfg(target_os = "macos")]
+    let img = super::macos::window_image(front.0 as i32)?;
+    #[cfg(windows)]
+    let img = super::win::window_image(front.0)?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let img: DynamicImage = {
+        let _ = front;
+        return None;
+    };
+    let shot = encode(img)?;
+    crate::log!("screenshot: {} KB in {:?}", shot.jpeg.len() / 1024, started.elapsed());
+    Some(shot)
+}
+
+fn encode(img: DynamicImage) -> Option<Screenshot> {
+    let full = shrink(&img, MAX_EDGE);
+    let thumb = shrink(&full, THUMB_EDGE);
+    let jpeg = to_jpeg(&full)?;
+    let thumb_url = format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(to_jpeg(&thumb)?)
+    );
+    Some(Screenshot { jpeg: std::sync::Arc::new(jpeg), thumb_url })
+}
+
+fn shrink(img: &DynamicImage, edge: u32) -> DynamicImage {
+    if img.width().max(img.height()) <= edge {
+        img.clone()
+    } else {
+        // `thumbnail` (area averaging) is many times faster than a filtered resize on a
+        // full Retina window and just as readable when shrinking text.
+        img.thumbnail(edge, edge)
+    }
+}
+
+fn to_jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    img.to_rgb8().write_to(&mut out, ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
+}

@@ -62,6 +62,9 @@ struct Inner {
     dock_pending: Option<bool>,
     /// Screen point (physical px) of the eye spot it docked from and returns to.
     dock_home: Option<(i32, i32)>,
+    /// Screenshot of the window that was in front when the panel was summoned
+    /// (captured in the background; sent only when asked for).
+    screen: Option<context::screen::Screenshot>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +83,8 @@ struct PanelState {
     model: String,
     deep_model: String,
     has_api_key: bool,
+    /// Thumbnail (data URL) of the screenshot taken at summon, once it is ready.
+    screen_thumb: Option<String>,
 }
 
 impl App {
@@ -97,6 +102,7 @@ impl App {
             model: self.cfg.model.clone(),
             deep_model: self.cfg.deep_model.clone(),
             has_api_key: !self.cfg.api_key.trim().is_empty(),
+            screen_thumb: g.screen.as_ref().map(|s| s.thumb_url.clone()),
         }
     }
 }
@@ -293,6 +299,37 @@ fn on_hotkey(app: &AppHandle) {
     show_window(app, &win);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
+    let front = app.state::<App>().inner.lock().unwrap().prev_focus;
+    capture_screen(app, front);
+}
+
+/// Screenshot the window that was in front, off the UI path; the panel shows its
+/// thumbnail when it arrives (`panel:screen`).
+fn capture_screen(app: &AppHandle, front: context::PrevFocus) {
+    // Our own panel in front (macOS reports this after some recalls): there is no user
+    // window to capture; keep the screenshot we have.
+    if cfg!(target_os = "macos") && front.0 as u32 == std::process::id() {
+        return;
+    }
+    let generation = {
+        let st = app.state::<App>();
+        let mut g = st.inner.lock().unwrap();
+        g.screen = None;
+        g.show_gen
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let Some(shot) = context::screen::capture(front) else { return };
+        let st = app.state::<App>();
+        {
+            let mut g = st.inner.lock().unwrap();
+            if g.show_gen != generation {
+                return; // summoned again meanwhile
+            }
+            g.screen = Some(shot);
+        }
+        let _ = app.emit("panel:screen", ());
+    });
 }
 
 /// Run on the AppKit main thread (immediately if we are already on it).
@@ -563,6 +600,7 @@ async fn ask(
     question: String,
     deep: bool,
     include_context: bool,
+    attach_screen: bool,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let (model, effort) = if deep {
@@ -573,13 +611,16 @@ async fn ask(
     // "/task" always goes to the agent.
     let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
     let question = forced.clone().unwrap_or(question);
-    let (messages, context, sticky) = {
+    let (messages, context, sticky, screen) = {
         let mut g = state.inner.lock().unwrap();
         let snap = g.snapshot.clone();
+        let screen = g.screen.clone();
         let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
         let context = conv.context_for_next(&snap, include_context);
-        (conv.messages_with(&question, context.as_ref()), context, conv.agent.is_some())
+        (conv.messages_with(&question, context.as_ref()), context, conv.agent.is_some(), screen)
     };
+    // The user attached the screenshot by hand; otherwise the model may ask for it.
+    let mut attach = attach_screen && screen.is_some();
     log!("ask: model={model} deep={deep} context_attached={} question_chars={} sticky_agent={sticky} forced={}",
         context.is_some(), question.chars().count(), forced.is_some());
 
@@ -587,15 +628,31 @@ async fn ask(
     let mut task = forced.clone().unwrap_or_default();
     if !sticky && forced.is_none() {
         let started = std::time::Instant::now();
-        let tools = (!state.cfg.dsh_runtime.trim().is_empty()).then(llm::delegate_tool);
-        match state.llm.stream(&state.cfg, &model, &effort, messages, tools, &on_event).await {
+        let can_delegate = !state.cfg.dsh_runtime.trim().is_empty();
+        let outcome = loop {
+            let mut msgs = messages.clone();
+            if let (true, Some(s)) = (attach, &screen) {
+                session::attach_image(&mut msgs, &s.data_url());
+            }
+            let tools = llm::quick_tools(can_delegate, !attach && screen.is_some());
+            match state.llm.stream(&state.cfg, &model, &effort, msgs, tools, &on_event).await {
+                Outcome::LookAtScreen => {
+                    log!("ask: model asked to look at the screen after {:?}", started.elapsed());
+                    let _ = on_event.send(StreamEvent::Look);
+                    attach = true;
+                }
+                other => break other,
+            }
+        };
+        match outcome {
+            Outcome::LookAtScreen => unreachable!(),
             Outcome::Answer(answer) => {
                 log!("ask done in {:?}: answer_chars={}", started.elapsed(), answer.chars().count());
                 if !answer.is_empty() {
                     let mut g = state.inner.lock().unwrap();
                     let snap_key = g.snapshot.app_key().to_string();
                     let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-                    conv.push(Turn { question, answer, model, context, steps: Vec::new() });
+                    conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach });
                     session::save_history(&state.history_file, g.current.as_ref(), &g.history);
                 }
                 return Ok(());
@@ -638,7 +695,8 @@ async fn ask(
         workspace: session.workspace.to_string_lossy().into_owned(),
     });
     let started = std::time::Instant::now();
-    match state.dsh.run_turn(&state.cfg, &session.id, &session.workspace, text, &on_event).await {
+    let image = screen.as_ref().filter(|_| attach);
+    match state.dsh.run_turn(&state.cfg, &session.id, &session.workspace, text, image, &on_event).await {
         Ok((answer, steps)) => {
             let _ = on_event.send(StreamEvent::Done {
                 content: answer.clone(),
@@ -648,7 +706,7 @@ async fn ask(
             let mut g = state.inner.lock().unwrap();
             let snap_key = g.snapshot.app_key().to_string();
             let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-            conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps });
+            conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps, screen: attach });
             session::save_history(&state.history_file, g.current.as_ref(), &g.history);
         }
         Err(message) => {

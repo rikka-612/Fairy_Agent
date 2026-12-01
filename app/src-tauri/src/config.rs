@@ -33,14 +33,14 @@ impl Default for Config {
             api_key: String::new(),
             base_url: "https://api.deepseek.com".into(),
             model: "deepseek-flash".into(),
-            deep_model: "deepseek-v4-pro".into(),
+            deep_model: "deepseek-flash".into(),
             effort: "low".into(),
             deep_effort: "high".into(),
             use_proxy: false,
             hotkey: "Alt+Space".into(),
             resume_minutes: 5,
             dsh_runtime: String::new(),
-            agent_model: "deepseek-v4-flash".into(),
+            agent_model: "deepseek-flash".into(),
         }
     }
 }

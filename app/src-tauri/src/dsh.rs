@@ -95,10 +95,11 @@ impl Dsh {
         session: &str,
         workspace: &Path,
         text: String,
+        image: Option<&crate::context::screen::Screenshot>,
         channel: &Channel<StreamEvent>,
     ) -> Result<(String, Vec<Step>), String> {
         self.busy.store(true, Ordering::SeqCst);
-        let result = self.turn(cfg, session, workspace, text, channel).await;
+        let result = self.turn(cfg, session, workspace, text, image, channel).await;
         self.busy.store(false, Ordering::SeqCst);
         result
     }
@@ -109,6 +110,7 @@ impl Dsh {
         session: &str,
         workspace: &Path,
         text: String,
+        image: Option<&crate::context::screen::Screenshot>,
         channel: &Channel<StreamEvent>,
     ) -> Result<(String, Vec<Step>), String> {
         let mut events = {
@@ -129,7 +131,10 @@ impl Dsh {
             }
             let (tx, rx) = mpsc::unbounded_channel();
             p.subs.lock().unwrap().insert(session.to_string(), tx);
-            let blocks = json!([{"type": "text", "text": text}]);
+            let mut blocks = vec![json!({"type": "text", "text": text})];
+            if let Some(img) = image {
+                blocks.push(json!({"type": "image", "data": img.base64(), "mimeType": "image/jpeg"}));
+            }
             self.call(p, "session/prompt", json!({"sessionId": session, "contentBlocks": blocks})).await?;
             rx
         };

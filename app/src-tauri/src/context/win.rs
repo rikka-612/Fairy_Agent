@@ -72,6 +72,10 @@ fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
     Some(String::from_utf8(out).ok()?.into())
 }
 
+pub fn front() -> PrevFocus {
+    PrevFocus(unsafe { GetForegroundWindow() }.0 as isize)
+}
+
 pub fn restore_focus(prev: PrevFocus) {
     if prev.0 != 0 {
         // We are the foreground process at this point, so Windows allows handing focus over.
@@ -119,5 +123,61 @@ fn selected_text() -> Option<String> {
         })();
         CoUninitialize();
         result.ok()
+    }
+}
+
+/// The window `hwnd` (the one that was in front) as an image, via PrintWindow with
+/// PW_RENDERFULLCONTENT so GPU-composed content (browsers, Electron) is included.
+pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let hwnd = HWND(hwnd as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp.into());
+        const PW_RENDERFULLCONTENT: u32 = 2;
+        let printed = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if !printed || lines == 0 {
+            return None;
+        }
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA → RGBA
+            px[3] = 255;
+        }
+        image::RgbaImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgba8)
     }
 }

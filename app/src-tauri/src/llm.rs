@@ -15,6 +15,8 @@ pub enum StreamEvent {
     Delta { text: String },
     /// The request was handed to the agent (dsh) to work on in `workspace`.
     Delegate { task: String, workspace: String },
+    /// The model is looking at the screenshot (it called `look_at_screen`).
+    Look,
     /// One agent step started: a tool call summary or a line of narration.
     Step { step: crate::session::Step },
     /// A tool call finished.
@@ -28,7 +30,30 @@ pub enum Outcome {
     Answer(String),
     /// The model called `delegate_to_agent`: the request needs tools.
     Delegate { task: String },
+    /// The model called `look_at_screen`: ask again with the screenshot attached.
+    LookAtScreen,
     Failed,
+}
+
+/// Tools offered on the quick path: routing to the agent and/or looking at the
+/// screenshot. Answering directly costs nothing extra.
+pub fn quick_tools(delegate: bool, look: bool) -> Option<Value> {
+    let mut tools = Vec::new();
+    if delegate {
+        tools.extend(delegate_tool().as_array().cloned().unwrap_or_default());
+    }
+    if look {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "look_at_screen",
+                "description": "查看用户呼出助手时前台窗口的截图。用户问的东西在屏幕上（报错、界面、图表、图片、\
+“这个”“这里”指代屏幕内容）而上下文文字不够回答时调用；纯文字问题不要调用。",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }));
+    }
+    (!tools.is_empty()).then(|| Value::Array(tools))
 }
 
 /// The routing tool offered on the quick path. Answering directly costs nothing extra;
@@ -171,6 +196,9 @@ impl Llm {
             }
         }
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
+        if self.generation.load(Ordering::SeqCst) == my_gen && tool_name == "look_at_screen" {
+            return Outcome::LookAtScreen;
+        }
         if self.generation.load(Ordering::SeqCst) == my_gen && tool_name == "delegate_to_agent" {
             let args: Value = serde_json::from_str(&tool_args).unwrap_or(Value::Null);
             let task = args["task"].as_str().unwrap_or_default().trim().to_string();

@@ -144,6 +144,11 @@ fn finder_folder() -> Option<std::path::PathBuf> {
     (!path.is_empty()).then(|| path.into())
 }
 
+pub fn front() -> PrevFocus {
+    let pid = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier()).unwrap_or(0);
+    PrevFocus(pid as isize)
+}
+
 pub fn restore_focus(prev: PrevFocus) {
     if prev.0 <= 0 || prev.0 as u32 == std::process::id() {
         return;
@@ -151,4 +156,69 @@ pub fn restore_focus(prev: PrevFocus) {
     if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(prev.0 as i32) {
         app.activateWithOptions(NSApplicationActivationOptions::empty());
     }
+}
+
+// ---------- window screenshot ----------
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> core_foundation::array::CFArrayRef;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// The main window of app `pid` (frontmost on-screen, normal layer), as an image.
+/// Needs the Screen Recording permission; asks for it once and skips until granted.
+pub fn window_image(pid: i32) -> Option<image::DynamicImage> {
+    use core_foundation::array::CFArray;
+    use core_foundation::number::CFNumber;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    if pid <= 0 {
+        return None;
+    }
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        if !ASKED.swap(true, Ordering::SeqCst) {
+            crate::log!("screenshot: no Screen Recording permission, asking");
+            unsafe { CGRequestScreenCaptureAccess() };
+        }
+        return None;
+    }
+    // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, front to back.
+    let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
+    if list.is_null() {
+        return None;
+    }
+    let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(list) };
+    let num = |d: &CFDictionary<CFString, CFType>, key: &'static str| {
+        d.find(CFString::from_static_string(key)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i64())
+    };
+    let Some(id) = windows.iter().find_map(|w| {
+        (num(&w, "kCGWindowOwnerPID") == Some(pid as i64) && num(&w, "kCGWindowLayer") == Some(0))
+            .then(|| num(&w, "kCGWindowNumber"))
+            .flatten()
+    }) else {
+        crate::log!("screenshot: no on-screen window for pid {pid}");
+        return None;
+    };
+    let path = std::env::temp_dir().join(format!("rikka-shot-{}.jpg", std::process::id()));
+    let ok = match std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-t", "jpg", "-l", &id.to_string()])
+        .arg(&path)
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            crate::log!("screenshot: screencapture failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+            false
+        }
+        Err(e) => {
+            crate::log!("screenshot: screencapture did not run: {e}");
+            false
+        }
+    };
+    let bytes = ok.then(|| std::fs::read(&path).ok()).flatten();
+    let _ = std::fs::remove_file(&path);
+    image::load_from_memory(&bytes?).ok()
 }

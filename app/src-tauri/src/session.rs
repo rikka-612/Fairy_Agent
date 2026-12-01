@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SYSTEM_PROMPT: &str = "你是用户桌面上的悬浮助手。用户按热键呼出你时，系统会在问题前附上 <screen_context>：\
 前台应用、窗口标题和用户选中的文本。结合这些上下文直接回答，简洁优先，不要复述上下文。\
 默认用中文回答；代码用 Markdown 代码块；数学公式用 $...$ 或 $$...$$。\
-如果请求必须实际操作电脑才能完成（读写文件、运行命令、查代码或网页等），调用 delegate_to_agent 交给 agent，不要假装做过。";
+如果请求必须实际操作电脑才能完成（读写文件、运行命令、查代码或网页等），调用 delegate_to_agent 交给 agent，不要假装做过。\
+用户问的内容在屏幕上、而上下文里的文字不够时（比如“这个报错”“图里这个按钮”），调用 look_at_screen 看一眼用户前台窗口的截图。";
 
 const MAX_HISTORY: usize = 30;
 
@@ -38,6 +39,9 @@ pub struct Turn {
     /// Agent turns: what the agent did, one entry per step.
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// A screenshot of the frontmost window went with this turn (not kept afterwards).
+    #[serde(default)]
+    pub screen: bool,
 }
 
 /// One agent step: a tool call (with its outcome once known) or a line of narration.
@@ -135,7 +139,12 @@ impl Conversation {
     pub fn messages_with(&self, question: &str, context: Option<&Snapshot>) -> Vec<Value> {
         let mut msgs = vec![json!({"role": "system", "content": SYSTEM_PROMPT})];
         for t in &self.turns {
-            msgs.push(json!({"role": "user", "content": user_content(&t.question, t.context.as_ref())}));
+            let mut content = user_content(&t.question, t.context.as_ref());
+            if t.screen {
+                // Images are not re-sent with the history; say that there was one.
+                content += "\n\n（这一轮附带了当时的屏幕截图）";
+            }
+            msgs.push(json!({"role": "user", "content": content}));
             msgs.push(json!({"role": "assistant", "content": t.answer}));
         }
         msgs.push(json!({"role": "user", "content": user_content(question, context)}));
@@ -214,6 +223,17 @@ pub fn save_history(path: &Path, current: Option<&Conversation>, history: &[Conv
     }
     if let Ok(json) = serde_json::to_string(&all) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+/// Attach an image (data URL) to the last user message of an API request.
+pub fn attach_image(msgs: &mut [Value], data_url: &str) {
+    if let Some(last) = msgs.last_mut() {
+        let text = last["content"].as_str().unwrap_or_default().to_string();
+        last["content"] = json!([
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": data_url}}
+        ]);
     }
 }
 

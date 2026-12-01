@@ -19,7 +19,7 @@ type Mode = "compact" | "card";
 type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
 /** One agent step: a tool call (ok/durMs once finished) or a line of narration. */
 type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
-type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: Step[] };
+type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: Step[]; screen?: boolean };
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; updatedAt: number };
 type PanelState = {
   mode: Mode;
@@ -34,10 +34,13 @@ type PanelState = {
   model: string;
   deepModel: string;
   hasApiKey: boolean;
+  /** Thumbnail of the front window, captured at summon (null until ready / no permission). */
+  screenThumb: string | null;
 };
 type StreamEvent =
   | { kind: "reasoning"; text: string }
   | { kind: "delta"; text: string }
+  | { kind: "look" }
   | { kind: "delegate"; task: string; workspace: string }
   | { kind: "step"; step: Step }
   | { kind: "stepDone"; id: string; ok: boolean; durMs: number }
@@ -53,6 +56,8 @@ type Live = {
   steps: Step[];
   /** When the agent took over (ms epoch), for the elapsed-time readout. */
   agentSince?: number;
+  /** The screenshot went with this question (attached by hand, or the model looked). */
+  looked?: boolean;
 };
 
 /** The error text Rust sends when the user stopped the agent (shown as neutral, not red). */
@@ -130,6 +135,28 @@ function AgentClock({ since, running }: { since: number; running: boolean }) {
   return <span className="agent-clock">{clock(Math.max(0, now - since))}</span>;
 }
 
+/**
+ * The screenshot taken at summon, as a small thumbnail. By default the model looks at
+ * it only when it decides it needs to; clicking pins it to the next question.
+ */
+function ScreenThumb({ src, on, onToggle, small, style }: { src: string; on: boolean; onToggle: () => void; small?: boolean; style?: React.CSSProperties }) {
+  return (
+    <button
+      className={`screen-thumb ${on ? "on" : ""} ${small ? "small" : ""}`}
+      style={style}
+      onClick={onToggle}
+      title={on ? "截图会随问题一起发送（点击取消）" : "前台窗口截图：模型需要时会看；点击强制附带"}
+    >
+      <img src={src} alt="" />
+      {on && (
+        <span className="screen-badge">
+          <svg viewBox="0 0 12 12" width="8" height="8"><path d="M2.5 6.2 5 8.5l4.5-5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        </span>
+      )}
+    </button>
+  );
+}
+
 function contextLabel(s: Snapshot | undefined) {
   if (!s || !(s.app || s.selectedText)) return null;
   const n = s.selectedText.length;
@@ -190,6 +217,9 @@ export default function App() {
   const [openSeq, setOpenSeq] = useState(0);
   const [input, setInput] = useState("");
   const [includeContext, setIncludeContext] = useState(true);
+  // Screenshot of the front window: sent when the model asks for it, or always when
+  // the user pins it with the thumbnail button.
+  const [attachScreen, setAttachScreen] = useState(false);
   const [live, setLive] = useState<Live | null>(null);
   const [status, setStatus] = useState<Status>("idle");
   const [metrics, setMetrics] = useState("");
@@ -250,6 +280,7 @@ export default function App() {
       setDock("folding");
     });
     const unTakeover = listen("panel:dock_takeover", () => setEyeTaken(true));
+    const unScreen = listen("panel:screen", () => refresh());
     const unRestore = listen("panel:restore", () => {
       setEyeTaken(false);
       setRestored(true);
@@ -289,6 +320,7 @@ export default function App() {
       setQuiet(false);
       setInput("");
       setIncludeContext(true);
+      setAttachScreen(false);
       setLive(null);
       setMetrics("");
       setFlying(false);
@@ -303,6 +335,7 @@ export default function App() {
       unDock.then((f) => f());
       unTakeover.then((f) => f());
       unRestore.then((f) => f());
+      unScreen.then((f) => f());
       unExpired.then((f) => f());
       unDebug.then((f) => f());
     };
@@ -588,7 +621,8 @@ export default function App() {
     setInput("");
     setMetrics("");
     setStatus("thinking");
-    setLive({ question, answer: "", reasoning: "", steps: [] });
+    const pinnedScreen = attachScreen && !!state?.screenThumb;
+    setLive({ question, answer: "", reasoning: "", steps: [], looked: pinnedScreen });
     if (mode === "compact") expandToCard();
 
     let answer = "";
@@ -596,15 +630,17 @@ export default function App() {
     let steps: Step[] = [];
     let workspace: string | undefined;
     let agentSince: number | undefined;
+    let looked = pinnedScreen;
     let frame = 0;
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince } : l));
+      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince, looked } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
       if (ev.kind === "delta") answer += ev.text;
+      else if (ev.kind === "look") looked = true;
       else if (ev.kind === "delegate") {
         // Anything streamed before the hand-off was the router's preamble, not the answer.
         answer = "";
@@ -627,7 +663,7 @@ export default function App() {
       if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
-      await invoke("ask", { question, deep, includeContext, onEvent: channel });
+      await invoke("ask", { question, deep, includeContext, attachScreen, onEvent: channel });
     } catch (e) {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
@@ -822,6 +858,14 @@ export default function App() {
           </button>
         )}
         {state?.snapshot.note && !label && <div className="chip warn" ref={noteChipRef}>{state.snapshot.note}</div>}
+        {state?.screenThumb && (
+          <ScreenThumb
+            src={state.screenThumb}
+            on={attachScreen}
+            onToggle={() => setAttachScreen((v) => !v)}
+            style={{ position: "absolute", right: 460 - PILL.x - PILL.w, top: 82 }}
+          />
+        )}
         <div className="pill-slot" ref={pillSlotRef} style={{ left: PILL.x, top: PILL.y, width: PILL.w, height: PILL.h }}>
           {composer}
         </div>
@@ -899,6 +943,9 @@ export default function App() {
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 2.5h4l-.6 4 2.1 2H4.5l2.1-2zM8 8.5V14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>
               </button>
             </div>
+            {state?.screenThumb && (
+              <ScreenThumb src={state.screenThumb} on={attachScreen} onToggle={() => setAttachScreen((v) => !v)} small />
+            )}
             {label && <span className="head-ctx">{includeContext ? label : `${label}（未附带）`}</span>}
           </header>
 
@@ -907,6 +954,7 @@ export default function App() {
             {turns.map((t, i) => (
               <section className="turn" key={i}>
                 <div className="bubble">{t.question}</div>
+                {t.screen && <div className="screen-note">附了屏幕截图</div>}
                 {t.steps.length > 0 && (
                   <details className="steps-done">
                     <summary>agent 执行了 {t.steps.filter((x) => x.kind === "tool").length} 步</summary>
@@ -923,6 +971,12 @@ export default function App() {
             {live && (
               <section className="turn live">
                 <div className="bubble">{live.question}</div>
+                {live.looked && state?.screenThumb && (
+                  <div className="screen-look">
+                    <img src={state.screenThumb} alt="" />
+                    <span>{attachScreen ? "附带了屏幕截图" : "看了一眼屏幕"}</span>
+                  </div>
+                )}
                 {live.workspace !== undefined && (
                   <div className="agent-line">
                     <span className="agent-tag">agent</span>

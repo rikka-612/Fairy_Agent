@@ -9,6 +9,8 @@ use macos as platform;
 
 #[cfg(windows)]
 mod win;
+
+pub mod screen;
 #[cfg(windows)]
 use win as platform;
 
@@ -78,6 +80,15 @@ pub fn capture() -> (Snapshot, PrevFocus) {
     {
         (Snapshot { note: Some("当前平台暂不支持上下文采集".into()), ..Default::default() }, PrevFocus(0))
     }
+}
+
+/// The window the user is working in right now (macOS: its app's pid; Windows: its
+/// HWND), without reading any of its contents.
+pub fn front() -> PrevFocus {
+    #[cfg(any(target_os = "macos", windows))]
+    return platform::front();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    PrevFocus(0)
 }
 
 /// Give focus back to the window that was active before the panel opened.
