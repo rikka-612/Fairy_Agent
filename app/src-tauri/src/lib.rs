@@ -288,6 +288,7 @@ fn finish_hide_gen(app: &AppHandle, generation: u64) {
 
 /// A rounded rect (window points, top-left origin) that should get native blur.
 #[derive(serde::Deserialize)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // corner radius only matters for macOS blur views
 struct BlurRegion {
     x: f64,
     y: f64,
@@ -297,7 +298,8 @@ struct BlurRegion {
 }
 
 /// macOS: put native vibrancy under these regions (the web surfaces above are
-/// translucent). No-op elsewhere for now.
+/// translucent). Windows: Acrylic can only cover the whole window, so it is
+/// switched on only when a region fills the window (the card), off otherwise.
 #[tauri::command]
 fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
     #[cfg(target_os = "macos")]
@@ -309,8 +311,41 @@ fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
             .collect();
         on_main(&app, move || panel_macos::set_regions(addr as *mut std::ffi::c_void, &regions, fade_ms));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = fade_ms;
+        let win = panel(&app);
+        let (cw, ch) = PanelMode::Card.size();
+        let fills_window = regions.iter().any(|r| r.w >= cw * 0.9 && r.h >= ch * 0.9 && r.x <= 1.0 && r.y <= 1.0);
+        if fills_window {
+            use tauri::window::{Effect, EffectsBuilder};
+            let _ = win.set_effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
+            let _ = win.set_shadow(true); // native shadow, matches the native 8px corners
+        } else {
+            let _ = win.set_effects(None);
+            let _ = win.set_shadow(false);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (app, regions, fade_ms);
+}
+
+/// Windows 11: ask DWM for the system's rounded (8px) corners on our borderless window.
+#[cfg(windows)]
+fn round_corners(win: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    if let Ok(h) = win.hwnd() {
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(h.0 as *mut _),
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&pref) as u32,
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -451,6 +486,8 @@ pub fn run() {
             let win = panel(app.handle());
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
+            #[cfg(windows)]
+            round_corners(&win);
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {

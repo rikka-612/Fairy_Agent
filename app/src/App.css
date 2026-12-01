@@ -65,6 +65,14 @@ html:not(.vibrant) {
   --glass-strong: var(--material-strong);
 }
 
+/* Windows: once Acrylic is on, the card becomes a light tint over it. The window
+ * itself is the card, so DWM draws the shadow and the outline. */
+html.acrylic .card { box-shadow: none; }
+html.acrylic .card.glass { background: rgba(255, 255, 255, 0.4); }
+@media (prefers-color-scheme: dark) {
+  html.acrylic .card.glass { background: rgba(28, 28, 30, 0.42); }
+}
+
 ::selection { background: var(--selection); }
 
 button {

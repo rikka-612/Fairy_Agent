@@ -10,6 +10,8 @@ window.addEventListener("unhandledrejection", (e) => report(`unhandled rejection
 // Native blur (NSVisualEffectView) exists only on macOS so far; elsewhere the
 // translucent "glass" surfaces fall back to opaque ones (see App.css).
 document.documentElement.classList.toggle("vibrant", /Mac/i.test(navigator.userAgent));
+// Windows: Acrylic behind the whole window, used only for the card (see set_vibrancy).
+document.documentElement.classList.toggle("acrylic", /Windows/i.test(navigator.userAgent));
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<App />);
 report("frontend mounted");
