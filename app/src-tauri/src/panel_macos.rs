@@ -5,7 +5,7 @@
 use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{define_class, msg_send, sel, ClassType, MainThreadOnly};
 use objc2_app_kit::{
-    NSPanel, NSResponder, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSPanel, NSResponder, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use std::ffi::c_void;
 
@@ -36,7 +36,9 @@ fn window<'a>(ns_window: *mut c_void) -> Option<&'a NSWindow> {
 
 /// Level and Space behaviour; re-applied before every show because AppKit can reset them.
 fn apply_floating(win: &NSWindow) {
-    win.setLevel(NSStatusWindowLevel);
+    // Input-method candidate windows sit at the Dock level (kCGDockWindowLevel = 20);
+    // stay just below them so the IME candidate bar is not hidden behind the panel.
+    win.setLevel(19);
     win.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -73,6 +75,20 @@ pub fn show(ns_window: *mut c_void) {
     apply_floating(win);
     win.orderFrontRegardless();
     win.makeKeyWindow();
+}
+
+/// Move and resize in one `setFrame:` so no frame is ever drawn with the new size at
+/// the old position (two Tauri calls showed the content jumping sideways for a frame).
+/// `x`/`y` are Tauri's physical top-left coordinates, `w`/`h` are points.
+pub fn set_frame(ns_window: *mut c_void, x: i32, y: i32, w: f64, h: f64) {
+    let (Some(win), Some(mtm)) = (window(ns_window), MainThreadMarker::new()) else { return };
+    let scale = win.backingScaleFactor();
+    // Cocoa's global origin is the primary screen's bottom-left corner, y up.
+    let primary_h = objc2_app_kit::NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height);
+    let Some(primary_h) = primary_h else { return };
+    let (left, top) = (x as f64 / scale, y as f64 / scale);
+    let rect = NSRect::new(NSPoint::new(left, primary_h - top - h), NSSize::new(w, h));
+    win.setFrame_display(rect, true);
 }
 
 pub fn hide(ns_window: *mut c_void) {

@@ -25,6 +25,8 @@ type PanelState = {
   canResume: boolean;
   turns: Turn[];
   pinned: boolean;
+  /** Launcher x offset inside the window: 0, or 100 when the card unfolds leftward. */
+  dx: number;
   model: string;
   deepModel: string;
   hasApiKey: boolean;
@@ -38,16 +40,15 @@ type Live = { question: string; answer: string; reasoning: string; error?: strin
 type Status = "idle" | "thinking" | "done" | "error";
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
-// The window is anchored at its top-right corner, so when it grows from the compact
-// width (460) to the card width (560) everything compact sits DX further right.
-const IS_WINDOWS = /Windows/i.test(navigator.userAgent);
-// macOS anchors the window's top-right corner, so compact content sits DX further
-// right in card coordinates. Windows anchors top-left (atomic resize): no offset.
-const DX = IS_WINDOWS ? 0 : 560 - 460;
+// The window origin never moves between launcher and card; when the card has to
+// unfold to the left, the window is card-wide from the start and the launcher is
+// drawn `dx` (from Rust) in from its left edge.
 // The card floats inside the window with room for its CSS shadow (same on both systems).
 const CARD = { x: 14, y: 14, w: 532, h: 492, r: 20 };
 const PILL = { x: 16, y: 120, w: 428, h: 50 };
 const EYE = { x: 16, y: 8, size: 64 };
+// Sent when the input is empty but there is selected text to ask about.
+const DEFAULT_SELECTION_QUESTION = "解释一下选中的内容";
 const DOT = { cx: CARD.x + CARD.w - 26, cy: CARD.y + 26, size: 10 };
 const SPRING = "cubic-bezier(.32,.72,0,1)"; // the iOS sheet curve
 
@@ -58,8 +59,8 @@ const blur = (regions: Region[], fadeMs: number) => invoke("set_vibrancy", { reg
 
 /** Keyframes for the eye's flight from its launcher spot (card coordinates) to the
  *  corner dot along a quadratic Bézier lifted above both ends; reversed to fly back. */
-function eyeArc(): Keyframe[] {
-  const x0 = EYE.x + DX + EYE.size / 2, y0 = EYE.y + EYE.size / 2;
+function eyeArc(dx: number): Keyframe[] {
+  const x0 = EYE.x + dx + EYE.size / 2, y0 = EYE.y + EYE.size / 2;
   const x2 = DOT.cx, y2 = DOT.cy;
   const x1 = (x0 + x2) / 2, y1 = Math.min(y0, y2) - 70;
   const endScale = DOT.size / EYE.size;
@@ -73,14 +74,15 @@ function eyeArc(): Keyframe[] {
 }
 
 /** clip-path that cuts the card down to the launcher pill. */
-const PILL_CLIP = (() => {
+const pillClip = (dx: number) => {
   const t = PILL.y - CARD.y;
-  const l = PILL.x + DX - CARD.x;
+  const l = PILL.x + dx - CARD.x;
   const r = CARD.w - l - PILL.w;
   const b = CARD.h - t - PILL.h;
   return `inset(${t}px ${r}px ${b}px ${l}px round ${PILL.h / 2}px)`;
-})();
+};
 const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
+const pillRegion = (dx: number) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h: PILL.h, r: PILL.h / 2 });
 
 function Markdown({ text }: { text: string }) {
   return <div className="md" dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
@@ -94,6 +96,12 @@ function contextLabel(s: Snapshot | undefined) {
 
 export default function App() {
   const [state, setState] = useState<PanelState | null>(null);
+  const dx = state?.dx ?? 0;
+  /** Resize for a mode in Rust; keeps the launcher offset it reports. */
+  const resizeFor = async (m: Mode) => {
+    const d = await invoke<number>("set_panel_mode", { mode: m });
+    setState((s) => (s ? { ...s, dx: d } : s));
+  };
   const [mode, setMode] = useState<Mode>("compact");
   const [openSeq, setOpenSeq] = useState(0);
   const [input, setInput] = useState("");
@@ -104,6 +112,9 @@ export default function App() {
   const [flying, setFlying] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [glass, setGlass] = useState(false);
+  // The card's own fade-in is for opening straight into a card; when the launcher
+  // expands into it, the morph is the entrance.
+  const [cardIntro, setCardIntro] = useState(true);
   const [collapsing, setCollapsing] = useState(false); // card → launcher in progress
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
@@ -123,6 +134,16 @@ export default function App() {
   const refresh = useCallback(async () => applyState(await invoke<PanelState>("panel_state")), [applyState]);
 
   useEffect(() => {
+    // Dev-only scripted keys (see the debug thread in lib.rs), e.g. "Enter", "ArrowUp",
+    // "meta+n", or "text=hi" to fill the input.
+    const unDebug = import.meta.env.DEV
+      ? listen<string>("debug:key", ({ payload }) => {
+          if (payload.startsWith("text=")) return setInput(payload.slice(5));
+          const meta = payload.startsWith("meta+");
+          const key = meta ? payload.slice(5) : payload;
+          inputRef.current?.dispatchEvent(new KeyboardEvent("keydown", { key, metaKey: meta, bubbles: true }));
+        })
+      : Promise.resolve(() => {});
     const unHide = listen("panel:hide", () => {
       // Exit animation, then let Rust order the window out. Ending fully transparent
       // means the next show starts from a blank frame instead of flashing old content.
@@ -131,7 +152,12 @@ export default function App() {
       setTimeout(() => invoke("finish_hide"), 170);
     });
     const un = listen("panel:open", async () => {
+      // Fetch first, then reset everything in one batch: clearing `leaving` before the
+      // await would paint the previous session's content for a frame (a visible flash)
+      // until the remount below starts the entrance animation from transparent.
+      await refresh();
       setLeaving(false);
+      setCardIntro(true);
       setCollapsing(false);
       setShift(false);
       setQuiet(false);
@@ -141,7 +167,6 @@ export default function App() {
       setMetrics("");
       setFlying(false);
       setStatus("idle");
-      await refresh();
       setOpenSeq((n) => n + 1); // remount → replay the entrance animation
       requestAnimationFrame(() => inputRef.current?.focus());
     });
@@ -149,6 +174,7 @@ export default function App() {
     return () => {
       un.then((f) => f());
       unHide.then((f) => f());
+      unDebug.then((f) => f());
     };
   }, [refresh]);
 
@@ -156,9 +182,18 @@ export default function App() {
   useLayoutEffect(() => {
     if (mode !== "card" || !expandPending.current) return;
     expandPending.current = false;
+    // The chip's blur goes now; the pill's stays under the pill-shaped card until the
+    // animations really start (removing it earlier showed a see-through pill).
+    blur([pillRegion(dx)], 120);
+    // The window just grew, and the webview needs a few dozen ms to paint at the new
+    // size. Animations started now would already be well along the (steep) curve by
+    // that first frame: the eye jumped and the pill vanished. So everything is
+    // created paused (showing its first keyframe) and starts once that frame is up.
+    const anims: Animation[] = [];
     const card = cardRef.current;
     if (card) {
-      const morph = card.animate([{ clipPath: PILL_CLIP }, { clipPath: FULL_CLIP }], { duration: 560, easing: SPRING });
+      const morph = card.animate([{ clipPath: pillClip(dx) }, { clipPath: FULL_CLIP }], { duration: 560, easing: SPRING, fill: "backwards" });
+      anims.push(morph);
       // The card morphs as an opaque surface; once it has its final shape, the
       // native blur fades in underneath while the surface turns translucent.
       morph.onfinish = () => {
@@ -174,24 +209,34 @@ export default function App() {
       // Restored history: the newest turns rise in one after another.
       const turnsEls = Array.from(scroller.querySelectorAll<HTMLElement>(".turn")).slice(-3);
       turnsEls.forEach((el, i) =>
-        el.animate([{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], {
+        anims.push(el.animate([{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], {
           duration: 420,
           delay: 200 + i * 60,
           easing: SPRING,
           fill: "backwards",
-        }),
+        })),
       );
     }
-    cardInnerRef.current?.animate(
+    const inner = cardInnerRef.current?.animate(
       [{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "none" }],
       { duration: 320, delay: 140, easing: SPRING, fill: "backwards" },
     );
+    if (inner) anims.push(inner);
     const flyer = flyerRef.current;
     if (flyer) {
-      const a = flyer.animate(eyeArc(), { duration: 680, easing: SPRING, fill: "forwards" });
+      const a = flyer.animate(eyeArc(dx), { duration: 680, easing: SPRING, fill: "forwards" });
       a.onfinish = () => setFlying(false);
+      anims.push(a);
     }
+    anims.forEach((x) => x.pause());
+    let raf = requestAnimationFrame(() => {
+      raf = requestAnimationFrame(() => {
+        anims.forEach((x) => x.play());
+        blur([], 160);
+      });
+    });
     requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
   }, [mode]);
 
   // "+" (new conversation): the expand transition played backwards. Content fades,
@@ -203,10 +248,10 @@ export default function App() {
     const inner = cardInnerRef.current;
     if (inner) anims.push(inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: "ease-out", fill: "forwards" }));
     const card = cardRef.current;
-    if (card) anims.push(card.animate([{ clipPath: FULL_CLIP }, { clipPath: PILL_CLIP }], { duration: 520, delay: 60, easing: SPRING, fill: "forwards" }));
+    if (card) anims.push(card.animate([{ clipPath: FULL_CLIP }, { clipPath: pillClip(dx) }], { duration: 520, delay: 60, easing: SPRING, fill: "forwards" }));
     const flyer = flyerRef.current;
     if (flyer) {
-      const back = eyeArc().reverse().map((f, i) => ({ ...f, offset: i / 12 }));
+      const back = eyeArc(dx).reverse().map((f, i) => ({ ...f, offset: i / 12 }));
       anims.push(flyer.animate(back, { duration: 620, delay: 40, easing: SPRING, fill: "both" }));
     }
     let cancelled = false;
@@ -219,10 +264,10 @@ export default function App() {
       setMetrics("");
       setInput("");
       setQuiet(true);
-      setShift(true); // same picture, still inside the wide window
+      setShift(true); // blur stays off until the window has shrunk
       setMode("compact");
       setCollapsing(false);
-      await invoke("set_panel_mode", { mode: "compact" });
+      await resizeFor("compact");
       setShift(false);
       requestAnimationFrame(() => inputRef.current?.focus());
     }).catch(() => {});
@@ -241,18 +286,19 @@ export default function App() {
       return;
     }
     const id = requestAnimationFrame(() => {
-      const regions: Region[] = [{ x: PILL.x, y: PILL.y, w: PILL.w, h: PILL.h, r: PILL.h / 2 }];
+      // Pill first: expanding keeps exactly this region (index 0) a moment longer.
+      const regions: Region[] = [pillRegion(dx)];
       // Layout box, not getBoundingClientRect(): the chip is mid entrance animation
       // (translated/scaled), and the blur must sit where it will come to rest.
       const chip = chipRef.current;
       if (chip && chip.offsetWidth) {
-        regions.unshift({ x: chip.offsetLeft, y: chip.offsetTop, w: chip.offsetWidth, h: chip.offsetHeight, r: chip.offsetHeight / 2 });
+        regions.push({ x: chip.offsetLeft + dx, y: chip.offsetTop, w: chip.offsetWidth, h: chip.offsetHeight, r: chip.offsetHeight / 2 });
       }
       blur(regions, 380);
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, openSeq, leaving, collapsing, shift, state?.snapshot.app, state?.snapshot.selectedText]);
+  }, [mode, openSeq, leaving, collapsing, shift, dx, state?.snapshot.app, state?.snapshot.selectedText]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -261,21 +307,26 @@ export default function App() {
 
   /** Compact → card with the full transition: pill grows into the card, the eye
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
+  const canAskSelection = includeContext && !!state?.snapshot.selectedText;
+
   const expandToCard = () => {
-    blur([], 120);
+    // The launcher keeps its blur until the opaque card covers it (see the morph
+    // effect); dropping it here showed the pill washed out for a frame.
     setGlass(false);
+    setCardIntro(false);
     expandPending.current = true;
     setFlying(true);
-    invoke("set_panel_mode", { mode: "card" }).then(() => setMode("card"));
+    resizeFor("card").then(() => setMode("card"));
   };
 
   const switchMode = async (m: Mode) => {
-    await invoke("set_panel_mode", { mode: m });
+    await resizeFor(m);
     setMode(m);
   };
 
   const send = async (deep: boolean) => {
-    const question = input.trim();
+    // With selected text attached, an empty input is a valid question about the selection.
+    const question = input.trim() || (canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
     if (!question || status === "thinking") return;
     setInput("");
     setMetrics("");
@@ -374,12 +425,20 @@ export default function App() {
         ref={inputRef}
         rows={1}
         value={input}
-        placeholder={mode === "card" ? "继续追问…" : state?.canResume ? "问点什么… ↑ 继续上次" : "问点什么…"}
+        placeholder={
+          mode === "card"
+            ? "继续追问…"
+            : canAskSelection
+              ? "问点什么… 回车直接解释选中内容"
+              : state?.canResume
+                ? "问点什么… ↑ 继续上次"
+                : "问点什么…"
+        }
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={onKeyDown}
         spellCheck={false}
       />
-      <button className={`send ${input.trim() ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
+      <button className={`send ${input.trim() || canAskSelection ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
         <svg viewBox="0 0 16 16" width="14" height="14">
           <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
@@ -392,7 +451,7 @@ export default function App() {
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""}`}
         key={`c${openSeq}`}
-        style={shift ? { transform: `translateX(${DX}px)` } : undefined}
+        style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
         <div className="eye-slot" style={{ left: EYE.x, top: EYE.y }} onMouseDown={startDrag} title="拖动以移动">
           <FairyEye size={EYE.size} />
@@ -417,7 +476,10 @@ export default function App() {
   }
 
   return (
-    <div className={`stage card-stage ${leaving ? "leaving" : ""}`} key={`k${openSeq}`}>
+    <div
+      className={`stage card-stage ${cardIntro ? "intro" : ""} ${glass ? "" : "morph"} ${leaving ? "leaving" : ""}`}
+      key={`k${openSeq}`}
+    >
       <div
         className={`card ${glass ? "glass" : ""}`}
         ref={cardRef}
@@ -476,7 +538,7 @@ export default function App() {
         {!flying && !collapsing && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
       </div>
       {(flying || collapsing) && (
-        <div className="flyer" ref={flyerRef} style={{ left: EYE.x + DX, top: EYE.y }}>
+        <div className="flyer" ref={flyerRef} style={{ left: EYE.x + dx, top: EYE.y }}>
           <FairyEye size={EYE.size} state={status === "thinking" ? "thinking" : "idle"} />
         </div>
       )}

@@ -15,7 +15,7 @@ use session::{Conversation, Turn};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 struct App {
@@ -38,9 +38,13 @@ struct Inner {
     mode: PanelMode,
     /// When the panel was last shown; a focus loss right after showing is ignored.
     shown_at: Option<std::time::Instant>,
-    /// Top-right corner of the panel in physical pixels (right edge x, top y).
-    /// The panel grows/shrinks around it and the user can drag it anywhere.
+    /// Top-left corner of the launcher (the small panel) in physical pixels. The user
+    /// drags it anywhere; the card unfolds from it to the right, or to the left when
+    /// there is no room on the right (see `place`).
     anchor: Option<(i32, i32)>,
+    /// Logical x offset of the launcher inside the window: 0 when the card grows to
+    /// the right, `SPARE_W` when the window already reaches left for it.
+    dx: f64,
     /// Bumped on every show, so a delayed hide never hides a newer panel.
     show_gen: u64,
     /// Set while the exit animation plays; `Some(restore_focus)`.
@@ -57,6 +61,8 @@ struct PanelState {
     can_resume: bool,
     turns: Vec<Turn>,
     pinned: bool,
+    /// Launcher offset inside the window (logical px), see `Inner::dx`.
+    dx: f64,
     model: String,
     deep_model: String,
     has_api_key: bool,
@@ -72,6 +78,7 @@ impl App {
             can_resume: g.previous.as_ref().is_some_and(|c| !c.turns.is_empty()),
             turns: g.current.as_ref().map(|c| c.turns.clone()).unwrap_or_default(),
             pinned: g.pinned,
+            dx: g.dx,
             model: self.cfg.model.clone(),
             deep_model: self.cfg.deep_model.clone(),
             has_api_key: !self.cfg.api_key.trim().is_empty(),
@@ -103,56 +110,70 @@ impl PanelMode {
     }
 }
 
-/// Resize while keeping the top-left corner fixed, so the eye's position in the
-/// small window lines up with the card's coordinates during the fly-in animation.
-/// macOS anchors the panel at its top-right corner (it grows down-left, toward
-/// where the eye flies). Windows anchors top-left: the resize is one atomic
-/// SetWindowPos and the content never has to move with it.
-const ANCHOR_RIGHT: bool = cfg!(target_os = "macos");
+/// How much wider the card is than the launcher (logical px).
+const SPARE_W: f64 = 100.0;
 
-/// The anchor point for a window at `(x, y)` that is `w` physical pixels wide.
-fn anchor_of(x: i32, y: i32, w: i32) -> (i32, i32) {
-    if ANCHOR_RIGHT { (x + w, y) } else { (x, y) }
-}
-
-fn apply_mode(win: &WebviewWindow, mode: PanelMode) {
-    let anchor = match (win.outer_position(), win.outer_size()) {
-        (Ok(p), Ok(s)) => anchor_of(p.x, p.y, s.width as i32),
-        _ => return,
-    };
-    place_anchored(win, mode, anchor);
-}
-
-/// Size the window for `mode` and put its top-right corner at `anchor`,
-/// pulled back inside the monitor if the bigger card would spill over an edge.
-fn place_anchored(win: &WebviewWindow, mode: PanelMode, (ax, top): (i32, i32)) {
-    let (w, h) = mode.size();
-    // A point just inside the window on the anchored side, to find its monitor.
-    let right = if ANCHOR_RIGHT { ax } else { ax + 1 };
+/// Size and place the window for `mode` around the launcher at `anchor`; returns
+/// the launcher's x offset inside the window.
+///
+/// The window origin must never move while switching modes: the webview repaints
+/// a frame after the window frame changes, so for one frame the old content would
+/// be drawn shifted (a visible flash). So the growth direction is decided here,
+/// from the room on the monitor: with room on the right the card grows right and
+/// down from the launcher; without it the window is card-wide from the start, the
+/// launcher sits at its right edge, and expanding only grows downward.
+fn place(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32)) -> f64 {
     let monitor = win
         .available_monitors()
         .ok()
         .and_then(|ms| {
             ms.into_iter().find(|m| {
                 let (p, s) = (m.position(), m.size());
-                right - 1 >= p.x && right - 1 < p.x + s.width as i32 && top >= p.y && top < p.y + s.height as i32
+                ax >= p.x && ax < p.x + s.width as i32 && ay >= p.y && ay < p.y + s.height as i32
             })
         })
         .or_else(|| win.primary_monitor().ok().flatten());
-    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
-    let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
-    let (mut x, mut y) = (if ANCHOR_RIGHT { ax - pw } else { ax }, top);
-    if let Some(m) = monitor {
+    let k = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let px = |v: f64| (v * k).round() as i32;
+    let (lw, _) = PanelMode::Compact.size();
+    let (cw, ch) = PanelMode::Card.size();
+    let (mut ax, mut ay) = (ax, ay);
+    let mut dx = 0.0;
+    if let Some(m) = &monitor {
         let (p, s) = (m.position(), m.size());
-        x = x.clamp(p.x, (p.x + s.width as i32 - pw).max(p.x));
-        y = y.clamp(p.y, (p.y + s.height as i32 - ph).max(p.y));
+        let (right, bottom) = (p.x + s.width as i32, p.y + s.height as i32);
+        // Launcher fully on screen; room below for the card (it never grows upward).
+        ax = ax.clamp(p.x, (right - px(lw)).max(p.x));
+        ay = ay.clamp(p.y, (bottom - px(ch)).max(p.y));
+        if ax + px(cw) > right && ax - px(SPARE_W) >= p.x {
+            dx = SPARE_W;
+        }
     }
-    set_frame(win, x, y, pw, ph, (w, h));
+    let (w, h) = match mode {
+        PanelMode::Compact => (lw + dx, PanelMode::Compact.size().1),
+        PanelMode::Card => (cw, ch),
+    };
+    set_frame(win, ax - px(dx), ay, px(w), px(h), (w, h));
+    dx
 }
 
-/// Move + resize. Windows does both in one SetWindowPos (no intermediate frame);
-/// macOS keeps Tauri's calls (the NSPanel's top-right content stays put).
+/// Move + resize atomically (no intermediate frame): one SetWindowPos on Windows,
+/// one NSWindow setFrame: on macOS, waited for so callers see the new frame.
 fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f64, f64)) {
+    #[cfg(target_os = "macos")]
+    {
+        let addr = ns_window_addr(win);
+        let run = move || panel_macos::set_frame(addr as *mut std::ffi::c_void, x, y, logical.0, logical.1);
+        if objc2::MainThreadMarker::new().is_some() {
+            run();
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if win.run_on_main_thread(move || { run(); let _ = tx.send(()); }).is_ok() {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+            }
+        }
+        let _ = (pw, ph);
+    }
     #[cfg(windows)]
     if let Ok(h) = win.hwnd() {
         use windows::Win32::Foundation::HWND;
@@ -162,37 +183,40 @@ fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f6
             return;
         }
     }
-    let _ = (pw, ph);
-    let _ = win.set_size(LogicalSize::new(logical.0, logical.1));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pw, ph);
+        let _ = win.set_size(tauri::LogicalSize::new(logical.0, logical.1));
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    }
 }
 
-/// Distance (points) between the default panel spot and the screen's right edge.
+/// Distance (points) between the card's right edge and the screen's right edge
+/// at the default panel spot.
 const DEFAULT_RIGHT_MARGIN: f64 = 140.0;
 
 /// Default spot (until the user drags the panel somewhere): upper right of the
-/// monitor under the cursor, a bit in from the edge, below the menu bar.
+/// monitor under the cursor, a bit in from the edge, below the menu bar. Returns
+/// the top-left corner, leaving room for the full card.
 fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     let cursor = app.cursor_position().ok()?;
     let m = app.monitor_from_point(cursor.x, cursor.y).ok()??;
     let (p, s, k) = (m.position(), m.size(), m.scale_factor());
     let right = p.x + s.width as i32 - (DEFAULT_RIGHT_MARGIN * k) as i32;
     let top = p.y + (44.0 * k) as i32;
-    if ANCHOR_RIGHT {
-        Some((right, top))
-    } else {
-        // Left anchor: leave room for the full card so expanding never hits the edge.
-        Some((right - (PanelMode::Card.size().0 * k) as i32, top))
-    }
+    Some((right - (PanelMode::Card.size().0 * k) as i32, top))
 }
 
+/// Saved top-left corner. ("right" was a top-right corner on macOS in older
+/// versions and is ignored there; on Windows it already held the left edge.)
 fn load_anchor(path: &std::path::Path) -> Option<(i32, i32)> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    Some((v["right"].as_i64()? as i32, v["top"].as_i64()? as i32))
+    let left = v["left"].as_i64().or_else(|| if cfg!(windows) { v["right"].as_i64() } else { None })?;
+    Some((left as i32, v["top"].as_i64()? as i32))
 }
 
-fn save_anchor(path: &std::path::Path, (right, top): (i32, i32)) {
-    let _ = std::fs::write(path, serde_json::json!({ "right": right, "top": top }).to_string());
+fn save_anchor(path: &std::path::Path, (left, top): (i32, i32)) {
+    let _ = std::fs::write(path, serde_json::json!({ "left": left, "top": top }).to_string());
 }
 
 fn panel(app: &AppHandle) -> WebviewWindow {
@@ -228,7 +252,7 @@ fn on_hotkey(app: &AppHandle) {
             g.anchor = default_anchor(app);
         }
         if let Some(anchor) = g.anchor {
-            place_anchored(&win, g.mode, anchor);
+            g.dx = place(&win, g.mode, anchor);
         }
         g.snapshot = snap;
         g.prev_focus = prev;
@@ -373,10 +397,21 @@ fn panel_state(state: State<App>) -> PanelState {
 }
 
 #[tauri::command]
-fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) {
+/// Returns the launcher's x offset inside the window after the change (see `place`).
+fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) -> f64 {
     let mode = if mode == "card" { PanelMode::Card } else { PanelMode::Compact };
-    state.inner.lock().unwrap().mode = mode;
-    apply_mode(&panel(&app), mode);
+    let win = panel(&app);
+    let mut g = state.inner.lock().unwrap();
+    g.mode = mode;
+    let anchor = g.anchor.or_else(|| {
+        let p = win.outer_position().ok()?;
+        let k = win.scale_factor().unwrap_or(1.0);
+        Some((p.x + (g.dx * k).round() as i32, p.y))
+    });
+    if let Some(anchor) = anchor {
+        g.dx = place(&win, mode, anchor);
+    }
+    g.dx
 }
 
 #[tauri::command]
@@ -489,6 +524,29 @@ pub fn run() {
                 Err(e) => log!("hotkey {hotkey} registration FAILED: {e}"),
             }
 
+            // Dev builds only: keys written to $TMPDIR/rikka-debug-keys are replayed in the
+            // panel ("hotkey" toggles it), so UI transitions can be scripted and recorded.
+            #[cfg(debug_assertions)]
+            {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    let path = std::env::temp_dir().join("rikka-debug-keys");
+                    loop {
+                        std::thread::sleep(Duration::from_millis(30));
+                        let Ok(keys) = std::fs::read_to_string(&path) else { continue };
+                        let _ = std::fs::remove_file(&path);
+                        for k in keys.split_whitespace() {
+                            if k == "hotkey" {
+                                let h2 = h.clone();
+                                let _ = h.run_on_main_thread(move || on_hotkey(&h2));
+                            } else {
+                                let _ = h.emit("debug:key", k.to_string());
+                            }
+                        }
+                    }
+                });
+            }
+
             // Clicking elsewhere hides the panel unless pinned (focus already moved, so no restore).
             let handle = app.handle().clone();
             let win = panel(app.handle());
@@ -499,13 +557,14 @@ pub fn run() {
                 if let WindowEvent::Moved(p) = e {
                     // User drags (and our own placements) define the new anchor.
                     if win2.is_visible().unwrap_or(false) {
-                        if let Ok(size) = win2.outer_size() {
-                            let st = handle.state::<App>();
-                            let anchor = anchor_of(p.x, p.y, size.width as i32);
-                            st.inner.lock().unwrap().anchor = Some(anchor);
-                            // Persist right away: a restart before the next hide must not lose the drag.
-                            save_anchor(&st.anchor_file, anchor);
-                        }
+                        let st = handle.state::<App>();
+                        let k = win2.scale_factor().unwrap_or(1.0);
+                        let mut g = st.inner.lock().unwrap();
+                        let anchor = (p.x + (g.dx * k).round() as i32, p.y);
+                        g.anchor = Some(anchor);
+                        drop(g);
+                        // Persist right away: a restart before the next hide must not lose the drag.
+                        save_anchor(&st.anchor_file, anchor);
                     }
                 }
                 if let WindowEvent::Focused(focused) = e {

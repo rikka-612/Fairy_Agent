@@ -266,7 +266,12 @@ button {
   transition: background-color 0.32s var(--spring);
 }
 .card.glass { background: var(--glass); }
-.card-stage { animation: card-in 0.4s var(--spring) both; }
+.card-stage.intro:not(.leaving) { animation: card-in 0.4s var(--spring) both; }
+/* While the card is opaque (morphing, before the glass fades in) its shadow comes
+   from a filter on the stage: clip-path would cut a box-shadow off, so the
+   pill-shaped card had no edge and the shadow popped in when the morph ended. */
+.card-stage.morph { filter: drop-shadow(0 12px 14px rgba(15, 20, 60, 0.16)) drop-shadow(0 0 0.5px rgba(0, 0, 0, 0.3)); }
+.card-stage.morph .card { box-shadow: none; }
 @keyframes card-in {
   from { opacity: 0; transform: scale(0.97); }
   to { opacity: 1; transform: none; }
