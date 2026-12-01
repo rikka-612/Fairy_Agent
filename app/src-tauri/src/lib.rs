@@ -345,28 +345,11 @@ fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
             .collect();
         on_main(&app, move || panel_macos::set_regions(addr as *mut std::ffi::c_void, &regions, fade_ms));
     }
-    // Windows: the whole window is permanently Acrylic (set up once in `run`);
-    // toggling it per mode left a solid backdrop behind and flickered.
+    // Windows: Acrylic can only cover a whole window (a grey box around the floating
+    // launcher, and toggling it left a solid backdrop + flicker), so the panel stays
+    // fully transparent with near-opaque surfaces, like macOS minus the blur.
     #[cfg(not(target_os = "macos"))]
     let _ = (app, regions, fade_ms);
-}
-
-/// Windows 11: ask DWM for the system's rounded (8px) corners on our borderless window.
-#[cfg(windows)]
-fn round_corners(win: &WebviewWindow) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-    if let Ok(h) = win.hwnd() {
-        let pref = DWMWCP_ROUND;
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                HWND(h.0 as *mut _),
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &pref as *const _ as *const std::ffi::c_void,
-                std::mem::size_of_val(&pref) as u32,
-            );
-        }
-    }
 }
 
 #[tauri::command]
@@ -507,15 +490,6 @@ pub fn run() {
             let win = panel(app.handle());
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
-            #[cfg(windows)]
-            {
-                // The whole window is one Acrylic panel with system corners and shadow,
-                // configured once and never toggled.
-                use tauri::window::{Effect, EffectsBuilder};
-                round_corners(&win);
-                let _ = win.set_effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
-                let _ = win.set_shadow(true);
-            }
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {
