@@ -59,6 +59,12 @@ body,
   cursor: default;
 }
 
+/* No native blur underneath (Windows for now): glass surfaces become opaque. */
+html:not(.vibrant) {
+  --glass: var(--material);
+  --glass-strong: var(--material-strong);
+}
+
 ::selection { background: var(--selection); }
 
 button {
