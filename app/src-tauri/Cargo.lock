@@ -63,6 +63,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",
+ "tokio",
  "windows 0.61.3",
 ]
 

@@ -21,6 +21,10 @@ pub struct Config {
     pub hotkey: String,
     /// Minutes within which re-summoning in the same app continues the last conversation.
     pub resume_minutes: u64,
+    /// Path to the DeepSeek Harness SDK runtime executable (agent mode). Empty: agent mode off.
+    pub dsh_runtime: String,
+    /// Model the agent runs on.
+    pub agent_model: String,
 }
 
 impl Default for Config {
@@ -35,6 +39,8 @@ impl Default for Config {
             use_proxy: false,
             hotkey: "Alt+Space".into(),
             resume_minutes: 5,
+            dsh_runtime: String::new(),
+            agent_model: "deepseek-v4-flash".into(),
         }
     }
 }

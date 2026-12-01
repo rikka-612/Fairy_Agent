@@ -453,3 +453,63 @@ button {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
 }
+
+/* ---------- agent ---------- */
+.agent-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.agent-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 8px;
+  line-height: 1;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.steps {
+  list-style: none;
+  margin: 4px 0 8px;
+  padding: 0;
+  font-size: 12.5px;
+  color: var(--fg-2);
+}
+.steps li {
+  position: relative;
+  padding: 2px 0 2px 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: rise-in 0.3s var(--spring) both;
+}
+.steps li::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 0.75em;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--fg-3);
+}
+.steps li.current { color: var(--fg); }
+.steps li.current::before { background: var(--accent); animation: dot-breathe 1.2s ease-in-out infinite; }
+.steps-done { margin: 2px 0 6px; font-size: 12px; color: var(--fg-3); }
+.steps-done summary { cursor: pointer; list-style: none; }
+.steps-done summary::before { content: "▸ "; }
+.steps-done[open] summary::before { content: "▾ "; }
+
+/* Markdown tables (agent answers often list things in tables). */
+.md table { border-collapse: collapse; margin: 8px 0; font-size: 13px; display: block; overflow-x: auto; max-width: 100%; }
+.md th, .md td { padding: 5px 10px; border-bottom: 0.5px solid var(--hairline); text-align: left; vertical-align: top; }
+.md th { font-weight: 600; color: var(--fg-2); font-size: 12px; }
+.md tr:last-child td { border-bottom: none; }

@@ -16,8 +16,8 @@ const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
 });
 
 type Mode = "compact" | "card";
-type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null };
-type Turn = { question: string; answer: string; model: string; context: Snapshot | null };
+type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
+type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: string[] };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -34,9 +34,19 @@ type PanelState = {
 type StreamEvent =
   | { kind: "reasoning"; text: string }
   | { kind: "delta"; text: string }
+  | { kind: "delegate"; task: string; workspace: string }
+  | { kind: "step"; text: string }
   | { kind: "done"; content: string; ttftMs: number | null; totalMs: number }
   | { kind: "error"; message: string };
-type Live = { question: string; answer: string; reasoning: string; error?: string };
+type Live = {
+  question: string;
+  answer: string;
+  reasoning: string;
+  error?: string;
+  /** Set once the request was handed to the agent: the folder it works in. */
+  workspace?: string;
+  steps: string[];
+};
 type Status = "idle" | "thinking" | "done" | "error";
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
@@ -88,10 +98,30 @@ function Markdown({ text }: { text: string }) {
   return <div className="md" dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
 }
 
+/** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */
+const folderName = (p: string) => (p ? `${p.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}/` : "");
+
 function contextLabel(s: Snapshot | undefined) {
   if (!s || !(s.app || s.selectedText)) return null;
   const n = s.selectedText.length;
-  return n ? `${s.app || "当前应用"} · 选中 ${n} 字` : s.app;
+  const parts = [s.app || "当前应用"];
+  if (n) parts.push(`选中 ${n} 字`);
+  else if (s.workspace) parts.push(folderName(s.workspace));
+  return parts.join(" · ");
+}
+
+/** What the agent did: one line per step; the newest one shimmers while it runs. */
+function Steps({ steps, running }: { steps: string[]; running: boolean }) {
+  if (!steps.length) return null;
+  return (
+    <ol className="steps">
+      {steps.map((s, i) => (
+        <li key={i} className={running && i === steps.length - 1 ? "current" : ""}>
+          {s}
+        </li>
+      ))}
+    </ol>
+  );
 }
 
 export default function App() {
@@ -331,25 +361,36 @@ export default function App() {
     setInput("");
     setMetrics("");
     setStatus("thinking");
-    setLive({ question, answer: "", reasoning: "" });
+    setLive({ question, answer: "", reasoning: "", steps: [] });
     if (mode === "compact") expandToCard();
 
     let answer = "";
     let reasoning = "";
+    let steps: string[] = [];
+    let workspace: string | undefined;
     let frame = 0;
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, reasoning } : l));
+      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
       if (ev.kind === "delta") answer += ev.text;
+      else if (ev.kind === "delegate") {
+        // Anything streamed before the hand-off was the router's preamble, not the answer.
+        answer = "";
+        reasoning = "";
+        workspace = ev.workspace;
+      } else if (ev.kind === "step") steps = [...steps, ev.text];
       else if (ev.kind === "reasoning") reasoning += ev.text;
       else if (ev.kind === "error") {
         failed = true;
         setLive((l) => (l ? { ...l, error: ev.message } : l));
-      } else if (ev.kind === "done") setMetrics(`首字 ${ev.ttftMs ?? "–"} ms · 共 ${(ev.totalMs / 1000).toFixed(1)} s`);
+      } else if (ev.kind === "done") {
+        const total = `共 ${(ev.totalMs / 1000).toFixed(1)} s`;
+        setMetrics(ev.ttftMs == null ? `agent · ${total}` : `首字 ${ev.ttftMs} ms · ${total}`);
+      }
       if (!frame) frame = requestAnimationFrame(flush);
     };
     try {
@@ -503,6 +544,12 @@ export default function App() {
             {turns.map((t, i) => (
               <section className="turn" key={i}>
                 <div className="bubble">{t.question}</div>
+                {t.steps.length > 0 && (
+                  <details className="steps-done">
+                    <summary>agent 执行了 {t.steps.length} 步</summary>
+                    <Steps steps={t.steps} running={false} />
+                  </details>
+                )}
                 <Markdown text={t.answer} />
                 <div className="turn-foot">
                   <button onClick={() => navigator.clipboard.writeText(t.answer)}>拷贝</button>
@@ -513,12 +560,27 @@ export default function App() {
             {live && (
               <section className="turn live">
                 <div className="bubble">{live.question}</div>
+                {live.workspace !== undefined && (
+                  <div className="agent-line">
+                    <span className="agent-tag">agent</span>
+                    <span title={live.workspace}>{folderName(live.workspace)}</span>
+                  </div>
+                )}
+                <Steps steps={live.steps} running={!live.answer && !live.error} />
                 {live.answer ? (
                   <Markdown text={live.answer} />
                 ) : (
                   !live.error && (
                     <div className="thinking-line">
-                      <span className="shimmer">{live.reasoning ? `思考中 · ${live.reasoning.length} 字` : "思考中"}</span>
+                      <span className="shimmer">
+                        {live.workspace !== undefined
+                          ? live.steps.length
+                            ? "执行中"
+                            : "agent 启动中"
+                          : live.reasoning
+                            ? `思考中 · ${live.reasoning.length} 字`
+                            : "思考中"}
+                      </span>
                     </div>
                   )
                 )}

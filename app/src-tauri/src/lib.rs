@@ -2,6 +2,7 @@
 mod log;
 mod config;
 mod context;
+mod dsh;
 mod llm;
 #[cfg(target_os = "macos")]
 mod panel_macos;
@@ -9,9 +10,9 @@ mod session;
 
 use config::Config;
 use context::{PrevFocus, Snapshot};
-use llm::{Llm, StreamEvent};
+use llm::{Llm, Outcome, StreamEvent};
 use serde::Serialize;
-use session::{Conversation, Turn};
+use session::{AgentSession, Conversation, Turn};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -21,6 +22,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 struct App {
     cfg: Config,
     llm: Llm,
+    dsh: dsh::Dsh,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -450,8 +452,10 @@ fn new_conversation(state: State<App>) -> PanelState {
 }
 
 #[tauri::command]
-fn stop(state: State<App>) {
+async fn stop(state: State<'_, App>) -> Result<(), String> {
     state.llm.cancel();
+    state.dsh.stop().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -467,24 +471,100 @@ async fn ask(
     } else {
         (state.cfg.model.clone(), state.cfg.effort.clone())
     };
-    let (messages, context) = {
+    // "/task" always goes to the agent.
+    let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
+    let question = forced.clone().unwrap_or(question);
+    let (messages, context, sticky) = {
         let mut g = state.inner.lock().unwrap();
         let snap = g.snapshot.clone();
         let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
         let context = conv.context_for_next(&snap, include_context);
-        (conv.messages_with(&question, context.as_ref()), context)
+        (conv.messages_with(&question, context.as_ref()), context, conv.agent.is_some())
     };
-    log!("ask: model={model} deep={deep} context_attached={} question_chars={}", context.is_some(), question.chars().count());
-    let started = std::time::Instant::now();
-    let answer = state.llm.stream(&state.cfg, &model, &effort, messages, &on_event).await;
-    log!("ask done in {:?}: answer_chars={:?}", started.elapsed(), answer.as_ref().map(|a| a.chars().count()));
-    if let Some(answer) = answer.filter(|a| !a.is_empty()) {
+    log!("ask: model={model} deep={deep} context_attached={} question_chars={} sticky_agent={sticky} forced={}",
+        context.is_some(), question.chars().count(), forced.is_some());
+
+    // Quick path, with the routing tool on offer when agent mode is configured.
+    let mut task = forced.clone().unwrap_or_default();
+    if !sticky && forced.is_none() {
+        let started = std::time::Instant::now();
+        let tools = (!state.cfg.dsh_runtime.trim().is_empty()).then(llm::delegate_tool);
+        match state.llm.stream(&state.cfg, &model, &effort, messages, tools, &on_event).await {
+            Outcome::Answer(answer) => {
+                log!("ask done in {:?}: answer_chars={}", started.elapsed(), answer.chars().count());
+                if !answer.is_empty() {
+                    let mut g = state.inner.lock().unwrap();
+                    let snap_key = g.snapshot.app_key().to_string();
+                    let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
+                    conv.push(Turn { question, answer, model, context, steps: Vec::new() });
+                }
+                return Ok(());
+            }
+            Outcome::Failed => return Ok(()),
+            Outcome::Delegate { task: t } => {
+                log!("ask: routed to agent after {:?}: {t:?}", started.elapsed());
+                task = t;
+            }
+        }
+    }
+
+    // Agent path: the conversation's dsh session (opened now on the first hand-off).
+    let (session, text) = {
         let mut g = state.inner.lock().unwrap();
-        let snap_key = g.snapshot.app_key().to_string();
-        let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-        conv.push(Turn { question, answer, model, context });
+        let snap = g.snapshot.clone();
+        let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
+        match conv.agent.clone() {
+            Some(a) => {
+                let text = match &context {
+                    Some(c) => format!("{}\n\n{question}", c.to_prompt_block()),
+                    None => question.clone(),
+                };
+                (a, text)
+            }
+            None => {
+                let workspace = if snap.workspace.is_empty() {
+                    state.dsh.fallback_workspace().to_path_buf()
+                } else {
+                    snap.workspace.clone().into()
+                };
+                let a = AgentSession { id: new_session_id(), workspace };
+                conv.agent = Some(a.clone());
+                (a, conv.agent_handoff(&task, &question, context.as_ref()))
+            }
+        }
+    };
+    let _ = on_event.send(StreamEvent::Delegate {
+        task: if task.is_empty() { question.clone() } else { task },
+        workspace: session.workspace.to_string_lossy().into_owned(),
+    });
+    let started = std::time::Instant::now();
+    match state.dsh.run_turn(&state.cfg, &session.id, &session.workspace, text, &on_event).await {
+        Ok((answer, steps)) => {
+            let _ = on_event.send(StreamEvent::Done {
+                content: answer.clone(),
+                ttft_ms: None,
+                total_ms: started.elapsed().as_millis() as u64,
+            });
+            let mut g = state.inner.lock().unwrap();
+            let snap_key = g.snapshot.app_key().to_string();
+            let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
+            conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps });
+        }
+        Err(message) => {
+            log!("agent error: {message}");
+            let _ = on_event.send(StreamEvent::Error { message });
+        }
     }
     Ok(())
+}
+
+/// A fresh dsh session id ("session-" + 32 hex digits).
+fn new_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mixed = nanos ^ ((std::process::id() as u128) << 64) ^ (COUNTER.fetch_add(1, Ordering::SeqCst) as u128) << 96;
+    format!("session-{mixed:032x}")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -503,6 +583,7 @@ pub fn run() {
             let anchor = load_anchor(&anchor_file);
             app.manage(App {
                 llm: Llm::new(&cfg),
+                dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
                 cfg,
                 inner: Mutex::new(Inner { anchor, ..Default::default() }),
                 anchor_file,

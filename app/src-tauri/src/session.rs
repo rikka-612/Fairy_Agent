@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 pub const SYSTEM_PROMPT: &str = "你是用户桌面上的悬浮助手。用户按热键呼出你时，系统会在问题前附上 <screen_context>：\
 前台应用、窗口标题和用户选中的文本。结合这些上下文直接回答，简洁优先，不要复述上下文。\
-默认用中文回答；代码用 Markdown 代码块；数学公式用 $...$ 或 $$...$$。";
+默认用中文回答；代码用 Markdown 代码块；数学公式用 $...$ 或 $$...$$。\
+如果请求必须实际操作电脑才能完成（读写文件、运行命令、查代码或网页等），调用 delegate_to_agent 交给 agent，不要假装做过。";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,18 +20,29 @@ pub struct Turn {
     pub model: String,
     /// The context attached to this turn, if any (None when unchanged from the previous turn).
     pub context: Option<Snapshot>,
+    /// Agent turns: what the agent did, one line per step.
+    pub steps: Vec<String>,
+}
+
+/// The dsh session a conversation was handed to. Once set, every follow-up in the
+/// conversation goes to the agent ("sticky") until a new conversation starts.
+#[derive(Clone)]
+pub struct AgentSession {
+    pub id: String,
+    pub workspace: std::path::PathBuf,
 }
 
 pub struct Conversation {
     pub app_key: String,
     pub last_active: Instant,
     pub turns: Vec<Turn>,
+    pub agent: Option<AgentSession>,
     last_context: Option<Snapshot>,
 }
 
 impl Conversation {
     pub fn new(app_key: &str) -> Self {
-        Self { app_key: app_key.to_string(), last_active: Instant::now(), turns: Vec::new(), last_context: None }
+        Self { app_key: app_key.to_string(), last_active: Instant::now(), turns: Vec::new(), agent: None, last_context: None }
     }
 
     pub fn continues(&self, snap: &Snapshot, window: Duration) -> bool {
@@ -52,6 +64,30 @@ impl Conversation {
         }
         msgs.push(json!({"role": "user", "content": user_content(question, context)}));
         msgs
+    }
+
+    /// Prompt for the agent's first turn: the routed task plus what the user saw and
+    /// said so far (the agent's own session keeps everything after that).
+    pub fn agent_handoff(&self, task: &str, question: &str, context: Option<&Snapshot>) -> String {
+        let mut s = String::new();
+        if let Some(c) = context.or(self.last_context.as_ref()) {
+            s += &c.to_prompt_block();
+            s += "\n\n";
+        }
+        if !self.turns.is_empty() {
+            s += "<earlier_conversation>\n";
+            for t in self.turns.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                let answer: String = t.answer.chars().take(1500).collect();
+                s += &format!("用户：{}\n助手：{}\n\n", t.question, answer);
+            }
+            s += "</earlier_conversation>\n\n";
+        }
+        s += &format!("用户的原话：{question}\n");
+        if !task.is_empty() && task != question {
+            s += &format!("任务：{task}\n");
+        }
+        s += "\n完成后用中文简洁地汇报结果。";
+        s
     }
 
     pub fn push(&mut self, turn: Turn) {
