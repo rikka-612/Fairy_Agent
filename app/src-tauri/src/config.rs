@@ -33,7 +33,7 @@ impl Default for Config {
             effort: "low".into(),
             deep_effort: "high".into(),
             use_proxy: false,
-            hotkey: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
+            hotkey: "Alt+Space".into(),
             resume_minutes: 5,
         }
     }
