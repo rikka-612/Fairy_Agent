@@ -1,0 +1,69 @@
+//! User config: `<app config dir>/config.json`, with `DEEPSEEK_API_KEY` env as a fallback.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub api_key: String,
+    pub base_url: String,
+    /// Model for the quick path (Enter).
+    pub model: String,
+    /// Model for deep mode (Cmd/Ctrl+Enter).
+    pub deep_model: String,
+    /// Reasoning effort for the quick path; "low" keeps time-to-first-token short.
+    pub effort: String,
+    pub deep_effort: String,
+    /// Route API traffic through the system/env proxy. Off by default: going direct
+    /// to api.deepseek.com measured ~1–2 s faster to first token.
+    pub use_proxy: bool,
+    pub hotkey: String,
+    /// Minutes within which re-summoning in the same app continues the last conversation.
+    pub resume_minutes: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            base_url: "https://api.deepseek.com".into(),
+            model: "deepseek-flash".into(),
+            deep_model: "deepseek-v4-pro".into(),
+            effort: "low".into(),
+            deep_effort: "high".into(),
+            use_proxy: false,
+            hotkey: if cfg!(target_os = "macos") { "Alt+Space" } else { "Ctrl+Alt+Space" }.into(),
+            resume_minutes: 5,
+        }
+    }
+}
+
+impl Config {
+    pub fn path(config_dir: &Path) -> PathBuf {
+        config_dir.join("config.json")
+    }
+
+    /// Load the config, writing a default file on first run so the user has something to edit.
+    pub fn load(config_dir: &Path) -> Self {
+        let path = Self::path(config_dir);
+        let mut cfg = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+                eprintln!("config.json parse error ({e}); using defaults");
+                Config::default()
+            }),
+            Err(_) => {
+                let cfg = Config::default();
+                let _ = std::fs::create_dir_all(config_dir);
+                let _ = std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
+                cfg
+            }
+        };
+        if cfg.api_key.trim().is_empty() {
+            if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
+                cfg.api_key = key;
+            }
+        }
+        cfg
+    }
+}

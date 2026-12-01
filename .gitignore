@@ -1,0 +1,20 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+
+# Rust build output (incl. the Windows cross-check target dir)
+app/src-tauri/target/
+app/src-tauri/target-win/
+
+# Logs
+*.log
+
+# dsh spike: venv, downloaded packages, runtime state and raw logs
+spike/dsh/.venv/
+spike/dsh/vendor/
+spike/dsh/dsh-home/
+spike/dsh/probe-log.jsonl
