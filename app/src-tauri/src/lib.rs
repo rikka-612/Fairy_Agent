@@ -2,6 +2,7 @@
 mod log;
 mod config;
 mod context;
+mod dock;
 mod dsh;
 mod llm;
 #[cfg(target_os = "macos")]
@@ -12,7 +13,7 @@ use config::Config;
 use context::{PrevFocus, Snapshot};
 use llm::{Llm, Outcome, StreamEvent};
 use serde::Serialize;
-use session::{AgentSession, Conversation, Turn};
+use session::{AgentSession, Conversation, ConversationSummary, Turn};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -26,6 +27,8 @@ struct App {
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
+    /// Persisted conversation history (newest first).
+    history_file: std::path::PathBuf,
 }
 
 #[derive(Default)]
@@ -33,8 +36,8 @@ struct Inner {
     snapshot: Snapshot,
     prev_focus: PrevFocus,
     current: Option<Conversation>,
-    /// The conversation set aside when a new one started; ↑ brings it back.
-    previous: Option<Conversation>,
+    /// Past conversations (newest first); ↑ opens history[0], ↓ opens the picker.
+    history: Vec<Conversation>,
     continued: bool,
     pinned: bool,
     mode: PanelMode,
@@ -51,6 +54,14 @@ struct Inner {
     show_gen: u64,
     /// Set while the exit animation plays; `Some(restore_focus)`.
     hide_pending: Option<bool>,
+    /// The panel is parked as the eye at the screen edge (see dock.rs).
+    docked: bool,
+    /// True when docked with an active agent task (stays until recalled; otherwise fades after 5 s).
+    dock_agent: bool,
+    /// The panel is folding into the eye; `Some(restore_focus)`.
+    dock_pending: Option<bool>,
+    /// Screen point (physical px) of the eye spot it docked from and returns to.
+    dock_home: Option<(i32, i32)>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +73,7 @@ struct PanelState {
     continued: bool,
     can_resume: bool,
     turns: Vec<Turn>,
+    history: Vec<ConversationSummary>,
     pinned: bool,
     /// Launcher offset inside the window (logical px), see `Inner::dx`.
     dx: f64,
@@ -77,8 +89,9 @@ impl App {
             mode: g.mode.name(),
             snapshot: g.snapshot.clone(),
             continued: g.continued,
-            can_resume: g.previous.as_ref().is_some_and(|c| !c.turns.is_empty()),
+            can_resume: !g.history.is_empty(),
             turns: g.current.as_ref().map(|c| c.turns.clone()).unwrap_or_default(),
+            history: g.history.iter().map(Conversation::summary).collect(),
             pinned: g.pinned,
             dx: g.dx,
             model: self.cfg.model.clone(),
@@ -124,7 +137,11 @@ const SPARE_W: f64 = 100.0;
 /// from the room on the monitor: with room on the right the card grows right and
 /// down from the launcher; without it the window is card-wide from the start, the
 /// launcher sits at its right edge, and expanding only grows downward.
-fn place(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32)) -> f64 {
+fn place(win: &WebviewWindow, mode: PanelMode, anchor: (i32, i32)) -> f64 {
+    place_with_height(win, mode, anchor, PanelMode::Compact.size().1)
+}
+
+fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32), compact_h: f64) -> f64 {
     let monitor = win
         .available_monitors()
         .ok()
@@ -137,7 +154,7 @@ fn place(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32)) -> f64 {
         .or_else(|| win.primary_monitor().ok().flatten());
     let k = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
     let px = |v: f64| (v * k).round() as i32;
-    let (lw, _) = PanelMode::Compact.size();
+    let (lw, lh) = PanelMode::Compact.size();
     let (cw, ch) = PanelMode::Card.size();
     let (mut ax, mut ay) = (ax, ay);
     let mut dx = 0.0;
@@ -152,7 +169,7 @@ fn place(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32)) -> f64 {
         }
     }
     let (w, h) = match mode {
-        PanelMode::Compact => (lw + dx, PanelMode::Compact.size().1),
+        PanelMode::Compact => (lw + dx, compact_h.clamp(lh, ch)),
         PanelMode::Card => (cw, ch),
     };
     set_frame(win, ax - px(dx), ay, px(w), px(h), (w, h));
@@ -227,6 +244,9 @@ fn panel(app: &AppHandle) -> WebviewWindow {
 
 /// Hotkey: capture context first (before our window takes focus), then show the panel.
 fn on_hotkey(app: &AppHandle) {
+    if dock::recall_from_hotkey(app) {
+        return;
+    }
     let win = panel(app);
     let state = app.state::<App>();
     let hiding = state.inner.lock().unwrap().hide_pending.is_some();
@@ -242,8 +262,9 @@ fn on_hotkey(app: &AppHandle) {
         let window = Duration::from_secs(state.cfg.resume_minutes * 60);
         let continues = g.current.as_ref().is_some_and(|c| c.continues(&snap, window));
         if !continues {
-            if let Some(cur) = g.current.take().filter(|c| !c.turns.is_empty()) {
-                g.previous = Some(cur);
+            if let Some(cur) = g.current.take() {
+                session::archive(&mut g.history, cur);
+                session::save_history(&state.history_file, None, &g.history);
             }
         }
         g.continued = continues;
@@ -322,7 +343,18 @@ fn hide_window(app: &AppHandle, win: &WebviewWindow) {
 /// `finish_hide`. A timer finishes the hide anyway if the frontend doesn't answer.
 fn hide(app: &AppHandle, restore: bool) {
     let state = app.state::<App>();
-    state.llm.cancel();
+    {
+        let g = state.inner.lock().unwrap();
+        if g.docked || g.dock_pending.is_some() {
+            return; // already on its way to (or parked at) the screen edge
+        }
+    }
+    if !state.dsh.is_busy() {
+        state.llm.cancel();
+    }
+    if dock::try_dock(app, restore) {
+        return;
+    }
     let generation = {
         let mut g = state.inner.lock().unwrap();
         if g.hide_pending.is_some() {
@@ -425,6 +457,26 @@ fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) -> f64 {
 }
 
 #[tauri::command]
+/// Grow or shrink the Compact window height downward (e.g. for the ↓ history drawer)
+/// without ever shifting the window origin.
+fn set_compact_height(app: AppHandle, state: State<App>, height: f64) -> f64 {
+    let win = panel(&app);
+    let mut g = state.inner.lock().unwrap();
+    if g.mode != PanelMode::Compact {
+        return g.dx;
+    }
+    let anchor = g.anchor.or_else(|| {
+        let p = win.outer_position().ok()?;
+        let k = win.scale_factor().unwrap_or(1.0);
+        Some((p.x + (g.dx * k).round() as i32, p.y))
+    });
+    if let Some(anchor) = anchor {
+        g.dx = place_with_height(&win, PanelMode::Compact, anchor, height);
+    }
+    g.dx
+}
+
+#[tauri::command]
 fn hide_panel(app: AppHandle) {
     hide(&app, true);
 }
@@ -434,15 +486,53 @@ fn set_pinned(state: State<App>, pinned: bool) {
     state.inner.lock().unwrap().pinned = pinned;
 }
 
+fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
+    let agent = {
+        let mut g = state.inner.lock().unwrap();
+        if idx >= g.history.len() {
+            return;
+        }
+        let mut chosen = g.history.remove(idx);
+        chosen.last_active = std::time::Instant::now();
+        if let Some(cur) = g.current.take() {
+            session::archive(&mut g.history, cur);
+        }
+        let is_agent = chosen.agent.is_some();
+        g.current = Some(chosen);
+        g.continued = true;
+        session::save_history(&state.history_file, g.current.as_ref(), &g.history);
+        is_agent
+    };
+    if agent {
+        let h = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = h.state::<App>();
+            st.dsh.prewarm(&st.cfg).await;
+        });
+    }
+}
+
 #[tauri::command]
-fn resume_previous(state: State<App>) -> PanelState {
+fn resume_previous(app: AppHandle, state: State<App>) -> PanelState {
+    activate_history_at(&app, &state, 0);
+    state.panel_state()
+}
+
+#[tauri::command]
+fn open_conversation(app: AppHandle, state: State<App>, id: String) -> PanelState {
+    let idx = state.inner.lock().unwrap().history.iter().position(|c| c.id == id);
+    if let Some(i) = idx {
+        activate_history_at(&app, &state, i);
+    }
+    state.panel_state()
+}
+
+#[tauri::command]
+fn delete_conversation(state: State<App>, id: String) -> PanelState {
     {
         let mut g = state.inner.lock().unwrap();
-        if let Some(prev) = g.previous.take() {
-            g.previous = g.current.take().filter(|c| !c.turns.is_empty());
-            g.current = Some(prev);
-            g.continued = true;
-        }
+        g.history.retain(|c| c.id != id);
+        session::save_history(&state.history_file, g.current.as_ref(), &g.history);
     }
     state.panel_state()
 }
@@ -451,10 +541,11 @@ fn resume_previous(state: State<App>) -> PanelState {
 fn new_conversation(state: State<App>) -> PanelState {
     {
         let mut g = state.inner.lock().unwrap();
-        if let Some(cur) = g.current.take().filter(|c| !c.turns.is_empty()) {
-            g.previous = Some(cur);
+        if let Some(cur) = g.current.take() {
+            session::archive(&mut g.history, cur);
         }
         g.continued = false;
+        session::save_history(&state.history_file, None, &g.history);
     }
     state.panel_state()
 }
@@ -505,6 +596,7 @@ async fn ask(
                     let snap_key = g.snapshot.app_key().to_string();
                     let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
                     conv.push(Turn { question, answer, model, context, steps: Vec::new() });
+                    session::save_history(&state.history_file, g.current.as_ref(), &g.history);
                 }
                 return Ok(());
             }
@@ -557,6 +649,7 @@ async fn ask(
             let snap_key = g.snapshot.app_key().to_string();
             let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
             conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps });
+            session::save_history(&state.history_file, g.current.as_ref(), &g.history);
         }
         Err(message) => {
             log!("agent error: {message}");
@@ -589,12 +682,15 @@ pub fn run() {
             let hotkey: Shortcut = cfg.hotkey.parse().map_err(|e| format!("bad hotkey {:?}: {e}", cfg.hotkey))?;
             let anchor_file = app.path().app_config_dir()?.join("panel.json");
             let anchor = load_anchor(&anchor_file);
+            let history_file = app.path().app_data_dir()?.join("history.json");
+            let history = session::load_history(&history_file);
             app.manage(App {
                 llm: Llm::new(&cfg),
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
                 cfg,
-                inner: Mutex::new(Inner { anchor, ..Default::default() }),
+                inner: Mutex::new(Inner { anchor, history, ..Default::default() }),
                 anchor_file,
+                history_file,
             });
             context::ensure_permissions();
 
@@ -641,6 +737,7 @@ pub fn run() {
             let win = panel(app.handle());
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
+            dock::setup(app.handle());
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {
@@ -675,11 +772,22 @@ pub fn run() {
             panel_state,
             frontend_log,
             set_panel_mode,
+            set_compact_height,
             finish_hide,
+            dock::dock_out,
+            dock::dock_shown,
+            dock::dock_recall,
+            dock::dock_hide,
+            dock::dock_expired,
+            dock::dock_drag_start,
+            dock::dock_drag_move,
+            dock::dock_drag_end,
             set_vibrancy,
             hide_panel,
             set_pinned,
             resume_previous,
+            open_conversation,
+            delete_conversation,
             new_conversation,
             stop,
             ask

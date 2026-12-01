@@ -1,3 +1,5 @@
+import { useState } from "react";
+import type React from "react";
 // Fairy — the big blue eye, ported from dsh-fairy-visual (mascot-eye-svg.js +
 // mascot-style.js). Kept: disc, rotating lids, breathing sclera/eyeball layers,
 // scanlines and the "thinking" eyelid. Dropped: glitch clones, flicker, power modes.
@@ -23,9 +25,25 @@ const outerPeak = ratio(outerEdge / G.outerHalo);
 const scleraPeak = ratio((G.sclera + G.scleraContact / 2) / G.scleraHalo);
 const hlPeak = ratio(G.hlR / G.hlHalo);
 
+/** Animation cycle lengths (ms); see the .fairy rules in App.css. */
+const LIDS_MS = 15000;
+const PULSE_MS = 1440; // 0.72 s, alternating
+
 export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; size?: number }) {
+  // Phase-lock the idle animations to the wall clock: every eye (the panel's, the
+  // dock window's) is then in exactly the same pose at the same moment, so handing
+  // the eye from one window to another shows no jump.
+  // Computed once at mount, when the animations start (a later change of the
+  // delay would shift the running animation).
+  const [phase] = useState(() => {
+    const now = Date.now();
+    return {
+      "--fairy-lids-phase": `${-(now % LIDS_MS)}ms`,
+      "--fairy-pulse-phase": `${-(now % PULSE_MS)}ms`,
+    } as React.CSSProperties;
+  });
   return (
-    <svg className="fairy" data-state={state} viewBox="0 0 160 160" width={size} height={size} role="presentation">
+    <svg className="fairy" data-state={state} viewBox="0 0 160 160" width={size} height={size} role="presentation" style={phase}>
       <defs>
         <linearGradient id="fairy-outer" x1=".2" y1="0" x2=".8" y2="1">
           <stop stopColor="#4053f0" />

@@ -24,6 +24,20 @@
         "resizable": false,
         "shadow": false,
         "focus": true
+      },
+      {
+        "label": "dock",
+        "title": "RikkaAgent Dock",
+        "width": 300,
+        "height": 64,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": false
       }
     ],
     "security": {

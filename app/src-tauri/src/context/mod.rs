@@ -1,6 +1,6 @@
 //! Screen context captured at the moment the hotkey is pressed, before our panel shows.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -16,8 +16,8 @@ use win as platform;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrevFocus(pub isize);
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Snapshot {
     /// Display name of the frontmost app ("Visual Studio Code", "Code.exe").
     pub app: String,

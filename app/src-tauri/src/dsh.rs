@@ -52,6 +52,11 @@ impl Dsh {
         Self { home, fallback_workspace, proc: tokio::sync::Mutex::new(None), next_id: AtomicU64::new(1), busy: AtomicBool::new(false) }
     }
 
+    /// A turn is running (the panel docks instead of hiding then).
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
     pub fn fallback_workspace(&self) -> &Path {
         &self.fallback_workspace
     }
@@ -152,7 +157,7 @@ impl Dsh {
                 "tool/call" => {
                     let step = Step {
                         id: data["callId"].as_str().unwrap_or_default().to_string(),
-                        kind: "tool",
+                        kind: "tool".into(),
                         text: describe_tool(data["name"].as_str().unwrap_or("tool"), &data["arguments"], workspace),
                         ok: None,
                         at_ms: ms(started),
@@ -188,7 +193,7 @@ impl Dsh {
                         // Narration between steps ("I'll read the file.").
                         let step = Step {
                             id: format!("note-{}", steps.len()),
-                            kind: "note",
+                            kind: "note".into(),
                             text: text.trim().to_string(),
                             ok: None,
                             at_ms: ms(started),

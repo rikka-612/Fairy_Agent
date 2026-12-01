@@ -30,12 +30,36 @@ define_class!(
     }
 );
 
+define_class!(
+    // SAFETY: as above. The dock (the eye parked at the screen edge) is clickable but
+    // must never take keyboard focus away from the app the user is working in.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RikkaAgentDockPanel"]
+    struct RikkaDockPanel;
+
+    impl RikkaDockPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
 fn window<'a>(ns_window: *mut c_void) -> Option<&'a NSWindow> {
     (!ns_window.is_null()).then(|| unsafe { &*(ns_window as *const NSWindow) })
 }
 
 /// Level and Space behaviour; re-applied before every show because AppKit can reset them.
 fn apply_floating(win: &NSWindow) {
+    // No system fade when ordered in or out: every transition is drawn by the web
+    // content, and a fading window showed the card see-through while it unfolded.
+    win.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
     // Input-method candidate windows sit at the Dock level (kCGDockWindowLevel = 20);
     // stay just below them so the IME candidate bar is not hidden behind the panel.
     win.setLevel(19);
@@ -48,12 +72,18 @@ fn apply_floating(win: &NSWindow) {
 
 /// One-time conversion, call on the main thread right after the window is created.
 pub fn convert(ns_window: *mut c_void) {
+    convert_as(ns_window, RikkaPanel::class());
+}
+
+/// The same conversion for the dock window, whose panel never becomes key.
+pub fn convert_dock(ns_window: *mut c_void) {
+    convert_as(ns_window, RikkaDockPanel::class());
+}
+
+fn convert_as(ns_window: *mut c_void, class: &AnyClass) {
     let Some(win) = window(ns_window) else { return };
     unsafe {
-        objc2::ffi::object_setClass(
-            win as *const NSWindow as *mut AnyObject,
-            RikkaPanel::class() as *const AnyClass,
-        );
+        objc2::ffi::object_setClass(win as *const NSWindow as *mut AnyObject, class as *const AnyClass);
     }
     win.setStyleMask(win.styleMask() | NSWindowStyleMask::NonactivatingPanel);
     // Changing the style mask after creation does not update the window server's
@@ -91,6 +121,23 @@ pub fn set_frame(ns_window: *mut c_void, x: i32, y: i32, w: f64, h: f64) {
     win.setFrame_display(rect, true);
 }
 
+/// Move a window so its top-left corner is at Tauri's physical (x, y); size unchanged.
+pub fn set_top_left(ns_window: *mut c_void, x: i32, y: i32) {
+    let (Some(win), Some(mtm)) = (window(ns_window), MainThreadMarker::new()) else { return };
+    let scale = win.backingScaleFactor();
+    let Some(primary_h) = objc2_app_kit::NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height) else {
+        return;
+    };
+    win.setFrameTopLeftPoint(NSPoint::new(x as f64 / scale, primary_h - y as f64 / scale));
+}
+
+/// Bring a panel up without making it key (the dock).
+pub fn show_passive(ns_window: *mut c_void) {
+    let Some(win) = window(ns_window) else { return };
+    apply_floating(win);
+    win.orderFrontRegardless();
+}
+
 pub fn hide(ns_window: *mut c_void) {
     if let Some(win) = window(ns_window) {
         win.orderOut(None);
@@ -103,8 +150,8 @@ pub fn hide(ns_window: *mut c_void) {
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSAutoresizingMaskOptions, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{kCACornerCurveContinuous, CAMediaTimingFunction};
@@ -132,6 +179,9 @@ fn new_blur(mtm: MainThreadMarker) -> Retained<NSVisualEffectView> {
     // Our app is never active (non-activating panel), so force the active look.
     v.setState(NSVisualEffectState::Active);
     v.setWantsLayer(true);
+    // Keep top-anchored when the window grows or shrinks downward (e.g. ↓ history drawer),
+    // since unflipped Cocoa coordinates measure origin.y from the bottom edge.
+    v.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
     if let Some(layer) = v.layer() {
         layer.setMasksToBounds(true);
         layer.setCornerCurve(unsafe { kCACornerCurveContinuous }); // Apple's squircle corners
@@ -156,16 +206,20 @@ pub fn set_regions(ns_window: *mut c_void, regions: &[Region], fade_ms: f64) {
             blurs.push((v, None));
         }
         // Reposition outside the animation group so frames jump instead of sliding;
-        // a view that moves restarts its fade from transparent.
+        // a view whose logical region changed restarts its fade from transparent, while
+        // a window-height change alone keeps its frame synced without flickering.
         for (i, (view, current)) in blurs.iter_mut().enumerate() {
             if let Some(r) = regions.get(i).copied() {
+                let y = if flipped { r.y } else { height - r.y - r.h };
+                let target = NSRect::new(NSPoint::new(r.x, y), NSSize::new(r.w, r.h));
                 if *current != Some(r) {
                     view.setAlphaValue(0.0);
-                    let y = if flipped { r.y } else { height - r.y - r.h };
-                    view.setFrame(NSRect::new(NSPoint::new(r.x, y), NSSize::new(r.w, r.h)));
+                    view.setFrame(target);
                     if let Some(layer) = view.layer() {
                         layer.setCornerRadius(r.r);
                     }
+                } else if view.frame() != target {
+                    view.setFrame(target);
                 }
             }
         }

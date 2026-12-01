@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import MarkdownIt from "markdown-it";
 import texmath from "markdown-it-texmath";
@@ -20,12 +20,14 @@ type Snapshot = { app: string; windowTitle: string; selectedText: string; note: 
 /** One agent step: a tool call (ok/durMs once finished) or a line of narration. */
 type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
 type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: Step[] };
+type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; updatedAt: number };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
   continued: boolean;
   canResume: boolean;
   turns: Turn[];
+  history: ConversationSummary[];
   pinned: boolean;
   /** Launcher x offset inside the window: 0, or 100 when the card unfolds leftward. */
   dx: number;
@@ -72,6 +74,14 @@ const SPRING = "cubic-bezier(.32,.72,0,1)"; // the iOS sheet curve
 
 type Region = { x: number; y: number; w: number; h: number; r: number };
 const CARD_REGION: Region = { x: CARD.x, y: CARD.y, w: CARD.w, h: CARD.h, r: CARD.r };
+/** The eye the card folds into when it docks (same size as the dock's eye, dock.rs). */
+const DOCK_EYE = 48;
+/** clip-path that shrinks the card to a circle the size of that eye, on the status dot. */
+const DOCK_CLIP = (() => {
+  const t = DOT.cy - DOCK_EYE / 2 - CARD.y;
+  const l = DOT.cx - DOCK_EYE / 2 - CARD.x;
+  return `inset(${t}px ${CARD.w - l - DOCK_EYE}px ${CARD.h - t - DOCK_EYE}px ${l}px round ${DOCK_EYE / 2}px)`;
+})();
 /** Native macOS blur under these rects; the web surfaces above them are translucent. */
 const blur = (regions: Region[], fadeMs: number) => invoke("set_vibrancy", { regions, fadeMs }).catch(() => {});
 
@@ -131,6 +141,13 @@ function contextLabel(s: Snapshot | undefined) {
 
 const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
 const clock = (ms: number) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+const relTime = (epochSec: number) => {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+};
 
 /** How many recent steps stay visible; older ones fold into a "前面 N 步" row. */
 const RECENT_STEPS = 5;
@@ -183,9 +200,25 @@ export default function App() {
   // expands into it, the morph is the entrance.
   const [cardIntro, setCardIntro] = useState(true);
   const [collapsing, setCollapsing] = useState(false); // card → launcher in progress
+  // Docking (see dock.rs): the card folds into the eye, which then lives in the dock
+  // window at the screen edge until it is recalled and the card unfolds again.
+  const [dock, setDock] = useState<"none" | "folding" | "docked" | "unfolding">("none");
+  const [eyeTaken, setEyeTaken] = useState(false);
+  const [restored, setRestored] = useState(false);
+  const [eyeSeq, setEyeSeq] = useState(0);
+  const dockEyeRef = useRef<HTMLDivElement>(null);
+  const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
   const chipRef = useRef<HTMLButtonElement>(null);
+  const noteChipRef = useRef<HTMLDivElement>(null);
+  const eyeSlotRef = useRef<HTMLDivElement>(null);
+  const pillSlotRef = useRef<HTMLDivElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyClosing, setHistoryClosing] = useState(false);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const historyCloseTimer = useRef(0);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -211,6 +244,23 @@ export default function App() {
           inputRef.current?.dispatchEvent(new KeyboardEvent("keydown", { key, metaKey: meta, bubbles: true }));
         })
       : Promise.resolve(() => {});
+    const unDock = listen("panel:dock", () => {
+      setGlass(false);
+      blur([], 100);
+      setDock("folding");
+    });
+    const unTakeover = listen("panel:dock_takeover", () => setEyeTaken(true));
+    const unRestore = listen("panel:restore", () => {
+      setEyeTaken(false);
+      setRestored(true);
+      setEyeSeq((n) => n + 1);
+      setDock("unfolding");
+    });
+    const unExpired = listen("panel:dock_expired", () => {
+      // Keep the hidden panel blank (`leaving = true`) so the next fresh Alt+Space summon
+      // never flashes the previous session's frame before `panel:open` finishes `refresh()`.
+      setLeaving(true);
+    });
     const unHide = listen("panel:hide", () => {
       // Exit animation, then let Rust order the window out. Ending fully transparent
       // means the next show starts from a blank frame instead of flashing old content.
@@ -223,6 +273,15 @@ export default function App() {
       // await would paint the previous session's content for a frame (a visible flash)
       // until the remount below starts the entrance animation from transparent.
       await refresh();
+      foldAnims.current.forEach((a) => a.cancel());
+      foldAnims.current = [];
+      clearTimeout(historyCloseTimer.current);
+      setHistoryOpen(false);
+      setHistoryClosing(false);
+      setHistoryIdx(0);
+      setEyeTaken(false);
+      setRestored(false);
+      setDock("none");
       setLeaving(false);
       setCardIntro(true);
       setCollapsing(false);
@@ -241,6 +300,10 @@ export default function App() {
     return () => {
       un.then((f) => f());
       unHide.then((f) => f());
+      unDock.then((f) => f());
+      unTakeover.then((f) => f());
+      unRestore.then((f) => f());
+      unExpired.then((f) => f());
       unDebug.then((f) => f());
     };
   }, [refresh]);
@@ -343,11 +406,124 @@ export default function App() {
     };
   }, [collapsing]);
 
+  // Panel → dock: the dock window is already shown on top at t=0, blooming/scaling the eye
+  // and gliding to the edge in one continuous motion while the panel dissolves underneath.
+  useLayoutEffect(() => {
+    if (dock !== "folding") return;
+    const anims: Animation[] = [];
+    if (mode === "compact") {
+      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, drawerRef.current]) {
+        if (el) {
+          anims.push(
+            el.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-6px) scale(0.97)" }], {
+              duration: 145,
+              easing: "ease-out",
+              fill: "forwards",
+            }),
+          );
+        }
+      }
+    } else {
+      const inner = cardInnerRef.current;
+      if (inner) anims.push(inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 85, easing: "ease-out", fill: "forwards" }));
+      const card = cardRef.current;
+      if (card)
+        anims.push(
+          card.animate(
+            [
+              { clipPath: FULL_CLIP, opacity: 1 },
+              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.72 },
+              { clipPath: DOCK_CLIP, opacity: 0 },
+            ],
+            { duration: 220, easing: SPRING, fill: "forwards" },
+          ),
+        );
+    }
+    foldAnims.current = anims;
+    let cancelled = false;
+    Promise.all(anims.map((a) => a.finished)).then(() => {
+      if (cancelled) return;
+      setDock("docked");
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [dock, mode]);
+
+  // Recalled: the dock window has arrived at the eye/dot spot; show the panel on top,
+  // hide the dock on the first painted frame, and unfold smoothly with zero pause.
+  useLayoutEffect(() => {
+    if (dock !== "unfolding") return;
+    const anims: Animation[] = [];
+    if (mode === "compact") {
+      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, drawerRef.current]) {
+        if (el) {
+          anims.push(
+            el.animate([{ opacity: 0, transform: "translateY(5px) scale(0.98)" }, { opacity: 1, transform: "none" }], {
+              duration: 240,
+              delay: 20,
+              easing: SPRING,
+              fill: "both",
+            }),
+          );
+        }
+      }
+    } else {
+      const card = cardRef.current;
+      if (card)
+        anims.push(
+          card.animate(
+            [
+              { clipPath: DOCK_CLIP, opacity: 0 },
+              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.08 },
+              { clipPath: FULL_CLIP, opacity: 1 },
+            ],
+            { duration: 420, easing: SPRING, fill: "both" },
+          ),
+        );
+      const inner = cardInnerRef.current;
+      if (inner) anims.push(inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, delay: 110, easing: SPRING, fill: "both" }));
+      const eye = dockEyeRef.current;
+      if (eye)
+        anims.push(
+          eye.animate([{ transform: "none", opacity: 1 }, { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 0 }], {
+            duration: 260,
+            easing: SPRING,
+            fill: "forwards",
+          }),
+        );
+    }
+    anims.forEach((a) => a.pause());
+    let raf2 = 0;
+    const raf = requestAnimationFrame(() => {
+      anims.forEach((a) => a.play());
+      // Hide the dock only after WebView2/WebKit has committed and presented main's painted eye
+      // (a single rAF runs before paint, causing a 1-frame blink on Windows WebView2).
+      raf2 = requestAnimationFrame(() => invoke("dock_hide"));
+    });
+    let cancelled = false;
+    Promise.all(anims.map((a) => a.finished)).then(() => {
+      if (cancelled) return;
+      [...foldAnims.current, ...anims].forEach((a) => a.cancel());
+      foldAnims.current = [];
+      setDock("none");
+      if (mode === "card") {
+        setGlass(true);
+        blur([CARD_REGION], 280);
+      }
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      cancelAnimationFrame(raf2);
+    };
+  }, [dock, mode]);
+
   // Keep the native blur in sync with the visible surfaces.
   useEffect(() => {
-    if (leaving || collapsing || shift) return;
+    if (leaving || collapsing || shift || dock !== "none" || expandPending.current || flying) return;
     if (mode === "card") {
-      if (expandPending.current || flying) return; // the morph's onfinish handles it
       setGlass(true);
       blur([CARD_REGION], 300);
       return;
@@ -361,11 +537,25 @@ export default function App() {
       if (chip && chip.offsetWidth) {
         regions.push({ x: chip.offsetLeft + dx, y: chip.offsetTop, w: chip.offsetWidth, h: chip.offsetHeight, r: chip.offsetHeight / 2 });
       }
-      blur(regions, 380);
+      const drawer = drawerRef.current;
+      if (historyOpen && !historyClosing && drawer && drawer.offsetHeight) {
+        regions.push({ x: PILL.x + dx, y: PILL.y + PILL.h + 8, w: PILL.w, h: drawer.offsetHeight, r: 18 });
+      }
+      blur(regions, historyOpen ? 260 : 320);
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, openSeq, leaving, collapsing, shift, dx, state?.snapshot.app, state?.snapshot.selectedText]);
+  }, [mode, openSeq, leaving, collapsing, shift, dx, dock, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
+
+  // While docked, the dock window shows what the agent is doing.
+  useEffect(() => {
+    if (dock === "none") return;
+    const phase = status === "thinking" ? "running" : live?.error === STOPPED ? "stopped" : status === "error" ? "error" : "done";
+    const lastTool = [...(live?.steps ?? [])].reverse().find((st) => st.kind === "tool");
+    const text =
+      phase === "running" ? (lastTool?.text ?? "agent 启动中") : phase === "done" ? "完成 · 点击查看" : phase === "error" ? "出错 · 点击查看" : "已停止";
+    emit("dock:status", { phase, text });
+  }, [dock, status, live]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -432,7 +622,9 @@ export default function App() {
         const total = `共 ${(ev.totalMs / 1000).toFixed(1)} s`;
         setMetrics(ev.ttftMs == null ? `agent · ${total}` : `首字 ${ev.ttftMs} ms · ${total}`);
       }
-      if (!frame) frame = requestAnimationFrame(flush);
+      // A timer, not requestAnimationFrame: a hidden (docked) window gets no frames,
+      // and the dock still needs the live steps.
+      if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
       await invoke("ask", { question, deep, includeContext, onEvent: channel });
@@ -440,7 +632,7 @@ export default function App() {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
     }
-    cancelAnimationFrame(frame);
+    clearTimeout(frame);
     flush();
     setStatus(failed ? "error" : "done");
     const next = await invoke<PanelState>("panel_state");
@@ -448,21 +640,90 @@ export default function App() {
     setLive((l) => (l?.error ? l : null)); // a failed turn is not in history; keep it visible
   };
 
+  const history = state?.history ?? [];
+
+  const openHistory = async () => {
+    clearTimeout(historyCloseTimer.current);
+    setHistoryClosing(false);
+    setHistoryIdx(0);
+    // Grow window downward first (origin stays fixed), then reveal the drawer smoothly.
+    const d = await invoke<number>("set_compact_height", { height: 468 });
+    setState((s) => (s ? { ...s, dx: d } : s));
+    setHistoryOpen(true);
+  };
+
+  const closeHistory = () => {
+    if (!historyOpen || historyClosing) return;
+    setHistoryClosing(true);
+    clearTimeout(historyCloseTimer.current);
+    historyCloseTimer.current = window.setTimeout(async () => {
+      setHistoryOpen(false);
+      setHistoryClosing(false);
+      const d = await invoke<number>("set_compact_height", { height: 204 });
+      setState((s) => (s ? { ...s, dx: d } : s));
+    }, 185);
+  };
+
+  const pickHistory = async (id: string) => {
+    clearTimeout(historyCloseTimer.current);
+    setHistoryOpen(false);
+    setHistoryClosing(false);
+    const s = await invoke<PanelState>("open_conversation", { id });
+    setState(s);
+    setStatus("done");
+    expandToCard();
+  };
+
+  const deleteHistory = async (id: string) => {
+    const s = await invoke<PanelState>("delete_conversation", { id });
+    setState(s);
+    setHistoryIdx((i) => Math.max(0, Math.min(i, s.history.length - 1)));
+  };
+
+  useEffect(() => {
+    if (!historyOpen || !drawerRef.current) return;
+    const active = drawerRef.current.querySelector<HTMLElement>(".history-item.active");
+    active?.scrollIntoView({ block: "nearest" });
+  }, [historyOpen, historyIdx]);
+
   const onKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      if (mode === "compact" && historyOpen && !historyClosing && history.length > 0) {
+        const chosen = history[Math.min(historyIdx, history.length - 1)];
+        if (chosen) return pickHistory(chosen.id);
+      }
       send(e.metaKey || e.ctrlKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
-      if (status === "thinking") invoke("stop");
+      if (mode === "compact" && historyOpen) {
+        closeHistory();
+        return;
+      }
+      // A running agent keeps working: Esc parks the card at the screen edge (docks);
+      // a streaming quick answer just stops.
+      if (status === "thinking" && live?.workspace === undefined) invoke("stop");
       else invoke("hide_panel");
-    } else if (e.key === "ArrowUp" && !input && mode === "compact" && state?.canResume) {
+    } else if (e.key === "ArrowDown" && !input && mode === "compact") {
       e.preventDefault();
-      const s = await invoke<PanelState>("resume_previous");
-      setState(s);
-      setStatus("done");
-      expandToCard();
+      if (!historyOpen || historyClosing) {
+        openHistory();
+      } else if (history.length > 0) {
+        setHistoryIdx((i) => (i + 1) % history.length);
+      }
+    } else if (e.key === "ArrowUp" && !input && mode === "compact") {
+      if (historyOpen && !historyClosing) {
+        e.preventDefault();
+        if (historyIdx <= 0 || history.length === 0) closeHistory();
+        else setHistoryIdx((i) => i - 1);
+      } else if (state?.canResume) {
+        e.preventDefault();
+        const s = await invoke<PanelState>("resume_previous");
+        setState(s);
+        setStatus("done");
+        expandToCard();
+      }
     } else if (e.key === "n" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       newConversation();
@@ -513,10 +774,13 @@ export default function App() {
             : canAskSelection
               ? "问点什么… 回车直接解释选中内容"
               : state?.canResume
-                ? "问点什么… ↑ 继续上次"
+                ? "问点什么… ↑ 上次 · ↓ 历史"
                 : "问点什么…"
         }
-        onChange={(e) => setInput(e.target.value)}
+        onChange={(e) => {
+          setInput(e.target.value);
+          if (e.target.value && historyOpen) closeHistory();
+        }}
         onKeyDown={onKeyDown}
         spellCheck={false}
       />
@@ -539,12 +803,12 @@ export default function App() {
   if (mode === "compact") {
     return (
       <div
-        className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""}`}
+        className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
         key={`c${openSeq}`}
         style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
-        <div className="eye-slot" style={{ left: EYE.x, top: EYE.y }} onMouseDown={startDrag} title="拖动以移动">
-          <FairyEye size={EYE.size} />
+        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, opacity: eyeTaken ? 0 : undefined }} onMouseDown={startDrag} title="拖动以移动">
+          <FairyEye key={eyeSeq} size={EYE.size} />
         </div>
         {label && (
           <button
@@ -557,17 +821,67 @@ export default function App() {
             {label}
           </button>
         )}
-        {state?.snapshot.note && !label && <div className="chip warn">{state.snapshot.note}</div>}
-        <div className="pill-slot" style={{ left: PILL.x, top: PILL.y, width: PILL.w, height: PILL.h }}>
+        {state?.snapshot.note && !label && <div className="chip warn" ref={noteChipRef}>{state.snapshot.note}</div>}
+        <div className="pill-slot" ref={pillSlotRef} style={{ left: PILL.x, top: PILL.y, width: PILL.w, height: PILL.h }}>
           {composer}
         </div>
+        {historyOpen && (
+          <div
+            ref={drawerRef}
+            className={`history-drawer ${historyClosing ? "closing" : ""}`}
+            style={{ left: PILL.x, top: PILL.y + PILL.h + 8, width: PILL.w }}
+          >
+            {history.length === 0 ? (
+              <div className="history-empty">暂无过往对话</div>
+            ) : (
+              <ul className="history-list">
+                {history.map((h, i) => (
+                  <li
+                    key={h.id}
+                    className={`history-item ${i === historyIdx ? "active" : ""}`}
+                    style={{ "--i": Math.min(i, 6) } as React.CSSProperties}
+                    onMouseEnter={() => setHistoryIdx(i)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pickHistory(h.id);
+                    }}
+                  >
+                    <div className="history-main">
+                      <div className="history-title">{h.title}</div>
+                      <div className="history-meta">
+                        {h.isAgent && <span className="history-badge">agent</span>}
+                        {h.app && <span>{h.app}</span>}
+                        <span>{h.turnCount} 轮</span>
+                        <span className="history-time">{relTime(h.updatedAt)}</span>
+                      </div>
+                    </div>
+                    <button
+                      className="history-del"
+                      title="删除对话"
+                      aria-label="删除对话"
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        deleteHistory(h.id);
+                      }}
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                      </svg>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div
-      className={`stage card-stage ${cardIntro ? "intro" : ""} ${glass ? "" : "morph"} ${leaving ? "leaving" : ""}`}
+      className={`stage card-stage ${cardIntro ? "intro" : ""} ${glass ? "" : "morph"} ${leaving ? "leaving" : ""} ${dock !== "none" ? "docking" : ""}`}
       key={`k${openSeq}`}
     >
       <div
@@ -642,13 +956,19 @@ export default function App() {
           <footer className="card-foot">
             {composer}
             <div className="hint">
-              <span>↩ 发送 · ⌘↩ 深度 · esc {status === "thinking" ? "停止" : "收起"}</span>
+              <span>↩ 发送 · ⌘↩ 深度 · esc {status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</span>
               <span>{metrics}</span>
             </div>
           </footer>
         </div>
-        {!flying && !collapsing && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
+        {!flying && !collapsing && dock === "none" && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
       </div>
+      {dock === "unfolding" && (
+        <div className="dock-eye-fold" ref={dockEyeRef} style={{ left: DOT.cx - DOCK_EYE / 2, top: DOT.cy - DOCK_EYE / 2 }}>
+          {/* Re-created when the panel comes back, to re-lock the eye's animation phase. */}
+          <FairyEye key="back" size={DOCK_EYE} state="idle" />
+        </div>
+      )}
       {(flying || collapsing) && (
         <div className="flyer" ref={flyerRef} style={{ left: EYE.x + dx, top: EYE.y }}>
           <FairyEye size={EYE.size} state={status === "thinking" ? "thinking" : "idle"} />

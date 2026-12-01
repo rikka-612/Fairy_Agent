@@ -103,6 +103,7 @@ button {
 .fairy .fairy-lids {
   transform-origin: 80px 80px;
   animation: fairy-lids 15s linear infinite;
+  animation-delay: var(--fairy-lids-phase, 0s);
 }
 .fairy .fairy-eye {
   transform: scale(0.9);
@@ -115,16 +116,18 @@ button {
   transform-box: view-box;
   transform-origin: 80px 80px;
   animation: 0.72s cubic-bezier(0.72, 0, 0.28, 1) infinite alternate;
+  animation-delay: var(--fairy-pulse-phase, 0s);
 }
 .fairy .fairy-sclera { animation-name: fairy-pulse-outer; }
-.fairy .fairy-l3 { animation-name: fairy-pulse-3; animation-delay: -0.045s; }
-.fairy .fairy-l2 { animation-name: fairy-pulse-2; animation-delay: -0.09s; }
-.fairy .fairy-l1 { animation-name: fairy-pulse-1; animation-delay: -0.18s; }
+.fairy .fairy-l3 { animation-name: fairy-pulse-3; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.045s); }
+.fairy .fairy-l2 { animation-name: fairy-pulse-2; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.09s); }
+.fairy .fairy-l1 { animation-name: fairy-pulse-1; animation-delay: calc(var(--fairy-pulse-phase, 0s) - 0.18s); }
 .fairy[data-state="thinking"] .fairy-eye { clip-path: url(#fairy-thinking-clip); }
 .fairy .fairy-thinking-lid {
   transform-box: view-box;
   transform-origin: 80px 60px;
   animation: fairy-thinking 0.72s cubic-bezier(0.72, 0, 0.28, 1) infinite alternate;
+  animation-delay: var(--fairy-pulse-phase, 0s);
 }
 @keyframes fairy-lids { to { transform: rotate(360deg); } }
 @keyframes fairy-pulse-outer { from { transform: scale(0.985); } to { transform: scale(0.91); } }
@@ -185,6 +188,9 @@ button {
 .stage.quiet .eye-slot,
 .stage.quiet .pill-slot { animation: none; }
 .stage.quiet .chip { animation: rise-in 0.45s var(--spring) 0.05s both; }
+.stage.restored .eye-slot,
+.stage.restored .pill-slot,
+.stage.restored .chip { animation: none; }
 
 .stage.leaving {
   animation: leave 0.16s cubic-bezier(0.4, 0, 1, 1) forwards !important;
@@ -530,3 +536,211 @@ button {
 .md th { font-weight: 600; color: var(--fg-2); font-size: 12px; }
 .md tr:last-child td { border-bottom: none; }
 .md td code, .md th code { white-space: nowrap; word-break: normal; }
+
+/* ---------- dock: the eye parked at the screen edge ---------- */
+.dock { position: fixed; inset: 0; }
+.dock-eye {
+  position: absolute;
+  cursor: grab;
+  touch-action: none;
+  transition: opacity 0.2s ease-out, transform 0.2s var(--spring);
+}
+.dock-eye.dragging { cursor: grabbing; transition: none; }
+.dock.fading .dock-eye {
+  opacity: 0;
+  transform: scale(0.84);
+  transition: opacity 0.34s ease-out, transform 0.34s var(--spring);
+  pointer-events: none;
+}
+.dock-pill {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  max-width: 214px;
+  padding: 0 13px 0 11px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.1), 0 4px 12px -6px rgba(15, 20, 60, 0.35);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  /* Tucked behind the eye until the dock lands, then slides out to the left. */
+  opacity: 0;
+  transform: translateX(18px) scale(0.92);
+  transform-origin: right center;
+  transition: opacity 0.16s ease-out, transform 0.16s ease-out;
+  pointer-events: none;
+}
+.dock-pill.shown {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition: opacity 0.28s var(--spring), transform 0.42s var(--spring);
+}
+.dock-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock-mark { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.dock-pill.running .dock-mark { animation: dot-breathe 1.2s ease-in-out infinite; }
+.dock-pill.done .dock-mark { background: #34c759; }
+.dock-pill.error .dock-mark { background: var(--err); }
+.dock-pill.stopped .dock-mark { background: var(--fg-3); }
+@media (prefers-color-scheme: dark) {
+  .dock-pill { background: #2c2c2e; box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 4px 12px -6px rgba(0, 0, 0, 0.6); }
+}
+.dock-eye-fold { position: absolute; pointer-events: none; }
+/* Docking: the card turns opaque at once (no fade while the blur under it goes),
+   and compact launcher stops its entrance CSS animations so WAAPI owns the fold/unfold. */
+.card-stage.docking .card { transition: none; }
+.compact.docking .eye-slot,
+.compact.docking .pill-slot,
+.compact.docking .chip,
+.compact.docking .history-drawer { animation: none; }
+
+/* ---------- compact ↓ history drawer ---------- */
+.history-drawer {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 18px;
+  padding: 6px;
+  background: var(--glass-strong);
+  box-shadow: var(--edge), var(--shadow);
+  transform-origin: top center;
+  animation: drawer-in 0.34s var(--spring) both;
+  overflow: hidden;
+}
+.history-drawer.closing {
+  animation: drawer-out 0.18s cubic-bezier(0.4, 0, 1, 1) forwards;
+  pointer-events: none;
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 244px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 11px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.14s ease-out, transform 0.14s var(--spring);
+  animation: drawer-item-in 0.28s var(--spring) both;
+  animation-delay: calc(var(--i, 0) * 24ms + 30ms);
+}
+.history-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.history-del {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: var(--fg-3);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.14s ease-out, background 0.14s ease-out, color 0.14s ease-out, transform 0.14s var(--spring);
+}
+.history-item.active .history-del,
+.history-item:hover .history-del {
+  opacity: 0.72;
+}
+.history-del:hover {
+  opacity: 1 !important;
+  background: rgba(215, 0, 21, 0.1);
+  color: var(--err);
+}
+.history-del:active {
+  transform: scale(0.88);
+}
+.history-item.active {
+  background: var(--fill);
+}
+.history-item:active {
+  transform: scale(0.99);
+}
+.history-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.history-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+.history-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 6px 2px;
+  box-sizing: border-box;
+  line-height: 1;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+.history-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.history-empty {
+  padding: 14px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--fg-3);
+}
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.97);
+    clip-path: inset(0 0 80% 0 round 18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    clip-path: inset(0 0 0% 0 round 18px);
+  }
+}
+@keyframes drawer-out {
+  from {
+    opacity: 1;
+    transform: none;
+    clip-path: inset(0 0 0% 0 round 18px);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.97);
+    clip-path: inset(0 0 65% 0 round 18px);
+  }
+}
+@keyframes drawer-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
