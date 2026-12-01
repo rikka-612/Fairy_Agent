@@ -167,12 +167,16 @@ fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f6
     let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
-/// Default spot: top-right of the monitor under the cursor, below the menu bar.
+/// Distance (points) between the default panel spot and the screen's right edge.
+const DEFAULT_RIGHT_MARGIN: f64 = 140.0;
+
+/// Default spot (until the user drags the panel somewhere): upper right of the
+/// monitor under the cursor, a bit in from the edge, below the menu bar.
 fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     let cursor = app.cursor_position().ok()?;
     let m = app.monitor_from_point(cursor.x, cursor.y).ok()??;
     let (p, s, k) = (m.position(), m.size(), m.scale_factor());
-    let right = p.x + s.width as i32 - (20.0 * k) as i32;
+    let right = p.x + s.width as i32 - (DEFAULT_RIGHT_MARGIN * k) as i32;
     let top = p.y + (44.0 * k) as i32;
     if ANCHOR_RIGHT {
         Some((right, top))
@@ -497,7 +501,10 @@ pub fn run() {
                     if win2.is_visible().unwrap_or(false) {
                         if let Ok(size) = win2.outer_size() {
                             let st = handle.state::<App>();
-                            st.inner.lock().unwrap().anchor = Some(anchor_of(p.x, p.y, size.width as i32));
+                            let anchor = anchor_of(p.x, p.y, size.width as i32);
+                            st.inner.lock().unwrap().anchor = Some(anchor);
+                            // Persist right away: a restart before the next hide must not lose the drag.
+                            save_anchor(&st.anchor_file, anchor);
                         }
                     }
                 }
