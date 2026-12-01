@@ -106,8 +106,8 @@ impl PanelMode {
     /// Logical window size.
     fn size(self) -> (f64, f64) {
         match self {
-            PanelMode::Compact => (460.0, 196.0),
-            PanelMode::Card => (560.0, 520.0),
+            PanelMode::Compact => (460.0, 204.0),
+            PanelMode::Card => (560.0, 540.0),
         }
     }
 }
@@ -237,7 +237,7 @@ fn on_hotkey(app: &AppHandle) {
     let (snap, prev) = context::capture();
     log!("captured: app={:?} title={:?} selection={} chars note={:?}",
         snap.app, snap.window_title, snap.selected_text.chars().count(), snap.note);
-    {
+    let agent_conversation = {
         let mut g = state.inner.lock().unwrap();
         let window = Duration::from_secs(state.cfg.resume_minutes * 60);
         let continues = g.current.as_ref().is_some_and(|c| c.continues(&snap, window));
@@ -259,8 +259,16 @@ fn on_hotkey(app: &AppHandle) {
         g.snapshot = snap;
         g.prev_focus = prev;
         g.shown_at = Some(std::time::Instant::now());
-    }
+        continues && g.current.as_ref().is_some_and(|c| c.agent.is_some())
+    };
     state.llm.prewarm(&state.cfg);
+    if agent_conversation {
+        let h = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st = h.state::<App>();
+            st.dsh.prewarm(&st.cfg).await;
+        });
+    }
     show_window(app, &win);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
@@ -454,7 +462,7 @@ fn new_conversation(state: State<App>) -> PanelState {
 #[tauri::command]
 async fn stop(state: State<'_, App>) -> Result<(), String> {
     state.llm.cancel();
-    state.dsh.stop().await;
+    state.dsh.stop(&state.cfg).await;
     Ok(())
 }
 

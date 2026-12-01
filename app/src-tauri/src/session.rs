@@ -20,8 +20,24 @@ pub struct Turn {
     pub model: String,
     /// The context attached to this turn, if any (None when unchanged from the previous turn).
     pub context: Option<Snapshot>,
-    /// Agent turns: what the agent did, one line per step.
-    pub steps: Vec<String>,
+    /// Agent turns: what the agent did, one entry per step.
+    pub steps: Vec<Step>,
+}
+
+/// One agent step: a tool call (with its outcome once known) or a line of narration.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    /// The tool call id, or a generated id for narration.
+    pub id: String,
+    /// "tool" or "note".
+    pub kind: &'static str,
+    pub text: String,
+    /// Tool calls: whether the result was a success (None while running / for notes).
+    pub ok: Option<bool>,
+    /// Milliseconds from the start of the turn to this step, and how long it took.
+    pub at_ms: u64,
+    pub dur_ms: Option<u64>,
 }
 
 /// The dsh session a conversation was handed to. Once set, every follow-up in the

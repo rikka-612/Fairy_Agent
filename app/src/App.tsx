@@ -17,7 +17,9 @@ const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
 
 type Mode = "compact" | "card";
 type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
-type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: string[] };
+/** One agent step: a tool call (ok/durMs once finished) or a line of narration. */
+type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
+type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: Step[] };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -35,7 +37,8 @@ type StreamEvent =
   | { kind: "reasoning"; text: string }
   | { kind: "delta"; text: string }
   | { kind: "delegate"; task: string; workspace: string }
-  | { kind: "step"; text: string }
+  | { kind: "step"; step: Step }
+  | { kind: "stepDone"; id: string; ok: boolean; durMs: number }
   | { kind: "done"; content: string; ttftMs: number | null; totalMs: number }
   | { kind: "error"; message: string };
 type Live = {
@@ -45,8 +48,13 @@ type Live = {
   error?: string;
   /** Set once the request was handed to the agent: the folder it works in. */
   workspace?: string;
-  steps: string[];
+  steps: Step[];
+  /** When the agent took over (ms epoch), for the elapsed-time readout. */
+  agentSince?: number;
 };
+
+/** The error text Rust sends when the user stopped the agent (shown as neutral, not red). */
+const STOPPED = "agent 已停止";
 type Status = "idle" | "thinking" | "done" | "error";
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
@@ -101,6 +109,17 @@ function Markdown({ text }: { text: string }) {
 /** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */
 const folderName = (p: string) => (p ? `${p.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}/` : "");
 
+/** Elapsed time since the agent took over, ticking while it runs. */
+function AgentClock({ since, running }: { since: number; running: boolean }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [running]);
+  return <span className="agent-clock">{clock(Math.max(0, now - since))}</span>;
+}
+
 function contextLabel(s: Snapshot | undefined) {
   if (!s || !(s.app || s.selectedText)) return null;
   const n = s.selectedText.length;
@@ -110,16 +129,34 @@ function contextLabel(s: Snapshot | undefined) {
   return parts.join(" · ");
 }
 
-/** What the agent did: one line per step; the newest one shimmers while it runs. */
-function Steps({ steps, running }: { steps: string[]; running: boolean }) {
+const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
+const clock = (ms: number) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+
+/** How many recent steps stay visible; older ones fold into a "前面 N 步" row. */
+const RECENT_STEPS = 5;
+
+/** The agent's timeline: tool calls with a state mark and duration, narration in between. */
+function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
+  const [showAll, setShowAll] = useState(false);
   if (!steps.length) return null;
+  const hidden = showAll ? 0 : Math.max(0, steps.length - RECENT_STEPS);
   return (
     <ol className="steps">
-      {steps.map((s, i) => (
-        <li key={i} className={running && i === steps.length - 1 ? "current" : ""}>
-          {s}
+      {hidden > 0 && (
+        <li className="more" onClick={() => setShowAll(true)}>
+          前面还有 {hidden} 步
         </li>
-      ))}
+      )}
+      {steps.slice(hidden).map((st) => {
+        const state = st.kind === "note" ? "note" : st.ok === null ? (running ? "running" : "unknown") : st.ok ? "ok" : "failed";
+        return (
+          <li key={st.id} className={state}>
+            <span className="mark" />
+            <span className="text">{st.text}</span>
+            {st.durMs !== null && st.durMs >= 300 && <span className="dur">{secs(st.durMs)}</span>}
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -366,13 +403,14 @@ export default function App() {
 
     let answer = "";
     let reasoning = "";
-    let steps: string[] = [];
+    let steps: Step[] = [];
     let workspace: string | undefined;
+    let agentSince: number | undefined;
     let frame = 0;
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace } : l));
+      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
@@ -382,10 +420,13 @@ export default function App() {
         answer = "";
         reasoning = "";
         workspace = ev.workspace;
-      } else if (ev.kind === "step") steps = [...steps, ev.text];
+        agentSince = Date.now();
+      } else if (ev.kind === "step") steps = [...steps, ev.step];
+      else if (ev.kind === "stepDone")
+        steps = steps.map((st) => (st.id === ev.id ? { ...st, ok: ev.ok, durMs: ev.durMs } : st));
       else if (ev.kind === "reasoning") reasoning += ev.text;
       else if (ev.kind === "error") {
-        failed = true;
+        failed = ev.message !== STOPPED; // stopping is the user's choice, not a failure
         setLive((l) => (l ? { ...l, error: ev.message } : l));
       } else if (ev.kind === "done") {
         const total = `共 ${(ev.totalMs / 1000).toFixed(1)} s`;
@@ -479,11 +520,19 @@ export default function App() {
         onKeyDown={onKeyDown}
         spellCheck={false}
       />
-      <button className={`send ${input.trim() || canAskSelection ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
-        <svg viewBox="0 0 16 16" width="14" height="14">
-          <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </button>
+      {status === "thinking" ? (
+        <button className="send stop" onClick={() => invoke("stop")} aria-label="停止" title="停止（esc）">
+          <svg viewBox="0 0 16 16" width="12" height="12">
+            <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
+          </svg>
+        </button>
+      ) : (
+        <button className={`send ${input.trim() || canAskSelection ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
+          <svg viewBox="0 0 16 16" width="14" height="14">
+            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      )}
     </div>
   );
 
@@ -546,7 +595,7 @@ export default function App() {
                 <div className="bubble">{t.question}</div>
                 {t.steps.length > 0 && (
                   <details className="steps-done">
-                    <summary>agent 执行了 {t.steps.length} 步</summary>
+                    <summary>agent 执行了 {t.steps.filter((x) => x.kind === "tool").length} 步</summary>
                     <Steps steps={t.steps} running={false} />
                   </details>
                 )}
@@ -564,6 +613,7 @@ export default function App() {
                   <div className="agent-line">
                     <span className="agent-tag">agent</span>
                     <span title={live.workspace}>{folderName(live.workspace)}</span>
+                    {live.agentSince !== undefined && <AgentClock since={live.agentSince} running={status === "thinking"} />}
                   </div>
                 )}
                 <Steps steps={live.steps} running={!live.answer && !live.error} />
@@ -584,7 +634,7 @@ export default function App() {
                     </div>
                   )
                 )}
-                {live.error && <div className="error">{live.error}</div>}
+                {live.error && <div className={live.error === STOPPED ? "stopped" : "error"}>{live.error === STOPPED ? "已停止" : live.error}</div>}
               </section>
             )}
           </div>

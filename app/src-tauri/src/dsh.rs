@@ -12,6 +12,7 @@
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
+use crate::session::Step;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -55,14 +56,29 @@ impl Dsh {
         &self.fallback_workspace
     }
 
-    /// Stop a running turn by killing the runtime; the next prompt starts a new one.
-    pub async fn stop(&self) {
+    /// Stop a running turn. The runtime has no cancel call, so this kills the process
+    /// and starts a fresh one right away (sessions are persisted and resume on the next
+    /// prompt), so the next message does not wait for a cold start.
+    pub async fn stop(&self, cfg: &Config) {
         if !self.busy.load(Ordering::SeqCst) {
             return;
         }
         if let Some(mut p) = self.proc.lock().await.take() {
             let _ = p.child.kill();
             crate::log!("dsh: stopped");
+        }
+        self.prewarm(cfg).await;
+    }
+
+    /// Start the runtime now if it is not running (e.g. the panel reopened on an agent
+    /// conversation), so the next prompt skips the 2–4 s startup.
+    pub async fn prewarm(&self, cfg: &Config) {
+        let mut guard = self.proc.lock().await;
+        if guard.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
+            match self.spawn(cfg).await {
+                Ok(p) => *guard = Some(p),
+                Err(e) => crate::log!("dsh: prewarm failed: {e}"),
+            }
         }
     }
 
@@ -75,7 +91,7 @@ impl Dsh {
         workspace: &Path,
         text: String,
         channel: &Channel<StreamEvent>,
-    ) -> Result<(String, Vec<String>), String> {
+    ) -> Result<(String, Vec<Step>), String> {
         self.busy.store(true, Ordering::SeqCst);
         let result = self.turn(cfg, session, workspace, text, channel).await;
         self.busy.store(false, Ordering::SeqCst);
@@ -89,7 +105,7 @@ impl Dsh {
         workspace: &Path,
         text: String,
         channel: &Channel<StreamEvent>,
-    ) -> Result<(String, Vec<String>), String> {
+    ) -> Result<(String, Vec<Step>), String> {
         let mut events = {
             let mut guard = self.proc.lock().await;
             if guard.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
@@ -114,7 +130,8 @@ impl Dsh {
         };
 
         let started = std::time::Instant::now();
-        let mut steps = Vec::new();
+        let mut steps: Vec<Step> = Vec::new();
+        let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
         let mut answer = String::new();
         let mut running = false;
         while let Some(msg) = events.recv().await {
@@ -133,9 +150,27 @@ impl Dsh {
             let data = &ev["data"];
             match ev["type"].as_str().unwrap_or_default() {
                 "tool/call" => {
-                    let step = describe_tool(data["name"].as_str().unwrap_or("tool"), &data["arguments"]);
-                    let _ = channel.send(StreamEvent::Step { text: step.clone() });
+                    let step = Step {
+                        id: data["callId"].as_str().unwrap_or_default().to_string(),
+                        kind: "tool",
+                        text: describe_tool(data["name"].as_str().unwrap_or("tool"), &data["arguments"], workspace),
+                        ok: None,
+                        at_ms: ms(started),
+                        dur_ms: None,
+                    };
+                    let _ = channel.send(StreamEvent::Step { step: step.clone() });
                     steps.push(step);
+                }
+                "tool/result" => {
+                    let id = data["message"]["toolCallId"].as_str().unwrap_or_default();
+                    let text = data["message"]["content"][0]["text"].as_str().unwrap_or_default();
+                    let ok = !text.trim_start().starts_with("Error");
+                    if let Some(step) = steps.iter_mut().find(|s| s.id == id) {
+                        let dur = ms(started).saturating_sub(step.at_ms);
+                        step.ok = Some(ok);
+                        step.dur_ms = Some(dur);
+                        let _ = channel.send(StreamEvent::StepDone { id: id.to_string(), ok, dur_ms: dur });
+                    }
                 }
                 "assistant/message" => {
                     let content = data["message"]["content"].as_array().cloned().unwrap_or_default();
@@ -151,7 +186,16 @@ impl Dsh {
                     }
                     if calls_tools {
                         // Narration between steps ("I'll read the file.").
-                        let _ = channel.send(StreamEvent::Step { text: text.trim().to_string() });
+                        let step = Step {
+                            id: format!("note-{}", steps.len()),
+                            kind: "note",
+                            text: text.trim().to_string(),
+                            ok: None,
+                            at_ms: ms(started),
+                            dur_ms: None,
+                        };
+                        let _ = channel.send(StreamEvent::Step { step: step.clone() });
+                        steps.push(step);
                     } else {
                         if !answer.is_empty() {
                             answer.push_str("\n\n");
@@ -301,7 +345,7 @@ fn route(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildS
 }
 
 /// One-line, human-readable summary of a tool call ("读取 src/main.rs").
-fn describe_tool(name: &str, arguments: &Value) -> String {
+fn describe_tool(name: &str, arguments: &Value, workspace: &Path) -> String {
     let args: Value = match arguments {
         Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
         v => v.clone(),
@@ -319,6 +363,25 @@ fn describe_tool(name: &str, arguments: &Value) -> String {
         "web_fetch" | "webfetch" | "fetch" => "打开网页",
         other => other,
     };
-    let detail: String = detail.lines().next().unwrap_or_default().chars().take(80).collect();
+    let detail = short_path(detail.lines().next().unwrap_or_default(), workspace);
+    let detail: String = detail.chars().take(80).collect();
     if detail.is_empty() { label.to_string() } else { format!("{label} {detail}") }
+}
+
+/// Paths read better short: relative to the workspace, else the last three components.
+fn short_path(text: &str, workspace: &Path) -> String {
+    let p = Path::new(text);
+    if !p.is_absolute() {
+        return text.to_string();
+    }
+    if let Ok(rel) = p.strip_prefix(workspace) {
+        let rel = rel.to_string_lossy();
+        return if rel.is_empty() { ".".into() } else { rel.into_owned() };
+    }
+    let parts: Vec<_> = p.components().collect();
+    if parts.len() <= 4 {
+        return text.to_string();
+    }
+    let tail: PathBuf = parts[parts.len() - 3..].iter().collect();
+    format!("…/{}", tail.to_string_lossy())
 }

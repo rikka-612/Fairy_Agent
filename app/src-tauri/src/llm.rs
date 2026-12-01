@@ -15,8 +15,10 @@ pub enum StreamEvent {
     Delta { text: String },
     /// The request was handed to the agent (dsh) to work on in `workspace`.
     Delegate { task: String, workspace: String },
-    /// One agent step: a tool call summary or a line of narration.
-    Step { text: String },
+    /// One agent step started: a tool call summary or a line of narration.
+    Step { step: crate::session::Step },
+    /// A tool call finished.
+    StepDone { id: String, ok: bool, dur_ms: u64 },
     Done { content: String, ttft_ms: Option<u64>, total_ms: u64 },
     Error { message: String },
 }

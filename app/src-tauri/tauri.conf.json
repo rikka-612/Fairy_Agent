@@ -15,7 +15,7 @@
         "label": "main",
         "title": "RikkaAgent",
         "width": 460,
-        "height": 196,
+        "height": 204,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
