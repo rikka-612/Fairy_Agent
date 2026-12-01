@@ -112,17 +112,3 @@ pub fn restore_focus(prev: PrevFocus) {
         app.activateWithOptions(NSApplicationActivationOptions::empty());
     }
 }
-
-/// Let the panel float over full-screen apps and follow the user across Spaces.
-pub fn configure_panel(ns_window: *mut c_void) {
-    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
-    if ns_window.is_null() {
-        return;
-    }
-    let win: &NSWindow = unsafe { &*(ns_window as *const NSWindow) };
-    win.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Transient,
-    );
-}

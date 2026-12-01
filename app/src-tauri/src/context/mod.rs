@@ -6,8 +6,6 @@ use serde::Serialize;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(target_os = "macos")]
-pub use macos::configure_panel;
 
 #[cfg(windows)]
 mod win;

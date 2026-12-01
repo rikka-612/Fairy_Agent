@@ -3,6 +3,8 @@ mod log;
 mod config;
 mod context;
 mod llm;
+#[cfg(target_os = "macos")]
+mod panel_macos;
 mod session;
 
 use config::Config;
@@ -95,11 +97,52 @@ fn on_hotkey(app: &AppHandle) {
     }
     state.llm.prewarm(&state.cfg);
     place_near_cursor(app, &win);
-    let shown = win.show();
-    let focused = win.set_focus();
-    log!("panel show={shown:?} focus={focused:?} visible={:?} pos={:?} size={:?}",
-        win.is_visible(), win.outer_position(), win.outer_size());
+    show_window(app, &win);
+    log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
+}
+
+/// Run on the AppKit main thread (immediately if we are already on it).
+#[cfg(target_os = "macos")]
+fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+    if objc2::MainThreadMarker::new().is_some() {
+        f();
+    } else {
+        let _ = app.run_on_main_thread(f);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ns_window_addr(win: &WebviewWindow) -> usize {
+    win.ns_window().map(|p| p as usize).unwrap_or(0)
+}
+
+/// macOS: order the non-activating panel front as key window. Elsewhere: show and focus.
+fn show_window(app: &AppHandle, win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let addr = ns_window_addr(win);
+        on_main(app, move || panel_macos::show(addr as *mut std::ffi::c_void));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn hide_window(app: &AppHandle, win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let addr = ns_window_addr(win);
+        on_main(app, move || panel_macos::hide(addr as *mut std::ffi::c_void));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let _ = win.hide();
+    }
 }
 
 /// Horizontally centered on the cursor's monitor, in its upper third.
@@ -116,8 +159,9 @@ fn place_near_cursor(app: &AppHandle, win: &WebviewWindow) {
 fn hide(app: &AppHandle, restore: bool) {
     let state = app.state::<App>();
     state.llm.cancel();
-    let _ = panel(app).hide();
-    if restore {
+    hide_window(app, &panel(app));
+    // On macOS the panel never activates our app, so the user's app kept focus all along.
+    if restore && !cfg!(target_os = "macos") {
         let prev = state.inner.lock().unwrap().prev_focus;
         context::restore_focus(prev);
     }
@@ -240,7 +284,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let win = panel(app.handle());
             #[cfg(target_os = "macos")]
-            context::configure_panel(win.ns_window().unwrap_or(std::ptr::null_mut()));
+            panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
             win.on_window_event(move |e| {
                 if let WindowEvent::Focused(focused) = e {
                     let (pinned, since_show) = {
