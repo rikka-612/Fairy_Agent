@@ -105,9 +105,19 @@ impl PanelMode {
 
 /// Resize while keeping the top-left corner fixed, so the eye's position in the
 /// small window lines up with the card's coordinates during the fly-in animation.
+/// macOS anchors the panel at its top-right corner (it grows down-left, toward
+/// where the eye flies). Windows anchors top-left: the resize is one atomic
+/// SetWindowPos and the content never has to move with it.
+const ANCHOR_RIGHT: bool = cfg!(target_os = "macos");
+
+/// The anchor point for a window at `(x, y)` that is `w` physical pixels wide.
+fn anchor_of(x: i32, y: i32, w: i32) -> (i32, i32) {
+    if ANCHOR_RIGHT { (x + w, y) } else { (x, y) }
+}
+
 fn apply_mode(win: &WebviewWindow, mode: PanelMode) {
     let anchor = match (win.outer_position(), win.outer_size()) {
-        (Ok(p), Ok(s)) => (p.x + s.width as i32, p.y),
+        (Ok(p), Ok(s)) => anchor_of(p.x, p.y, s.width as i32),
         _ => return,
     };
     place_anchored(win, mode, anchor);
@@ -115,9 +125,10 @@ fn apply_mode(win: &WebviewWindow, mode: PanelMode) {
 
 /// Size the window for `mode` and put its top-right corner at `anchor`,
 /// pulled back inside the monitor if the bigger card would spill over an edge.
-fn place_anchored(win: &WebviewWindow, mode: PanelMode, (right, top): (i32, i32)) {
+fn place_anchored(win: &WebviewWindow, mode: PanelMode, (ax, top): (i32, i32)) {
     let (w, h) = mode.size();
-    let _ = win.set_size(LogicalSize::new(w, h));
+    // A point just inside the window on the anchored side, to find its monitor.
+    let right = if ANCHOR_RIGHT { ax } else { ax + 1 };
     let monitor = win
         .available_monitors()
         .ok()
@@ -130,12 +141,29 @@ fn place_anchored(win: &WebviewWindow, mode: PanelMode, (right, top): (i32, i32)
         .or_else(|| win.primary_monitor().ok().flatten());
     let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
     let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
-    let (mut x, mut y) = (right - pw, top);
+    let (mut x, mut y) = (if ANCHOR_RIGHT { ax - pw } else { ax }, top);
     if let Some(m) = monitor {
         let (p, s) = (m.position(), m.size());
         x = x.clamp(p.x, (p.x + s.width as i32 - pw).max(p.x));
         y = y.clamp(p.y, (p.y + s.height as i32 - ph).max(p.y));
     }
+    set_frame(win, x, y, pw, ph, (w, h));
+}
+
+/// Move + resize. Windows does both in one SetWindowPos (no intermediate frame);
+/// macOS keeps Tauri's calls (the NSPanel's top-right content stays put).
+fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f64, f64)) {
+    #[cfg(windows)]
+    if let Ok(h) = win.hwnd() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+        let ok = unsafe { SetWindowPos(HWND(h.0 as *mut _), None, x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE) };
+        if ok.is_ok() {
+            return;
+        }
+    }
+    let _ = (pw, ph);
+    let _ = win.set_size(LogicalSize::new(logical.0, logical.1));
     let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
@@ -144,7 +172,14 @@ fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     let cursor = app.cursor_position().ok()?;
     let m = app.monitor_from_point(cursor.x, cursor.y).ok()??;
     let (p, s, k) = (m.position(), m.size(), m.scale_factor());
-    Some((p.x + s.width as i32 - (20.0 * k) as i32, p.y + (44.0 * k) as i32))
+    let right = p.x + s.width as i32 - (20.0 * k) as i32;
+    let top = p.y + (44.0 * k) as i32;
+    if ANCHOR_RIGHT {
+        Some((right, top))
+    } else {
+        // Left anchor: leave room for the full card so expanding never hits the edge.
+        Some((right - (PanelMode::Card.size().0 * k) as i32, top))
+    }
 }
 
 fn load_anchor(path: &std::path::Path) -> Option<(i32, i32)> {
@@ -298,8 +333,7 @@ struct BlurRegion {
 }
 
 /// macOS: put native vibrancy under these regions (the web surfaces above are
-/// translucent). Windows: Acrylic can only cover the whole window, so it is
-/// switched on only when a region fills the window (the card), off otherwise.
+/// translucent). No-op elsewhere.
 #[tauri::command]
 fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
     #[cfg(target_os = "macos")]
@@ -311,22 +345,9 @@ fn set_vibrancy(app: AppHandle, regions: Vec<BlurRegion>, fade_ms: f64) {
             .collect();
         on_main(&app, move || panel_macos::set_regions(addr as *mut std::ffi::c_void, &regions, fade_ms));
     }
-    #[cfg(windows)]
-    {
-        let _ = fade_ms;
-        let win = panel(&app);
-        let (cw, ch) = PanelMode::Card.size();
-        let fills_window = regions.iter().any(|r| r.w >= cw * 0.9 && r.h >= ch * 0.9 && r.x <= 1.0 && r.y <= 1.0);
-        if fills_window {
-            use tauri::window::{Effect, EffectsBuilder};
-            let _ = win.set_effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
-            let _ = win.set_shadow(true); // native shadow, matches the native 8px corners
-        } else {
-            let _ = win.set_effects(None);
-            let _ = win.set_shadow(false);
-        }
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    // Windows: the whole window is permanently Acrylic (set up once in `run`);
+    // toggling it per mode left a solid backdrop behind and flickered.
+    #[cfg(not(target_os = "macos"))]
     let _ = (app, regions, fade_ms);
 }
 
@@ -487,7 +508,14 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
             #[cfg(windows)]
-            round_corners(&win);
+            {
+                // The whole window is one Acrylic panel with system corners and shadow,
+                // configured once and never toggled.
+                use tauri::window::{Effect, EffectsBuilder};
+                round_corners(&win);
+                let _ = win.set_effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
+                let _ = win.set_shadow(true);
+            }
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {
@@ -495,7 +523,7 @@ pub fn run() {
                     if win2.is_visible().unwrap_or(false) {
                         if let Ok(size) = win2.outer_size() {
                             let st = handle.state::<App>();
-                            st.inner.lock().unwrap().anchor = Some((p.x + size.width as i32, p.y));
+                            st.inner.lock().unwrap().anchor = Some(anchor_of(p.x, p.y, size.width as i32));
                         }
                     }
                 }

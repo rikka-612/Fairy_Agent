@@ -40,8 +40,10 @@ type Status = "idle" | "thinking" | "done" | "error";
 // Geometry shared by the layout and the expand animation, in window coordinates.
 // The window is anchored at its top-right corner, so when it grows from the compact
 // width (460) to the card width (560) everything compact sits DX further right.
-const DX = 560 - 460;
 const IS_WINDOWS = /Windows/i.test(navigator.userAgent);
+// macOS anchors the window's top-right corner, so compact content sits DX further
+// right in card coordinates. Windows anchors top-left (atomic resize): no offset.
+const DX = IS_WINDOWS ? 0 : 560 - 460;
 // macOS: card floats inside the window with room for its CSS shadow; blur is drawn per
 // region. Windows: Acrylic covers the whole window, so the card *is* the window
 // (DWM supplies the 8px corners and the shadow).
@@ -157,7 +159,10 @@ export default function App() {
     if (mode !== "card" || !expandPending.current) return;
     expandPending.current = false;
     const card = cardRef.current;
-    if (card) {
+    if (card && IS_WINDOWS) {
+      // The window itself is the Acrylic card; there is no outline to morph.
+      setGlass(true);
+    } else if (card) {
       const morph = card.animate([{ clipPath: PILL_CLIP }, { clipPath: FULL_CLIP }], { duration: 560, easing: SPRING });
       // The card morphs as an opaque surface; once it has its final shape, the
       // native blur fades in underneath while the surface turns translucent.
@@ -203,7 +208,7 @@ export default function App() {
     const inner = cardInnerRef.current;
     if (inner) anims.push(inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: "ease-out", fill: "forwards" }));
     const card = cardRef.current;
-    if (card) anims.push(card.animate([{ clipPath: FULL_CLIP }, { clipPath: PILL_CLIP }], { duration: 520, delay: 60, easing: SPRING, fill: "forwards" }));
+    if (card && !IS_WINDOWS) anims.push(card.animate([{ clipPath: FULL_CLIP }, { clipPath: PILL_CLIP }], { duration: 520, delay: 60, easing: SPRING, fill: "forwards" }));
     const flyer = flyerRef.current;
     if (flyer) {
       const back = eyeArc().reverse().map((f, i) => ({ ...f, offset: i / 12 }));
