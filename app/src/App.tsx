@@ -81,6 +81,8 @@ type Region = { x: number; y: number; w: number; h: number; r: number };
 const CARD_REGION: Region = { x: CARD.x, y: CARD.y, w: CARD.w, h: CARD.h, r: CARD.r };
 /** The eye the card folds into when it docks (same size as the dock's eye, dock.rs). */
 const DOCK_EYE = 48;
+/** Card → eye fold (ms); dock.rs (panel hide, flight start) and Dock.tsx (eye bloom) follow it. */
+const CARD_FOLD_MS = 420;
 /** clip-path that shrinks the card to a circle the size of that eye, on the status dot. */
 const DOCK_CLIP = (() => {
   const t = DOT.cy - DOCK_EYE / 2 - CARD.y;
@@ -326,6 +328,9 @@ export default function App() {
       setFlying(false);
       setStatus("idle");
       setOpenSeq((n) => n + 1); // remount → replay the entrance animation
+      // The window came in transparent (its leftover frame must not flash); reveal it
+      // once this new frame is painted.
+      requestAnimationFrame(() => requestAnimationFrame(() => invoke("panel_painted")));
       requestAnimationFrame(() => inputRef.current?.focus());
     });
     refresh();
@@ -458,17 +463,20 @@ export default function App() {
       }
     } else {
       const inner = cardInnerRef.current;
-      if (inner) anims.push(inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 85, easing: "ease-out", fill: "forwards" }));
+      if (inner) anims.push(inner.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: "ease-out", fill: "forwards" }));
       const card = cardRef.current;
+      // The card visibly shrinks into the status dot (an even ease-in-out: the spring
+      // curve reached the dot within a few frames and read as a flicker), fading only
+      // in its last stretch while the dock's eye blooms out of the dot over it.
       if (card)
         anims.push(
           card.animate(
             [
               { clipPath: FULL_CLIP, opacity: 1 },
-              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.72 },
+              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.82 },
               { clipPath: DOCK_CLIP, opacity: 0 },
             ],
-            { duration: 220, easing: SPRING, fill: "forwards" },
+            { duration: CARD_FOLD_MS, easing: "cubic-bezier(0.45, 0, 0.2, 1)", fill: "forwards" },
           ),
         );
     }
@@ -505,25 +513,31 @@ export default function App() {
       const card = cardRef.current;
       if (card)
         anims.push(
-          card.animate(
-            [
-              { clipPath: DOCK_CLIP, opacity: 0 },
-              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.08 },
-              { clipPath: FULL_CLIP, opacity: 1 },
-            ],
-            { duration: 420, easing: SPRING, fill: "both" },
-          ),
+          // A disc of card under the eye (with the status dot on it) that grows into
+          // the card once the eye has nearly landed on the dot.
+          // (opacity is set explicitly: the finished fold still holds the card at 0)
+          card.animate([{ clipPath: DOCK_CLIP, opacity: 1 }, { clipPath: FULL_CLIP, opacity: 1 }], {
+            duration: 460,
+            delay: 220,
+            easing: "cubic-bezier(0.3, 0, 0.15, 1)",
+            fill: "both",
+          }),
         );
       const inner = cardInnerRef.current;
-      if (inner) anims.push(inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, delay: 110, easing: SPRING, fill: "both" }));
+      if (inner) anims.push(inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240, delay: 400, easing: SPRING, fill: "both" }));
       const eye = dockEyeRef.current;
+      // The eye visibly shrinks onto the status dot (an even curve: the spring made it
+      // jump to dot size in one frame), staying solid until it is nearly there.
       if (eye)
         anims.push(
-          eye.animate([{ transform: "none", opacity: 1 }, { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 0 }], {
-            duration: 260,
-            easing: SPRING,
-            fill: "forwards",
-          }),
+          eye.animate(
+            [
+              { transform: "none", opacity: 1 },
+              { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 1, offset: 0.85 },
+              { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 0 },
+            ],
+            { duration: 340, easing: "cubic-bezier(0.45, 0, 0.2, 1)", fill: "forwards" },
+          ),
         );
     }
     anims.forEach((a) => a.pause());
@@ -537,6 +551,9 @@ export default function App() {
     let cancelled = false;
     Promise.all(anims.map((a) => a.finished)).then(() => {
       if (cancelled) return;
+      // Cancelling the eye's shrink would show it full-size again for the frame before
+      // React removes it (a one-frame eye flash): keep it hidden until then.
+      if (dockEyeRef.current) dockEyeRef.current.style.opacity = "0";
       [...foldAnims.current, ...anims].forEach((a) => a.cancel());
       foldAnims.current = [];
       setDock("none");
@@ -1015,7 +1032,7 @@ export default function App() {
             </div>
           </footer>
         </div>
-        {!flying && !collapsing && dock === "none" && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
+        {!flying && !collapsing && (dock === "none" || dock === "unfolding") && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
       </div>
       {dock === "unfolding" && (
         <div className="dock-eye-fold" ref={dockEyeRef} style={{ left: DOT.cx - DOCK_EYE / 2, top: DOT.cy - DOCK_EYE / 2 }}>

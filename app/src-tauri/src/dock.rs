@@ -70,6 +70,7 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
         serde_json::json!({ "agent": agent, "from": mode.name(), "ms": ms }),
     );
     let _ = main.emit("panel:dock", ());
+    set_dock_alpha(app, &dock, 0.0);
     show_passive(app, &dock);
     log!("dock: out from {home:?} (mode={}, agent={agent}, ms={ms}, lift={:.1})", mode.name(), lift / k);
     // Wait for the dock's first painted frame (`dock_shown`); fallback after 350 ms.
@@ -108,6 +109,8 @@ fn launch(app: &AppHandle) {
     let Some(l) = LAUNCH.lock().unwrap().take() else { return };
     let Some(dock) = dock_window(app) else { return };
     let main = panel(app);
+    // The dock has painted its fresh state (`dock_shown`): now it may be seen.
+    set_dock_alpha(app, &dock, 1.0);
 
     if l.mode == PanelMode::Compact {
         // Hide the launcher's own eye right now so only the departing dock eye is visible
@@ -118,7 +121,7 @@ fn launch(app: &AppHandle) {
     // Hide the main panel window once its dissolve/collapse finishes underneath.
     let hide_delay = match l.mode {
         PanelMode::Compact => 165,
-        PanelMode::Card => 235,
+        PanelMode::Card => 440, // after the card's 420 ms fold into the dot
     };
     {
         let app = app.clone();
@@ -139,11 +142,11 @@ fn launch(app: &AppHandle) {
         });
     }
 
-    // Start gliding immediately for Compact (0 ms) and overlap mid-collapse for Card (85 ms)
-    // so collapsing + gliding read as one single fluid impulse.
+    // Compact glides at once; from the card the eye first has to form at the dot (the
+    // fold ends ~420 ms in), then it leaves for the edge.
     let start_delay = match l.mode {
         PanelMode::Compact => 0,
-        PanelMode::Card => 85,
+        PanelMode::Card => 400,
     };
     std::thread::spawn(move || {
         if start_delay > 0 {
@@ -210,6 +213,23 @@ pub fn dock_hide(app: AppHandle) {
     if let Some(dock) = dock_window(&app) {
         hide_window(&app, &dock);
     }
+}
+
+/// Legacy no-op (the dock no longer blanks itself before hiding).
+#[tauri::command]
+pub fn dock_blanked() {}
+
+/// The dock window is shown transparent and revealed only once it has painted its new
+/// state: a hidden window otherwise shows its last frame again for a moment, and that
+/// stale eye popped up over the card as the fold began.
+fn set_dock_alpha(app: &AppHandle, dock: &WebviewWindow, alpha: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        let addr = ns_window_addr(dock);
+        on_main(app, move || panel_macos::set_alpha(addr as *mut std::ffi::c_void, alpha));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, dock, alpha);
 }
 
 /// Idle dock (no agent task) finished its 5-second fade-out: hide it and clear dock state.

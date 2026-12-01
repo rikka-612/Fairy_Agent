@@ -100,6 +100,12 @@ fn convert_as(ns_window: *mut c_void, class: &AnyClass) {
 }
 
 /// Bring the panel up as the key window without activating the app.
+pub fn set_alpha(ns_window: *mut c_void, alpha: f64) {
+    if let Some(win) = window(ns_window) {
+        win.setAlphaValue(alpha);
+    }
+}
+
 pub fn show(ns_window: *mut c_void) {
     let Some(win) = window(ns_window) else { return };
     apply_floating(win);

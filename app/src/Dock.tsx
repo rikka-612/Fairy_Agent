@@ -71,9 +71,11 @@ export default function Dock() {
             eyeAnimRef.current = a;
           } else {
             // Bloom smoothly out of the card's 10 px status dot as the card collapses behind it.
+            // Starts about halfway through the card's 420 ms fold and completes as the
+            // card arrives at the dot.
             const a = el.animate(
               [{ transform: "scale(0.22)", opacity: 0 }, { transform: "none", opacity: 1 }],
-              { duration: 240, easing: FLUID_OUT, fill: "both" },
+              { duration: 260, delay: 170, easing: FLUID_OUT, fill: "both" },
             );
             a.pause();
             eyeAnimRef.current = a;

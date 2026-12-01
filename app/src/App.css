@@ -148,7 +148,9 @@ button {
   position: absolute;
 }
 .eye-slot {
-  animation: pop-in 0.62s var(--bounce) both;
+  /* --enter-delay: a fresh summon is revealed only after its first painted frame;
+     starting a beat later keeps the beginning of the entrance on screen. */
+  animation: pop-in 0.62s var(--bounce) var(--enter-delay, 0s) both;
 }
 .eye-slot:active { cursor: grabbing; }
 .flyer {
@@ -174,7 +176,7 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   transition: opacity 0.25s var(--spring), transform 0.25s var(--spring);
-  animation: rise-in 0.5s var(--spring) 0.05s both;
+  animation: rise-in 0.5s var(--spring) calc(var(--enter-delay, 0s) + 0.05s) both;
 }
 .chip:active { transform: scale(0.97); }
 .chip-dot {
@@ -188,7 +190,8 @@ button {
 .chip.off { opacity: 0.55; text-decoration: line-through; }
 .chip.off .chip-dot { background: var(--fg-3); }
 .chip.warn { color: #b25000; }
-.pill-slot { animation: rise-in 0.55s var(--spring) 0.1s both; }
+.pill-slot { animation: rise-in 0.55s var(--spring) calc(var(--enter-delay, 0s) + 0.1s) both; }
+.stage.compact { --enter-delay: 0.07s; }
 /* Arriving from the card (new conversation): eye and pill are already in place. */
 .stage.quiet .eye-slot,
 .stage.quiet .pill-slot { animation: none; }
@@ -279,7 +282,7 @@ button {
   transition: background-color 0.32s var(--spring);
 }
 .card.glass { background: var(--glass); }
-.card-stage.intro:not(.leaving) { animation: card-in 0.4s var(--spring) both; }
+.card-stage.intro:not(.leaving) { animation: card-in 0.4s var(--spring) 0.07s both; }
 /* While the card is opaque (morphing, before the glass fades in) its shadow comes
    from a filter on the stage: clip-path would cut a box-shadow off, so the
    pill-shaped card had no edge and the shadow popped in when the morph ended. */

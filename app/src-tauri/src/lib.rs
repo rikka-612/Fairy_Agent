@@ -296,7 +296,7 @@ fn on_hotkey(app: &AppHandle) {
             st.dsh.prewarm(&st.cfg).await;
         });
     }
-    show_window(app, &win);
+    show_fresh(app, &win);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
     let front = app.state::<App>().inner.lock().unwrap().prev_focus;
@@ -362,6 +362,44 @@ fn show_window(app: &AppHandle, win: &WebviewWindow) {
     }
 }
 
+/// A fresh summon. The hidden panel still holds its last painted frame (after docking:
+/// the eye on the status dot), which macOS would flash for a frame or two before the
+/// new content paints. So the panel comes in fully transparent and is revealed once the
+/// frontend has painted (`panel_painted`), or after a short fallback.
+static REVEAL_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show_fresh(app: &AppHandle, win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        REVEAL_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let addr = ns_window_addr(win);
+        on_main(app, move || panel_macos::set_alpha(addr as *mut std::ffi::c_void, 0.0));
+        show_window(app, win);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            reveal(&app);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    show_window(app, win);
+}
+
+fn reveal(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if REVEAL_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let addr = ns_window_addr(&panel(app));
+        on_main(app, move || panel_macos::set_alpha(addr as *mut std::ffi::c_void, 1.0));
+    }
+    let _ = app;
+}
+
+/// The panel has painted its first frame after `panel:open`.
+#[tauri::command]
+fn panel_painted(app: AppHandle) {
+    reveal(&app);
+}
+
 fn hide_window(app: &AppHandle, win: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
@@ -380,6 +418,9 @@ fn hide_window(app: &AppHandle, win: &WebviewWindow) {
 /// `finish_hide`. A timer finishes the hide anyway if the frontend doesn't answer.
 fn hide(app: &AppHandle, restore: bool) {
     let state = app.state::<App>();
+    if !panel(app).is_visible().unwrap_or(false) {
+        return; // nothing on screen to hide (or to fold into the dock)
+    }
     {
         let g = state.inner.lock().unwrap();
         if g.docked || g.dock_pending.is_some() {
@@ -836,6 +877,8 @@ pub fn run() {
             dock::dock_shown,
             dock::dock_recall,
             dock::dock_hide,
+            dock::dock_blanked,
+            panel_painted,
             dock::dock_expired,
             dock::dock_drag_start,
             dock::dock_drag_move,
