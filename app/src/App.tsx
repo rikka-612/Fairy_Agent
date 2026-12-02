@@ -72,6 +72,9 @@ type Live = {
   memory: MemoryOp[];
 };
 
+/** Modifier shown in shortcut hints: ⌘ on macOS, Ctrl elsewhere (the Win key is the OS's). */
+const MOD = /Mac/i.test(navigator.userAgent) ? "⌘" : "Ctrl+";
+
 /** The error text Rust sends when the user stopped the agent (shown as neutral, not red). */
 const STOPPED = "agent 已停止";
 type Status = "idle" | "thinking" | "done" | "error";
@@ -1004,7 +1007,7 @@ export default function App() {
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
             <div className="tools">
-              <button onClick={newConversation} title="新对话 ⌘N" aria-label="新对话">
+              <button onClick={newConversation} title={`新对话 ${MOD}N`} aria-label="新对话">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
               </button>
               <button className={state?.pinned ? "on" : ""} onClick={togglePin} title="钉住：点到别处也不收起" aria-label="钉住">
@@ -1080,7 +1083,7 @@ export default function App() {
           <footer className="card-foot">
             {composer}
             <div className="hint">
-              <span>↩ 发送 · ⌘↩ 深度 · esc {status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</span>
+              <span>↩ 发送 · {MOD}↩ 深度 · esc {status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</span>
               <span>{metrics}</span>
             </div>
           </footer>
