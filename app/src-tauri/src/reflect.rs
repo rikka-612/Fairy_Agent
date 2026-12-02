@@ -102,11 +102,15 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 已有的推测被新材料再次印证，用 confirm。和新材料冲突的，用 replace 或 remove。\n\
 标着 [用户写的] 的条目不能改也不能删，和它意思重复的也不要再加。宁缺毋滥：没有把握的就不写，没有值得改的就返回空数组。\n\
 fact 写成一句简短的话，无主语，例如“物理方向博士生，做 ARPES 实验”。\n\
+另外，找出材料里用户提到的、将来某个时间要发生的事（会议、出行、截止日期、考试、要交的东西），\
+而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
+about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
 只输出 JSON：{\"ops\": [\
 {\"op\": \"add\", \"section\": \"四栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
-{\"op\": \"remove\", \"old\": \"已有条目原文\"}]}";
+{\"op\": \"remove\", \"old\": \"已有条目原文\"}], \
+\"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}]}";
 
 /// One reflection run (skipped when one is already running or there is nothing new).
 pub async fn reflect(app: &AppHandle) {
@@ -174,12 +178,21 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     };
     let prompt = vec![
         json!({"role": "system", "content": PROMPT}),
-        json!({"role": "user", "content": format!("现有档案：\n{profile}\n\n最近的对话材料：\n{material}")}),
+        json!({"role": "user", "content": format!(
+            "现在是 {}。\n\n现有档案：\n{profile}\n\n现有日程：\n{}\n\n最近的对话材料：\n{material}",
+            schedule::fmt(schedule::now()),
+            { let l = schedule::list_text(&st); if l.is_empty() { "（无）".to_string() } else { l } }
+        )}),
     ];
     log!("reflect: {} cards, {} main messages", cards.len(), main_said.len());
     let v = st.llm.complete_json(&st.cfg, &st.cfg.model, prompt).await.ok_or("the model call failed")?;
     let ops = v["ops"].as_array().cloned().unwrap_or_default();
-    let changes = apply(&st, &ops, now);
+    let mut changes = apply(&st, &ops, now);
+    for f in v["followups"].as_array().cloned().unwrap_or_default() {
+        let r = fairy::run_schedule_tool(&st, "plan_followup", &f, "reflect");
+        log!("reflect: follow-up {:?} -> {r}", f["title"]);
+        changes += usize::from(r.starts_with("跟进已安排"));
+    }
     let mut s = st.reflector.state.lock().unwrap();
     // Guesses nobody backed up for a long time go away.
     let stale: Vec<(String, Fact)> = s

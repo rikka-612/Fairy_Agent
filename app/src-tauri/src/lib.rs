@@ -11,6 +11,7 @@ mod memory;
 mod panel_macos;
 mod presence;
 mod reflect;
+mod schedule;
 mod session;
 mod tasks;
 mod timeline;
@@ -44,6 +45,8 @@ struct App {
     fairy: fairy::Fairy,
     /// The daily look back that updates what is known about the user (reflect.rs).
     reflector: reflect::Reflector,
+    /// Reminders, routines and Fairy's follow-ups (schedule.rs).
+    schedule: schedule::Schedule,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -703,6 +706,21 @@ async fn suggest_next(state: State<'_, App>) -> Result<String, String> {
     Ok(next.chars().take(60).collect())
 }
 
+/// The user answered a reminder in the main conversation: "later" (snooze `minutes`)
+/// or "got it" (`minutes` = 0).
+#[tauri::command]
+fn reminder_answer(app: AppHandle, state: State<App>, msg_id: String, minutes: i64) {
+    let Some(m) = state.fairy.ack(&msg_id) else { return };
+    if minutes > 0 {
+        let item = m.reminder.as_deref().and_then(|id| state.schedule.find(id));
+        if let Some(it) = item.as_ref().and_then(|it| schedule::snooze(&state, it, minutes)) {
+            log!("schedule: snoozed {:?} to {}", it.title, schedule::fmt(it.next_run.unwrap_or_default()));
+        }
+    }
+    let _ = app.emit("main:changed", ());
+    presence::refresh(&app);
+}
+
 /// Say something to Fairy; the reply streams to `on_event`.
 #[tauri::command]
 async fn main_ask(app: AppHandle, text: String, on_event: Channel<StreamEvent>) -> Result<(), String> {
@@ -1068,7 +1086,13 @@ async fn ask(
         }
         let context = conv.context_for_next(&snap, include_context);
         let workspace = conv.workspace().unwrap_or(snap.workspace.clone());
-        (conv.messages_with(&question, context.as_ref(), &profile), context, conv.agent.is_some(), screen, workspace)
+        let mut messages = conv.messages_with(&question, context.as_ref(), &profile);
+        // The time goes with this question only (history stays the same: the prefix cache keeps hitting).
+        if let Some(last) = messages.last_mut() {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            last["content"] = json!(format!("（现在是 {}；凌晨说的“明天”一般指天亮后的今天）\n{text}", schedule::fmt(schedule::now())));
+        }
+        (messages, context, conv.agent.is_some(), screen, workspace)
     };
     // The user attached the screenshot by hand; otherwise the model may ask for it.
     let mut attach = attach_screen && screen.is_some();
@@ -1120,7 +1144,12 @@ async fn ask(
                     }
                     extra.push(llm::tool_call_message(&calls, &content, &reasoning));
                     for c in &calls {
-                        let (result, op) = run_memory_tool(&state.memory, c, &workspace);
+                        let (result, op) = if c.name == "remind" {
+                            let r = fairy::run_schedule_tool(&state, "remind", &c.json(), "user");
+                            (r.clone(), Some(MemoryOp { kind: "remember".into(), text: format!("提醒：{r}") }).filter(|_| r.starts_with("已安排")))
+                        } else {
+                            run_memory_tool(&state.memory, c, &workspace)
+                        };
                         if c.name == "recall" {
                             recalled += &result;
                             recalled.push('\n');
@@ -1311,6 +1340,8 @@ fn new_session_id() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1332,7 +1363,9 @@ pub fn run() {
             let timeline = Arc::new(Timeline::load(app.path().app_data_dir()?.join("timeline.json"), &history, &memory));
             let fairy = fairy::Fairy::load(&app.path().app_data_dir()?, &app.path().app_data_dir()?.join("memory"), &cfg);
             let reflector = reflect::Reflector::load(&app.path().app_data_dir()?.join("memory"));
+            let schedule = schedule::Schedule::load(app.path().app_data_dir()?.join("schedule.json"));
             app.manage(App {
+                schedule,
                 reflector,
                 memory,
                 tasks,
@@ -1415,6 +1448,19 @@ pub fn run() {
             dock::setup(app.handle());
             presence::setup(app.handle());
             reflect::setup(app.handle());
+            schedule::setup(app.handle());
+            // Start at login so reminders and routines keep running (not for dev builds,
+            // which would register the debug binary).
+            #[cfg(not(debug_assertions))]
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let st = app.state::<App>();
+                let al = app.autolaunch();
+                let r = if st.cfg.autostart { al.enable() } else { al.disable() };
+                if let Err(e) = r {
+                    log!("autostart: {e}");
+                }
+            }
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {
@@ -1479,6 +1525,7 @@ pub fn run() {
             main_state,
             main_ask,
             suggest_next,
+            reminder_answer,
             presence::presence_state,
             presence::presence_open,
             presence::dock_regions,

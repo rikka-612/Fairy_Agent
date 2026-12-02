@@ -76,6 +76,22 @@ pub fn quick_tools(delegate: bool, look: bool, memory: bool) -> Option<Value> {
     if delegate {
         tools.extend(delegate_tool().as_array().cloned().unwrap_or_default());
     }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "remind",
+            "description": "只用于一次性提醒：用户要你在某个时间提醒他（“半小时后提醒我…”“明天十点叫我…”）。到点由主对话里的 Fairy 提醒。\
+重复的（每天、每周…）、到点要做事的、取消或修改已有提醒，这里做不了：告诉用户按 ↓ 去主对话跟 Fairy 说。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要提醒的内容"},
+                    "at": {"type": "string", "description": "本地时间 YYYY-MM-DD HH:MM（按系统提示里的当前时间推算）"}
+                },
+                "required": ["text", "at"]
+            }
+        }
+    }));
     if look {
         tools.push(json!({
             "type": "function",

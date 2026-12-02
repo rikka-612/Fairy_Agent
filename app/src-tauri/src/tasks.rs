@@ -78,6 +78,10 @@ pub struct Task {
     /// Follow-ups Fairy passed on while it was busy; they run after this turn.
     #[serde(default)]
     pub queued: Vec<String>,
+    /// Prepares material for this scheduled follow-up (its result is kept for it,
+    /// not reported).
+    #[serde(default)]
+    pub followup: Option<String>,
     /// The user has seen how it ended (opened its conversation, or was looking at it).
     pub seen: bool,
     /// Its answer became a turn of the conversation (then the card shows that turn).
@@ -204,6 +208,7 @@ impl Tasks {
             origin: user_origin(),
             title: String::new(),
             queued: Vec::new(),
+            followup: None,
             seen: false,
             settled: false,
         };

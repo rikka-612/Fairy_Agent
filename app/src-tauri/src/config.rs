@@ -33,6 +33,11 @@ pub struct Config {
     /// When the eye stays at the screen edge: "always", "when_busy" (while a task runs
     /// or a result waits to be seen), or "summon" (only briefly after dismissing).
     pub presence: String,
+    /// Follow-ups Fairy may bring up by itself per day (reminders and routines the user
+    /// set do not count).
+    pub proactive_per_day: u32,
+    /// Start at login (release builds only), so reminders and routines keep running.
+    pub autostart: bool,
 }
 
 impl Default for Config {
@@ -52,6 +57,8 @@ impl Default for Config {
             agent_model: "deepseek-flash".into(),
             approvals: "ask".into(),
             presence: "when_busy".into(),
+            proactive_per_day: 3,
+            autostart: true,
         }
     }
 }

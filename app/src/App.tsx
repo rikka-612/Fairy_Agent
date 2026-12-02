@@ -30,7 +30,7 @@ type Turn = {
 /** A past short conversation in the ← list. */
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
 /** The main conversation with Fairy (fairy.rs). */
-type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null };
+type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null; reminder: string | null; acked: boolean };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
 type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[] };
 type PanelState = {
@@ -338,6 +338,12 @@ function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: str
             </div>
             <div className="main-say">
               <Markdown text={m.text} />
+              {m.reminder && !m.acked && (
+                <div className="main-approve">
+                  <button onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 10 })}>10 分钟后再说</button>
+                  <button className="primary" onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 0 })}>知道了</button>
+                </div>
+              )}
               {m.approvalTask && view?.pending.includes(m.approvalTask) && (
                 <div className="main-approve">
                   <button onClick={() => answer(m.approvalTask!, false)}>不行</button>

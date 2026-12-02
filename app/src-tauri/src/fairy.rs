@@ -35,6 +35,14 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 用户对正在做或做过的任务追加要求时，用 tell_task 转给同一个任务，不要另开；用户要停就 stop_task。\
 用户问到屏幕上的东西而你看不到时，调用 look_at_screen。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
+用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
+建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
+用户提到将来某个时间的事（会议、出行、截止日期、考试、要交的东西），但没让你提醒时，可以用 plan_followup 给自己安排一个跟进：\
+比如会议当天早上告诉他值得关注的报告（用 prepare_prompt 提前派人查），截止前几个小时问问做完没有。\
+一件事最多一个跟进，只在真的有帮助时才安排；安排了就在回复里顺口说一句（如“明早我帮你看看议程”），用户说不用就取消。\
+用户说过某类事不用提醒的，记住并照做。\n\
+说“安排好了”“取消了”“派人去做了”之前，这一轮必须真的调用了对应的工具并看到成功的结果；没调用就不要这么说。\
+已有的日程和用户这次要的不完全一样（时间、内容不同），就新建或修改，不要当成已经有了。\n\
 不要提工具、agent、任务 id、提示词这些内部细节，除非用户问起。";
 
 const DEFAULT_SOUL: &str = "# Fairy 的设定\n\n<!-- 主对话里 Fairy 的人格和说话方式，可以随意修改。 -->\n\n\
@@ -53,6 +61,11 @@ pub struct MainMsg {
     /// Fairy asking for this task's approval (the panel shows allow / refuse while it waits).
     #[serde(default)]
     pub approval_task: Option<String>,
+    /// A reminder that fired (the panel shows "later" / "got it" until answered).
+    #[serde(default)]
+    pub reminder: Option<String>,
+    #[serde(default)]
+    pub acked: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -80,7 +93,8 @@ pub struct Fairy {
 pub enum Input {
     User(String),
     /// A background notice about a task; `approval`: the task waits for the user's yes.
-    Event { text: String, approval: Option<String> },
+    /// `reminder`: a reminder that fired (its message gets "later" / "got it").
+    Event { text: String, approval: Option<String>, reminder: Option<String> },
 }
 
 /// A task Fairy dispatched, as the main view shows it (a faint status line).
@@ -122,7 +136,7 @@ impl Fairy {
         }
     }
 
-    fn push(&self, role: &str, text: &str, approval_task: Option<String>, unread: bool) -> MainMsg {
+    fn push(&self, role: &str, text: &str, approval_task: Option<String>, reminder: Option<String>, unread: bool) -> MainMsg {
         let mut d = self.data.lock().unwrap();
         let m = MainMsg {
             id: format!("m-{:x}-{}", tasks::now_ms(), d.messages.len()),
@@ -130,6 +144,8 @@ impl Fairy {
             text: text.trim().to_string(),
             at_ms: tasks::now_ms(),
             approval_task,
+            reminder,
+            acked: false,
         };
         d.messages.push(m.clone());
         if unread {
@@ -137,6 +153,16 @@ impl Fairy {
         }
         self.save(&d);
         m
+    }
+
+    /// The user answered a reminder message; returns it (None: not found or already).
+    pub fn ack(&self, msg_id: &str) -> Option<MainMsg> {
+        let mut d = self.data.lock().unwrap();
+        let m = d.messages.iter_mut().find(|m| m.id == msg_id && !m.acked)?;
+        m.acked = true;
+        let m = m.clone();
+        self.save(&d);
+        Some(m)
     }
 
     /// The latest Fairy message, while the user has not seen it.
@@ -249,6 +275,7 @@ fn tools(look: bool) -> Value {
         }}),
     ];
     t.extend(memory::tools());
+    t.extend(schedule_tools());
     if look {
         t.push(json!({"type": "function", "function": {
             "name": "look_at_screen",
@@ -299,47 +326,12 @@ fn system_prompt(app: &AppHandle) -> String {
     if !snap.app.is_empty() {
         s += &format!("\n\n用户打开主对话时，前台是 {}（{}）。", snap.app, snap.window_title);
     }
-    s += &format!("\n\n现在是 {}。", now_text());
+    let upcoming = schedule::list_text(&st);
+    if !upcoming.is_empty() {
+        s += &format!("\n\n<schedule>\n接下来的日程：\n{upcoming}\n</schedule>");
+    }
+    s += &format!("\n\n现在是 {}。", schedule::fmt(schedule::now()));
     s
-}
-
-/// Local date and time, roughly ("2026-12-02 23:40"), from the unix clock and the
-/// UTC offset of the local zone (no timezone crate; good enough for small talk).
-fn now_text() -> String {
-    let secs = (tasks::now_ms() / 1000) as i64 + local_offset_secs();
-    let days = secs.div_euclid(86400);
-    let (h, m) = (secs.rem_euclid(86400) / 3600, secs.rem_euclid(3600) / 60);
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
-    format!("{y}-{mo:02}-{d:02} {h:02}:{m:02}")
-}
-
-fn local_offset_secs() -> i64 {
-    #[cfg(unix)]
-    {
-        let out = std::process::Command::new("date").arg("+%z").output().ok();
-        let s = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        if s.len() == 5 {
-            let sign = if s.starts_with('-') { -1 } else { 1 };
-            let h: i64 = s[1..3].parse().unwrap_or(0);
-            let m: i64 = s[3..5].parse().unwrap_or(0);
-            return sign * (h * 3600 + m * 60);
-        }
-        0
-    }
-    #[cfg(not(unix))]
-    {
-        // China Standard Time: the user's Windows machine.
-        8 * 3600
-    }
 }
 
 fn history_messages(app: &AppHandle) -> Vec<Value> {
@@ -361,14 +353,14 @@ fn history_messages(app: &AppHandle) -> Vec<Value> {
 pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEvent>>) {
     let st = app.state::<App>();
     let _one = st.fairy.turn.lock().await;
-    let approval = match &input {
+    let (approval, reminder) = match &input {
         Input::User(text) => {
-            st.fairy.push("user", text, None, false);
-            None
+            st.fairy.push("user", text, None, None, false);
+            (None, None)
         }
-        Input::Event { text, approval } => {
-            st.fairy.push("event", text, None, false);
-            approval.clone()
+        Input::Event { text, approval, reminder } => {
+            st.fairy.push("event", text, None, None, false);
+            (approval.clone(), reminder.clone())
         }
     };
     let _ = app.emit("main:changed", ());
@@ -410,9 +402,13 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         }
     };
     let text = format!("{said}{answer}");
-    if !text.trim().is_empty() {
+    // A follow-up that turned out not worth saying.
+    let silent = text.trim().trim_matches(['[', ']', '【', '】']).trim() == "静默" || text.contains("[静默]");
+    if silent {
+        log!("fairy: stayed silent");
+    } else if !text.trim().is_empty() {
         let shown = main_shown(&app);
-        st.fairy.push("fairy", &text, approval, !shown);
+        st.fairy.push("fairy", &text, approval, reminder, !shown);
     }
     main_changed(&app);
     drop(_one);
@@ -456,6 +452,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
             }
         }
         "remember" | "recall" => run_memory_tool(&st.memory, c, "").0,
+        "schedule_add" | "plan_followup" | "schedule_list" | "schedule_remove" => run_schedule_tool(&st, &c.name, &args, "fairy"),
         other => format!("工具 {other} 现在不可用。"),
     }
 }
@@ -527,6 +524,11 @@ pub fn task_ended(app: &AppHandle, t: &Task) {
     if t.state == TaskState::Stopped {
         return;
     }
+    // Preparation for a scheduled follow-up: kept for it, not reported now.
+    if let Some(item) = &t.followup {
+        schedule::prepared(app, item, t);
+        return;
+    }
     let st = app.state::<App>();
     if t.state == TaskState::Done && !t.queued.is_empty() {
         let message = t.queued.join("\n\n");
@@ -547,7 +549,7 @@ pub fn task_ended(app: &AppHandle, t: &Task) {
         }
         _ => format!("任务「{}」（{}）失败了：{}", t.title, t.id, t.error.clone().unwrap_or_default()),
     };
-    tauri::async_runtime::spawn(turn(app.clone(), Input::Event { text, approval: None }, None));
+    tauri::async_runtime::spawn(turn(app.clone(), Input::Event { text, approval: None, reminder: None }, None));
 }
 
 /// A Fairy task asks for an approval: Fairy asks the user.
@@ -556,7 +558,7 @@ pub fn task_wants_approval(app: &AppHandle, t: &Task, action: &str, reason: &str
         "任务「{}」（{}）想做：{action}。原因：{reason}。它停下来等批准，问问用户可不可以。",
         t.title, t.id
     );
-    tauri::async_runtime::spawn(turn(app.clone(), Input::Event { text, approval: Some(t.id.clone()) }, None));
+    tauri::async_runtime::spawn(turn(app.clone(), Input::Event { text, approval: Some(t.id.clone()), reminder: None }, None));
 }
 
 /// Fold the oldest messages into the summary once there are many.
@@ -595,4 +597,98 @@ fn summarize_later(app: AppHandle) {
         st.fairy.save(&d);
         log!("fairy: summary now covers {} messages", d.summarized);
     });
+}
+
+fn schedule_tools() -> Vec<Value> {
+    let when = json!({
+        "at": {"type": "string", "description": "一次性：本地时间 YYYY-MM-DD HH:MM"},
+        "every": {"type": "string", "enum": ["daily", "weekdays", "weekly", "monthly"], "description": "重复：频率"},
+        "time": {"type": "string", "description": "重复：本地时间 HH:MM"},
+        "days": {"type": "array", "items": {"type": "integer"}, "description": "weekly：周几（1=周一 … 7=周日）；monthly：几号"}
+    });
+    let mut add = json!({"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["remind", "routine"], "description": "remind：到点提醒用户；routine：到点派人做一件事并汇报"},
+        "title": {"type": "string", "description": "简短标题"},
+        "text": {"type": "string", "description": "remind：到时要提醒的内容"},
+        "prompt": {"type": "string", "description": "routine：每次要做的事，完整写清楚（会交给能操作电脑的助手）"},
+        "workspace": {"type": "string", "description": "routine：在哪个文件夹做（可选）"}
+    }, "required": ["kind", "title"]});
+    let mut follow = json!({"type": "object", "properties": {
+        "title": {"type": "string", "description": "简短标题，如“APS 会议第一天”"},
+        "about": {"type": "string", "description": "背景：用户说了什么、你打算到时做什么（到时你会凭这段话判断要不要说）"},
+        "prepare_prompt": {"type": "string", "description": "可选：到点前先派人准备的事，写完整（如查会议议程里和用户方向相关的报告）"},
+        "prepare_minutes": {"type": "integer", "description": "提前多少分钟开始准备，默认 60"}
+    }, "required": ["title", "about", "at"]});
+    for (k, v) in when.as_object().unwrap() {
+        add["properties"][k] = v.clone();
+        if k == "at" {
+            follow["properties"][k] = v.clone();
+        }
+    }
+    vec![
+        json!({"type": "function", "function": {"name": "schedule_add", "description": "按用户的要求安排一个提醒（remind）或例行任务（routine）。一次性给 at；重复给 every + time（+ days）。", "parameters": add}}),
+        json!({"type": "function", "function": {"name": "plan_followup", "description": "用户提到将来某个时间的事但没让你提醒时，给自己安排一次跟进（到时先判断还值不值得说）。", "parameters": follow}}),
+        json!({"type": "function", "function": {"name": "schedule_list", "description": "列出接下来的提醒、例行任务和跟进。", "parameters": {"type": "object", "properties": {}}}}),
+        json!({"type": "function", "function": {"name": "schedule_remove", "description": "取消一个日程。", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}}}),
+    ]
+}
+
+/// Run a schedule tool (Fairy's, or the short conversations' `remind`). `by`: who asked.
+pub fn run_schedule_tool(st: &App, name: &str, args: &Value, by: &str) -> String {
+    let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    let rule = schedule::Rule {
+        at: s("at"),
+        every: s("every"),
+        time: s("time"),
+        days: args["days"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect()).unwrap_or_default(),
+    };
+    let item = |kind: &str, title: String, text: String, prompt: Option<String>, prepare: u32, by: &str| schedule::Item {
+        id: schedule::new_id(),
+        kind: kind.into(),
+        title,
+        text,
+        rule: rule.clone(),
+        prompt,
+        workspace: s("workspace"),
+        prepare_minutes: prepare,
+        prepared: None,
+        prep_task: None,
+        by: by.into(),
+        created: schedule::now(),
+        next_run: None,
+        last_run: None,
+    };
+    match name {
+        "schedule_add" | "remind" => {
+            let kind = if name == "remind" { "remind".to_string() } else { s("kind").unwrap_or_else(|| "remind".into()) };
+            let Some(title) = s("title").or_else(|| s("text")) else { return "缺少 title。".into() };
+            if kind == "routine" && s("prompt").is_none() {
+                return "例行任务要写 prompt。".into();
+            }
+            // Asked by the user (through Fairy or a short conversation).
+            let it = item(&kind, title, s("text").unwrap_or_default(), s("prompt"), 0, "user");
+            match st.schedule.add(it) {
+                Ok(it) => format!("已安排（{}）：下次 {}。", it.id, schedule::fmt(it.next_run.unwrap_or_default())),
+                Err(e) => format!("没安排上：{e}"),
+            }
+        }
+        "plan_followup" => {
+            let (Some(title), Some(about)) = (s("title"), s("about")) else { return "缺少 title 或 about。".into() };
+            let prepare = args["prepare_minutes"].as_u64().unwrap_or(60).min(24 * 60) as u32;
+            let it = item("followup", title, about, s("prepare_prompt"), prepare, by);
+            match st.schedule.add(it) {
+                Ok(it) => format!("跟进已安排（{}）：{}。", it.id, schedule::fmt(it.next_run.unwrap_or_default())),
+                Err(e) => format!("没安排上：{e}"),
+            }
+        }
+        "schedule_list" => {
+            let t = schedule::list_text(st);
+            if t.is_empty() { "现在没有任何日程。".into() } else { t }
+        }
+        "schedule_remove" => match s("id").and_then(|id| st.schedule.remove(&id)) {
+            Some(it) => format!("已取消「{}」。", it.title),
+            None => "没有这个日程。".into(),
+        },
+        other => format!("工具 {other} 不可用。"),
+    }
 }
