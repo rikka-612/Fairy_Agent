@@ -1,8 +1,11 @@
 //! Long-term memory, all local files under `<app data>/memory/`:
 //!
-//! - `profile.md`: stable facts about the user (preferences, habits, tool chain), one
-//!   `- ` line each. Sent with every question (quick path and agent), written by the
-//!   model (`remember`), and meant to be read and edited by hand.
+//! - `profile.md`: stable facts about the user, one `- ` line each under four sections
+//!   (`SECTIONS`). Sent with every question (quick path, agent, Fairy) and meant to be
+//!   read and edited by hand. Written two ways: what the user says to remember goes in
+//!   at once (`remember`); what can be inferred about them is added, confirmed and
+//!   faded by a background reflection over many conversations (reflect.rs), marked
+//!   "（推测）" until a second conversation backs it up.
 //! - `cards.jsonl`: one card per finished conversation (title, summary, workspace,
 //!   files, a trimmed transcript), written by a cheap model call when the conversation
 //!   is archived. Searched by `recall`, scoped to the current workspace first.
@@ -13,6 +16,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+/// The profile's sections, in order.
+pub const SECTIONS: [&str; 4] = ["身份背景", "在做的事", "偏好习惯", "工具链"];
+/// Where a fact goes when no section is given.
+pub const DEFAULT_SECTION: &str = "偏好习惯";
+/// Marks a fact the reflection inferred but has not seen confirmed yet.
+pub const TENTATIVE: &str = "（推测）";
+
+const PROFILE_HEAD: &str = "# 关于我\n\n<!-- RikkaAgent 的长期记忆，每行一条。你让它记住的会马上写进来；它从对话里看出来的会在后台整理进来，\
+没把握的标着（推测）。你可以直接编辑或删除，你改过的条目它不会再动。 -->\n";
 
 /// Profile lines beyond this are not sent (keeps every request small).
 const PROFILE_MAX_CHARS: usize = 4000;
@@ -71,14 +84,44 @@ impl Memory {
             let _ = std::fs::write(&since_path, now.to_string());
             now
         });
-        let profile = dir.join("profile.md");
-        if !profile.exists() {
-            let _ = std::fs::write(
-                &profile,
-                "# 关于我\n\n<!-- RikkaAgent 的长期记忆：每行一条。助手会自动增改，你也可以直接编辑或删除。 -->\n\n",
-            );
+        let me = Self { dir, since, lock: Mutex::new(()) };
+        me.ensure_sections();
+        me
+    }
+
+    /// Give the profile its sections (older ones were a flat list: those facts go
+    /// under the default section).
+    fn ensure_sections(&self) {
+        let path = self.profile_path();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if SECTIONS.iter().all(|s| text.contains(&format!("## {s}"))) {
+            return;
         }
-        Self { dir, since, lock: Mutex::new(()) }
+        let facts: Vec<String> = text.lines().map(str::trim).filter(|l| l.starts_with("- ")).map(|l| l[2..].to_string()).collect();
+        let sections: Vec<(String, Vec<String>)> = SECTIONS
+            .iter()
+            .map(|s| (s.to_string(), if *s == DEFAULT_SECTION { facts.clone() } else { Vec::new() }))
+            .collect();
+        let _ = std::fs::write(&path, render_profile(&sections));
+    }
+
+    /// The profile as (section, facts) in file order. Facts outside a known section
+    /// count under the default one.
+    pub fn sections(&self) -> Vec<(String, Vec<String>)> {
+        parse_profile(&std::fs::read_to_string(self.profile_path()).unwrap_or_default())
+    }
+
+    fn write_sections(&self, sections: &[(String, Vec<String>)]) {
+        let _ = std::fs::write(self.profile_path(), render_profile(sections));
+    }
+
+    /// Change the profile under the lock (the reflection's edits).
+    pub fn edit_profile<R>(&self, f: impl FnOnce(&mut Vec<(String, Vec<String>)>) -> R) -> R {
+        let _g = self.lock.lock().unwrap();
+        let mut sections = self.sections();
+        let r = f(&mut sections);
+        self.write_sections(&sections);
+        r
     }
 
     pub fn profile_path(&self) -> PathBuf {
@@ -95,49 +138,69 @@ impl Memory {
 
     /// The profile's facts (the `- ` lines), for the system prompt. Empty: none yet.
     pub fn profile(&self) -> String {
-        let text = std::fs::read_to_string(self.profile_path()).unwrap_or_default();
         let mut out = String::new();
-        for line in text.lines().map(str::trim).filter(|l| l.starts_with("- ")) {
-            if out.len() + line.len() > PROFILE_MAX_CHARS {
-                break;
+        'outer: for (section, facts) in self.sections() {
+            if facts.is_empty() {
+                continue;
             }
-            out += line;
-            out.push('\n');
+            out += &format!("{section}：\n");
+            for f in facts {
+                if out.len() + f.len() > PROFILE_MAX_CHARS {
+                    break 'outer;
+                }
+                out += &format!("- {f}\n");
+            }
         }
         out
     }
 
     /// Save a fact. When `replaces` matches an existing line, that line is rewritten
     /// (a changed preference), so old and new never both reach the model.
-    pub fn remember(&self, fact: &str, replaces: Option<&str>) -> Option<String> {
+    /// Something the user asked to remember (or said about themselves), saved at once
+    /// under `section`. When `replaces` matches an existing fact, that one is rewritten
+    /// (a changed preference), so old and new never both reach the model.
+    pub fn remember(&self, fact: &str, replaces: Option<&str>, section: Option<&str>) -> Option<String> {
         let fact = fact.trim().trim_start_matches("- ").replace('\n', " ");
         if fact.is_empty() {
             return None;
         }
-        let _g = self.lock.lock().unwrap();
-        let path = self.profile_path();
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let new_line = format!("- {fact}");
-        if lines.iter().any(|l| l.trim() == new_line) {
-            return None;
-        }
-        let old = replaces.map(str::trim).filter(|r| !r.is_empty()).and_then(|r| {
-            let r = r.trim_start_matches("- ");
-            lines.iter().position(|l| l.trim().starts_with("- ") && l.contains(r))
-        });
-        match old {
-            Some(i) => lines[i] = new_line,
-            None => {
-                while lines.last().is_some_and(|l| l.trim().is_empty()) {
-                    lines.pop();
+        let section = section.filter(|s| SECTIONS.contains(s)).unwrap_or(DEFAULT_SECTION).to_string();
+        let replaces = replaces.map(|r| r.trim().trim_start_matches("- ").to_string()).filter(|r| !r.is_empty());
+        let done = self.edit_profile(|sections| {
+            if sections.iter().any(|(_, fs)| fs.iter().any(|f| f == &fact || f.trim_start_matches(TENTATIVE) == fact)) {
+                // Already known (maybe as a guess: now the user said it, so it is certain).
+                for (_, fs) in sections.iter_mut() {
+                    for f in fs.iter_mut().filter(|f| f.trim_start_matches(TENTATIVE) == fact) {
+                        *f = fact.clone();
+                    }
                 }
-                lines.push(new_line);
+                return None;
             }
-        }
-        let _ = std::fs::write(&path, lines.join("\n") + "\n");
-        crate::log!("memory: remembered {fact:?}{}", if old.is_some() { " (replaced)" } else { "" });
+            if let Some(r) = &replaces {
+                for (_, fs) in sections.iter_mut() {
+                    if let Some(f) = fs.iter_mut().find(|f| f.contains(r.as_str())) {
+                        *f = fact.clone();
+                        return Some(true);
+                    }
+                }
+            }
+            match sections.iter_mut().find(|(s, _)| *s == section) {
+                Some((_, fs)) => fs.push(fact.clone()),
+                None => sections.push((section.clone(), vec![fact.clone()])),
+            }
+            Some(false)
+        });
+        let replaced = done?;
+        crate::log!("memory: remembered {fact:?}{}", if replaced { " (replaced)" } else { "" });
         Some(fact)
+    }
+
+    /// Memory cards updated after `after_secs` (oldest first).
+    pub fn cards_since(&self, after_secs: u64) -> Vec<Card> {
+        let _g = self.lock.lock().unwrap();
+        let mut cards: Vec<Card> = self.load_cards().into_iter().filter(|c| c.updated_at > after_secs).collect();
+        cards.sort_by_key(|c| c.updated_at);
+        cards
     }
 
     fn load_cards(&self) -> Vec<Card> {
@@ -277,6 +340,36 @@ fn terms(query: &str) -> Vec<String> {
     out
 }
 
+fn parse_profile(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut sections: Vec<(String, Vec<String>)> = SECTIONS.iter().map(|s| (s.to_string(), Vec::new())).collect();
+    let mut current = DEFAULT_SECTION.to_string();
+    for line in text.lines().map(str::trim) {
+        if let Some(h) = line.strip_prefix("## ") {
+            current = h.trim().to_string();
+            if !sections.iter().any(|(s, _)| *s == current) {
+                sections.push((current.clone(), Vec::new()));
+            }
+        } else if let Some(f) = line.strip_prefix("- ") {
+            let f = f.trim();
+            if !f.is_empty() {
+                sections.iter_mut().find(|(s, _)| *s == current).expect("section").1.push(f.to_string());
+            }
+        }
+    }
+    sections
+}
+
+fn render_profile(sections: &[(String, Vec<String>)]) -> String {
+    let mut s = String::from(PROFILE_HEAD);
+    for (name, facts) in sections {
+        s += &format!("\n## {name}\n");
+        for f in facts {
+            s += &format!("- {f}\n");
+        }
+    }
+    s
+}
+
 /// The recall tool's answer for the model: matching cards, briefly.
 pub fn recall_result(cards: &[Card]) -> String {
     if cards.is_empty() {
@@ -326,13 +419,14 @@ pub fn tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "remember",
-                "description": "把关于用户的长期稳定事实存进记忆（偏好、习惯、常用工具链和技术栈、身份背景、对回答方式的要求）。\
-用户明确说“记住…”“以后…”“我习惯/我喜欢…”，或者从对话中能确定一条以后反复有用的事实时调用。\
-一次性的任务细节、临时状态、屏幕上的内容不要存。和已有记忆冲突时，用 replaces 指出要替换的旧条目。",
+                "description": "马上把用户让你记住的事存进长期记忆：用户说“记住…”“以后都…”，或者直接告诉你关于他自己的事（身份、专业、在做的项目、偏好、习惯、常用工具）。\
+从对话里间接看出来的（比如从他问的问题推测他的职业）不用你存，后台会定期整理。\
+不要存电脑环境、系统信息、目录、命令结果和一次性任务细节。和已有记忆冲突时，用 replaces 指出要替换的旧条目。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "fact": {"type": "string", "description": "一句话的事实，第三人称或无主语，例如“回答默认用中文，结论先行”"},
+                        "section": {"type": "string", "enum": SECTIONS, "description": "放进哪一栏（默认 偏好习惯）"},
                         "replaces": {"type": "string", "description": "被这条新事实取代的旧记忆原文（可选）"}
                     },
                     "required": ["fact"]
@@ -448,9 +542,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rikka-mem-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let m = Memory::new(dir.clone());
-        m.remember("包管理器用 npm", None);
-        m.remember("包管理器用 pnpm", Some("包管理器用 npm"));
-        assert_eq!(m.profile(), "- 包管理器用 pnpm\n");
+        m.remember("包管理器用 npm", None, Some("工具链"));
+        m.remember("包管理器用 pnpm", Some("包管理器用 npm"), None);
+        m.remember("物理方向博士生", None, Some("身份背景"));
+        assert_eq!(m.profile(), "身份背景：\n- 物理方向博士生\n工具链：\n- 包管理器用 pnpm\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

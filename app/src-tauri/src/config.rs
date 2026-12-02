@@ -19,12 +19,20 @@ pub struct Config {
     /// to api.deepseek.com measured ~1–2 s faster to first token.
     pub use_proxy: bool,
     pub hotkey: String,
+    /// Opens the main conversation (the timeline) directly. Empty: none.
+    pub main_hotkey: String,
     /// Minutes within which re-summoning in the same app continues the last conversation.
     pub resume_minutes: u64,
     /// Path to the DeepSeek Harness SDK runtime executable (agent mode). Empty: agent mode off.
     pub dsh_runtime: String,
     /// Model the agent runs on.
     pub agent_model: String,
+    /// When the agent wants to leave its workspace sandbox: "ask" the user (the eye
+    /// asks, the task waits), or "auto" allow it.
+    pub approvals: String,
+    /// When the eye stays at the screen edge: "always", "when_busy" (while a task runs
+    /// or a result waits to be seen), or "summon" (only briefly after dismissing).
+    pub presence: String,
 }
 
 impl Default for Config {
@@ -38,9 +46,12 @@ impl Default for Config {
             deep_effort: "high".into(),
             use_proxy: false,
             hotkey: "Alt+Space".into(),
+            main_hotkey: "Alt+Shift+Space".into(),
             resume_minutes: 5,
             dsh_runtime: String::new(),
             agent_model: "deepseek-flash".into(),
+            approvals: "ask".into(),
+            presence: "when_busy".into(),
         }
     }
 }

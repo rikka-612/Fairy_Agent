@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import MarkdownIt from "markdown-it";
 import texmath from "markdown-it-texmath";
 import katex from "katex";
 import "katex/dist/katex.min.css";
 import { FairyEye } from "./FairyEye";
+import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
 const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
@@ -17,9 +18,6 @@ const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
 
 type Mode = "compact" | "card";
 type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
-/** One agent step: a tool call (ok/durMs once finished) or a line of narration. */
-type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
-type MemoryOp = { kind: "remember" | "recall"; text: string };
 type Turn = {
   question: string;
   answer: string;
@@ -29,14 +27,18 @@ type Turn = {
   screen?: boolean;
   memory?: MemoryOp[];
 };
-type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; updatedAt: number };
+/** A past short conversation in the ← list. */
+type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
+/** The main conversation with Fairy (fairy.rs). */
+type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null };
+type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
+type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[] };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
   continued: boolean;
   canResume: boolean;
   turns: Turn[];
-  history: ConversationSummary[];
   pinned: boolean;
   /** Launcher x offset inside the window: 0, or 100 when the card unfolds leftward. */
   dx: number;
@@ -45,13 +47,23 @@ type PanelState = {
   hasApiKey: boolean;
   /** Thumbnail of the front window, captured at summon (null until ready / no permission). */
   screenThumb: string | null;
+  /** The conversation on screen (null: nothing asked yet). */
+  convId: string | null;
+  /** Its agent task: running, or ended without becoming a turn (failed / stopped). */
+  task: Task | null;
+  /** Background tasks of other conversations that need the user or are running. */
+  notices: Notice[];
+  /** Past short conversations, newest first. */
+  history: ConversationSummary[];
+  /** What the card shows: a short conversation, or the main conversation with Fairy. */
+  view: "short" | "main";
 };
 type StreamEvent =
   | { kind: "reasoning"; text: string }
   | { kind: "delta"; text: string }
   | { kind: "look" }
   | { kind: "memory"; op: MemoryOp }
-  | { kind: "delegate"; task: string; workspace: string }
+  | { kind: "delegate"; task: string; workspace: string; taskId: string }
   | { kind: "step"; step: Step }
   | { kind: "stepDone"; id: string; ok: boolean; durMs: number }
   | { kind: "done"; content: string; ttftMs: number | null; totalMs: number }
@@ -142,14 +154,14 @@ function Markdown({ text }: { text: string }) {
 const folderName = (p: string) => (p ? `${p.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}/` : "");
 
 /** Elapsed time since the agent took over, ticking while it runs. */
-function AgentClock({ since, running }: { since: number; running: boolean }) {
+function AgentClock({ since, until, running }: { since: number; until?: number | null; running: boolean }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!running) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [running]);
-  return <span className="agent-clock">{clock(Math.max(0, now - since))}</span>;
+  return <span className="agent-clock">{clock(Math.max(0, (until ?? now) - since))}</span>;
 }
 
 /**
@@ -259,6 +271,131 @@ function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
   );
 }
 
+/** What the agent wants to do outside its workspace, with allow / refuse. */
+function ApprovalBox({ task }: { task: Task }) {
+  if (!task.approval) return null;
+  const answer = (allow: boolean) => invoke("answer_approval", { taskId: task.id, allow });
+  return (
+    <div className="approval">
+      <div className="approval-head">需要你确认</div>
+      <div className="approval-action">{task.approval.action}</div>
+      <div className="approval-reason">{task.approval.reason}</div>
+      <div className="approval-buttons">
+        <button onClick={() => answer(false)}>拒绝</button>
+        <button className="primary" onClick={() => answer(true)}>允许</button>
+      </div>
+    </div>
+  );
+}
+
+/** The conversation's agent task as it runs (or how it ended, if it never became a turn). */
+function TaskView({ task }: { task: Task }) {
+  const running = isActive(task);
+  return (
+    <section className="turn live">
+      <div className="bubble">{task.question}</div>
+      <MemoryChips ops={task.memory} />
+      <div className="agent-line">
+        <span className="agent-tag">agent</span>
+        <span title={task.workspace}>{folderName(task.workspace)}</span>
+        <AgentClock since={task.startedMs} until={task.endedMs} running={running} />
+      </div>
+      <Steps steps={task.steps} running={running} />
+      <ApprovalBox task={task} />
+      {task.answer ? (
+        <Markdown text={task.answer} />
+      ) : (
+        running &&
+        task.state !== "needsApproval" && (
+          <div className="thinking-line">
+            <span className="shimmer">{task.steps.length ? "执行中" : "agent 启动中"}</span>
+          </div>
+        )
+      )}
+      {task.state === "stopped" && <div className="stopped">已停止</div>}
+      {task.state === "failed" && <div className="error">{task.error}</div>}
+    </section>
+  );
+}
+
+/** The main conversation: only what the user and Fairy said, like a chat with a person.
+ *  Fairy's tasks at work show as faint lines that open their short conversation. */
+function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: string | null; onOpenConv: (convId: string) => void }) {
+  const messages = view?.messages ?? [];
+  const answer = (taskId: string, allow: boolean) => invoke("answer_approval", { taskId, allow });
+  return (
+    <div className="main-chat">
+      {messages.length === 0 && live === null && <div className="main-empty">跟 Fairy 说点什么吧。要动手的事交给它，它会派人去做、盯着进度，做完告诉你。</div>}
+      {messages.map((m) =>
+        m.role === "user" ? (
+          <div className="main-row user" key={m.id}>
+            <div className="bubble">{m.text}</div>
+          </div>
+        ) : (
+          <div className="main-row fairy" key={m.id}>
+            <div className="main-eye">
+              <FairyEye size={24} />
+            </div>
+            <div className="main-say">
+              <Markdown text={m.text} />
+              {m.approvalTask && view?.pending.includes(m.approvalTask) && (
+                <div className="main-approve">
+                  <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
+                  <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
+                </div>
+              )}
+            </div>
+          </div>
+        ),
+      )}
+      {live !== null && (
+        <div className="main-row fairy">
+          <div className="main-eye">
+            <FairyEye size={24} state="thinking" />
+          </div>
+          <div className="main-say">{live ? <Markdown text={live} /> : <span className="main-typing"><i /><i /><i /></span>}</div>
+        </div>
+      )}
+      {(view?.tasks ?? []).map((t) => (
+        <button className="main-task" key={t.id} onClick={() => onOpenConv(t.convId)} title="打开这件事的短对话">
+          <span className={`notice-mark ${t.state === "needsApproval" ? "wait" : ""}`} />
+          <span className="main-task-text">
+            {t.title}
+            {t.step ? ` · ${t.step}` : ""}
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+const NOTICE_LABEL: Record<Notice["kind"], string> = { approval: "要你确认", done: "做完了", failed: "没做成", running: "在做", fairy: "Fairy" };
+
+/** One background task that needs the user: what it is, and what to do about it. */
+function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void; more?: number }) {
+  const answer = (allow: boolean) => invoke("answer_approval", { taskId: n.taskId, allow });
+  return (
+    <div className={`notice-row n-${n.kind}`} onMouseDown={(e) => e.preventDefault()}>
+      <span className="notice-mark" />
+      <button className="notice-text" onClick={() => onOpen(n)} title={n.fairy ? "打开和 Fairy 的主对话" : "打开这个任务的对话"}>
+        <span className="notice-kind">{n.fairy ? "Fairy" : NOTICE_LABEL[n.kind]}</span>
+        <span className="notice-body">{n.kind === "done" || n.kind === "running" ? n.title : n.text}</span>
+      </button>
+      {n.kind === "approval" ? (
+        <>
+          <button className="notice-btn" onClick={() => answer(false)}>拒绝</button>
+          <button className="notice-btn primary" onClick={() => answer(true)}>允许</button>
+        </>
+      ) : n.kind !== "running" ? (
+        <button className="notice-x" title="知道了" aria-label="知道了" onClick={() => invoke("dismiss_notice", { taskId: n.taskId })}>
+          <svg viewBox="0 0 16 16" width="10" height="10"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
+        </button>
+      ) : null}
+      {!!more && <span className="notice-more">+{more}</span>}
+    </div>
+  );
+}
+
 export default function App() {
   const [state, setState] = useState<PanelState | null>(null);
   const dx = state?.dx ?? 0;
@@ -275,6 +412,27 @@ export default function App() {
   // the user pins it with the thumbnail button.
   const [attachScreen, setAttachScreen] = useState(false);
   const [live, setLive] = useState<Live | null>(null);
+  // The agent task of the conversation on screen (owned by the backend; see tasks.rs).
+  const [agentTask, setAgentTask] = useState<Task | null>(null);
+  // Background tasks of other conversations that need the user.
+  const [notices, setNotices] = useState<Notice[]>([]);
+  const convIdRef = useRef<string | null>(null);
+  const viewRef = useRef<"short" | "main">("short");
+  const pendingTaskRef = useRef<string | null>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  // The main conversation with Fairy, and Fairy's reply while it streams in.
+  const [mainView, setMainView] = useState<MainView | null>(null);
+  const [mainLive, setMainLive] = useState<string | null>(null);
+  const refreshMain = useCallback(async () => setMainView(await invoke<MainView>("main_state")), []);
+  // A guess at what the user will say next, shown grey in the input (Tab takes it).
+  const [suggestion, setSuggestion] = useState("");
+  const suggestSeq = useRef(0);
+  // ← list of past short conversations (launcher only).
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyClosing, setHistoryClosing] = useState(false);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const historyCloseTimer = useRef(0);
   const [status, setStatus] = useState<Status>("idle");
   const [metrics, setMetrics] = useState("");
   const [flying, setFlying] = useState(false);
@@ -283,7 +441,7 @@ export default function App() {
   // The card's own fade-in is for opening straight into a card; when the launcher
   // expands into it, the morph is the entrance.
   const [cardIntro, setCardIntro] = useState(true);
-  const [collapsing, setCollapsing] = useState(false); // card → launcher in progress
+  const [collapsing, setCollapsing] = useState(false); // card → launcher in progress ("+")
   // Docking (see dock.rs): the card folds into the eye, which then lives in the dock
   // window at the screen edge until it is recalled and the card unfolds again.
   const [dock, setDock] = useState<"none" | "folding" | "docked" | "unfolding">("none");
@@ -298,11 +456,6 @@ export default function App() {
   const noteChipRef = useRef<HTMLDivElement>(null);
   const eyeSlotRef = useRef<HTMLDivElement>(null);
   const pillSlotRef = useRef<HTMLDivElement>(null);
-  const drawerRef = useRef<HTMLDivElement>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [historyClosing, setHistoryClosing] = useState(false);
-  const [historyIdx, setHistoryIdx] = useState(0);
-  const historyCloseTimer = useRef(0);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -311,10 +464,19 @@ export default function App() {
   const flyerRef = useRef<HTMLDivElement>(null);
   const expandPending = useRef(false);
 
-  const applyState = useCallback((s: PanelState) => {
+  /** Take a panel state: the conversation, its task and the notices go with it. */
+  const takeState = useCallback((s: PanelState) => {
     setState(s);
+    convIdRef.current = s.convId;
+    viewRef.current = s.view;
+    setAgentTask(s.task);
+    setNotices(s.notices);
+    if (s.view === "main") refreshMain();
+  }, [refreshMain]);
+  const applyState = useCallback((s: PanelState) => {
+    takeState(s);
     setMode(s.mode);
-  }, []);
+  }, [takeState]);
   const refresh = useCallback(async () => applyState(await invoke<PanelState>("panel_state")), [applyState]);
 
   useEffect(() => {
@@ -335,7 +497,22 @@ export default function App() {
     });
     const unTakeover = listen("panel:dock_takeover", () => setEyeTaken(true));
     const unScreen = listen("panel:screen", () => refresh());
+    const unTask = listen<Task>("task:update", ({ payload: t }) => {
+      if (t.convId === convIdRef.current || t.id === pendingTaskRef.current) setAgentTask(t);
+    });
+    // A task's answer became a turn of its conversation: show the turn.
+    const unConv = listen<string>("conv:changed", ({ payload }) => {
+      if (payload === convIdRef.current) invoke<PanelState>("panel_state").then(takeState);
+    });
+    const unMain = listen("main:changed", () => {
+      if (viewRef.current === "main") invoke<PanelState>("panel_state").then(takeState);
+    });
+    const unPresence = listen<PresenceState>("presence:state", ({ payload }) =>
+      setNotices(payload.notices.filter((n) => n.convId !== convIdRef.current)),
+    );
     const unRestore = listen("panel:restore", () => {
+      // Back from the eye: what the task did meanwhile (and it now counts as seen).
+      invoke<PanelState>("panel_state").then(takeState);
       setEyeTaken(false);
       setRestored(true);
       setEyeSeq((n) => n + 1);
@@ -360,10 +537,6 @@ export default function App() {
       await refresh();
       foldAnims.current.forEach((a) => a.cancel());
       foldAnims.current = [];
-      clearTimeout(historyCloseTimer.current);
-      setHistoryOpen(false);
-      setHistoryClosing(false);
-      setHistoryIdx(0);
       setEyeTaken(false);
       setRestored(false);
       setDock("none");
@@ -376,6 +549,11 @@ export default function App() {
       setIncludeContext(true);
       setAttachScreen(false);
       setLive(null);
+      setMainLive(null);
+      clearTimeout(historyCloseTimer.current);
+      setHistoryOpen(false);
+      setHistoryClosing(false);
+      setHistoryIdx(0);
       setMetrics("");
       setFlying(false);
       setStatus("idle");
@@ -393,6 +571,10 @@ export default function App() {
       unTakeover.then((f) => f());
       unRestore.then((f) => f());
       unScreen.then((f) => f());
+      unTask.then((f) => f());
+      unConv.then((f) => f());
+      unPresence.then((f) => f());
+      unMain.then((f) => f());
       unExpired.then((f) => f());
       unDebug.then((f) => f());
     };
@@ -459,9 +641,9 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [mode]);
 
-  // "+" (new conversation): the expand transition played backwards. Content fades,
-  // the card folds back into the pill, the dot flies home and grows into the eye;
-  // then the window shrinks under an identical-looking launcher.
+  // "+" in the card: the expand transition played backwards. Content fades, the card
+  // folds back into the pill, the dot flies home and grows into the eye; then the
+  // window shrinks under an identical-looking launcher with a fresh short conversation.
   useLayoutEffect(() => {
     if (!collapsing) return;
     const anims: Animation[] = [];
@@ -477,9 +659,9 @@ export default function App() {
     let cancelled = false;
     Promise.all(anims.map((a) => a.finished)).then(async () => {
       if (cancelled) return;
-      const s = await invoke<PanelState>("new_conversation");
-      setState(s);
+      takeState(await invoke<PanelState>("new_conversation"));
       setLive(null);
+      setMainLive(null);
       setStatus("idle");
       setMetrics("");
       setInput("");
@@ -502,7 +684,7 @@ export default function App() {
     if (dock !== "folding") return;
     const anims: Animation[] = [];
     if (mode === "compact") {
-      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, drawerRef.current]) {
+      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, bubbleRef.current, drawerRef.current]) {
         if (el) {
           anims.push(
             el.animate([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-6px) scale(0.97)" }], {
@@ -549,7 +731,7 @@ export default function App() {
     if (dock !== "unfolding") return;
     const anims: Animation[] = [];
     if (mode === "compact") {
-      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, drawerRef.current]) {
+      for (const el of [pillSlotRef.current, chipRef.current, noteChipRef.current, bubbleRef.current, drawerRef.current]) {
         if (el) {
           anims.push(
             el.animate([{ opacity: 0, transform: "translateY(5px) scale(0.98)" }, { opacity: 1, transform: "none" }], {
@@ -649,24 +831,19 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, openSeq, leaving, collapsing, shift, dx, dock, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
 
-  // While docked, the dock window shows what the agent is doing.
-  useEffect(() => {
-    if (dock === "none") return;
-    const phase = status === "thinking" ? "running" : live?.error === STOPPED ? "stopped" : status === "error" ? "error" : "done";
-    const lastTool = [...(live?.steps ?? [])].reverse().find((st) => st.kind === "tool");
-    const text =
-      phase === "running" ? (lastTool?.text ?? "agent 启动中") : phase === "done" ? "完成 · 点击查看" : phase === "error" ? "出错 · 点击查看" : "已停止";
-    emit("dock:status", { phase, text });
-  }, [dock, status, live]);
-
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [state?.turns.length, live?.answer, live?.question]);
+  }, [state?.turns.length, state?.view, mainView?.messages.length, mainView?.tasks.length, mainLive, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
 
   /** Compact → card with the full transition: pill grows into the card, the eye
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
   const canAskSelection = includeContext && !!state?.snapshot.selectedText;
+  /** The conversation's agent task is still at work (it runs on when the panel goes). */
+  const agentBusy = isActive(agentTask);
+  /** The card shows the main conversation with Fairy. */
+  const isMain = mode === "card" && state?.view === "main";
+  const busy = status === "thinking" || agentBusy;
 
   const expandToCard = () => {
     // The launcher keeps its blur until the opaque card covers it (see the morph
@@ -678,15 +855,10 @@ export default function App() {
     resizeFor("card").then(() => setMode("card"));
   };
 
-  const switchMode = async (m: Mode) => {
-    await resizeFor(m);
-    setMode(m);
-  };
-
   const send = async (deep: boolean) => {
     // With selected text attached, an empty input is a valid question about the selection.
     const question = input.trim() || (canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
-    if (!question || status === "thinking") return;
+    if (!question || busy) return;
     setInput("");
     setMetrics("");
     setStatus("thinking");
@@ -718,6 +890,7 @@ export default function App() {
         reasoning = "";
         workspace = ev.workspace;
         agentSince = Date.now();
+        pendingTaskRef.current = ev.taskId;
       } else if (ev.kind === "step") steps = [...steps, ev.step];
       else if (ev.kind === "stepDone")
         steps = steps.map((st) => (st.id === ev.id ? { ...st, ok: ev.ok, durMs: ev.durMs } : st));
@@ -742,13 +915,44 @@ export default function App() {
     clearTimeout(frame);
     flush();
     setStatus(failed ? "error" : "done");
-    const next = await invoke<PanelState>("panel_state");
-    setState(next);
+    takeState(await invoke<PanelState>("panel_state"));
+    pendingTaskRef.current = null;
     setLive((l) => (l?.error ? l : null)); // a failed turn is not in history; keep it visible
+  };
+
+  /** ↓ in the launcher (or a Fairy notice): the main conversation with Fairy. */
+  const openMain = async () => {
+    if (historyOpen) closeHistory();
+    takeState(await invoke<PanelState>("open_main"));
+    setLive(null);
+    setStatus("idle");
+    setMetrics("");
+    if (mode === "compact") expandToCard();
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  /** Open a short conversation (a Fairy task's, from the main view). */
+  const openConversation = async (convId: string) => {
+    takeState(await invoke<PanelState>("open_conversation", { id: convId }));
+    setLive(null);
+    setStatus("done");
+    setMetrics("");
+  };
+
+  /** A notice was clicked: Fairy's open the main conversation, a task's its short one. */
+  const openNotice = async (n: Notice) => {
+    if (n.fairy) return openMain();
+    if (historyOpen) closeHistory();
+    const s = await invoke<PanelState>("open_task", { taskId: n.taskId });
+    takeState(s);
+    setLive(null);
+    setStatus("done");
+    if (mode === "compact") expandToCard();
   };
 
   const history = state?.history ?? [];
 
+  /** ← in the launcher: past short conversations. */
   const openHistory = async () => {
     clearTimeout(historyCloseTimer.current);
     setHistoryClosing(false);
@@ -776,14 +980,15 @@ export default function App() {
     setHistoryOpen(false);
     setHistoryClosing(false);
     const s = await invoke<PanelState>("open_conversation", { id });
-    setState(s);
+    takeState(s);
+    setLive(null);
     setStatus("done");
     expandToCard();
   };
 
   const deleteHistory = async (id: string) => {
     const s = await invoke<PanelState>("delete_conversation", { id });
-    setState(s);
+    takeState(s);
     setHistoryIdx((i) => Math.max(0, Math.min(i, s.history.length - 1)));
   };
 
@@ -793,15 +998,47 @@ export default function App() {
     active?.scrollIntoView({ block: "nearest" });
   }, [historyOpen, historyIdx]);
 
+  /** Say something to Fairy; its reply streams in. */
+  const sendMain = async () => {
+    const text = input.trim();
+    if (!text || mainLive !== null) return;
+    setInput("");
+    setMainLive("");
+    let reply = "";
+    let frame = 0;
+    const channel = new Channel<StreamEvent>();
+    channel.onmessage = (ev) => {
+      if (ev.kind === "delta") reply += ev.text;
+      if (!frame) frame = window.setTimeout(() => {
+        frame = 0;
+        setMainLive(reply.trim());
+      }, 16);
+    };
+    try {
+      await invoke("main_ask", { text, onEvent: channel });
+    } catch (e) {
+      invoke("frontend_log", { msg: `main_ask failed: ${e}` });
+    }
+    clearTimeout(frame);
+    await refreshMain();
+    setMainLive(null);
+  };
+
   const onKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
+    if (e.key === "Tab" && ghost) {
+      e.preventDefault();
+      setInput(ghost);
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (mode === "compact" && historyOpen && !historyClosing && history.length > 0) {
         const chosen = history[Math.min(historyIdx, history.length - 1)];
         if (chosen) return pickHistory(chosen.id);
       }
-      send(e.metaKey || e.ctrlKey);
+      if (isMain) sendMain();
+      else send(e.metaKey || e.ctrlKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
       if (mode === "compact" && historyOpen) {
@@ -810,49 +1047,49 @@ export default function App() {
       }
       // A running agent keeps working: Esc parks the card at the screen edge (docks);
       // a streaming quick answer just stops.
-      if (status === "thinking" && live?.workspace === undefined) invoke("stop");
+      if (!isMain && status === "thinking" && live?.workspace === undefined && !agentBusy) invoke("stop");
       else invoke("hide_panel");
+    } else if (mode === "compact" && !input && historyOpen && !historyClosing && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      // Inside the ← list: move the selection (↑ past the top closes it).
+      e.preventDefault();
+      if (e.key === "ArrowDown") setHistoryIdx((i) => (history.length ? (i + 1) % history.length : 0));
+      else if (historyIdx <= 0) closeHistory();
+      else setHistoryIdx((i) => i - 1);
+    } else if (e.key === "ArrowLeft" && !input && mode === "compact") {
+      e.preventDefault();
+      if (historyOpen && !historyClosing) closeHistory();
+      else openHistory();
     } else if (e.key === "ArrowDown" && !input && mode === "compact") {
       e.preventDefault();
-      if (!historyOpen || historyClosing) {
-        openHistory();
-      } else if (history.length > 0) {
-        setHistoryIdx((i) => (i + 1) % history.length);
-      }
-    } else if (e.key === "ArrowUp" && !input && mode === "compact") {
-      if (historyOpen && !historyClosing) {
-        e.preventDefault();
-        if (historyIdx <= 0 || history.length === 0) closeHistory();
-        else setHistoryIdx((i) => i - 1);
-      } else if (state?.canResume) {
-        e.preventDefault();
-        const s = await invoke<PanelState>("resume_previous");
-        setState(s);
-        setStatus("done");
-        expandToCard();
-      }
+      openMain();
+    } else if (e.key === "ArrowUp" && !input && mode === "compact" && state?.canResume) {
+      e.preventDefault();
+      const s = await invoke<PanelState>("resume_previous");
+      takeState(s);
+      setStatus("done");
+      expandToCard();
     } else if (e.key === "n" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       newConversation();
     }
   };
 
+  /** "+" / ⌘N: a fresh short conversation. From the card (a short one or the main
+   *  conversation) it folds back into the launcher; agent tasks keep running. */
   const newConversation = async () => {
+    if (status === "thinking" && !agentBusy) invoke("stop");
     if (mode === "card") {
       if (collapsing) return;
-      invoke("stop");
       blur([], 120);
       setGlass(false);
       setCollapsing(true);
       return;
     }
-    const s = await invoke<PanelState>("new_conversation");
-    setState(s);
+    takeState(await invoke<PanelState>("new_conversation"));
     setLive(null);
     setStatus("idle");
     setMetrics("");
-    await switchMode("compact");
-    setOpenSeq((n) => n + 1);
+    if (mode === "compact") setOpenSeq((n) => n + 1);
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
@@ -869,30 +1106,69 @@ export default function App() {
 
   const label = contextLabel(state?.snapshot);
   const turns = state?.turns ?? [];
+  const taskShown = agentTask && !agentTask.settled && (isActive(agentTask) || !live) ? agentTask : null;
+  const liveShown = live && !isActive(agentTask) ? live : null;
+  // Guess the next line whenever the conversation on screen settles on a new state.
+  const settled = mode === "card" && status !== "thinking" && mainLive === null && !agentBusy && !collapsing;
+  useEffect(() => {
+    const id = ++suggestSeq.current;
+    setSuggestion("");
+    if (!settled) return;
+    const t = window.setTimeout(async () => {
+      const next = await invoke<string>("suggest_next").catch(() => "");
+      if (id === suggestSeq.current) setSuggestion(next);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [settled, state?.convId, state?.view, state?.turns.length, mainView?.messages.length]);
+  const ghost = settled && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
+
   const composer = (
     <div className={`composer in-${mode}`}>
-      <textarea
-        ref={inputRef}
-        rows={1}
-        value={input}
-        placeholder={
-          mode === "card"
-            ? "继续追问…"
-            : canAskSelection
-              ? "问点什么… 回车直接解释选中内容"
-              : state?.canResume
-                ? "问点什么… ↑ 上次 · ↓ 历史"
-                : "问点什么…"
-        }
-        onChange={(e) => {
-          setInput(e.target.value);
-          if (e.target.value && historyOpen) closeHistory();
-        }}
-        onKeyDown={onKeyDown}
-        spellCheck={false}
-      />
-      {status === "thinking" ? (
-        <button className="send stop" onClick={() => invoke("stop")} aria-label="停止" title="停止（esc）">
+      <div className="input-wrap">
+        {ghost && (
+          <div className="ghost" aria-hidden>
+            <span className="ghost-typed">{input}</span>
+            {ghost.slice(input.length)}
+          </div>
+        )}
+        <textarea
+          ref={inputRef}
+          rows={1}
+          value={input}
+          placeholder={
+            ghost
+              ? ""
+              : isMain
+              ? "跟 Fairy 说…"
+              : mode === "card"
+              ? "继续追问…"
+              : canAskSelection
+                ? "问点什么… 回车直接解释选中内容"
+                : state?.canResume
+                  ? "问点什么… ↑ 上次 · ← 历史 · ↓ Fairy"
+                  : "问点什么…"
+          }
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (e.target.value && historyOpen) closeHistory();
+          }}
+          onKeyDown={onKeyDown}
+          spellCheck={false}
+        />
+      </div>
+      {isMain ? (
+        <button className={`send ${input.trim() ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
+          <svg viewBox="0 0 16 16" width="14" height="14">
+            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      ) : busy ? (
+        <button
+          className="send stop"
+          onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
+          aria-label="停止"
+          title={agentBusy ? "停止 agent" : "停止（esc）"}
+        >
           <svg viewBox="0 0 16 16" width="12" height="12">
             <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
           </svg>
@@ -917,6 +1193,11 @@ export default function App() {
         <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, opacity: eyeTaken ? 0 : undefined }} onMouseDown={startDrag} title="拖动以移动">
           <FairyEye key={eyeSeq} size={EYE.size} />
         </div>
+        {notices.length > 0 && (
+          <div className="eye-bubble" ref={bubbleRef} style={{ left: EYE.x + EYE.size + 10, top: 18, maxWidth: PILL.x + PILL.w - (EYE.x + EYE.size + 10) }}>
+            <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />
+          </div>
+        )}
         {label && (
           <button
             ref={chipRef}
@@ -964,9 +1245,9 @@ export default function App() {
                     <div className="history-main">
                       <div className="history-title">{h.title}</div>
                       <div className="history-meta">
-                        {h.isAgent && <span className="history-badge">agent</span>}
-                        {h.app && <span>{h.app}</span>}
-                        <span>{h.turnCount} 轮</span>
+                        {h.byFairy ? <span className="history-badge fairy">Fairy 派的</span> : h.isAgent && <span className="history-badge">agent</span>}
+                        {h.app && !h.byFairy && <span>{h.app}</span>}
+                        <span>{h.turnCount > 0 ? `${h.turnCount} 轮` : "进行中"}</span>
                         <span className="history-time">{relTime(h.updatedAt)}</span>
                       </div>
                     </div>
@@ -1014,15 +1295,27 @@ export default function App() {
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 2.5h4l-.6 4 2.1 2H4.5l2.1-2zM8 8.5V14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>
               </button>
             </div>
-            {state?.screenThumb && (
-              <ScreenThumb src={state.screenThumb} on={attachScreen} onToggle={() => setAttachScreen((v) => !v)} small />
+            {isMain ? (
+              <span className="head-ctx main-title">Fairy</span>
+            ) : (
+              <>
+                {state?.screenThumb && (
+                  <ScreenThumb src={state.screenThumb} on={attachScreen} onToggle={() => setAttachScreen((v) => !v)} small />
+                )}
+                {label && <span className="head-ctx">{includeContext ? label : `${label}（未附带）`}</span>}
+              </>
             )}
-            {label && <span className="head-ctx">{includeContext ? label : `${label}（未附带）`}</span>}
           </header>
+          {!isMain && notices.length > 0 && (
+            <div className="notice-strip">
+              <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />
+            </div>
+          )}
 
           <div className="scroll" ref={scrollRef}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
-            {turns.map((t, i) => (
+            {isMain && <MainChat view={mainView} live={mainLive} onOpenConv={openConversation} />}
+            {!isMain && turns.map((t, i) => (
               <section className="turn" key={i}>
                 <div className="bubble">{t.question}</div>
                 {t.screen && <div className="screen-note">附了屏幕截图</div>}
@@ -1040,42 +1333,43 @@ export default function App() {
                 </div>
               </section>
             ))}
-            {live && (
+            {!isMain && taskShown && <TaskView task={taskShown} />}
+            {!isMain && liveShown && (
               <section className="turn live">
-                <div className="bubble">{live.question}</div>
-                {live.looked && state?.screenThumb && (
+                <div className="bubble">{liveShown.question}</div>
+                {liveShown.looked && state?.screenThumb && (
                   <div className="screen-look">
                     <img src={state.screenThumb} alt="" />
                     <span>{attachScreen ? "附带了屏幕截图" : "看了一眼屏幕"}</span>
                   </div>
                 )}
-                <MemoryChips ops={live.memory} />
-                {live.workspace !== undefined && (
+                <MemoryChips ops={liveShown.memory} />
+                {liveShown.workspace !== undefined && (
                   <div className="agent-line">
                     <span className="agent-tag">agent</span>
-                    <span title={live.workspace}>{folderName(live.workspace)}</span>
-                    {live.agentSince !== undefined && <AgentClock since={live.agentSince} running={status === "thinking"} />}
+                    <span title={liveShown.workspace}>{folderName(liveShown.workspace)}</span>
+                    {liveShown.agentSince !== undefined && <AgentClock since={liveShown.agentSince} running={status === "thinking"} />}
                   </div>
                 )}
-                <Steps steps={live.steps} running={!live.answer && !live.error} />
-                {live.answer ? (
-                  <Markdown text={live.answer} />
+                <Steps steps={liveShown.steps} running={!liveShown.answer && !liveShown.error} />
+                {liveShown.answer ? (
+                  <Markdown text={liveShown.answer} />
                 ) : (
-                  !live.error && (
+                  !liveShown.error && (
                     <div className="thinking-line">
                       <span className="shimmer">
-                        {live.workspace !== undefined
-                          ? live.steps.length
+                        {liveShown.workspace !== undefined
+                          ? liveShown.steps.length
                             ? "执行中"
                             : "agent 启动中"
-                          : live.reasoning
-                            ? `思考中 · ${live.reasoning.length} 字`
+                          : liveShown.reasoning
+                            ? `思考中 · ${liveShown.reasoning.length} 字`
                             : "思考中"}
                       </span>
                     </div>
                   )
                 )}
-                {live.error && <div className={live.error === STOPPED ? "stopped" : "error"}>{live.error === STOPPED ? "已停止" : live.error}</div>}
+                {liveShown.error && <div className={liveShown.error === STOPPED ? "stopped" : "error"}>{liveShown.error === STOPPED ? "已停止" : liveShown.error}</div>}
               </section>
             )}
           </div>
@@ -1083,12 +1377,12 @@ export default function App() {
           <footer className="card-foot">
             {composer}
             <div className="hint">
-              <span>↩ 发送 · {MOD}↩ 深度 · esc {status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</span>
+              <span>{isMain ? "↩ 发送 · esc 收起" : <>↩ 发送 · {MOD}↩ 深度 · esc {agentBusy ? "收到边缘（agent 继续做）" : status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</>}</span>
               <span>{metrics}</span>
             </div>
           </footer>
         </div>
-        {!flying && !collapsing && (dock === "none" || dock === "unfolding") && <div className={`dot ${status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
+        {!flying && !collapsing && (dock === "none" || dock === "unfolding") && <div className={`dot ${agentBusy ? "thinking" : status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
       </div>
       {dock === "unfolding" && (
         <div className="dock-eye-fold" ref={dockEyeRef} style={{ left: DOT.cx - DOCK_EYE / 2, top: DOT.cy - DOCK_EYE / 2 }}>

@@ -1,8 +1,10 @@
 //! The dock: dismissing the panel smoothly morphs it into the Fairy eye and glides it
 //! to the screen edge in a single continuous motion (no stop-and-go two-step).
-//! - With an active agent task: the eye stays with a flat status pill until recalled.
-//! - Without an agent task: the eye has no pill and fades out after 5 seconds.
+//! - While something needs the user or a task runs (`presence::wants_to_stay`): the eye
+//!   stays with a speech bubble until recalled.
+//! - Otherwise: the eye alone, fading out after 5 seconds.
 //! Clicking the eye (or pressing the hotkey) brings the panel back; dragging moves it.
+//! The eye can also come up on its own, with no panel behind it (`show_standalone`).
 //!
 //! Architecture for one fluid motion:
 //! - On dismiss, `dock` is positioned at the panel's eye/dot and shown on top of `main`
@@ -16,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::PhysicalPosition;
 
 /// Dock window size (logical px); must match the dock window in tauri.conf.json.
-pub const DOCK_W: f64 = 300.0;
-pub const DOCK_H: f64 = 64.0;
+pub const DOCK_W: f64 = 360.0;
+pub const DOCK_H: f64 = 112.0;
 /// Center of the eye inside the dock window (logical px); the frontend matches it.
 const EYE_CX: f64 = DOCK_W - 32.0;
 const EYE_CY: f64 = DOCK_H / 2.0;
@@ -43,7 +45,7 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
     let main = panel(app);
     let k = main.scale_factor().unwrap_or(1.0);
     let Ok(p) = main.outer_position() else { return false };
-    let agent = state.dsh.is_busy();
+    let agent = presence::wants_to_stay(app);
     let (mode, home, show_gen) = {
         let mut g = state.inner.lock().unwrap();
         if g.docked || g.dock_pending.is_some() {
@@ -55,7 +57,6 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
         };
         let home = (p.x + (cx * k).round() as i32, p.y + (cy * k).round() as i32);
         g.docked = true;
-        g.dock_agent = agent;
         g.dock_home = Some(home);
         (g.mode, home, g.show_gen)
     };
@@ -106,8 +107,12 @@ pub fn dock_shown(app: AppHandle) {
 }
 
 fn launch(app: &AppHandle) {
-    let Some(l) = LAUNCH.lock().unwrap().take() else { return };
     let Some(dock) = dock_window(app) else { return };
+    let Some(l) = LAUNCH.lock().unwrap().take() else {
+        // No flight (the eye came up on its own): just reveal the painted frame.
+        set_dock_alpha(app, &dock, 1.0);
+        return;
+    };
     let main = panel(app);
     // The dock has painted its fresh state (`dock_shown`): now it may be seen.
     set_dock_alpha(app, &dock, 1.0);
@@ -153,6 +158,7 @@ fn launch(app: &AppHandle) {
             std::thread::sleep(Duration::from_millis(start_delay));
         }
         fly(&dock, l.start, l.end, l.ms, l.lift, true);
+        *LAST_SPOT.lock().unwrap() = Some(l.end);
         let _ = dock.emit("dock:landed", ());
     });
 }
@@ -171,7 +177,11 @@ pub fn dock_recall(app: AppHandle) {
         }
         (g.dock_home, g.mode)
     };
-    let Some(home) = home else { return };
+    // The eye came up on its own: there is no panel to fly back into; open one.
+    let Some(home) = home else {
+        presence::presence_open(app.clone(), None);
+        return;
+    };
     if RECALLING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -192,7 +202,6 @@ pub fn dock_recall(app: AppHandle) {
         {
             let mut g = state.inner.lock().unwrap();
             g.docked = false;
-            g.dock_agent = false;
             g.prev_focus = prev;
             g.show_gen += 1;
             g.hide_pending = None;
@@ -236,9 +245,10 @@ fn set_dock_alpha(app: &AppHandle, dock: &WebviewWindow, alpha: f64) {
 #[tauri::command]
 pub fn dock_expired(app: AppHandle) {
     let state = app.state::<App>();
+    let stay = presence::wants_to_stay(&app);
     let anchor = {
         let mut g = state.inner.lock().unwrap();
-        if !g.docked || g.dock_agent || RECALLING.load(Ordering::SeqCst) {
+        if !g.docked || stay || RECALLING.load(Ordering::SeqCst) {
             return;
         }
         g.docked = false;
@@ -306,8 +316,53 @@ pub fn dock_drag_move(app: AppHandle, dx: f64, dy: f64) {
 }
 
 #[tauri::command]
-pub fn dock_drag_end() {
+pub fn dock_drag_end(app: AppHandle) {
     *DRAG.lock().unwrap() = None;
+    if let Some(p) = dock_window(&app).and_then(|d| d.outer_position().ok()) {
+        *LAST_SPOT.lock().unwrap() = Some((p.x, p.y));
+    }
+}
+
+/// Where the dock window last rested (physical px), for the eye coming up on its own.
+static LAST_SPOT: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+/// Bring the eye up at the screen edge with no panel behind it (a task needs the
+/// user, or `presence: "always"`): where it last rested, else level with the panel's
+/// spot on the right edge.
+pub fn show_standalone(app: &AppHandle) {
+    let state = app.state::<App>();
+    let Some(dock) = dock_window(app) else { return };
+    let main = panel(app);
+    let k = dock.scale_factor().unwrap_or(1.0);
+    let spot = LAST_SPOT.lock().unwrap().or_else(|| {
+        let anchor = state.inner.lock().unwrap().anchor.or_else(|| default_anchor(app))?;
+        let home = (anchor.0 + (LAUNCHER_EYE_CX * k).round() as i32, anchor.1 + (LAUNCHER_EYE_CY * k).round() as i32);
+        Some(edge_spot(&main, home, k))
+    });
+    let Some(spot) = spot else { return };
+    {
+        let mut g = state.inner.lock().unwrap();
+        if g.docked {
+            return;
+        }
+        g.docked = true;
+        g.dock_home = None;
+    }
+    RECALLING.store(false, Ordering::SeqCst);
+    *LAUNCH.lock().unwrap() = None;
+    move_window(&dock, spot.0, spot.1);
+    let _ = dock.emit("dock:show", serde_json::json!({ "agent": true, "from": "standalone", "ms": 0 }));
+    set_dock_alpha(app, &dock, 0.0);
+    show_passive(app, &dock);
+    log!("dock: eye up on its own at {spot:?}");
+    // Revealed once painted (`dock_shown`); fallback after 350 ms.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        if let Some(d) = dock_window(&app) {
+            set_dock_alpha(&app, &d, 1.0);
+        }
+    });
 }
 
 /// While docked the hotkey recalls the panel (the dock plays its part first).

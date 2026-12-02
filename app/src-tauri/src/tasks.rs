@@ -1,0 +1,370 @@
+//! Background agent tasks.
+//!
+//! An agent turn is a `Task` owned by the backend, not by the panel: it keeps running
+//! while the panel is hidden or shows another conversation, and several can run at
+//! once (each in its own runtime process, see dsh.rs). Every change is broadcast as
+//! `task:update` (the whole task), and the eye at the screen edge is told what needs
+//! the user (`presence.rs`).
+//!
+//! Tasks are kept in `<app data>/tasks.json` (newest first). One that was running when
+//! the app quit comes back as failed.
+
+use crate::memory::MemoryOp;
+use crate::session::Step;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use tokio::sync::oneshot;
+
+const MAX_TASKS: usize = 50;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskState {
+    Running,
+    /// Waiting for the user to allow or refuse one operation (`Task::approval`).
+    NeedsApproval,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl TaskState {
+    pub fn active(self) -> bool {
+        matches!(self, TaskState::Running | TaskState::NeedsApproval)
+    }
+}
+
+/// One operation the agent wants to do that the approval policy holds for the user.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approval {
+    /// Human-readable operation ("运行 rm -rf build").
+    pub action: String,
+    /// Why it was held ("会删除文件").
+    pub reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub conv_id: String,
+    /// The conversation's dsh session (stopping kills its process).
+    #[serde(default)]
+    pub session: String,
+    /// The user's question that started the turn.
+    pub question: String,
+    pub workspace: String,
+    pub state: TaskState,
+    /// Unix epoch milliseconds.
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub steps: Vec<Step>,
+    pub answer: String,
+    pub error: Option<String>,
+    pub approval: Option<Approval>,
+    #[serde(default)]
+    pub memory: Vec<MemoryOp>,
+    pub model: String,
+    /// "user" (started from a short conversation) or "fairy" (dispatched by Fairy,
+    /// who reports on it in the main conversation).
+    #[serde(default = "user_origin")]
+    pub origin: String,
+    /// A short title (Fairy's tasks).
+    #[serde(default)]
+    pub title: String,
+    /// Follow-ups Fairy passed on while it was busy; they run after this turn.
+    #[serde(default)]
+    pub queued: Vec<String>,
+    /// The user has seen how it ended (opened its conversation, or was looking at it).
+    pub seen: bool,
+    /// Its answer became a turn of the conversation (then the card shows that turn).
+    pub settled: bool,
+}
+
+/// What the eye says about a task that needs the user, or is running.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notice {
+    pub task_id: String,
+    pub conv_id: String,
+    /// "approval", "done", "failed", "running", or "fairy" (Fairy said something).
+    pub kind: &'static str,
+    /// The task, briefly (its question).
+    pub title: String,
+    /// What happened / what is asked.
+    pub text: String,
+    pub at_ms: u64,
+    /// Said by Fairy (opens the main conversation).
+    pub fairy: bool,
+}
+
+fn user_origin() -> String {
+    "user".into()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
+    if line.chars().count() > max {
+        line.chars().take(max).collect::<String>() + "…"
+    } else {
+        line.to_string()
+    }
+}
+
+impl Task {
+    pub fn notice(&self) -> Notice {
+        let (kind, text) = match self.state {
+            TaskState::NeedsApproval => (
+                "approval",
+                self.approval.as_ref().map(|a| a.action.clone()).unwrap_or_else(|| "需要你确认".into()),
+            ),
+            TaskState::Running => (
+                "running",
+                self.steps.iter().rev().find(|s| s.kind == "tool").map(|s| s.text.clone()).unwrap_or_else(|| "agent 启动中".into()),
+            ),
+            TaskState::Done => ("done", one_line(&self.answer, 80)),
+            TaskState::Failed | TaskState::Stopped => (
+                "failed",
+                if self.state == TaskState::Stopped { "已停止".into() } else { self.error.clone().unwrap_or_else(|| "出错了".into()) },
+            ),
+        };
+        Notice {
+            task_id: self.id.clone(),
+            conv_id: self.conv_id.clone(),
+            kind,
+            title: if self.title.is_empty() { one_line(&self.question, 40) } else { self.title.clone() },
+            text,
+            at_ms: self.ended_ms.unwrap_or(self.started_ms),
+            fairy: false,
+        }
+    }
+
+    /// Needs the user: waiting for an approval, or ended and not looked at yet.
+    pub fn wants_attention(&self) -> bool {
+        self.state == TaskState::NeedsApproval || (!self.state.active() && !self.seen)
+    }
+}
+
+pub struct Tasks {
+    path: PathBuf,
+    list: Mutex<Vec<Task>>,
+    /// Pending approvals: task id → the turn waiting for the answer.
+    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+}
+
+impl Tasks {
+    pub fn load(path: PathBuf) -> Self {
+        let mut list: Vec<Task> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        for t in list.iter_mut().filter(|t| t.state.active()) {
+            t.state = TaskState::Failed;
+            t.error = Some("应用退出，任务中断了".into());
+            t.approval = None;
+            t.ended_ms.get_or_insert_with(now_ms);
+        }
+        let me = Self { path, list: Mutex::new(list), approvals: Mutex::default() };
+        me.save(&me.list.lock().unwrap());
+        me
+    }
+
+    fn save(&self, list: &[Task]) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(list) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+
+    pub fn create(&self, conv_id: &str, question: &str, workspace: &str, model: &str) -> Task {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let task = Task {
+            id: format!("t-{:x}-{n}", now_ms()),
+            conv_id: conv_id.to_string(),
+            session: String::new(),
+            question: question.to_string(),
+            workspace: workspace.to_string(),
+            state: TaskState::Running,
+            started_ms: now_ms(),
+            ended_ms: None,
+            steps: Vec::new(),
+            answer: String::new(),
+            error: None,
+            approval: None,
+            memory: Vec::new(),
+            model: model.to_string(),
+            origin: user_origin(),
+            title: String::new(),
+            queued: Vec::new(),
+            seen: false,
+            settled: false,
+        };
+        let mut list = self.list.lock().unwrap();
+        // Earlier failed / stopped turns of this conversation are superseded by the new one.
+        for t in list.iter_mut().filter(|t| t.conv_id == conv_id && !t.state.active()) {
+            t.seen = true;
+            t.settled = true;
+        }
+        list.insert(0, task.clone());
+        list.truncate(MAX_TASKS);
+        self.save(&list);
+        task
+    }
+
+    /// Change a task; returns the changed copy (None: no such task).
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Task)) -> Option<Task> {
+        let mut list = self.list.lock().unwrap();
+        let t = list.iter_mut().find(|t| t.id == id)?;
+        f(t);
+        let t = t.clone();
+        self.save(&list);
+        Some(t)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Task> {
+        self.list.lock().unwrap().iter().find(|t| t.id == id).cloned()
+    }
+
+    /// Tasks started by `origin` ("user" / "fairy"), newest first.
+    pub fn by_origin(&self, origin: &str) -> Vec<Task> {
+        self.list.lock().unwrap().iter().filter(|t| t.origin == origin).cloned().collect()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.list.lock().unwrap().iter().filter(|t| t.state.active()).count()
+    }
+
+    /// A task of this conversation that is still running, or ended without becoming a
+    /// turn (failed / stopped): the card shows it after the conversation's turns.
+    pub fn open_for_conv(&self, conv_id: &str) -> Option<Task> {
+        self.list.lock().unwrap().iter().find(|t| t.conv_id == conv_id && !t.settled).cloned()
+    }
+
+    pub fn running_in_conv(&self, conv_id: &str) -> bool {
+        self.list.lock().unwrap().iter().any(|t| t.conv_id == conv_id && t.state.active())
+    }
+
+    /// What needs the user, most urgent first: approvals, then unseen results, then
+    /// running tasks. `except_conv` (the conversation on screen) is left out.
+    pub fn notices(&self, except_conv: Option<&str>) -> Vec<Notice> {
+        let list = self.list.lock().unwrap();
+        let mut out: Vec<(u8, Notice)> = list
+            .iter()
+            .filter(|t| Some(t.conv_id.as_str()) != except_conv)
+            // Fairy speaks for its own tasks.
+            .filter(|t| t.origin != "fairy")
+            .filter(|t| t.wants_attention() || t.state.active())
+            .map(|t| {
+                let rank = match t.state {
+                    TaskState::NeedsApproval => 0,
+                    TaskState::Running => 2,
+                    _ => 1,
+                };
+                (rank, t.notice())
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.at_ms.cmp(&a.1.at_ms)));
+        out.into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// The user is looking at this conversation: its finished tasks are seen.
+    pub fn mark_seen_conv(&self, conv_id: &str) -> bool {
+        let mut list = self.list.lock().unwrap();
+        let mut changed = false;
+        for t in list.iter_mut().filter(|t| t.conv_id == conv_id && !t.state.active() && !t.seen) {
+            t.seen = true;
+            changed = true;
+        }
+        if changed {
+            self.save(&list);
+        }
+        changed
+    }
+
+    pub fn delete_conv(&self, conv_id: &str) {
+        let mut list = self.list.lock().unwrap();
+        list.retain(|t| t.conv_id != conv_id || t.state.active());
+        self.save(&list);
+    }
+
+    /// Hold the task for the user's answer to `approval`. The receiver yields the
+    /// answer, or an error when the task is stopped meanwhile.
+    pub fn ask(&self, id: &str, approval: Approval) -> (Option<Task>, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        self.approvals.lock().unwrap().insert(id.to_string(), tx);
+        let t = self.update(id, |t| {
+            t.state = TaskState::NeedsApproval;
+            t.approval = Some(approval);
+        });
+        (t, rx)
+    }
+
+    /// The user answered; returns the task (back to running) if it was waiting.
+    pub fn answer(&self, id: &str, allow: bool) -> Option<Task> {
+        let tx = self.approvals.lock().unwrap().remove(id)?;
+        let _ = tx.send(allow);
+        self.update(id, |t| {
+            t.state = TaskState::Running;
+            t.approval = None;
+        })
+    }
+
+    /// Forget a pending approval (the task is being stopped).
+    pub fn drop_approval(&self, id: &str) {
+        self.approvals.lock().unwrap().remove(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rikka-tasks-{name}-{}.json", std::process::id()))
+    }
+
+    #[test]
+    fn interrupted_tasks_come_back_failed() {
+        let path = temp("restart");
+        let tasks = Tasks::load(path.clone());
+        let t = tasks.create("c1", "整理下载目录", "/tmp", "m");
+        drop(tasks);
+        let again = Tasks::load(path.clone());
+        let t = again.get(&t.id).unwrap();
+        assert_eq!(t.state, TaskState::Failed);
+        assert!(t.wants_attention());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn notices_rank_approvals_first_and_skip_current_conv() {
+        let path = temp("notices");
+        let tasks = Tasks::load(path.clone());
+        let a = tasks.create("c1", "a", "", "m");
+        let b = tasks.create("c2", "b", "", "m");
+        let c = tasks.create("c3", "c", "", "m");
+        tasks.update(&a.id, |t| {
+            t.state = TaskState::Done;
+            t.answer = "## 好了\n细节".into();
+        });
+        let (_, _rx) = tasks.ask(&b.id, Approval { action: "运行 rm x".into(), reason: "删除".into() });
+        let n = tasks.notices(None);
+        assert_eq!(n.iter().map(|n| n.kind).collect::<Vec<_>>(), vec!["approval", "done", "running"]);
+        assert_eq!(n[1].text, "好了");
+        assert_eq!(tasks.notices(Some("c2")).len(), 2);
+        assert!(tasks.mark_seen_conv("c1"));
+        assert_eq!(tasks.notices(None).len(), 2);
+        assert!(tasks.answer(&b.id, true).is_some());
+        assert_eq!(tasks.get(&b.id).unwrap().state, TaskState::Running);
+        let _ = c;
+        let _ = std::fs::remove_file(path);
+    }
+}

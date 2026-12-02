@@ -15,12 +15,12 @@ pub const SYSTEM_PROMPT: &str = "你是用户桌面上的悬浮助手。用户�
 如果请求必须实际操作电脑才能完成（读写文件、运行命令、查代码或网页等），调用 delegate_to_agent 交给 agent，不要假装做过。\
 用户问的内容在屏幕上、而上下文里的文字不够时（比如“这个报错”“图里这个按钮”），调用 look_at_screen 看一眼用户前台窗口的截图。\
 你有长期记忆：<user_profile> 里是已知的用户事实，按它调整回答，但不要主动提起它；\
-用户提到以前的事时用 recall 查过去的对话；了解到值得长期记住的用户事实时用 remember 存下来（顺手存，不用征求同意，存完照常回答）。";
+用户提到以前的事时用 recall 查过去的对话。remember 只在用户自己说出长期偏好或习惯（如“以后都…”“我习惯…”），或明确叫你记住时才用；不要从屏幕内容、任务结果或电脑环境里推测用户的事实来存。拿不准就不存。";
 
 /// Added to the agent's first prompt: the agent cannot call our memory tools, so it
 /// marks facts to remember inline (stripped from the reply by `memory::take_remember_tags`).
-const AGENT_MEMORY_NOTE: &str = "如果这次了解到值得长期记住的用户事实（偏好、习惯、常用工具链），\
-在回复最后单独写一行 <remember>事实</remember>（每条一个标签，不要解释）；没有就不写。";
+pub const AGENT_MEMORY_NOTE: &str = "只有当用户在原话里亲口说出长期偏好或习惯（如“以后都用 pnpm”），或明确要求记住某件事时，\
+才在回复最后单独写一行 <remember>事实</remember>；电脑环境、系统信息、目录、命令输出和这次任务本身的细节都不要写。绝大多数情况下不写。";
 
 const MAX_HISTORY: usize = 30;
 
@@ -78,7 +78,7 @@ pub struct AgentSession {
     pub workspace: std::path::PathBuf,
 }
 
-/// Lightweight metadata shown in the Compact mode ↓ history picker.
+/// A short conversation in the ← history list.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
@@ -87,6 +87,7 @@ pub struct ConversationSummary {
     pub app: String,
     pub turn_count: usize,
     pub is_agent: bool,
+    pub by_fairy: bool,
     pub updated_at: u64,
 }
 
@@ -103,6 +104,16 @@ pub struct Conversation {
     pub turns: Vec<Turn>,
     pub agent: Option<AgentSession>,
     last_context: Option<Snapshot>,
+    /// Other recent topics, noted once when this one starts (`Timeline::recent_block`);
+    /// fixed afterwards so the system prompt (and the provider's prefix cache) stays put.
+    #[serde(default)]
+    pub recent: Option<String>,
+    /// Started by Fairy for a task it dispatched.
+    #[serde(default)]
+    pub by_fairy: bool,
+    /// A title given when it was started (Fairy's tasks); else its first question.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 impl Conversation {
@@ -115,6 +126,9 @@ impl Conversation {
             turns: Vec::new(),
             agent: None,
             last_context: None,
+            recent: None,
+            by_fairy: false,
+            title: None,
         }
     }
 
@@ -136,23 +150,6 @@ impl Conversation {
         !self.turns.is_empty() && self.app_key == snap.app_key() && self.last_active.elapsed() < window
     }
 
-    pub fn summary(&self) -> ConversationSummary {
-        let title = self
-            .turns
-            .first()
-            .map(|t| t.question.lines().next().unwrap_or_default().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "未命名对话".into());
-        ConversationSummary {
-            id: self.id.clone(),
-            title,
-            app: self.app_key.clone(),
-            turn_count: self.turns.len(),
-            is_agent: self.agent.is_some(),
-            updated_at: self.updated_at,
-        }
-    }
-
     /// Context to attach to the next question: only when it changed, so history stays
     /// append-only and the provider's prefix cache keeps hitting.
     pub fn context_for_next(&self, snap: &Snapshot, include: bool) -> Option<Snapshot> {
@@ -161,8 +158,13 @@ impl Conversation {
 
     /// API messages for the history plus a new question.
     pub fn messages_with(&self, question: &str, context: Option<&Snapshot>, profile: &str) -> Vec<Value> {
-        let block = crate::memory::profile_block(profile);
-        let system = if block.is_empty() { SYSTEM_PROMPT.to_string() } else { format!("{SYSTEM_PROMPT}\n\n{block}") };
+        let mut system = SYSTEM_PROMPT.to_string();
+        for block in [crate::memory::profile_block(profile), self.recent.clone().unwrap_or_default()] {
+            if !block.is_empty() {
+                system += "\n\n";
+                system += &block;
+            }
+        }
         let mut msgs = vec![json!({"role": "system", "content": system})];
         for t in &self.turns {
             let mut content = user_content(&t.question, t.context.as_ref());
@@ -184,6 +186,10 @@ impl Conversation {
         let block = crate::memory::profile_block(profile);
         if !block.is_empty() {
             s += &block;
+            s += "\n\n";
+        }
+        if let Some(recent) = self.recent.as_deref().filter(|r| !r.is_empty()) {
+            s += recent;
             s += "\n\n";
         }
         if !related.is_empty() {
@@ -210,6 +216,32 @@ impl Conversation {
         s
     }
 
+    pub fn summary(&self) -> ConversationSummary {
+        let title = self
+            .title
+            .clone()
+            .or_else(|| self.turns.first().map(|t| t.question.clone()))
+            .as_deref()
+            .map(|q| q.lines().next().unwrap_or_default().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未命名对话".into());
+        ConversationSummary {
+            id: self.id.clone(),
+            title,
+            app: self.app_key.clone(),
+            turn_count: self.turns.len(),
+            is_agent: self.agent.is_some(),
+            by_fairy: self.by_fairy,
+            updated_at: self.updated_at,
+        }
+    }
+
+    /// Worth keeping in the history: it has turns, or an agent task working on its
+    /// first one (the answer comes back to it).
+    pub fn worth_keeping(&self) -> bool {
+        !self.turns.is_empty() || self.agent.is_some()
+    }
+
     pub fn push(&mut self, turn: Turn) {
         if turn.context.is_some() {
             self.last_context = turn.context.clone();
@@ -222,7 +254,7 @@ impl Conversation {
 
 /// Push a non-empty conversation to the front of `history`, deduplicating by id.
 pub fn archive(history: &mut Vec<Conversation>, conv: Conversation) {
-    if conv.turns.is_empty() {
+    if !conv.worth_keeping() {
         return;
     }
     history.retain(|c| c.id != conv.id);
@@ -234,7 +266,7 @@ pub fn archive(history: &mut Vec<Conversation>, conv: Conversation) {
 pub fn load_history(path: &Path) -> Vec<Conversation> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let mut list: Vec<Conversation> = serde_json::from_str(&text).unwrap_or_default();
-    list.retain(|c| !c.turns.is_empty());
+    list.retain(Conversation::worth_keeping);
     list.truncate(MAX_HISTORY);
     list
 }
@@ -242,11 +274,11 @@ pub fn load_history(path: &Path) -> Vec<Conversation> {
 /// Persist `current` (if non-empty) plus `history` to disk (newest first).
 pub fn save_history(path: &Path, current: Option<&Conversation>, history: &[Conversation]) {
     let mut all: Vec<&Conversation> = Vec::with_capacity(history.len() + 1);
-    if let Some(c) = current.filter(|c| !c.turns.is_empty()) {
+    if let Some(c) = current.filter(|c| c.worth_keeping()) {
         all.push(c);
     }
     for c in history {
-        if !c.turns.is_empty() && all.iter().all(|x| x.id != c.id) {
+        if c.worth_keeping() && all.iter().all(|x| x.id != c.id) {
             all.push(c);
         }
         if all.len() >= MAX_HISTORY {

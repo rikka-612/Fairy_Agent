@@ -5,7 +5,8 @@ import type React from "react";
 // scanlines. Dropped: glitch clones, flicker, power modes. "thinking" (the agent or
 // model is working) is shown as the iris glancing around — an awake, reading look.
 
-export type FairyState = "idle" | "thinking";
+/** "alert": something needs the user (an approval): the eye glances out and glows amber. */
+export type FairyState = "idle" | "thinking" | "alert";
 
 // Geometry from mascot-geometry.js.
 const G = {

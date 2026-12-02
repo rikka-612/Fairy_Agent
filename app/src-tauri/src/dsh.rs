@@ -1,14 +1,14 @@
-//! Agent mode: the DeepSeek Harness SDK runtime as a long-lived sidecar process,
-//! spoken to over stdio JSON-RPC (one JSON object per line).
+//! Agent mode: the DeepSeek Harness SDK runtime as sidecar processes, spoken to over
+//! stdio JSON-RPC (one JSON object per line).
 //!
-//! - Started on first use and kept warm (startup ≈2–4 s, ≈260 MB resident).
-//! - One runtime serves every agent conversation; each conversation is a dsh session
-//!   with its own working directory.
-//! - Approvals are answered automatically (`allowed-once`): the user opted for a fully
-//!   automatic agent. The runtime asks only because we opt in to `approvalRequests`,
-//!   which keeps a hook for confirmation UI later.
-//! - Stopping a turn kills the process; sessions are persisted under `DSH_HOME`, so the
-//!   next prompt restores the session with `session/resume`.
+//! - A small pool: each running turn has a runtime process of its own (the runtime has
+//!   no cancel call, so stopping a turn kills its process, and that must not take other
+//!   tasks with it). One idle process is kept warm (startup ≈2–4 s, ≈260 MB resident).
+//! - Each conversation is a dsh session with its own working directory; sessions are
+//!   persisted under `DSH_HOME`, so any process can pick one up with `session/resume`.
+//! - The runtime runs in its "workspace-write" sandbox and asks (`approval/request`)
+//!   only for operations that leave it. Those go to the user through the turn's sink
+//!   (`TurnSink::approval`), unless `approvals` is "auto" in the config.
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
@@ -20,19 +20,39 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::ipc::Channel;
 use tokio::sync::{mpsc, oneshot};
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 type Subscribers = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>;
 
+/// Turns running at once (each holds a runtime process).
+const MAX_RUNNING: usize = 3;
+
 struct Proc {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Pending,
     subs: Subscribers,
     /// Sessions this process has opened or restored (a fresh process knows none).
     known: HashSet<String>,
+}
+
+impl Proc {
+    fn alive(&self) -> bool {
+        self.child.lock().unwrap().try_wait().ok().flatten().is_none()
+    }
+    fn kill(&self) {
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
+
+/// Where a turn reports to (the task that owns it).
+pub trait TurnSink: Send + Sync {
+    /// Progress: `Step`, `StepDone` and `Delta` events.
+    fn event(&self, ev: StreamEvent);
+    /// The runtime wants to do something outside its sandbox: ask the user. The
+    /// receiver yields the answer, or an error if the task is stopped meanwhile.
+    fn approval(&self, action: String, reason: String) -> oneshot::Receiver<bool>;
 }
 
 /// What an agent turn produced.
@@ -49,54 +69,82 @@ pub struct Dsh {
     /// Fallback workspace, also the runtime's process working directory. On Windows it
     /// must be on C: (the runtime cannot load its native modules from another drive).
     fallback_workspace: PathBuf,
-    proc: tokio::sync::Mutex<Option<Proc>>,
+    /// Warm processes waiting for a turn (at most one is kept).
+    idle: Mutex<Vec<Proc>>,
+    /// Processes running a turn, by session.
+    running: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
     next_id: AtomicU64,
-    /// A turn is in progress (stop only kills the runtime then; an idle one stays warm).
-    busy: AtomicBool,
+    warming: AtomicBool,
 }
 
 impl Dsh {
     pub fn new(home: PathBuf, fallback_workspace: PathBuf) -> Self {
-        Self { home, fallback_workspace, proc: tokio::sync::Mutex::new(None), next_id: AtomicU64::new(1), busy: AtomicBool::new(false) }
-    }
-
-    /// A turn is running (the panel docks instead of hiding then).
-    pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::SeqCst)
+        Self {
+            home,
+            fallback_workspace,
+            idle: Mutex::default(),
+            running: Mutex::default(),
+            next_id: AtomicU64::new(1),
+            warming: AtomicBool::new(false),
+        }
     }
 
     pub fn fallback_workspace(&self) -> &Path {
         &self.fallback_workspace
     }
 
-    /// Stop a running turn. The runtime has no cancel call, so this kills the process
-    /// and starts a fresh one right away (sessions are persisted and resume on the next
-    /// prompt), so the next message does not wait for a cold start.
-    pub async fn stop(&self, cfg: &Config) {
-        if !self.busy.load(Ordering::SeqCst) {
-            return;
+    /// Stop the turn running in `session` by killing its process (the runtime has no
+    /// cancel call); the turn then ends with "agent 已停止". Other turns are untouched.
+    pub fn stop(&self, session: &str) {
+        if let Some(child) = self.running.lock().unwrap().remove(session) {
+            let _ = child.lock().unwrap().kill();
+            crate::log!("dsh: stopped {session}");
         }
-        if let Some(mut p) = self.proc.lock().await.take() {
-            let _ = p.child.kill();
-            crate::log!("dsh: stopped");
-        }
-        self.prewarm(cfg).await;
     }
 
-    /// Start the runtime now if it is not running (e.g. the panel reopened on an agent
-    /// conversation), so the next prompt skips the 2–4 s startup.
+    /// Start a warm process now if none is idle, so the next turn skips the 2–4 s startup.
     pub async fn prewarm(&self, cfg: &Config) {
-        let mut guard = self.proc.lock().await;
-        if guard.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
-            match self.spawn(cfg).await {
-                Ok(p) => *guard = Some(p),
-                Err(e) => crate::log!("dsh: prewarm failed: {e}"),
+        {
+            let mut idle = self.idle.lock().unwrap();
+            idle.retain(Proc::alive);
+            if !idle.is_empty() {
+                return;
             }
         }
+        if self.warming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match self.spawn(cfg).await {
+            Ok(p) => self.idle.lock().unwrap().push(p),
+            Err(e) => crate::log!("dsh: prewarm failed: {e}"),
+        }
+        self.warming.store(false, Ordering::SeqCst);
     }
 
-    /// Run one agent turn in `session` (created in `workspace` if new) and forward its
-    /// progress to `channel`. Returns the final answer, the step summaries and any facts
+    async fn take_proc(&self, cfg: &Config) -> Result<Proc, String> {
+        let warm = {
+            let mut idle = self.idle.lock().unwrap();
+            idle.retain(Proc::alive);
+            idle.pop()
+        };
+        match warm {
+            Some(p) => Ok(p),
+            None => self.spawn(cfg).await,
+        }
+    }
+
+    /// A process whose turn ended: keep one warm, let the rest go.
+    fn give_back(&self, p: Proc) {
+        let mut idle = self.idle.lock().unwrap();
+        if p.alive() && idle.is_empty() {
+            idle.push(p);
+        } else {
+            p.kill();
+        }
+    }
+
+    /// Run one agent turn in `session` (created in `workspace` if new), reporting its
+    /// progress to `sink`. Returns the final answer, the step summaries and any facts
     /// the agent asked to remember.
     pub async fn run_turn(
         &self,
@@ -105,31 +153,34 @@ impl Dsh {
         workspace: &Path,
         text: String,
         image: Option<&crate::context::screen::Screenshot>,
-        channel: &Channel<StreamEvent>,
+        sink: &dyn TurnSink,
     ) -> Result<TurnResult, String> {
-        self.busy.store(true, Ordering::SeqCst);
-        let result = self.turn(cfg, session, workspace, text, image, channel).await;
-        self.busy.store(false, Ordering::SeqCst);
+        if self.running.lock().unwrap().len() >= MAX_RUNNING {
+            return Err(format!("已经有 {MAX_RUNNING} 个任务在跑，等一个结束再交给我"));
+        }
+        let mut p = self.take_proc(cfg).await?;
+        self.running.lock().unwrap().insert(session.to_string(), p.child.clone());
+        let result = self.turn(cfg, &mut p, session, workspace, text, image, sink).await;
+        self.running.lock().unwrap().remove(session);
+        p.subs.lock().unwrap().remove(session);
+        self.give_back(p);
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn turn(
         &self,
         cfg: &Config,
+        p: &mut Proc,
         session: &str,
         workspace: &Path,
         text: String,
         image: Option<&crate::context::screen::Screenshot>,
-        channel: &Channel<StreamEvent>,
+        sink: &dyn TurnSink,
     ) -> Result<TurnResult, String> {
         let mut events = {
-            let mut guard = self.proc.lock().await;
-            if guard.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
-                *guard = Some(self.spawn(cfg).await?);
-            }
-            let p = guard.as_mut().expect("runtime");
             if !p.known.contains(session) {
-                // Restore a session from an earlier runtime; a new one just fails here.
+                // Restore a session from an earlier process; a new one just fails here.
                 let restored = self.call(p, "session/resume", json!({"sessionId": session})).await.is_ok();
                 if !restored {
                     let dir = workspace.to_string_lossy();
@@ -154,9 +205,34 @@ impl Dsh {
         let mut answer = String::new();
         let mut remembered: Vec<String> = Vec::new();
         let mut running = false;
+        // Tool calls seen so far (call id → summary), to describe approval requests.
+        let mut calls: HashMap<String, String> = HashMap::new();
         while let Some(msg) = events.recv().await {
             if msg["method"] == "_exit" {
                 return Err("agent 已停止".into());
+            }
+            if msg["method"] == "_approval" {
+                let params = &msg["params"];
+                let tool = params["toolName"].as_str().unwrap_or("tool");
+                let action = params["callId"]
+                    .as_str()
+                    .and_then(|id| calls.get(id).cloned())
+                    .unwrap_or_else(|| describe_tool(tool, &params["arguments"], workspace));
+                let reason = params["reason"].as_str().filter(|r| !r.trim().is_empty()).unwrap_or("超出了工作区的权限").to_string();
+                let outcome = if cfg.approvals == "auto" {
+                    "allowed-once"
+                } else {
+                    crate::log!("dsh: asking the user: {action} ({reason})");
+                    match sink.approval(action, reason).await {
+                        Ok(true) => "allowed-once",
+                        Ok(false) => "rejected",
+                        Err(_) => "cancelled",
+                    }
+                };
+                crate::log!("dsh: approval {tool} -> {outcome}");
+                let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}});
+                let _ = write_line(&p.stdin, &reply);
+                continue;
             }
             if msg["method"] == "session.status" {
                 match msg["params"]["status"].as_str() {
@@ -178,7 +254,8 @@ impl Dsh {
                         at_ms: ms(started),
                         dur_ms: None,
                     };
-                    let _ = channel.send(StreamEvent::Step { step: step.clone() });
+                    calls.insert(step.id.clone(), step.text.clone());
+                    sink.event(StreamEvent::Step { step: step.clone() });
                     steps.push(step);
                 }
                 "tool/result" => {
@@ -189,7 +266,7 @@ impl Dsh {
                         let dur = ms(started).saturating_sub(step.at_ms);
                         step.ok = Some(ok);
                         step.dur_ms = Some(dur);
-                        let _ = channel.send(StreamEvent::StepDone { id: id.to_string(), ok, dur_ms: dur });
+                        sink.event(StreamEvent::StepDone { id: id.to_string(), ok, dur_ms: dur });
                     }
                 }
                 "assistant/message" => {
@@ -216,15 +293,15 @@ impl Dsh {
                             at_ms: ms(started),
                             dur_ms: None,
                         };
-                        let _ = channel.send(StreamEvent::Step { step: step.clone() });
+                        sink.event(StreamEvent::Step { step: step.clone() });
                         steps.push(step);
                     } else {
                         if !answer.is_empty() {
                             answer.push_str("\n\n");
-                            let _ = channel.send(StreamEvent::Delta { text: "\n\n".into() });
+                            sink.event(StreamEvent::Delta { text: "\n\n".into() });
                         }
                         answer.push_str(&text);
-                        let _ = channel.send(StreamEvent::Delta { text });
+                        sink.event(StreamEvent::Delta { text });
                     }
                 }
                 "turn/end" => {
@@ -294,7 +371,7 @@ impl Dsh {
             });
         }
 
-        let mut p = Proc { child, stdin, pending, subs, known: HashSet::new() };
+        let mut p = Proc { child: Arc::new(Mutex::new(child)), stdin, pending, subs, known: HashSet::new() };
         let init = json!({
             "cwd": self.fallback_workspace.to_string_lossy(),
             "provider": "deepseek-official",
@@ -302,7 +379,7 @@ impl Dsh {
             "approvalRequests": true,
         });
         if let Err(e) = self.call(&mut p, "initialize", init).await {
-            let _ = p.child.kill();
+            p.kill();
             return Err(format!("agent 运行时初始化失败：{e}"));
         }
         crate::log!("dsh: runtime ready in {:?}", started.elapsed());
@@ -345,12 +422,18 @@ fn route(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildS
             }
         }
         (Some(method), Some(id)) => {
-            let reply = if method == "approval/request" {
-                crate::log!("dsh: auto-approved {}", msg["params"]["toolName"]);
-                json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": "allowed-once"}})
-            } else {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unsupported: {method}")}})
-            };
+            if method == "approval/request" {
+                // The turn of that session decides (it may ask the user).
+                let session = msg["params"]["sessionId"].as_str().unwrap_or_default().to_string();
+                let forwarded = json!({"method": "_approval", "id": id, "params": msg["params"]});
+                if subs.lock().unwrap().get(&session).is_some_and(|tx| tx.send(forwarded).is_ok()) {
+                    return;
+                }
+                crate::log!("dsh: approval with no turn to ask, allowed: {}", msg["params"]["toolName"]);
+                let _ = write_line(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": "allowed-once"}}));
+                return;
+            }
+            let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unsupported: {method}")}});
             let _ = write_line(stdin, &reply);
         }
         (Some(_), None) => {

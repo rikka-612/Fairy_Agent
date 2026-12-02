@@ -14,7 +14,7 @@ pub enum StreamEvent {
     Reasoning { text: String },
     Delta { text: String },
     /// The request was handed to the agent (dsh) to work on in `workspace`.
-    Delegate { task: String, workspace: String },
+    Delegate { task: String, workspace: String, task_id: String },
     /// The model is looking at the screenshot (it called `look_at_screen`).
     Look,
     /// A memory operation: a fact saved, or past conversations searched.

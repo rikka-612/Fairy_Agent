@@ -28,8 +28,8 @@
       {
         "label": "dock",
         "title": "RikkaAgent Dock",
-        "width": 300,
-        "height": 64,
+        "width": 360,
+        "height": 112,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
