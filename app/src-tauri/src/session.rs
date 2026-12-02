@@ -13,11 +13,18 @@ pub const SYSTEM_PROMPT: &str = "你是用户桌面上的悬浮助手。用户�
 前台应用、窗口标题和用户选中的文本。结合这些上下文直接回答，简洁优先，不要复述上下文。\
 默认用中文回答；代码用 Markdown 代码块；数学公式用 $...$ 或 $$...$$。\
 如果请求必须实际操作电脑才能完成（读写文件、运行命令、查代码或网页等），调用 delegate_to_agent 交给 agent，不要假装做过。\
-用户问的内容在屏幕上、而上下文里的文字不够时（比如“这个报错”“图里这个按钮”），调用 look_at_screen 看一眼用户前台窗口的截图。";
+用户问的内容在屏幕上、而上下文里的文字不够时（比如“这个报错”“图里这个按钮”），调用 look_at_screen 看一眼用户前台窗口的截图。\
+你有长期记忆：<user_profile> 里是已知的用户事实，按它调整回答，但不要主动提起它；\
+用户提到以前的事时用 recall 查过去的对话；了解到值得长期记住的用户事实时用 remember 存下来（顺手存，不用征求同意，存完照常回答）。";
+
+/// Added to the agent's first prompt: the agent cannot call our memory tools, so it
+/// marks facts to remember inline (stripped from the reply by `memory::take_remember_tags`).
+const AGENT_MEMORY_NOTE: &str = "如果这次了解到值得长期记住的用户事实（偏好、习惯、常用工具链），\
+在回复最后单独写一行 <remember>事实</remember>（每条一个标签，不要解释）；没有就不写。";
 
 const MAX_HISTORY: usize = 30;
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -42,6 +49,9 @@ pub struct Turn {
     /// A screenshot of the frontmost window went with this turn (not kept afterwards).
     #[serde(default)]
     pub screen: bool,
+    /// Memory saved or searched while answering.
+    #[serde(default)]
+    pub memory: Vec<crate::memory::MemoryOp>,
 }
 
 /// One agent step: a tool call (with its outcome once known) or a line of narration.
@@ -108,6 +118,20 @@ impl Conversation {
         }
     }
 
+    /// The folder this conversation was about: the agent's, else the latest known one.
+    pub fn workspace(&self) -> Option<String> {
+        if let Some(a) = &self.agent {
+            return Some(a.workspace.to_string_lossy().into_owned());
+        }
+        self.turns
+            .iter()
+            .rev()
+            .filter_map(|t| t.context.as_ref())
+            .chain(self.last_context.iter())
+            .map(|c| c.workspace.clone())
+            .find(|w| !w.is_empty())
+    }
+
     pub fn continues(&self, snap: &Snapshot, window: Duration) -> bool {
         !self.turns.is_empty() && self.app_key == snap.app_key() && self.last_active.elapsed() < window
     }
@@ -136,8 +160,10 @@ impl Conversation {
     }
 
     /// API messages for the history plus a new question.
-    pub fn messages_with(&self, question: &str, context: Option<&Snapshot>) -> Vec<Value> {
-        let mut msgs = vec![json!({"role": "system", "content": SYSTEM_PROMPT})];
+    pub fn messages_with(&self, question: &str, context: Option<&Snapshot>, profile: &str) -> Vec<Value> {
+        let block = crate::memory::profile_block(profile);
+        let system = if block.is_empty() { SYSTEM_PROMPT.to_string() } else { format!("{SYSTEM_PROMPT}\n\n{block}") };
+        let mut msgs = vec![json!({"role": "system", "content": system})];
         for t in &self.turns {
             let mut content = user_content(&t.question, t.context.as_ref());
             if t.screen {
@@ -153,8 +179,16 @@ impl Conversation {
 
     /// Prompt for the agent's first turn: the routed task plus what the user saw and
     /// said so far (the agent's own session keeps everything after that).
-    pub fn agent_handoff(&self, task: &str, question: &str, context: Option<&Snapshot>) -> String {
+    pub fn agent_handoff(&self, task: &str, question: &str, context: Option<&Snapshot>, profile: &str, related: &str) -> String {
         let mut s = String::new();
+        let block = crate::memory::profile_block(profile);
+        if !block.is_empty() {
+            s += &block;
+            s += "\n\n";
+        }
+        if !related.is_empty() {
+            s += &format!("<related_past_conversations>\n{related}\n</related_past_conversations>\n\n");
+        }
         if let Some(c) = context.or(self.last_context.as_ref()) {
             s += &c.to_prompt_block();
             s += "\n\n";
@@ -172,6 +206,7 @@ impl Conversation {
             s += &format!("任务：{task}\n");
         }
         s += "\n完成后用中文简洁地汇报结果。";
+        s += AGENT_MEMORY_NOTE;
         s
     }
 

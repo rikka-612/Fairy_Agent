@@ -5,6 +5,7 @@ mod context;
 mod dock;
 mod dsh;
 mod llm;
+mod memory;
 #[cfg(target_os = "macos")]
 mod panel_macos;
 mod session;
@@ -13,7 +14,10 @@ use config::Config;
 use context::{PrevFocus, Snapshot};
 use llm::{Llm, Outcome, StreamEvent};
 use serde::Serialize;
+use memory::{Memory, MemoryOp};
+use serde_json::{json, Value};
 use session::{AgentSession, Conversation, ConversationSummary, Turn};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::ipc::Channel;
@@ -24,6 +28,7 @@ struct App {
     cfg: Config,
     llm: Llm,
     dsh: dsh::Dsh,
+    memory: Arc<Memory>,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -269,6 +274,7 @@ fn on_hotkey(app: &AppHandle) {
         let continues = g.current.as_ref().is_some_and(|c| c.continues(&snap, window));
         if !continues {
             if let Some(cur) = g.current.take() {
+                card_later(&state, &cur);
                 session::archive(&mut g.history, cur);
                 session::save_history(&state.history_file, None, &g.history);
             }
@@ -573,6 +579,7 @@ fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
         let mut chosen = g.history.remove(idx);
         chosen.last_active = std::time::Instant::now();
         if let Some(cur) = g.current.take() {
+            card_later(state, &cur);
             session::archive(&mut g.history, cur);
         }
         let is_agent = chosen.agent.is_some();
@@ -612,6 +619,8 @@ fn delete_conversation(state: State<App>, id: String) -> PanelState {
         g.history.retain(|c| c.id != id);
         session::save_history(&state.history_file, g.current.as_ref(), &g.history);
     }
+    // A deleted conversation is forgotten too.
+    state.memory.delete_card(&id);
     state.panel_state()
 }
 
@@ -620,6 +629,7 @@ fn new_conversation(state: State<App>) -> PanelState {
     {
         let mut g = state.inner.lock().unwrap();
         if let Some(cur) = g.current.take() {
+            card_later(&state, &cur);
             session::archive(&mut g.history, cur);
         }
         g.continued = false;
@@ -652,13 +662,15 @@ async fn ask(
     // "/task" always goes to the agent.
     let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
     let question = forced.clone().unwrap_or(question);
-    let (messages, context, sticky, screen) = {
+    let profile = state.memory.profile();
+    let (messages, context, sticky, screen, workspace) = {
         let mut g = state.inner.lock().unwrap();
         let snap = g.snapshot.clone();
         let screen = g.screen.clone();
         let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
         let context = conv.context_for_next(&snap, include_context);
-        (conv.messages_with(&question, context.as_ref()), context, conv.agent.is_some(), screen)
+        let workspace = conv.workspace().unwrap_or(snap.workspace.clone());
+        (conv.messages_with(&question, context.as_ref(), &profile), context, conv.agent.is_some(), screen, workspace)
     };
     // The user attached the screenshot by hand; otherwise the model may ask for it.
     let mut attach = attach_screen && screen.is_some();
@@ -667,39 +679,79 @@ async fn ask(
 
     // Quick path, with the routing tool on offer when agent mode is configured.
     let mut task = forced.clone().unwrap_or_default();
+    // Memory used this turn, and what recall found (passed on if the agent takes over).
+    let mut ops: Vec<MemoryOp> = Vec::new();
+    let mut recalled = String::new();
     if !sticky && forced.is_none() {
         let started = std::time::Instant::now();
         let can_delegate = !state.cfg.dsh_runtime.trim().is_empty();
+        // Tool round trips within this turn (memory calls and their results).
+        let mut extra: Vec<Value> = Vec::new();
+        // Text the model streamed before calling tools; part of the shown answer.
+        let mut said = String::new();
+        let mut rounds = 0;
+        enum Quick {
+            Answer(String),
+            Delegate(String),
+            Failed,
+        }
         let outcome = loop {
             let mut msgs = messages.clone();
             if let (true, Some(s)) = (attach, &screen) {
                 session::attach_image(&mut msgs, &s.data_url());
             }
-            let tools = llm::quick_tools(can_delegate, !attach && screen.is_some());
+            msgs.extend(extra.iter().cloned());
+            let tools = llm::quick_tools(can_delegate, !attach && screen.is_some(), rounds < MAX_MEMORY_ROUNDS);
             match state.llm.stream(&state.cfg, &model, &effort, msgs, tools, &on_event).await {
-                Outcome::LookAtScreen => {
-                    log!("ask: model asked to look at the screen after {:?}", started.elapsed());
-                    let _ = on_event.send(StreamEvent::Look);
-                    attach = true;
+                Outcome::Answer(a) => break Quick::Answer(a),
+                Outcome::Failed => break Quick::Failed,
+                Outcome::Tools { calls, content, reasoning } => {
+                    if let Some(d) = calls.iter().find(|c| c.name == "delegate_to_agent") {
+                        break Quick::Delegate(d.json()["task"].as_str().unwrap_or_default().trim().to_string());
+                    }
+                    if calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach {
+                        log!("ask: model asked to look at the screen after {:?}", started.elapsed());
+                        let _ = on_event.send(StreamEvent::Look);
+                        attach = true;
+                        continue;
+                    }
+                    if !content.trim().is_empty() {
+                        said += &content;
+                        said += "\n\n";
+                        let _ = on_event.send(StreamEvent::Delta { text: "\n\n".into() });
+                    }
+                    extra.push(llm::tool_call_message(&calls, &content, &reasoning));
+                    for c in &calls {
+                        let (result, op) = run_memory_tool(&state.memory, c, &workspace);
+                        if c.name == "recall" {
+                            recalled += &result;
+                            recalled.push('\n');
+                        }
+                        if let Some(op) = op {
+                            let _ = on_event.send(StreamEvent::Memory { op: op.clone() });
+                            ops.push(op);
+                        }
+                        extra.push(json!({"role": "tool", "tool_call_id": c.id, "content": result}));
+                    }
+                    rounds += 1;
                 }
-                other => break other,
             }
         };
         match outcome {
-            Outcome::LookAtScreen => unreachable!(),
-            Outcome::Answer(answer) => {
-                log!("ask done in {:?}: answer_chars={}", started.elapsed(), answer.chars().count());
-                if !answer.is_empty() {
+            Quick::Answer(answer) => {
+                let answer = format!("{said}{answer}");
+                log!("ask done in {:?}: answer_chars={} memory_ops={}", started.elapsed(), answer.chars().count(), ops.len());
+                if !answer.trim().is_empty() {
                     let mut g = state.inner.lock().unwrap();
                     let snap_key = g.snapshot.app_key().to_string();
                     let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-                    conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach });
+                    conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach, memory: ops });
                     session::save_history(&state.history_file, g.current.as_ref(), &g.history);
                 }
                 return Ok(());
             }
-            Outcome::Failed => return Ok(()),
-            Outcome::Delegate { task: t } => {
+            Quick::Failed => return Ok(()),
+            Quick::Delegate(t) => {
                 log!("ask: routed to agent after {:?}: {t:?}", started.elapsed());
                 task = t;
             }
@@ -727,7 +779,7 @@ async fn ask(
                 };
                 let a = AgentSession { id: new_session_id(), workspace };
                 conv.agent = Some(a.clone());
-                (a, conv.agent_handoff(&task, &question, context.as_ref()))
+                (a, conv.agent_handoff(&task, &question, context.as_ref(), &profile, recalled.trim()))
             }
         }
     };
@@ -738,7 +790,14 @@ async fn ask(
     let started = std::time::Instant::now();
     let image = screen.as_ref().filter(|_| attach);
     match state.dsh.run_turn(&state.cfg, &session.id, &session.workspace, text, image, &on_event).await {
-        Ok((answer, steps)) => {
+        Ok(dsh::TurnResult { answer, steps, remembered }) => {
+            for fact in remembered {
+                if let Some(fact) = state.memory.remember(&fact, None) {
+                    let op = MemoryOp { kind: "remember".into(), text: fact };
+                    let _ = on_event.send(StreamEvent::Memory { op: op.clone() });
+                    ops.push(op);
+                }
+            }
             let _ = on_event.send(StreamEvent::Done {
                 content: answer.clone(),
                 ttft_ms: None,
@@ -747,7 +806,7 @@ async fn ask(
             let mut g = state.inner.lock().unwrap();
             let snap_key = g.snapshot.app_key().to_string();
             let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-            conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps, screen: attach });
+            conv.push(Turn { question, answer, model: state.cfg.agent_model.clone(), context, steps, screen: attach, memory: ops });
             session::save_history(&state.history_file, g.current.as_ref(), &g.history);
         }
         Err(message) => {
@@ -756,6 +815,90 @@ async fn ask(
         }
     }
     Ok(())
+}
+
+/// Memory tool calls allowed per question before the model must answer.
+const MAX_MEMORY_ROUNDS: usize = 4;
+
+/// Run a `remember` / `recall` call; returns the tool result for the model and the
+/// chip to show (if any).
+fn run_memory_tool(mem: &Memory, call: &llm::ToolCall, workspace: &str) -> (String, Option<MemoryOp>) {
+    let args = call.json();
+    let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
+    match call.name.as_str() {
+        "remember" => match s("fact") {
+            Some(fact) => match mem.remember(fact, s("replaces")) {
+                Some(fact) => ("已记住。".into(), Some(MemoryOp { kind: "remember".into(), text: fact })),
+                None => ("这条已经记过了。".into(), None),
+            },
+            None => ("缺少 fact。".into(), None),
+        },
+        "recall" => {
+            if let Some(id) = s("id") {
+                return match mem.card(id) {
+                    Some(c) => {
+                        let op = MemoryOp { kind: "recall".into(), text: format!("翻出了「{}」", c.title) };
+                        (memory::transcript_result(&c), Some(op))
+                    }
+                    None => ("没有这个 id 的对话。".into(), None),
+                };
+            }
+            let query = s("query").unwrap_or_default();
+            let cards = mem.recall(query, workspace, args["everywhere"].as_bool().unwrap_or(false));
+            log!("memory: recall {query:?} in {workspace:?} -> {} cards", cards.len());
+            let text = match cards.first() {
+                None => "翻了过去的对话，没找到相关的".to_string(),
+                Some(c) if cards.len() == 1 => format!("想起了「{}」", c.title),
+                Some(c) => format!("想起了「{}」等 {} 段对话", c.title, cards.len()),
+            };
+            (memory::recall_result(&cards), Some(MemoryOp { kind: "recall".into(), text }))
+        }
+        other => (format!("工具 {other} 现在不可用。"), None),
+    }
+}
+
+/// Card a finished conversation in the background (a cheap model call), so `recall`
+/// can find it later. Skips conversations from before memory existed and ones whose
+/// card is already up to date.
+fn card_later(state: &App, conv: &Conversation) {
+    if conv.turns.is_empty() || conv.updated_at < state.memory.since() || !state.memory.needs_card(&conv.id, conv.turns.len()) {
+        return;
+    }
+    let (llm, cfg, mem, conv) = (state.llm.clone(), state.cfg.clone(), state.memory.clone(), conv.clone());
+    tauri::async_runtime::spawn(async move {
+        let workspace = conv.workspace().unwrap_or_default();
+        let mut text = format!("应用：{}\n工作区：{}\n\n", conv.app_key, if workspace.is_empty() { "未知" } else { &workspace });
+        for t in &conv.turns {
+            let answer: String = t.answer.chars().take(2000).collect();
+            text += &format!("用户：{}\n", t.question);
+            for st in t.steps.iter().filter(|st| st.kind == "tool") {
+                text += &format!("  [agent] {}\n", st.text);
+            }
+            text += &format!("助手：{answer}\n\n");
+        }
+        match llm.complete_json(&cfg, &cfg.model, memory::card_prompt(&text)).await {
+            Some(v) => match memory::card_from(&conv.id, &conv, &workspace, &v) {
+                Some(card) => mem.put_card(card),
+                None => log!("memory: card for {} had no title: {v}", conv.id),
+            },
+            None => log!("memory: carding {} failed", conv.id),
+        }
+    });
+}
+
+/// Open the profile in the user's text editor.
+#[tauri::command]
+fn open_profile(state: State<App>) {
+    let path = state.memory.profile_path();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg("-t").arg(&path).spawn();
+    #[cfg(windows)]
+    let r = std::process::Command::new("notepad.exe").arg(&path).spawn();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let r: std::io::Result<std::process::Child> = Err(std::io::Error::other("unsupported"));
+    if let Err(e) = r {
+        log!("open_profile failed: {e}");
+    }
 }
 
 /// A fresh dsh session id ("session-" + 32 hex digits).
@@ -783,7 +926,9 @@ pub fn run() {
             let anchor = load_anchor(&anchor_file);
             let history_file = app.path().app_data_dir()?.join("history.json");
             let history = session::load_history(&history_file);
+            let memory = Arc::new(Memory::new(app.path().app_data_dir()?.join("memory")));
             app.manage(App {
+                memory,
                 llm: Llm::new(&cfg),
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
                 cfg,
@@ -792,6 +937,14 @@ pub fn run() {
                 history_file,
             });
             context::ensure_permissions();
+            // Conversations left open at the last quit were never archived: card them now.
+            {
+                let st = app.state::<App>();
+                let g = st.inner.lock().unwrap();
+                for c in &g.history {
+                    card_later(&st, c);
+                }
+            }
 
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
@@ -890,6 +1043,7 @@ pub fn run() {
             open_conversation,
             delete_conversation,
             new_conversation,
+            open_profile,
             stop,
             ask
         ])

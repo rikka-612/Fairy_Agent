@@ -17,6 +17,8 @@ pub enum StreamEvent {
     Delegate { task: String, workspace: String },
     /// The model is looking at the screenshot (it called `look_at_screen`).
     Look,
+    /// A memory operation: a fact saved, or past conversations searched.
+    Memory { op: crate::memory::MemoryOp },
     /// One agent step started: a tool call summary or a line of narration.
     Step { step: crate::session::Step },
     /// A tool call finished.
@@ -25,20 +27,52 @@ pub enum StreamEvent {
     Error { message: String },
 }
 
+/// A tool call the model made, with its JSON arguments as streamed.
+#[derive(Clone, Default)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+}
+
+impl ToolCall {
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.args).unwrap_or(Value::Null)
+    }
+}
+
 /// How a quick-path request ended.
 pub enum Outcome {
     Answer(String),
-    /// The model called `delegate_to_agent`: the request needs tools.
-    Delegate { task: String },
-    /// The model called `look_at_screen`: ask again with the screenshot attached.
-    LookAtScreen,
+    /// The model called tools (`delegate_to_agent`, `look_at_screen`, `remember`,
+    /// `recall`); `content` and `reasoning` are what it said before calling them.
+    Tools { calls: Vec<ToolCall>, content: String, reasoning: String },
     Failed,
 }
 
-/// Tools offered on the quick path: routing to the agent and/or looking at the
-/// screenshot. Answering directly costs nothing extra.
-pub fn quick_tools(delegate: bool, look: bool) -> Option<Value> {
+/// The assistant message that made `calls`, for continuing the conversation after
+/// running them (thinking models need their reasoning back within the same turn).
+pub fn tool_call_message(calls: &[ToolCall], content: &str, reasoning: &str) -> Value {
+    let mut m = json!({
+        "role": "assistant",
+        "content": content,
+        "tool_calls": calls.iter().map(|c| json!({
+            "id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}
+        })).collect::<Vec<_>>(),
+    });
+    if !reasoning.is_empty() {
+        m["reasoning_content"] = json!(reasoning);
+    }
+    m
+}
+
+/// Tools offered on the quick path: routing to the agent, looking at the screenshot,
+/// and memory. Answering directly costs nothing extra.
+pub fn quick_tools(delegate: bool, look: bool, memory: bool) -> Option<Value> {
     let mut tools = Vec::new();
+    if memory {
+        tools.extend(crate::memory::tools());
+    }
     if delegate {
         tools.extend(delegate_tool().as_array().cloned().unwrap_or_default());
     }
@@ -104,6 +138,26 @@ impl Llm {
         });
     }
 
+    /// One non-streamed completion answered as a JSON object (background jobs such
+    /// as memory cards). None on any failure.
+    pub async fn complete_json(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
+        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_object"},
+        });
+        let resp = self.http.post(url).bearer_auth(&cfg.api_key).json(&body).send().await.ok()?;
+        if !resp.status().is_success() {
+            crate::log!("complete_json: API {}", resp.status());
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        let text = v["choices"][0]["message"]["content"].as_str()?;
+        serde_json::from_str(text.trim().trim_start_matches("```json").trim_end_matches("```")).ok()
+    }
+
     pub fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -152,9 +206,9 @@ impl Llm {
         let mut buf: Vec<u8> = Vec::new();
         let mut content = String::new();
         let mut ttft: Option<u64> = None;
-        // Streamed tool call (only `delegate_to_agent` is offered): name + JSON arguments.
-        let mut tool_name = String::new();
-        let mut tool_args = String::new();
+        // Streamed tool calls, by index: id, name and JSON arguments arrive in pieces.
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut reasoning = String::new();
         while let Some(chunk) = stream.next().await {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 break; // cancelled or superseded
@@ -176,15 +230,24 @@ impl Llm {
                 let delta = &v["choices"][0]["delta"];
                 if let Some(t) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
                     ttft.get_or_insert(started.elapsed().as_millis() as u64);
+                    reasoning.push_str(t);
                     let _ = channel.send(StreamEvent::Reasoning { text: t.to_string() });
                 }
-                if let Some(calls) = delta["tool_calls"].as_array() {
-                    for c in calls {
+                if let Some(calls_delta) = delta["tool_calls"].as_array() {
+                    for (pos, c) in calls_delta.iter().enumerate() {
+                        let i = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+                        if calls.len() <= i {
+                            calls.resize(i + 1, ToolCall::default());
+                        }
+                        let call = &mut calls[i];
+                        if let Some(id) = c["id"].as_str() {
+                            call.id.push_str(id);
+                        }
                         if let Some(n) = c["function"]["name"].as_str() {
-                            tool_name.push_str(n);
+                            call.name.push_str(n);
                         }
                         if let Some(a) = c["function"]["arguments"].as_str() {
-                            tool_args.push_str(a);
+                            call.args.push_str(a);
                         }
                     }
                 }
@@ -196,13 +259,14 @@ impl Llm {
             }
         }
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
-        if self.generation.load(Ordering::SeqCst) == my_gen && tool_name == "look_at_screen" {
-            return Outcome::LookAtScreen;
-        }
-        if self.generation.load(Ordering::SeqCst) == my_gen && tool_name == "delegate_to_agent" {
-            let args: Value = serde_json::from_str(&tool_args).unwrap_or(Value::Null);
-            let task = args["task"].as_str().unwrap_or_default().trim().to_string();
-            return Outcome::Delegate { task };
+        calls.retain(|c| !c.name.is_empty());
+        if self.generation.load(Ordering::SeqCst) == my_gen && !calls.is_empty() {
+            for (i, c) in calls.iter_mut().enumerate() {
+                if c.id.is_empty() {
+                    c.id = format!("call_{i}");
+                }
+            }
+            return Outcome::Tools { calls, content, reasoning };
         }
         let _ = channel.send(StreamEvent::Done {
             content: content.clone(),

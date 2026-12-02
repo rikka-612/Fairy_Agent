@@ -35,6 +35,14 @@ struct Proc {
     known: HashSet<String>,
 }
 
+/// What an agent turn produced.
+pub struct TurnResult {
+    pub answer: String,
+    pub steps: Vec<Step>,
+    /// Facts the agent marked with `<remember>` (already removed from `answer`).
+    pub remembered: Vec<String>,
+}
+
 pub struct Dsh {
     /// Data directory for dsh (`DSH_HOME`): sessions, logs, settings.
     home: PathBuf,
@@ -88,7 +96,8 @@ impl Dsh {
     }
 
     /// Run one agent turn in `session` (created in `workspace` if new) and forward its
-    /// progress to `channel`. Returns the final answer and the step summaries.
+    /// progress to `channel`. Returns the final answer, the step summaries and any facts
+    /// the agent asked to remember.
     pub async fn run_turn(
         &self,
         cfg: &Config,
@@ -97,7 +106,7 @@ impl Dsh {
         text: String,
         image: Option<&crate::context::screen::Screenshot>,
         channel: &Channel<StreamEvent>,
-    ) -> Result<(String, Vec<Step>), String> {
+    ) -> Result<TurnResult, String> {
         self.busy.store(true, Ordering::SeqCst);
         let result = self.turn(cfg, session, workspace, text, image, channel).await;
         self.busy.store(false, Ordering::SeqCst);
@@ -112,7 +121,7 @@ impl Dsh {
         text: String,
         image: Option<&crate::context::screen::Screenshot>,
         channel: &Channel<StreamEvent>,
-    ) -> Result<(String, Vec<Step>), String> {
+    ) -> Result<TurnResult, String> {
         let mut events = {
             let mut guard = self.proc.lock().await;
             if guard.as_mut().is_none_or(|p| p.child.try_wait().ok().flatten().is_some()) {
@@ -143,6 +152,7 @@ impl Dsh {
         let mut steps: Vec<Step> = Vec::new();
         let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
         let mut answer = String::new();
+        let mut remembered: Vec<String> = Vec::new();
         let mut running = false;
         while let Some(msg) = events.recv().await {
             if msg["method"] == "_exit" {
@@ -191,6 +201,8 @@ impl Dsh {
                         .collect::<Vec<_>>()
                         .join("");
                     let calls_tools = content.iter().any(|c| c["type"] == "tool-call");
+                    let (text, facts) = crate::memory::take_remember_tags(&text);
+                    remembered.extend(facts);
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -227,7 +239,7 @@ impl Dsh {
             }
         }
         crate::log!("dsh: turn done in {:?}, {} steps, answer {} chars", started.elapsed(), steps.len(), answer.chars().count());
-        Ok((answer, steps))
+        Ok(TurnResult { answer, steps, remembered })
     }
 
     async fn spawn(&self, cfg: &Config) -> Result<Proc, String> {

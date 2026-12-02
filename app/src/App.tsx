@@ -19,7 +19,16 @@ type Mode = "compact" | "card";
 type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
 /** One agent step: a tool call (ok/durMs once finished) or a line of narration. */
 type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
-type Turn = { question: string; answer: string; model: string; context: Snapshot | null; steps: Step[]; screen?: boolean };
+type MemoryOp = { kind: "remember" | "recall"; text: string };
+type Turn = {
+  question: string;
+  answer: string;
+  model: string;
+  context: Snapshot | null;
+  steps: Step[];
+  screen?: boolean;
+  memory?: MemoryOp[];
+};
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; updatedAt: number };
 type PanelState = {
   mode: Mode;
@@ -41,6 +50,7 @@ type StreamEvent =
   | { kind: "reasoning"; text: string }
   | { kind: "delta"; text: string }
   | { kind: "look" }
+  | { kind: "memory"; op: MemoryOp }
   | { kind: "delegate"; task: string; workspace: string }
   | { kind: "step"; step: Step }
   | { kind: "stepDone"; id: string; ok: boolean; durMs: number }
@@ -58,6 +68,8 @@ type Live = {
   agentSince?: number;
   /** The screenshot went with this question (attached by hand, or the model looked). */
   looked?: boolean;
+  /** Memory saved or searched while answering. */
+  memory: MemoryOp[];
 };
 
 /** The error text Rust sends when the user stopped the agent (shown as neutral, not red). */
@@ -177,6 +189,43 @@ const relTime = (epochSec: number) => {
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
   return `${Math.floor(diff / 86400)} 天前`;
 };
+
+/**
+ * What memory did for this answer: "记住了 …" (click opens profile.md to review or
+ * edit) and "想起了 …" (past conversations recall found).
+ */
+function MemoryChips({ ops }: { ops?: MemoryOp[] }) {
+  if (!ops?.length) return null;
+  return (
+    <div className="memory-chips">
+      {ops.map((op, i) =>
+        op.kind === "remember" ? (
+          <button key={i} className="memory-chip remember" onClick={() => invoke("open_profile")} title="打开记忆文件查看或修改">
+            <MemoryIcon kind="remember" />
+            <span>记住了：{op.text}</span>
+          </button>
+        ) : (
+          <span key={i} className="memory-chip recall">
+            <MemoryIcon kind="recall" />
+            <span>{op.text}</span>
+          </span>
+        ),
+      )}
+    </div>
+  );
+}
+
+function MemoryIcon({ kind }: { kind: MemoryOp["kind"] }) {
+  return kind === "remember" ? (
+    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden>
+      <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+    </svg>
+  ) : (
+    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden>
+      <path d="M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.5 2.5v2.2h2.2M8 5.2V8l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 /** How many recent steps stay visible; older ones fold into a "前面 N 步" row. */
 const RECENT_STEPS = 5;
@@ -639,7 +688,7 @@ export default function App() {
     setMetrics("");
     setStatus("thinking");
     const pinnedScreen = attachScreen && !!state?.screenThumb;
-    setLive({ question, answer: "", reasoning: "", steps: [], looked: pinnedScreen });
+    setLive({ question, answer: "", reasoning: "", steps: [], looked: pinnedScreen, memory: [] });
     if (mode === "compact") expandToCard();
 
     let answer = "";
@@ -648,16 +697,18 @@ export default function App() {
     let workspace: string | undefined;
     let agentSince: number | undefined;
     let looked = pinnedScreen;
+    let memory: MemoryOp[] = [];
     let frame = 0;
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince, looked } : l));
+      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince, looked, memory } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
       if (ev.kind === "delta") answer += ev.text;
       else if (ev.kind === "look") looked = true;
+      else if (ev.kind === "memory") memory = [...memory, ev.op];
       else if (ev.kind === "delegate") {
         // Anything streamed before the hand-off was the router's preamble, not the answer.
         answer = "";
@@ -972,6 +1023,7 @@ export default function App() {
               <section className="turn" key={i}>
                 <div className="bubble">{t.question}</div>
                 {t.screen && <div className="screen-note">附了屏幕截图</div>}
+                <MemoryChips ops={t.memory} />
                 {t.steps.length > 0 && (
                   <details className="steps-done">
                     <summary>agent 执行了 {t.steps.filter((x) => x.kind === "tool").length} 步</summary>
@@ -994,6 +1046,7 @@ export default function App() {
                     <span>{attachScreen ? "附带了屏幕截图" : "看了一眼屏幕"}</span>
                   </div>
                 )}
+                <MemoryChips ops={live.memory} />
                 {live.workspace !== undefined && (
                   <div className="agent-line">
                     <span className="agent-tag">agent</span>
