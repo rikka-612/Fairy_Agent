@@ -22,3 +22,6 @@ spike/dsh/probe-log.jsonl
 # Memory benchmarks (downloaded data and run outputs)
 eval/data/
 eval/runs/
+
+# Python caches
+__pycache__/

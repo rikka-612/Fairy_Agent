@@ -201,7 +201,7 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         json!({"role": "user", "content": format!(
             "现在是 {}。\n\n现有档案：\n{profile}\n\n现有日程：\n{}\n\n最近的对话材料：\n{material}",
             schedule::fmt(schedule::now()),
-            { let l = schedule::list_text(&st); if l.is_empty() { "（无）".to_string() } else { l } }
+            { let l = schedule::list_text_own(&st); if l.is_empty() { "（无）".to_string() } else { l } }
         )}),
     ];
     log!("reflect: {} cards, {} main messages", cards.len(), main_said.len());

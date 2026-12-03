@@ -237,6 +237,12 @@ impl Schedule {
         self.items.lock().unwrap().iter().find(|x| x.id == id).cloned()
     }
 
+    /// Every item, fired ones included (dev evaluation).
+    #[cfg(debug_assertions)]
+    pub fn all(&self) -> Vec<Item> {
+        self.items.lock().unwrap().clone()
+    }
+
     /// An item made from mail, by its source key.
     pub fn by_source(&self, source: &str) -> Option<Item> {
         self.items.lock().unwrap().iter().find(|x| x.source.as_deref() == Some(source)).cloned()
@@ -297,18 +303,34 @@ pub fn new_id() -> String {
 
 /// The list for Fairy's prompt and its schedule_list tool.
 pub fn list_text(st: &App) -> String {
-    st.schedule
-        .upcoming()
+    list_items(&st.schedule.upcoming())
+}
+
+/// The list without what mail added: for the memory reflection, which must learn
+/// about the user only from the user (a reminder made from a message would
+/// otherwise end up in the profile as a guess).
+pub fn list_text_own(st: &App) -> String {
+    let own: Vec<Item> = st.schedule.upcoming().into_iter().filter(|x| x.by != "email").collect();
+    list_items(&own)
+}
+
+fn list_items(items: &[Item]) -> String {
+    items
         .iter()
         .take(15)
         .map(|x| {
             let kind = match x.kind.as_str() {
                 "remind" => "提醒",
                 "routine" => "例行",
+                "mail_digest" => "邮件摘要",
                 _ => if x.by == "user" { "跟进" } else { "你自己安排的跟进" },
             };
             let from = if x.by == "email" { format!(" · 从{}的邮件自动加的", x.sender.as_deref().unwrap_or("某人")) } else { String::new() };
-            format!("- [{}] {kind}「{}」· 下次 {} · {}{from}", x.id, x.title, fmt(x.next_run.unwrap_or_default()), x.rule.describe())
+            // What it is about (the event's own time, place): the reminder's time is
+            // not the event's.
+            let about: String = x.text.chars().take(80).collect();
+            let about = if about.is_empty() || about == x.title { String::new() } else { format!(" · 内容：{about}") };
+            format!("- [{}] {kind}「{}」· 提醒时间 {} · {}{about}{from}", x.id, x.title, fmt(x.next_run.unwrap_or_default()), x.rule.describe())
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -432,12 +454,14 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
                 log!("schedule: follow-up {:?} too late, dropped", it.title);
                 return;
             }
-            if !st.schedule.may_speak(st.cfg.proactive_per_day) {
+            // Follow-ups made from mail were already limited when they were made
+            // (mail/plan.rs: senders, quotas); limiting them again here would drop a
+            // deadline silently. The daily limit is for Fairy's own ideas.
+            if it.mail.is_none() && !st.schedule.may_speak(st.cfg.proactive_per_day) {
                 log!("schedule: follow-up {:?} skipped (daily limit)", it.title);
                 return;
             }
             if let Some(mail) = it.mail.clone() {
-                st.schedule.spoke();
                 let text = format!(
                     "跟进时间到了（从一封邮件里自动加的）：「{}」。背景：{}{late_note}\n先根据最近的对话判断现在还值不值得说；值得就简短提醒，不值得就只回复 [静默]。",
                     it.title, it.text
@@ -463,7 +487,25 @@ fn spawn_event(app: &AppHandle, text: String, reminder: Option<String>) {
 }
 
 /// A system notification (reminders only: easy to miss the eye in a full-screen app).
+/// Dev builds: run an item now, as if its time had come (evaldrive.rs).
+#[cfg(debug_assertions)]
+pub fn fire_now(app: &AppHandle, id: &str) -> bool {
+    let st = app.state::<App>();
+    let Some(it) = st.schedule.find(id) else { return false };
+    let Some(at) = it.next_run else { return false };
+    let next = if it.rule.is_once() { None } else { it.rule.next_after(at) };
+    st.schedule.update(&it.id, |x| {
+        x.last_run = Some(now());
+        x.next_run = next;
+    });
+    fire(app, &it, at, 0);
+    true
+}
+
 fn notify(app: &AppHandle, title: &str, body: &str) {
+    if std::env::var_os("RIKKA_EVAL_DIR").is_some() {
+        return;
+    }
     use tauri_plugin_notification::NotificationExt;
     let r = app.notification().builder().title(format!("Fairy · {title}")).body(if body.is_empty() { title } else { body }).show();
     if let Err(e) = r {

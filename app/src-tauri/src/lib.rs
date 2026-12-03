@@ -6,6 +6,8 @@ mod db;
 mod dock;
 mod dsh;
 mod embed;
+#[cfg(debug_assertions)]
+mod evaldrive;
 pub mod eval;
 mod facts;
 mod fairy;
@@ -987,6 +989,14 @@ async fn run_task(
 ) {
     let st = app.state::<App>();
     let sink = TaskSink { app: app.clone(), task_id: task_id.clone() };
+    // Dev builds under the mail evaluation: a fake agent that only records what it was
+    // asked (evaldrive.rs), so scripted tests never act on the machine.
+    #[cfg(debug_assertions)]
+    let result = match evaldrive::fake_task(&text) {
+        Some(r) => r,
+        None => st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await,
+    };
+    #[cfg(not(debug_assertions))]
     let result = st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await;
     let conv_id = st.tasks.get(&task_id).map(|t| t.conv_id).unwrap_or_default();
     let viewing = viewing(&app, &conv_id);
@@ -1499,6 +1509,8 @@ pub fn run() {
             reflect::setup(app.handle());
             schedule::setup(app.handle());
             mail::setup(app.handle());
+            #[cfg(debug_assertions)]
+            evaldrive::setup(app.handle());
             embed::setup(app.handle());
             // Start at login so reminders and routines keep running (not for dev builds,
             // which would register the debug binary).
