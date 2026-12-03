@@ -629,6 +629,8 @@ export default function App() {
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
+  const compositionEndAtRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const cardInnerRef = useRef<HTMLDivElement>(null);
@@ -1327,7 +1329,14 @@ export default function App() {
   };
 
   const onKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || composingRef.current || e.nativeEvent.keyCode === 229 || e.key === "Process") return;
+    // WebKit/WKWebView fires compositionend right before the Enter/Escape keydown
+    // that committed or cancelled IME composition (with isComposing=false).
+    if ((e.key === "Enter" || e.key === "Escape") && performance.now() - compositionEndAtRef.current < 80) {
+      e.preventDefault();
+      compositionEndAtRef.current = 0;
+      return;
+    }
     if (e.key === "Tab" && ghost) {
       e.preventDefault();
       setInput(ghost);
@@ -1460,6 +1469,13 @@ export default function App() {
           onChange={(e) => {
             setInput(e.target.value);
             if (e.target.value && historyOpen) closeHistory();
+          }}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+            compositionEndAtRef.current = performance.now();
           }}
           onKeyDown={onKeyDown}
           spellCheck={false}
