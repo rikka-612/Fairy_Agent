@@ -2,19 +2,21 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import MarkdownIt from "markdown-it";
-import texmath from "markdown-it-texmath";
-import katex from "katex";
 import "katex/dist/katex.min.css";
+import { md } from "./markdown";
 import { FairyEye } from "./FairyEye";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
-const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
-  engine: katex,
-  delimiters: "dollars",
-  katexOptions: { throwOnError: false },
-});
+/** Open a link from rendered markdown in the system browser, never in the panel. */
+function onMarkdownClick(e: React.MouseEvent) {
+  const a = (e.target as HTMLElement).closest("a");
+  if (!a) return;
+  e.preventDefault();
+  const href = a.getAttribute("href") ?? "";
+  if (a.hasAttribute("data-blocked") || href === "#") return;
+  invoke("open_link", { url: href }).catch(() => {});
+}
 
 type Mode = "compact" | "card";
 type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
@@ -147,7 +149,7 @@ const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
 const pillRegion = (dx: number) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h: PILL.h, r: PILL.h / 2 });
 
 function Markdown({ text }: { text: string }) {
-  return <div className="md" dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
+  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
 }
 
 /** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */

@@ -425,7 +425,9 @@ button {
 }
 .md code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; }
 .md :not(pre) > code { background: var(--code); padding: 1px 5px; border-radius: 5px; }
-.md a { color: var(--accent); }
+.md a { color: var(--accent); cursor: pointer; }
+.md a[data-blocked] { color: inherit; cursor: default; text-decoration: none; }
+.md .link-host { opacity: 0.6; font-size: 0.9em; }
 .md eqn { display: block; text-align: center; margin: 8px 0; overflow-x: auto; }
 
 .card-foot {

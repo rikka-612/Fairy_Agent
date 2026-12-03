@@ -8,6 +8,10 @@ import Dock from "./Dock";
 const report = (msg: string) => invoke("frontend_log", { msg }).catch(() => {});
 window.addEventListener("error", (e) => report(`error: ${e.message} @ ${e.filename}:${e.lineno}`));
 window.addEventListener("unhandledrejection", (e) => report(`unhandled rejection: ${String(e.reason)}`));
+// What the CSP (tauri.conf.json) blocked: an exfiltration attempt, or a policy too tight.
+document.addEventListener("securitypolicyviolation", (e) =>
+  report(`csp blocked ${e.effectiveDirective}: ${e.blockedURI.slice(0, 120)}`),
+);
 
 // Native blur (NSVisualEffectView) exists only on macOS so far; elsewhere the
 // translucent "glass" surfaces fall back to opaque ones (see App.css).

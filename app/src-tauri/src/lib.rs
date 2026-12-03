@@ -1344,6 +1344,30 @@ fn open_in_editor(path: &std::path::Path) {
     }
 }
 
+/// A link the user clicked in rendered markdown: open it in the system browser (the
+/// panel itself never navigates). Only http(s) and mailto; no spaces or control
+/// characters, so nothing can pass as an extra argument or a local path.
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    if !link_ok(&url) {
+        log!("open_link: refused {:?}", url.chars().take(80).collect::<String>());
+        return Err("unsupported link".into());
+    }
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(&url).spawn();
+    #[cfg(windows)]
+    let r = std::process::Command::new("rundll32").arg("url.dll,FileProtocolHandler").arg(&url).spawn();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let r: std::io::Result<std::process::Child> = Err(std::io::Error::other("unsupported"));
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn link_ok(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let scheme = ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s));
+    scheme && url.len() <= 4096 && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+}
+
 /// A fresh dsh session id ("session-" + 32 hex digits).
 fn new_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1536,6 +1560,7 @@ pub fn run() {
             delete_conversation,
             new_conversation,
             open_profile,
+            open_link,
             stop,
             stop_task,
             answer_approval,
@@ -1554,4 +1579,16 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_plain_web_and_mail_links_open() {
+        assert!(super::link_ok("https://github.com/foo?q=1#x"));
+        assert!(super::link_ok("mailto:a@b.c"));
+        for bad in ["file:///etc/passwd", "/Applications/Calculator.app", "javascript:alert(1)", "https://a.b/ -n", "https://a.b/\"x", "-a Terminal"] {
+            assert!(!super::link_ok(bad), "{bad}");
+        }
+    }
 }
