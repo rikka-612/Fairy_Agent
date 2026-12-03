@@ -1374,13 +1374,16 @@ export default function App() {
       takeState(s);
       setStatus("done");
       expandToCard();
+    } else if (e.key === "ArrowUp" && !input && mode === "card" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      newConversation();
     } else if (e.key === "n" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       newConversation();
     }
   };
 
-  /** "+" / ⌘N: a fresh short conversation. From the card (a short one or the main
+  /** "+" / ⌘N / ↑: a fresh short conversation. From the card (a short one or the main
    *  conversation) it folds back into the launcher; agent tasks keep running. */
   const newConversation = async () => {
     if (status === "thinking" && !agentBusy) invoke("stop");
@@ -1594,7 +1597,7 @@ export default function App() {
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
             <div className="tools">
-              <button onClick={newConversation} title={`新对话 ${MOD}N`} aria-label="新对话">
+              <button onClick={newConversation} title={`新对话 ${MOD}N / ↑`} aria-label="新对话">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
               </button>
               <button className={state?.pinned ? "on" : ""} onClick={togglePin} title="钉住：点到别处也不收起" aria-label="钉住">
