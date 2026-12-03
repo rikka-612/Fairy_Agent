@@ -8,6 +8,7 @@ mod dsh;
 mod embed;
 #[cfg(debug_assertions)]
 mod evaldrive;
+mod wake;
 pub mod eval;
 mod facts;
 mod fairy;
@@ -734,10 +735,14 @@ fn reminder_answer(app: AppHandle, state: State<App>, msg_id: String, minutes: i
 
 /// Say something to Fairy; the reply streams to `on_event`.
 #[tauri::command]
-async fn main_ask(app: AppHandle, text: String, on_event: Channel<StreamEvent>) -> Result<(), String> {
+async fn main_ask(app: AppHandle, text: String, reply_to: Option<String>, on_event: Channel<StreamEvent>) -> Result<(), String> {
     let text = text.trim().to_string();
     if !text.is_empty() {
-        fairy::turn(app, fairy::Input::User(text), Some(on_event)).await;
+        let input = match reply_to.filter(|id| !id.trim().is_empty()) {
+            Some(id) => fairy::Input::UserReply { text, reply_to: id },
+            None => fairy::Input::User(text),
+        };
+        fairy::turn(app, input, Some(on_event)).await;
     }
     Ok(())
 }
@@ -974,6 +979,102 @@ impl dsh::TurnSink for TaskSink {
     }
 }
 
+/// Tasks the app quit in the middle of (the laptop shut down, the app was closed) are
+/// picked up again a little after startup: one more turn in the same conversation,
+/// told what it was doing and what it already did, to check where it got to and go on.
+/// Not when the interruption is old (`RESUME_WITHIN_MS`) or it was already picked up
+/// `MAX_RESUMES` times (a task that brings the app down must not loop). Over
+/// `MAX_RUNNING`, the rest wait for a place (dsh.rs). Fairy hears about its own.
+const RESUME_WITHIN_MS: u64 = 3 * 24 * 3600 * 1000;
+const MAX_RESUMES: u32 = 2;
+
+pub fn resume_text(t: &Task, why: &str) -> String {
+    let mut s = format!("【接着做被打断的任务】你之前在做下面这件事，做到一半时{why}，任务被打断。\n\n原来的任务：\n");
+    s += t.question.trim();
+    let done: Vec<&str> = t.steps.iter().filter(|x| x.kind == "tool").map(|x| x.text.as_str()).collect();
+    if done.is_empty() {
+        s += "\n\n被打断前还没做任何操作。";
+    } else {
+        s += "\n\n被打断前已经做过的操作（最后一步可能没做完）：\n";
+        let skip = done.len().saturating_sub(20);
+        if skip > 0 {
+            s += &format!("- （更早的 {skip} 步略）\n");
+        }
+        for d in &done[skip..] {
+            s += &format!("- {d}\n");
+        }
+    }
+    s += "\n先检查实际做到了哪一步（文件在不在、内容对不对、改动有没有生效），已经生效的、有副作用的操作不要重做；\
+然后从断的地方接着把原来的任务做完，按原来的要求汇报（汇报里说一句中途被打断过、是接着做完的）。";
+    s
+}
+
+/// Which interrupted tasks to pick up again (the rest stay failed).
+pub fn should_resume(t: &Task, now_ms: u64) -> bool {
+    let last = t.started_ms + t.steps.last().map(|s| s.at_ms).unwrap_or(0);
+    t.error.as_deref() == Some(tasks::INTERRUPTED) && t.resumes < MAX_RESUMES && now_ms.saturating_sub(last) <= RESUME_WITHIN_MS
+}
+
+/// A turn that failed because the computer slept in the middle of it (wake.rs): one
+/// more turn, told to go on from where it was, after the network is back. Returns
+/// whether it was picked up (otherwise it fails as usual).
+fn resume_after_sleep(app: &AppHandle, task_id: &str, session: &AgentSession, message: &str) -> bool {
+    let st = app.state::<App>();
+    let Some(t) = st.tasks.get(task_id) else { return false };
+    if !wake::broke(t.started_ms, tasks::now_ms()) || t.resumes >= MAX_RESUMES {
+        return false;
+    }
+    log!("task {task_id}: failed after a sleep ({message}); picking it up again");
+    let Some(t) = st.tasks.resume(task_id) else { return false };
+    task_changed(app, &t);
+    let text = resume_text(&t, "电脑睡眠了（合上了盖子）");
+    let (app, session) = (app.clone(), session.clone());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 15 })).await;
+        run_task(app, t.id, session, text, None, "（电脑睡眠醒来后，接着做被打断的任务）".into(), None, Vec::new()).await;
+    });
+    true
+}
+
+fn resume_interrupted(app: &AppHandle) {
+    let st = app.state::<App>();
+    let list = st.tasks.take_interrupted();
+    if list.is_empty() {
+        return;
+    }
+    let now = tasks::now_ms();
+    let session_of = |conv_id: &str| {
+        let g = st.inner.lock().unwrap();
+        g.history.iter().chain(g.current.iter()).find(|c| c.id == conv_id).and_then(|c| c.agent.clone())
+    };
+    let mut go: Vec<(Task, AgentSession)> = Vec::new();
+    let mut left: Vec<Task> = Vec::new();
+    for t in list {
+        match session_of(&t.conv_id).filter(|_| should_resume(&t, now)) {
+            Some(s) => go.push((t, s)),
+            None => left.push(t),
+        }
+    }
+    log!("resume: {} interrupted task(s) to pick up, {} left failed", go.len(), left.len());
+    let fairy_go: Vec<Task> = go.iter().map(|(t, _)| t.clone()).filter(|t| t.origin == "fairy").collect();
+    let fairy_left: Vec<Task> = left.into_iter().filter(|t| t.origin == "fairy").collect();
+    fairy::tasks_interrupted(app, &fairy_go, &fairy_left);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Give the network a moment after a boot or wake.
+        tokio::time::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 8 })).await;
+        for (t, session) in go {
+            let st = app.state::<App>();
+            let Some(t) = st.tasks.resume(&t.id) else { continue };
+            log!("resume: task {} ({}), time {}", t.id, if t.title.is_empty() { &t.question } else { &t.title }, t.resumes);
+            task_changed(&app, &t);
+            let text = resume_text(&t, "电脑关机或应用退出了");
+            // More than MAX_RUNNING: the runtime queues the rest.
+            tauri::async_runtime::spawn(run_task(app.clone(), t.id.clone(), session, text, None, "（应用重启后，接着做被打断的任务）".into(), None, Vec::new()));
+        }
+    });
+}
+
 /// Run an agent turn in the background and settle it: the answer becomes a turn of
 /// its conversation (wherever that conversation is now), the task records the outcome.
 #[allow(clippy::too_many_arguments)]
@@ -992,7 +1093,7 @@ async fn run_task(
     // Dev builds under the mail evaluation: a fake agent that only records what it was
     // asked (evaldrive.rs), so scripted tests never act on the machine.
     #[cfg(debug_assertions)]
-    let result = match evaldrive::fake_task(&text) {
+    let result = match evaldrive::fake_task(&text).await {
         Some(r) => r,
         None => st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await,
     };
@@ -1053,6 +1154,10 @@ async fn run_task(
                 // Fairy reports on its own tasks in the main conversation.
                 t.seen = viewing || t.origin == "fairy";
             })
+        }
+        Err(message) if message != "agent 已停止" && resume_after_sleep(&app, &task_id, &session, &message) => {
+            let _ = app.emit("conv:changed", &conv_id);
+            return;
         }
         Err(message) => {
             log!("task {task_id}: {message}");
@@ -1512,6 +1617,8 @@ pub fn run() {
             #[cfg(debug_assertions)]
             evaldrive::setup(app.handle());
             embed::setup(app.handle());
+            wake::setup();
+            resume_interrupted(app.handle());
             // Start at login so reminders and routines keep running (not for dev builds,
             // which would register the debug binary).
             #[cfg(not(debug_assertions))]
@@ -1609,5 +1716,47 @@ mod tests {
         for bad in ["file:///etc/passwd", "/Applications/Calculator.app", "javascript:alert(1)", "https://a.b/ -n", "https://a.b/\"x", "-a Terminal"] {
             assert!(!super::link_ok(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn task(steps: usize, ago_ms: u64, resumes: u32) -> Task {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let db = crate::db::temp(&format!("resume-rules-{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let tasks = Tasks::load(crate::db::DocStore::new(db, "tasks"), None);
+        let mut t = tasks.create("c", "把 ~/Downloads 的 PDF 按年份归类", "/tmp", "m");
+        t.started_ms = tasks::now_ms() - ago_ms;
+        t.error = Some(tasks::INTERRUPTED.into());
+        t.state = TaskState::Failed;
+        t.resumes = resumes;
+        for i in 0..steps {
+            t.steps.push(session::Step { id: format!("s{i}"), kind: "tool".into(), text: format!("运行 mv a{i}.pdf 2024/"), ok: Some(true), at_ms: 1000 * i as u64, dur_ms: None });
+        }
+        t
+    }
+
+    #[test]
+    fn picks_up_recent_interruptions_only() {
+        let now = tasks::now_ms();
+        assert!(should_resume(&task(3, 60_000, 0), now));
+        assert!(should_resume(&task(3, 60_000, 1), now));
+        assert!(!should_resume(&task(3, 60_000, 2), now), "already picked up twice");
+        assert!(!should_resume(&task(0, 4 * 24 * 3600 * 1000, 0), now), "too old");
+        let mut failed = task(1, 60_000, 0);
+        failed.error = Some("agent 运行时已退出".into());
+        assert!(!should_resume(&failed, now), "a real failure is not an interruption");
+    }
+
+    #[test]
+    fn the_message_carries_the_task_and_what_was_done() {
+        let t = task(25, 0, 0);
+        let s = resume_text(&t, "x");
+        assert!(s.contains("按年份归类"));
+        assert!(s.contains("运行 mv a24.pdf 2024/") && !s.contains("运行 mv a4.pdf"));
+        assert!(s.contains("更早的 5 步略"));
+        assert!(resume_text(&task(0, 0, 0), "电脑关机").contains("还没做任何操作"));
     }
 }

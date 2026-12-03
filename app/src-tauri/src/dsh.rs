@@ -26,7 +26,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 type Subscribers = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>;
 
 /// Turns running at once (each holds a runtime process).
-const MAX_RUNNING: usize = 3;
+pub const MAX_RUNNING: usize = 3;
 
 struct Proc {
     child: Arc<Mutex<Child>>,
@@ -73,6 +73,11 @@ pub struct Dsh {
     idle: Mutex<Vec<Proc>>,
     /// Processes running a turn, by session.
     running: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
+    /// Sessions holding one of the `MAX_RUNNING` places (starting or running).
+    slots: Mutex<Vec<String>>,
+    /// Sessions whose turn waits for a place, and those of them stopped meanwhile.
+    waiting: Mutex<HashSet<String>>,
+    cancelled: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     warming: AtomicBool,
 }
@@ -84,9 +89,17 @@ impl Dsh {
             fallback_workspace,
             idle: Mutex::default(),
             running: Mutex::default(),
+            slots: Mutex::default(),
+            waiting: Mutex::default(),
+            cancelled: Mutex::default(),
             next_id: AtomicU64::new(1),
             warming: AtomicBool::new(false),
         }
+    }
+
+    /// Turns holding a place now (at most `MAX_RUNNING`; more wait for one).
+    pub fn running_count(&self) -> usize {
+        self.slots.lock().unwrap().len()
     }
 
     pub fn fallback_workspace(&self) -> &Path {
@@ -99,6 +112,9 @@ impl Dsh {
         if let Some(child) = self.running.lock().unwrap().remove(session) {
             let _ = child.lock().unwrap().kill();
             crate::log!("dsh: stopped {session}");
+        } else if self.waiting.lock().unwrap().contains(session) {
+            self.cancelled.lock().unwrap().insert(session.to_string());
+            crate::log!("dsh: stopped {session} while it waited for a place");
         }
     }
 
@@ -155,16 +171,50 @@ impl Dsh {
         image: Option<&crate::context::screen::Screenshot>,
         sink: &dyn TurnSink,
     ) -> Result<TurnResult, String> {
-        if self.running.lock().unwrap().len() >= MAX_RUNNING {
-            return Err(format!("已经有 {MAX_RUNNING} 个任务在跑，等一个结束再交给我"));
-        }
-        let mut p = self.take_proc(cfg).await?;
+        // At most MAX_RUNNING at once: a turn over that waits for a place (it is not
+        // refused, so nothing has to remember to start it again).
+        let slot = self.take_slot(session).await?;
+        let mut p = match self.take_proc(cfg).await {
+            Ok(p) => p,
+            Err(e) => {
+                drop(slot);
+                return Err(e);
+            }
+        };
         self.running.lock().unwrap().insert(session.to_string(), p.child.clone());
         let result = self.turn(cfg, &mut p, session, workspace, text, image, sink).await;
         self.running.lock().unwrap().remove(session);
         p.subs.lock().unwrap().remove(session);
         self.give_back(p);
         result
+    }
+
+    async fn take_slot(&self, session: &str) -> Result<Slot<'_>, String> {
+        let mut queued = false;
+        loop {
+            {
+                let mut slots = self.slots.lock().unwrap();
+                if slots.len() < MAX_RUNNING {
+                    slots.push(session.to_string());
+                    break;
+                }
+            }
+            if !queued {
+                queued = true;
+                self.waiting.lock().unwrap().insert(session.to_string());
+                crate::log!("dsh: {session} waits for a place ({MAX_RUNNING} running)");
+            }
+            if self.cancelled.lock().unwrap().remove(session) {
+                self.waiting.lock().unwrap().remove(session);
+                return Err("agent 已停止".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        if queued {
+            self.waiting.lock().unwrap().remove(session);
+            self.cancelled.lock().unwrap().remove(session);
+        }
+        Ok(Slot(&self.slots, session.to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,6 +452,18 @@ impl Dsh {
     }
 }
 
+/// A place among the MAX_RUNNING, given back when dropped.
+struct Slot<'a>(&'a Mutex<Vec<String>>, String);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut v = self.0.lock().unwrap();
+        if let Some(i) = v.iter().position(|x| *x == self.1) {
+            v.remove(i);
+        }
+    }
+}
+
 fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
     let mut w = stdin.lock().unwrap();
     writeln!(w, "{msg}").and_then(|_| w.flush()).map_err(|e| format!("写入 agent 运行时失败：{e}"))
@@ -489,4 +551,36 @@ fn short_path(text: &str, workspace: &Path) -> String {
     }
     let tail: PathBuf = parts[parts.len() - 3..].iter().collect();
     format!("…/{}", tail.to_string_lossy())
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn a_fourth_turn_waits_for_a_place_and_can_be_stopped_while_it_waits() {
+        tauri::async_runtime::block_on(async {
+            let d = Arc::new(Dsh::new(std::env::temp_dir().join("dsh-queue-test"), std::env::temp_dir()));
+            let a = d.take_slot("a").await.unwrap();
+            let _b = d.take_slot("b").await.unwrap();
+            let _c = d.take_slot("c").await.unwrap();
+            assert_eq!(d.running_count(), 3);
+            // A fourth waits (not refused) ...
+            let d2 = d.clone();
+            let waiter = tauri::async_runtime::spawn(async move { d2.take_slot("d").await.map(|_| ()) });
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            assert!(d.waiting.lock().unwrap().contains("d"));
+            // ... and starts once a place is free.
+            drop(a);
+            assert!(waiter.await.unwrap().is_ok());
+            assert!(d.waiting.lock().unwrap().is_empty());
+            // A waiting turn that is stopped ends as stopped (b, c, e hold the places).
+            let _e = d.take_slot("e").await.unwrap();
+            let d3 = d.clone();
+            let waiter = tauri::async_runtime::spawn(async move { d3.take_slot("g").await.map(|_| ()) });
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            d.stop("g");
+            assert_eq!(waiter.await.unwrap(), Err("agent 已停止".to_string()));
+        });
+    }
 }

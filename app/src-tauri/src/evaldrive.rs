@@ -18,15 +18,57 @@ fn dir() -> Option<PathBuf> {
 }
 
 /// Under evaluation: what an agent task would have been asked, and a canned report.
-pub fn fake_task(text: &str) -> Option<Result<crate::dsh::TurnResult, String>> {
+///
+/// Held mode (a `<dir>/agent` folder exists): each call is numbered (`n` in
+/// tasks.jsonl) and waits until the script drops `<dir>/agent/<n>.json` with
+/// {"answer": ...} or {"error": ...}, so a script can keep tasks running as long as it
+/// likes and decide how well they went. At most 3 run at once, as with the real runtime;
+/// the rest wait (`started.jsonl` says when each got a place).
+pub async fn fake_task(text: &str) -> Option<Result<crate::dsh::TurnResult, String>> {
     let d = dir()?;
-    let line = json!({"at": crate::schedule::now(), "prompt": text}).to_string();
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("tasks.jsonl")) {
-        let _ = writeln!(f, "{line}");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let held = d.join("agent").is_dir();
+    // Numbering continues across restarts of the app (one tasks.jsonl per run).
+    let _ = SEQ.compare_exchange(0, std::fs::read_to_string(d.join("tasks.jsonl")).map(|t| t.lines().count() as u64).unwrap_or(0), Ordering::SeqCst, Ordering::SeqCst);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    write_line(&d.join("tasks.jsonl"), json!({"at": crate::schedule::now(), "n": n, "prompt": text}));
+    if held {
+        // At most 3 at once, the rest wait for a place (as dsh.rs does).
+        while RUNNING.try_update(Ordering::SeqCst, Ordering::SeqCst, |r| (r < 3).then_some(r + 1)).is_err() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        append(&d, json!({"started": n}));
+        let f = d.join("agent").join(format!("{n}.json"));
+        let v: Value = loop {
+            if let Some(v) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+                break v;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        if let Some(e) = v["error"].as_str() {
+            return Some(Err(e.to_string()));
+        }
+        let answer = v["answer"].as_str().unwrap_or_default().to_string();
+        return Some(Ok(crate::dsh::TurnResult { answer, steps: Vec::new(), remembered: Vec::new() }));
     }
     let head: String = text.chars().take(120).collect();
     Some(Ok(crate::dsh::TurnResult { answer: format!("（模拟运行时）已按说明完成。说明开头：{head}"), steps: Vec::new(), remembered: Vec::new() }))
+}
+
+fn append(d: &std::path::Path, v: Value) {
+    write_line(&d.join("started.jsonl"), v);
+}
+
+/// One JSON line, whole: tasks starting at once must not interleave their lines.
+fn write_line(path: &std::path::Path, v: Value) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(format!("{v}\n").as_bytes());
+    }
 }
 
 pub fn setup(app: &AppHandle) {
@@ -105,6 +147,12 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
             crate::mail::digest(app);
             json!({"ok": true})
         }
+        // The computer "slept" for the last `seconds` (wake.rs).
+        "sleep" => {
+            let now = crate::tasks::now_ms();
+            crate::wake::record(now - cmd["seconds"].as_u64().unwrap_or(1) * 1000, now);
+            json!({"ok": true})
+        }
         "dump" => dump(app),
         other => json!({"error": format!("unknown op {other}")}),
     }
@@ -131,7 +179,7 @@ fn dump(app: &AppHandle) -> Value {
             Ok(rows.filter_map(Result::ok).collect())
         })
         .unwrap_or_default();
-    let tasks: Vec<Value> = st.tasks.by_origin("fairy").iter().map(|t| json!({"id": t.id, "title": t.title, "state": format!("{:?}", t.state)})).collect();
+    let tasks: Vec<Value> = st.tasks.by_origin("fairy").iter().map(|t| json!({"id": t.id, "title": t.title, "state": format!("{:?}", t.state), "question": t.question, "conv": t.conv_id, "error": t.error})).collect();
     let rules: Vec<Value> = crate::mail::rules::all(&st.db).iter().map(|r| json!({"target": r.target, "action": r.action})).collect();
     let profile = st.memory.profile();
     json!({"main": main, "schedule": schedule, "mails": mails, "facts": facts, "tasks": tasks, "rules": rules, "profile": profile})

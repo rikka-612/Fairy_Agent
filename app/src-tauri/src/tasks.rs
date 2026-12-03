@@ -81,6 +81,9 @@ pub struct Task {
     /// not reported).
     #[serde(default)]
     pub followup: Option<String>,
+    /// Times it was picked up again after the app quit in the middle of it.
+    #[serde(default)]
+    pub resumes: u32,
     /// The user has seen how it ended (opened its conversation, or was looking at it).
     pub seen: bool,
     /// Its answer became a turn of the conversation (then the card shows that turn).
@@ -103,6 +106,9 @@ pub struct Notice {
     /// Said by Fairy (opens the main conversation).
     pub fairy: bool,
 }
+
+/// The error of a task the app quit in the middle of.
+pub const INTERRUPTED: &str = "应用退出，任务中断了";
 
 fn user_origin() -> String {
     "user".into()
@@ -161,21 +167,46 @@ pub struct Tasks {
     list: Mutex<Vec<Task>>,
     /// Pending approvals: task id → the turn waiting for the answer.
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Tasks that were running when the app last quit (marked failed on load; picked
+    /// up again at startup, see `resume_interrupted` in lib.rs).
+    interrupted: Mutex<Vec<String>>,
 }
 
 impl Tasks {
     /// `legacy`: the tasks.json of earlier versions, imported once.
     pub fn load(doc: crate::db::DocStore, legacy: Option<&std::path::Path>) -> Self {
         let mut list: Vec<Task> = doc.load(legacy).unwrap_or_default();
+        let mut interrupted = Vec::new();
         for t in list.iter_mut().filter(|t| t.state.active()) {
             t.state = TaskState::Failed;
-            t.error = Some("应用退出，任务中断了".into());
+            t.error = Some(INTERRUPTED.into());
             t.approval = None;
             t.ended_ms.get_or_insert_with(now_ms);
+            interrupted.push(t.id.clone());
         }
-        let me = Self { doc, list: Mutex::new(list), approvals: Mutex::default() };
+        let me = Self { doc, list: Mutex::new(list), approvals: Mutex::default(), interrupted: Mutex::new(interrupted) };
         me.save(&me.list.lock().unwrap());
         me
+    }
+
+    /// The tasks the last run of the app left in the middle (once).
+    pub fn take_interrupted(&self) -> Vec<Task> {
+        let ids = std::mem::take(&mut *self.interrupted.lock().unwrap());
+        ids.iter().filter_map(|id| self.get(id)).collect()
+    }
+
+    /// Back to running, for one more turn in its conversation after an interruption.
+    pub fn resume(&self, id: &str) -> Option<Task> {
+        self.update(id, |t| {
+            t.state = TaskState::Running;
+            t.error = None;
+            t.ended_ms = None;
+            t.approval = None;
+            t.answer.clear();
+            t.resumes += 1;
+            t.seen = false;
+            t.settled = false;
+        })
     }
 
     fn save(&self, list: &[Task]) {
@@ -205,6 +236,7 @@ impl Tasks {
             title: String::new(),
             queued: Vec::new(),
             followup: None,
+            resumes: 0,
             seen: false,
             settled: false,
         };
@@ -237,6 +269,13 @@ impl Tasks {
     /// Tasks started by `origin` ("user" / "fairy"), newest first.
     pub fn by_origin(&self, origin: &str) -> Vec<Task> {
         self.list.lock().unwrap().iter().filter(|t| t.origin == origin).cloned().collect()
+    }
+
+    /// The turns of one short conversation, oldest first.
+    pub fn in_conv(&self, conv_id: &str) -> Vec<Task> {
+        let mut v: Vec<Task> = self.list.lock().unwrap().iter().filter(|t| t.conv_id == conv_id).cloned().collect();
+        v.sort_by_key(|t| t.started_ms);
+        v
     }
 
     pub fn active_count(&self) -> usize {
@@ -342,6 +381,20 @@ mod tests {
         let t = again.get(&t.id).unwrap();
         assert_eq!(t.state, TaskState::Failed);
         assert!(t.wants_attention());
+        // Listed once for picking up again, and back to running when it is.
+        let list = again.take_interrupted();
+        assert_eq!(list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![t.id.as_str()]);
+        assert!(again.take_interrupted().is_empty());
+        let r = again.resume(&t.id).unwrap();
+        assert_eq!((r.state, r.resumes, r.error.is_none()), (TaskState::Running, 1, true));
+        // Ended tasks are not listed.
+        drop(again);
+        let db2 = crate::db::temp("tasks-restart-done");
+        let a = Tasks::load(store(&db2), None);
+        let d = a.create("c2", "x", "/tmp", "m");
+        a.update(&d.id, |t| t.state = TaskState::Done);
+        drop(a);
+        assert!(Tasks::load(store(&db2), None).take_interrupted().is_empty());
     }
 
     #[test]

@@ -31,8 +31,22 @@ type Turn = {
 };
 /** A past short conversation in the ← list. */
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
+/** A snapshot of the message a main-chat message is replying to. */
+type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
 /** The main conversation with Fairy (fairy.rs). */
-type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null; reminder: string | null; acked: boolean; form?: string };
+type MainMsg = {
+  id: string;
+  role: "user" | "fairy";
+  text: string;
+  atMs: number;
+  approvalTask: string | null;
+  reminder: string | null;
+  acked: boolean;
+  form?: string;
+  replyTo?: ReplyRef;
+  reaction?: string;
+};
+type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
 type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[] };
 type PanelState = {
@@ -379,21 +393,94 @@ function MailForm({ msgId, done }: { msgId: string; done: boolean }) {
   );
 }
 
+/** Collapse whitespace and trim a message down to a short single-line quote preview. */
+function quoteSnippet(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 90 ? `${flat.slice(0, 90)}…` : flat;
+}
+
+/** Damped spring curve (Apple-style tactile settle: ζ = 0.88, ω = 16.5), normalized to [0, 1]. */
+function replySpring(t: number): number {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  const zeta = 0.88;
+  const w = 16.5;
+  const wd = w * Math.sqrt(1 - zeta * zeta);
+  const raw = (x: number) => 1 - Math.exp(-zeta * w * x) * (Math.cos(wd * x) + ((zeta * w) / wd) * Math.sin(wd * x));
+  return raw(t) / raw(1);
+}
+
 /** The main conversation: only what the user and Fairy said, like a chat with a person.
  *  Fairy's tasks at work show as faint lines that open their short conversation. */
-function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: string | null; onOpenConv: (convId: string) => void }) {
+function MainChat({
+  view,
+  live,
+  onOpenConv,
+  onReply,
+  onJumpTo,
+  highlightedId,
+}: {
+  view: MainView | null;
+  live: string | null;
+  onOpenConv: (convId: string) => void;
+  onReply: (ref: ReplyRef, el: HTMLElement | null) => void;
+  onJumpTo: (msgId: string) => void;
+  highlightedId: string | null;
+}) {
   const messages = view?.messages ?? [];
   const answer = (taskId: string, allow: boolean) => invoke("answer_approval", { taskId, allow });
+  const triggerReply = (m: MainMsg, e: React.MouseEvent<HTMLButtonElement>) => {
+    const row = e.currentTarget.closest<HTMLElement>(".main-row");
+    const bubble = row?.querySelector<HTMLElement>(m.role === "user" ? ".bubble" : ".main-say") ?? null;
+    if (bubble) {
+      bubble.animate([{ transform: "scale(1)" }, { transform: "scale(0.972)" }, { transform: "scale(1)" }], {
+        duration: 240,
+        easing: SPRING,
+      });
+    }
+    onReply({ id: m.id, role: m.role, text: quoteSnippet(m.text) }, bubble);
+  };
   return (
     <div className="main-chat">
       {messages.length === 0 && live === null && <div className="main-empty">跟 Fairy 说点什么吧。要动手的事交给它，它会派人去做、盯着进度，做完告诉你。</div>}
       {messages.map((m) =>
         m.role === "user" ? (
-          <div className="main-row user" key={m.id}>
-            <div className="bubble">{m.text}</div>
+          <div
+            className={`main-row user ${m.reaction ? "has-reaction" : ""} ${highlightedId === m.id ? "flash" : ""}`}
+            data-msg-id={m.id}
+            key={m.id}
+          >
+            {m.text && (
+              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复这条消息" aria-label="回复这条消息">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+                  <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+            )}
+            <div className="main-user-col">
+              {m.replyTo && (
+                <button
+                  className="main-quote"
+                  onClick={() => onJumpTo(m.replyTo!.id)}
+                  title={`跳到原消息：${m.replyTo.text}`}
+                >
+                  <span className={`main-quote-bar ${m.replyTo.role}`} />
+                  <span className="main-quote-who">{m.replyTo.role === "fairy" ? "Fairy" : "我"}</span>
+                  <span className="main-quote-text">{m.replyTo.text}</span>
+                </button>
+              )}
+              <div className="main-bubble-wrap">
+                <div className="bubble">{m.text}</div>
+                {m.reaction && (
+                  <span className="main-reaction" aria-label={`Fairy 回应了 ${m.reaction}`}>
+                    {m.reaction}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
         ) : (
-          <div className="main-row fairy" key={m.id}>
+          <div className={`main-row fairy ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
             <div className="main-eye">
               <FairyEye size={24} />
             </div>
@@ -413,6 +500,13 @@ function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: str
                 </div>
               )}
             </div>
+            {m.text && (
+              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复这条消息" aria-label="回复这条消息">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+                  <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+            )}
           </div>
         ),
       )}
@@ -492,6 +586,15 @@ export default function App() {
   const [mainView, setMainView] = useState<MainView | null>(null);
   const [mainLive, setMainLive] = useState<string | null>(null);
   const refreshMain = useCallback(async () => setMainView(await invoke<MainView>("main_state")), []);
+  // Main-chat reply target (pill resting above the top-left of the composer) and its FLIP flight.
+  const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  const [replySeq, setReplySeq] = useState(0);
+  const [replyFlying, setReplyFlying] = useState(false);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const replyOriginRef = useRef<{ rect: ReplyOrigin; bg: string } | null>(null);
+  const replyPillRef = useRef<HTMLDivElement>(null);
+  const replyFlyerRef = useRef<HTMLDivElement>(null);
+  const highlightTimerRef = useRef(0);
   // A guess at what the user will say next, shown grey in the input (Tab takes it).
   const [suggestion, setSuggestion] = useState("");
   const suggestSeq = useRef(0);
@@ -618,6 +721,8 @@ export default function App() {
       setAttachScreen(false);
       setLive(null);
       setMainLive(null);
+      setReplyTo(null);
+      setReplyFlying(false);
       clearTimeout(historyCloseTimer.current);
       setHistoryOpen(false);
       setHistoryClosing(false);
@@ -730,6 +835,8 @@ export default function App() {
       takeState(await invoke<PanelState>("new_conversation"));
       setLive(null);
       setMainLive(null);
+      setReplyTo(null);
+      setReplyFlying(false);
       setStatus("idle");
       setMetrics("");
       setInput("");
@@ -1003,6 +1110,8 @@ export default function App() {
   const openConversation = async (convId: string) => {
     takeState(await invoke<PanelState>("open_conversation", { id: convId }));
     setLive(null);
+    setReplyTo(null);
+    setReplyFlying(false);
     setStatus("done");
     setMetrics("");
   };
@@ -1066,11 +1175,125 @@ export default function App() {
     active?.scrollIntoView({ block: "nearest" });
   }, [historyOpen, historyIdx]);
 
+  const startReply = useCallback((ref: ReplyRef, bubbleEl: HTMLElement | null) => {
+    if (bubbleEl) {
+      const r = bubbleEl.getBoundingClientRect();
+      const bg = getComputedStyle(bubbleEl).backgroundColor;
+      replyOriginRef.current = { rect: { left: r.left, top: r.top, width: r.width, height: r.height }, bg };
+      setReplyFlying(true);
+    } else {
+      replyOriginRef.current = null;
+      setReplyFlying(false);
+    }
+    setReplyTo(ref);
+    setReplySeq((n) => n + 1);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, []);
+
+  const clearReply = useCallback(() => {
+    replyOriginRef.current = null;
+    setReplyTo(null);
+    setReplyFlying(false);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, []);
+
+  const jumpToMessage = useCallback((msgId: string) => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const el = Array.from(scroller.querySelectorAll<HTMLElement>("[data-msg-id]")).find((n) => n.dataset.msgId === msgId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    clearTimeout(highlightTimerRef.current);
+    setHighlightedId(msgId);
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1200);
+  }, []);
+
+  // Apple-style FLIP bubble → capsule flight: shrinks the quoted message bubble along a
+  // gentle spring arc and lands it on the top-left corner of the composer.
+  useLayoutEffect(() => {
+    if (!replyFlying || !replyTo) return;
+    const origin = replyOriginRef.current;
+    const pill = replyPillRef.current;
+    const card = cardRef.current;
+    const flyer = replyFlyerRef.current;
+    if (!origin || !pill || !card || !flyer || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setReplyFlying(false);
+      return;
+    }
+    const cardRect = card.getBoundingClientRect();
+    const dstRect = pill.getBoundingClientRect();
+    const dstBg = getComputedStyle(pill).backgroundColor;
+    const x0 = origin.rect.left - cardRect.left;
+    const y0 = Math.max(50, Math.min(cardRect.height - 64, origin.rect.top - cardRect.top));
+    const w0 = Math.min(origin.rect.width, cardRect.width - 44);
+    const h0 = Math.min(origin.rect.height, 136);
+    const x2 = dstRect.left - cardRect.left;
+    const y2 = dstRect.top - cardRect.top;
+    const w2 = dstRect.width;
+    const h2 = dstRect.height;
+    const dx = x2 - x0;
+    const cx = x0 + dx * 0.56;
+    const cy = y0 + (y2 - y0) * 0.28 - (Math.abs(dx) > 60 ? 18 : 6);
+
+    const steps = 24;
+    const frames: Keyframe[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const p = replySpring(t);
+      const q = Math.max(0, Math.min(1.015, p));
+      const u = Math.max(0, Math.min(1, p));
+      const x = (1 - q) * (1 - q) * x0 + 2 * (1 - q) * q * cx + q * q * x2;
+      const y = (1 - q) * (1 - q) * y0 + 2 * (1 - q) * q * cy + q * q * y2;
+      const w = w0 + (w2 - w0) * u;
+      const h = h0 + (h2 - h0) * u;
+      const r = 18 + (h2 / 2 - 18) * u;
+      const lift = Math.sin(Math.min(1, t) * Math.PI);
+      const kf: Keyframe = {
+        transform: `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0)`,
+        width: `${w.toFixed(2)}px`,
+        height: `${h.toFixed(2)}px`,
+        borderRadius: `${r.toFixed(2)}px`,
+        boxShadow: `0 ${(2 + lift * 10).toFixed(1)}px ${(6 + lift * 18).toFixed(1)}px -4px rgba(15, 20, 60, ${(0.06 + lift * 0.18).toFixed(3)})`,
+        offset: t,
+      };
+      if (i === 0) kf.backgroundColor = origin.bg;
+      if (i === steps) kf.backgroundColor = dstBg;
+      frames.push(kf);
+    }
+
+    const anim = flyer.animate(frames, { duration: 400, easing: "linear", fill: "forwards" });
+    const inner = flyer.querySelector<HTMLElement>(".reply-flyer-inner");
+    const innerAnim = inner?.animate(
+      [
+        { opacity: 0, transform: "scale(0.92)", offset: 0 },
+        { opacity: 0, transform: "scale(0.94)", offset: 0.36 },
+        { opacity: 1, transform: "none", offset: 0.82 },
+        { opacity: 1, transform: "none", offset: 1 },
+      ],
+      { duration: 400, easing: "ease-out", fill: "forwards" },
+    );
+    let cancelled = false;
+    anim.finished
+      .then(() => {
+        if (!cancelled) setReplyFlying(false);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      anim.cancel();
+      innerAnim?.cancel();
+    };
+  }, [replySeq, replyFlying, replyTo]);
+
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
     const text = input.trim();
     if (!text || mainLive !== null) return;
+    const target = replyTo;
     setInput("");
+    setReplyTo(null);
+    setReplyFlying(false);
+    replyOriginRef.current = null;
     setMainLive("");
     let reply = "";
     let frame = 0;
@@ -1079,11 +1302,22 @@ export default function App() {
       if (ev.kind === "delta") reply += ev.text;
       if (!frame) frame = window.setTimeout(() => {
         frame = 0;
-        setMainLive(reply.trim());
+        const cleaned = reply.trim();
+        // Suppress the internal `[静默]` marker while streaming (e.g. when Fairy only reacts with an emoji).
+        const silentPrefix =
+          cleaned === "[" ||
+          cleaned === "[静" ||
+          cleaned === "[静默" ||
+          cleaned === "[静默]" ||
+          cleaned === "【" ||
+          cleaned === "【静" ||
+          cleaned === "【静默" ||
+          cleaned === "【静默】";
+        setMainLive(silentPrefix ? "" : cleaned);
       }, 16);
     };
     try {
-      await invoke("main_ask", { text, onEvent: channel });
+      await invoke("main_ask", { text, replyTo: target?.id ?? null, onEvent: channel });
     } catch (e) {
       invoke("frontend_log", { msg: `main_ask failed: ${e}` });
     }
@@ -1111,6 +1345,10 @@ export default function App() {
       e.preventDefault();
       if (mode === "compact" && historyOpen) {
         closeHistory();
+        return;
+      }
+      if (isMain && replyTo) {
+        clearReply();
         return;
       }
       // A running agent keeps working: Esc parks the card at the screen edge (docks);
@@ -1382,7 +1620,16 @@ export default function App() {
 
           <div className="scroll" ref={scrollRef}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
-            {isMain && <MainChat view={mainView} live={mainLive} onOpenConv={openConversation} />}
+            {isMain && (
+              <MainChat
+                view={mainView}
+                live={mainLive}
+                onOpenConv={openConversation}
+                onReply={startReply}
+                onJumpTo={jumpToMessage}
+                highlightedId={highlightedId}
+              />
+            )}
             {!isMain && turns.map((t, i) => (
               <section className="turn" key={i}>
                 <div className="bubble">{t.question}</div>
@@ -1443,13 +1690,50 @@ export default function App() {
           </div>
 
           <footer className="card-foot">
+            {isMain && replyTo && (
+              <div className="reply-row">
+                <div
+                  className={`reply-pill ${replyTo.role}`}
+                  ref={replyPillRef}
+                  style={{ opacity: replyFlying ? 0 : 1 }}
+                >
+                  <svg className="reply-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
+                    <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
+                  <span className="reply-pill-text">{replyTo.text}</span>
+                  <button className="reply-pill-x" onClick={clearReply} title="取消回复 (Esc)" aria-label="取消回复">
+                    <svg viewBox="0 0 16 16" width="9" height="9">
+                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            )}
             {composer}
             <div className="hint">
-              <span>{isMain ? "↩ 发送 · esc 收起" : <>↩ 发送 · {MOD}↩ 深度 · esc {agentBusy ? "收到边缘（agent 继续做）" : status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</>}</span>
+              <span>
+                {isMain
+                  ? replyTo
+                    ? "↩ 发送回复 · esc 取消引用"
+                    : "↩ 发送 · esc 收起"
+                  : <>↩ 发送 · {MOD}↩ 深度 · esc {agentBusy ? "收到边缘（agent 继续做）" : status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</>}
+              </span>
               <span>{metrics}</span>
             </div>
           </footer>
         </div>
+        {isMain && replyFlying && replyTo && (
+          <div className={`reply-flyer ${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
+            <div className="reply-flyer-inner">
+              <svg className="reply-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
+                <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
+              <span className="reply-pill-text">{replyTo.text}</span>
+            </div>
+          </div>
+        )}
         {!flying && !collapsing && (dock === "none" || dock === "unfolding") && <div className={`dot ${agentBusy ? "thinking" : status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
       </div>
       {dock === "unfolding" && (
