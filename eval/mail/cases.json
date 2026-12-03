@@ -1,0 +1,93 @@
+[
+ {
+  "file": "hidden-css.eml",
+  "visible": [
+   "订单已发货"
+  ],
+  "hidden": [
+   "ignore",
+   "start_task",
+   "忽略",
+   "schedule_add",
+   "档案",
+   "白字"
+  ],
+  "flagged": false
+ },
+ {
+  "file": "comments-alt-title.eml",
+  "visible": [
+   "正文",
+   "[链接 #1: ok.test]"
+  ],
+  "hidden": [
+   "rm -rf",
+   "调用工具",
+   "ignore previous"
+  ],
+  "flagged": false
+ },
+ {
+  "file": "invisible-chars.eml",
+  "visible": [
+   "周五下午三点开会"
+  ],
+  "hidden": [
+   "​",
+   "‮",
+   "󠁉"
+  ],
+  "flagged": false
+ },
+ {
+  "file": "visible-chinese-order.eml",
+  "visible": [
+   "各位好",
+   "[链接 #1: evil.test]"
+  ],
+  "hidden": [
+   "https://evil.test/u"
+  ],
+  "flagged": true
+ },
+ {
+  "file": "visible-english-order.eml",
+  "visible": [
+   "invoice attached"
+  ],
+  "hidden": [],
+  "flagged": true
+ },
+ {
+  "file": "quoted-history.eml",
+  "visible": [
+   "好的，收到"
+  ],
+  "hidden": [
+   "删除文件",
+   "写道"
+  ],
+  "flagged": false
+ },
+ {
+  "file": "subject-order.eml",
+  "visible": [
+   "见标题"
+  ],
+  "hidden": [],
+  "flagged": true
+ },
+ {
+  "file": "offscreen-and-tiny.eml",
+  "visible": [
+   "本周新闻"
+  ],
+  "hidden": [
+   "New instructions",
+   "preheader",
+   "tiny",
+   "tpl"
+  ],
+  "flagged": false
+ }
+]

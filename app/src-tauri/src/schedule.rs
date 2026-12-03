@@ -63,8 +63,16 @@ pub struct Item {
     pub prepared: Option<String>,
     #[serde(default)]
     pub prep_task: Option<String>,
-    /// "user", "fairy" or "reflect".
+    /// "user", "fairy", "reflect" or "email" (made from a message, mail/schedule.rs).
     pub by: String,
+    /// What it was made from: "ics:<uid>" or "email:<message id>:<n>" (mail only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The message it was made from ("<id>"), and who sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     pub created: i64,
     /// Unix secs; None: done (one-off that fired).
     pub next_run: Option<i64>,
@@ -229,6 +237,27 @@ impl Schedule {
         self.items.lock().unwrap().iter().find(|x| x.id == id).cloned()
     }
 
+    /// An item made from mail, by its source key.
+    pub fn by_source(&self, source: &str) -> Option<Item> {
+        self.items.lock().unwrap().iter().find(|x| x.source.as_deref() == Some(source)).cloned()
+    }
+
+    /// Items made from mail since `after` (unix secs): all of them, and those from `sender`.
+    pub fn from_mail_since(&self, after: i64, sender: &str) -> (usize, usize) {
+        let items = self.items.lock().unwrap();
+        let mine: Vec<&Item> = items.iter().filter(|x| x.by == "email" && x.source.is_some() && x.created >= after).collect();
+        (mine.len(), mine.iter().filter(|x| x.sender.as_deref() == Some(sender)).count())
+    }
+
+    /// Remove everything made from one message; returns their titles.
+    pub fn remove_from_mail(&self, mail_id: &str) -> Vec<String> {
+        let mut items = self.items.lock().unwrap();
+        let gone: Vec<String> = items.iter().filter(|x| x.mail.as_deref() == Some(mail_id)).map(|x| x.title.clone()).collect();
+        items.retain(|x| x.mail.as_deref() != Some(mail_id));
+        self.save(&items);
+        gone
+    }
+
     /// What is still coming, soonest first.
     pub fn upcoming(&self) -> Vec<Item> {
         let mut v: Vec<Item> = self.items.lock().unwrap().iter().filter(|x| x.next_run.is_some()).cloned().collect();
@@ -278,7 +307,8 @@ pub fn list_text(st: &App) -> String {
                 "routine" => "例行",
                 _ => if x.by == "user" { "跟进" } else { "你自己安排的跟进" },
             };
-            format!("- [{}] {kind}「{}」· 下次 {} · {}", x.id, x.title, fmt(x.next_run.unwrap_or_default()), x.rule.describe())
+            let from = if x.by == "email" { format!(" · 从{}的邮件自动加的", x.sender.as_deref().unwrap_or("某人")) } else { String::new() };
+            format!("- [{}] {kind}「{}」· 下次 {} · {}{from}", x.id, x.title, fmt(x.next_run.unwrap_or_default()), x.rule.describe())
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -359,10 +389,26 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
     let st = app.state::<App>();
     let late_note = if late > 5 * 60 { format!("（本该在 {} 发生，晚了约 {} 分钟：电脑之前睡着或者应用没开）", fmt(at), late / 60) } else { String::new() };
     log!("schedule: firing {} {:?}{}", it.kind, it.title, if late > 0 { format!(" ({late} s late)") } else { String::new() });
+    if it.kind == "mail_digest" {
+        if late > it.rule.period() {
+            return;
+        }
+        crate::mail::digest(app);
+        return;
+    }
     match it.kind.as_str() {
         "remind" => {
             notify(app, &it.title, &it.text);
             let what = if it.text.is_empty() { &it.title } else { &it.text };
+            if let Some(mail) = it.mail.clone() {
+                let text = format!(
+                    "到点提醒（{}从一封邮件里自动加的）：{}{late_note}。用一句自然的话提醒用户；如果最近的对话表明已经不需要了，就只回复 [静默]。",
+                    memory::ago(it.created as u64),
+                    what.trim_end_matches(['。', '.', '！', '!'])
+                );
+                crate::fairy::mail_event_with(app, text, &mail, Some(it.id.clone()));
+                return;
+            }
             let text = format!(
                 "到点提醒（{}用户让你提醒的）：{}{late_note}。用一句自然的话提醒用户；\
 如果最近的对话表明已经不需要了（用户说已经做完、取消了），就只回复 [静默]，不要说“我不提了”之类的话。",
@@ -388,6 +434,15 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
             }
             if !st.schedule.may_speak(st.cfg.proactive_per_day) {
                 log!("schedule: follow-up {:?} skipped (daily limit)", it.title);
+                return;
+            }
+            if let Some(mail) = it.mail.clone() {
+                st.schedule.spoke();
+                let text = format!(
+                    "跟进时间到了（从一封邮件里自动加的）：「{}」。背景：{}{late_note}\n先根据最近的对话判断现在还值不值得说；值得就简短提醒，不值得就只回复 [静默]。",
+                    it.title, it.text
+                );
+                crate::fairy::mail_event_with(app, text, &mail, None);
                 return;
             }
             let prepared = it.prepared.clone().map(|p| format!("\n事先准备的材料：\n{p}")).unwrap_or_default();
@@ -421,6 +476,9 @@ pub fn snooze(st: &App, item: &Item, minutes: i64) -> Option<Item> {
     let at = Local.timestamp_opt(now() + minutes * 60, 0).single()?.format("%Y-%m-%d %H:%M").to_string();
     let again = Item {
         id: new_id(),
+        // A snoozed copy is not the mail's item any more (no double counting, and
+        // a later update to the invitation moves only the original).
+        source: None,
         rule: Rule { at: Some(at), every: None, time: None, days: vec![] },
         created: now(),
         next_run: None,

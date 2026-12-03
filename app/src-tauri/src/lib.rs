@@ -10,6 +10,7 @@ pub mod eval;
 mod facts;
 mod fairy;
 mod llm;
+mod mail;
 mod memory;
 #[cfg(target_os = "macos")]
 mod panel_macos;
@@ -51,6 +52,8 @@ struct App {
     reflector: reflect::Reflector,
     /// Reminders, routines and Fairy's follow-ups (schedule.rs).
     schedule: schedule::Schedule,
+    /// The user's mailbox, read only (mail/).
+    mail: mail::Mail,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -1407,8 +1410,10 @@ pub fn run() {
             let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), &cfg);
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
+            let mail = mail::Mail::load(db.clone(), &cfg);
             app.manage(App {
                 schedule,
+                mail,
                 reflector,
                 memory,
                 tasks,
@@ -1493,6 +1498,7 @@ pub fn run() {
             presence::setup(app.handle());
             reflect::setup(app.handle());
             schedule::setup(app.handle());
+            mail::setup(app.handle());
             embed::setup(app.handle());
             // Start at login so reminders and routines keep running (not for dev builds,
             // which would register the debug binary).
@@ -1561,6 +1567,7 @@ pub fn run() {
             new_conversation,
             open_profile,
             open_link,
+            mail::mail_connect,
             stop,
             stop_task,
             answer_approval,

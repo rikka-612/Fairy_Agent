@@ -32,7 +32,7 @@ type Turn = {
 /** A past short conversation in the ← list. */
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
 /** The main conversation with Fairy (fairy.rs). */
-type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null; reminder: string | null; acked: boolean };
+type MainMsg = { id: string; role: "user" | "fairy"; text: string; atMs: number; approvalTask: string | null; reminder: string | null; acked: boolean; form?: string };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
 type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[] };
 type PanelState = {
@@ -320,6 +320,65 @@ function TaskView({ task }: { task: Task }) {
   );
 }
 
+/** Where to get the app password a provider wants instead of the login password. */
+function passwordHint(address: string): string {
+  const d = address.split("@")[1]?.trim().toLowerCase() ?? "";
+  if (["qq.com", "foxmail.com", "vip.qq.com"].includes(d)) return "QQ 邮箱：网页版 设置 → 账号 → 开启 IMAP/SMTP 服务，按提示生成授权码。";
+  if (["163.com", "126.com", "yeah.net", "188.com"].includes(d)) return "网易邮箱：网页版 设置 → POP3/SMTP/IMAP → 开启 IMAP 服务，按提示获取授权码。";
+  if (["gmail.com", "googlemail.com"].includes(d)) return "Gmail：Google 账号 → 安全性 → 开启两步验证后，在“应用专用密码”里生成一个。";
+  if (["icloud.com", "me.com", "mac.com"].includes(d)) return "iCloud：Apple 账户 → 登录与安全 → App 专用密码，生成一个。";
+  if (["outlook.com", "hotmail.com", "live.com", "msn.com"].includes(d)) return "微软个人邮箱可能已不支持用密码收信，可能接不上。";
+  return "用邮箱的授权码或应用专用密码（在邮箱网页版的设置里，开启 IMAP 时生成）；没有的话填登录密码试试。";
+}
+
+/** Connect a mailbox: only the address and the app password. The password goes from
+ *  here straight to the system keychain, never through Fairy or the model. */
+function MailForm({ msgId, done }: { msgId: string; done: boolean }) {
+  const [address, setAddress] = useState("");
+  const [password, setPassword] = useState("");
+  const [server, setServer] = useState("");
+  const [needServer, setNeedServer] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [ok, setOk] = useState(done);
+  if (ok) return <div className="mail-form done">邮箱已接好</div>;
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const r = await invoke<{ ok: boolean; error: string | null; needServer: boolean }>("mail_connect", {
+      address,
+      password,
+      server: needServer ? server : null,
+      msgId,
+    }).catch((err) => ({ ok: false, error: String(err), needServer: false }));
+    setBusy(false);
+    if (r.ok) {
+      setPassword("");
+      setOk(true);
+    } else {
+      setError(r.error);
+      if (r.needServer) setNeedServer(true);
+    }
+  };
+  return (
+    <form className="mail-form" onSubmit={submit}>
+      <input type="email" placeholder="邮箱地址" value={address} onChange={(e) => setAddress(e.target.value)} autoComplete="off" spellCheck={false} />
+      <input type="password" placeholder="授权码" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="off" />
+      {needServer && <input placeholder="IMAP 服务器，如 imap.example.com" value={server} onChange={(e) => setServer(e.target.value)} spellCheck={false} />}
+      {address.includes("@") && <div className="mail-hint">{passwordHint(address)}</div>}
+      {error && <div className="mail-error">{error}</div>}
+      <div className="main-approve">
+        <button className="primary" type="submit" disabled={busy || !address.includes("@") || !password}>
+          {busy ? "正在连接…" : "接入"}
+        </button>
+      </div>
+      <div className="mail-hint">只读：不会发信、删信或标记已读。授权码存在系统钥匙串里。</div>
+    </form>
+  );
+}
+
 /** The main conversation: only what the user and Fairy said, like a chat with a person.
  *  Fairy's tasks at work show as faint lines that open their short conversation. */
 function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: string | null; onOpenConv: (convId: string) => void }) {
@@ -339,7 +398,8 @@ function MainChat({ view, live, onOpenConv }: { view: MainView | null; live: str
               <FairyEye size={24} />
             </div>
             <div className="main-say">
-              <Markdown text={m.text} />
+              {m.text && <Markdown text={m.text} />}
+              {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.reminder && !m.acked && (
                 <div className="main-approve">
                   <button onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 10 })}>10 分钟后再说</button>

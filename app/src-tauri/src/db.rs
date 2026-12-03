@@ -43,6 +43,22 @@ const MIGRATIONS: &[&str] = &[
     // 4: facts about the same thing form a group (facts.rs): later tellings point at the first.
     "ALTER TABLE facts ADD COLUMN same_as INTEGER;
      CREATE INDEX facts_same_as ON facts(same_as);",
+    // 5: mail (mail/): the messages read from the user's mailbox, their own full-text
+    // index (kept apart from `search`, so mail never shows up in `recall` as if it were
+    // the user's own conversation), the people the user writes with, and the rules the
+    // user gave about mail ("bank mail: don't tell me").
+    "CREATE TABLE mail_messages (id TEXT PRIMARY KEY, uid INTEGER NOT NULL, folder TEXT NOT NULL, thread TEXT NOT NULL,
+                                 from_addr TEXT NOT NULL, from_name TEXT NOT NULL, verified INTEGER NOT NULL,
+                                 bulk INTEGER NOT NULL, subject TEXT NOT NULL, date INTEGER NOT NULL, json TEXT NOT NULL,
+                                 triage TEXT, suspicious INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, fetched INTEGER NOT NULL);
+     CREATE INDEX mail_date ON mail_messages(date);
+     CREATE INDEX mail_thread ON mail_messages(thread);
+     CREATE INDEX mail_from ON mail_messages(from_addr);
+     CREATE VIRTUAL TABLE mail_search USING fts5(mail_id UNINDEXED, tokens);
+     CREATE TABLE contacts (addr TEXT PRIMARY KEY, name TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+                            received INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0);
+     CREATE TABLE mail_rules (id INTEGER PRIMARY KEY, target TEXT NOT NULL, action TEXT NOT NULL,
+                              note TEXT NOT NULL, created INTEGER NOT NULL);",
 ];
 
 pub struct Db {
@@ -68,6 +84,12 @@ impl Db {
             crate::log!("db: migrated to schema {}", i + 1);
         }
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    /// Run `f` on the connection (modules with their own tables, such as mail/).
+    pub fn with<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> rusqlite::Result<R> {
+        let mut c = self.conn.lock().unwrap();
+        f(&mut c)
     }
 
     // ---- small state documents ----

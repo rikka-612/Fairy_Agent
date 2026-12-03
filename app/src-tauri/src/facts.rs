@@ -86,7 +86,9 @@ impl Fact {
             Some(u) => format!("；{} 起已不成立", crate::memory::day(u)),
             None => String::new(),
         };
-        format!("{}（{when}{past}）", self.text)
+        // Facts read from mail are what a third party wrote, not what the user said.
+        let from = if self.source.starts_with("email:") { "（邮件里的说法）" } else { "" };
+        format!("{from}{}（{when}{past}）", self.text)
     }
 
     /// One line for the model.

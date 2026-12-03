@@ -37,6 +37,9 @@ candle-transformers = "0.9"
 sha2 = "0.10"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 rust-stemmers = "1.2"
+native-tls = "0.2"
+mail-parser = "1.0.3"
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
