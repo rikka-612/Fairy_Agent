@@ -126,6 +126,19 @@ pub fn delegate_tool() -> Value {
     }])
 }
 
+/// Set how much the model thinks, in the provider's own terms: DeepSeek takes
+/// `reasoning_effort`; Zhipu's GLM takes `thinking` on/off (it ignores
+/// `reasoning_effort`, and thinks by default). `effort` "none" turns thinking off.
+pub fn set_effort(body: &mut Value, cfg: &Config, effort: &str) {
+    if cfg.base_url.contains("bigmodel.cn") {
+        body["thinking"] = json!({"type": if effort == "none" { "disabled" } else { "enabled" }});
+    } else if effort != "none" {
+        body["reasoning_effort"] = json!(effort);
+    } else {
+        body["reasoning_effort"] = json!("low");
+    }
+}
+
 #[derive(Clone)]
 pub struct Llm {
     http: reqwest::Client,
@@ -140,6 +153,9 @@ impl Llm {
             .tcp_keepalive(std::time::Duration::from_secs(30));
         if !cfg.use_proxy {
             b = b.no_proxy();
+        }
+        if std::env::var("RIKKA_HTTP1").is_ok() {
+            b = b.http1_only();
         }
         Self { http: b.build().expect("http client"), generation: Arc::new(AtomicU64::new(0)) }
     }
@@ -158,18 +174,46 @@ impl Llm {
     /// as memory cards). None on any failure.
     pub async fn complete_json(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
         let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let body = json!({
+        let mut body = json!({
             "model": model,
             "messages": messages,
-            "reasoning_effort": "low",
             "response_format": {"type": "json_object"},
         });
-        let resp = self.http.post(url).bearer_auth(&cfg.api_key).json(&body).send().await.ok()?;
-        if !resp.status().is_success() {
-            crate::log!("complete_json: API {}", resp.status());
-            return None;
-        }
-        let v: Value = resp.json().await.ok()?;
+        // Background extraction: little thinking (none on providers that switch it).
+        set_effort(&mut body, cfg, if cfg.base_url.contains("bigmodel.cn") { "none" } else { "low" });
+        // Rate limits, overload, timeouts and dropped connections are retried with
+        // backoff, each attempt with a deadline. The request runs as a task of its own
+        // on the runtime, so it is read as soon as its connection has data, however
+        // the caller's future is being polled.
+        let (http, key) = (self.http.clone(), cfg.api_key.clone());
+        let v: Value = tauri::async_runtime::spawn(async move {
+            let mut attempt = 0u32;
+            loop {
+                let sent = http.post(&url).bearer_auth(&key).json(&body).timeout(std::time::Duration::from_secs(180)).send().await;
+                let retry = match sent {
+                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                        Ok(v) => return Some(v),
+                        Err(e) => format!("reading the reply: {e}"),
+                    },
+                    Ok(resp) if resp.status().as_u16() == 429 || resp.status().is_server_error() => format!("API {}", resp.status()),
+                    Ok(resp) => {
+                        crate::log!("complete_json: API {}", resp.status());
+                        return None;
+                    }
+                    Err(e) => format!("request: {e}"),
+                };
+                if attempt >= 5 {
+                    crate::log!("complete_json: giving up: {retry}");
+                    return None;
+                }
+                crate::log!("complete_json: attempt {attempt} failed ({retry}); retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(2u64 << attempt)).await;
+                attempt += 1;
+            }
+        })
+        .await
+        .ok()
+        .flatten()?;
         let text = v["choices"][0]["message"]["content"].as_str()?;
         serde_json::from_str(text.trim().trim_start_matches("```json").trim_end_matches("```")).ok()
     }
@@ -194,9 +238,9 @@ impl Llm {
         let mut body = json!({
             "model": model,
             "stream": true,
-            "reasoning_effort": effort,
             "messages": messages,
         });
+        set_effort(&mut body, cfg, effort);
         if let Some(tools) = tools {
             body["tools"] = tools;
         }

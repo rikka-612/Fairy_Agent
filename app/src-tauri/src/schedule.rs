@@ -13,7 +13,7 @@
 //!
 //! Missed times (asleep, app closed): a one-off fires late with a note; a repeating
 //! one runs once (never N times), or is reported missed when a whole period passed;
-//! a follow-up more than 6 hours late is dropped. Kept in `<app data>/schedule.json`.
+//! a follow-up more than 6 hours late is dropped. Kept in the database (db.rs).
 
 use super::*;
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Weekday};
@@ -73,7 +73,7 @@ pub struct Item {
 }
 
 pub struct Schedule {
-    path: std::path::PathBuf,
+    doc: crate::db::DocStore,
     items: Mutex<Vec<Item>>,
     /// Follow-ups that spoke today: (local date, count).
     spoken: Mutex<(String, u32)>,
@@ -184,15 +184,14 @@ impl Rule {
 }
 
 impl Schedule {
-    pub fn load(path: std::path::PathBuf) -> Self {
-        let items = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { path, items: Mutex::new(items), spoken: Mutex::new((String::new(), 0)) }
+    /// `legacy`: the schedule.json of earlier versions, imported once.
+    pub fn load(doc: crate::db::DocStore, legacy: Option<&std::path::Path>) -> Self {
+        let items = doc.load(legacy).unwrap_or_default();
+        Self { doc, items: Mutex::new(items), spoken: Mutex::new((String::new(), 0)) }
     }
 
     fn save(&self, items: &[Item]) {
-        if let Ok(json) = serde_json::to_string_pretty(items) {
-            let _ = std::fs::write(&self.path, json);
-        }
+        self.doc.save(items);
     }
 
     pub fn add(&self, mut item: Item) -> Result<Item, String> {

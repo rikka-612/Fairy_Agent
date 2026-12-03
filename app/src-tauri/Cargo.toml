@@ -30,6 +30,13 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "j
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 chrono = "0.4"
+rusqlite = { version = "0.37", features = ["bundled"] }
+candle-core = "0.9"
+candle-nn = "0.9"
+candle-transformers = "0.9"
+sha2 = "0.10"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+rust-stemmers = "1.2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

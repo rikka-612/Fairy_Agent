@@ -38,6 +38,9 @@ pub struct Config {
     pub proactive_per_day: u32,
     /// Start at login (release builds only), so reminders and routines keep running.
     pub autostart: bool,
+    /// Search past conversations by meaning too (a local model, ~96 MB, downloaded
+    /// on first use).
+    pub embeddings: bool,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             presence: "when_busy".into(),
             proactive_per_day: 3,
             autostart: true,
+            embeddings: true,
         }
     }
 }

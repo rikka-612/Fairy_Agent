@@ -24,8 +24,18 @@ pub const AGENT_MEMORY_NOTE: &str = "只有当用户在原话里亲口说出长�
 
 const MAX_HISTORY: usize = 30;
 
+/// A fixed "now" for replaying history (the memory benchmarks); 0: the real clock.
+static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_clock(secs: u64) {
+    CLOCK.store(secs, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    match CLOCK.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        t => t,
+    }
 }
 
 fn new_conv_id() -> String {
@@ -263,33 +273,56 @@ pub fn archive(history: &mut Vec<Conversation>, conv: Conversation) {
 }
 
 /// Load persisted conversations (newest first). Missing or corrupt file yields empty.
-pub fn load_history(path: &Path) -> Vec<Conversation> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    let mut list: Vec<Conversation> = serde_json::from_str(&text).unwrap_or_default();
+/// The latest conversations from the database (newest first). The first time, the
+/// history.json of earlier versions is imported (and indexed for recall).
+pub fn load_history(db: &crate::db::Db, legacy: &Path) -> Vec<Conversation> {
+    if db.conversation_count() == 0 {
+        if let Some(old) = std::fs::read_to_string(legacy).ok().and_then(|t| serde_json::from_str::<Vec<Conversation>>(&t).ok()) {
+            let old: Vec<Conversation> = old.into_iter().filter(Conversation::worth_keeping).collect();
+            save_all(db, old.iter());
+            crate::db::retire(legacy);
+            crate::log!("db: imported history.json ({} conversations)", old.len());
+        }
+    }
+    let mut list: Vec<Conversation> = db.latest_conversations(MAX_HISTORY).iter().filter_map(|j| serde_json::from_str(j).ok()).collect();
     list.retain(Conversation::worth_keeping);
-    list.truncate(MAX_HISTORY);
     list
 }
 
-/// Persist `current` (if non-empty) plus `history` to disk (newest first).
-pub fn save_history(path: &Path, current: Option<&Conversation>, history: &[Conversation]) {
-    let mut all: Vec<&Conversation> = Vec::with_capacity(history.len() + 1);
-    if let Some(c) = current.filter(|c| c.worth_keeping()) {
-        all.push(c);
+/// Save `current` and `history` (all turns, in full). Conversations that dropped out
+/// of the in-memory history stay in the database until the user deletes them.
+pub fn save_history(db: &crate::db::Db, current: Option<&Conversation>, history: &[Conversation]) {
+    save_all(db, current.into_iter().chain(history.iter()));
+}
+
+fn save_all<'a>(db: &crate::db::Db, convs: impl Iterator<Item = &'a Conversation>) {
+    let convs: Vec<&Conversation> = convs.filter(|c| c.worth_keeping()).collect();
+    let rows: Vec<(String, u64, String)> = convs
+        .iter()
+        .filter_map(|c| serde_json::to_string(c).ok().map(|j| (c.id.clone(), c.updated_at, j)))
+        .collect();
+    db.put_conversations(&rows);
+    for c in convs {
+        index_turns(db, c);
     }
-    for c in history {
-        if c.worth_keeping() && all.iter().all(|x| x.id != c.id) {
-            all.push(c);
-        }
-        if all.len() >= MAX_HISTORY {
-            break;
-        }
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string(&all) {
-        let _ = std::fs::write(path, json);
+}
+
+/// Make the conversation's turns searchable (each once; a turn never changes).
+pub(crate) fn index_turns(db: &crate::db::Db, c: &Conversation) {
+    let done = db.indexed_parts(&c.id);
+    let pieces: Vec<crate::db::Piece> = c
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (format!("t{i}"), t))
+        .filter(|(part, _)| !done.contains(part))
+        .map(|(part, t)| {
+            let answer: String = t.answer.chars().take(400).collect();
+            crate::db::Piece { part, text: format!("{}\n{answer}", t.question) }
+        })
+        .collect();
+    if !pieces.is_empty() {
+        db.index(&c.id, &pieces);
     }
 }
 

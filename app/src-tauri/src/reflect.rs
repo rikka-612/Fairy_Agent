@@ -4,14 +4,16 @@
 //! Facts that come from a single conversation go in as guesses ("（推测）…"); when a later
 //! reflection sees them backed up by another conversation they become plain facts;
 //! guesses not backed up for `FADE_DAYS` are dropped. Lines the reflection did not
-//! write (what the user said to remember, or edited by hand) are never touched.
-//! Its own bookkeeping is in `<memory>/reflect.json`.
+//! write (what the user said to remember, or edited by hand) change only when the
+//! user's own later words say so, with the conversation cited; never for silence.
+//! Facts that changed or ended become history (memory.rs); a project not mentioned
+//! for a month gets one check-in from Fairy.
+//! Its own bookkeeping is in the database (db.rs).
 
 use super::*;
-use memory::{SECTIONS, TENTATIVE};
+use memory::{plain, SECTIONS, TENTATIVE};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 /// How often it runs.
 const EVERY_SECS: u64 = 24 * 3600;
@@ -51,22 +53,20 @@ struct State {
 }
 
 pub struct Reflector {
-    path: PathBuf,
+    doc: crate::db::DocStore,
     state: Mutex<State>,
     running: std::sync::atomic::AtomicBool,
 }
 
 impl Reflector {
-    pub fn load(memory_dir: &std::path::Path) -> Self {
-        let path = memory_dir.join("reflect.json");
-        let state = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { path, state: Mutex::new(state), running: Default::default() }
+    /// `memory_dir`: where earlier versions kept reflect.json (imported once).
+    pub fn load(doc: crate::db::DocStore, memory_dir: &std::path::Path) -> Self {
+        let state = doc.load(Some(&memory_dir.join("reflect.json"))).unwrap_or_default();
+        Self { doc, state: Mutex::new(state), running: Default::default() }
     }
 
     fn save(&self, s: &State) {
-        if let Ok(json) = serde_json::to_string_pretty(s) {
-            let _ = std::fs::write(&self.path, json);
-        }
+        self.doc.save(s);
     }
 }
 
@@ -99,8 +99,12 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 助手或 agent 用了什么工具、跑了什么命令，不代表用户常用；只有用户自己提到或要求的才算。\n\
 证据只来自用户自己说的话和用户反复在做的事。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
 但只在一段对话里看到、不完全确定的，tentative 设为 true（记为推测）。\n\
-已有的推测被新材料再次印证，用 confirm。和新材料冲突的，用 replace 或 remove。\n\
-标着 [用户写的] 的条目不能改也不能删，和它意思重复的也不要再加。宁缺毋滥：没有把握的就不写，没有值得改的就返回空数组。\n\
+材料里又提到了现有的某条（任何条目），说明它仍然成立，用 confirm。\n\
+人会变：和新材料冲突的条目要更新。情况变了（换了工作或学校、项目结束、换了工具、改了习惯）：有新情况用 replace，\
+只是结束了用 remove 并写 why=\"ended\"，旧的会作为过往保留；当初就记错了，用 remove 并写 why=\"wrong\"。\
+只是很久没提到不算冲突，不要因此删改。\n\
+标着 [用户写的] 的条目是用户亲口说的：只有材料里用户自己的话明确说它变了或结束了，才能 replace 或 remove，并且 evidence 必须是那段材料的 id；\
+不能凭你的推测动它。和它意思重复的也不要再加。宁缺毋滥：没有把握的就不写，没有值得改的就返回空数组。\n\
 fact 写成一句简短的话，无主语，例如“物理方向博士生，做 ARPES 实验”。\n\
 另外，找出材料里用户提到的、将来某个时间要发生的事（会议、出行、截止日期、考试、要交的东西），\
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
@@ -109,7 +113,7 @@ about 写清用户说了什么、到时打算做什么；需要提前查资料�
 {\"op\": \"add\", \"section\": \"四栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
-{\"op\": \"remove\", \"old\": \"已有条目原文\"}], \
+{\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"evidence\": [\"材料 id\"]}], \
 \"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}]}";
 
 /// One reflection run (skipped when one is already running or there is nothing new).
@@ -144,16 +148,29 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     let newest_card = st.memory.cards_since(cards_upto).last().map(|c| c.updated_at).unwrap_or(cards_upto);
     let (main_said, main_upto) = st.fairy.user_messages_since(main_seen);
     if cards.is_empty() && main_said.is_empty() {
+        // Nothing new said; quiet projects still get their check-in.
+        let n = check_in(&st);
         let mut s = st.reflector.state.lock().unwrap();
         s.last_run = now;
         st.reflector.save(&s);
-        return Ok(0);
+        return Ok(n);
     }
     let mut material = String::new();
     for c in cards.iter().rev().take(MAX_CARDS).rev() {
         material += &format!("[{}] {}（{}，{}）\n摘要：{}\n", c.id, c.title, if c.workspace.is_empty() { &c.app } else { &c.workspace }, memory::ago(c.updated_at), c.summary);
         for t in c.transcript.iter().take(6) {
             material += &format!("  用户说：{}\n", t.question.chars().take(200).collect::<String>());
+        }
+        material.push('\n');
+    }
+    // Facts the conversations above yielded (the second memory layer): the stable
+    // ones are what the profile should hold.
+    let shown: Vec<&str> = cards.iter().rev().take(MAX_CARDS).map(|c| c.id.as_str()).collect();
+    let new_facts: Vec<facts::Fact> = st.db.facts_since(cards_upto, 200).into_iter().filter(|f| shown.contains(&f.source.as_str())).collect();
+    if !new_facts.is_empty() {
+        material += "这些对话里记下的具体事实（方括号里是来源材料 id）：\n";
+        for f in new_facts.iter().take(80) {
+            material += &format!("  [{}] {}{}\n", f.source, f.text, if f.until.is_some() { "（后来变了）" } else { "" });
         }
         material.push('\n');
     }
@@ -164,14 +181,17 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         }
     }
     let profile = {
+        let meta = st.memory.line_meta();
         let s = st.reflector.state.lock().unwrap();
         let mut out = String::new();
         for (section, facts) in st.memory.sections() {
             out += &format!("{section}：\n");
             for f in facts {
-                let plain = f.trim_start_matches(TENTATIVE).to_string();
-                let mine = s.facts.get(&plain).is_some_and(|m| m.line(&plain) == f);
-                out += &format!("- {f}{}\n", if mine { "" } else { " [用户写的]" });
+                let key = plain(&f).to_string();
+                let mine = s.facts.get(&key).is_some_and(|m| m.line(&key) == f);
+                let days = meta.get(&key).map(|m| now.saturating_sub(m.last_seen) / 86400).unwrap_or(0);
+                let quiet = if days >= 14 { format!("（{days} 天没提到）") } else { String::new() };
+                out += &format!("- {f}{quiet}{}\n", if mine { "" } else { " [用户写的]" });
             }
         }
         out
@@ -187,7 +207,12 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     log!("reflect: {} cards, {} main messages", cards.len(), main_said.len());
     let v = st.llm.complete_json(&st.cfg, &st.cfg.model, prompt).await.ok_or("the model call failed")?;
     let ops = v["ops"].as_array().cloned().unwrap_or_default();
-    let mut changes = apply(&st, &ops, now);
+    // What the model may cite: the cards in the material, and the main conversation.
+    let mut sources: Vec<String> = cards.iter().rev().take(MAX_CARDS).map(|c| c.id.clone()).collect();
+    if !main_said.is_empty() {
+        sources.push("main".into());
+    }
+    let mut changes = apply(&st, &ops, &sources, now);
     for f in v["followups"].as_array().cloned().unwrap_or_default() {
         let r = fairy::run_schedule_tool(&st, "plan_followup", &f, "reflect");
         log!("reflect: follow-up {:?} -> {r}", f["title"]);
@@ -202,15 +227,13 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         .map(|(t, f)| (t.clone(), f.clone()))
         .collect();
     for (text, f) in &stale {
-        let line = f.line(text);
-        st.memory.edit_profile(|sections| {
-            for (_, fs) in sections.iter_mut() {
-                fs.retain(|x| *x != line);
-            }
-        });
+        st.memory.change_line(text, None, false);
         s.facts.remove(text);
-        log!("reflect: faded {line:?}");
+        log!("reflect: faded {:?}", f.line(text));
     }
+    drop(s);
+    changes += check_in(&st);
+    let mut s = st.reflector.state.lock().unwrap();
     s.last_run = now;
     s.cards_upto = newest_card.max(cards_upto);
     s.main_seen = main_upto;
@@ -218,8 +241,9 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     Ok(changes + stale.len())
 }
 
-/// Apply the model's edits to the profile; only lines the reflection owns change.
-fn apply(st: &App, ops: &[Value], now: u64) -> usize {
+/// Apply the model's edits to the profile. Lines the reflection wrote change freely;
+/// the user's lines only with evidence from the material (the user's own words).
+fn apply(st: &App, ops: &[Value], sources: &[String], now: u64) -> usize {
     let mut s = st.reflector.state.lock().unwrap();
     let mut changes = 0;
     for op in ops {
@@ -249,6 +273,8 @@ fn apply(st: &App, ops: &[Value], now: u64) -> usize {
             }
             "confirm" => {
                 let Some(fact) = get("fact") else { continue };
+                // Any line: it came up again.
+                st.memory.touch(&fact);
                 let Some(f) = s.facts.get_mut(&fact) else { continue };
                 let old = f.line(&fact);
                 f.last_seen = now;
@@ -274,35 +300,88 @@ fn apply(st: &App, ops: &[Value], now: u64) -> usize {
             }
             "replace" => {
                 let (Some(old), Some(fact)) = (get("old"), get("fact")) else { continue };
-                let Some(prev) = s.facts.remove(&old) else { continue };
-                let f = Fact { section: prev.section.clone(), tentative, first_seen: prev.first_seen, last_seen: now, evidence };
-                let (from, to) = (prev.line(&old), f.line(&fact));
-                st.memory.edit_profile(|sections| {
-                    for (_, fs) in sections.iter_mut() {
-                        for x in fs.iter_mut().filter(|x| **x == from) {
-                            *x = to.clone();
+                match s.facts.remove(&old) {
+                    Some(prev) => {
+                        let f = Fact { section: prev.section.clone(), tentative, first_seen: now, last_seen: now, evidence };
+                        let to = f.line(&fact);
+                        if st.memory.change_line(&old, Some(&to), true).is_some() {
+                            log!("reflect: {old:?} -> {to:?}");
+                            s.facts.insert(fact, f);
+                            changes += 1;
                         }
                     }
-                });
-                log!("reflect: {from:?} -> {to:?}");
-                s.facts.insert(fact, f);
-                changes += 1;
+                    // The user's line: only on their own words, and it stays theirs.
+                    None if cited(&evidence, sources) => {
+                        if st.memory.change_line(&old, Some(&fact), true).is_some() {
+                            log!("reflect: user's {old:?} -> {fact:?} ({evidence:?})");
+                            changes += 1;
+                        }
+                    }
+                    None => log!("reflect: not changing the user's {old:?} without evidence"),
+                }
             }
             "remove" => {
                 let Some(old) = get("old") else { continue };
-                let Some(prev) = s.facts.remove(&old) else { continue };
-                let line = prev.line(&old);
-                st.memory.edit_profile(|sections| {
-                    for (_, fs) in sections.iter_mut() {
-                        fs.retain(|x| *x != line);
-                    }
-                });
-                log!("reflect: removed {line:?}");
-                changes += 1;
+                let ended = op["why"].as_str() == Some("ended");
+                let owned = s.facts.contains_key(&old);
+                if !owned && !cited(&evidence, sources) {
+                    log!("reflect: not removing the user's {old:?} without evidence");
+                    continue;
+                }
+                if st.memory.change_line(&old, None, ended).is_some() {
+                    s.facts.remove(&old);
+                    log!("reflect: removed {old:?} ({})", if ended { "ended" } else { "wrong" });
+                    changes += 1;
+                }
             }
             _ => {}
         }
     }
     st.reflector.save(&s);
     changes
+}
+
+/// The evidence names at least one piece of this run's material, and nothing else.
+fn cited(evidence: &[String], sources: &[String]) -> bool {
+    !evidence.is_empty() && evidence.iter().all(|e| sources.contains(e))
+}
+
+/// Something in progress not mentioned for a month: have Fairy ask about it, once
+/// (the longest-silent one per run; asked again only after it comes up again).
+fn check_in(st: &App) -> usize {
+    let Some((_, line, days, _)) = st.memory.stale().into_iter().find(|(section, _, _, m)| section == "在做的事" && m.asked == 0) else {
+        return 0;
+    };
+    let short: String = plain(&line).chars().take(16).collect();
+    let args = json!({
+        "title": format!("问问「{short}」还在做吗"),
+        "about": format!(
+            "用户档案“在做的事”里写着「{line}」，但已经 {days} 天没提到了。像朋友一样顺口问一句现在怎么样了（一两句话，别像问卷）。\
+用户说结束了，用 forget_fact（ended=true）；有了新情况，用 remember 存新的并用 replaces 指出这条；还在做，用 remember 把这条原文再存一次。\
+用户没回就算了，不要追问。到时档案里已经没有这条（已经更新过），就回 [静默]。"
+        ),
+        "at": check_in_time(),
+        "prepare_minutes": 0,
+    });
+    let r = fairy::run_schedule_tool(st, "plan_followup", &args, "reflect");
+    log!("reflect: check-in on {line:?} -> {r}");
+    if r.starts_with("跟进已安排") {
+        st.memory.mark_asked(&line);
+        1
+    } else {
+        0
+    }
+}
+
+/// Within the hour in the daytime, else the next morning at 10.
+fn check_in_time() -> String {
+    use chrono::{Duration as D, Local, Timelike};
+    let now = Local::now();
+    let at = if (9..21).contains(&now.hour()) {
+        now + D::hours(1)
+    } else {
+        let day = if now.hour() < 9 { now.date_naive() } else { now.date_naive() + D::days(1) };
+        day.and_hms_opt(10, 0, 0).and_then(|t| t.and_local_timezone(Local).single()).unwrap_or(now + D::hours(10))
+    };
+    at.format("%Y-%m-%d %H:%M").to_string()
 }

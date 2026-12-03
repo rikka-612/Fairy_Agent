@@ -18,3 +18,7 @@ spike/dsh/.venv/
 spike/dsh/vendor/
 spike/dsh/dsh-home/
 spike/dsh/probe-log.jsonl
+
+# Memory benchmarks (downloaded data and run outputs)
+eval/data/
+eval/runs/

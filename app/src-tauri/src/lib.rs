@@ -2,8 +2,12 @@
 mod log;
 mod config;
 mod context;
+mod db;
 mod dock;
 mod dsh;
+mod embed;
+pub mod eval;
+mod facts;
 mod fairy;
 mod llm;
 mod memory;
@@ -50,8 +54,10 @@ struct App {
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
-    /// Persisted conversation history (newest first).
-    history_file: std::path::PathBuf,
+    /// Everything kept on disk (db.rs).
+    db: Arc<db::Db>,
+    /// Local embeddings for recall (embed.rs).
+    embedder: Arc<embed::Embedder>,
 }
 
 #[derive(Default)]
@@ -362,7 +368,7 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
                             session::archive(&mut g.history, cur);
                         }
                         g.current = Some(chosen);
-                        session::save_history(&state.history_file, g.current.as_ref(), &g.history);
+                        session::save_history(&state.db, g.current.as_ref(), &g.history);
                     }
                 }
                 g.current.as_ref().is_some_and(|c| &c.id == id)
@@ -376,7 +382,7 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
             if let Some(cur) = g.current.take() {
                 card_later(&state, &cur);
                 session::archive(&mut g.history, cur);
-                session::save_history(&state.history_file, None, &g.history);
+                session::save_history(&state.db, None, &g.history);
             }
         }
         g.continued = continues;
@@ -797,7 +803,7 @@ fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
         let is_agent = chosen.agent.is_some();
         g.current = Some(chosen);
         g.continued = true;
-        session::save_history(&state.history_file, g.current.as_ref(), &g.history);
+        session::save_history(&state.db, g.current.as_ref(), &g.history);
         is_agent
     };
     if agent {
@@ -852,7 +858,7 @@ fn delete_conversation(app: AppHandle, state: State<App>, id: String) -> PanelSt
         let mut g = state.inner.lock().unwrap();
         let agent = g.history.iter().find(|c| c.id == id).and_then(|c| c.agent.clone());
         g.history.retain(|c| c.id != id);
-        session::save_history(&state.history_file, g.current.as_ref(), &g.history);
+        session::save_history(&state.db, g.current.as_ref(), &g.history);
         agent
     };
     // Its running task stops; a deleted conversation is forgotten too.
@@ -861,7 +867,7 @@ fn delete_conversation(app: AppHandle, state: State<App>, id: String) -> PanelSt
     }
     state.tasks.delete_conv(&id);
     state.timeline.remove_conv(&id);
-    state.memory.delete_card(&id);
+    state.memory.forget(&id);
     presence::refresh(&app);
     state.panel_state()
 }
@@ -876,7 +882,7 @@ fn new_conversation(state: State<App>) -> PanelState {
             session::archive(&mut g.history, cur);
         }
         g.continued = false;
-        session::save_history(&state.history_file, None, &g.history);
+        session::save_history(&state.db, None, &g.history);
     }
     state.panel_state()
 }
@@ -1019,7 +1025,7 @@ async fn run_task(
                     }
                     None => false,
                 };
-                session::save_history(&st.history_file, g.current.as_ref(), &g.history);
+                session::save_history(&st.db, g.current.as_ref(), &g.history);
                 found
             };
             log!("task {task_id}: done, {} steps", steps.len());
@@ -1094,6 +1100,13 @@ async fn ask(
         }
         (messages, context, conv.agent.is_some(), screen, workspace)
     };
+    // Facts that may bear on the question go with it (local search, no model call).
+    let mut messages = messages;
+    let related = facts::block(&state.memory.related_facts(&question, facts::RELATED));
+    if let (false, Some(last)) = (related.is_empty(), messages.last_mut()) {
+        let text = last["content"].as_str().unwrap_or_default().to_string();
+        last["content"] = json!(format!("{text}\n\n{related}"));
+    }
     // The user attached the screenshot by hand; otherwise the model may ask for it.
     let mut attach = attach_screen && screen.is_some();
     log!("ask: model={model} deep={deep} context_attached={} question_chars={} sticky_agent={sticky} forced={}",
@@ -1174,7 +1187,7 @@ async fn ask(
                     let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
                     conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach, memory: ops });
                     state.timeline.touch_topic(conv);
-                    session::save_history(&state.history_file, g.current.as_ref(), &g.history);
+                    session::save_history(&state.db, g.current.as_ref(), &g.history);
                     drop(g);
                 }
                 return Ok(());
@@ -1252,9 +1265,16 @@ fn run_memory_tool(mem: &Memory, call: &llm::ToolCall, workspace: &str) -> (Stri
             },
             None => ("缺少 fact。".into(), None),
         },
+        "forget_fact" => match s("fact") {
+            Some(fact) => match mem.retire(fact, args["ended"].as_bool().unwrap_or(true)) {
+                Some(line) => ("已从档案里拿掉。".into(), Some(MemoryOp { kind: "remember".into(), text: format!("不再记：{line}") })),
+                None => ("档案里没有这条。".into(), None),
+            },
+            None => ("缺少 fact。".into(), None),
+        },
         "recall" => {
             if let Some(id) = s("id") {
-                return match mem.card(id) {
+                return match mem.card_or_conversation(id) {
                     Some(c) => {
                         let op = MemoryOp { kind: "recall".into(), text: format!("翻出了「{}」", c.title) };
                         (memory::transcript_result(&c), Some(op))
@@ -1270,7 +1290,8 @@ fn run_memory_tool(mem: &Memory, call: &llm::ToolCall, workspace: &str) -> (Stri
                 Some(c) if cards.len() == 1 => format!("想起了「{}」", c.title),
                 Some(c) => format!("想起了「{}」等 {} 段对话", c.title, cards.len()),
             };
-            (memory::recall_result(&cards), Some(MemoryOp { kind: "recall".into(), text }))
+            let facts = mem.related_facts(query, facts::RECALLED);
+            (format!("{}{}", facts::recall_block(&facts), memory::recall_result(&cards)), Some(MemoryOp { kind: "recall".into(), text }))
         }
         other => (format!("工具 {other} 现在不可用。"), None),
     }
@@ -1287,20 +1308,15 @@ fn card_later(state: &App, conv: &Conversation) {
     let timeline = state.timeline.clone();
     tauri::async_runtime::spawn(async move {
         let workspace = conv.workspace().unwrap_or_default();
-        let mut text = format!("应用：{}\n工作区：{}\n\n", conv.app_key, if workspace.is_empty() { "未知" } else { &workspace });
-        for t in &conv.turns {
-            let answer: String = t.answer.chars().take(2000).collect();
-            text += &format!("用户：{}\n", t.question);
-            for st in t.steps.iter().filter(|st| st.kind == "tool") {
-                text += &format!("  [agent] {}\n", st.text);
-            }
-            text += &format!("助手：{answer}\n\n");
-        }
+        let text = memory::card_text(&conv, &workspace);
         match llm.complete_json(&cfg, &cfg.model, memory::card_prompt(&text)).await {
             Some(v) => match memory::card_from(&conv.id, &conv, &workspace, &v) {
                 Some(card) => {
                     timeline.set_card(&card.id, &card.title, &card.summary);
                     mem.put_card(card);
+                    // A conversation carded again (it went on) adds only what is new;
+                    // the reconcile step drops repeats.
+                    facts::absorb(&mem, &llm, &cfg, facts::parse(&v, &conv.id, conv.updated_at)).await;
                 }
                 None => log!("memory: card for {} had no title: {v}", conv.id),
             },
@@ -1356,14 +1372,17 @@ pub fn run() {
             let main_id = main_hotkey.map(|h| h.id());
             let anchor_file = app.path().app_config_dir()?.join("panel.json");
             let anchor = load_anchor(&anchor_file);
-            let history_file = app.path().app_data_dir()?.join("history.json");
-            let history = session::load_history(&history_file);
-            let memory = Arc::new(Memory::new(app.path().app_data_dir()?.join("memory")));
-            let tasks = Arc::new(Tasks::load(app.path().app_data_dir()?.join("tasks.json")));
-            let timeline = Arc::new(Timeline::load(app.path().app_data_dir()?.join("timeline.json"), &history, &memory));
-            let fairy = fairy::Fairy::load(&app.path().app_data_dir()?, &app.path().app_data_dir()?.join("memory"), &cfg);
-            let reflector = reflect::Reflector::load(&app.path().app_data_dir()?.join("memory"));
-            let schedule = schedule::Schedule::load(app.path().app_data_dir()?.join("schedule.json"));
+            let data = app.path().app_data_dir()?;
+            let db = Arc::new(db::Db::open(&data.join("rikka.db")).map_err(|e| format!("opening the database failed: {e}"))?);
+            let doc = |name| db::DocStore::new(db.clone(), name);
+            let embedder = Arc::new(embed::Embedder::new(data.join("models")));
+            let history = session::load_history(&db, &data.join("history.json"));
+            let memory = Arc::new(Memory::new(data.join("memory"), db.clone(), embedder.clone()));
+            let tasks = Arc::new(Tasks::load(doc("tasks"), Some(&data.join("tasks.json"))));
+            let timeline = Arc::new(Timeline::load(doc("timeline"), Some(&data.join("timeline.json")), &history, &memory));
+            let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), &cfg);
+            let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
+            let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             app.manage(App {
                 schedule,
                 reflector,
@@ -1376,7 +1395,8 @@ pub fn run() {
                 cfg,
                 inner: Mutex::new(Inner { anchor, history, ..Default::default() }),
                 anchor_file,
-                history_file,
+                db,
+                embedder,
             });
             context::ensure_permissions();
             // Conversations left open at the last quit were never archived: card them now.
@@ -1449,6 +1469,7 @@ pub fn run() {
             presence::setup(app.handle());
             reflect::setup(app.handle());
             schedule::setup(app.handle());
+            embed::setup(app.handle());
             // Start at login so reminders and routines keep running (not for dev builds,
             // which would register the debug binary).
             #[cfg(not(debug_assertions))]

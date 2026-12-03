@@ -13,7 +13,6 @@ use crate::memory::MemoryOp;
 use crate::session::Step;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
@@ -158,34 +157,31 @@ impl Task {
 }
 
 pub struct Tasks {
-    path: PathBuf,
+    doc: crate::db::DocStore,
     list: Mutex<Vec<Task>>,
     /// Pending approvals: task id → the turn waiting for the answer.
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
 }
 
 impl Tasks {
-    pub fn load(path: PathBuf) -> Self {
-        let mut list: Vec<Task> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    /// `legacy`: the tasks.json of earlier versions, imported once.
+    pub fn load(doc: crate::db::DocStore, legacy: Option<&std::path::Path>) -> Self {
+        let mut list: Vec<Task> = doc.load(legacy).unwrap_or_default();
         for t in list.iter_mut().filter(|t| t.state.active()) {
             t.state = TaskState::Failed;
             t.error = Some("应用退出，任务中断了".into());
             t.approval = None;
             t.ended_ms.get_or_insert_with(now_ms);
         }
-        let me = Self { path, list: Mutex::new(list), approvals: Mutex::default() };
+        let me = Self { doc, list: Mutex::new(list), approvals: Mutex::default() };
         me.save(&me.list.lock().unwrap());
         me
     }
 
     fn save(&self, list: &[Task]) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(list) {
-            let _ = std::fs::write(&self.path, json);
-        }
+        self.doc.save(list);
     }
+
 
     pub fn create(&self, conv_id: &str, question: &str, workspace: &str, model: &str) -> Task {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -332,27 +328,26 @@ impl Tasks {
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("rikka-tasks-{name}-{}.json", std::process::id()))
+    fn store(db: &std::sync::Arc<crate::db::Db>) -> crate::db::DocStore {
+        crate::db::DocStore::new(db.clone(), "tasks")
     }
 
     #[test]
     fn interrupted_tasks_come_back_failed() {
-        let path = temp("restart");
-        let tasks = Tasks::load(path.clone());
+        let db = crate::db::temp("tasks-restart");
+        let tasks = Tasks::load(store(&db), None);
         let t = tasks.create("c1", "整理下载目录", "/tmp", "m");
         drop(tasks);
-        let again = Tasks::load(path.clone());
+        let again = Tasks::load(store(&db), None);
         let t = again.get(&t.id).unwrap();
         assert_eq!(t.state, TaskState::Failed);
         assert!(t.wants_attention());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn notices_rank_approvals_first_and_skip_current_conv() {
-        let path = temp("notices");
-        let tasks = Tasks::load(path.clone());
+        let db = crate::db::temp("tasks-notices");
+        let tasks = Tasks::load(store(&db), None);
         let a = tasks.create("c1", "a", "", "m");
         let b = tasks.create("c2", "b", "", "m");
         let c = tasks.create("c3", "c", "", "m");
@@ -370,6 +365,5 @@ mod tests {
         assert!(tasks.answer(&b.id, true).is_some());
         assert_eq!(tasks.get(&b.id).unwrap().state, TaskState::Running);
         let _ = c;
-        let _ = std::fs::remove_file(path);
     }
 }

@@ -10,11 +10,12 @@
 //!
 //! The model gets the persona (`soul.md`), the profile, a rolling summary of older
 //! messages, the latest messages, and the state of Fairy's tasks, so the cost stays flat
-//! however long the chat gets. Kept in `<app data>/main.json`.
+//! however long the chat gets. Kept in the database (db.rs).
 
 use super::*;
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Messages sent to the model as they are (older ones live on in the summary).
 const CONTEXT_MESSAGES: usize = 30;
@@ -68,6 +69,15 @@ pub struct MainMsg {
     pub acked: bool,
 }
 
+/// Everything but the messages (saved as one small document).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Meta {
+    summary: String,
+    summarized: usize,
+    unread: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Data {
@@ -80,7 +90,9 @@ struct Data {
 }
 
 pub struct Fairy {
-    path: PathBuf,
+    db: Arc<crate::db::Db>,
+    /// The summary, how far it reaches, and the unread count (messages have a table).
+    meta: crate::db::DocStore,
     soul_path: PathBuf,
     data: Mutex<Data>,
     /// One turn at a time (a user message and a background notice never interleave).
@@ -120,19 +132,42 @@ pub struct MainView {
 }
 
 impl Fairy {
-    pub fn load(data_dir: &std::path::Path, memory_dir: &std::path::Path, cfg: &Config) -> Self {
-        let path = data_dir.join("main.json");
-        let data = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    pub fn load(db: Arc<crate::db::Db>, data_dir: &std::path::Path, memory_dir: &std::path::Path, cfg: &Config) -> Self {
+        let meta_store = crate::db::DocStore::new(db.clone(), "main_meta");
+        let mut messages: Vec<MainMsg> = db.main_messages().iter().filter_map(|j| serde_json::from_str(j).ok()).collect();
+        let mut meta: Meta = meta_store.load(None).unwrap_or_default();
+        // Earlier versions kept the whole conversation in main.json: import it once.
+        let legacy = data_dir.join("main.json");
+        if messages.is_empty() {
+            if let Some(old) = std::fs::read_to_string(&legacy).ok().and_then(|t| serde_json::from_str::<Data>(&t).ok()) {
+                for m in &old.messages {
+                    if let Ok(j) = serde_json::to_string(m) {
+                        db.put_main_message(&m.id, &j);
+                    }
+                }
+                meta = Meta { summary: old.summary, summarized: old.summarized, unread: old.unread };
+                meta_store.save(&meta);
+                messages = old.messages;
+                crate::db::retire(&legacy);
+                log!("db: imported main.json ({} messages)", messages.len());
+            }
+        }
         let soul_path = memory_dir.join("soul.md");
         if !soul_path.exists() {
             let _ = std::fs::write(&soul_path, DEFAULT_SOUL);
         }
-        Self { path, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), llm: Llm::new(cfg) }
+        let data = Data { messages, summary: meta.summary, summarized: meta.summarized, unread: meta.unread };
+        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), llm: Llm::new(cfg) }
     }
 
+    /// Save the summary and unread count (not the messages).
     fn save(&self, d: &Data) {
-        if let Ok(json) = serde_json::to_string(d) {
-            let _ = std::fs::write(&self.path, json);
+        self.meta.save(&Meta { summary: d.summary.clone(), summarized: d.summarized, unread: d.unread });
+    }
+
+    fn save_message(&self, m: &MainMsg) {
+        if let Ok(j) = serde_json::to_string(m) {
+            self.db.put_main_message(&m.id, &j);
         }
     }
 
@@ -148,10 +183,11 @@ impl Fairy {
             acked: false,
         };
         d.messages.push(m.clone());
+        self.save_message(&m);
         if unread {
             d.unread += 1;
+            self.save(&d);
         }
-        self.save(&d);
         m
     }
 
@@ -161,7 +197,7 @@ impl Fairy {
         let m = d.messages.iter_mut().find(|m| m.id == msg_id && !m.acked)?;
         m.acked = true;
         let m = m.clone();
-        self.save(&d);
+        self.save_message(&m);
         Some(m)
     }
 
@@ -366,6 +402,11 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     let _ = app.emit("main:changed", ());
     let channel = channel.unwrap_or_else(|| Channel::new(|_| Ok(())));
     let screen = st.inner.lock().unwrap().screen.clone().filter(|_| matches!(input, Input::User(_)));
+    // Facts that may bear on what the user said go with it (not with background notices).
+    let related = match &input {
+        Input::User(text) => crate::facts::block(&st.memory.related_facts(text, crate::facts::RELATED)),
+        Input::Event { .. } => String::new(),
+    };
     let mut attach = false;
     let mut extra: Vec<Value> = Vec::new();
     let mut said = String::new();
@@ -373,6 +414,10 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     let answer = loop {
         let mut msgs = vec![json!({"role": "system", "content": system_prompt(&app)})];
         msgs.extend(history_messages(&app));
+        if let (false, Some(last)) = (related.is_empty(), msgs.last_mut()) {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            last["content"] = json!(format!("{text}\n\n{related}"));
+        }
         if let (true, Some(s)) = (attach, &screen) {
             session::attach_image(&mut msgs, &s.data_url());
         }
@@ -451,7 +496,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
                 None => "它没有在等批准。".into(),
             }
         }
-        "remember" | "recall" => run_memory_tool(&st.memory, c, "").0,
+        "remember" | "recall" | "forget_fact" => run_memory_tool(&st.memory, c, "").0,
         "schedule_add" | "plan_followup" | "schedule_list" | "schedule_remove" => run_schedule_tool(&st, &c.name, &args, "fairy"),
         other => format!("工具 {other} 现在不可用。"),
     }
@@ -479,7 +524,7 @@ pub fn start_task(app: &AppHandle, title: &str, prompt: &str, workspace: Option<
     {
         let mut g = st.inner.lock().unwrap();
         session::archive(&mut g.history, conv.clone());
-        session::save_history(&st.history_file, g.current.as_ref(), &g.history);
+        session::save_history(&st.db, g.current.as_ref(), &g.history);
     }
     st.timeline.start_topic(&conv, title);
     Ok(spawn_turn(app, &conv.id, session, title, prompt, text))

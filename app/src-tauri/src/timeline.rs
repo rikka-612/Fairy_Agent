@@ -10,11 +10,10 @@
 //! The model never sees the timeline as one long context: each topic keeps its own
 //! turns, and a short "recent topics" note (`recent_block`) links them.
 //!
-//! Kept in `<app data>/timeline.json`, oldest first. Entries outlive the conversation
+//! Kept in the database (db.rs), oldest first. Entries outlive the conversation
 //! history (30 conversations), so old topics still show their title and summary.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 const MAX_ENTRIES: usize = 400;
@@ -46,7 +45,7 @@ pub struct Entry {
 }
 
 pub struct Timeline {
-    path: PathBuf,
+    doc: crate::db::DocStore,
     list: Mutex<Vec<Entry>>,
 }
 
@@ -66,10 +65,10 @@ fn first_line(s: &str, max: usize) -> String {
 
 impl Timeline {
     /// Load the timeline; the first time, start it from the conversations so far.
-    pub fn load(path: PathBuf, history: &[crate::session::Conversation], memory: &crate::memory::Memory) -> Self {
-        let list: Option<Vec<Entry>> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    pub fn load(doc: crate::db::DocStore, legacy: Option<&std::path::Path>, history: &[crate::session::Conversation], memory: &crate::memory::Memory) -> Self {
+        let list: Option<Vec<Entry>> = doc.load(legacy);
         let seeded = list.is_none();
-        let me = Self { path, list: Mutex::new(list.unwrap_or_default()) };
+        let me = Self { doc, list: Mutex::new(list.unwrap_or_default()) };
         if seeded {
             for conv in history.iter().rev() {
                 me.touch_topic_at(conv, conv.updated_at * 1000);
@@ -83,13 +82,9 @@ impl Timeline {
     }
 
     fn save(&self, list: &[Entry]) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(list) {
-            let _ = std::fs::write(&self.path, json);
-        }
+        self.doc.save(list);
     }
+
 
     /// The conversation got a turn: its topic card is updated and moves to the end.
     pub fn touch_topic(&self, conv: &crate::session::Conversation) {
@@ -204,9 +199,7 @@ mod tests {
 
     #[test]
     fn topics_move_to_the_end_and_link_into_prompts() {
-        let path = std::env::temp_dir().join(format!("rikka-timeline-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let t = Timeline { path: path.clone(), list: Mutex::default() };
+        let t = Timeline { doc: crate::db::DocStore::new(crate::db::temp("timeline"), "timeline"), list: Mutex::default() };
         let a = conv("pnpm tauri dev 报错 E0425");
         let b = conv("翻译这段");
         t.touch_topic(&a);
@@ -222,6 +215,5 @@ mod tests {
         assert!(!block.contains("翻译这段"));
         t.remove_conv(&a.id);
         assert_eq!(t.latest(10).len(), 1);
-        let _ = std::fs::remove_file(path);
     }
 }
