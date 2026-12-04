@@ -912,9 +912,10 @@ pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
     if !t.state.active() {
         return false;
     }
+    // Flag Computer Use first: dropping the approval wakes its consent wait, which reads it.
+    st.computer.stop(task_id);
     st.tasks.drop_approval(task_id);
     st.dsh.stop(&t.session);
-    st.computer.stop(task_id);
     if let Some(updated) = st.tasks.update(task_id, |t| {
         t.state = TaskState::Stopped;
         t.approval = None;

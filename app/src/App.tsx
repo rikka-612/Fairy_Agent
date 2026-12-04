@@ -519,10 +519,12 @@ function MainChat({
                     </svg>
                     <span className="cu-consent-title">Computer Use</span>
                     <span className="cu-consent-app">{m.computerConsent.app}</span>
-                    {m.computerConsent.decision && (
+                    {m.computerConsent.decision ? (
                       <span className={`cu-consent-state ${m.computerConsent.decision}`}>
                         {m.computerConsent.decision === "allowed" ? "已允许" : "已拒绝"}
                       </span>
+                    ) : (
+                      !view?.pending.includes(m.computerConsent.taskId) && <span className="cu-consent-state refused">已失效</span>
                     )}
                   </div>
                   <div className="cu-consent-goal">{m.computerConsent.goal}</div>
@@ -657,10 +659,10 @@ export default function App() {
   // Docking (see dock.rs): the card folds into the eye, which then lives in the dock
   // window at the screen edge until it is recalled and the card unfolds again.
   const [dock, setDock] = useState<"none" | "folding" | "docked" | "unfolding">("none");
-  const [eyeTaken, setEyeTaken] = useState(false);
   const [restored, setRestored] = useState(false);
   const [eyeSeq, setEyeSeq] = useState(0);
-  const dockEyeRef = useRef<HTMLDivElement>(null);
+  // The launcher eye's glitch-in has played: drop its clones (two extra animated SVGs).
+  const [summoned, setSummoned] = useState(false);
   const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
@@ -711,7 +713,6 @@ export default function App() {
       blur([], 100);
       setDock("folding");
     });
-    const unTakeover = listen("panel:dock_takeover", () => setEyeTaken(true));
     const unScreen = listen("panel:screen", () => refresh());
     const unTask = listen<Task>("task:update", ({ payload: t }) => {
       if (t.convId === convIdRef.current || t.id === pendingTaskRef.current) setAgentTask(t);
@@ -729,7 +730,6 @@ export default function App() {
     const unRestore = listen("panel:restore", () => {
       // Back from the eye: what the task did meanwhile (and it now counts as seen).
       invoke<PanelState>("panel_state").then(takeState);
-      setEyeTaken(false);
       setRestored(true);
       setEyeSeq((n) => n + 1);
       setDock("unfolding");
@@ -753,7 +753,6 @@ export default function App() {
       await refresh();
       foldAnims.current.forEach((a) => a.cancel());
       foldAnims.current = [];
-      setEyeTaken(false);
       setRestored(false);
       setDock("none");
       setLeaving(false);
@@ -786,7 +785,6 @@ export default function App() {
       un.then((f) => f());
       unHide.then((f) => f());
       unDock.then((f) => f());
-      unTakeover.then((f) => f());
       unRestore.then((f) => f());
       unScreen.then((f) => f());
       unTask.then((f) => f());
@@ -995,9 +993,6 @@ export default function App() {
     let cancelled = false;
     Promise.all(anims.map((a) => a.finished)).then(() => {
       if (cancelled) return;
-      // Cancelling the eye's shrink would show it full-size again for the frame before
-      // React removes it (a one-frame eye flash): keep it hidden until then.
-      if (dockEyeRef.current) dockEyeRef.current.style.opacity = "0";
       [...foldAnims.current, ...anims].forEach((a) => a.cancel());
       foldAnims.current = [];
       setDock("none");
@@ -1026,6 +1021,14 @@ export default function App() {
     el.style.overflowY = el.scrollHeight > INPUT_MAX_H ? "auto" : "hidden";
     setInputH((prev) => (prev === next ? prev : next));
   }, [input, mode, openSeq]);
+
+  // Re-arm the glitch-in for every fresh launcher eye; clear it once it has played.
+  useEffect(() => {
+    setSummoned(false);
+    if (mode !== "compact" || quiet) return;
+    const t = window.setTimeout(() => setSummoned(true), 360);
+    return () => clearTimeout(t);
+  }, [mode, quiet, eyeSeq, openSeq]);
 
   // Grow/shrink the compact launcher window downward when the pill expands past 1 line.
   useEffect(() => {
@@ -1443,7 +1446,7 @@ export default function App() {
       takeState(s);
       setStatus("done");
       expandToCard();
-    } else if (e.key === "ArrowUp" && !input && mode === "card" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+    } else if (e.key === "ArrowUp" && !input && mode === "card" && status !== "thinking" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
       e.preventDefault();
       newConversation();
     } else if (e.key === "n" && (e.metaKey || e.ctrlKey)) {
@@ -1574,14 +1577,14 @@ export default function App() {
       : notices.some((n) => n.kind === "running")
         ? "thinking"
         : "idle";
-    const launcherGlitch: FairyGlitch = dock === "folding" || dock === "docked" ? "out" : !quiet ? "in" : null;
+    const launcherGlitch: FairyGlitch = dock === "folding" || dock === "docked" ? "out" : !quiet && !summoned ? "in" : null;
     return (
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
         key={`c${openSeq}`}
         style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
-        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, opacity: eyeTaken ? 0 : undefined }} onMouseDown={startDrag} title="拖动以移动">
+        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动以移动">
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />
         </div>
         {notices.length > 0 && (

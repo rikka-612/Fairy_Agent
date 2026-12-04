@@ -202,7 +202,11 @@ pub fn window_image(pid: i32) -> Option<image::DynamicImage> {
         crate::log!("screenshot: no on-screen window for pid {pid}");
         return None;
     };
-    let path = std::env::temp_dir().join(format!("rikka-shot-{}.jpg", std::process::id()));
+    // One file per capture: the panel, Computer Use and the companion may capture at the
+    // same time and must not read each other's image.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("rikka-shot-{}-{n}.jpg", std::process::id()));
     let ok = match std::process::Command::new("/usr/sbin/screencapture")
         .args(["-x", "-o", "-t", "jpg", "-l", &id.to_string()])
         .arg(&path)

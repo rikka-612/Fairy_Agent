@@ -41,14 +41,19 @@ class Harness:
         env = os.environ.copy()
         env["HOME"] = str(self.fake_home)
         env["RIKKA_EVAL_DIR"] = str(self.eval_dir)
-        self.proc = subprocess.Popen([str(BIN)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # Log to a file, not a pipe nobody reads: once the pipe buffer (~64 KB) fills the
+        # app would block on its next log line and the whole suite would hang.
+        self.log_path = self.tmp / "app.log"
+        self.log = open(self.log_path, "w")
+        self.proc = subprocess.Popen([str(BIN)], env=env, stdout=self.log, stderr=subprocess.STDOUT, text=True)
         self.seq = 1
 
         # Wait until evaldrive is alive
         ready = False
         for _ in range(40):
             if self.proc.poll() is not None:
-                raise RuntimeError("App exited early: " + (self.proc.stdout.read() if self.proc.stdout else ""))
+                self.log.flush()
+                raise RuntimeError("App exited early: " + self.log_path.read_text(errors="replace")[-4000:])
             try:
                 self.op({"op": "dump"}, timeout=3.0)
                 ready = True
@@ -109,6 +114,7 @@ class Harness:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
+        self.log.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 

@@ -948,6 +948,8 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                     } {
                         log!("fairy: tell_task blocked at MAX_PUSHES={MAX_PUSHES}");
                         "这件事已经自动补过两次了，不能再自行追加；请如实告诉用户目前还缺什么，问用户要不要继续。".to_string()
+                    } else if c.name == "start_computer_use" && computer_consent.is_some() {
+                        "这一轮已经发起过一个 Computer Use 请求了；一次只发一个，等用户确认后再说。".to_string()
                     } else if c.name == "start_computer_use" {
                         let args = c.json();
                         let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
@@ -1171,6 +1173,10 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         }
         "answer_approval" => {
             let Some(id) = s("task_id") else { return "缺少 task_id。".into() };
+            // The consent gate is the user's click on the card, never a relay by the model.
+            if st.computer.is_consent(&id) {
+                return "Computer Use 的授权只能由用户在卡片上点「允许」或「拒绝」，你不能代为决定。请提醒用户点卡片。".into();
+            }
             let allow = args["allow"].as_bool().unwrap_or(false);
             match st.tasks.answer(&id, allow) {
                 Some(t) => {

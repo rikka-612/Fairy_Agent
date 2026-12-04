@@ -1,14 +1,15 @@
 //! macOS Computer Use backend: Accessibility (`AXUIElement`), window-only screenshots,
 //! CoreGraphics input (`CGEvent` with logical screen coordinates), clipboard, and URL/app launch.
 
-use super::{screen_rect_to_norm, Observation, RunningApp, TargetHandle, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH};
+use super::{screen_rect_to_norm, Observation, RunningApp, TargetHandle, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH, MAX_VISITS, OBSERVE_BUDGET};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Mutex;
 use std::ffi::c_void;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -92,9 +93,18 @@ impl AxEl {
     fn app(pid: i32) -> Self {
         let el = Self(unsafe { AXUIElementCreateApplication(pid) });
         unsafe { AXUIElementSetMessagingTimeout(el.0, 0.35) };
-        el.set_bool("AXManualAccessibility", true);
-        el.set_bool("AXEnhancedUserInterface", true);
         el
+    }
+
+    /// The label shown to the model: title, else description, else help text.
+    fn label(&self) -> String {
+        clip(
+            self.string("AXTitle")
+                .or_else(|| self.string("AXDescription"))
+                .or_else(|| self.string("AXHelp"))
+                .unwrap_or_default(),
+            60,
+        )
     }
 
     fn attr(&self, name: &'static str) -> Option<CFType> {
@@ -168,6 +178,30 @@ impl AxEl {
     }
 }
 
+/// Apps whose full accessibility tree we switched on (Chrome / Electron only expose web
+/// content with these flags). They make some apps slower and disturb window animations,
+/// so they are switched back off when the task ends (`release`).
+static ENHANCED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+
+fn enable_full_tree(pid: i32) {
+    let mut g = ENHANCED.lock().unwrap();
+    if g.get_or_insert_with(HashSet::new).insert(pid) {
+        let el = AxEl::app(pid);
+        el.set_bool("AXManualAccessibility", true);
+        el.set_bool("AXEnhancedUserInterface", true);
+    }
+}
+
+/// Undo `enable_full_tree` for every app this task touched.
+pub(crate) fn release() {
+    let pids: Vec<i32> = ENHANCED.lock().unwrap().take().map(|s| s.into_iter().collect()).unwrap_or_default();
+    for pid in pids {
+        let el = AxEl::app(pid);
+        el.set_bool("AXEnhancedUserInterface", false);
+        el.set_bool("AXManualAccessibility", false);
+    }
+}
+
 pub(crate) fn check_permission() -> Result<(), String> {
     if unsafe { AXIsProcessTrusted() } {
         return Ok(());
@@ -178,13 +212,33 @@ pub(crate) fn check_permission() -> Result<(), String> {
     Err("未授予 macOS「辅助功能」权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中开启本应用后再试。".into())
 }
 
-fn activate_pid(pid: i32) {
-    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        if !app.isActive() {
-            app.activateWithOptions(NSApplicationActivationOptions::empty());
-            std::thread::sleep(std::time::Duration::from_millis(120));
+fn front_pid() -> i32 {
+    NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier()).unwrap_or(0)
+}
+
+/// Bring app `pid` to the front and confirm it is there: synthetic input must never land
+/// in whatever other app has focus. (Since macOS 14 activation is cooperative and can be
+/// refused silently; LaunchServices `open` is the reliable fallback.)
+fn activate_pid(pid: i32) -> Result<(), String> {
+    if front_pid() == pid {
+        return Ok(());
+    }
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return Err("目标应用已退出，请重新 observe".into());
+    };
+    app.activateWithOptions(NSApplicationActivationOptions::empty());
+    for i in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        if front_pid() == pid {
+            return Ok(());
+        }
+        if i == 3 {
+            if let Some(bundle) = app.bundleIdentifier().map(|s| s.to_string()) {
+                let _ = Command::new("/usr/bin/open").args(["-b", &bundle]).output();
+            }
         }
     }
+    Err("无法把目标应用切到前台，为避免误操作其他窗口已取消这一步；请重新 observe 或请用户手动切到该应用".into())
 }
 
 pub(crate) fn list_apps() -> Vec<RunningApp> {
@@ -193,7 +247,7 @@ pub(crate) fn list_apps() -> Vec<RunningApp> {
     let mut out = Vec::new();
     for i in 0..apps.count() {
         let a = apps.objectAtIndex(i);
-        if a.activationPolicy().0 != 0 {
+        if a.activationPolicy().0 != 0 || a.processIdentifier() as u32 == std::process::id() {
             continue;
         }
         let Some(name) = a.localizedName().map(|s| s.to_string()) else { continue };
@@ -231,6 +285,11 @@ fn find_app(app_name: &str) -> Option<RunningApp> {
             .iter()
             .any(|c| !c.is_empty() && (c.contains(&needle) || needle.contains(c)))
     })
+}
+
+/// The process behind the running app called `app_name`, if any.
+pub(crate) fn resolve_app(app_name: &str) -> Option<i64> {
+    find_app(app_name).map(|a| a.pid as i64)
 }
 
 pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
@@ -329,30 +388,31 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
     };
     let pid = app_info.pid;
     let resolved_name = app_info.name;
+    enable_full_tree(pid);
     let app_el = AxEl::app(pid);
-    let windows = app_el.children("AXWindows");
-    if windows.is_empty() {
+    // Only the frontmost window: coordinates are relative to it (and so is the
+    // screenshot), so elements of other windows could not be addressed anyway.
+    let Some(window) = app_el.children("AXWindows").into_iter().next() else {
         return Err(format!("应用「{resolved_name}」已运行但当前没有可见窗口，可调用 open_app 唤起它的窗口。"));
-    }
+    };
 
-    let window_title = windows[0].string("AXTitle").unwrap_or_default();
-    let win_rect = windows[0].rect_f64().unwrap_or((0.0, 0.0, 1440.0, 900.0));
+    let window_title = window.string("AXTitle").unwrap_or_default();
+    let Some(win_rect) = window.rect_f64() else {
+        return Err(format!("读不到「{resolved_name}」的窗口位置，请稍后重试 observe。"));
+    };
+    let started = std::time::Instant::now();
+    let mut visits = 0usize;
     let mut elements = Vec::new();
     let mut queue: VecDeque<(AxEl, Vec<usize>, usize)> = VecDeque::new();
-    for (wi, w) in windows.into_iter().take(2).enumerate() {
-        queue.push_back((w, vec![wi], 0));
-    }
+    queue.push_back((window, vec![0], 0));
 
     while let Some((el, path, depth)) = queue.pop_front() {
-        if elements.len() >= MAX_ELEMENTS {
+        if elements.len() >= MAX_ELEMENTS || visits >= MAX_VISITS || started.elapsed() >= OBSERVE_BUDGET {
             break;
         }
+        visits += 1;
         let role = el.string("AXRole").unwrap_or_default();
-        let title = el
-            .string("AXTitle")
-            .or_else(|| el.string("AXDescription"))
-            .or_else(|| el.string("AXHelp"))
-            .unwrap_or_default();
+        let title = el.label();
         let value = el.string("AXValue").unwrap_or_default();
         let actions = el.actions();
         let clickable = actions.iter().any(|a| a == "AXPress" || a == "AXShowMenu");
@@ -370,7 +430,7 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
             elements.push(UiElement {
                 id,
                 role,
-                label: clip(title, 60),
+                label: title,
                 value: clip(value, 60),
                 actions: kept_actions,
                 frame,
@@ -391,12 +451,23 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
 
     Ok(Observation {
         handle: TargetHandle(pid as i64),
+        pid: pid as i64,
         app_name: resolved_name,
         window_title,
         win_rect,
         elements,
         image_data_url,
     })
+}
+
+/// Re-resolve an element by its tree path and check it is still the one the model saw
+/// (same role and label): a list that re-sorted must not get a different item pressed.
+fn resolve_checked(pid: i32, path: &[usize], role: &str, label: &str) -> Result<AxEl, String> {
+    let el = resolve_path(pid, path)?;
+    if el.string("AXRole").unwrap_or_default() != role || el.label() != label {
+        return Err("界面已变化（该编号对应的控件已不是原来那个），请重新 observe".into());
+    }
+    Ok(el)
 }
 
 fn resolve_path(pid: i32, path: &[usize]) -> Result<AxEl, String> {
@@ -419,12 +490,12 @@ fn resolve_path(pid: i32, path: &[usize]) -> Result<AxEl, String> {
     Ok(cur)
 }
 
-pub(crate) fn ax_press(handle: TargetHandle, path: &[usize]) -> Result<(), String> {
-    resolve_path(handle.0 as i32, path)?.press()
+pub(crate) fn ax_press(handle: TargetHandle, path: &[usize], role: &str, label: &str) -> Result<(), String> {
+    resolve_checked(handle.0 as i32, path, role, label)?.press()
 }
 
-pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], value: &str) -> Result<(), String> {
-    let el = resolve_path(handle.0 as i32, path)?;
+pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], role: &str, label: &str, value: &str) -> Result<(), String> {
+    let el = resolve_checked(handle.0 as i32, path, role, label)?;
     el.set_bool("AXFocused", true);
     let err = el.set_string("AXValue", value);
     if err == AX_SUCCESS {
@@ -435,7 +506,7 @@ pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], value: &str) ->
 }
 
 pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
-    activate_pid(handle.0 as i32);
+    activate_pid(handle.0 as i32)?;
     let pt = CGPoint { x, y };
     let (down_ty, up_ty, btn) = match button {
         "right" => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
@@ -473,7 +544,7 @@ pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u
 }
 
 pub(crate) fn drag(handle: TargetHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
-    activate_pid(handle.0 as i32);
+    activate_pid(handle.0 as i32)?;
     let start = CGPoint { x: fx, y: fy };
     let end = CGPoint { x: tx, y: ty };
     unsafe {
@@ -512,7 +583,7 @@ pub(crate) fn drag(handle: TargetHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> 
 }
 
 pub(crate) fn scroll(handle: TargetHandle, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
-    activate_pid(handle.0 as i32);
+    activate_pid(handle.0 as i32)?;
     let pt = CGPoint { x, y };
     unsafe {
         let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT);
@@ -556,7 +627,7 @@ fn keycode(key: &str) -> Option<u16> {
 }
 
 pub(crate) fn type_text(handle: TargetHandle, text: &str, press_enter: bool) -> Result<(), String> {
-    activate_pid(handle.0 as i32);
+    activate_pid(handle.0 as i32)?;
     let units: Vec<u16> = text.encode_utf16().collect();
     for chunk in units.chunks(16) {
         unsafe {
@@ -567,6 +638,8 @@ pub(crate) fn type_text(handle: TargetHandle, text: &str, press_enter: bool) -> 
                 if !up.is_null() { CFRelease(up); }
                 return Err("创建文本输入事件失败".into());
             }
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
             CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
             CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
             CGEventPost(K_CG_SESSION_EVENT_TAP, down);
@@ -587,7 +660,7 @@ pub(crate) fn send_hotkey(handle: TargetHandle, key: &str, modifiers: &[String])
     let Some(code) = keycode(key) else {
         return Err(format!("不支持的按键：{key}"));
     };
-    activate_pid(handle.0 as i32);
+    activate_pid(handle.0 as i32)?;
     let mut flags = 0u64;
     for m in modifiers {
         match m.to_lowercase().as_str() {
@@ -606,10 +679,9 @@ pub(crate) fn send_hotkey(handle: TargetHandle, key: &str, modifiers: &[String])
             if !up.is_null() { CFRelease(up); }
             return Err("创建键盘事件失败".into());
         }
-        if flags != 0 {
-            CGEventSetFlags(down, flags);
-            CGEventSetFlags(up, flags);
-        }
+        // Always set (even to 0): otherwise modifiers the user is physically holding leak in.
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
         CGEventPost(K_CG_SESSION_EVENT_TAP, down);
         CGEventPost(K_CG_SESSION_EVENT_TAP, up);
         CFRelease(down);
@@ -639,7 +711,7 @@ pub(crate) fn window_control(handle: TargetHandle, action: &str) -> Result<Strin
     let pid = handle.0 as i32;
     match action {
         "focus" => {
-            activate_pid(pid);
+            activate_pid(pid)?;
             Ok("已将窗口置顶聚焦".into())
         }
         "minimize" => {
@@ -652,7 +724,6 @@ pub(crate) fn window_control(handle: TargetHandle, action: &str) -> Result<Strin
             }
         }
         "maximize" => {
-            activate_pid(pid);
             send_hotkey(handle, "f", &["ctrl".into(), "cmd".into()])?;
             Ok("已切换最大化/全屏".into())
         }
