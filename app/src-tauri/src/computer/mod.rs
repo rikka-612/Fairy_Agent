@@ -48,6 +48,10 @@ pub(crate) const OBSERVE_BUDGET: std::time::Duration = std::time::Duration::from
 /// Hard ceilings per task, whatever the StallGuard thinks of its progress.
 const MAX_STEPS: usize = 200;
 const MAX_RUNTIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// Screenshots and control lists kept in the history (older ones are replaced by a line):
+/// enough that scrolling down does not make the model forget what was above.
+const KEEP_IMAGES: usize = 5;
+const KEEP_TREES: usize = 4;
 /// An unanswered consent card expires after this long.
 const CONSENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -432,7 +436,7 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "note",
-            "description": "把刚在界面上确认的有用信息记下来（如标题、作者、DOI、数值）。截图只保留最新一张，旧画面会被省略，所以看到就记，之后汇报时以记下的内容为准。",
+            "description": "把刚在界面上确认的有用信息记下来（如标题、作者、DOI、数值）。只保留最近几张截图，更早的画面会被省略，所以看到就记，之后汇报时以记下的内容为准。",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string"}
             }, "required": ["text"]}
@@ -761,7 +765,7 @@ async fn execute_loop(
    - 打开网页或跳转链接优先用 open_url(url, app_name)，一步直达；\n\
    - 控件列表里有明确按钮/输入框时，优先用 ax_press / ax_set_value；\n\
    - 要读网页、论文、文档的内容，先用 read_text 一次读出全文，不要靠来回滚动截图找信息；read_text 读不到时才用 scroll(delta_y=600) 一屏一屏往下翻，不要来回上下翻；
-   - 在画面上看到任务需要的信息，立刻用 note 记下（旧截图会被省略，靠记忆会忘）；
+   - 在画面上看到任务需要的信息，立刻用 note 记下（只保留最近几张截图，更早的会被省略）；
    - 字太小看不清用 zoom 放大那一块；控件列表里找不到想要的按钮/链接，用 observe(query=文字) 搜整棵树；
    - 打开本地文件用 open_file(path)；替换输入框原有内容用 type_text(replace=true)；连按方向键/Tab 用 send_hotkey(repeat=n)；\n\
    - 输入文字用 type_text（或 clipboard_write + send_hotkey(\"v\", [\"mod\"])），绝对不要逐字母按 send_hotkey；\n\
@@ -1345,7 +1349,7 @@ fn compact_history(msgs: &mut [Value]) {
                 .then_some(i)
         })
         .collect();
-    for &idx in image_indices.iter().take(image_indices.len().saturating_sub(1)) {
+    for &idx in image_indices.iter().take(image_indices.len().saturating_sub(KEEP_IMAGES)) {
         msgs[idx]["content"] = json!("（较早的窗口截图已省略）");
     }
     let tree_indices: Vec<usize> = msgs
@@ -1359,7 +1363,7 @@ fn compact_history(msgs: &mut [Value]) {
             .then_some(i)
         })
         .collect();
-    for &idx in tree_indices.iter().take(tree_indices.len().saturating_sub(2)) {
+    for &idx in tree_indices.iter().take(tree_indices.len().saturating_sub(KEEP_TREES)) {
         let head = msgs[idx]["content"]
             .as_str()
             .map(|s| s.lines().take(2).collect::<Vec<_>>().join(" / "))
