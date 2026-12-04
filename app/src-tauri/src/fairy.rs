@@ -644,7 +644,8 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
             "description": "把用户对某个任务审批请求的态度转达给它。",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
-                "allow": {"type": "boolean"}
+                "allow": {"type": "boolean"},
+                "for_rest": {"type": "boolean", "description": "用户表示这件事后面再要权限也都同意（不用每次问）时为 true"}
             }, "required": ["task_id", "allow"]}
         }}),
     ];
@@ -1231,10 +1232,15 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
                 return "Computer Use 的授权只能由用户在卡片上点「允许」或「拒绝」，你不能代为决定。请提醒用户点卡片。".into();
             }
             let allow = args["allow"].as_bool().unwrap_or(false);
-            match st.tasks.answer(&id, allow) {
+            let rest = args["for_rest"].as_bool().unwrap_or(false);
+            match st.tasks.answer_scoped(&id, allow, rest) {
                 Some(t) => {
                     task_changed(app, &t);
-                    if allow { "已同意，它接着做了。".into() } else { "已拒绝。".into() }
+                    match (allow, rest) {
+                        (true, true) => "已同意，而且这件事后面再要类似权限都会直接放行，不再问用户。".into(),
+                        (true, false) => "已同意，它接着做了。".into(),
+                        _ => "已拒绝。".into(),
+                    }
                 }
                 None => "它没有在等批准。".into(),
             }
@@ -1400,7 +1406,8 @@ pub fn done_notice(turns: &[Task], t: &Task) -> String {
 /// A Fairy task asks for an approval: Fairy asks the user.
 pub fn task_wants_approval(app: &AppHandle, t: &Task, action: &str, reason: &str) {
     let text = format!(
-        "任务「{}」（{}）想做：{action}。原因：{reason}。它停下来等批准，问问用户可不可以。",
+        "任务「{}」（{}）想做：{action}。原因：{reason}。它停下来等批准，问问用户可不可以。\
+用户如果表示这件事后面都可以（如“都同意”“后面不用问了”），answer_approval 时传 for_rest=true。",
         t.title, t.id
     );
     tauri::async_runtime::spawn(turn(app.clone(), Input::Event { text, approval: Some(t.id.clone()), reminder: None }, None));

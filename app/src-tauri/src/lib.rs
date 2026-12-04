@@ -17,7 +17,9 @@ mod fairy;
 mod llm;
 mod mail;
 mod memory;
+mod autoreview;
 mod onboard;
+mod uiscale;
 mod skills;
 #[cfg(target_os = "macos")]
 mod panel_macos;
@@ -236,7 +238,11 @@ fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32),
             })
         })
         .or_else(|| win.primary_monitor().ok().flatten());
-    let k = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    // Display scale × Windows text scale (see uiscale.rs), refitted to this monitor.
+    let k = match &monitor {
+        Some(m) => m.scale_factor() * uiscale::refit(win.app_handle(), m.size().width, m.size().height, m.scale_factor()),
+        None => uiscale::k(1.0),
+    };
     let px = |v: f64| (v * k).round() as i32;
     let (lw, lh) = PanelMode::Compact.size();
     let (cw, ch) = PanelMode::Card.size();
@@ -256,7 +262,8 @@ fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32),
         PanelMode::Compact => (lw + dx, compact_h.clamp(lh, ch)),
         PanelMode::Card => (cw, ch),
     };
-    set_frame(win, ax - px(dx), ay, px(w), px(h), (w, h));
+    let a = uiscale::applied();
+    set_frame(win, ax - px(dx), ay, px(w), px(h), (w * a, h * a));
     dx
 }
 
@@ -304,7 +311,7 @@ const DEFAULT_RIGHT_MARGIN: f64 = 140.0;
 fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     let cursor = app.cursor_position().ok()?;
     let m = app.monitor_from_point(cursor.x, cursor.y).ok()??;
-    let (p, s, k) = (m.position(), m.size(), m.scale_factor());
+    let (p, s, k) = (m.position(), m.size(), uiscale::k(m.scale_factor()));
     let right = p.x + s.width as i32 - (DEFAULT_RIGHT_MARGIN * k) as i32;
     let top = p.y + (44.0 * k) as i32;
     Some((right - (PanelMode::Card.size().0 * k) as i32, top))
@@ -779,7 +786,7 @@ fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) -> f64 {
     g.mode = mode;
     let anchor = g.anchor.or_else(|| {
         let p = win.outer_position().ok()?;
-        let k = win.scale_factor().unwrap_or(1.0);
+        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
         Some((p.x + (g.dx * k).round() as i32, p.y))
     });
     if let Some(anchor) = anchor {
@@ -799,7 +806,7 @@ fn set_compact_height(app: AppHandle, state: State<App>, height: f64) -> f64 {
     }
     let anchor = g.anchor.or_else(|| {
         let p = win.outer_position().ok()?;
-        let k = win.scale_factor().unwrap_or(1.0);
+        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
         Some((p.x + (g.dx * k).round() as i32, p.y))
     });
     if let Some(anchor) = anchor {
@@ -955,9 +962,10 @@ fn stop_task(app: AppHandle, task_id: String) {
 
 /// The user allowed or refused what a task asked for.
 #[tauri::command]
-fn answer_approval(app: AppHandle, state: State<App>, task_id: String, allow: bool) {
-    if let Some(t) = state.tasks.answer(&task_id, allow) {
-        log!("task {task_id}: approval {}", if allow { "allowed" } else { "refused" });
+fn answer_approval(app: AppHandle, state: State<App>, task_id: String, allow: bool, rest: Option<bool>) {
+    let rest = rest.unwrap_or(false);
+    if let Some(t) = state.tasks.answer_scoped(&task_id, allow, rest) {
+        log!("task {task_id}: approval {}", if !allow { "refused" } else if rest { "allowed for the rest" } else { "allowed" });
         task_changed(&app, &t);
         if t.origin == "fairy" {
             let _ = app.emit("main:changed", ());
@@ -1008,16 +1016,57 @@ impl dsh::TurnSink for TaskSink {
         }
     }
 
-    fn approval(&self, action: String, reason: String) -> tokio::sync::oneshot::Receiver<bool> {
-        let st = self.app.state::<App>();
-        let (t, rx) = st.tasks.ask(&self.task_id, tasks::Approval { action: action.clone(), reason });
-        if let Some(t) = t {
-            task_changed(&self.app, &t);
-            if t.origin == "fairy" {
-                let reason = t.approval.as_ref().map(|a| a.reason.clone()).unwrap_or_default();
-                fairy::task_wants_approval(&self.app, &t, &action, &reason);
+    fn approval(&self, action: String, reason: String, detail: String) -> tokio::sync::oneshot::Receiver<bool> {
+        // Decided off this call: auto review may ask the model first.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (app, task_id) = (self.app.clone(), self.task_id.clone());
+        tauri::async_runtime::spawn(async move {
+            let st = app.state::<App>();
+            let Some(task) = st.tasks.get(&task_id) else { return };
+            // The user already said "allow the rest of this".
+            let granted = if st.tasks.allowed_rest(&task.conv_id) {
+                Some("你已授权这件事后面都允许".to_string())
+            } else if st.cfg.approvals == "smart" {
+                match autoreview::review(&st.llm, &st.cfg, &task.question, &action, &reason, &detail).await {
+                    autoreview::Verdict::Allow(why) => Some(format!("Fairy 审查后放行（{why}）")),
+                    autoreview::Verdict::Ask(why) => {
+                        log!("task {task_id}: auto review asks the user: {why}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(note) = granted {
+                log!("task {task_id}: auto-allowed: {action} — {note}");
+                if let Some(t) = st.tasks.update(&task_id, |t| {
+                    t.steps.push(session::Step {
+                        id: format!("auto-{}", tasks::now_ms()),
+                        kind: "note".into(),
+                        text: format!("{note}：{action}"),
+                        ok: Some(true),
+                        dur_ms: None,
+                        at_ms: tasks::now_ms(),
+                    });
+                }) {
+                    task_changed(&app, &t);
+                }
+                let _ = tx.send(true);
+                return;
             }
-        }
+            let (t, user) = st.tasks.ask(&task_id, tasks::Approval { action: action.clone(), reason });
+            if let Some(t) = t {
+                task_changed(&app, &t);
+                if t.origin == "fairy" {
+                    let reason = t.approval.as_ref().map(|a| a.reason.clone()).unwrap_or_default();
+                    fairy::task_wants_approval(&app, &t, &action, &reason);
+                }
+            }
+            // The user's answer (a stop drops it: the agent sees "cancelled").
+            if let Ok(allow) = user.await {
+                let _ = tx.send(allow);
+            }
+        });
         rx
     }
 }
@@ -1705,6 +1754,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
             dock::setup(app.handle());
+            // Windows "Text size" scales the whole webview: size the windows to match.
+            uiscale::refit_primary(app.handle());
             presence::setup(app.handle());
             companion::setup(app.handle());
             reflect::setup(app.handle());
@@ -1739,7 +1790,7 @@ pub fn run() {
                     // User drags (and our own placements) define the new anchor.
                     if win2.is_visible().unwrap_or(false) {
                         let st = handle.state::<App>();
-                        let k = win2.scale_factor().unwrap_or(1.0);
+                        let k = uiscale::k(win2.scale_factor().unwrap_or(1.0));
                         let mut g = st.inner.lock().unwrap();
                         let anchor = (p.x + (g.dx * k).round() as i32, p.y);
                         g.anchor = Some(anchor);

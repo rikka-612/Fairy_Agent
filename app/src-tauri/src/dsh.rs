@@ -8,7 +8,7 @@
 //!   persisted under `DSH_HOME`, so any process can pick one up with `session/resume`.
 //! - The runtime runs in its "workspace-write" sandbox and asks (`approval/request`)
 //!   only for operations that leave it. Those go to the user through the turn's sink
-//!   (`TurnSink::approval`), unless `approvals` is "auto" in the config.
+//!   (`TurnSink::approval`: auto review, then the user), unless `approvals` is "auto".
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
@@ -52,7 +52,8 @@ pub trait TurnSink: Send + Sync {
     fn event(&self, ev: StreamEvent);
     /// The runtime wants to do something outside its sandbox: ask the user. The
     /// receiver yields the answer, or an error if the task is stopped meanwhile.
-    fn approval(&self, action: String, reason: String) -> oneshot::Receiver<bool>;
+    /// `detail`: the full command / arguments, for auto review.
+    fn approval(&self, action: String, reason: String, detail: String) -> oneshot::Receiver<bool>;
 }
 
 /// What an agent turn produced.
@@ -269,11 +270,18 @@ impl Dsh {
                     .and_then(|id| calls.get(id).cloned())
                     .unwrap_or_else(|| describe_tool(tool, &params["arguments"], workspace));
                 let reason = params["reason"].as_str().filter(|r| !r.trim().is_empty()).unwrap_or("超出了工作区的权限").to_string();
+                let detail: String = match &params["arguments"] {
+                    Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                }
+                .chars()
+                .take(4000)
+                .collect();
                 let outcome = if cfg.approvals == "auto" {
                     "allowed-once"
                 } else {
-                    crate::log!("dsh: asking the user: {action} ({reason})");
-                    match sink.approval(action, reason).await {
+                    crate::log!("dsh: approval needed: {action} ({reason})");
+                    match sink.approval(action, reason, detail).await {
                         Ok(true) => "allowed-once",
                         Ok(false) => "rejected",
                         Err(_) => "cancelled",

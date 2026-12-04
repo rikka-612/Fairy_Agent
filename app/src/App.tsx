@@ -301,7 +301,7 @@ function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
 /** What the agent wants to do outside its workspace, with allow / refuse. */
 function ApprovalBox({ task }: { task: Task }) {
   if (!task.approval) return null;
-  const answer = (allow: boolean) => invoke("answer_approval", { taskId: task.id, allow });
+  const answer = (allow: boolean, rest = false) => invoke("answer_approval", { taskId: task.id, allow, rest });
   return (
     <div className="approval">
       <div className="approval-head">需要你确认</div>
@@ -309,6 +309,7 @@ function ApprovalBox({ task }: { task: Task }) {
       <div className="approval-reason">{task.approval.reason}</div>
       <div className="approval-buttons">
         <button onClick={() => answer(false)}>拒绝</button>
+        <button onClick={() => answer(true, true)} title="这件事后面再要类似权限都直接允许，不再问">这件事都允许</button>
         <button className="primary" onClick={() => answer(true)}>允许</button>
       </div>
     </div>
@@ -439,7 +440,7 @@ function MainChat({
   highlightedId: string | null;
 }) {
   const messages = view?.messages ?? [];
-  const answer = (taskId: string, allow: boolean) => invoke("answer_approval", { taskId, allow });
+  const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
   const triggerReply = (m: MainMsg, e: React.MouseEvent<HTMLButtonElement>) => {
     const row = e.currentTarget.closest<HTMLElement>(".main-row");
     const bubble = row?.querySelector<HTMLElement>(m.role === "user" ? ".bubble" : ".main-say") ?? null;
@@ -543,6 +544,7 @@ function MainChat({
               {!m.computerConsent && m.approvalTask && view?.pending.includes(m.approvalTask) && (
                 <div className="main-approve">
                   <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
+                  <button onClick={() => answer(m.approvalTask!, true, true)} title="这件事后面再要类似权限都直接允许，不再问">后面都可以</button>
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
                 </div>
               )}
@@ -582,7 +584,7 @@ const NOTICE_LABEL: Record<Notice["kind"], string> = { approval: "要你确认",
 
 /** One background task that needs the user: what it is, and what to do about it. */
 function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void; more?: number }) {
-  const answer = (allow: boolean) => invoke("answer_approval", { taskId: n.taskId, allow });
+  const answer = (allow: boolean, rest = false) => invoke("answer_approval", { taskId: n.taskId, allow, rest });
   return (
     <div className={`notice-row n-${n.kind}`} onMouseDown={(e) => e.preventDefault()}>
       <span className="notice-mark" />
@@ -593,6 +595,7 @@ function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void
       {n.kind === "approval" ? (
         <>
           <button className="notice-btn" onClick={() => answer(false)}>拒绝</button>
+          <button className="notice-btn" onClick={() => answer(true, true)} title="这件事后面再要类似权限都直接允许，不再问">都允许</button>
           <button className="notice-btn primary" onClick={() => answer(true)}>允许</button>
         </>
       ) : n.kind !== "running" ? (

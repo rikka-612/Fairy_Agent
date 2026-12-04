@@ -177,7 +177,7 @@ pub fn setup(app: &AppHandle) {
                 continue;
             }
             let (Ok(cursor), Ok(pos)) = (h.cursor_position(), dock.outer_position()) else { continue };
-            let k = dock.scale_factor().unwrap_or(1.0);
+            let k = crate::uiscale::k(dock.scale_factor().unwrap_or(1.0));
             let (lx, ly) = ((cursor.x - pos.x as f64) / k, (cursor.y - pos.y as f64) / k);
             let inside = REGIONS.lock().unwrap().iter().any(|r| lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h);
             if last != Some(inside) {

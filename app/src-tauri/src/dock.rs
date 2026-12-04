@@ -43,7 +43,7 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
     let state = app.state::<App>();
     let Some(dock) = dock_window(app) else { return false };
     let main = panel(app);
-    let k = main.scale_factor().unwrap_or(1.0);
+    let k = crate::uiscale::k(main.scale_factor().unwrap_or(1.0));
     let Ok(p) = main.outer_position() else { return false };
     let agent = presence::wants_to_stay(app);
     let (mode, home, show_gen) = {
@@ -251,7 +251,7 @@ static DRAG: std::sync::Mutex<Option<DragState>> = std::sync::Mutex::new(None);
 pub fn dock_drag_start(app: AppHandle) {
     let Some(dock) = dock_window(&app) else { return };
     let Ok(pos) = dock.outer_position() else { return };
-    let scale = dock.scale_factor().unwrap_or(1.0);
+    let scale = crate::uiscale::k(dock.scale_factor().unwrap_or(1.0));
     // Keep the eye itself inside the current monitor while dragging.
     let bounds = dock
         .current_monitor()
@@ -307,7 +307,7 @@ pub fn show_standalone(app: &AppHandle) {
     let state = app.state::<App>();
     let Some(dock) = dock_window(app) else { return };
     let main = panel(app);
-    let k = dock.scale_factor().unwrap_or(1.0);
+    let k = crate::uiscale::k(dock.scale_factor().unwrap_or(1.0));
     let spot = LAST_SPOT.lock().unwrap().or_else(|| {
         let anchor = state.inner.lock().unwrap().anchor.or_else(|| default_anchor(app))?;
         let home = (anchor.0 + (LAUNCHER_EYE_CX * k).round() as i32, anchor.1 + (LAUNCHER_EYE_CY * k).round() as i32);

@@ -36,6 +36,8 @@ pub struct Config {
     /// When the agent wants to leave its workspace sandbox: "ask" the user (the eye
     /// asks, the task waits), or "auto" allow it.
     pub approvals: String,
+    /// Version of the `approvals` default this file was written with (2: "smart").
+    pub approvals_v: u32,
     /// When the eye stays at the screen edge: "always", "when_busy" (while a task runs
     /// or a result waits to be seen), or "summon" (only briefly after dismissing).
     pub presence: String,
@@ -76,7 +78,8 @@ impl Default for Config {
             resume_minutes: 5,
             dsh_runtime: String::new(),
             agent_model: "deepseek-flash".into(),
-            approvals: "ask".into(),
+            approvals: "smart".into(),
+            approvals_v: 2,
             presence: "when_busy".into(),
             proactive_per_day: 3,
             companion: true,

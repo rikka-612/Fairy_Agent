@@ -55,6 +55,16 @@ fn bundled_runtime(app: &AppHandle) -> Option<PathBuf> {
 /// Settings that can be derived instead of asked for, fixed up on every start (an app
 /// update moves the bundled runtime, a hand-edited path may have gone stale).
 pub fn auto_configure(app: &AppHandle, cfg: &mut Config) {
+    // Files from before auto review hold the old default "ask" (nobody chose it): move
+    // them to "smart" once.
+    if cfg.approvals_v < 2 {
+        if cfg.approvals == "ask" {
+            cfg.approvals = "smart".into();
+        }
+        cfg.approvals_v = 2;
+        let _ = cfg.save(&config_dir(app));
+        crate::log!("onboard: approvals -> {}", cfg.approvals);
+    }
     let current = cfg.dsh_runtime.trim().to_string();
     if !current.is_empty() && Path::new(&current).is_file() {
         return;
@@ -89,9 +99,10 @@ pub fn show_welcome(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
+    let a = crate::uiscale::applied();
     let built = WebviewWindowBuilder::new(app, "welcome", WebviewUrl::App("index.html".into()))
         .title("Fairy")
-        .inner_size(440.0, 560.0)
+        .inner_size(440.0 * a, 560.0 * a)
         .resizable(false)
         .maximizable(false)
         .decorations(false)
@@ -100,8 +111,9 @@ pub fn show_welcome(app: &AppHandle) {
         .center()
         .focused(true)
         .build();
-    if let Err(e) = built {
-        crate::log!("onboard: welcome window failed: {e}");
+    match built {
+        Ok(w) => crate::uiscale::apply_zoom_to(&w),
+        Err(e) => crate::log!("onboard: welcome window failed: {e}"),
     }
 }
 
@@ -298,7 +310,7 @@ pub fn tools() -> Vec<Value> {
                 "main_hotkey": {"type": "string", "description": "直接打开主对话的快捷键；空字符串表示不要"},
                 "autostart": {"type": "boolean", "description": "开机自动启动"},
                 "presence": {"type": "string", "enum": ["always", "when_busy", "summon"], "description": "屏幕边缘的眼睛：always 一直在；when_busy 有任务或有结果没看时在（默认）；summon 只在需要你确认时出现"},
-                "approvals": {"type": "string", "enum": ["ask", "auto"], "description": "助手要越出工作目录操作时：ask 先问用户（默认）；auto 直接允许"},
+                "approvals": {"type": "string", "enum": ["smart", "ask", "auto"], "description": "后台助手要越出工作目录操作时：smart 常规操作由 Fairy 审查后直接放行，删除/改系统/装软件/外发数据等才问用户（默认）；ask 每次都问；auto 全部直接允许。Computer Use 始终要用户点确认，不受影响"},
                 "proactive_per_day": {"type": "integer", "description": "Fairy 每天最多主动提起几件事（0 = 不主动）"},
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
@@ -408,10 +420,14 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         c.presence = v;
     }
     if let Some(v) = s("approvals").filter(|v| *v != c.approvals) {
-        if !["ask", "auto"].contains(&v.as_str()) {
-            return Err(format!("approvals 只能是 ask / auto，不能是「{v}」"));
+        if !["smart", "ask", "auto"].contains(&v.as_str()) {
+            return Err(format!("approvals 只能是 smart / ask / auto，不能是「{v}」"));
         }
-        changed.push(if v == "auto" { "助手越出工作目录时不再询问".into() } else { "助手越出工作目录时先问你".into() });
+        changed.push(match v.as_str() {
+            "auto" => "助手越出工作目录时不再询问".into(),
+            "ask" => "助手越出工作目录时每次都问你".into(),
+            _ => "常规操作由 Fairy 审查放行，有风险的才问你".into(),
+        });
         c.approvals = v;
     }
     if let Some(v) = n("proactive_per_day").map(|v| v.min(20) as u32).filter(|v| *v != c.proactive_per_day) {

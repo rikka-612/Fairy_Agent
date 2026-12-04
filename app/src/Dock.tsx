@@ -296,6 +296,15 @@ export default function Dock() {
                   拒绝
                 </button>
                 <button
+                  title="这件事后面再要类似权限都直接允许，不再问"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    invoke("answer_approval", { taskId: top.taskId, allow: true, rest: true });
+                  }}
+                >
+                  都允许
+                </button>
+                <button
                   className="primary"
                   onClick={(e) => {
                     e.stopPropagation();

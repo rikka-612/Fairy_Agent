@@ -23,4 +23,6 @@ document.documentElement.classList.toggle("vibrant", /Mac/i.test(navigator.userA
 const label = getCurrentWindow().label;
 const root = label === "dock" ? <Dock /> : label === "welcome" ? <Welcome /> : <App />;
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(root);
-report(`${label} mounted`);
+// devicePixelRatio = display scale × Windows text scale (× our zoom): lets agent.log show
+// whether the page and its window agree (uiscale.rs).
+report(`${label} mounted, dpr ${window.devicePixelRatio}, ${window.innerWidth}x${window.innerHeight}`);

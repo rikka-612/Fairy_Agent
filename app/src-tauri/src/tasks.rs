@@ -88,6 +88,10 @@ pub struct Task {
     pub seen: bool,
     /// Its answer became a turn of the conversation (then the card shows that turn).
     pub settled: bool,
+    /// The user allowed everything it asks for, for the rest of this piece of work (its
+    /// conversation): later requests are granted without asking again.
+    #[serde(default)]
+    pub allow_rest: bool,
 }
 
 /// What the eye says about a task that needs the user, or is running.
@@ -239,6 +243,7 @@ impl Tasks {
             resumes: 0,
             seen: false,
             settled: false,
+            allow_rest: false,
         };
         let mut list = self.list.lock().unwrap();
         // Earlier failed / stopped turns of this conversation are superseded by the new one.
@@ -349,12 +354,25 @@ impl Tasks {
 
     /// The user answered; returns the task (back to running) if it was waiting.
     pub fn answer(&self, id: &str, allow: bool) -> Option<Task> {
+        self.answer_scoped(id, allow, false)
+    }
+
+    /// `rest`: allow the rest of what this piece of work asks for too (`allow_rest`).
+    pub fn answer_scoped(&self, id: &str, allow: bool, rest: bool) -> Option<Task> {
         let tx = self.approvals.lock().unwrap().remove(id)?;
         let _ = tx.send(allow);
         self.update(id, |t| {
             t.state = TaskState::Running;
             t.approval = None;
+            if allow && rest {
+                t.allow_rest = true;
+            }
         })
+    }
+
+    /// Whether the user already allowed everything for the conversation `conv_id`'s work.
+    pub fn allowed_rest(&self, conv_id: &str) -> bool {
+        !conv_id.is_empty() && self.list.lock().unwrap().iter().any(|t| t.conv_id == conv_id && t.allow_rest)
     }
 
     /// Forget a pending approval (the task is being stopped).
