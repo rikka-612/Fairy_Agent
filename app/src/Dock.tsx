@@ -47,14 +47,16 @@ export default function Dock() {
   const [eyeGlitch, setEyeGlitch] = useState<FairyGlitch>(null);
 
   const top = pres.notices[0];
-  const showBubble = pres.stay && !!top && landed && !leaving && !fading;
+  const whisper = !top ? (pres.whisper ?? null) : null;
+  const showBubble = pres.stay && (!!top || !!whisper) && landed && !leaving && !fading;
   const eyeState: FairyState = !landed
     ? "idle" // during flights, so it matches the panel's eye at both hand-overs
-    : pres.notices.some((n) => n.kind === "approval")
-      ? "alert"
-      : pres.active > 0
-        ? "thinking"
-        : "idle";
+    : pres.eyeMood ??
+      (pres.notices.some((n) => n.kind === "approval")
+        ? "alert"
+        : pres.active > 0
+          ? "thinking"
+          : "idle");
 
   useEffect(() => {
     invoke<PresenceState>("presence_state").then(setPres).catch(() => {});
@@ -135,6 +137,16 @@ export default function Dock() {
     }
   }, [pres.notices, landed]);
 
+  // Auto-fade ephemeral L2 whisper when its TTL elapses (counted as an implicit ignore for backoff).
+  useEffect(() => {
+    if (!whisper) return;
+    const left = Math.max(250, whisper.atMs + whisper.ttlMs - Date.now());
+    const t = window.setTimeout(() => {
+      invoke("whisper_dismiss", { id: whisper.id, explicit: false }).catch(() => {});
+    }, left);
+    return () => clearTimeout(t);
+  }, [whisper?.id, whisper?.atMs, whisper?.ttlMs]);
+
   // Only the eye and the bubble take clicks; the rest of the window lets them through.
   useLayoutEffect(() => {
     const send = () => {
@@ -151,7 +163,7 @@ export default function Dock() {
     // Again once the bubble has slid into place.
     const t = window.setTimeout(send, 460);
     return () => clearTimeout(t);
-  }, [showBubble, fading, leaving, top?.taskId, top?.kind, top?.text, pres.active]);
+  }, [showBubble, fading, leaving, top?.taskId, top?.kind, top?.text, whisper?.id, whisper?.text, pres.active]);
 
   const recall = () => {
     if (busy.current) return;
@@ -177,6 +189,20 @@ export default function Dock() {
     setLeaving(true);
     setFading(true);
     setTimeout(() => invoke("presence_open", { taskId }), 140);
+  };
+
+  /** Accept an ephemeral L2 whisper: opens Fairy with the whisper's context (and optional screen). */
+  const acceptWhisper = (id: string) => {
+    if (busy.current) return;
+    busy.current = true;
+    setLeaving(true);
+    setFading(true);
+    setTimeout(() => invoke("whisper_accept", { id }), 120);
+  };
+
+  const toggleCowork = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    invoke("cowork_toggle", { goal: null, minutes: null }).catch(() => {});
   };
 
   const onEyePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -282,19 +308,60 @@ export default function Dock() {
             )}
           </div>
         )}
+        {!top && whisper && (
+          <div
+            ref={bubbleRef}
+            className={`dock-bubble n-whisper ${showBubble ? "shown" : ""}`}
+            onClick={() => acceptWhisper(whisper.id)}
+            title="点击展开 · 几秒后自动淡出"
+          >
+            <div className="dock-bubble-line">
+              <span className="dock-mark" />
+              <span className="dock-text">{whisper.text}</span>
+              {whisper.actionLabel && (
+                <button
+                  className="dock-whisper-act"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    acceptWhisper(whisper.id);
+                  }}
+                >
+                  {whisper.actionLabel}
+                </button>
+              )}
+              <button
+                className="dock-x"
+                title="不用"
+                aria-label="不用"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  invoke("whisper_dismiss", { id: whisper.id, explicit: true }).catch(() => {});
+                }}
+              >
+                <svg viewBox="0 0 16 16" width="9" height="9"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
       <div
-        className={`dock-eye ${dragging ? "dragging" : ""}`}
+        className={`dock-eye ${dragging ? "dragging" : ""} ${pres.cowork ? "coworking" : ""}`}
         ref={eyeRef}
         style={{ left: EYE.cx - EYE.size / 2, top: EYE.cy - EYE.size / 2 }}
         onPointerDown={onEyePointerDown}
         onPointerMove={onEyePointerMove}
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
-        title="点击打开 · 拖动以移动"
+        onContextMenu={toggleCowork}
+        title={
+          pres.cowork
+            ? `同屏陪跑中：${pres.cowork.goal}（右键结束 · 点击打开）`
+            : "点击打开 · 拖动以移动 · 右键开启同屏陪跑"
+        }
       >
         <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}
+        {landed && pres.active <= 1 && (pres.deferredCount ?? 0) > 0 && <span className="dock-badge quiet">{pres.deferredCount}</span>}
       </div>
     </div>
   );

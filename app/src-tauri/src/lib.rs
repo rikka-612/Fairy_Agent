@@ -1,5 +1,6 @@
 #[macro_use]
 mod log;
+mod companion;
 mod computer;
 mod config;
 mod context;
@@ -60,6 +61,8 @@ struct App {
     schedule: schedule::Schedule,
     /// The user's mailbox, read only (mail/).
     mail: mail::Mail,
+    /// Ambient desktop companion: local activity ring buffer, state machine, whispers, cowork.
+    companion: Arc<companion::Companion>,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -1232,7 +1235,17 @@ async fn ask(
         let screen = g.screen.clone();
         let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
         if conv.turns.is_empty() && conv.recent.is_none() {
-            conv.recent = Some(state.timeline.recent_block(&conv.id, 5));
+            let mut recent = state.timeline.recent_block(&conv.id, 5);
+            if state.cfg.companion {
+                let act = state.companion.recent_activity_block();
+                if !act.is_empty() {
+                    if !recent.is_empty() {
+                        recent.push_str("\n\n");
+                    }
+                    recent.push_str(&act);
+                }
+            }
+            conv.recent = Some(recent);
         }
         let context = conv.context_for_next(&snap, include_context);
         let workspace = conv.workspace().unwrap_or(snap.workspace.clone());
@@ -1552,9 +1565,11 @@ pub fn run() {
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let mail = mail::Mail::load(db.clone(), &cfg);
+            let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             app.manage(App {
                 schedule,
                 mail,
+                companion,
                 reflector,
                 memory,
                 tasks,
@@ -1638,6 +1653,7 @@ pub fn run() {
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
             dock::setup(app.handle());
             presence::setup(app.handle());
+            companion::setup(app.handle());
             reflect::setup(app.handle());
             schedule::setup(app.handle());
             mail::setup(app.handle());
@@ -1728,6 +1744,9 @@ pub fn run() {
             presence::presence_state,
             presence::presence_open,
             presence::dock_regions,
+            companion::whisper_accept,
+            companion::whisper_dismiss,
+            companion::cowork_toggle,
             ask
         ])
         .run(tauri::generate_context!())

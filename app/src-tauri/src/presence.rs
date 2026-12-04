@@ -20,6 +20,16 @@ pub struct PresenceState {
     pub active: usize,
     /// The eye should stay at the edge rather than fade.
     pub stay: bool,
+    /// Ephemeral L2 whisper at the screen edge (never persisted unless clicked).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whisper: Option<crate::companion::Whisper>,
+    /// L1 visual mood for FairyEye: "idle", "thinking", "alert", "cowork", "hint", "dnd", "sleepy".
+    pub eye_mood: &'static str,
+    /// Active opt-in Co-working session, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cowork: Option<crate::companion::CoWorkInfo>,
+    /// Number of non-urgent notices currently deferred due to fullscreen / DND.
+    pub deferred_count: usize,
 }
 
 /// Fairy's latest message, while unread, as a notice (an approval it asks for carries
@@ -40,16 +50,35 @@ pub fn fairy_notice(st: &App) -> Option<Notice> {
 
 pub fn state(app: &AppHandle) -> PresenceState {
     let st = app.state::<App>();
-    let mut notices = st.tasks.notices(None);
-    notices.splice(0..0, fairy_notice(&st));
+    let mut raw_notices = st.tasks.notices(None);
+    raw_notices.splice(0..0, fairy_notice(&st));
     let active = st.tasks.active_count();
-    let attention = notices.iter().any(|n| n.kind != "running");
+    let cowork = st.companion.cowork_info();
+    let defer = st.cfg.companion && st.companion.should_defer_non_urgent();
+    let (notices, deferred_count, whisper) = if defer {
+        let mut kept = Vec::new();
+        let mut held = 0usize;
+        for n in raw_notices {
+            if n.kind == "approval" {
+                kept.push(n);
+            } else if n.kind != "running" {
+                held += 1;
+            }
+        }
+        (kept, held, None)
+    } else {
+        let w = if st.cfg.companion { st.companion.active_whisper() } else { None };
+        (raw_notices, 0, w)
+    };
+    let has_approval = notices.iter().any(|n| n.kind == "approval");
+    let attention = notices.iter().any(|n| n.kind != "running") || whisper.is_some();
     let stay = match st.cfg.presence.as_str() {
         "always" => true,
-        "summon" => active > 0,
-        _ => active > 0 || attention,
+        "summon" => active > 0 || cowork.is_some(),
+        _ => active > 0 || attention || cowork.is_some(),
     };
-    PresenceState { notices, active, stay }
+    let eye_mood = st.companion.eye_mood(has_approval, active, deferred_count);
+    PresenceState { notices, active, stay, whisper, eye_mood, cowork, deferred_count }
 }
 
 pub fn wants_to_stay(app: &AppHandle) -> bool {
@@ -60,7 +89,7 @@ pub fn wants_to_stay(app: &AppHandle) -> bool {
 fn should_appear(app: &AppHandle, s: &PresenceState) -> bool {
     let st = app.state::<App>();
     match st.cfg.presence.as_str() {
-        "summon" => s.notices.iter().any(|n| n.kind == "approval"),
+        "summon" => s.notices.iter().any(|n| n.kind == "approval") || s.cowork.is_some(),
         _ => s.stay,
     }
 }

@@ -76,6 +76,44 @@ pub fn front() -> PrevFocus {
     PrevFocus(unsafe { GetForegroundWindow() }.0 as isize)
 }
 
+/// Lightweight background probe: frontmost app, window title, fullscreen state.
+/// Never touches COM / UIA / Explorer shell, never captures a screenshot.
+pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return (super::AmbientSample::default(), None);
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let is_self = pid == std::process::id();
+    let app = process_name(hwnd).unwrap_or_default();
+    let window_title = window_title(hwnd);
+    let fullscreen = if is_self || app.eq_ignore_ascii_case("explorer.exe") {
+        false
+    } else {
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mr = mi.rcMonitor;
+                    wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    };
+    (super::AmbientSample { app, window_title, workspace: String::new(), fullscreen, idle_secs: 0, is_self }, None)
+}
+
 pub fn restore_focus(prev: PrevFocus) {
     if prev.0 != 0 {
         // We are the foreground process at this point, so Windows allows handing focus over.

@@ -40,6 +40,16 @@ pub struct Config {
     /// Follow-ups Fairy may bring up by itself per day (reminders and routines the user
     /// set do not count).
     pub proactive_per_day: u32,
+    /// Ambient desktop companion: local window-activity context, smart notification
+    /// deferral during fullscreen/focus, and restrained edge whispers.
+    pub companion: bool,
+    /// Ephemeral L2 whispers Fairy may show at the screen edge per day.
+    pub companion_whispers_per_day: u32,
+    /// Take an in-memory screenshot digest when staying on a new non-private interface
+    /// for 3+ minutes (image is never saved to disk; only a 1-line summary is kept).
+    pub companion_dwell_capture: bool,
+    /// Maximum 3-minute dwell screenshot digests per day.
+    pub companion_dwell_captures_per_day: u32,
     /// Start at login (release builds only), so reminders and routines keep running.
     pub autostart: bool,
     /// Search past conversations by meaning too (a local model, ~96 MB, downloaded
@@ -67,6 +77,10 @@ impl Default for Config {
             approvals: "ask".into(),
             presence: "when_busy".into(),
             proactive_per_day: 3,
+            companion: true,
+            companion_whispers_per_day: 6,
+            companion_dwell_capture: true,
+            companion_dwell_captures_per_day: 24,
             autostart: true,
             embeddings: true,
         }

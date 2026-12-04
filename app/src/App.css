@@ -128,6 +128,23 @@ button {
   animation: fairy-scan 2.6s infinite;
   animation-delay: var(--fairy-scan-phase, 0s);
 }
+.fairy[data-state="cowork"] {
+  filter: drop-shadow(0 0 6px rgba(45, 212, 191, 0.55));
+}
+.fairy[data-state="cowork"] .fairy-lids {
+  animation-duration: 9s;
+}
+.fairy[data-state="hint"] {
+  filter: drop-shadow(0 0 5px rgba(91, 123, 255, 0.45));
+}
+.fairy[data-state="dnd"] {
+  opacity: 0.52;
+  filter: saturate(0.75);
+}
+.fairy[data-state="sleepy"] {
+  opacity: 0.72;
+  filter: brightness(0.88);
+}
 @keyframes fairy-lids { to { transform: rotate(360deg); } }
 @keyframes fairy-pulse-outer { from { transform: scale(0.985); } to { transform: scale(0.91); } }
 @keyframes fairy-pulse-3 { from { transform: scale(1); } to { transform: scale(0.9); } }
@@ -727,6 +744,31 @@ button {
 .dock-bubble.n-failed .dock-mark { background: var(--err); }
 .dock-bubble.n-approval .dock-mark { background: #ff9f0a; animation: dot-breathe 1.2s ease-in-out infinite; }
 .dock-bubble.n-approval .dock-text { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; }
+.dock-bubble.n-whisper {
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: inset 0 0 0 0.5px rgba(64, 83, 240, 0.18), 0 4px 12px -6px rgba(15, 20, 60, 0.25);
+}
+.dock-bubble.n-whisper .dock-mark {
+  background: #2dd4bf;
+  animation: dot-breathe 2.2s ease-in-out infinite;
+}
+.dock-whisper-act {
+  flex: none;
+  height: 18px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 9px;
+  background: rgba(64, 83, 240, 0.1);
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.dock-whisper-act:hover { background: rgba(64, 83, 240, 0.18); }
+.dock-badge.quiet { background: rgba(91, 123, 255, 0.65); }
 .dock-actions { display: flex; align-items: center; gap: 6px; }
 .dock-sub { flex: 1; min-width: 0; color: var(--fg-3); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dock-actions button,

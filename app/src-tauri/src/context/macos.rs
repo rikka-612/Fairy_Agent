@@ -49,6 +49,10 @@ impl Element {
         self.attr(name).ok()?.downcast::<CFString>().map(|s| s.to_string())
     }
 
+    fn bool_attr(&self, name: &'static str) -> Option<bool> {
+        self.attr(name).ok()?.downcast::<CFBoolean>().map(bool::from)
+    }
+
     /// An attribute whose value is itself an AX element.
     fn element(&self, name: &'static str) -> Result<Element, AXError> {
         let v = self.attr(name)?;
@@ -165,6 +169,38 @@ unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> core_foundation::array::CFArrayRef;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+}
+
+/// Lightweight background probe: frontmost app, window title, workspace path,
+/// fullscreen state, and seconds since last user input. Never reads selected text,
+/// never runs AppleScript, never captures a screenshot.
+pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
+    // kCGEventSourceStateCombinedSessionState = 0, kCGAnyInputEventType = !0u32
+    let idle_secs = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) }.max(0.0) as u64;
+    let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+        return (super::AmbientSample { idle_secs, ..Default::default() }, None);
+    };
+    let pid = front.processIdentifier();
+    let is_self = pid > 0 && pid as u32 == std::process::id();
+    let mut sample = super::AmbientSample {
+        app: front.localizedName().map(|s| s.to_string()).unwrap_or_default(),
+        idle_secs,
+        is_self,
+        ..Default::default()
+    };
+    if is_self || !unsafe { AXIsProcessTrusted() } {
+        return (sample, None);
+    }
+    let app = Element(unsafe { AXUIElementCreateApplication(pid) });
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.15) };
+    let mut workspace = None;
+    if let Ok(win) = app.element("AXFocusedWindow") {
+        sample.window_title = win.string("AXTitle").unwrap_or_default();
+        sample.fullscreen = win.bool_attr("AXFullScreen").unwrap_or(false);
+        workspace = win.string("AXDocument").and_then(|u| file_url_to_path(&u));
+    }
+    (sample, workspace)
 }
 
 /// The main window of app `pid` (frontmost on-screen, normal layer), as an image.

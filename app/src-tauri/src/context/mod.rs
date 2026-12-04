@@ -82,6 +82,37 @@ pub fn capture() -> (Snapshot, PrevFocus) {
     }
 }
 
+/// Lightweight desktop sample collected by the ambient companion loop (never reads
+/// selected text and never takes a screenshot).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmbientSample {
+    pub app: String,
+    pub window_title: String,
+    pub workspace: String,
+    pub fullscreen: bool,
+    pub idle_secs: u64,
+    pub is_self: bool,
+}
+
+pub fn probe_ambient() -> AmbientSample {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let (mut sample, raw_workspace) = platform::probe_ambient();
+        if !sample.is_self {
+            sample.workspace = raw_workspace
+                .or_else(|| path_in_text(&sample.window_title))
+                .and_then(|p| workspace_from(&p))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        sample
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        AmbientSample::default()
+    }
+}
+
 /// The window the user is working in right now (macOS: its app's pid; Windows: its
 /// HWND), without reading any of its contents.
 pub fn front() -> PrevFocus {
