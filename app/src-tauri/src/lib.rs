@@ -1,5 +1,6 @@
 #[macro_use]
 mod log;
+mod computer;
 mod config;
 mod context;
 mod db;
@@ -44,6 +45,8 @@ struct App {
     cfg: Config,
     llm: Llm,
     dsh: dsh::Dsh,
+    /// Consent-gated desktop Computer Use engine (computer.rs).
+    computer: computer::ComputerUse,
     memory: Arc<Memory>,
     /// Background agent turns (see tasks.rs).
     tasks: Arc<Tasks>,
@@ -908,6 +911,7 @@ fn stop_task(state: State<App>, task_id: String) {
     let Some(t) = state.tasks.get(&task_id) else { return };
     state.tasks.drop_approval(&task_id);
     state.dsh.stop(&t.session);
+    state.computer.stop(&task_id);
 }
 
 /// The user allowed or refused what a task asked for.
@@ -1536,6 +1540,7 @@ pub fn run() {
                 fairy,
                 llm: Llm::new(&cfg),
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
+                computer: computer::ComputerUse::new(&cfg),
                 cfg,
                 inner: Mutex::new(Inner { anchor, history, ..Default::default() }),
                 anchor_file,

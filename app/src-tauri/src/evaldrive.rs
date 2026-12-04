@@ -128,8 +128,40 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
             let before = st.fairy.messages_for_view(1000).len();
             tauri::async_runtime::block_on(crate::fairy::turn(app.clone(), crate::fairy::Input::User(s("text")), None));
             let msgs = st.fairy.messages_for_view(1000);
-            let reply: Vec<String> = msgs.iter().skip(before).filter(|m| m.role == "fairy").map(|m| m.text.clone()).collect();
-            json!({"reply": reply.join("\n"), "held": st.fairy.held.lock().unwrap().as_ref().map(|h| json!({"tool": h.0, "parts": h.1}))})
+            let new_msgs: Vec<_> = msgs.iter().skip(before).filter(|m| m.role == "fairy").collect();
+            let reply: Vec<String> = new_msgs.iter().map(|m| m.text.clone()).collect();
+            let consent = new_msgs.iter().rev().find_map(|m| m.computer_consent.clone());
+            json!({
+                "reply": reply.join("\n"),
+                "consent": consent,
+                "held": st.fairy.held.lock().unwrap().as_ref().map(|h| json!({"tool": h.0, "parts": h.1}))
+            })
+        }
+        "approve" => {
+            let task_id = s("task_id");
+            let allow = cmd["allow"].as_bool().unwrap_or(false);
+            let ok = st.tasks.answer(&task_id, allow).is_some();
+            json!({"ok": ok})
+        }
+        "wait_task" => {
+            let task_id = s("task_id");
+            let max = Duration::from_secs(cmd["max"].as_u64().unwrap_or(180));
+            let start = std::time::Instant::now();
+            let mut last = None;
+            while start.elapsed() < max {
+                if let Some(t) = st.tasks.get(&task_id) {
+                    let active = t.state.active();
+                    last = Some(t);
+                    if !active {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            wait_idle(Duration::from_secs(20));
+            let msgs = st.fairy.messages_for_view(20);
+            let last_fairy = msgs.iter().rev().find(|m| m.role == "fairy").map(|m| m.text.clone());
+            json!({"task": last, "last_fairy": last_fairy})
         }
         "wait" => json!({"idle": wait_idle(Duration::from_secs(cmd["max"].as_u64().unwrap_or(600)))}),
         "fire_due" => {

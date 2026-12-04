@@ -31,6 +31,9 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 能直接回答的就直接回答。需要真的操作电脑才能做的事（读写文件、运行命令、查代码、上网查资料、多步骤的活），\
 调用 start_task 派一个助手去做：它看不到这段对话，所以 prompt 里要把目标、要求和需要的上下文写完整。\
 派出去后简单告诉用户你安排了，不要等结果，也不要假装已经做完。\n\
+如果用户的需求必须操作本地桌面软件界面（GUI，命令行和文件操作做不了的，比如在备忘录、系统设置、浏览器或桌面 App 里点击/填写），\
+调用 start_computer_use 发起 Computer Use 请求：系统会先在对话里弹出「允许 / 拒绝」选项征得用户同意，用户点同意前绝不会执行任何操作。\
+发起后用一两句话说明要操作哪个应用、做什么，请用户确认；不要说成已经开始或已经做完。\n\
 任务的进展会以「后台通知」出现在对话里，用户看不到这些通知。收到后用一两句人话告诉用户：做完了就说结果（挑重点，别照抄报告）；\
 失败了说原因和你的建议；需要批准的，用大白话问用户能不能做，用户表态后调用 answer_approval。\n\
 任务做完的通知里附有当初交代的内容。先对照它看汇报：汇报里没明确说做了的，就当没做，绝不能替它说成做了；\
@@ -105,6 +108,9 @@ pub struct MainMsg {
     /// Small emoji reaction Fairy placed on this message (e.g. "👍").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<String>,
+    /// In-chat consent prompt before running a Computer Use task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_consent: Option<crate::computer::ComputerConsent>,
 }
 
 /// Everything but the messages (saved as one small document).
@@ -182,7 +188,7 @@ pub fn mail_event_with(app: &AppHandle, text: String, mail_id: &str, reminder: O
 /// Tools whose arguments become actions or lasting state (a task prompt, a routine,
 /// a profile line): checked for mail-derived pointers and commands the user never
 /// said (`copied_from_mail_except`).
-const ACTING: &[&str] = &["start_task", "tell_task", "schedule_add", "plan_followup", "remember"];
+const ACTING: &[&str] = &["start_task", "tell_task", "start_computer_use", "schedule_add", "plan_followup", "remember"];
 /// Commands an agent could be talked into running.
 const COMMANDS: &[&str] = &["curl ", "wget ", "| sh", "|sh", "| bash", "bash -c", "sh -c", "rm -", "sudo ", "chmod ", "scp ", "ssh ", "rsync ", "nc ", "base64 -d", "powershell", "osascript", "python -c", "eval "];
 
@@ -253,7 +259,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 
 /// Tools whose call changes something (what a "done" in a reply must rest on).
 const CHANGING: &[&str] = &[
-    "start_task", "tell_task", "stop_task", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
+    "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
 ];
 
@@ -395,6 +401,23 @@ impl Fairy {
             .any(|m| m.reaction.is_some())
     }
 
+    /// Record the user's allow / refuse decision on an in-chat Computer Use consent card.
+    pub fn set_computer_decision(&self, task_id: &str, decision: &str) {
+        let mut d = self.data.lock().unwrap();
+        if let Some(m) = d
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.computer_consent.as_ref().is_some_and(|c| c.task_id == task_id))
+        {
+            if let Some(c) = m.computer_consent.as_mut() {
+                c.decision = Some(decision.to_string());
+            }
+            let m = m.clone();
+            self.save_message(&m);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_with(
         &self,
@@ -406,6 +429,22 @@ impl Fairy {
         taint: Option<String>,
         form: Option<String>,
         reply_to: Option<ReplyRef>,
+    ) -> MainMsg {
+        self.push_full(role, text, approval_task, reminder, unread, taint, form, reply_to, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_full(
+        &self,
+        role: &str,
+        text: &str,
+        approval_task: Option<String>,
+        reminder: Option<String>,
+        unread: bool,
+        taint: Option<String>,
+        form: Option<String>,
+        reply_to: Option<ReplyRef>,
+        computer_consent: Option<crate::computer::ComputerConsent>,
     ) -> MainMsg {
         let mut d = self.data.lock().unwrap();
         let m = MainMsg {
@@ -420,6 +459,7 @@ impl Fairy {
             form,
             reply_to,
             reaction: None,
+            computer_consent,
         };
         d.messages.push(m.clone());
         self.save_message(&m);
@@ -577,6 +617,16 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
             "name": "stop_task",
             "description": "停止一个正在做的任务。",
             "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}
+        }}),
+        json!({"type": "function", "function": {
+            "name": "start_computer_use",
+            "description": "请求使用 Computer Use 操作本地桌面应用界面（GUI，命令行和文件操作无法完成的任务）。调用后不会立即操作，而是先在对话里弹出「允许 / 拒绝」选项征得用户同意，用户同意后才开始通过系统辅助功能在后台执行。",
+            "parameters": {"type": "object", "properties": {
+                "title": {"type": "string", "description": "简短任务标题，不超过 15 字，如“在备忘录新建笔记”"},
+                "app_name": {"type": "string", "description": "要操作的桌面应用名，如 Notes、Safari、System Settings、Finder"},
+                "goal": {"type": "string", "description": "具体要完成的操作目标，写完整"},
+                "reason": {"type": "string", "description": "给用户看的一句话说明，解释为什么要使用 Computer Use"}
+            }, "required": ["title", "app_name", "goal"]}
         }}),
         json!({"type": "function", "function": {
             "name": "answer_approval",
@@ -754,6 +804,8 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     let mut said = String::new();
     let mut rounds = 0;
     let mut form: Option<String> = None;
+    let mut computer_consent: Option<crate::computer::ComputerConsent> = None;
+    let mut consent_task_id: Option<String> = None;
     // Whether this turn called a tool that changes something, and whether the "you
     // said it is done but did nothing" check has already run.
     let mut changed = false;
@@ -793,7 +845,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         let tools = (rounds < MAX_ROUNDS).then(|| {
             tools_for(!attach && screen.is_some() && !tainted, tainted, input.is_user(), can_react && !reacted && !tainted)
         });
-        match st.fairy.llm.stream(&st.cfg, &st.cfg.model, &st.cfg.effort, msgs, tools, &channel).await {
+        match st.fairy.llm.stream(&st.cfg, &st.cfg.model, &st.cfg.main_effort, msgs, tools, &channel).await {
             // A reply saying something is done when nothing was changed in this turn:
             // ask once for the call, or an honest answer. (Not in turns holding mail,
             // where nothing may be done anyway. In notices about a task's work only
@@ -883,6 +935,22 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
 用一两句话告诉用户这一步具体要做什么，问他是不是要这样做；用到的邮件原文会由系统附在你的回复后面，你不用自己列出来。\
 他同意的话你再调用一次同样的工具就行。"
                             .to_string()
+                    } else if c.name == "start_computer_use" {
+                        let args = c.json();
+                        let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+                        match (s("title"), s("app_name"), s("goal")) {
+                            (Some(title), Some(app_name), Some(goal)) => {
+                                let reason = s("reason").unwrap_or_else(|| goal.clone());
+                                let (t, consent) = crate::computer::request(&app, &title, &app_name, &goal, &reason);
+                                consent_task_id = Some(t.id.clone());
+                                computer_consent = Some(consent);
+                                format!(
+                                    "已生成 Computer Use 授权选项（任务 {}），会显示在你这条回复下面。在用户点击同意前不会执行任何操作。请简洁告诉用户要操作「{}」做什么，并请他确认是否允许。",
+                                    t.id, app_name
+                                )
+                            }
+                            _ => "缺少 title、app_name 或 goal。".to_string(),
+                        }
                     } else {
                         if c.name == "mail_setup" {
                             form = Some("mail".into());
@@ -923,11 +991,12 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     }
     // A follow-up that turned out not worth saying.
     let silent = text.trim().trim_matches(['[', ']', '【', '】']).trim() == "静默" || text.contains("[静默]");
-    if silent {
+    if silent && computer_consent.is_none() {
         log!("fairy: stayed silent");
-    } else if !text.trim().is_empty() || form.is_some() {
+    } else if !text.trim().is_empty() || form.is_some() || computer_consent.is_some() {
         let shown = main_shown(&app);
-        st.fairy.push_with("fairy", &text, approval, reminder, !shown, taint, form, None);
+        let approval_id = approval.or(consent_task_id);
+        st.fairy.push_full("fairy", &text, approval_id, reminder, !shown, taint, form, None, computer_consent);
     }
     main_changed(&app);
     drop(_one);
@@ -1087,6 +1156,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
             }
             st.tasks.drop_approval(&t.id);
             st.dsh.stop(&t.session);
+            st.computer.stop(&t.id);
             "已停止。".into()
         }
         "answer_approval" => {
@@ -1423,7 +1493,7 @@ mod tests {
     #[test]
     fn a_turn_holding_mail_gets_only_harmless_tools() {
         let all = names(&tools(true, false, true));
-        for t in ["start_task", "schedule_add", "plan_followup", "remember", "answer_approval", "mail_setup", "look_at_screen"] {
+        for t in ["start_task", "start_computer_use", "schedule_add", "plan_followup", "remember", "answer_approval", "mail_setup", "look_at_screen"] {
             assert!(all.contains(&t.to_string()), "{t} missing from a clean turn");
         }
         // A turn started by mail: nothing that acts, not even to be held.
@@ -1432,7 +1502,7 @@ mod tests {
         for t in &tainted {
             assert!(TAINTED_OK.contains(&t.as_str()), "{t} offered in a tainted turn");
         }
-        for t in ["start_task", "tell_task", "schedule_add", "plan_followup", "schedule_remove", "remember", "forget_fact", "answer_approval", "mail_setup", "mail_disconnect", "mail_rule", "mail_undo", "look_at_screen"] {
+        for t in ["start_task", "start_computer_use", "tell_task", "schedule_add", "plan_followup", "schedule_remove", "remember", "forget_fact", "answer_approval", "mail_setup", "mail_disconnect", "mail_rule", "mail_undo", "look_at_screen"] {
             assert!(!tainted.contains(&t.to_string()), "{t} offered in a tainted turn");
         }
         // The user's own turn after reading mail: acting tools visible (held by code),

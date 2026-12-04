@@ -15,6 +15,10 @@ pub struct Config {
     /// Reasoning effort for the quick path; "low" keeps time-to-first-token short.
     pub effort: String,
     pub deep_effort: String,
+    /// Reasoning effort for Fairy's main conversation.
+    pub main_effort: String,
+    /// Reasoning effort for Computer Use planning steps.
+    pub computer_effort: String,
     /// Route API traffic through the system/env proxy. Off by default: going direct
     /// to api.deepseek.com measured ~1–2 s faster to first token.
     pub use_proxy: bool,
@@ -52,6 +56,8 @@ impl Default for Config {
             deep_model: "deepseek-flash".into(),
             effort: "low".into(),
             deep_effort: "high".into(),
+            main_effort: "medium".into(),
+            computer_effort: "medium".into(),
             use_proxy: false,
             hotkey: "Alt+Space".into(),
             main_hotkey: "Alt+Shift+Space".into(),

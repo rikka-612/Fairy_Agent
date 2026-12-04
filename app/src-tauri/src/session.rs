@@ -249,7 +249,7 @@ impl Conversation {
     /// Worth keeping in the history: it has turns, or an agent task working on its
     /// first one (the answer comes back to it).
     pub fn worth_keeping(&self) -> bool {
-        !self.turns.is_empty() || self.agent.is_some()
+        !self.turns.is_empty() || self.agent.is_some() || self.by_fairy
     }
 
     pub fn push(&mut self, turn: Turn) {

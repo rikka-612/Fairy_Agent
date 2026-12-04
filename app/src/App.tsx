@@ -33,6 +33,8 @@ type Turn = {
 type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
 /** A snapshot of the message a main-chat message is replying to. */
 type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
+/** In-chat consent prompt before running a Computer Use task. */
+type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | string };
 /** The main conversation with Fairy (fairy.rs). */
 type MainMsg = {
   id: string;
@@ -45,6 +47,7 @@ type MainMsg = {
   form?: string;
   replyTo?: ReplyRef;
   reaction?: string;
+  computerConsent?: ComputerConsent;
 };
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
@@ -114,6 +117,8 @@ type Status = "idle" | "thinking" | "done" | "error";
 // The card floats inside the window with room for its CSS shadow (same on both systems).
 const CARD = { x: 14, y: 14, w: 532, h: 492, r: 20 };
 const PILL = { x: 16, y: 120, w: 428, h: 50 };
+const INPUT_LINE_H = 20;
+const INPUT_MAX_H = 120; // up to 6 lines before scrolling
 const EYE = { x: 16, y: 8, size: 64 };
 // Sent when the input is empty but there is selected text to ask about.
 const DEFAULT_SELECTION_QUESTION = "解释一下选中的内容";
@@ -160,7 +165,7 @@ const pillClip = (dx: number) => {
   return `inset(${t}px ${r}px ${b}px ${l}px round ${PILL.h / 2}px)`;
 };
 const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
-const pillRegion = (dx: number) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h: PILL.h, r: PILL.h / 2 });
+const pillRegion = (dx: number, h = PILL.h) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h, r: PILL.h / 2 });
 
 function Markdown({ text }: { text: string }) {
   return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
@@ -493,7 +498,31 @@ function MainChat({
                   <button className="primary" onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 0 })}>知道了</button>
                 </div>
               )}
-              {m.approvalTask && view?.pending.includes(m.approvalTask) && (
+              {m.computerConsent && (
+                <div className={`cu-consent ${m.computerConsent.decision ?? "pending"}`}>
+                  <div className="cu-consent-head">
+                    <svg className="cu-consent-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+                      <rect x="2" y="2.8" width="12" height="8.4" rx="1.8" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                      <path d="M5.5 13.5h5M8 11.2v2.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                    </svg>
+                    <span className="cu-consent-title">Computer Use</span>
+                    <span className="cu-consent-app">{m.computerConsent.app}</span>
+                    {m.computerConsent.decision && (
+                      <span className={`cu-consent-state ${m.computerConsent.decision}`}>
+                        {m.computerConsent.decision === "allowed" ? "已允许" : "已拒绝"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="cu-consent-goal">{m.computerConsent.goal}</div>
+                  {!m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId) && (
+                    <div className="main-approve">
+                      <button onClick={() => answer(m.computerConsent!.taskId, false)}>拒绝</button>
+                      <button className="primary" onClick={() => answer(m.computerConsent!.taskId, true)}>允许 Computer Use</button>
+                    </div>
+                  )}
+                </div>
+              )}
+              {!m.computerConsent && m.approvalTask && view?.pending.includes(m.approvalTask) && (
                 <div className="main-approve">
                   <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
@@ -631,6 +660,8 @@ export default function App() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
   const compositionEndAtRef = useRef(0);
+  const [inputH, setInputH] = useState(INPUT_LINE_H);
+  const compactHRef = useRef(204);
   const scrollRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const cardInnerRef = useRef<HTMLDivElement>(null);
@@ -981,6 +1012,33 @@ export default function App() {
     };
   }, [dock, mode]);
 
+  const pillH = PILL.h + Math.max(0, inputH - INPUT_LINE_H);
+
+  // Auto-grow the textarea as text wraps past one line (up to INPUT_MAX_H).
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    const next = Math.max(INPUT_LINE_H, Math.min(INPUT_MAX_H, el.scrollHeight));
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > INPUT_MAX_H ? "auto" : "hidden";
+    setInputH((prev) => (prev === next ? prev : next));
+  }, [input, mode, openSeq]);
+
+  // Grow/shrink the compact launcher window downward when the pill expands past 1 line.
+  useEffect(() => {
+    if (mode !== "compact" || historyOpen || historyClosing || leaving || collapsing || shift || dock !== "none") {
+      compactHRef.current = 204;
+      return;
+    }
+    const target = 204 + Math.max(0, inputH - INPUT_LINE_H);
+    if (target === compactHRef.current) return;
+    compactHRef.current = target;
+    invoke<number>("set_compact_height", { height: target })
+      .then((d) => setState((s) => (s ? { ...s, dx: d } : s)))
+      .catch(() => {});
+  }, [inputH, mode, historyOpen, historyClosing, leaving, collapsing, shift, dock]);
+
   // Keep the native blur in sync with the visible surfaces.
   useEffect(() => {
     if (leaving || collapsing || shift || dock !== "none" || expandPending.current || flying) return;
@@ -991,7 +1049,7 @@ export default function App() {
     }
     const id = requestAnimationFrame(() => {
       // Pill first: expanding keeps exactly this region (index 0) a moment longer.
-      const regions: Region[] = [pillRegion(dx)];
+      const regions: Region[] = [pillRegion(dx, pillH)];
       // Layout box, not getBoundingClientRect(): the chip is mid entrance animation
       // (translated/scaled), and the blur must sit where it will come to rest.
       const chip = chipRef.current;
@@ -1000,13 +1058,13 @@ export default function App() {
       }
       const drawer = drawerRef.current;
       if (historyOpen && !historyClosing && drawer && drawer.offsetHeight) {
-        regions.push({ x: PILL.x + dx, y: PILL.y + PILL.h + 8, w: PILL.w, h: drawer.offsetHeight, r: 18 });
+        regions.push({ x: PILL.x + dx, y: PILL.y + pillH + 8, w: PILL.w, h: drawer.offsetHeight, r: 18 });
       }
       blur(regions, historyOpen ? 260 : 320);
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, openSeq, leaving, collapsing, shift, dx, dock, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
+  }, [mode, openSeq, leaving, collapsing, shift, dx, dock, pillH, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -1543,14 +1601,14 @@ export default function App() {
             style={{ position: "absolute", right: 460 - PILL.x - PILL.w, top: 82 }}
           />
         )}
-        <div className="pill-slot" ref={pillSlotRef} style={{ left: PILL.x, top: PILL.y, width: PILL.w, height: PILL.h }}>
+        <div className="pill-slot" ref={pillSlotRef} style={{ left: PILL.x, top: PILL.y, width: PILL.w, minHeight: PILL.h }}>
           {composer}
         </div>
         {historyOpen && (
           <div
             ref={drawerRef}
             className={`history-drawer ${historyClosing ? "closing" : ""}`}
-            style={{ left: PILL.x, top: PILL.y + PILL.h + 8, width: PILL.w }}
+            style={{ left: PILL.x, top: PILL.y + pillH + 8, width: PILL.w }}
           >
             {history.length === 0 ? (
               <div className="history-empty">暂无过往对话</div>
