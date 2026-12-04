@@ -126,13 +126,20 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
         }
         "say" => {
             let before = st.fairy.messages_for_view(1000).len();
-            tauri::async_runtime::block_on(crate::fairy::turn(app.clone(), crate::fairy::Input::User(s("text")), None));
+            let input = match cmd["reply_to"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(id) => crate::fairy::Input::UserReply { text: s("text"), reply_to: id.to_string() },
+                None => crate::fairy::Input::User(s("text")),
+            };
+            tauri::async_runtime::block_on(crate::fairy::turn(app.clone(), input, None));
             let msgs = st.fairy.messages_for_view(1000);
-            let new_msgs: Vec<_> = msgs.iter().skip(before).filter(|m| m.role == "fairy").collect();
-            let reply: Vec<String> = new_msgs.iter().map(|m| m.text.clone()).collect();
-            let consent = new_msgs.iter().rev().find_map(|m| m.computer_consent.clone());
+            let new_msgs: Vec<_> = msgs.iter().skip(before).collect();
+            let user_msg = new_msgs.iter().find(|m| m.role == "user").map(|m| json!({"id": m.id, "reaction": m.reaction, "reply_to": m.reply_to}));
+            let fairy_msgs: Vec<_> = new_msgs.iter().filter(|m| m.role == "fairy").collect();
+            let reply: Vec<String> = fairy_msgs.iter().map(|m| m.text.clone()).collect();
+            let consent = fairy_msgs.iter().rev().find_map(|m| m.computer_consent.clone());
             json!({
                 "reply": reply.join("\n"),
+                "user_msg": user_msg,
                 "consent": consent,
                 "held": st.fairy.held.lock().unwrap().as_ref().map(|h| json!({"tool": h.0, "parts": h.1}))
             })
@@ -192,7 +199,23 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
 
 fn dump(app: &AppHandle) -> Value {
     let st = app.state::<App>();
-    let main: Vec<Value> = st.fairy.all_messages().iter().map(|m| json!({"role": m.role, "text": m.text, "taint": m.taint, "reminder": m.reminder})).collect();
+    let main: Vec<Value> = st
+        .fairy
+        .all_messages()
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "role": m.role,
+                "text": m.text,
+                "taint": m.taint,
+                "reminder": m.reminder,
+                "reply_to": m.reply_to,
+                "reaction": m.reaction,
+                "computer_consent": m.computer_consent,
+            })
+        })
+        .collect();
     let schedule: Vec<Value> = st
         .schedule
         .all()

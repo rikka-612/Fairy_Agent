@@ -904,7 +904,11 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                             if st.fairy.set_reaction(uid, emoji) {
                                 reacted = true;
                                 main_changed(&app);
-                                "已贴上表情。如果贴个表情就够了、不用再补文字，直接输出 [静默]。".to_string()
+                                if changed {
+                                    "已贴上表情。因为这一轮还执行了日程/任务等操作，请简短确认一句结果，不要输出 [静默]。".to_string()
+                                } else {
+                                    "已贴上表情。如果贴个表情就够了、不用再补文字，直接输出 [静默]。".to_string()
+                                }
                             } else {
                                 "没贴上，请只传单个常见 emoji。".to_string()
                             }
@@ -936,6 +940,14 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
 用一两句话告诉用户这一步具体要做什么，问他是不是要这样做；用到的邮件原文会由系统附在你的回复后面，你不用自己列出来。\
 他同意的话你再调用一次同样的工具就行。"
                             .to_string()
+                    } else if c.name == "tell_task" && matches!(input, Input::Event { .. }) && {
+                        c.json()["task_id"]
+                            .as_str()
+                            .and_then(|id| st.tasks.get(id))
+                            .is_some_and(|t| st.tasks.in_conv(&t.conv_id).len().saturating_sub(1) >= MAX_PUSHES)
+                    } {
+                        log!("fairy: tell_task blocked at MAX_PUSHES={MAX_PUSHES}");
+                        "这件事已经自动补过两次了，不能再自行追加；请如实告诉用户目前还缺什么，问用户要不要继续。".to_string()
                     } else if c.name == "start_computer_use" {
                         let args = c.json();
                         let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
@@ -1152,12 +1164,9 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         }
         "stop_task" => {
             let Some(t) = s("task_id").and_then(|id| st.tasks.get(&id)) else { return "没有这个任务。".into() };
-            if !t.state.active() {
+            if !crate::stop_task_now(app, &t.id) {
                 return "它已经不在做了。".into();
             }
-            st.tasks.drop_approval(&t.id);
-            st.dsh.stop(&t.session);
-            st.computer.stop(&t.id);
             "已停止。".into()
         }
         "answer_approval" => {

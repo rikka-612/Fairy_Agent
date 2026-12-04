@@ -906,12 +906,30 @@ fn stop(state: State<App>) {
     state.llm.cancel();
 }
 
+pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
+    let st = app.state::<App>();
+    let Some(t) = st.tasks.get(task_id) else { return false };
+    if !t.state.active() {
+        return false;
+    }
+    st.tasks.drop_approval(task_id);
+    st.dsh.stop(&t.session);
+    st.computer.stop(task_id);
+    if let Some(updated) = st.tasks.update(task_id, |t| {
+        t.state = TaskState::Stopped;
+        t.approval = None;
+        t.error = Some("agent 已停止".into());
+        t.ended_ms = Some(tasks::now_ms());
+        t.seen = true;
+    }) {
+        task_changed(app, &updated);
+    }
+    true
+}
+
 #[tauri::command]
-fn stop_task(state: State<App>, task_id: String) {
-    let Some(t) = state.tasks.get(&task_id) else { return };
-    state.tasks.drop_approval(&task_id);
-    state.dsh.stop(&t.session);
-    state.computer.stop(&task_id);
+fn stop_task(app: AppHandle, task_id: String) {
+    stop_task_now(&app, &task_id);
 }
 
 /// The user allowed or refused what a task asked for.
@@ -1103,6 +1121,10 @@ async fn run_task(
     };
     #[cfg(not(debug_assertions))]
     let result = st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await;
+    // If the user already stopped this task while it was queued or finishing, keep it Stopped.
+    if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
+        return;
+    }
     let conv_id = st.tasks.get(&task_id).map(|t| t.conv_id).unwrap_or_default();
     let viewing = viewing(&app, &conv_id);
     let task = match result {
