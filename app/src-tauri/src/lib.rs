@@ -349,6 +349,7 @@ fn on_hotkey(app: &AppHandle) {
         hide(app, true);
         return;
     }
+    context::allow_copy_fallback();
     summon(app, None, false);
 }
 
@@ -371,6 +372,7 @@ fn on_main_hotkey(app: &AppHandle) {
         hide(app, true);
         return;
     }
+    context::allow_copy_fallback();
     summon(app, None, true);
 }
 

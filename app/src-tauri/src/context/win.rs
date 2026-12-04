@@ -19,6 +19,17 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
     snap.app = process_name(hwnd).unwrap_or_default();
     // UIA must run on an MTA thread; a dedicated thread keeps COM state off Tauri's threads.
     snap.selected_text = std::thread::spawn(selected_text).join().ok().flatten().unwrap_or_default();
+    // Many apps expose no UIA text selection (WeChat's custom-drawn UI, Electron apps such
+    // as Claude, most Qt apps): copy the selection instead, then put the clipboard back.
+    if snap.selected_text.trim().is_empty() && super::take_copy_fallback() {
+        let app = snap.app.to_lowercase();
+        let pid = window_pid(hwnd);
+        if pid != std::process::id() && !NO_COPY_APPS.contains(&app.as_str()) {
+            if let Some(text) = copy::selection() {
+                snap.selected_text = text;
+            }
+        }
+    }
     let workspace = if snap.app.eq_ignore_ascii_case("explorer.exe") {
         let h = hwnd.0 as isize;
         std::thread::spawn(move || explorer_folder(h)).join().ok().flatten()
@@ -250,5 +261,219 @@ pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
             px[3] = 255;
         }
         image::RgbaImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgba8)
+    }
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// Apps where Ctrl+C must never be sent to read a selection: in a console it interrupts
+/// the running program when nothing is selected. (Explorer would copy files, not text.)
+const NO_COPY_APPS: &[&str] = &[
+    "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "openconsole.exe", "wsl.exe",
+    "wslhost.exe", "bash.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe", "putty.exe", "kitty.exe", "tabby.exe",
+    "hyper.exe", "mobaxterm.exe", "xshell.exe", "termius.exe", "warp.exe", "explorer.exe",
+];
+
+/// Read the selection by copying it: wait for the hotkey's modifiers to be released, save
+/// the clipboard, send Ctrl+C, take the text if the clipboard changed, restore it.
+mod copy {
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_C: u16 = 0x43;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    /// Handle-based formats (GDI objects): not a memory block, so not saved.
+    const NON_HGLOBAL: &[u32] = &[2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E];
+    /// Clipboards larger than this are left alone (and nothing is copied).
+    const MAX_SAVE: usize = 64 * 1024 * 1024;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        vk: u16,
+        scan: u16,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Input {
+        kind: u32,
+        ki: KeybdInput,
+        // INPUT's union is as large as MOUSEINPUT; pad up to it.
+        _pad: [u8; 8],
+    }
+
+    // Same functions as computer/win.rs declares, with its own (layout-identical) INPUT type.
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+        fn SendInput(n: u32, inputs: *const Input, size: i32) -> u32;
+        fn GetClipboardSequenceNumber() -> u32;
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn EnumClipboardFormats(format: u32) -> u32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalSize(mem: *mut c_void) -> usize;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn key(vk: u16, up: bool) -> Input {
+        Input { kind: INPUT_KEYBOARD, ki: KeybdInput { vk, scan: 0, flags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, extra: 0 }, _pad: [0; 8] }
+    }
+
+    fn open() -> bool {
+        for _ in 0..20 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Every memory-block format on the clipboard, copied; None when it cannot be read or
+    /// is too large to hold.
+    fn save() -> Option<Vec<(u32, Vec<u8>)>> {
+        if !open() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        let mut ok = true;
+        unsafe {
+            let mut f = EnumClipboardFormats(0);
+            while f != 0 {
+                if !NON_HGLOBAL.contains(&f) {
+                    let h = GetClipboardData(f);
+                    if !h.is_null() {
+                        let n = GlobalSize(h);
+                        total += n;
+                        if total > MAX_SAVE {
+                            ok = false;
+                            break;
+                        }
+                        let p = GlobalLock(h) as *const u8;
+                        if !p.is_null() {
+                            out.push((f, std::slice::from_raw_parts(p, n).to_vec()));
+                            GlobalUnlock(h);
+                        }
+                    }
+                }
+                f = EnumClipboardFormats(f);
+            }
+            CloseClipboard();
+        }
+        ok.then_some(out)
+    }
+
+    fn restore(saved: &[(u32, Vec<u8>)]) {
+        if !open() {
+            crate::log!("selection: could not reopen the clipboard to restore it");
+            return;
+        }
+        unsafe {
+            EmptyClipboard();
+            for (f, data) in saved {
+                let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
+                if h.is_null() {
+                    continue;
+                }
+                let p = GlobalLock(h) as *mut u8;
+                if p.is_null() {
+                    GlobalFree(h);
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                GlobalUnlock(h);
+                if SetClipboardData(*f, h).is_null() {
+                    GlobalFree(h);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    fn text() -> Option<String> {
+        if !open() {
+            return None;
+        }
+        let s = unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            let p = if h.is_null() { std::ptr::null() } else { GlobalLock(h) as *const u16 };
+            if p.is_null() {
+                None
+            } else {
+                let mut n = 0usize;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                GlobalUnlock(h);
+                Some(s)
+            }
+        };
+        unsafe { CloseClipboard() };
+        s
+    }
+
+    fn held(vk: i32) -> bool {
+        (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0
+    }
+
+    pub fn selection() -> Option<String> {
+        let started = Instant::now();
+        // The hotkey's keys are usually still down: Ctrl+C with Alt held would be Ctrl+Alt+C.
+        // VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_SPACE.
+        while [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x20].iter().any(|&vk| held(vk)) {
+            if started.elapsed() > Duration::from_millis(700) {
+                crate::log!("selection: hotkey keys still held, not copying");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = save()?;
+        let before = unsafe { GetClipboardSequenceNumber() };
+        let seq = [key(VK_CONTROL, false), key(VK_C, false), key(VK_C, true), key(VK_CONTROL, true)];
+        if unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<Input>() as i32) } != seq.len() as u32 {
+            return None;
+        }
+        // Most apps answer within tens of ms; nothing selected means no change at all.
+        let deadline = Instant::now() + Duration::from_millis(280);
+        let mut changed = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(12));
+            if unsafe { GetClipboardSequenceNumber() } != before {
+                changed = true;
+                // Let the app finish putting all its formats on.
+                std::thread::sleep(Duration::from_millis(25));
+                break;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let got = text().filter(|t| !t.trim().is_empty());
+        restore(&saved);
+        crate::log!("selection: copied {} chars in {:?}", got.as_ref().map_or(0, |t| t.chars().count()), started.elapsed());
+        got
     }
 }

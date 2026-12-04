@@ -242,7 +242,12 @@ export default function Dock() {
     }
     setDragging(false);
     invoke("dock_drag_end");
-    if (!d.moved) recall();
+    if (d.moved) return;
+    // With something to show in the bubble (a result, a question, Fairy's message), the
+    // eye is a shortcut to it: open that conversation, as clicking the bubble does.
+    // Otherwise (nothing, or only running work) bring the panel back.
+    if (showBubble && top && top.kind !== "running") open(top.taskId);
+    else recall();
   };
 
   const more = pres.notices.length - 1;
