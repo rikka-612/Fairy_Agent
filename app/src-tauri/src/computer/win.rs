@@ -614,9 +614,12 @@ pub(crate) fn type_text(handle: TargetHandle, text: &str, press_enter: bool) -> 
     let mut seq = Vec::new();
     for u in text.replace("\r\n", "\n").encode_utf16() {
         if u == '\n' as u16 {
-            // A bare LF is not Enter for most Win32 controls.
+            // A bare LF is not a line break for most Win32 controls, and plain Enter would
+            // send the message in chat apps: Shift+Enter is a new line nearly everywhere.
+            seq.push(key_event(0x10, 0, 0));
             seq.push(key_event(0x0D, 0, 0));
             seq.push(key_event(0x0D, 0, KEYEVENTF_KEYUP));
+            seq.push(key_event(0x10, 0, KEYEVENTF_KEYUP));
             continue;
         }
         seq.push(key_event(0, u, KEYEVENTF_UNICODE));

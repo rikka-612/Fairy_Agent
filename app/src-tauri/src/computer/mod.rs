@@ -48,6 +48,8 @@ pub(crate) const OBSERVE_BUDGET: std::time::Duration = std::time::Duration::from
 /// Hard ceilings per task, whatever the StallGuard thinks of its progress.
 const MAX_STEPS: usize = 200;
 const MAX_RUNTIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// An unanswered consent card expires after this long.
+const CONSENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// In-chat consent card metadata attached to Fairy's message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -240,24 +242,44 @@ async fn run_after_consent(
     let st = app.state::<App>();
     let stop_flag = st.computer.register_stop(&task_id);
 
-    // Mandatory consent gate: nothing touches the OS until the user says yes.
-    let allowed = matches!(consent_rx.await, Ok(true));
+    // Mandatory consent gate: nothing touches the OS until the user says yes. A card left
+    // unanswered expires, so the eye does not stay amber (and the task pending) forever.
+    let answer = tokio::time::timeout(CONSENT_TTL, consent_rx).await;
+    let expired = answer.is_err();
+    if expired {
+        st.tasks.drop_approval(&task_id);
+    }
+    let allowed = matches!(answer, Ok(Ok(true)));
     st.computer.consents.lock().unwrap().remove(&task_id);
 
     let stopped = stop_flag.load(Ordering::SeqCst);
-    st.fairy.set_computer_decision(&task_id, if allowed && !stopped { "allowed" } else { "refused" });
+    let decision = match (allowed && !stopped, expired) {
+        (true, _) => "allowed",
+        (false, true) => "expired",
+        _ => "refused",
+    };
+    st.fairy.set_computer_decision(&task_id, decision);
     let _ = app.emit("main:changed", ());
 
     if !allowed || stopped {
         st.computer.unregister_stop(&task_id);
+        let why = if expired {
+            "授权请求超时未确认，已取消"
+        } else if allowed || stopped {
+            "已停止"
+        } else {
+            "用户拒绝了 Computer Use 授权"
+        };
         if let Some(t) = st.tasks.update(&task_id, |t| {
             t.state = TaskState::Stopped;
             t.approval = None;
-            t.error = Some(if allowed || stopped { "已停止".into() } else { "用户拒绝了 Computer Use 授权".into() });
+            t.error = Some(why.into());
             t.ended_ms = Some(tasks::now_ms());
             t.seen = true;
             t.settled = true;
         }) {
+            // Leave a line in its conversation, or the history keeps an empty "进行中" entry.
+            append_turn(&app, &conv_id, &t, why.to_string());
             task_changed(&app, &t);
         }
         return;
@@ -313,37 +335,39 @@ fn finish_task(app: &AppHandle, task_id: &str, conv_id: &str, state: TaskState, 
     }) else {
         return;
     };
-    let should_settle = t.state == TaskState::Done || !t.steps.is_empty();
-    if should_settle {
-        {
-            let mut g = st.inner.lock().unwrap();
-            if let Some(conv) = g.history.iter_mut().find(|c| c.id == conv_id) {
-                let reply = if !t.answer.trim().is_empty() {
-                    t.answer.clone()
-                } else {
-                    t.error.clone().unwrap_or_else(|| "任务已结束".into())
-                };
-                conv.turns.push(Turn {
-                    question: t.question.clone(),
-                    answer: reply,
-                    model: t.model.clone(),
-                    context: None,
-                    steps: t.steps.clone(),
-                    screen: false,
-                    memory: Vec::new(),
-                });
-                conv.updated_at = session::now_secs();
-                session::save_history(&st.db, g.current.as_ref(), &g.history);
-            }
-        }
-        if let Some(t2) = st.tasks.update(task_id, |t| t.settled = true) {
-            task_changed(app, &t2);
-            fairy::task_ended(app, &t2);
-            return;
-        }
-    }
+    // Every outcome becomes a turn of its conversation (also a failure before any step,
+    // e.g. a missing permission: otherwise the history shows it as "进行中" forever).
+    let reply = if !t.answer.trim().is_empty() {
+        t.answer.clone()
+    } else {
+        t.error.clone().unwrap_or_else(|| "任务已结束".into())
+    };
+    append_turn(app, conv_id, &t, reply);
+    let t = st.tasks.update(task_id, |t| t.settled = true).unwrap_or(t);
     task_changed(app, &t);
     fairy::task_ended(app, &t);
+}
+
+/// Add the task's outcome as a turn of conversation `conv_id`, wherever it is now (in the
+/// history, or open in the panel).
+fn append_turn(app: &AppHandle, conv_id: &str, t: &Task, answer: String) {
+    let st = app.state::<App>();
+    let mut g = st.inner.lock().unwrap();
+    let inner = &mut *g;
+    let Some(conv) = inner.history.iter_mut().chain(inner.current.iter_mut()).find(|c| c.id == conv_id) else {
+        return;
+    };
+    conv.turns.push(Turn {
+        question: t.question.clone(),
+        answer,
+        model: t.model.clone(),
+        context: None,
+        steps: t.steps.clone(),
+        screen: false,
+        memory: Vec::new(),
+    });
+    conv.updated_at = session::now_secs();
+    session::save_history(&st.db, inner.current.as_ref(), &inner.history);
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -623,12 +647,9 @@ fn ui_fingerprint(obs: &Observation) -> u64 {
         e.value.hash(&mut h);
         e.frame.hash(&mut h);
     }
-    // The screenshot only counts when there is no element tree to go by (canvas apps):
-    // otherwise a blinking caret, a spinner or a video changes it on every look and the
-    // "nothing changes" check could never fire.
-    if !obs.elements.is_empty() {
-        return h.finish();
-    }
+    // The screenshot counts too: in a browser the tree often stops at the toolbar, and
+    // scrolling a page changes only the picture. (A blinking caret or a video then reads
+    // as progress; `MAX_STEPS` / `MAX_RUNTIME` bound that case.)
     if let Some(img) = &obs.image_data_url {
         img.len().hash(&mut h);
         let b = img.as_bytes();
@@ -1065,6 +1086,14 @@ fn format_observation(obs: &Observation) -> String {
         obs.window_title,
         obs.elements.len()
     );
+    if obs.image_data_url.is_none() {
+        let note = if cfg!(target_os = "macos") {
+            "（这次没有截到窗口画面：可能未授予「屏幕录制」权限，或窗口已最小化。只能依据控件列表操作；若因此无法完成，finish 时请告诉用户去 系统设置 → 隐私与安全性 → 屏幕录制 开启本应用。）\n"
+        } else {
+            "（这次没有截到窗口画面：窗口可能已最小化。只能依据控件列表操作，必要时先 window_control focus。）\n"
+        };
+        s.insert_str(0, note);
+    }
     for e in &obs.elements {
         let mut line = format!("#{} [{}]", e.id, e.role);
         if !e.label.is_empty() {

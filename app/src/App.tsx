@@ -34,7 +34,7 @@ type ConversationSummary = { id: string; title: string; app: string; turnCount: 
 /** A snapshot of the message a main-chat message is replying to. */
 type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
 /** In-chat consent prompt before running a Computer Use task. */
-type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | string };
+type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | "expired" | string };
 /** The main conversation with Fairy (fairy.rs). */
 type MainMsg = {
   id: string;
@@ -521,7 +521,7 @@ function MainChat({
                     <span className="cu-consent-app">{m.computerConsent.app}</span>
                     {m.computerConsent.decision ? (
                       <span className={`cu-consent-state ${m.computerConsent.decision}`}>
-                        {m.computerConsent.decision === "allowed" ? "已允许" : "已拒绝"}
+                        {m.computerConsent.decision === "allowed" ? "已允许" : m.computerConsent.decision === "expired" ? "已过期" : "已拒绝"}
                       </span>
                     ) : (
                       !view?.pending.includes(m.computerConsent.taskId) && <span className="cu-consent-state refused">已失效</span>
@@ -661,8 +661,9 @@ export default function App() {
   const [dock, setDock] = useState<"none" | "folding" | "docked" | "unfolding">("none");
   const [restored, setRestored] = useState(false);
   const [eyeSeq, setEyeSeq] = useState(0);
-  // The launcher eye's glitch-in has played: drop its clones (two extra animated SVGs).
-  const [summoned, setSummoned] = useState(false);
+  // Which launcher eye's glitch-in has finished playing (then its two extra animated
+  // clone SVGs are dropped). Keyed, so a fresh eye never renders one frame without it.
+  const [glitchPlayed, setGlitchPlayed] = useState("");
   const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
@@ -1022,13 +1023,12 @@ export default function App() {
     setInputH((prev) => (prev === next ? prev : next));
   }, [input, mode, openSeq]);
 
-  // Re-arm the glitch-in for every fresh launcher eye; clear it once it has played.
+  const glitchKey = `${eyeSeq}:${openSeq}`;
   useEffect(() => {
-    setSummoned(false);
     if (mode !== "compact" || quiet) return;
-    const t = window.setTimeout(() => setSummoned(true), 360);
+    const t = window.setTimeout(() => setGlitchPlayed(glitchKey), 360);
     return () => clearTimeout(t);
-  }, [mode, quiet, eyeSeq, openSeq]);
+  }, [mode, quiet, glitchKey]);
 
   // Grow/shrink the compact launcher window downward when the pill expands past 1 line.
   useEffect(() => {
@@ -1577,7 +1577,7 @@ export default function App() {
       : notices.some((n) => n.kind === "running")
         ? "thinking"
         : "idle";
-    const launcherGlitch: FairyGlitch = dock === "folding" || dock === "docked" ? "out" : !quiet && !summoned ? "in" : null;
+    const launcherGlitch: FairyGlitch = dock === "folding" || dock === "docked" ? "out" : !quiet && glitchPlayed !== glitchKey ? "in" : null;
     return (
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
