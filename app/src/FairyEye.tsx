@@ -7,6 +7,7 @@ import type React from "react";
 
 /** "alert": something needs the user (an approval): the eye glances out and glows amber. */
 export type FairyState = "idle" | "thinking" | "alert";
+export type FairyGlitch = "in" | "out" | null;
 
 // Geometry from mascot-geometry.js.
 const G = {
@@ -32,7 +33,7 @@ const LIDS_MS = 15000;
 const PULSE_MS = 1440; // 0.72 s, alternating
 const SCAN_MS = 2600;
 
-export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; size?: number }) {
+export function FairyEye({ state = "idle", size = 64, glitch = null }: { state?: FairyState; size?: number; glitch?: FairyGlitch }) {
   // Phase-lock the idle animations to the wall clock: every eye (the panel's, the
   // dock window's) is then in exactly the same pose at the same moment, so handing
   // the eye from one window to another shows no jump.
@@ -46,7 +47,7 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
       "--fairy-scan-phase": `${-(now % SCAN_MS)}ms`,
     } as React.CSSProperties;
   });
-  return (
+  const svg = (
     <svg className="fairy" data-state={state} viewBox="0 0 160 160" width={size} height={size} role="presentation" style={phase}>
       <defs>
         <linearGradient id="fairy-outer" x1=".2" y1="0" x2=".8" y2="1">
@@ -113,5 +114,16 @@ export function FairyEye({ state = "idle", size = 64 }: { state?: FairyState; si
         <rect x="12" y="10" width="136" height="146" fill="url(#fairy-lines)" />
       </g>
     </svg>
+  );
+  return (
+    <span className={`fairy-glitch${glitch ? ` g-${glitch}` : ""}`} style={{ width: size, height: size }}>
+      {glitch && (
+        <>
+          <span className="fairy-clone c1" aria-hidden>{svg}</span>
+          <span className="fairy-clone c2" aria-hidden>{svg}</span>
+        </>
+      )}
+      <span className="fairy-main">{svg}</span>
+    </span>
   );
 }

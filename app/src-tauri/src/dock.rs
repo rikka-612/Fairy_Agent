@@ -38,7 +38,7 @@ fn dock_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("dock")
 }
 
-/// Called by `hide`: park the panel as the Fairy eye at the screen edge in one fluid motion.
+/// Called by `hide`: glitch-out the panel in place, then glitch-in the Fairy eye at the screen edge.
 pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
     let state = app.state::<App>();
     let Some(dock) = dock_window(app) else { return false };
@@ -61,22 +61,39 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
         (g.mode, home, g.show_gen)
     };
     RECALLING.store(false, Ordering::SeqCst);
-    let start = eye_to_window(home, k);
     let end = edge_spot(&main, home, k);
-    let (ms, lift) = flight_params(start, end, k, true);
-    *LAUNCH.lock().unwrap() = Some(Launch { start, end, restore, mode, ms, lift, show_gen });
-    let _ = dock.set_position(PhysicalPosition::new(start.0, start.1));
-    let _ = dock.emit(
-        "dock:show",
-        serde_json::json!({ "agent": agent, "from": mode.name(), "ms": ms }),
-    );
+    *LAUNCH.lock().unwrap() = Some(Launch { end, show_gen });
+    // Let the panel glitch-out / fold first, then materialize the eye at the screen edge.
     let _ = main.emit("panel:dock", ());
-    set_dock_alpha(app, &dock, 0.0);
-    show_passive(app, &dock);
-    log!("dock: out from {home:?} (mode={}, agent={agent}, ms={ms}, lift={:.1})", mode.name(), lift / k);
-    // Wait for the dock's first painted frame (`dock_shown`); fallback after 350 ms.
+    log!("dock: glitch-teleport from {home:?} to {end:?} (mode={}, agent={agent})", mode.name());
+    let glitch_out_ms = match mode {
+        PanelMode::Compact => 225,
+        PanelMode::Card => 430,
+    };
     let app = app.clone();
     std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(glitch_out_ms));
+        let still_same = {
+            let st = app.state::<App>();
+            let g = st.inner.lock().unwrap();
+            g.show_gen == show_gen && g.docked
+        };
+        if !still_same {
+            return;
+        }
+        hide_window(&app, &panel(&app));
+        if restore && !cfg!(target_os = "macos") {
+            let prev = app.state::<App>().inner.lock().unwrap().prev_focus;
+            context::restore_focus(prev);
+        }
+        let _ = dock.set_position(PhysicalPosition::new(end.0, end.1));
+        set_dock_alpha(&app, &dock, 0.0);
+        let _ = dock.emit(
+            "dock:show",
+            serde_json::json!({ "agent": agent, "from": "glitch", "ms": 340 }),
+        );
+        show_passive(&app, &dock);
+        // Wait for the dock's first painted frame (`dock_shown`); fallback after 350 ms.
         std::thread::sleep(Duration::from_millis(350));
         launch(&app);
     });
@@ -87,20 +104,15 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
 #[tauri::command]
 pub fn dock_out(_app: AppHandle, _cx: f64, _cy: f64) {}
 
-/// The flight that waits for the dock's first painted frame.
+/// Pending glitch-in at the screen edge, waiting for the dock's first painted frame.
 struct Launch {
-    start: (i32, i32),
     end: (i32, i32),
-    restore: bool,
-    mode: PanelMode,
-    ms: u64,
-    lift: f64,
     show_gen: u64,
 }
 static LAUNCH: std::sync::Mutex<Option<Launch>> = std::sync::Mutex::new(None);
 
-/// The dock window has painted its first frame over the panel: overlap the panel's
-/// collapse/fade underneath with the dock's immediate glide to the screen edge.
+/// The dock window has painted its first frame at the screen edge: reveal it so its
+/// glitch-in entrance plays cleanly, then mark landed once the burst completes.
 #[tauri::command]
 pub fn dock_shown(app: AppHandle) {
     launch(&app);
@@ -109,63 +121,28 @@ pub fn dock_shown(app: AppHandle) {
 fn launch(app: &AppHandle) {
     let Some(dock) = dock_window(app) else { return };
     let Some(l) = LAUNCH.lock().unwrap().take() else {
-        // No flight (the eye came up on its own): just reveal the painted frame.
+        // Standalone eye wake-up: reveal painted frame.
         set_dock_alpha(app, &dock, 1.0);
         return;
     };
-    let main = panel(app);
-    // The dock has painted its fresh state (`dock_shown`): now it may be seen.
     set_dock_alpha(app, &dock, 1.0);
-
-    if l.mode == PanelMode::Compact {
-        // Hide the launcher's own eye right now so only the departing dock eye is visible
-        // while the pill & chip dissolve underneath.
-        let _ = main.emit("panel:dock_takeover", ());
-    }
-
-    // Hide the main panel window once its dissolve/collapse finishes underneath.
-    let hide_delay = match l.mode {
-        PanelMode::Compact => 165,
-        PanelMode::Card => 440, // after the card's 420 ms fold into the dot
-    };
-    {
-        let app = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(hide_delay));
-            let still_same = {
-                let st = app.state::<App>();
-                let g = st.inner.lock().unwrap();
-                g.show_gen == l.show_gen && g.docked
-            };
-            if still_same {
-                hide_window(&app, &panel(&app));
-                if l.restore && !cfg!(target_os = "macos") {
-                    let prev = app.state::<App>().inner.lock().unwrap().prev_focus;
-                    context::restore_focus(prev);
-                }
-            }
-        });
-    }
-
-    // Compact glides at once; from the card the eye first has to form at the dot (the
-    // fold ends ~420 ms in), then it leaves for the edge.
-    let start_delay = match l.mode {
-        PanelMode::Compact => 0,
-        PanelMode::Card => 400,
-    };
+    *LAST_SPOT.lock().unwrap() = Some(l.end);
+    let app = app.clone();
     std::thread::spawn(move || {
-        if start_delay > 0 {
-            std::thread::sleep(Duration::from_millis(start_delay));
+        std::thread::sleep(Duration::from_millis(340));
+        let still_same = {
+            let st = app.state::<App>();
+            let g = st.inner.lock().unwrap();
+            g.show_gen == l.show_gen && g.docked
+        };
+        if still_same {
+            let _ = dock.emit("dock:landed", ());
         }
-        fly(&dock, l.start, l.end, l.ms, l.lift, true);
-        *LAST_SPOT.lock().unwrap() = Some(l.end);
-        let _ = dock.emit("dock:landed", ());
     });
 }
 
-/// The dock asks to bring the panel back (clicked, or the hotkey via `dock:recall`):
-/// glide back to `dock_home` (scaling 48→64 px in flight for Compact), then show `main`
-/// and hand directly into its unfold with zero dead pause.
+/// The dock asks to bring the panel back: glitch-out at the screen edge, then reveal
+/// `main` and play its glitch-in / unfold.
 #[tauri::command]
 pub fn dock_recall(app: AppHandle) {
     let state = app.state::<App>();
@@ -177,22 +154,19 @@ pub fn dock_recall(app: AppHandle) {
         }
         (g.dock_home, g.mode)
     };
-    // The eye came up on its own: there is no panel to fly back into; open one.
-    let Some(home) = home else {
+    // The eye came up on its own: there is no panel to recall; open one.
+    if home.is_none() {
         presence::presence_open(app.clone(), None);
         return;
-    };
+    }
     if RECALLING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let k = dock.scale_factor().unwrap_or(1.0);
-    let from = dock.outer_position().map(|p| (p.x, p.y)).unwrap_or(eye_to_window(home, k));
-    let to = eye_to_window(home, k);
-    let (ms, lift) = flight_params(from, to, k, false);
-    let _ = dock.emit("dock:flyback", serde_json::json!({ "to": mode.name(), "ms": ms }));
-    log!("dock: recall (mode={}, ms={ms}, lift={:.1})", mode.name(), lift / k);
+    let _ = dock.emit("dock:flyback", serde_json::json!({ "to": mode.name(), "ms": 220 }));
+    log!("dock: glitch-recall (mode={})", mode.name());
     std::thread::spawn(move || {
-        fly(&dock, from, to, ms, lift, false);
+        std::thread::sleep(Duration::from_millis(225));
+        hide_window(&app, &dock);
         let prev = if cfg!(target_os = "macos") {
             context::PrevFocus(0)
         } else {
@@ -422,49 +396,7 @@ fn edge_spot(main: &WebviewWindow, home: (i32, i32), k: f64) -> (i32, i32) {
     (x, y)
 }
 
-/// Distance-adaptive flight duration (ms) and gentle arc lift (physical px).
-/// When the panel is already near the screen edge, drop the vertical arc to 0 and
-/// shorten the glide so the eye settles smoothly without hopping upward.
-fn flight_params(from: (i32, i32), to: (i32, i32), k: f64, outbound: bool) -> (u64, f64) {
-    let dx = (to.0 - from.0) as f64 / k;
-    let dy = (to.1 - from.1) as f64 / k;
-    let dist = dx.hypot(dy);
-    if dist < 4.0 {
-        return (0, 0.0);
-    }
-    let max_ms = if outbound { 360.0 } else { 300.0 };
-    let ms = (110.0 + dist.sqrt() * 11.5).clamp(110.0, max_ms).round() as u64;
-    let max_lift = if outbound { 20.0 } else { 16.0 };
-    let lift_pt = ((dist - 28.0).max(0.0) * 0.06).min(max_lift);
-    (ms, lift_pt * k)
-}
-
-/// Move `win` from `from` to `to` (physical px) along a gentle arc using a tail-free
-/// Apple deceleration curve; on inbound recall, snaps cleanly once within 0.6 px so
-/// there is no sluggish pause before the panel unfolds.
-fn fly(win: &WebviewWindow, from: (i32, i32), to: (i32, i32), ms: u64, lift: f64, outbound: bool) {
-    if ms == 0 {
-        move_window(win, to.0, to.1);
-        return;
-    }
-    let started = std::time::Instant::now();
-    loop {
-        let t = (started.elapsed().as_secs_f64() * 1000.0 / ms as f64).min(1.0);
-        let e = if outbound { ease_out_fluid(t) } else { ease_in_out_fluid(t) };
-        let x = from.0 as f64 + (to.0 - from.0) as f64 * e;
-        let y = from.1 as f64 + (to.1 - from.1) as f64 * e - lift * 4.0 * e * (1.0 - e);
-        let rem = (to.0 as f64 - x).hypot(to.1 as f64 - y);
-        if t >= 1.0 || (!outbound && t > 0.72 && rem < 0.8) {
-            move_window(win, to.0, to.1);
-            break;
-        }
-        move_window(win, x.round() as i32, y.round() as i32);
-        std::thread::sleep(Duration::from_millis(6));
-    }
-}
-
-/// Move without waiting for the main thread to finish the previous move (a blocking
-/// round trip per step capped the flight at ~30 updates a second on macOS).
+/// Move without waiting for the main thread to finish the previous move.
 fn move_window(win: &WebviewWindow, x: i32, y: i32) {
     #[cfg(target_os = "macos")]
     {
@@ -475,25 +407,4 @@ fn move_window(win: &WebviewWindow, x: i32, y: i32) {
     {
         let _ = win.set_position(PhysicalPosition::new(x, y));
     }
-}
-
-/// Solve cubic-bezier(x1, y1, x2, y2) at progress `x`.
-fn cubic_bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
-    let bez = |t: f64, a: f64, b: f64| 3.0 * a * t * (1.0 - t).powi(2) + 3.0 * b * t * t * (1.0 - t) + t.powi(3);
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..24 {
-        let mid = (lo + hi) / 2.0;
-        if bez(mid, x1, x2) < x { lo = mid } else { hi = mid }
-    }
-    bez((lo + hi) / 2.0, y1, y2)
-}
-
-/// Smooth Apple quintic-like ease-out (crisp departure, soft landing, no sluggish tail).
-fn ease_out_fluid(t: f64) -> f64 {
-    cubic_bezier(t, 0.22, 1.0, 0.36, 1.0)
-}
-
-/// Inbound recall curve: carries momentum cleanly into the panel's unfold.
-fn ease_in_out_fluid(t: f64) -> f64 {
-    cubic_bezier(t, 0.26, 0.86, 0.36, 1.0)
 }

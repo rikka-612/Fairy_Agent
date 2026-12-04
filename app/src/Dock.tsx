@@ -1,23 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { FairyEye, type FairyState } from "./FairyEye";
+import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import type { Notice, PresenceState } from "./tasks";
 import "./App.css";
 
-type DockShowPayload = { agent?: boolean; from?: "card" | "compact" | "standalone"; ms?: number } | null;
+type DockShowPayload = { agent?: boolean; from?: "card" | "compact" | "standalone" | "glitch"; ms?: number } | null;
 type DockFlybackPayload = { to?: "card" | "compact"; ms?: number } | null;
 
 // Geometry mirrors dock.rs: a 360×112 window, the eye centred 32px from its right edge.
 const DOCK_W = 360;
 const EYE = { cx: DOCK_W - 32, cy: 56, size: 48 };
-/** Launcher eye (64 px) relative to dock eye (48 px). */
-const LAUNCHER_SCALE = 64 / EYE.size;
 /** How long an eye with nothing to say lingers before fading away. */
 const IDLE_TTL_MS = 5000;
 const FADE_MS = 360;
 const DRAG_THRESHOLD_PX = 5;
-const FLUID_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
 
 const KIND_LABEL: Record<Notice["kind"], string> = { approval: "要你确认", done: "做完了", failed: "没做成", running: "在做", fairy: "Fairy" };
 
@@ -47,6 +44,7 @@ export default function Dock() {
   // Bumped on every show: a fresh eye re-locks its animation phase to the clock
   // (a hidden window's animations may have paused).
   const [shown, setShown] = useState(0);
+  const [eyeGlitch, setEyeGlitch] = useState<FairyGlitch>(null);
 
   const top = pres.notices[0];
   const showBubble = pres.stay && !!top && landed && !leaving && !fading;
@@ -72,75 +70,33 @@ export default function Dock() {
         setLeaving(false);
         setFading(false);
         setDragging(false);
+        setEyeGlitch("in");
 
-        const from = payload?.from ?? "card";
+        const from = payload?.from ?? "glitch";
         standalone.current = from === "standalone";
-        const flightMs = payload?.ms ?? 260;
-        const el = eyeRef.current;
-        if (el) {
-          if (from === "standalone") {
-            // Nothing to fly from: the eye wakes up where it is.
-            const a = el.animate(
-              [{ transform: "scale(0.5)", opacity: 0 }, { transform: "none", opacity: 1 }],
-              { duration: 420, easing: "cubic-bezier(.34,1.4,.64,1)", fill: "both" },
-            );
-            a.pause();
-            eyeAnimRef.current = a;
-          } else if (from === "compact") {
-            // Start at exact 64 px launcher size and shrink to 48 px in flight.
-            const a = el.animate(
-              [{ transform: `scale(${LAUNCHER_SCALE})`, opacity: 1 }, { transform: "none", opacity: 1 }],
-              { duration: Math.max(220, flightMs), easing: FLUID_OUT, fill: "both" },
-            );
-            a.pause();
-            eyeAnimRef.current = a;
-          } else {
-            // Bloom smoothly out of the card's 10 px status dot as the card collapses behind it.
-            // Starts about halfway through the card's 420 ms fold and completes as the
-            // card arrives at the dot.
-            const a = el.animate(
-              [{ transform: "scale(0.22)", opacity: 0 }, { transform: "none", opacity: 1 }],
-              { duration: 260, delay: 170, easing: FLUID_OUT, fill: "both" },
-            );
-            a.pause();
-            eyeAnimRef.current = a;
-          }
-        }
-        // Tell Rust once this window has painted its first frame, then play the eye morph
-        // in lockstep with the window glide.
+        // Tell Rust once this window has painted its first frame so it reveals the glitch-in.
         requestAnimationFrame(() =>
           requestAnimationFrame(() => {
-            eyeAnimRef.current?.play();
             invoke("dock_shown");
             if (from === "standalone") {
-              eyeAnimRef.current?.finished
-                .then(() => {
-                  // Let go of the (filled) wake-up animation, or it would hold the eye
-                  // visible over the CSS fade later.
-                  eyeAnimRef.current?.cancel();
-                  eyeAnimRef.current = null;
-                  setLanded(true);
-                })
-                .catch(() => {});
+              window.setTimeout(() => {
+                setEyeGlitch(null);
+                setLanded(true);
+              }, 340);
             }
           }),
         );
       }),
-      listen<DockFlybackPayload>("dock:flyback", ({ payload }) => {
-        if (payload?.to === "compact" && eyeRef.current) {
-          eyeAnimRef.current?.cancel();
-          // Finish scaling to exact 64 px slightly before fly() snaps at arrival (t >= 0.72),
-          // so there is zero size pop at handover.
-          const dur = Math.max(120, Math.round((payload.ms ?? 200) * 0.78));
-          eyeAnimRef.current = eyeRef.current.animate(
-            [{ transform: "none" }, { transform: `scale(${LAUNCHER_SCALE})` }],
-            { duration: dur, easing: FLUID_OUT, fill: "forwards" },
-          );
-        }
+      listen<DockFlybackPayload>("dock:flyback", () => {
+        eyeAnimRef.current?.cancel();
+        eyeAnimRef.current = null;
+        setLeaving(true);
+        setEyeGlitch("out");
       }),
       listen("dock:landed", () => {
         eyeAnimRef.current?.cancel();
         eyeAnimRef.current = null;
+        setEyeGlitch(null);
         setLanded(true);
       }),
       listen("dock:recall", () => recall()),
@@ -337,7 +293,7 @@ export default function Dock() {
         onPointerCancel={onEyePointerUp}
         title="点击打开 · 拖动以移动"
       >
-        <FairyEye key={shown} size={EYE.size} state={eyeState} />
+        <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}
       </div>
     </div>

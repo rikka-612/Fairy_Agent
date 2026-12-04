@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
 import { md } from "./markdown";
-import { FairyEye } from "./FairyEye";
+import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
@@ -142,7 +142,7 @@ const blur = (regions: Region[], fadeMs: number) => invoke("set_vibrancy", { reg
 
 /** Keyframes for the eye's flight from its launcher spot (card coordinates) to the
  *  corner dot along a quadratic Bézier lifted above both ends; reversed to fly back. */
-function eyeArc(dx: number): Keyframe[] {
+function eyeArc(dx: number, fadeEnd = false): Keyframe[] {
   const x0 = EYE.x + dx + EYE.size / 2, y0 = EYE.y + EYE.size / 2;
   const x2 = DOT.cx, y2 = DOT.cy;
   const x1 = (x0 + x2) / 2, y1 = Math.min(y0, y2) - 70;
@@ -152,7 +152,11 @@ function eyeArc(dx: number): Keyframe[] {
     const x = (1 - p) ** 2 * x0 + 2 * (1 - p) * p * x1 + p ** 2 * x2;
     const y = (1 - p) ** 2 * y0 + 2 * (1 - p) * p * y1 + p ** 2 * y2;
     const s = 1 + (endScale - 1) * p ** 1.4;
-    return { transform: `translate(${x - x0}px, ${y - y0}px) scale(${s})`, offset: p };
+    const kf: Keyframe = { transform: `translate(${x - x0}px, ${y - y0}px) scale(${s})`, offset: p };
+    if (fadeEnd) {
+      kf.opacity = p < 0.72 ? 1 : Math.max(0, 1 - (p - 0.72) / 0.28);
+    }
+    return kf;
   });
 }
 
@@ -487,7 +491,15 @@ function MainChat({
         ) : (
           <div className={`main-row fairy ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
             <div className="main-eye">
-              <FairyEye size={24} />
+              <FairyEye
+                size={24}
+                state={
+                  (m.computerConsent && !m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId)) ||
+                  (m.approvalTask && view?.pending.includes(m.approvalTask))
+                    ? "alert"
+                    : "idle"
+                }
+              />
             </div>
             <div className="main-say">
               {m.text && <Markdown text={m.text} />}
@@ -832,7 +844,7 @@ export default function App() {
     if (inner) anims.push(inner);
     const flyer = flyerRef.current;
     if (flyer) {
-      const a = flyer.animate(eyeArc(dx), { duration: 680, easing: SPRING, fill: "forwards" });
+      const a = flyer.animate(eyeArc(dx, true), { duration: 680, easing: SPRING, fill: "forwards" });
       a.onfinish = () => setFlying(false);
       anims.push(a);
     }
@@ -955,32 +967,22 @@ export default function App() {
       const card = cardRef.current;
       if (card)
         anims.push(
-          // A disc of card under the eye (with the status dot on it) that grows into
-          // the card once the eye has nearly landed on the dot.
-          // (opacity is set explicitly: the finished fold still holds the card at 0)
-          card.animate([{ clipPath: DOCK_CLIP, opacity: 1 }, { clipPath: FULL_CLIP, opacity: 1 }], {
-            duration: 460,
-            delay: 220,
-            easing: "cubic-bezier(0.3, 0, 0.15, 1)",
-            fill: "both",
-          }),
-        );
-      const inner = cardInnerRef.current;
-      if (inner) anims.push(inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240, delay: 400, easing: SPRING, fill: "both" }));
-      const eye = dockEyeRef.current;
-      // The eye visibly shrinks onto the status dot (an even curve: the spring made it
-      // jump to dot size in one frame), staying solid until it is nearly there.
-      if (eye)
-        anims.push(
-          eye.animate(
+          // Unfold smoothly from the dot spot with an instant soft fade-in (no sudden pop).
+          card.animate(
             [
-              { transform: "none", opacity: 1 },
-              { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 1, offset: 0.85 },
-              { transform: `scale(${DOT.size / DOCK_EYE})`, opacity: 0 },
+              { clipPath: DOCK_CLIP, opacity: 0 },
+              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.14 },
+              { clipPath: FULL_CLIP, opacity: 1 },
             ],
-            { duration: 340, easing: "cubic-bezier(0.45, 0, 0.2, 1)", fill: "forwards" },
+            {
+              duration: 380,
+              easing: "cubic-bezier(0.3, 0, 0.15, 1)",
+              fill: "both",
+            },
           ),
         );
+      const inner = cardInnerRef.current;
+      if (inner) anims.push(inner.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, delay: 160, easing: SPRING, fill: "both" }));
     }
     anims.forEach((a) => a.pause());
     let raf2 = 0;
@@ -1567,6 +1569,12 @@ export default function App() {
   );
 
   if (mode === "compact") {
+    const launcherState: FairyState = notices.some((n) => n.kind === "approval")
+      ? "alert"
+      : notices.some((n) => n.kind === "running")
+        ? "thinking"
+        : "idle";
+    const launcherGlitch: FairyGlitch = dock === "folding" || dock === "docked" ? "out" : !quiet ? "in" : null;
     return (
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
@@ -1574,7 +1582,7 @@ export default function App() {
         style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
         <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, opacity: eyeTaken ? 0 : undefined }} onMouseDown={startDrag} title="拖动以移动">
-          <FairyEye key={eyeSeq} size={EYE.size} />
+          <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />
         </div>
         {notices.length > 0 && (
           <div className="eye-bubble" ref={bubbleRef} style={{ left: EYE.x + EYE.size + 10, top: 18, maxWidth: PILL.x + PILL.w - (EYE.x + EYE.size + 10) }}>
@@ -1628,7 +1636,7 @@ export default function App() {
                     <div className="history-main">
                       <div className="history-title">{h.title}</div>
                       <div className="history-meta">
-                        {h.byFairy ? <span className="history-badge fairy">Fairy 派的</span> : h.isAgent && <span className="history-badge">agent</span>}
+                        {h.byFairy ? <span className="history-badge fairy">Fairy</span> : h.isAgent && <span className="history-badge">agent</span>}
                         {h.app && !h.byFairy && <span>{h.app}</span>}
                         <span>{h.turnCount > 0 ? `${h.turnCount} 轮` : "进行中"}</span>
                         <span className="history-time">{relTime(h.updatedAt)}</span>
@@ -1811,14 +1819,14 @@ export default function App() {
             </div>
           </div>
         )}
-        {!flying && !collapsing && (dock === "none" || dock === "unfolding") && <div className={`dot ${agentBusy ? "thinking" : status}`} style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }} title={metrics} />}
+        {!collapsing && dock !== "docked" && (
+          <div
+            className={`dot ${agentBusy ? "thinking" : status} ${flying ? "arriving" : ""}`}
+            style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }}
+            title={metrics}
+          />
+        )}
       </div>
-      {dock === "unfolding" && (
-        <div className="dock-eye-fold" ref={dockEyeRef} style={{ left: DOT.cx - DOCK_EYE / 2, top: DOT.cy - DOCK_EYE / 2 }}>
-          {/* Re-created when the panel comes back, to re-lock the eye's animation phase. */}
-          <FairyEye key="back" size={DOCK_EYE} state="idle" />
-        </div>
-      )}
       {(flying || collapsing) && (
         <div className="flyer" ref={flyerRef} style={{ left: EYE.x + dx, top: EYE.y }}>
           <FairyEye size={EYE.size} state={status === "thinking" ? "thinking" : "idle"} />
