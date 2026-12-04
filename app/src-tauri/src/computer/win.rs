@@ -6,8 +6,8 @@ use super::{screen_rect_to_norm, Observation, RunningApp, TargetHandle, UiElemen
 use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use windows::core::{Interface, BSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::core::{Interface, BOOL, BSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
@@ -237,7 +237,8 @@ pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
 pub(crate) fn open_url(url: &str, app_name: Option<&str>) -> Result<String, String> {
     let mut cmd = Command::new("cmd");
     if let Some(browser) = app_name {
-        let exe = match browser.trim().to_lowercase().as_str() {
+        let lower = browser.trim().to_lowercase();
+        let exe = match lower.as_str() {
             "google chrome" | "chrome" => "chrome",
             "microsoft edge" | "edge" => "msedge",
             "firefox" => "firefox",
@@ -283,7 +284,7 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
     let image_data_url = crate::context::screen::capture(crate::context::PrevFocus(w.hwnd)).map(|s| s.data_url());
 
     Ok(Observation {
-        handle: TargetHandle(w.hwnd),
+        handle: TargetHandle(w.hwnd as i64),
         app_name: if w.exe.is_empty() { w.title.clone() } else { w.exe },
         window_title: w.title,
         win_rect,
