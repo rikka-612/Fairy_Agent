@@ -157,6 +157,8 @@ pub struct Fairy {
     llm: Llm,
     /// The next user message was dictated (set by `main_ask`, taken by `push_user`).
     pub next_voice: std::sync::atomic::AtomicBool,
+    /// Pasted image data URLs for the next user message (set by `main_ask`, taken by `turn`).
+    pub next_images: Mutex<Vec<String>>,
 }
 
 /// What starts a Fairy turn.
@@ -354,7 +356,7 @@ impl Fairy {
             let _ = std::fs::write(&soul_path, DEFAULT_SOUL);
         }
         let data = Data { messages, summary: meta.summary, summarized: meta.summarized, unread: meta.unread };
-        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), held: Mutex::new(None), llm: Llm::new(cfg), next_voice: Default::default() }
+        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), held: Mutex::new(None), llm: Llm::new(cfg), next_voice: Default::default(), next_images: Default::default() }
     }
 
     /// Save the summary and unread count (not the messages).
@@ -830,6 +832,11 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     let _ = app.emit("main:changed", ());
     let channel = channel.unwrap_or_else(|| Channel::new(|_| Ok(())));
     let screen = st.inner.lock().unwrap().screen.clone().filter(|_| input.is_user());
+    let pasted_images: Vec<String> = if input.is_user() {
+        std::mem::take(&mut *st.fairy.next_images.lock().unwrap())
+    } else {
+        Vec::new()
+    };
     // Facts that may bear on what the user said go with it (not with background notices).
     let related = match input.user_text() {
         Some(text) => {
@@ -880,6 +887,9 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         if let (false, Some(last)) = (related.is_empty(), msgs.last_mut()) {
             let text = last["content"].as_str().unwrap_or_default().to_string();
             last["content"] = json!(format!("{text}\n\n{related}"));
+        }
+        for url in &pasted_images {
+            session::attach_image(&mut msgs, url);
         }
         if let (true, Some(s)) = (attach, &screen) {
             session::attach_image(&mut msgs, &s.data_url());

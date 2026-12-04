@@ -285,15 +285,12 @@ fn place_inner(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32), compa
             dx = SPARE_W;
         }
         // A card wider than the default grows to the left (its right edge is where the
-        // default card's would be): as a card, the window starts that much further left
-        // and the launcher's spot is that much further in. Never past the monitor's left
-        // edge. The launcher window itself keeps its own width (no wide invisible strip
-        // catching clicks beside it); the frontend hides the one-frame hop between them.
+        // default card's would be): both Card and Compact keep the same window left edge
+        // (`ax - dx`) so switching between them NEVER shifts the window origin (no 1-frame
+        // sideways jump and no visibility-hide flash).
         let room = ((ax - p.x) as f64 / k - dx).max(0.0);
         cw = cw.clamp(CARD_DEFAULT.0, CARD_DEFAULT.0 + room);
-        if mode == PanelMode::Card {
-            dx += cw - CARD_DEFAULT.0;
-        }
+        dx += cw - CARD_DEFAULT.0;
     }
     let (w, h) = match mode {
         PanelMode::Compact => (lw + dx, compact_h.clamp(lh, ch)),
@@ -909,12 +906,30 @@ fn reminder_answer(app: AppHandle, state: State<App>, msg_id: String, minutes: i
 
 /// Say something to Fairy; the reply streams to `on_event`.
 #[tauri::command]
-async fn main_ask(app: AppHandle, text: String, reply_to: Option<String>, voice: Option<bool>, on_event: Channel<StreamEvent>) -> Result<(), String> {
-    let text = text.trim().to_string();
+async fn main_ask(
+    app: AppHandle,
+    text: String,
+    reply_to: Option<String>,
+    voice: Option<bool>,
+    images: Option<Vec<String>>,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let imgs: Vec<String> = images
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.starts_with("data:image/"))
+        .take(4)
+        .collect();
+    let mut text = text.trim().to_string();
+    if text.is_empty() && !imgs.is_empty() {
+        text = if imgs.len() > 1 { "看看这些图".into() } else { "看看这张图".into() };
+    }
     if !text.is_empty() {
+        let st = app.state::<App>();
         if voice.unwrap_or(false) {
-            app.state::<App>().fairy.next_voice.store(true, std::sync::atomic::Ordering::SeqCst);
+            st.fairy.next_voice.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        *st.fairy.next_images.lock().unwrap() = imgs;
         let input = match reply_to.filter(|id| !id.trim().is_empty()) {
             Some(id) => fairy::Input::UserReply { text, reply_to: id },
             None => fairy::Input::User(text),
@@ -1441,8 +1456,15 @@ async fn ask(
     include_context: bool,
     attach_screen: bool,
     voice: Option<bool>,
+    images: Option<Vec<String>>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
+    let pasted_images: Vec<String> = images
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.starts_with("data:image/"))
+        .take(4)
+        .collect();
     let (model, effort) = if deep {
         (state.cfg.deep_model.clone(), state.cfg.deep_effort.clone())
     } else {
@@ -1513,6 +1535,9 @@ async fn ask(
         }
         let outcome = loop {
             let mut msgs = messages.clone();
+            for url in &pasted_images {
+                session::attach_image(&mut msgs, url);
+            }
             if let (true, Some(s)) = (attach, &screen) {
                 session::attach_image(&mut msgs, &s.data_url());
             }
@@ -1566,7 +1591,7 @@ async fn ask(
                     let mut g = state.inner.lock().unwrap();
                     let snap_key = g.snapshot.app_key().to_string();
                     let conv = g.current.get_or_insert_with(|| Conversation::new(&snap_key));
-                    conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach, memory: ops });
+                    conv.push(Turn { question, answer, model, context, steps: Vec::new(), screen: attach || !pasted_images.is_empty(), memory: ops });
                     state.timeline.touch_topic(conv);
                     session::save_history(&state.db, g.current.as_ref(), &g.history);
                     drop(g);
@@ -1625,7 +1650,9 @@ async fn ask(
         workspace,
         task_id: t.id.clone(),
     });
-    let image = screen.filter(|_| attach);
+    let image = screen
+        .filter(|_| attach)
+        .or_else(|| pasted_images.first().and_then(|u| context::screen::Screenshot::from_data_url(u)));
     tauri::async_runtime::spawn(run_task(app.clone(), t.id, session, text, image, question, context, ops));
     Ok(())
 }

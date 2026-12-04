@@ -686,13 +686,8 @@ export default function App() {
   const [glitchPlayed, setGlitchPlayed] = useState("");
   const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
-  // A widened card's window starts further left than the launcher's (lib.rs `place`): for
-  // the frame between the window moving and the content re-rendering, the launcher is
-  // hidden rather than drawn shifted.
-  const [hop, setHop] = useState(false);
-  const wideCard = () => (state?.card?.[0] ?? 560) > 560;
-  const painted = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
+  const [pastedImages, setPastedImages] = useState<string[]>([]);
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
   const eyeSlotRef = useRef<HTMLDivElement>(null);
@@ -918,18 +913,13 @@ export default function App() {
       setStatus("idle");
       setMetrics("");
       setInput("");
+      setPastedImages([]);
       setQuiet(true);
       setShift(true); // blur stays off until the window has shrunk
       setMode("compact");
       setCollapsing(false);
-      const wide = wideCard();
-      if (wide) {
-        setHop(true);
-        await painted();
-      }
       await resizeFor("compact");
       setShift(false);
-      if (wide) await painted().then(() => setHop(false));
       requestAnimationFrame(() => inputRef.current?.focus());
     }).catch(() => {});
     return () => {
@@ -1050,7 +1040,8 @@ export default function App() {
     };
   }, [dock, mode]);
 
-  const pillH = PILL.h + Math.max(0, inputH - INPUT_LINE_H);
+  const pasteH = pastedImages.length > 0 ? 52 : 0;
+  const pillH = PILL.h + Math.max(0, inputH - INPUT_LINE_H) + pasteH;
 
   // Auto-grow the textarea as text wraps past one line (up to INPUT_MAX_H).
   useLayoutEffect(() => {
@@ -1076,13 +1067,13 @@ export default function App() {
       compactHRef.current = 204;
       return;
     }
-    const target = 204 + Math.max(0, inputH - INPUT_LINE_H);
+    const target = 204 + Math.max(0, inputH - INPUT_LINE_H) + pasteH;
     if (target === compactHRef.current) return;
     compactHRef.current = target;
     invoke<number>("set_compact_height", { height: target })
       .then((d) => setState((s) => (s ? { ...s, dx: d } : s)))
       .catch(() => {});
-  }, [inputH, mode, historyOpen, historyClosing, leaving, collapsing, shift, dock]);
+  }, [inputH, pasteH, mode, historyOpen, historyClosing, leaving, collapsing, shift, dock]);
 
   // Keep the native blur in sync with the visible surfaces.
   useEffect(() => {
@@ -1132,28 +1123,78 @@ export default function App() {
     setCardIntro(false);
     expandPending.current = true;
     setFlying(true);
-    const wide = wideCard();
     (async () => {
-      if (wide) {
-        setHop(true);
-        await painted();
-      }
       await resizeFor("card");
       setMode("card");
-      if (wide) requestAnimationFrame(() => setHop(false));
     })();
   };
 
+  const compressPastedImage = (blob: Blob): Promise<string | null> =>
+    new Promise((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const MAX_EDGE = 1568;
+        const scale = Math.min(1, MAX_EDGE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(null);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    });
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const blobs: Blob[] = [];
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) blobs.push(f);
+      }
+    }
+    if (blobs.length === 0) {
+      for (const f of Array.from(dt.files)) {
+        if (f.type.startsWith("image/")) blobs.push(f);
+      }
+    }
+    if (blobs.length === 0) return;
+    e.preventDefault();
+    Promise.all(blobs.slice(0, 4).map(compressPastedImage)).then((urls) => {
+      const valid = urls.filter((u): u is string => !!u);
+      if (valid.length > 0) {
+        setPastedImages((prev) => [...prev, ...valid].slice(0, 4));
+      }
+    });
+  };
+
   const send = async (deep: boolean) => {
-    // With selected text attached, an empty input is a valid question about the selection.
-    const question = input.trim() || (canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
+    // With selected text or pasted images attached, an empty input is still valid.
+    const imgs = pastedImages;
+    const question =
+      input.trim() ||
+      (imgs.length > 0 ? (imgs.length > 1 ? "看看这些图" : "看看这张图") : canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
     if (!question || busy) return;
     const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
     setInput("");
+    setPastedImages([]);
     setMetrics("");
     setStatus("thinking");
-    const pinnedScreen = attachScreen && !!state?.screenThumb;
+    const pinnedScreen = (attachScreen && !!state?.screenThumb) || imgs.length > 0;
     setLive({ question, answer: "", reasoning: "", steps: [], looked: pinnedScreen, memory: [] });
     if (mode === "compact") expandToCard();
 
@@ -1198,7 +1239,7 @@ export default function App() {
       if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
-      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, onEvent: channel });
+      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, onEvent: channel });
     } catch (e) {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
@@ -1403,12 +1444,14 @@ export default function App() {
 
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
-    const text = input.trim();
+    const imgs = pastedImages;
+    const text = input.trim() || (imgs.length > 0 ? (imgs.length > 1 ? "看看这些图" : "看看这张图") : "");
     if (!text || mainLive !== null) return;
-    const dictated = dictatedRef.current;
+    const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
     const target = replyTo;
     setInput("");
+    setPastedImages([]);
     setReplyTo(null);
     setReplyFlying(false);
     replyOriginRef.current = null;
@@ -1435,7 +1478,7 @@ export default function App() {
       }, 16);
     };
     try {
-      await invoke("main_ask", { text, replyTo: target?.id ?? null, voice: dictated, onEvent: channel });
+      await invoke("main_ask", { text, replyTo: target?.id ?? null, voice: dictated, images: imgs, onEvent: channel });
     } catch (e) {
       invoke("frontend_log", { msg: `main_ask failed: ${e}` });
     }
@@ -1616,76 +1659,96 @@ export default function App() {
   };
 
   const composer = (
-    <div className={`composer in-${mode}`}>
-      <div className="input-wrap">
-        {ghost && (
-          <div className="ghost" aria-hidden>
-            <span className="ghost-typed">{input}</span>
-            {ghost.slice(input.length)}
-          </div>
-        )}
-        <textarea
-          ref={inputRef}
-          rows={1}
-          value={input}
-          placeholder={
-            voice.phase === "recording"
-              ? "正在听… 松开空格结束（Esc 取消）"
-              : voice.phase === "transcribing"
-                ? "正在转成文字…"
-                : ghost
-              ? ""
-              : isMain
-              ? "跟 Fairy 说…"
-              : mode === "card"
-              ? "继续追问…"
-              : canAskSelection
-                ? "问点什么… 回车直接解释选中内容"
-                : state?.canResume
-                  ? "问点什么… ↑ 上次 · ← 历史 · ↓ Fairy"
-                  : "问点什么…"
-          }
-          onChange={(e) => {
-            setInput(e.target.value);
-            if (e.target.value && historyOpen) closeHistory();
-          }}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-            compositionEndAtRef.current = performance.now();
-          }}
-          onKeyDown={onKeyDown}
-          onKeyUp={voice.onKeyUp}
-          spellCheck={false}
-        />
-      </div>
-      <MicButton v={voice} />
-      {isMain ? (
-        <button className={`send ${input.trim() ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
-          <svg viewBox="0 0 16 16" width="14" height="14">
-            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-      ) : busy ? (
-        <button
-          className="send stop"
-          onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
-          aria-label="停止"
-          title={agentBusy ? "停止 agent" : "停止（esc）"}
-        >
-          <svg viewBox="0 0 16 16" width="12" height="12">
-            <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
-          </svg>
-        </button>
-      ) : (
-        <button className={`send ${input.trim() || canAskSelection ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
-          <svg viewBox="0 0 16 16" width="14" height="14">
-            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+    <div className={`composer in-${mode} ${pastedImages.length > 0 ? "has-paste" : ""}`}>
+      {pastedImages.length > 0 && (
+        <div className="paste-strip">
+          {pastedImages.map((src, idx) => (
+            <div className="paste-thumb" key={idx}>
+              <img src={src} alt="" />
+              <button
+                type="button"
+                className="paste-del"
+                aria-label="移除图片"
+                onClick={() => setPastedImages((prev) => prev.filter((_, i) => i !== idx))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
       )}
+      <div className="composer-row">
+        <div className="input-wrap">
+          {ghost && (
+            <div className="ghost" aria-hidden>
+              <span className="ghost-typed">{input}</span>
+              {ghost.slice(input.length)}
+            </div>
+          )}
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={input}
+            placeholder={
+              voice.phase === "recording"
+                ? "正在听… 松开空格结束（Esc 取消）"
+                : voice.phase === "transcribing"
+                  ? "正在转成文字…"
+                  : ghost
+                ? ""
+                : isMain
+                ? "跟 Fairy 说…"
+                : mode === "card"
+                ? "继续追问…"
+                : canAskSelection
+                  ? "问点什么… 回车直接解释选中内容"
+                  : state?.canResume
+                    ? "问点什么… ↑ 上次 · ← 历史 · ↓ Fairy"
+                    : "问点什么…"
+            }
+            onChange={(e) => {
+              setInput(e.target.value);
+              if (e.target.value && historyOpen) closeHistory();
+            }}
+            onPaste={onPaste}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              compositionEndAtRef.current = performance.now();
+            }}
+            onKeyDown={onKeyDown}
+            onKeyUp={voice.onKeyUp}
+            spellCheck={false}
+          />
+        </div>
+        <MicButton v={voice} />
+        {isMain ? (
+          <button className={`send ${input.trim() || pastedImages.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
+            <svg viewBox="0 0 16 16" width="14" height="14">
+              <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        ) : busy ? (
+          <button
+            className="send stop"
+            onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
+            aria-label="停止"
+            title={agentBusy ? "停止 agent" : "停止（esc）"}
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
+            </svg>
+          </button>
+        ) : (
+          <button className={`send ${input.trim() || canAskSelection || pastedImages.length > 0 ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
+            <svg viewBox="0 0 16 16" width="14" height="14">
+              <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        )}
+      </div>
     </div>
   );
 
@@ -1700,7 +1763,7 @@ export default function App() {
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
         key={`c${openSeq}`}
-        style={{ position: "absolute", top: 0, left: dx, width: 460, visibility: hop ? "hidden" : undefined }}
+        style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
         <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动以移动">
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />

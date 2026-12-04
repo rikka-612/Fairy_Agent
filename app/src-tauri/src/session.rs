@@ -329,11 +329,16 @@ pub(crate) fn index_turns(db: &crate::db::Db, c: &Conversation) {
 /// Attach an image (data URL) to the last user message of an API request.
 pub fn attach_image(msgs: &mut [Value], data_url: &str) {
     if let Some(last) = msgs.last_mut() {
-        let text = last["content"].as_str().unwrap_or_default().to_string();
-        last["content"] = json!([
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": data_url}}
-        ]);
+        let part = json!({"type": "image_url", "image_url": {"url": data_url}});
+        if let Some(arr) = last["content"].as_array_mut() {
+            arr.push(part);
+        } else {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            last["content"] = json!([
+                {"type": "text", "text": text},
+                part
+            ]);
+        }
     }
 }
 

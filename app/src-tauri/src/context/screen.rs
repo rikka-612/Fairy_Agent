@@ -28,6 +28,14 @@ impl Screenshot {
     pub fn data_url(&self) -> String {
         format!("data:image/jpeg;base64,{}", self.base64())
     }
+
+    /// Build a `Screenshot` from a `data:image/...;base64,...` URL (e.g. pasted image).
+    pub fn from_data_url(url: &str) -> Option<Self> {
+        let (_, b64) = url.split_once(";base64,")?;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+        let img = image::load_from_memory(&raw).ok()?;
+        encode(img)
+    }
 }
 
 /// Capture the window that was frontmost when the panel was summoned
