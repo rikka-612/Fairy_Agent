@@ -5,6 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
 import { md } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
+import { ApiKeyForm } from "./Welcome";
+import { SkillCard } from "./SkillCard";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
@@ -504,6 +506,8 @@ function MainChat({
             <div className="main-say">
               {m.text && <Markdown text={m.text} />}
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
+              {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
+              {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (
                 <div className="main-approve">
                   <button onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 10 })}>10 分钟后再说</button>

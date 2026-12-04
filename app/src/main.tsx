@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
 import Dock from "./Dock";
+import Welcome from "./Welcome";
 
 // Forward frontend errors to the Rust log file (agent.log), since the panel has no visible devtools.
 const report = (msg: string) => invoke("frontend_log", { msg }).catch(() => {});
@@ -17,7 +18,9 @@ document.addEventListener("securitypolicyviolation", (e) =>
 // translucent "glass" surfaces fall back to opaque ones (see App.css).
 document.documentElement.classList.toggle("vibrant", /Mac/i.test(navigator.userAgent));
 
-// One frontend, two windows: the panel ("main") and the dock (the eye at the screen edge).
-const isDock = getCurrentWindow().label === "dock";
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(isDock ? <Dock /> : <App />);
-report(isDock ? "dock mounted" : "frontend mounted");
+// One frontend, three windows: the panel ("main"), the dock (the eye at the screen
+// edge), and the first-run window ("welcome", only until an API key is set).
+const label = getCurrentWindow().label;
+const root = label === "dock" ? <Dock /> : label === "welcome" ? <Welcome /> : <App />;
+ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(root);
+report(`${label} mounted`);

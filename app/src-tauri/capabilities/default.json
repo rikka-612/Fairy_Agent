@@ -4,7 +4,8 @@
   "description": "Capability for the main window",
   "windows": [
     "main",
-    "dock"
+    "dock",
+    "welcome"
   ],
   "permissions": [
     "core:default",

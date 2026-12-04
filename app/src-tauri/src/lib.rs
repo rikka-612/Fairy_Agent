@@ -17,6 +17,8 @@ mod fairy;
 mod llm;
 mod mail;
 mod memory;
+mod onboard;
+mod skills;
 #[cfg(target_os = "macos")]
 mod panel_macos;
 mod presence;
@@ -326,6 +328,10 @@ fn panel(app: &AppHandle) -> WebviewWindow {
 
 /// Hotkey: capture context first (before our window takes focus), then show the panel.
 fn on_hotkey(app: &AppHandle) {
+    if app.state::<App>().cfg.api_key.trim().is_empty() {
+        onboard::show_welcome(app);
+        return;
+    }
     if dock::recall_from_hotkey(app) {
         return;
     }
@@ -341,6 +347,10 @@ fn on_hotkey(app: &AppHandle) {
 
 /// The main-conversation hotkey: open (or close) the panel on the timeline.
 fn on_main_hotkey(app: &AppHandle) {
+    if app.state::<App>().cfg.api_key.trim().is_empty() {
+        onboard::show_welcome(app);
+        return;
+    }
     let state = app.state::<App>();
     let (docked, hiding) = {
         let g = state.inner.lock().unwrap();
@@ -360,6 +370,13 @@ fn on_main_hotkey(app: &AppHandle) {
 /// Show the panel fresh. `focus`: open this conversation (a task's notice was
 /// clicked) instead of applying the follow-up rule. `main`: open as the card (the
 /// main timeline) even when no conversation continues.
+/// Open the main conversation (unless the panel is already up).
+pub(crate) fn show_main(app: &AppHandle) {
+    if !panel(app).is_visible().unwrap_or(false) {
+        summon(app, None, true);
+    }
+}
+
 fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     let win = panel(app);
     let state = app.state::<App>();
@@ -1538,6 +1555,15 @@ fn new_session_id() -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // One instance only (two would fight over the hotkey): launching again from the
+        // Start menu or the desktop just brings Fairy up.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if app.state::<App>().cfg.api_key.trim().is_empty() {
+                onboard::show_welcome(app);
+            } else {
+                show_main(app);
+            }
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .setup(|app| {
@@ -1546,9 +1572,9 @@ pub fn run() {
 
             log::init(app.path().app_log_dir()?);
             log!("starting, pid {}", std::process::id());
-            let cfg = Config::load(&app.path().app_config_dir()?);
+            let mut cfg = Config::load(&app.path().app_config_dir()?);
             log!("config: {}", Config::path(&app.path().app_config_dir()?).display());
-            let hotkey: Shortcut = cfg.hotkey.parse().map_err(|e| format!("bad hotkey {:?}: {e}", cfg.hotkey))?;
+            onboard::auto_configure(app.handle(), &mut cfg);
             // Empty or unparsable: no main-conversation hotkey.
             let main_hotkey: Option<Shortcut> = cfg.main_hotkey.trim().parse().ok();
             let main_id = main_hotkey.map(|h| h.id());
@@ -1609,16 +1635,42 @@ pub fn run() {
                     })
                     .build(),
             )?;
-            match app.global_shortcut().register(hotkey) {
-                Ok(()) => log!("hotkey registered: {hotkey}"),
-                Err(e) => log!("hotkey {hotkey} registration FAILED: {e}"),
+            // The configured hotkey, or the first fallback that is free (another app may
+            // own it: PowerToys Run takes Alt+Space, for one). A fallback that had to be
+            // used is remembered, so the hotkey Fairy tells the user about stays put.
+            let configured = app.state::<App>().cfg.hotkey.clone();
+            let mut active = String::new();
+            for cand in std::iter::once(configured.as_str()).chain(onboard::FALLBACK_HOTKEYS.iter().copied()) {
+                let Ok(h) = cand.parse::<Shortcut>() else {
+                    log!("hotkey {cand:?} is not valid");
+                    continue;
+                };
+                if main_id == Some(h.id()) {
+                    continue;
+                }
+                match app.global_shortcut().register(h) {
+                    Ok(()) => {
+                        log!("hotkey registered: {h}");
+                        active = cand.to_string();
+                        break;
+                    }
+                    Err(e) => log!("hotkey {h} registration FAILED: {e}"),
+                }
             }
+            if !active.is_empty() && active != configured {
+                onboard::remember_hotkey(app.handle(), &active);
+            }
+            let mut main_active = String::new();
             if let Some(h) = main_hotkey {
                 match app.global_shortcut().register(h) {
-                    Ok(()) => log!("main hotkey registered: {h}"),
+                    Ok(()) => {
+                        log!("main hotkey registered: {h}");
+                        main_active = app.state::<App>().cfg.main_hotkey.trim().to_string();
+                    }
                     Err(e) => log!("main hotkey {h} registration FAILED: {e}"),
                 }
             }
+            onboard::set_active_hotkeys(&active, &main_active);
 
             // Dev builds only: keys written to $TMPDIR/rikka-debug-keys are replayed in the
             // panel ("hotkey" toggles it, "reflect" runs the memory reflection now), so UI
@@ -1663,6 +1715,12 @@ pub fn run() {
             embed::setup(app.handle());
             wake::setup();
             resume_interrupted(app.handle());
+            // First run: nothing works without a key, so that is all we ask for.
+            if app.state::<App>().cfg.api_key.trim().is_empty() {
+                onboard::show_welcome(app.handle());
+            } else {
+                onboard::greet_if_new(app.handle());
+            }
             // Start at login so reminders and routines keep running (not for dev builds,
             // which would register the debug binary).
             #[cfg(not(debug_assertions))]
@@ -1711,6 +1769,11 @@ pub fn run() {
             set_panel_mode,
             set_compact_height,
             finish_hide,
+            onboard::setup_api_key,
+            onboard::setup_finish,
+            onboard::welcome_close,
+            skills::skill_preview,
+            skills::skill_confirm,
             dock::dock_out,
             dock::dock_shown,
             dock::dock_recall,

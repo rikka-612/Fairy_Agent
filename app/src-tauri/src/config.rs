@@ -1,4 +1,6 @@
 //! User config: `<app config dir>/config.json`, with `DEEPSEEK_API_KEY` env as a fallback.
+//! Users never edit it by hand: the first-run window fills in the API key and everything
+//! else is set automatically (`onboard.rs`); later changes go through Fairy.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -90,6 +92,16 @@ impl Default for Config {
 impl Config {
     pub fn path(config_dir: &Path) -> PathBuf {
         config_dir.join("config.json")
+    }
+
+    /// Write the config (pretty JSON). Atomic: a crash mid-write must not leave the user
+    /// with a broken file and lose the API key.
+    pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(config_dir)?;
+        let path = Self::path(config_dir);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(&tmp, &path)
     }
 
     /// Load the config, writing a default file on first run so the user has something to edit.

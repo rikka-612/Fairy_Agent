@@ -44,6 +44,9 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 不要说“过一会儿我再看看进度”之类的话，除非真的用 schedule 工具安排了：任务有进展系统会通知你。\n\
 用户对正在做或做过的任务追加要求时，用 tell_task 转给同一个任务，不要另开；用户要停就 stop_task。\
 用户问到屏幕上的东西而你看不到时，调用 look_at_screen。\n\
+用户想给助手加能力、装 skill（技能说明包，比如一个 GitHub 链接或本地文件夹）时调用 install_skill；它会先显示确认卡片，用户点安装才算装上，别说成已经装好。\
+skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\n\
+用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
 用户明确想让你接下来陪着做一件事（如“陪我看这篇论文”“接下来半小时陪我修这个 bug”）时，调用 start_cowork 开启同屏陪跑；用户说不用陪了就调用 stop_cowork。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
@@ -263,6 +266,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup", "start_cowork", "stop_cowork",
+    "update_settings", "api_key_setup", "remove_skill",
 ];
 
 /// Words by which a reply says something was done or set up.
@@ -401,6 +405,11 @@ impl Fairy {
             .filter(|m| m.role == "user" && m.id != current_msg_id)
             .take(2)
             .any(|m| m.reaction.is_some())
+    }
+
+    /// A message from Fairy that nothing asked for (the first-run greeting), unread.
+    pub fn say(&self, text: &str) -> MainMsg {
+        self.push("fairy", text, None, None, true)
     }
 
     /// Record the user's allow / refuse decision on an in-chat Computer Use consent card.
@@ -559,7 +568,7 @@ pub fn view(app: &AppHandle) -> MainView {
     MainView { messages: st.fairy.messages_for_view(120), tasks: lines, pending }
 }
 
-fn main_changed(app: &AppHandle) {
+pub fn main_changed(app: &AppHandle) {
     let _ = app.emit("main:changed", ());
     presence::refresh(app);
 }
@@ -644,6 +653,8 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     t.extend(crate::mail::tools());
     t.extend(crate::mail::account_tools());
     t.extend(crate::companion::tools());
+    t.extend(crate::onboard::tools());
+    t.extend(crate::skills::tools());
     if can_react {
         t.push(json!({"type": "function", "function": {
             "name": "react_to_message",
@@ -662,6 +673,14 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     }
     if tainted {
         t.retain(|x| x["function"]["name"].as_str().is_some_and(|n| TAINTED_OK.contains(&n) || (holdable && ACTING.contains(&n))));
+    }
+    // Settings change only on the user's own word, never in a turn a notice started.
+    if !holdable {
+        t.retain(|x| {
+            x["function"]["name"]
+                .as_str()
+                .is_some_and(|n| !crate::onboard::USER_ONLY.contains(&n) && !crate::skills::USER_ONLY.contains(&n))
+        });
     }
     Value::Array(t)
 }
@@ -960,6 +979,25 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                     } {
                         log!("fairy: tell_task blocked at MAX_PUSHES={MAX_PUSHES}");
                         "这件事已经自动补过两次了，不能再自行追加；请如实告诉用户目前还缺什么，问用户要不要继续。".to_string()
+                    } else if c.name == "install_skill" && form.is_some() {
+                        "这一轮已经有一张卡片了；一次只准备一个 skill，等用户确认后再装下一个。".to_string()
+                    } else if c.name == "install_skill" {
+                        let args = c.json();
+                        let source = args["source"].as_str().unwrap_or_default().to_string();
+                        let pick = args["name"].as_str().map(str::to_string);
+                        match crate::skills::stage(&app, &source, pick.as_deref()).await {
+                            Ok(s) => {
+                                form = Some(format!("skill:{}", s.id()));
+                                format!(
+                                    "已下载并检查好 skill「{}」：{}{}。确认卡片会显示在你这条回复下面，用户点「安装」才会装上，现在还没装。用一两句话告诉用户它是做什么的，请他看一眼卡片再决定。{}",
+                                    s.name(),
+                                    s.description().chars().take(160).collect::<String>(),
+                                    if s.replaces() { "（会替换已装的同名 skill）" } else { "" },
+                                    if s.has_warnings() { "卡片上有安全提示，提醒用户留意。" } else { "" }
+                                )
+                            }
+                            Err(e) => format!("没能准备这个 skill：{e}"),
+                        }
                     } else if c.name == "start_computer_use" && computer_consent.is_some() {
                         "这一轮已经发起过一个 Computer Use 请求了；一次只发一个，等用户确认后再说。".to_string()
                     } else if c.name == "start_computer_use" {
@@ -979,6 +1017,9 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                             _ => "缺少 title、app_name 或 goal。".to_string(),
                         }
                     } else {
+                        if c.name == "api_key_setup" {
+                            form = Some("apikey".into());
+                        }
                         if c.name == "mail_setup" {
                             form = Some("mail".into());
                         }
@@ -1206,6 +1247,8 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
         "start_cowork" | "stop_cowork" => crate::companion::run_tool(app, &c.name, &args).unwrap_or_default(),
+        "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
+        "list_skills" | "remove_skill" => crate::skills::run_tool(app, &c.name, &args),
         other => format!("工具 {other} 现在不可用。"),
     }
 }
