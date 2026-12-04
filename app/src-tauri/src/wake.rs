@@ -50,6 +50,13 @@ pub fn broke(started_ms: u64, now: u64) -> bool {
     judge(started_ms, now, SLEPT_AT.load(Ordering::SeqCst), WOKE_AT.load(Ordering::SeqCst))
 }
 
+/// The most recent detected sleep interval `(slept_ms, woke_ms)`, if any.
+pub fn last_sleep() -> Option<(u64, u64)> {
+    let slept = SLEPT_AT.load(Ordering::SeqCst);
+    let woke = WOKE_AT.load(Ordering::SeqCst);
+    (woke > slept && slept > 0).then_some((slept, woke))
+}
+
 fn judge(started: u64, now: u64, slept: u64, woke: u64) -> bool {
     woke != 0 && slept >= started && woke <= now && now - woke <= BLAME_MS
 }

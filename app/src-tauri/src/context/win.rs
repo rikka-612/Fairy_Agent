@@ -76,6 +76,77 @@ pub fn front() -> PrevFocus {
     PrevFocus(unsafe { GetForegroundWindow() }.0 as isize)
 }
 
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    fn GetWindowLongW(hwnd: *mut std::ffi::c_void, index: i32) -> i32;
+}
+
+const GWL_STYLE: i32 = -16;
+const WS_CAPTION: u32 = 0x00C0_0000;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+/// Seconds since the last keyboard or mouse input in this session.
+fn idle_secs() -> u64 {
+    let mut lii = LastInputInfo { cb_size: std::mem::size_of::<LastInputInfo>() as u32, dw_time: 0 };
+    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+        return 0;
+    }
+    // Both are 32-bit tick counts: wrapping_sub stays right across the 49.7-day wrap.
+    (unsafe { GetTickCount() }.wrapping_sub(lii.dw_time) / 1000) as u64
+}
+
+/// Lightweight background probe: frontmost app, window title, fullscreen state.
+/// Never touches COM / UIA / Explorer shell, never captures a screenshot.
+pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return (super::AmbientSample::default(), None);
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let is_self = pid == std::process::id();
+    let app = process_name(hwnd).unwrap_or_default();
+    let window_title = window_title(hwnd);
+    let fullscreen = if is_self || app.eq_ignore_ascii_case("explorer.exe") {
+        false
+    } else {
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                // A maximized window with a title bar covers the whole monitor too when the
+                // taskbar auto-hides: only a captionless one is really fullscreen.
+                let captioned = (GetWindowLongW(hwnd.0, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION;
+                if !captioned && GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let mr = mi.rcMonitor;
+                    wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    };
+    (super::AmbientSample { app, window_title, workspace: String::new(), fullscreen, idle_secs: idle_secs(), is_self }, None)
+}
+
 pub fn restore_focus(prev: PrevFocus) {
     if prev.0 != 0 {
         // We are the foreground process at this point, so Windows allows handing focus over.

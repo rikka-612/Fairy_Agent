@@ -44,6 +44,7 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 不要说“过一会儿我再看看进度”之类的话，除非真的用 schedule 工具安排了：任务有进展系统会通知你。\n\
 用户对正在做或做过的任务追加要求时，用 tell_task 转给同一个任务，不要另开；用户要停就 stop_task。\
 用户问到屏幕上的东西而你看不到时，调用 look_at_screen。\n\
+用户明确想让你接下来陪着做一件事（如“陪我看这篇论文”“接下来半小时陪我修这个 bug”）时，调用 start_cowork 开启同屏陪跑；用户说不用陪了就调用 stop_cowork。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
 建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
@@ -261,7 +262,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 /// Tools whose call changes something (what a "done" in a reply must rest on).
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
-    "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
+    "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup", "start_cowork", "stop_cowork",
 ];
 
 /// Words by which a reply says something was done or set up.
@@ -642,6 +643,7 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     t.extend(schedule_tools());
     t.extend(crate::mail::tools());
     t.extend(crate::mail::account_tools());
+    t.extend(crate::companion::tools());
     if can_react {
         t.push(json!({"type": "function", "function": {
             "name": "react_to_message",
@@ -703,6 +705,16 @@ fn system_prompt(app: &AppHandle) -> String {
     let snap = st.inner.lock().unwrap().snapshot.clone();
     if !snap.app.is_empty() {
         s += &format!("\n\n用户打开主对话时，前台是 {}（{}）。", snap.app, snap.window_title);
+    }
+    if st.cfg.companion {
+        let act = st.companion.recent_activity_block();
+        if !act.is_empty() {
+            s += &format!("\n\n{act}");
+        }
+        let cowork = st.companion.cowork_prompt_block();
+        if !cowork.is_empty() {
+            s += &format!("\n\n{cowork}");
+        }
     }
     let upcoming = schedule::list_text(&st);
     if !upcoming.is_empty() {
@@ -1193,6 +1205,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_disconnect" => crate::mail::disconnect(&st, args["forget"].as_bool().unwrap_or(false)),
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
+        "start_cowork" | "stop_cowork" => crate::companion::run_tool(app, &c.name, &args).unwrap_or_default(),
         other => format!("工具 {other} 现在不可用。"),
     }
 }

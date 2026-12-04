@@ -48,6 +48,8 @@ struct State {
     cards_upto: u64,
     /// Main-conversation messages before this index have been reflected on.
     main_seen: usize,
+    /// Desktop activity journal entries up to this unix timestamp (secs) have been reflected on.
+    journal_upto: u64,
     /// The facts the reflection wrote, by text (without the guess mark).
     facts: BTreeMap<String, Fact>,
 }
@@ -97,7 +99,7 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 - 工具链：常用的编程语言、框架、软件、设备\n\
 不要记：电脑配置、系统信息、目录和命令输出；一次性的任务、测试和临时状态；助手自己做了什么；只从一次任务结果里猜出来的东西。\
 助手或 agent 用了什么工具、跑了什么命令，不代表用户常用；只有用户自己提到或要求的才算。\n\
-证据只来自用户自己说的话和用户反复在做的事。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
+证据来自用户自己说的话、用户反复在做的事，以及（若有）[desktop] 中的一天桌面轨迹（可辅助推断在做的项目、常用工具链与作息，但单次看到的记为 tentative=true，且不能凭 [desktop] 改动标着 [用户写的] 的条目）。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
 但只在一段对话里看到、不完全确定的，tentative 设为 true（记为推测）。\n\
 材料里又提到了现有的某条（任何条目），说明它仍然成立，用 confirm。\n\
 人会变：和新材料冲突的条目要更新。情况变了（换了工作或学校、项目结束、换了工具、改了习惯）：有新情况用 replace，\
@@ -134,20 +136,26 @@ pub async fn reflect(app: &AppHandle) {
 async fn run(app: &AppHandle) -> Result<usize, String> {
     let st = app.state::<App>();
     let now = session::now_secs();
-    let (cards_upto, main_seen) = {
+    let (cards_upto, main_seen, journal_upto) = {
         let mut s = st.reflector.state.lock().unwrap();
         // The user may have deleted or reworded what reflection wrote: it is theirs now.
         let present: Vec<String> = st.memory.sections().into_iter().flat_map(|(_, fs)| fs).collect();
         s.facts.retain(|text, f| present.contains(&f.line(text)));
-        (s.cards_upto, s.main_seen)
+        (s.cards_upto, s.main_seen, s.journal_upto)
     };
 
     // Material: conversations carded since the last run (not Fairy's helpers: their
-    // "questions" are Fairy's prompts), and what the user said to Fairy.
+    // "questions" are Fairy's prompts), what the user said to Fairy, and the day's
+    // desktop activity trajectory (with 3-min dwell summaries).
     let cards: Vec<memory::Card> = st.memory.cards_since(cards_upto).into_iter().filter(|c| c.app != "Fairy").collect();
     let newest_card = st.memory.cards_since(cards_upto).last().map(|c| c.updated_at).unwrap_or(cards_upto);
     let (main_said, main_upto) = st.fairy.user_messages_since(main_seen);
-    if cards.is_empty() && main_said.is_empty() {
+    let (desktop_material, newest_journal) = if st.cfg.companion {
+        st.companion.journal_material(journal_upto)
+    } else {
+        (String::new(), journal_upto)
+    };
+    if cards.is_empty() && main_said.is_empty() && desktop_material.is_empty() {
         // Nothing new said; quiet projects still get their check-in.
         let n = check_in(&st);
         let mut s = st.reflector.state.lock().unwrap();
@@ -179,6 +187,10 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         for m in main_said.iter().rev().take(MAX_MAIN).rev() {
             material += &format!("  - {}\n", m.chars().take(200).collect::<String>());
         }
+        material.push('\n');
+    }
+    if !desktop_material.is_empty() {
+        material += &desktop_material;
     }
     let profile = {
         let meta = st.memory.line_meta();
@@ -237,6 +249,7 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     s.last_run = now;
     s.cards_upto = newest_card.max(cards_upto);
     s.main_seen = main_upto;
+    s.journal_upto = newest_journal.max(journal_upto);
     st.reflector.save(&s);
     Ok(changes + stale.len())
 }
