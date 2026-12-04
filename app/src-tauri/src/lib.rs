@@ -304,9 +304,22 @@ fn place_inner(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32), compa
     dx
 }
 
+/// True while `set_frame` is moving/resizing the panel programmatically, so
+/// `WindowEvent::Moved` (dispatched synchronously by Win32 `SetWindowPos`) neither
+/// re-entrantly locks `App::inner` nor corrupts `anchor` with a stale `dx`.
+static PLACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Move + resize atomically (no intermediate frame): one SetWindowPos on Windows,
 /// one NSWindow setFrame: on macOS, waited for so callers see the new frame.
 fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f64, f64), sync_card_blur: bool) {
+    struct PlacingGuard;
+    impl Drop for PlacingGuard {
+        fn drop(&mut self) {
+            PLACING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    PLACING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _guard = PlacingGuard;
     #[cfg(target_os = "macos")]
     {
         let addr = ns_window_addr(win);
@@ -406,16 +419,18 @@ struct CardResized {
 #[tauri::command]
 fn set_card_size(app: AppHandle, state: State<App>, w: f64, h: f64, done: bool) -> CardResized {
     let win = panel(&app);
-    let mut g = state.inner.lock().unwrap();
-    if g.mode != PanelMode::Card {
-        let (w, h) = card_size();
-        return CardResized { dx: g.dx, w, h };
-    }
-    let anchor = g.anchor.or_else(|| {
-        let p = win.outer_position().ok()?;
-        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
-        Some((p.x + (g.dx * k).round() as i32, p.y))
-    });
+    let anchor = {
+        let g = state.inner.lock().unwrap();
+        if g.mode != PanelMode::Card {
+            let (w, h) = card_size();
+            return CardResized { dx: g.dx, w, h };
+        }
+        g.anchor.or_else(|| {
+            let p = win.outer_position().ok()?;
+            let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
+            Some((p.x + (g.dx * k).round() as i32, p.y))
+        })
+    };
     // The top edge stays: no taller than what is left below it on this monitor.
     let room_below = anchor.and_then(|(_, ay)| {
         let m = win.current_monitor().ok()??;
@@ -424,9 +439,9 @@ fn set_card_size(app: AppHandle, state: State<App>, w: f64, h: f64, done: bool) 
     });
     let h = room_below.map_or(h, |r| h.min(r));
     *CARD_SIZE.lock().unwrap() = (w.max(CARD_DEFAULT.0), h.max(CARD_MIN_H));
-    if let Some(anchor) = anchor {
-        g.dx = place_inner(&win, PanelMode::Card, anchor, PanelMode::Compact.size().1, true);
-    }
+    // Never hold `state.inner` across `place_inner`: Win32 `SetWindowPos` dispatches
+    // `WM_MOVE` / `WM_SIZE` synchronously on this thread.
+    let new_dx = anchor.map(|a| place_inner(&win, PanelMode::Card, a, PanelMode::Compact.size().1, true));
     // What `place` actually applied (it fits the card to the monitor).
     let size = win
         .inner_size()
@@ -436,13 +451,20 @@ fn set_card_size(app: AppHandle, state: State<App>, w: f64, h: f64, done: bool) 
             (s.width as f64 / k, s.height as f64 / k)
         })
         .unwrap_or_else(card_size);
+    let (dx, saved_anchor) = {
+        let mut g = state.inner.lock().unwrap();
+        if let Some(d) = new_dx {
+            g.dx = d;
+        }
+        (g.dx, g.anchor)
+    };
     if done {
         *CARD_SIZE.lock().unwrap() = size;
-        if let Some(a) = g.anchor {
+        if let Some(a) = saved_anchor {
             save_anchor(&state.anchor_file, a);
         }
     }
-    CardResized { dx: g.dx, w: size.0, h: size.1 }
+    CardResized { dx, w: size.0, h: size.1 }
 }
 
 fn panel(app: &AppHandle) -> WebviewWindow {
@@ -547,13 +569,17 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
         if g.anchor.is_none() {
             g.anchor = default_anchor(app);
         }
-        if let Some(anchor) = g.anchor {
-            g.dx = place(&win, g.mode, anchor);
-        }
+        let place_args = g.anchor.map(|a| (g.mode, a));
         g.snapshot = snap;
         g.prev_focus = prev;
         g.shown_at = Some(std::time::Instant::now());
-        continues && g.current.as_ref().is_some_and(|c| c.agent.is_some())
+        let is_agent = continues && g.current.as_ref().is_some_and(|c| c.agent.is_some());
+        drop(g);
+        if let Some((mode, anchor)) = place_args {
+            let dx = place(&win, mode, anchor);
+            state.inner.lock().unwrap().dx = dx;
+        }
+        is_agent
     };
     state.llm.prewarm(&state.cfg);
     if agent_conversation {
@@ -903,17 +929,21 @@ async fn main_ask(app: AppHandle, text: String, reply_to: Option<String>, voice:
 fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) -> f64 {
     let mode = if mode == "card" { PanelMode::Card } else { PanelMode::Compact };
     let win = panel(&app);
-    let mut g = state.inner.lock().unwrap();
-    g.mode = mode;
-    let anchor = g.anchor.or_else(|| {
-        let p = win.outer_position().ok()?;
-        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
-        Some((p.x + (g.dx * k).round() as i32, p.y))
-    });
+    let anchor = {
+        let mut g = state.inner.lock().unwrap();
+        g.mode = mode;
+        g.anchor.or_else(|| {
+            let p = win.outer_position().ok()?;
+            let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
+            Some((p.x + (g.dx * k).round() as i32, p.y))
+        })
+    };
     if let Some(anchor) = anchor {
-        g.dx = place(&win, mode, anchor);
+        let dx = place(&win, mode, anchor);
+        state.inner.lock().unwrap().dx = dx;
+        return dx;
     }
-    g.dx
+    state.inner.lock().unwrap().dx
 }
 
 #[tauri::command]
@@ -921,19 +951,23 @@ fn set_panel_mode(app: AppHandle, state: State<App>, mode: String) -> f64 {
 /// without ever shifting the window origin.
 fn set_compact_height(app: AppHandle, state: State<App>, height: f64) -> f64 {
     let win = panel(&app);
-    let mut g = state.inner.lock().unwrap();
-    if g.mode != PanelMode::Compact {
-        return g.dx;
-    }
-    let anchor = g.anchor.or_else(|| {
-        let p = win.outer_position().ok()?;
-        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
-        Some((p.x + (g.dx * k).round() as i32, p.y))
-    });
+    let anchor = {
+        let g = state.inner.lock().unwrap();
+        if g.mode != PanelMode::Compact {
+            return g.dx;
+        }
+        g.anchor.or_else(|| {
+            let p = win.outer_position().ok()?;
+            let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
+            Some((p.x + (g.dx * k).round() as i32, p.y))
+        })
+    };
     if let Some(anchor) = anchor {
-        g.dx = place_with_height(&win, PanelMode::Compact, anchor, height);
+        let dx = place_with_height(&win, PanelMode::Compact, anchor, height);
+        state.inner.lock().unwrap().dx = dx;
+        return dx;
     }
-    g.dx
+    state.inner.lock().unwrap().dx
 }
 
 #[tauri::command]
@@ -1948,8 +1982,9 @@ pub fn run() {
             let win2 = win.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Moved(p) = e {
-                    // User drags (and our own placements) define the new anchor.
-                    if win2.is_visible().unwrap_or(false) {
+                    // User drags define the new anchor; ignore programmatic `set_frame` moves
+                    // (which already keep `anchor` fixed and would otherwise deadlock or use a stale `dx`).
+                    if !PLACING.load(std::sync::atomic::Ordering::SeqCst) && win2.is_visible().unwrap_or(false) {
                         let st = handle.state::<App>();
                         let k = uiscale::k(win2.scale_factor().unwrap_or(1.0));
                         let mut g = st.inner.lock().unwrap();
