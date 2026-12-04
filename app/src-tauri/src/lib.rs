@@ -3,6 +3,7 @@ mod log;
 mod companion;
 mod computer;
 mod config;
+mod cu_overlay;
 mod context;
 mod db;
 mod dock;
@@ -485,7 +486,7 @@ fn capture_screen(app: &AppHandle, front: context::PrevFocus) {
 
 /// Run on the AppKit main thread (immediately if we are already on it).
 #[cfg(target_os = "macos")]
-fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
     if objc2::MainThreadMarker::new().is_some() {
         f();
     } else {
@@ -494,7 +495,7 @@ fn on_main(app: &AppHandle, f: impl FnOnce() + Send + 'static) {
 }
 
 #[cfg(target_os = "macos")]
-fn ns_window_addr(win: &WebviewWindow) -> usize {
+pub(crate) fn ns_window_addr(win: &WebviewWindow) -> usize {
     win.ns_window().map(|p| p as usize).unwrap_or(0)
 }
 
@@ -551,7 +552,7 @@ fn panel_painted(app: AppHandle) {
     reveal(&app);
 }
 
-fn hide_window(app: &AppHandle, win: &WebviewWindow) {
+pub(crate) fn hide_window(app: &AppHandle, win: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         let addr = ns_window_addr(win);
@@ -1676,6 +1677,10 @@ pub fn run() {
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
+                            if cu_overlay::is_esc(shortcut) {
+                                cu_overlay::on_esc(app);
+                                return;
+                            }
                             log!("hotkey pressed: {shortcut}");
                             if Some(shortcut.id()) == main_id {
                                 on_main_hotkey(app);
@@ -1826,6 +1831,7 @@ pub fn run() {
             onboard::setup_finish,
             onboard::welcome_close,
             skills::skill_preview,
+            cu_overlay::cu_overlay_state,
             skills::skill_confirm,
             dock::dock_out,
             dock::dock_shown,

@@ -372,7 +372,7 @@ fn clip(s: String, max: usize) -> String {
     }
 }
 
-pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
+pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observation, String> {
     let Some(w) = find_window(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
@@ -386,7 +386,8 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
         (rect.bottom - rect.top).max(1) as f64,
     );
 
-    let elements = walk_uia(w.hwnd, win_rect);
+    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let elements = walk_uia(w.hwnd, win_rect, query.as_deref());
     let image_data_url = crate::context::screen::capture(crate::context::PrevFocus(w.hwnd)).map(|s| s.data_url());
 
     Ok(Observation {
@@ -408,9 +409,11 @@ fn element_label(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default(), 60)
 }
 
-fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64)) -> Vec<UiElement> {
+fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) -> Vec<UiElement> {
     let mut out = Vec::new();
     let started = std::time::Instant::now();
+    // Searching looks through far more of the tree (a long web page), listing only matches.
+    let (max_visits, budget) = if query.is_some() { (MAX_VISITS * 4, OBSERVE_BUDGET * 2) } else { (MAX_VISITS, OBSERVE_BUDGET) };
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = (|| -> windows::core::Result<()> {
@@ -422,7 +425,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64)) -> Vec<UiElement> {
             let mut visits = 0usize;
 
             while let Some((el, path, depth)) = queue.pop_front() {
-                if out.len() >= MAX_ELEMENTS || visits >= MAX_VISITS || started.elapsed() >= OBSERVE_BUDGET {
+                if out.len() >= MAX_ELEMENTS || visits >= max_visits || started.elapsed() >= budget {
                     break;
                 }
                 visits += 1;
@@ -440,7 +443,8 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64)) -> Vec<UiElement> {
                     if el.GetCurrentPattern(UIA_InvokePatternId).is_ok() {
                         actions.push("Invoke".into());
                     }
-                    if !label.trim().is_empty() || !val.trim().is_empty() || !actions.is_empty() {
+                    let matches = query.is_none_or(|q| label.to_lowercase().contains(q) || val.to_lowercase().contains(q));
+                    if matches && (!label.trim().is_empty() || !val.trim().is_empty() || !actions.is_empty()) {
                         let frame = el.CurrentBoundingRectangle().ok().and_then(|r| {
                             screen_rect_to_norm(
                                 win_rect,
@@ -532,6 +536,60 @@ pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], role: &str, lab
     }
 }
 
+/// All the text of the page or document in window `handle`, without scrolling: the UIA
+/// document's text range (browsers, Office, PDF readers), else the names of its text
+/// elements. Cut at `max` chars.
+pub(crate) fn read_text(handle: TargetHandle, max: usize) -> Result<String, String> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+        UIA_TextControlTypeId, UIA_TextPatternId,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let res = (|| -> Result<String, String> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+            let root = uia.ElementFromHandle(HWND(handle.0 as *mut _)).map_err(|_| "无法读取窗口".to_string())?;
+            let doc_cond = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
+                .map_err(|e| e.to_string())?;
+            if let Ok(doc) = root.FindFirst(TreeScope_Descendants, &doc_cond) {
+                if let Ok(text) = doc
+                    .GetCurrentPattern(UIA_TextPatternId)
+                    .and_then(|p| p.cast::<IUIAutomationTextPattern>())
+                    .and_then(|tp| tp.DocumentRange())
+                    .and_then(|r| r.GetText(max as i32))
+                {
+                    let t = text.to_string();
+                    if !t.trim().is_empty() {
+                        return Ok(t);
+                    }
+                }
+            }
+            // No document with a text range: gather its text elements instead.
+            let text_cond = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0))
+                .map_err(|e| e.to_string())?;
+            let all = root.FindAll(TreeScope_Descendants, &text_cond).map_err(|e| e.to_string())?;
+            let mut out = String::new();
+            for i in 0..all.Length().unwrap_or(0) {
+                let Ok(el) = all.GetElement(i) else { continue };
+                let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                if !name.trim().is_empty() {
+                    out.push_str(name.trim());
+                    out.push('\n');
+                }
+                if out.chars().count() >= max {
+                    break;
+                }
+            }
+            Ok(out)
+        })();
+        CoUninitialize();
+        res
+    }
+}
+
 pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
     activate_hwnd(handle.0 as isize)?;
     let (down, up) = match button {
@@ -546,6 +604,19 @@ pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
+}
+
+pub(crate) fn hover(handle: TargetHandle, x: f64, y: f64) -> Result<(), String> {
+    activate_hwnd(handle.0 as isize)?;
+    unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+    Ok(())
+}
+
+/// Open a document with its default app (ShellExecute "open").
+pub(crate) fn open_file(path: &str) -> Result<String, String> {
+    shell_open(path, None).map_err(|e| format!("打开失败：{e}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    Ok(format!("已用默认应用打开 {path}"))
 }
 
 pub(crate) fn drag(handle: TargetHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {

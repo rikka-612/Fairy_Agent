@@ -307,7 +307,9 @@ async fn run_after_consent(
             return;
         }
 
+        crate::cu_overlay::start(&app, &task_id, &target_app);
         let outcome = execute_loop(&app, &task_id, &target_app, &goal, &stop_flag).await;
+        crate::cu_overlay::end(&app);
         let _ = tokio::task::spawn_blocking(platform::release).await;
         st.computer.unregister_stop(&task_id);
         match outcome {
@@ -395,10 +397,45 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "observe",
-            "description": "读取目标应用的无障碍控件树并截取其窗口画面。控件坐标和截图坐标统一采用 0..1000 的窗口相对归一化坐标（左上角 0,0，右下角 1000,1000），自动适配任意分辨率和缩放。",
+            "description": "读取目标应用的无障碍控件树并截取其窗口画面。控件坐标和截图坐标统一采用 0..1000 的窗口相对归一化坐标（左上角 0,0，右下角 1000,1000），自动适配任意分辨率和缩放。传 query 时会搜索整棵控件树，只列出文字包含 query 的控件（在长网页、长列表里找某个按钮/链接/菜单项时用）。",
             "parameters": {"type": "object", "properties": {
-                "app_name": {"type": "string", "description": "目标应用名"}
+                "app_name": {"type": "string", "description": "目标应用名"},
+                "query": {"type": "string", "description": "可选：只列出名称或内容包含这段文字的控件"}
             }, "required": ["app_name"]}
+        }},
+        {"type": "function", "function": {
+            "name": "zoom",
+            "description": "把当前窗口的一块区域（0..1000 归一化坐标的矩形）以原始清晰度放大截图，用来看清小字、图表、公式或密集的界面。需先 observe。",
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": "number"}, "y": {"type": "number"},
+                "w": {"type": "number", "description": "宽，0..1000"}, "h": {"type": "number", "description": "高，0..1000"}
+            }, "required": ["x", "y", "w", "h"]}
+        }},
+        {"type": "function", "function": {
+            "name": "hover",
+            "description": "把鼠标移到窗口的归一化坐标 (x, y) 上但不点击（展开悬停菜单、显示提示、让隐藏的按钮出现）。",
+            "parameters": {"type": "object", "properties": {
+                "x": {"type": "number"}, "y": {"type": "number"}
+            }, "required": ["x", "y"]}
+        }},
+        {"type": "function", "function": {
+            "name": "open_file",
+            "description": "用默认应用直接打开一个本地文件（文档、表格、演示文稿、PDF、图片、文件夹等），比在应用里一层层点「打开」快。不能打开可执行程序或脚本。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "文件或文件夹的完整路径"}
+            }, "required": ["path"]}
+        }},
+        {"type": "function", "function": {
+            "name": "read_text",
+            "description": "一次读出目标窗口里网页/文档的全部文字（标题、正文、作者、链接等），不用截图也不用滚动。要读文章、论文、长网页或提取信息时优先用它，比反复滚动截图快得多也准得多。需先 observe 过该窗口。",
+            "parameters": {"type": "object", "properties": {}}
+        }},
+        {"type": "function", "function": {
+            "name": "note",
+            "description": "把刚在界面上确认的有用信息记下来（如标题、作者、DOI、数值）。截图只保留最新一张，旧画面会被省略，所以看到就记，之后汇报时以记下的内容为准。",
+            "parameters": {"type": "object", "properties": {
+                "text": {"type": "string"}
+            }, "required": ["text"]}
         }},
         {"type": "function", "function": {
             "name": "ax_press",
@@ -450,7 +487,8 @@ fn computer_tools() -> Value {
             "description": "一次性输入整段 Unicode 文本（支持中英文、空格、网址、符号）。如需输入长文本或复杂富文本，也可配合 clipboard_write + send_hotkey(v, [mod])。",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string", "description": "要输入的完整文本"},
-                "press_enter": {"type": "boolean", "description": "输入完是否自动按回车，默认 false"}
+                "press_enter": {"type": "boolean", "description": "输入完是否自动按回车，默认 false"},
+                "replace": {"type": "boolean", "description": "先全选（mod+A）当前输入框里的内容再输入，用来替换搜索框、地址栏、表单里原有的文字，默认 false"}
             }, "required": ["text"]}
         }},
         {"type": "function", "function": {
@@ -458,7 +496,8 @@ fn computer_tools() -> Value {
             "description": "向目标应用发送快捷键。modifiers 支持 mod（自动适配 macOS 的 cmd 与 Windows 的 ctrl）、cmd、ctrl、alt、shift。",
             "parameters": {"type": "object", "properties": {
                 "key": {"type": "string", "description": "按键名：a-z, 0-9, return, escape, tab, space, delete, backspace, up, down, left, right, home, end, pageup, pagedown, f1-f12"},
-                "modifiers": {"type": "array", "items": {"type": "string", "enum": ["mod", "cmd", "ctrl", "alt", "shift"]}}
+                "modifiers": {"type": "array", "items": {"type": "string", "enum": ["mod", "cmd", "ctrl", "alt", "shift"]}},
+                "repeat": {"type": "integer", "description": "连按几次（如 tab 跳 5 个控件、down 选第 3 项），默认 1，最多 30"}
             }, "required": ["key"]}
         }},
         {"type": "function", "function": {
@@ -498,6 +537,12 @@ fn computer_tools() -> Value {
 }
 
 pub(crate) struct StallGuard {
+    /// Scrolls since the last real action (anything but looking and scrolling), and how
+    /// often their direction flipped: paging back and forth hunting for something.
+    scrolls: usize,
+    flips: usize,
+    last_dir: i64,
+    scroll_nudged: bool,
     consec_failures: usize,
     last_ui_hash: Option<u64>,
     same_ui_count: usize,
@@ -508,6 +553,10 @@ pub(crate) struct StallGuard {
 impl StallGuard {
     pub fn new() -> Self {
         Self {
+            scrolls: 0,
+            flips: 0,
+            last_dir: 0,
+            scroll_nudged: false,
             consec_failures: 0,
             last_ui_hash: None,
             same_ui_count: 0,
@@ -527,7 +576,7 @@ impl StallGuard {
         }
         // Looking (observe after every action, waiting for a load) is not "repeating an
         // action"; whether looking shows progress is `record_observe`'s job.
-        if ["observe:", "wait:", "list_apps:", "clipboard_read:"].iter().any(|p| sig.starts_with(p)) {
+        if ["observe:", "wait:", "list_apps:", "clipboard_read:", "read_text:", "note:", "zoom:"].iter().any(|p| sig.starts_with(p)) {
             return Ok(None);
         }
         if self.recent_calls.len() >= 10 {
@@ -541,6 +590,39 @@ impl StallGuard {
         if repeats == 5 && !self.nudged {
             self.nudged = true;
             return Ok(Some("【系统提示】你刚才连续重复了相同的操作。请换一种方式（如改用 open_url、scroll、clipboard_write+粘贴、ax_press 或检查坐标是否在 0..1000 窗口相对范围），若确实无法继续请调用 finish 说明原因。"));
+        }
+        Ok(None)
+    }
+
+    /// Called for every call: `scroll_dy` is the scroll amount for `scroll`, None for
+    /// other tools. Looking (`observe`, `read_text`, `note`, `wait`) neither counts nor resets.
+    pub fn record_scroll(&mut self, name: &str, scroll_dy: Option<i64>) -> Result<Option<&'static str>, String> {
+        match (name, scroll_dy) {
+            ("scroll", Some(dy)) => {
+                self.scrolls += 1;
+                let dir = dy.signum();
+                if dir != 0 && self.last_dir != 0 && dir != self.last_dir {
+                    self.flips += 1;
+                }
+                if dir != 0 {
+                    self.last_dir = dir;
+                }
+            }
+            ("observe" | "read_text" | "note" | "wait" | "list_apps" | "clipboard_read" | "zoom", _) => return Ok(None),
+            _ => {
+                self.scrolls = 0;
+                self.flips = 0;
+                self.last_dir = 0;
+                self.scroll_nudged = false;
+                return Ok(None);
+            }
+        }
+        if self.flips >= 10 || self.scrolls >= 40 {
+            return Err("一直在上下滚动找信息却没有进展，已自动停止".into());
+        }
+        if (self.flips >= 4 || self.scrolls >= 15) && !self.scroll_nudged {
+            self.scroll_nudged = true;
+            return Ok(Some("【系统提示】你在来回滚动页面找信息。请改用 read_text 一次读出整页文字；已经找到的信息用 note 记下；信息够了就 finish 汇报，找不到就如实说明。"));
         }
         Ok(None)
     }
@@ -678,7 +760,10 @@ async fn execute_loop(
 2. 选最直接高效的工具：\n\
    - 打开网页或跳转链接优先用 open_url(url, app_name)，一步直达；\n\
    - 控件列表里有明确按钮/输入框时，优先用 ax_press / ax_set_value；\n\
-   - 浏览长网页或文档用 scroll(delta_y=500) 向下翻页；\n\
+   - 要读网页、论文、文档的内容，先用 read_text 一次读出全文，不要靠来回滚动截图找信息；read_text 读不到时才用 scroll(delta_y=600) 一屏一屏往下翻，不要来回上下翻；
+   - 在画面上看到任务需要的信息，立刻用 note 记下（旧截图会被省略，靠记忆会忘）；
+   - 字太小看不清用 zoom 放大那一块；控件列表里找不到想要的按钮/链接，用 observe(query=文字) 搜整棵树；
+   - 打开本地文件用 open_file(path)；替换输入框原有内容用 type_text(replace=true)；连按方向键/Tab 用 send_hotkey(repeat=n)；\n\
    - 输入文字用 type_text（或 clipboard_write + send_hotkey(\"v\", [\"mod\"])），绝对不要逐字母按 send_hotkey；\n\
    - 跨平台快捷键用 modifiers: [\"mod\"]（自动对应 macOS 的 Cmd 和 Windows 的 Ctrl）。\n\
 3. 每次关键操作后调用 observe 核实画面变化。\n\
@@ -795,9 +880,10 @@ async fn execute_loop(
                         }
                         "observe" => {
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
+                            let query = args["query"].as_str().map(str::to_string);
                             let res = match check_scope(&scope, &name).await {
                                 Err(e) => Err(e),
-                                Ok(()) => tokio::task::spawn_blocking(move || platform::observe_app(&name))
+                                Ok(()) => tokio::task::spawn_blocking(move || platform::observe_app(&name, query.as_deref()))
                                     .await
                                     .unwrap_or_else(|e| Err(e.to_string()))
                                     .and_then(|obs| scope.pin(obs.pid).map(|_| obs)),
@@ -807,6 +893,13 @@ async fn execute_loop(
                                     let text = format_observation(&obs);
                                     next_image = obs.image_data_url.clone();
                                     obs_hash = Some(ui_fingerprint(&obs));
+                                    let (x, y, w, h) = obs.win_rect;
+                                    let k = if cfg!(target_os = "macos") {
+                                        app.primary_monitor().ok().flatten().map(|m| m.scale_factor()).unwrap_or(1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    crate::cu_overlay::follow(app, ((x + w / 2.0) * k, (y + h / 2.0) * k));
                                     last_obs = Some(obs);
                                     geom_stale = false;
                                     (true, text)
@@ -908,8 +1001,15 @@ async fn execute_loop(
                         "type_text" => {
                             let text = args["text"].as_str().unwrap_or("").to_string();
                             let press_enter = args["press_enter"].as_bool().unwrap_or(false);
+                            let replace = args["replace"].as_bool().unwrap_or(false);
                             match last_obs.as_ref().map(|o| o.handle) {
-                                Some(handle) => match tokio::task::spawn_blocking(move || platform::type_text(handle, &text, press_enter))
+                                Some(handle) => match tokio::task::spawn_blocking(move || {
+                                    if replace {
+                                        platform::send_hotkey(handle, "a", &["mod".to_string()])?;
+                                        std::thread::sleep(std::time::Duration::from_millis(60));
+                                    }
+                                    platform::type_text(handle, &text, press_enter)
+                                })
                                     .await
                                     .unwrap_or_else(|e| Err(e.to_string()))
                                 {
@@ -925,12 +1025,23 @@ async fn execute_loop(
                                 .as_array()
                                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                                 .unwrap_or_default();
+                            let repeat = args["repeat"].as_u64().unwrap_or(1).clamp(1, 30);
+                            // Our Esc hotkey would swallow the task's own Esc: let go of it meanwhile.
+                            let _esc = ["escape", "esc"].contains(&key.to_lowercase().as_str()).then(|| crate::cu_overlay::EscPause::new(app));
                             match last_obs.as_ref().map(|o| o.handle) {
-                                Some(handle) => match tokio::task::spawn_blocking(move || platform::send_hotkey(handle, &key, &mods))
+                                Some(handle) => match tokio::task::spawn_blocking(move || {
+                                    for i in 0..repeat {
+                                        if i > 0 {
+                                            std::thread::sleep(std::time::Duration::from_millis(45));
+                                        }
+                                        platform::send_hotkey(handle, &key, &mods)?;
+                                    }
+                                    Ok::<(), String>(())
+                                })
                                     .await
                                     .unwrap_or_else(|e| Err(e.to_string()))
                                 {
-                                    Ok(()) => (true, "已发送快捷键".into()),
+                                    Ok(()) => (true, if repeat > 1 { format!("已连按 {repeat} 次") } else { "已发送快捷键".into() }),
                                     Err(e) => (false, e),
                                 },
                                 None => (false, "请先 observe 确定目标应用".into()),
@@ -972,6 +1083,75 @@ async fn execute_loop(
                                 None => (false, "请先 observe 确定目标窗口".into()),
                             }
                         }
+                        "zoom" => match last_obs.as_ref().filter(|_| !geom_stale).map(|o| o.handle) {
+                            Some(handle) => {
+                                let r = (
+                                    args["x"].as_f64().unwrap_or(0.0),
+                                    args["y"].as_f64().unwrap_or(0.0),
+                                    args["w"].as_f64().unwrap_or(500.0),
+                                    args["h"].as_f64().unwrap_or(500.0),
+                                );
+                                let shot = tokio::task::spawn_blocking(move || {
+                                    crate::context::screen::capture_region(crate::context::PrevFocus(handle.0 as isize), r)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                match shot {
+                                    Some(s) => {
+                                        next_image = Some(s.data_url());
+                                        (true, format!("已放大区域 ({:.0},{:.0}) {:.0}×{:.0}，见下图（这张图的坐标不是窗口坐标，点击仍用窗口的 0..1000 坐标）", r.0, r.1, r.2, r.3))
+                                    }
+                                    None => (false, "放大截图失败（可能缺少屏幕录制权限或窗口已最小化）".into()),
+                                }
+                            }
+                            None => (false, "窗口位置未知或可能已变化，请先 observe".into()),
+                        },
+                        "hover" => {
+                            let nx = args["x"].as_f64().unwrap_or(500.0);
+                            let ny = args["y"].as_f64().unwrap_or(500.0);
+                            match last_obs.as_ref().filter(|_| !geom_stale).map(|o| (o.handle, o.win_rect)) {
+                                Some((handle, rect)) => {
+                                    let (sx, sy) = norm_to_screen(rect, nx, ny);
+                                    match tokio::task::spawn_blocking(move || platform::hover(handle, sx, sy)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                                        Ok(()) => (true, format!("鼠标已移到 ({nx:.0}, {ny:.0})")),
+                                        Err(e) => (false, e),
+                                    }
+                                }
+                                None => (false, "窗口位置未知或可能已变化，请先 observe".into()),
+                            }
+                        }
+                        "open_file" => {
+                            let path = args["path"].as_str().unwrap_or("").trim().trim_matches('"').to_string();
+                            match open_file_check(&path) {
+                                Err(e) => (false, e),
+                                Ok(()) => {
+                                    last_obs = None;
+                                    match tokio::task::spawn_blocking(move || platform::open_file(&path)).await.unwrap_or_else(|e| Err(e.to_string())) {
+                                        Ok(m) => (true, m),
+                                        Err(e) => (false, e),
+                                    }
+                                }
+                            }
+                        }
+                        "read_text" => match last_obs.as_ref().map(|o| o.handle) {
+                            Some(handle) => match tokio::task::spawn_blocking(move || platform::read_text(handle, 20_000))
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string()))
+                            {
+                                Ok(t) if t.trim().is_empty() => (false, "这个窗口读不到文字（可能是图片或画布），请改用截图 + scroll 一屏屏查看".into()),
+                                Ok(t) => {
+                                    let n = t.chars().count();
+                                    (true, format!("窗口文字（{n} 字{}）：\n{}", if n >= 20_000 { "，已截断" } else { "" }, t))
+                                }
+                                Err(e) => (false, e),
+                            },
+                            None => (false, "请先 observe 确定目标窗口".into()),
+                        },
+                        "note" => {
+                            let text = args["text"].as_str().unwrap_or("").trim().to_string();
+                            if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
+                        }
                         "wait" => {
                             let ms = args["ms"].as_u64().unwrap_or(500).clamp(100, 5000);
                             let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms));
@@ -1001,6 +1181,9 @@ async fn execute_loop(
                     if let Some(h) = guard.record_call(sig, ok)? {
                         nudge = Some(h);
                     }
+                    if let Some(h) = guard.record_scroll(&c.name, (c.name == "scroll").then(|| args["delta_y"].as_i64().unwrap_or(400)))? {
+                        nudge = Some(h);
+                    }
                     if let Some(h) = obs_hash {
                         if let Some(hint) = guard.record_observe(h)? {
                             nudge = Some(hint);
@@ -1014,6 +1197,27 @@ async fn execute_loop(
             }
         }
     }
+}
+
+/// A file `open_file` may open: it exists, and it is a document, not a program or script
+/// (those would run with no consent card at all).
+fn open_file_check(path: &str) -> Result<(), String> {
+    const RUNNABLE: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "pif", "lnk", "url",
+        "reg", "hta", "cpl", "jar", "sh", "bash", "zsh", "command", "app", "pkg", "dmg", "workflow", "scpt", "py", "pl", "rb",
+    ];
+    let p = std::path::Path::new(path);
+    if path.is_empty() || !p.is_absolute() {
+        return Err("请给出文件的完整路径".into());
+    }
+    if !p.exists() {
+        return Err(format!("找不到 {path}"));
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if RUNNABLE.contains(&ext.as_str()) {
+        return Err("open_file 只能打开文档和文件夹，不能运行程序或脚本".into());
+    }
+    Ok(())
 }
 
 /// Scope check for an app the model names (resolving both names off the async runtime).
@@ -1036,7 +1240,10 @@ fn format_step(name: &str, args: &Value) -> String {
             let short: String = u.chars().take(36).collect();
             if u.chars().count() > 36 { format!("打开网址 {short}…") } else { format!("打开网址 {short}") }
         }
-        "observe" => format!("读取 {} 界面", args["app_name"].as_str().unwrap_or("应用")),
+        "observe" => match args["query"].as_str().filter(|q| !q.trim().is_empty()) {
+            Some(q) => format!("查找「{}」", q.chars().take(20).collect::<String>()),
+            None => format!("读取 {} 界面", args["app_name"].as_str().unwrap_or("应用")),
+        },
         "ax_press" => format!("点击控件 #{}", args["ref_id"].as_u64().unwrap_or(0)),
         "ax_set_value" => format!("向 #{} 输入文本", args["ref_id"].as_u64().unwrap_or(0)),
         "click" => {
@@ -1070,6 +1277,18 @@ fn format_step(name: &str, args: &Value) -> String {
         }
         "send_hotkey" => format!("快捷键 {}", args["key"].as_str().unwrap_or("")),
         "clipboard_read" => "读取剪贴板".into(),
+        "read_text" => "读取页面文字".into(),
+        "zoom" => "放大查看".into(),
+        "hover" => format!("悬停 ({:.0}, {:.0})", args["x"].as_f64().unwrap_or(0.0), args["y"].as_f64().unwrap_or(0.0)),
+        "open_file" => {
+            let p = args["path"].as_str().unwrap_or("");
+            format!("打开 {}", p.rsplit(['/', '\\']).next().unwrap_or(p))
+        }
+        "note" => {
+            let t = args["text"].as_str().unwrap_or("");
+            let preview: String = t.chars().take(24).collect();
+            format!("记下「{preview}{}」", if t.chars().count() > 24 { "…" } else { "" })
+        }
         "clipboard_write" => "写入剪贴板".into(),
         "window_control" => format!("窗口操作 {}", args["action"].as_str().unwrap_or("")),
         "wait" => format!("等待 {}ms", args["ms"].as_u64().unwrap_or(500)),
@@ -1205,6 +1424,32 @@ mod tests {
         assert!(!names_match("QQ", "QQ音乐"));
         assert!(is_browser_name("Google Chrome") && is_browser_name("Safari") && is_browser_name("Arc"));
         assert!(!is_browser_name("Notes") && !is_browser_name("Search"));
+    }
+
+    #[test]
+    fn paging_back_and_forth_is_caught() {
+        let mut g = StallGuard::new();
+        let mut nudged = false;
+        let mut stopped = false;
+        for i in 0..30 {
+            assert!(g.record_scroll("observe", None).unwrap().is_none());
+            match g.record_scroll("scroll", Some(if i % 2 == 0 { 300 } else { -500 })) {
+                Ok(Some(_)) => nudged = true,
+                Ok(None) => {}
+                Err(_) => {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        assert!(nudged && stopped);
+        // Reading down a long page one way is fine for a while, and a click resets it.
+        let mut g = StallGuard::new();
+        for _ in 0..10 {
+            assert!(g.record_scroll("scroll", Some(600)).unwrap().is_none());
+        }
+        assert!(g.record_scroll("click", None).unwrap().is_none());
+        assert_eq!(g.scrolls, 0);
     }
 
     #[test]

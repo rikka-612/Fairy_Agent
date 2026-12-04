@@ -45,6 +45,9 @@ export default function Dock() {
   // (a hidden window's animations may have paused).
   const [shown, setShown] = useState(0);
   const [eyeGlitch, setEyeGlitch] = useState<FairyGlitch>(null);
+  // Computer Use has the eye at the top of the screen (CuOverlay.tsx): this one is away.
+  const [cuAway, setCuAway] = useState(false);
+  const cuTimer = useRef(0);
 
   const top = pres.notices[0];
   const whisper = !top ? (pres.whisper ?? null) : null;
@@ -102,6 +105,18 @@ export default function Dock() {
         setLanded(true);
       }),
       listen("dock:recall", () => recall()),
+      // The eye "teleports" to the Computer Use overlay and back, with the same glitch.
+      listen<{ on: boolean }>("dock:cu", ({ payload }) => {
+        clearTimeout(cuTimer.current);
+        if (payload.on) {
+          setEyeGlitch("out");
+          cuTimer.current = window.setTimeout(() => setCuAway(true), 220);
+        } else {
+          setCuAway(false);
+          setEyeGlitch("in");
+          cuTimer.current = window.setTimeout(() => setEyeGlitch(null), 360);
+        }
+      }),
     ];
     return () => subs.forEach((s) => s.then((f) => f()));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -260,7 +275,7 @@ export default function Dock() {
     : "";
 
   return (
-    <div className={`dock ${fading ? "fading" : ""}`}>
+    <div className={`dock ${fading ? "fading" : ""} ${cuAway ? "cu-away" : ""}`}>
       <div className="dock-bubble-row" style={{ right: DOCK_W - (EYE.cx - EYE.size / 2) + 8 }}>
         {top && (
           <div

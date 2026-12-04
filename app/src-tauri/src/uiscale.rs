@@ -109,7 +109,7 @@ fn sync_zoom(app: &AppHandle, text: f64, a: f64) {
     if f64::from_bits(ZOOM.swap(z.to_bits(), Ordering::SeqCst)) == z {
         return;
     }
-    for label in ["main", "dock", "welcome"] {
+    for label in ["main", "dock", "welcome", "cuoverlay"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_zoom(z);
         }

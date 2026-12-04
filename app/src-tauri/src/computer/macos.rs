@@ -382,7 +382,10 @@ fn clip(s: String, max: usize) -> String {
     }
 }
 
-pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
+pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observation, String> {
+    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    // Searching looks through far more of the tree (a long web page), listing only matches.
+    let (max_visits, budget) = if query.is_some() { (MAX_VISITS * 4, OBSERVE_BUDGET * 2) } else { (MAX_VISITS, OBSERVE_BUDGET) };
     let Some(app_info) = find_app(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
@@ -407,7 +410,7 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
     queue.push_back((window, vec![0], 0));
 
     while let Some((el, path, depth)) = queue.pop_front() {
-        if elements.len() >= MAX_ELEMENTS || visits >= MAX_VISITS || started.elapsed() >= OBSERVE_BUDGET {
+        if elements.len() >= MAX_ELEMENTS || visits >= max_visits || started.elapsed() >= budget {
             break;
         }
         visits += 1;
@@ -420,6 +423,7 @@ pub(crate) fn observe_app(app_name: &str) -> Result<Observation, String> {
         if depth > 0
             && (is_interesting_role(&role) || clickable)
             && (!title.trim().is_empty() || !value.trim().is_empty() || clickable)
+            && query.as_ref().is_none_or(|q| title.to_lowercase().contains(q) || value.to_lowercase().contains(q))
         {
             let id = elements.len() + 1;
             let kept_actions: Vec<String> = actions
@@ -505,6 +509,50 @@ pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], role: &str, lab
     }
 }
 
+/// All the text of the front window (a web page, a document) without scrolling: the
+/// static text, headings and links of its accessibility tree, in reading order. Cut at
+/// `max` chars.
+pub(crate) fn read_text(handle: TargetHandle, max: usize) -> Result<String, String> {
+    let pid = handle.0 as i32;
+    enable_full_tree(pid);
+    let app_el = AxEl::app(pid);
+    let Some(window) = app_el.children("AXWindows").into_iter().next() else {
+        return Err("目标应用没有窗口".into());
+    };
+    let started = std::time::Instant::now();
+    let mut out = String::new();
+    let mut visits = 0usize;
+    // Depth-first keeps reading order (a paragraph's pieces stay together).
+    let mut stack = vec![(window, 0usize)];
+    while let Some((el, depth)) = stack.pop() {
+        visits += 1;
+        if visits > MAX_VISITS * 4 || started.elapsed() > OBSERVE_BUDGET * 2 || out.chars().count() >= max {
+            break;
+        }
+        let role = el.string("AXRole").unwrap_or_default();
+        let text = match role.as_str() {
+            "AXStaticText" => el.string("AXValue"),
+            "AXHeading" | "AXLink" | "AXButton" => el.string("AXTitle").or_else(|| el.string("AXDescription")),
+            "AXTextArea" | "AXTextField" => el.string("AXValue"),
+            _ => None,
+        };
+        if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+            out.push_str(t.trim());
+            out.push('\n');
+            if role == "AXStaticText" || role == "AXTextArea" {
+                continue; // its children repeat it
+            }
+        }
+        if depth < 40 {
+            let kids = el.children("AXChildren");
+            for k in kids.into_iter().rev() {
+                stack.push((k, depth + 1));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
     activate_pid(handle.0 as i32)?;
     let pt = CGPoint { x, y };
@@ -541,6 +589,30 @@ pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u
         }
     }
     Ok(())
+}
+
+pub(crate) fn hover(handle: TargetHandle, x: f64, y: f64) -> Result<(), String> {
+    activate_pid(handle.0 as i32)?;
+    unsafe {
+        let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, CGPoint { x, y }, K_CG_MOUSE_BUTTON_LEFT);
+        if mv.is_null() {
+            return Err("创建鼠标事件失败".into());
+        }
+        CGEventPost(K_CG_SESSION_EVENT_TAP, mv);
+        CFRelease(mv);
+    }
+    Ok(())
+}
+
+/// Open a document with its default app (`open <path>`).
+pub(crate) fn open_file(path: &str) -> Result<String, String> {
+    let out = Command::new("/usr/bin/open").arg(path).output().map_err(|e| format!("打开失败：{e}"))?;
+    if out.status.success() {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        Ok(format!("已用默认应用打开 {path}"))
+    } else {
+        Err(format!("打开失败：{}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
 }
 
 pub(crate) fn drag(handle: TargetHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
