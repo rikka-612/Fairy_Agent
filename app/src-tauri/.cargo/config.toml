@@ -1,0 +1,9 @@
+# x86-64 builds assume AVX2/FMA (x86-64-v3: Intel Haswell 2013+, AMD Excavator 2015+).
+# candle's quantized kernels pick their AVX paths at compile time: local Whisper voice
+# input decodes ~2.6x faster with them (whisper-small: ~40 ms instead of ~115 ms per
+# token on a 2019 Intel laptop). CPUs without AVX2 cannot run these builds.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

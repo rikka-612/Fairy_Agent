@@ -1613,3 +1613,69 @@ button {
   50% { opacity: 0.9; transform: translateX(-2px); }
   100% { opacity: 0; transform: translateY(-6px) scaleX(0.7); }
 }
+
+/* Voice input button (Voice.tsx): hold Space or click. */
+.mic {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  margin-right: 4px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+  position: relative;
+  transition: color 0.15s, background 0.15s;
+}
+.mic:hover { color: var(--fg-2); background: var(--fill); }
+.mic-err { color: var(--err); }
+.mic-downloading { color: var(--accent); }
+.mic-recording { color: #fff; background: #ff3b30; }
+/* The input level as a soft ring around the button. */
+.mic-recording::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 calc(2px + var(--mic-level, 0) * 7px) rgba(255, 59, 48, 0.28);
+  transition: box-shadow 0.08s linear;
+}
+.mic-transcribing { color: var(--accent); }
+.mic-spin {
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--fill-2);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: welcome-spin 0.8s linear infinite;
+}
+
+/* Bottom-left corner of the card: drag to resize (the top-right corner stays). */
+.card-resize {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  z-index: 5;
+  cursor: nesw-resize;
+  border-bottom-left-radius: 20px;
+}
+.card-resize::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  width: 7px;
+  height: 7px;
+  border-left: 1.5px solid var(--fg-3);
+  border-bottom: 1.5px solid var(--fg-3);
+  border-bottom-left-radius: 3px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.card:hover .card-resize::after,
+.card-resize:active::after { opacity: 0.7; }

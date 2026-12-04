@@ -21,6 +21,8 @@ mod memory;
 mod autoreview;
 mod onboard;
 mod uiscale;
+mod voice;
+mod whisper_model;
 mod skills;
 #[cfg(target_os = "macos")]
 mod panel_macos;
@@ -54,6 +56,8 @@ struct App {
     /// Consent-gated desktop Computer Use engine (computer.rs).
     computer: computer::ComputerUse,
     memory: Arc<Memory>,
+    /// Local voice input (Whisper).
+    voice: voice::Voice,
     /// Background agent turns (see tasks.rs).
     tasks: Arc<Tasks>,
     /// Topics of the short conversations, for the "recent topics" note (timeline.rs).
@@ -130,6 +134,8 @@ struct PanelState {
     pinned: bool,
     /// Launcher offset inside the window (logical px), see `Inner::dx`.
     dx: f64,
+    /// The card window's size (logical px): `[w, h]`.
+    card: (f64, f64),
     model: String,
     deep_model: String,
     has_api_key: bool,
@@ -160,6 +166,7 @@ impl App {
             turns: g.current.as_ref().map(|c| c.turns.clone()).unwrap_or_default(),
             pinned: g.pinned,
             dx: g.dx,
+            card: card_size(),
             model: self.cfg.model.clone(),
             deep_model: self.cfg.deep_model.clone(),
             has_api_key: !self.cfg.api_key.trim().is_empty(),
@@ -207,9 +214,22 @@ impl PanelMode {
     fn size(self) -> (f64, f64) {
         match self {
             PanelMode::Compact => (460.0, 204.0),
-            PanelMode::Card => (560.0, 540.0),
+            PanelMode::Card => card_size(),
         }
     }
+}
+
+/// The card window's default size (logical px); the card itself is inset 14 px (28 px
+/// bottom) for its shadow.
+const CARD_DEFAULT: (f64, f64) = (560.0, 540.0);
+const CARD_MIN_H: f64 = 380.0;
+
+/// The card window's size: the default, or what the user dragged it to (kept in
+/// panel.json). It grows to the left and down; its top-right corner stays put.
+static CARD_SIZE: Mutex<(f64, f64)> = Mutex::new(CARD_DEFAULT);
+
+pub(crate) fn card_size() -> (f64, f64) {
+    *CARD_SIZE.lock().unwrap()
 }
 
 /// How much wider the card is than the launcher (logical px).
@@ -246,17 +266,29 @@ fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32),
     };
     let px = |v: f64| (v * k).round() as i32;
     let (lw, lh) = PanelMode::Compact.size();
-    let (cw, ch) = PanelMode::Card.size();
+    let (mut cw, mut ch) = PanelMode::Card.size();
     let (mut ax, mut ay) = (ax, ay);
     let mut dx = 0.0;
     if let Some(m) = &monitor {
         let (p, s) = (m.position(), m.size());
         let (right, bottom) = (p.x + s.width as i32, p.y + s.height as i32);
+        // A resized card larger than this monitor is shown at what fits.
+        ch = ch.min(s.height as f64 / k).max(CARD_MIN_H.min(s.height as f64 / k));
         // Launcher fully on screen; room below for the card (it never grows upward).
         ax = ax.clamp(p.x, (right - px(lw)).max(p.x));
         ay = ay.clamp(p.y, (bottom - px(ch)).max(p.y));
-        if ax + px(cw) > right && ax - px(SPARE_W) >= p.x {
+        if ax + px(CARD_DEFAULT.0) > right && ax - px(SPARE_W) >= p.x {
             dx = SPARE_W;
+        }
+        // A card wider than the default grows to the left (its right edge is where the
+        // default card's would be): as a card, the window starts that much further left
+        // and the launcher's spot is that much further in. Never past the monitor's left
+        // edge. The launcher window itself keeps its own width (no wide invisible strip
+        // catching clicks beside it); the frontend hides the one-frame hop between them.
+        let room = ((ax - p.x) as f64 / k - dx).max(0.0);
+        cw = cw.clamp(CARD_DEFAULT.0, CARD_DEFAULT.0 + room);
+        if mode == PanelMode::Card {
+            dx += cw - CARD_DEFAULT.0;
         }
     }
     let (w, h) = match mode {
@@ -315,7 +347,13 @@ fn default_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     let (p, s, k) = (m.position(), m.size(), uiscale::k(m.scale_factor()));
     let right = p.x + s.width as i32 - (DEFAULT_RIGHT_MARGIN * k) as i32;
     let top = p.y + (44.0 * k) as i32;
-    Some((right - (PanelMode::Card.size().0 * k) as i32, top))
+    Some((right - (CARD_DEFAULT.0 * k) as i32, top))
+}
+
+/// Saved card window size (`card_w`/`card_h` in panel.json), if the user resized it.
+fn load_card_size(path: &std::path::Path) -> Option<(f64, f64)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    Some((v["card_w"].as_f64()?, v["card_h"].as_f64()?))
 }
 
 /// Saved top-left corner. ("right" was a top-right corner on macOS in older
@@ -327,7 +365,65 @@ fn load_anchor(path: &std::path::Path) -> Option<(i32, i32)> {
 }
 
 fn save_anchor(path: &std::path::Path, (left, top): (i32, i32)) {
-    let _ = std::fs::write(path, serde_json::json!({ "left": left, "top": top }).to_string());
+    let (w, h) = card_size();
+    let mut v = serde_json::json!({ "left": left, "top": top });
+    if (w, h) != CARD_DEFAULT {
+        v["card_w"] = w.into();
+        v["card_h"] = h.into();
+    }
+    let _ = std::fs::write(path, v.to_string());
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CardResized {
+    dx: f64,
+    w: f64,
+    h: f64,
+}
+
+/// The card's bottom-left corner was dragged: resize (top-right corner fixed) to the
+/// window size `w` × `h` (logical px), within the monitor; `done` saves it.
+#[tauri::command]
+fn set_card_size(app: AppHandle, state: State<App>, w: f64, h: f64, done: bool) -> CardResized {
+    let win = panel(&app);
+    let mut g = state.inner.lock().unwrap();
+    if g.mode != PanelMode::Card {
+        let (w, h) = card_size();
+        return CardResized { dx: g.dx, w, h };
+    }
+    let anchor = g.anchor.or_else(|| {
+        let p = win.outer_position().ok()?;
+        let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
+        Some((p.x + (g.dx * k).round() as i32, p.y))
+    });
+    // The top edge stays: no taller than what is left below it on this monitor.
+    let room_below = anchor.and_then(|(_, ay)| {
+        let m = win.current_monitor().ok()??;
+        let k = uiscale::k(m.scale_factor());
+        Some((m.position().y + m.size().height as i32 - ay) as f64 / k)
+    });
+    let h = room_below.map_or(h, |r| h.min(r));
+    *CARD_SIZE.lock().unwrap() = (w.max(CARD_DEFAULT.0), h.max(CARD_MIN_H));
+    if let Some(anchor) = anchor {
+        g.dx = place(&win, PanelMode::Card, anchor);
+    }
+    // What `place` actually applied (it fits the card to the monitor).
+    let size = win
+        .inner_size()
+        .ok()
+        .map(|s| {
+            let k = uiscale::k(win.scale_factor().unwrap_or(1.0));
+            (s.width as f64 / k, s.height as f64 / k)
+        })
+        .unwrap_or_else(card_size);
+    if done {
+        *CARD_SIZE.lock().unwrap() = size;
+        if let Some(a) = g.anchor {
+            save_anchor(&state.anchor_file, a);
+        }
+    }
+    CardResized { dx: g.dx, w: size.0, h: size.1 }
 }
 
 fn panel(app: &AppHandle) -> WebviewWindow {
@@ -768,9 +864,12 @@ fn reminder_answer(app: AppHandle, state: State<App>, msg_id: String, minutes: i
 
 /// Say something to Fairy; the reply streams to `on_event`.
 #[tauri::command]
-async fn main_ask(app: AppHandle, text: String, reply_to: Option<String>, on_event: Channel<StreamEvent>) -> Result<(), String> {
+async fn main_ask(app: AppHandle, text: String, reply_to: Option<String>, voice: Option<bool>, on_event: Channel<StreamEvent>) -> Result<(), String> {
     let text = text.trim().to_string();
     if !text.is_empty() {
+        if voice.unwrap_or(false) {
+            app.state::<App>().fairy.next_voice.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let input = match reply_to.filter(|id| !id.trim().is_empty()) {
             Some(id) => fairy::Input::UserReply { text, reply_to: id },
             None => fairy::Input::User(text),
@@ -1288,6 +1387,7 @@ async fn ask(
     deep: bool,
     include_context: bool,
     attach_screen: bool,
+    voice: Option<bool>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let (model, effort) = if deep {
@@ -1323,7 +1423,8 @@ async fn ask(
         // The time goes with this question only (history stays the same: the prefix cache keeps hitting).
         if let Some(last) = messages.last_mut() {
             let text = last["content"].as_str().unwrap_or_default().to_string();
-            last["content"] = json!(format!("（现在是 {}；凌晨说的“明天”一般指天亮后的今天）\n{text}", schedule::fmt(schedule::now())));
+            let note = if voice.unwrap_or(false) { format!("{}\n", voice::NOTE) } else { String::new() };
+            last["content"] = json!(format!("（现在是 {}；凌晨说的“明天”一般指天亮后的今天）\n{note}{text}", schedule::fmt(schedule::now())));
         }
         (messages, context, conv.agent.is_some(), screen, workspace)
     };
@@ -1632,6 +1733,9 @@ pub fn run() {
             let main_id = main_hotkey.map(|h| h.id());
             let anchor_file = app.path().app_config_dir()?.join("panel.json");
             let anchor = load_anchor(&anchor_file);
+            if let Some(size) = load_card_size(&anchor_file) {
+                *CARD_SIZE.lock().unwrap() = size;
+            }
             let data = app.path().app_data_dir()?;
             let db = Arc::new(db::Db::open(&data.join("rikka.db")).map_err(|e| format!("opening the database failed: {e}"))?);
             let doc = |name| db::DocStore::new(db.clone(), name);
@@ -1651,6 +1755,7 @@ pub fn run() {
                 companion,
                 reflector,
                 memory,
+                voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()),
                 tasks,
                 timeline,
                 fairy,
@@ -1771,6 +1876,7 @@ pub fn run() {
             #[cfg(debug_assertions)]
             evaldrive::setup(app.handle());
             embed::setup(app.handle());
+            voice::setup(app.handle());
             wake::setup();
             resume_interrupted(app.handle());
             // First run: nothing works without a key, so that is all we ask for.
@@ -1826,12 +1932,18 @@ pub fn run() {
             frontend_log,
             set_panel_mode,
             set_compact_height,
+            set_card_size,
             finish_hide,
             onboard::setup_api_key,
             onboard::setup_finish,
             onboard::welcome_close,
             skills::skill_preview,
             cu_overlay::cu_overlay_state,
+            voice::voice_status,
+            voice::voice_prepare,
+            voice::voice_start,
+            voice::voice_stop,
+            voice::voice_cancel,
             skills::skill_confirm,
             dock::dock_out,
             dock::dock_shown,

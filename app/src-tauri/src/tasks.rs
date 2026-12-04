@@ -353,6 +353,7 @@ impl Tasks {
     }
 
     /// The user answered; returns the task (back to running) if it was waiting.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // evaldrive (debug builds)
     pub fn answer(&self, id: &str, allow: bool) -> Option<Task> {
         self.answer_scoped(id, allow, false)
     }

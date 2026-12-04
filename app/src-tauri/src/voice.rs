@@ -1,0 +1,620 @@
+//! Voice input, fully local: the microphone is recorded natively (cpal), and the speech
+//! is transcribed on the CPU by Whisper (openai/whisper-small, multilingual) with candle,
+//! the same runtime as the embeddings. Nothing leaves the computer.
+//!
+//! The model is part of the app: the installer carries it (f16, ~485 MB, put in
+//! `src-tauri/voice/` by scripts/fetch-voice-model.*, where dev builds read it too).
+//! Only if it is missing (a build without it) is it fetched in the background after
+//! startup, into `<app data>/models/whisper-small` (f32, ~970 MB, from hf-mirror.com
+//! first, then huggingface.co, checked against its SHA-256), resuming where a broken
+//! download stopped. Recording is a toggle (the mic button or the shortcut): stop → transcribe →
+//! the text lands in the input box, to edit before sending.
+
+use candle_core::{Device, Tensor};
+use candle_nn::VarBuilder;
+use crate::whisper_model::Whisper;
+use candle_transformers::models::whisper::{self as w, audio, Config};
+use serde::Serialize;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub const MODEL: &str = "whisper-small";
+/// Put before a dictated message for the model (never shown): homophones and names may
+/// be mis-transcribed, so it reads for the meaning and writes things correctly.
+pub const NOTE: &str = "（这段话是语音输入转写的，可能有同音字或专有名词识别错误。请按最合理的意思理解，回答和后续操作里使用正确写法，不要逐字纠正用户；只有当不同的理解会导致明显不同的操作时，才简短确认。）";
+const REPO: &str = "openai/whisper-small";
+const WEIGHTS: &str = "model.safetensors";
+const WEIGHTS_SHA256: &str = "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b";
+const FILES: [&str; 3] = ["config.json", "tokenizer.json", WEIGHTS];
+const HOSTS: [&str; 2] = ["https://hf-mirror.com", "https://huggingface.co"];
+/// Longest recording kept (seconds); Whisper reads 30 s at a time, so it is transcribed in
+/// 30 s pieces.
+const MAX_SECONDS: usize = 120;
+/// Biases Mandarin towards simplified characters and punctuation (Whisper otherwise often
+/// writes traditional characters and no punctuation).
+const ZH_PROMPT: &str = "以下是普通话的句子，使用简体中文，带标点符号。";
+/// Languages the first decoding step may pick from.
+const LANGS: &[&str] = &["zh", "en", "ja", "ko", "yue", "fr", "de", "es", "ru"];
+
+struct Loaded {
+    model: Whisper,
+    tokenizer: tokenizers::Tokenizer,
+    filters: Vec<f32>,
+}
+
+struct Recording {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<Result<(Vec<f32>, u32), String>>,
+}
+
+pub struct Voice {
+    /// Where a downloaded model goes (and is used from when there is no bundled one).
+    dir: PathBuf,
+    /// The model shipped with the app, if any.
+    bundled: Option<PathBuf>,
+    loaded: Mutex<Option<Arc<Mutex<Loaded>>>>,
+    downloading: AtomicBool,
+    recording: Mutex<Option<Recording>>,
+    /// Input level 0..1000 while recording (for the button's meter).
+    level: Arc<AtomicU32>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    ready: bool,
+    downloading: bool,
+    recording: bool,
+}
+
+impl Voice {
+    /// `resource_dir`: the app's bundled resources (`voice/whisper-small/`).
+    pub fn new(models_dir: PathBuf, resource_dir: Option<PathBuf>) -> Self {
+        let candidates = [
+            resource_dir.map(|r| r.join("voice").join(MODEL)),
+            // Dev builds: the copy scripts/fetch-voice-model.* put in the source tree.
+            cfg!(debug_assertions).then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("voice").join(MODEL)),
+        ];
+        let bundled = candidates.into_iter().flatten().find(|d| FILES.iter().all(|f| d.join(f).is_file()));
+        Self {
+            dir: models_dir.join(MODEL),
+            bundled,
+            loaded: Mutex::new(None),
+            downloading: AtomicBool::new(false),
+            recording: Mutex::new(None),
+            level: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// The model in use: the bundled one, else the downloaded one.
+    fn model_dir(&self) -> &std::path::Path {
+        self.bundled.as_deref().unwrap_or(&self.dir)
+    }
+
+    fn ready(&self) -> bool {
+        FILES.iter().all(|f| self.model_dir().join(f).is_file())
+    }
+
+    fn status(&self) -> Status {
+        Status {
+            ready: self.ready(),
+            downloading: self.downloading.load(Ordering::SeqCst),
+            recording: self.recording.lock().unwrap().is_some(),
+        }
+    }
+
+    fn load(&self) -> Result<Arc<Mutex<Loaded>>, String> {
+        if let Some(l) = self.loaded.lock().unwrap().clone() {
+            return Ok(l);
+        }
+        let started = std::time::Instant::now();
+        let e = |x: &dyn std::fmt::Display| x.to_string();
+        let dir = self.model_dir();
+        let cfg: Config = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|x| e(&x))?).map_err(|x| e(&x))?;
+        let tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|x| e(&x))?;
+        // SAFETY: the file is ours and not modified while mapped. The bundled weights are
+        // f16; VarBuilder hands them out as f32.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[dir.join(WEIGHTS)], w::DTYPE, &Device::Cpu) }.map_err(|x| e(&x))?;
+        let filters = mel_filters(cfg.num_mel_bins, w::N_FFT, w::SAMPLE_RATE);
+        let model = Whisper::load(&vb, cfg).map_err(|x| e(&x))?;
+        let l = Arc::new(Mutex::new(Loaded { model, tokenizer, filters }));
+        *self.loaded.lock().unwrap() = Some(l.clone());
+        crate::log!("voice: model loaded from {} in {:?}", dir.display(), started.elapsed());
+        Ok(l)
+    }
+}
+
+// ---------- model download ----------
+
+async fn download(app: &AppHandle) -> Result<(), String> {
+    let st = app.state::<crate::App>();
+    let dir = st.voice.dir.clone();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Large file: through the system proxy if there is one, generous timeout.
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    for f in FILES {
+        let path = dir.join(f);
+        if path.is_file() {
+            continue;
+        }
+        let mut last = String::new();
+        let mut ok = false;
+        for host in HOSTS {
+            let url = format!("{host}/{REPO}/resolve/main/{f}");
+            match fetch_to(app, &http, &url, &path.with_extension("part"), f == WEIGHTS).await {
+                Ok(sum) => {
+                    if f == WEIGHTS && sum != WEIGHTS_SHA256 {
+                        last = format!("{url}: checksum mismatch");
+                        let _ = std::fs::remove_file(path.with_extension("part"));
+                        continue;
+                    }
+                    std::fs::rename(path.with_extension("part"), &path).map_err(|e| e.to_string())?;
+                    crate::log!("voice: downloaded {f} from {host}");
+                    ok = true;
+                    break;
+                }
+                Err(e) => last = format!("{url}: {e}"),
+            }
+        }
+        if !ok {
+            return Err(format!("下载语音模型失败：{last}"));
+        }
+    }
+    Ok(())
+}
+
+/// Stream `url` into `to`, continuing a partial file from an earlier attempt and giving
+/// up on a connection that stalls for a minute (the caller retries); reports progress for
+/// the weights; returns the SHA-256 of the whole file.
+async fn fetch_to(app: &AppHandle, http: &reqwest::Client, url: &str, to: &std::path::Path, progress: bool) -> Result<String, String> {
+    use sha2::Digest;
+    let have = std::fs::metadata(to).map(|m| m.len()).unwrap_or(0);
+    let mut req = http.get(url);
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    let mut r = req.send().await.map_err(|e| e.to_string())?;
+    let resumed = r.status().as_u16() == 206;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    let mut hash = sha2::Sha256::new();
+    let mut file = if resumed {
+        // Hash what is already there, then append.
+        let mut f = std::fs::File::open(to).map_err(|e| e.to_string())?;
+        std::io::copy(&mut f, &mut hash).map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new().append(true).open(to).map_err(|e| e.to_string())?
+    } else {
+        std::fs::File::create(to).map_err(|e| e.to_string())?
+    };
+    let mut done = if resumed { have } else { 0 };
+    let total = r.content_length().map(|n| n + done).unwrap_or(0);
+    let mut last_pct = u64::MAX;
+    loop {
+        let chunk = match tokio::time::timeout(std::time::Duration::from_secs(60), r.chunk()).await {
+            Err(_) => return Err("下载停滞超过一分钟".into()),
+            Ok(c) => c.map_err(|e| e.to_string())?,
+        };
+        let Some(chunk) = chunk else { break };
+        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        hash.update(&chunk);
+        done += chunk.len() as u64;
+        if progress && total > 0 {
+            let pct = done * 100 / total;
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = app.emit("voice:download", serde_json::json!({"pct": pct}));
+            }
+        }
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// ---------- recording ----------
+
+/// Record the default microphone on a thread of its own (a cpal stream is not `Send`)
+/// until `stop` fires; returns mono samples and their rate.
+fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<(Vec<f32>, u32), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or("没有找到麦克风")?;
+    let config = device.default_input_config().map_err(|e| format!("麦克风不可用：{e}"))?;
+    let rate = config.sample_rate().0;
+    let channels = config.channels() as usize;
+    let max = MAX_SECONDS * rate as usize;
+    let buf: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 10)));
+
+    fn push(buf: &Mutex<Vec<f32>>, level: &AtomicU32, frames: impl Iterator<Item = f32>, max: usize) {
+        let mut b = buf.lock().unwrap();
+        let start = b.len();
+        for s in frames {
+            if b.len() >= max {
+                break;
+            }
+            b.push(s);
+        }
+        let new = &b[start..];
+        if !new.is_empty() {
+            let rms = (new.iter().map(|s| s * s).sum::<f32>() / new.len() as f32).sqrt();
+            level.store(((rms * 6.0).min(1.0) * 1000.0) as u32, Ordering::Relaxed);
+        }
+    }
+
+    let err = |e| crate::log!("voice: stream error: {e}");
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => {
+            let (b, l) = (buf.clone(), level.clone());
+            device.build_input_stream(
+                &config.clone().into(),
+                move |data: &[f32], _: &_| push(&b, &l, data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32), max),
+                err,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let (b, l) = (buf.clone(), level.clone());
+            device.build_input_stream(
+                &config.clone().into(),
+                move |data: &[i16], _: &_| {
+                    push(&b, &l, data.chunks(channels).map(|f| f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32), max)
+                },
+                err,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let (b, l) = (buf.clone(), level.clone());
+            device.build_input_stream(
+                &config.clone().into(),
+                move |data: &[u16], _: &_| {
+                    push(&b, &l, data.chunks(channels).map(|f| f.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).sum::<f32>() / channels as f32), max)
+                },
+                err,
+                None,
+            )
+        }
+        other => return Err(format!("不支持的麦克风格式 {other:?}")),
+    }
+    .map_err(|e| format!("打不开麦克风：{e}（请在系统设置的隐私里允许本应用使用麦克风）"))?;
+    stream.play().map_err(|e| format!("打不开麦克风：{e}"))?;
+    let _ = stop.recv_timeout(std::time::Duration::from_secs(MAX_SECONDS as u64 + 5));
+    drop(stream);
+    level.store(0, Ordering::Relaxed);
+    let samples = std::mem::take(&mut *buf.lock().unwrap());
+    Ok((samples, rate))
+}
+
+/// Linear resampling to Whisper's 16 kHz (speech needs no better).
+fn resample(samples: &[f32], from: u32) -> Vec<f32> {
+    let to = w::SAMPLE_RATE as u32;
+    if from == to || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let ratio = from as f64 / to as f64;
+    let n = (samples.len() as f64 / ratio) as usize;
+    (0..n)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let j = pos as usize;
+            let t = (pos - j as f64) as f32;
+            let a = samples[j];
+            let b = *samples.get(j + 1).unwrap_or(&a);
+            a + (b - a) * t
+        })
+        .collect()
+}
+
+// ---------- Whisper ----------
+
+/// The mel filterbank Whisper was trained with: librosa.filters.mel(sr, n_fft, n_mels),
+/// Slaney scale and normalization, as `n_mels × (n_fft/2 + 1)` row-major.
+fn mel_filters(n_mels: usize, n_fft: usize, sr: usize) -> Vec<f32> {
+    let n_freqs = n_fft / 2 + 1;
+    let f_sp = 200.0 / 3.0;
+    let (min_log_hz, min_log_mel, logstep) = (1000.0, 1000.0 / (200.0 / 3.0), (6.4f64).ln() / 27.0);
+    let hz_to_mel = |hz: f64| if hz >= min_log_hz { min_log_mel + (hz / min_log_hz).ln() / logstep } else { hz / f_sp };
+    let mel_to_hz = |m: f64| if m >= min_log_mel { min_log_hz * (logstep * (m - min_log_mel)).exp() } else { f_sp * m };
+    let fmax = sr as f64 / 2.0;
+    let (mmin, mmax) = (hz_to_mel(0.0), hz_to_mel(fmax));
+    let mel_f: Vec<f64> = (0..n_mels + 2).map(|i| mel_to_hz(mmin + (mmax - mmin) * i as f64 / (n_mels + 1) as f64)).collect();
+    let fft_freqs: Vec<f64> = (0..n_freqs).map(|i| fmax * i as f64 / (n_freqs - 1) as f64).collect();
+    let mut out = vec![0f32; n_mels * n_freqs];
+    for m in 0..n_mels {
+        let (lo, ce, hi) = (mel_f[m], mel_f[m + 1], mel_f[m + 2]);
+        let enorm = 2.0 / (hi - lo);
+        for (k, &f) in fft_freqs.iter().enumerate() {
+            let lower = (f - lo) / (ce - lo);
+            let upper = (hi - f) / (hi - ce);
+            out[m * n_freqs + k] = (lower.min(upper).max(0.0) * enorm) as f32;
+        }
+    }
+    out
+}
+
+fn token(tok: &tokenizers::Tokenizer, s: &str) -> Result<u32, String> {
+    tok.token_to_id(s).ok_or_else(|| format!("tokenizer has no {s}"))
+}
+
+/// Transcribe 16 kHz mono audio.
+fn transcribe(l: &mut Loaded, pcm: &[f32]) -> Result<String, String> {
+    let e = |x: candle_core::Error| x.to_string();
+    // Silence: nothing to decode (Whisper would make something up).
+    let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+    if pcm.len() < w::SAMPLE_RATE / 3 || rms < 0.004 {
+        return Ok(String::new());
+    }
+    let cfg = l.model.config.clone();
+    let mut out = String::new();
+    // 30 s at a time (the encoder's window).
+    for piece in pcm.chunks(w::N_SAMPLES) {
+        let mel = audio::pcm_to_mel(&cfg, piece, &l.filters);
+        let n_mels = cfg.num_mel_bins;
+        let mel_len = mel.len() / n_mels;
+        let mel = Tensor::from_vec(mel, (1, n_mels, mel_len), &Device::Cpu).map_err(e)?;
+        // Only the frames that hold the audio (plus a second), not the 30 s padding:
+        // several times faster for a short sentence.
+        let frames = ((piece.len() / w::HOP_LENGTH) + 100).min(w::N_FRAMES).min(mel_len);
+        let frames = frames + frames % 2;
+        let mel = mel.narrow(2, 0, frames.min(mel_len)).map_err(e)?;
+        let text = decode(l, &mel)?;
+        out.push_str(text.trim());
+    }
+    Ok(out)
+}
+
+fn decode(l: &mut Loaded, mel: &Tensor) -> Result<String, String> {
+    let e = |x: candle_core::Error| x.to_string();
+    let tok = &l.tokenizer;
+    let sot = token(tok, w::SOT_TOKEN)?;
+    let eot = token(tok, w::EOT_TOKEN)?;
+    let transcribe = token(tok, w::TRANSCRIBE_TOKEN)?;
+    let no_ts = token(tok, w::NO_TIMESTAMPS_TOKEN)?;
+    let prev = token(tok, "<|startofprev|>")?;
+    let t0 = std::time::Instant::now();
+    let features = l.model.encoder.forward(mel).map_err(e)?;
+    let t_enc = t0.elapsed();
+    let vocab = l.model.config.vocab_size;
+    let row = |t: &[u32]| Tensor::new(t, &Device::Cpu).and_then(|t| t.unsqueeze(0));
+
+    // Language: the most likely language token after <|startoftranscript|>.
+    let lang_ids: Vec<(u32, &str)> = LANGS.iter().filter_map(|c| tok.token_to_id(&format!("<|{c}|>")).map(|id| (id, *c))).collect();
+    l.model.decoder.reset();
+    let h = l.model.decoder.forward(&row(&[sot]).map_err(e)?, &features).map_err(e)?;
+    let logits: Vec<f32> = l.model.decoder.logits(&h).map_err(e)?.to_vec1().map_err(e)?;
+    let (lang_id, lang) = lang_ids
+        .iter()
+        .max_by(|a, b| logits[a.0 as usize].total_cmp(&logits[b.0 as usize]))
+        .copied()
+        .ok_or("no language tokens")?;
+
+    let mut prompt: Vec<u32> = Vec::new();
+    if lang == "zh" {
+        prompt.push(prev);
+        prompt.extend(tok.encode(ZH_PROMPT, false).map_err(|x| x.to_string())?.get_ids());
+    }
+    prompt.extend([sot, lang_id, transcribe, no_ts]);
+
+    // Only text and <|endoftext|>: every special token after it (languages, tasks,
+    // timestamps) and the config's suppressed tokens are masked.
+    let mut mask = vec![0f32; vocab];
+    for (i, m) in mask.iter_mut().enumerate() {
+        if (i as u32) > eot || l.model.config.suppress_tokens.contains(&(i as u32)) {
+            *m = f32::NEG_INFINITY;
+        }
+    }
+    let mask = Tensor::new(mask.as_slice(), &Device::Cpu).map_err(e)?;
+
+    // The prompt in one pass, then one token per step (the decoder caches the rest).
+    l.model.decoder.reset();
+    let mut h = l.model.decoder.forward(&row(&prompt).map_err(e)?, &features).map_err(e)?;
+    let mut out: Vec<u32> = Vec::new();
+    let max_len = l.model.config.max_target_positions - prompt.len() - 1;
+    for _ in 0..max_len.min(200) {
+        let logits = l.model.decoder.logits(&h).map_err(e)?.broadcast_add(&mask).map_err(e)?;
+        let next = logits.argmax(0).map_err(e)?.to_scalar::<u32>().map_err(e)?;
+        if next == eot {
+            break;
+        }
+        out.push(next);
+        // A decoding stuck in a loop (Whisper's known failure): stop.
+        let n = out.len();
+        if n >= 12 && out[n - 6..] == out[n - 12..n - 6] {
+            out.truncate(n - 6);
+            break;
+        }
+        h = l.model.decoder.forward(&row(&[next]).map_err(e)?, &features).map_err(e)?;
+    }
+    crate::log!("voice: encoder {t_enc:?}, {} tokens in {:?} total ({lang})", out.len(), t0.elapsed());
+    tok.decode(&out, true).map_err(|x| x.to_string())
+}
+
+// ---------- commands ----------
+
+/// Fetch the model in the background after startup (retrying with backoff), so voice
+/// input simply works when first used.
+pub fn setup(app: &AppHandle) {
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Let startup (and the first-run key setup) settle first.
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let mut wait = 2u64;
+        loop {
+            let st = h.state::<crate::App>();
+            if st.voice.ready() {
+                return;
+            }
+            if st.cfg.api_key.trim().is_empty() {
+                // Not set up yet: the restart after the key brings us back here.
+                return;
+            }
+            if !st.voice.downloading.swap(true, Ordering::SeqCst) {
+                crate::log!("voice: fetching the model");
+                let r = download(&h).await;
+                st.voice.downloading.store(false, Ordering::SeqCst);
+                match r {
+                    Ok(()) => {
+                        let _ = h.emit("voice:ready", ());
+                        return;
+                    }
+                    Err(e) => {
+                        crate::log!("voice: {e}; retrying in {wait} min");
+                        let _ = h.emit("voice:error", e);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(wait * 60)).await;
+            wait = (wait * 2).min(120);
+        }
+    });
+}
+
+#[tauri::command]
+pub fn voice_status(app: AppHandle) -> Status {
+    app.state::<crate::App>().voice.status()
+}
+
+/// Download the model in the background (progress as `voice:download`, then
+/// `voice:ready` or `voice:error`).
+#[tauri::command]
+pub fn voice_prepare(app: AppHandle) {
+    let st = app.state::<crate::App>();
+    if st.voice.ready() || st.voice.downloading.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let r = download(&h).await;
+        let st = h.state::<crate::App>();
+        st.voice.downloading.store(false, Ordering::SeqCst);
+        match r {
+            Ok(()) => {
+                let _ = h.emit("voice:ready", ());
+                // Load it now, so the first transcription is not slow.
+                let h2 = h.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = h2.state::<crate::App>().voice.load();
+                });
+            }
+            Err(e) => {
+                crate::log!("voice: {e}");
+                let _ = h.emit("voice:error", e);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn voice_start(app: AppHandle) -> Result<(), String> {
+    let st = app.state::<crate::App>();
+    if !st.voice.ready() {
+        return Err("语音模型还没下载好".into());
+    }
+    let mut rec = st.voice.recording.lock().unwrap();
+    if rec.is_some() {
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let level = st.voice.level.clone();
+    let thread = std::thread::spawn(move || record(rx, level));
+    *rec = Some(Recording { stop: tx, thread });
+    drop(rec);
+    // Warm the model up while the user speaks.
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = h.state::<crate::App>().voice.load();
+    });
+    // The input level, for the button's meter.
+    let h = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let st = h.state::<crate::App>();
+        if st.voice.recording.lock().unwrap().is_none() {
+            break;
+        }
+        let _ = h.emit("voice:level", st.voice.level.load(Ordering::Relaxed) as f32 / 1000.0);
+    });
+    crate::log!("voice: recording");
+    Ok(())
+}
+
+fn take_recording(app: &AppHandle) -> Result<(Vec<f32>, u32), String> {
+    let rec = app.state::<crate::App>().voice.recording.lock().unwrap().take().ok_or("没有在录音")?;
+    let _ = rec.stop.send(());
+    rec.thread.join().map_err(|_| "录音线程出错".to_string())?
+}
+
+/// Stop recording and transcribe what was said.
+#[tauri::command]
+pub async fn voice_stop(app: AppHandle) -> Result<String, String> {
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (samples, rate) = take_recording(&h)?;
+        let pcm = resample(&samples, rate);
+        let started = std::time::Instant::now();
+        let loaded = h.state::<crate::App>().voice.load()?;
+        let text = transcribe(&mut loaded.lock().unwrap(), &pcm)?;
+        crate::log!("voice: {:.1}s of audio -> {} chars in {:?}", pcm.len() as f32 / 16000.0, text.chars().count(), started.elapsed());
+        Ok(text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn voice_cancel(app: AppHandle) {
+    let _ = take_recording(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mel_filters_match_librosa_shape_and_normalization() {
+        let f = mel_filters(80, 400, 16000);
+        assert_eq!(f.len(), 80 * 201);
+        // Every band has weight, and Slaney-normalized triangles have equal area in Hz.
+        for m in 0..80 {
+            assert!(f[m * 201..(m + 1) * 201].iter().any(|&v| v > 0.0), "band {m} empty");
+        }
+        // Against Whisper's own assets/mel_filters.npz ("mel_80").
+        assert!((f[1] - 0.024862595).abs() < 1e-5, "got {}", f[1]);
+        assert!((f[201 + 2] - 0.022871772).abs() < 1e-5, "got {}", f[201 + 2]);
+        let band40 = f[40 * 201..41 * 201].iter().cloned().fold(0.0f32, f32::max);
+        assert!((band40 - 0.014735566).abs() < 1e-5, "got {band40}");
+        let band79 = &f[79 * 201..80 * 201];
+        let argmax = (0..201).max_by(|&a, &b| band79[a].total_cmp(&band79[b])).unwrap();
+        assert_eq!(argmax, 192);
+    }
+
+    #[test]
+    fn resampling_keeps_duration() {
+        let s: Vec<f32> = (0..48000).map(|i| (i as f32 / 10.0).sin()).collect();
+        assert_eq!(resample(&s, 48000).len(), 16000);
+        assert_eq!(resample(&s[..16000], 16000).len(), 16000);
+    }
+
+    /// Needs the model in $RIKKA_WHISPER_DIR and a 16 kHz mono f32le file in
+    /// $RIKKA_WHISPER_PCM: `cargo test --lib voice -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn transcribes_a_sample() {
+        let dir = PathBuf::from(std::env::var("RIKKA_WHISPER_DIR").unwrap());
+        let raw = std::fs::read(std::env::var("RIKKA_WHISPER_PCM").unwrap()).unwrap();
+        let pcm: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let v = Voice { bundled: Some(dir.clone()), ..Voice::new(dir.clone(), None) };
+        let l = v.load().unwrap();
+        let t = std::time::Instant::now();
+        let text = transcribe(&mut l.lock().unwrap(), &pcm).unwrap();
+        println!("{:.1}s audio -> {text:?} in {:?}", pcm.len() as f32 / 16000.0, t.elapsed());
+        assert!(!text.is_empty());
+    }
+}

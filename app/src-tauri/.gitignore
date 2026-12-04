@@ -9,3 +9,4 @@
 # Agent runtime fetched by scripts/fetch-runtime.ps1 (bundled into the installer)
 /runtime/
 /target-win/
+/voice/

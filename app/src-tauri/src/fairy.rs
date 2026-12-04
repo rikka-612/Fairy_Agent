@@ -116,6 +116,10 @@ pub struct MainMsg {
     /// In-chat consent prompt before running a Computer Use task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer_consent: Option<crate::computer::ComputerConsent>,
+    /// The user dictated it (voice input, voice.rs): the model is told the words may be
+    /// mis-transcribed. Shown as typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice: bool,
 }
 
 /// Everything but the messages (saved as one small document).
@@ -152,6 +156,8 @@ pub struct Fairy {
     pub held: Mutex<Option<(String, Vec<String>, usize)>>,
     /// Its own client: the short conversations' `Llm::cancel` must not stop Fairy.
     llm: Llm,
+    /// The next user message was dictated (set by `main_ask`, taken by `push_user`).
+    pub next_voice: std::sync::atomic::AtomicBool,
 }
 
 /// What starts a Fairy turn.
@@ -349,7 +355,7 @@ impl Fairy {
             let _ = std::fs::write(&soul_path, DEFAULT_SOUL);
         }
         let data = Data { messages, summary: meta.summary, summarized: meta.summarized, unread: meta.unread };
-        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), held: Mutex::new(None), llm: Llm::new(cfg) }
+        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), held: Mutex::new(None), llm: Llm::new(cfg), next_voice: Default::default() }
     }
 
     /// Save the summary and unread count (not the messages).
@@ -369,7 +375,16 @@ impl Fairy {
 
     fn push_user(&self, text: &str, reply_to_id: Option<&str>) -> MainMsg {
         let reply_to = reply_to_id.and_then(|id| self.resolve_reply(id));
-        self.push_with("user", text, None, None, false, None, None, reply_to)
+        let m = self.push_with("user", text, None, None, false, None, None, reply_to);
+        if !self.next_voice.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return m;
+        }
+        let mut d = self.data.lock().unwrap();
+        let Some(stored) = d.messages.iter_mut().rev().find(|x| x.id == m.id) else { return m };
+        stored.voice = true;
+        let stored = stored.clone();
+        self.save_message(&stored);
+        stored
     }
 
     /// Build a compact quote snapshot for a visible message ("user" or "fairy").
@@ -471,6 +486,7 @@ impl Fairy {
             reply_to,
             reaction: None,
             computer_consent,
+            voice: false,
         };
         d.messages.push(m.clone());
         self.save_message(&m);
@@ -763,6 +779,7 @@ fn history_messages(app: &AppHandle) -> Vec<Value> {
                     }
                     None => m.text.clone(),
                 };
+                let content = if m.voice { format!("{}\n{content}", crate::voice::NOTE) } else { content };
                 json!({"role": "user", "content": content})
             }
         })

@@ -27,7 +27,10 @@ const EYE_CY: f64 = DOCK_H / 2.0;
 const EDGE_MARGIN: f64 = 4.0;
 
 /// Eye centres in the panel window (logical px); mirror App.tsx.
-const DOT_CX: f64 = 14.0 + 532.0 - 26.0;
+/// The status dot sits 26 px in from the card's top-right corner (card inset 14 px).
+fn dot_cx() -> f64 {
+    crate::card_size().0 - 14.0 - 26.0
+}
 const DOT_CY: f64 = 14.0 + 26.0;
 const LAUNCHER_EYE_CX: f64 = 16.0 + 32.0;
 const LAUNCHER_EYE_CY: f64 = 8.0 + 32.0;
@@ -52,7 +55,7 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
             return false;
         }
         let (cx, cy) = match g.mode {
-            PanelMode::Card => (DOT_CX, DOT_CY),
+            PanelMode::Card => (dot_cx(), DOT_CY),
             PanelMode::Compact => (LAUNCHER_EYE_CX + g.dx, LAUNCHER_EYE_CY),
         };
         let home = (p.x + (cx * k).round() as i32, p.y + (cy * k).round() as i32);

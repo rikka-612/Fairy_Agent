@@ -7,6 +7,7 @@ import { md } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
+import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
@@ -61,8 +62,10 @@ type PanelState = {
   canResume: boolean;
   turns: Turn[];
   pinned: boolean;
-  /** Launcher x offset inside the window: 0, or 100 when the card unfolds leftward. */
+  /** Launcher x offset inside the window: 0, or more when the card unfolds leftward. */
   dx: number;
+  /** The card window's size `[w, h]` (logical px); the user can resize it. */
+  card: [number, number];
   model: string;
   deepModel: string;
   hasApiKey: boolean;
@@ -117,6 +120,7 @@ type Status = "idle" | "thinking" | "done" | "error";
 // unfold to the left, the window is card-wide from the start and the launcher is
 // drawn `dx` (from Rust) in from its left edge.
 // The card floats inside the window with room for its CSS shadow (same on both systems).
+// w / h follow the card window's size, which the user can drag (setCardWindow).
 const CARD = { x: 14, y: 14, w: 532, h: 492, r: 20 };
 const PILL = { x: 16, y: 120, w: 428, h: 50 };
 const INPUT_LINE_H = 20;
@@ -125,20 +129,27 @@ const EYE = { x: 16, y: 8, size: 64 };
 // Sent when the input is empty but there is selected text to ask about.
 const DEFAULT_SELECTION_QUESTION = "解释一下选中的内容";
 const DOT = { cx: CARD.x + CARD.w - 26, cy: CARD.y + 26, size: 10 };
+/** The card window is `[w, h]` (logical px, from lib.rs): the card is inset 14 px (28 px
+ *  at the bottom, for its shadow), and the status dot follows its top-right corner. */
+function setCardWindow([w, h]: [number, number]) {
+  CARD.w = w - 28;
+  CARD.h = h - 48;
+  DOT.cx = CARD.x + CARD.w - 26;
+}
 const SPRING = "cubic-bezier(.32,.72,0,1)"; // the iOS sheet curve
 
 type Region = { x: number; y: number; w: number; h: number; r: number };
-const CARD_REGION: Region = { x: CARD.x, y: CARD.y, w: CARD.w, h: CARD.h, r: CARD.r };
+const cardRegion = (): Region => ({ x: CARD.x, y: CARD.y, w: CARD.w, h: CARD.h, r: CARD.r });
 /** The eye the card folds into when it docks (same size as the dock's eye, dock.rs). */
 const DOCK_EYE = 48;
 /** Card → eye fold (ms); dock.rs (panel hide, flight start) and Dock.tsx (eye bloom) follow it. */
 const CARD_FOLD_MS = 420;
 /** clip-path that shrinks the card to a circle the size of that eye, on the status dot. */
-const DOCK_CLIP = (() => {
+const dockClip = () => {
   const t = DOT.cy - DOCK_EYE / 2 - CARD.y;
   const l = DOT.cx - DOCK_EYE / 2 - CARD.x;
   return `inset(${t}px ${CARD.w - l - DOCK_EYE}px ${CARD.h - t - DOCK_EYE}px ${l}px round ${DOCK_EYE / 2}px)`;
-})();
+};
 /** Native macOS blur under these rects; the web surfaces above them are translucent. */
 const blur = (regions: Region[], fadeMs: number) => invoke("set_vibrancy", { regions, fadeMs }).catch(() => {});
 
@@ -618,6 +629,8 @@ export default function App() {
   };
   const [mode, setMode] = useState<Mode>("compact");
   const [openSeq, setOpenSeq] = useState(0);
+  // Bumped when the card is resized (re-renders, refits the native blur).
+  const [cardTick, setCardTick] = useState(0);
   const [input, setInput] = useState("");
   const [includeContext, setIncludeContext] = useState(true);
   // Screenshot of the front window: sent when the model asks for it, or always when
@@ -673,6 +686,12 @@ export default function App() {
   const [glitchPlayed, setGlitchPlayed] = useState("");
   const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
+  // A widened card's window starts further left than the launcher's (lib.rs `place`): for
+  // the frame between the window moving and the content re-rendering, the launcher is
+  // hidden rather than drawn shifted.
+  const [hop, setHop] = useState(false);
+  const wideCard = () => (state?.card?.[0] ?? 560) > 560;
+  const painted = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
@@ -680,6 +699,13 @@ export default function App() {
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // Hold Space to talk (local Whisper, voice.rs). Whether the input holds dictated text
+  // (sent along, so the model allows for transcription errors; cleared with the input).
+  const dictatedRef = useRef(false);
+  const voice = useVoice(inputRef, setInput, () => (dictatedRef.current = true));
+  useEffect(() => {
+    if (!input) dictatedRef.current = false;
+  }, [input]);
   const composingRef = useRef(false);
   const compositionEndAtRef = useRef(0);
   const [inputH, setInputH] = useState(INPUT_LINE_H);
@@ -692,6 +718,7 @@ export default function App() {
 
   /** Take a panel state: the conversation, its task and the notices go with it. */
   const takeState = useCallback((s: PanelState) => {
+    if (s.card) setCardWindow(s.card);
     setState(s);
     convIdRef.current = s.convId;
     viewRef.current = s.view;
@@ -824,7 +851,7 @@ export default function App() {
       // native blur fades in underneath while the surface turns translucent.
       morph.onfinish = () => {
         setGlass(true);
-        blur([CARD_REGION], 320);
+        blur([cardRegion()], 320);
       };
     }
     const scroller = scrollRef.current;
@@ -895,8 +922,14 @@ export default function App() {
       setShift(true); // blur stays off until the window has shrunk
       setMode("compact");
       setCollapsing(false);
+      const wide = wideCard();
+      if (wide) {
+        setHop(true);
+        await painted();
+      }
       await resizeFor("compact");
       setShift(false);
+      if (wide) await painted().then(() => setHop(false));
       requestAnimationFrame(() => inputRef.current?.focus());
     }).catch(() => {});
     return () => {
@@ -933,8 +966,8 @@ export default function App() {
           card.animate(
             [
               { clipPath: FULL_CLIP, opacity: 1 },
-              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.82 },
-              { clipPath: DOCK_CLIP, opacity: 0 },
+              { clipPath: dockClip(), opacity: 1, offset: 0.82 },
+              { clipPath: dockClip(), opacity: 0 },
             ],
             { duration: CARD_FOLD_MS, easing: "cubic-bezier(0.45, 0, 0.2, 1)", fill: "forwards" },
           ),
@@ -976,8 +1009,8 @@ export default function App() {
           // Unfold smoothly from the dot spot with an instant soft fade-in (no sudden pop).
           card.animate(
             [
-              { clipPath: DOCK_CLIP, opacity: 0 },
-              { clipPath: DOCK_CLIP, opacity: 1, offset: 0.14 },
+              { clipPath: dockClip(), opacity: 0 },
+              { clipPath: dockClip(), opacity: 1, offset: 0.14 },
               { clipPath: FULL_CLIP, opacity: 1 },
             ],
             {
@@ -1006,7 +1039,7 @@ export default function App() {
       setDock("none");
       if (mode === "card") {
         setGlass(true);
-        blur([CARD_REGION], 280);
+        blur([cardRegion()], 280);
       }
       requestAnimationFrame(() => inputRef.current?.focus());
     }).catch(() => {});
@@ -1056,7 +1089,7 @@ export default function App() {
     if (leaving || collapsing || shift || dock !== "none" || expandPending.current || flying) return;
     if (mode === "card") {
       setGlass(true);
-      blur([CARD_REGION], 300);
+      blur([cardRegion()], 300);
       return;
     }
     const id = requestAnimationFrame(() => {
@@ -1076,7 +1109,7 @@ export default function App() {
     });
     return () => cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, openSeq, leaving, collapsing, shift, dx, dock, pillH, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
+  }, [mode, openSeq, leaving, collapsing, shift, dx, dock, pillH, cardTick, historyOpen, historyClosing, state?.history.length, state?.snapshot.app, state?.snapshot.selectedText]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -1099,13 +1132,24 @@ export default function App() {
     setCardIntro(false);
     expandPending.current = true;
     setFlying(true);
-    resizeFor("card").then(() => setMode("card"));
+    const wide = wideCard();
+    (async () => {
+      if (wide) {
+        setHop(true);
+        await painted();
+      }
+      await resizeFor("card");
+      setMode("card");
+      if (wide) requestAnimationFrame(() => setHop(false));
+    })();
   };
 
   const send = async (deep: boolean) => {
     // With selected text attached, an empty input is a valid question about the selection.
     const question = input.trim() || (canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
     if (!question || busy) return;
+    const dictated = dictatedRef.current && !!input.trim();
+    dictatedRef.current = false;
     setInput("");
     setMetrics("");
     setStatus("thinking");
@@ -1154,7 +1198,7 @@ export default function App() {
       if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
-      await invoke("ask", { question, deep, includeContext, attachScreen, onEvent: channel });
+      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, onEvent: channel });
     } catch (e) {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
@@ -1361,6 +1405,8 @@ export default function App() {
   const sendMain = async () => {
     const text = input.trim();
     if (!text || mainLive !== null) return;
+    const dictated = dictatedRef.current;
+    dictatedRef.current = false;
     const target = replyTo;
     setInput("");
     setReplyTo(null);
@@ -1389,7 +1435,7 @@ export default function App() {
       }, 16);
     };
     try {
-      await invoke("main_ask", { text, replyTo: target?.id ?? null, onEvent: channel });
+      await invoke("main_ask", { text, replyTo: target?.id ?? null, voice: dictated, onEvent: channel });
     } catch (e) {
       invoke("frontend_log", { msg: `main_ask failed: ${e}` });
     }
@@ -1407,6 +1453,7 @@ export default function App() {
       compositionEndAtRef.current = 0;
       return;
     }
+    if (voice.onKeyDown(e)) return;
     if (e.key === "Tab" && ghost) {
       e.preventDefault();
       setInput(ghost);
@@ -1510,6 +1557,43 @@ export default function App() {
   }, [settled, state?.convId, state?.view, state?.turns.length, mainView?.messages.length]);
   const ghost = settled && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
 
+  // Drag the card's bottom-left corner: it grows left and down, its top-right corner stays.
+  const resizeRef = useRef<{ sx: number; sy: number; w: number; h: number; raf: number; last: [number, number] } | null>(null);
+  const applyCardSize = async (w: number, h: number, done: boolean) => {
+    const r = await invoke<{ dx: number; w: number; h: number }>("set_card_size", { w, h, done }).catch(() => null);
+    if (!r) return;
+    setCardWindow([r.w, r.h]);
+    setState((s) => (s ? { ...s, dx: r.dx, card: [r.w, r.h] } : s));
+    setCardTick((n) => n + 1);
+  };
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const w = CARD.w + 28, h = CARD.h + 48;
+    resizeRef.current = { sx: e.screenX, sy: e.screenY, w, h, raf: 0, last: [w, h] };
+  };
+  const moveResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = resizeRef.current;
+    if (!r) return;
+    r.last = [r.w - (e.screenX - r.sx), r.h + (e.screenY - r.sy)];
+    if (r.raf) return;
+    r.raf = requestAnimationFrame(() => {
+      if (!resizeRef.current) return;
+      resizeRef.current.raf = 0;
+      applyCardSize(resizeRef.current.last[0], resizeRef.current.last[1], false);
+    });
+  };
+  const endResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const r = resizeRef.current;
+    if (!r) return;
+    resizeRef.current = null;
+    if (r.raf) cancelAnimationFrame(r.raf);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    applyCardSize(r.last[0], r.last[1], true);
+  };
+
   const composer = (
     <div className={`composer in-${mode}`}>
       <div className="input-wrap">
@@ -1524,7 +1608,11 @@ export default function App() {
           rows={1}
           value={input}
           placeholder={
-            ghost
+            voice.phase === "recording"
+              ? "正在听… 松开空格结束（Esc 取消）"
+              : voice.phase === "transcribing"
+                ? "正在转成文字…"
+                : ghost
               ? ""
               : isMain
               ? "跟 Fairy 说…"
@@ -1548,9 +1636,11 @@ export default function App() {
             compositionEndAtRef.current = performance.now();
           }}
           onKeyDown={onKeyDown}
+          onKeyUp={voice.onKeyUp}
           spellCheck={false}
         />
       </div>
+      <MicButton v={voice} />
       {isMain ? (
         <button className={`send ${input.trim() ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
           <svg viewBox="0 0 16 16" width="14" height="14">
@@ -1589,7 +1679,7 @@ export default function App() {
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
         key={`c${openSeq}`}
-        style={{ position: "absolute", top: 0, left: dx, width: 460 }}
+        style={{ position: "absolute", top: 0, left: dx, width: 460, visibility: hop ? "hidden" : undefined }}
       >
         <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动以移动">
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />
@@ -1686,6 +1776,14 @@ export default function App() {
         ref={cardRef}
         style={{ left: CARD.x, top: CARD.y, width: CARD.w, height: CARD.h, borderRadius: CARD.r }}
       >
+        <div
+          className="card-resize"
+          title="拖动调整大小"
+          onPointerDown={startResize}
+          onPointerMove={moveResize}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+        />
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
             <div className="tools">
