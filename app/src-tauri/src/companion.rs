@@ -36,7 +36,9 @@ const DEEP_FOCUS_MS: u64 = 5 * 60 * 1000;
 /// Idle threshold (no keyboard/mouse input) for `DesktopState::Idle`.
 const IDLE_SECS: u64 = 180;
 /// Thrashing detection window & switch threshold.
-const THRASH_WINDOW_MS: u64 = 4 * 60 * 1000;
+/// 8 app switches within 2 minutes (15 s per app on average): ping-pong, not the normal
+/// editor ↔ terminal ↔ browser rhythm of work.
+const THRASH_WINDOW_MS: u64 = 2 * 60 * 1000;
 const THRASH_SWITCHES: usize = 8;
 /// Duration of a `Transition` window after leaving DND/DeepFocus.
 const TRANSITION_WINDOW_MS: u64 = 30 * 1000;
@@ -475,7 +477,9 @@ impl Companion {
             }
             _ => {
                 finished_span = s.spans.back().cloned();
-                let app_changed = s.spans.back().is_some_and(|l| l.app != sample.app || l.window_title != sample.window_title);
+                // Only a different app counts as a switch: changing tabs or files inside one
+                // app is reading or working, not thrashing.
+                let app_changed = s.spans.back().is_some_and(|l| l.app != sample.app);
                 s.spans.push_back(ActivitySpan {
                     app: sample.app.clone(),
                     window_title: sample.window_title.clone(),
@@ -1445,6 +1449,28 @@ mod tests {
         assert!(changed && left_dnd);
         assert_eq!(c.desktop_state(), DesktopState::Transition);
         assert!(!c.should_defer_non_urgent());
+    }
+
+    #[test]
+    fn normal_work_rhythm_and_tab_switching_are_not_thrashing() {
+        let c = Companion::new();
+        let mut t = 1_000_000;
+        // Editor ↔ terminal every 40 s for 8 minutes.
+        for i in 0..12 {
+            let s = if i % 2 == 0 { sample("Code", "main.rs", "/proj", false, 1) } else { sample("Terminal", "cargo test", "", false, 1) };
+            for _ in 0..10 {
+                c.record_sample(s.clone(), t);
+                t += 4_000;
+            }
+        }
+        assert_ne!(c.desktop_state(), DesktopState::Thrashing);
+        // Fast tab switching inside one browser.
+        let c = Companion::new();
+        for i in 0..20 {
+            c.record_sample(sample("Chrome", &format!("tab {}", i % 3), "", false, 1), t);
+            t += 4_000;
+        }
+        assert_ne!(c.desktop_state(), DesktopState::Thrashing);
     }
 
     #[test]

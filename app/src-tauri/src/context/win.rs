@@ -85,7 +85,11 @@ struct LastInputInfo {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    fn GetWindowLongW(hwnd: *mut std::ffi::c_void, index: i32) -> i32;
 }
+
+const GWL_STYLE: i32 = -16;
+const WS_CAPTION: u32 = 0x00C0_0000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -126,7 +130,10 @@ pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
             if GetWindowRect(hwnd, &mut wr).is_ok() {
                 let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                // A maximized window with a title bar covers the whole monitor too when the
+                // taskbar auto-hides: only a captionless one is really fullscreen.
+                let captioned = (GetWindowLongW(hwnd.0, GWL_STYLE) as u32 & WS_CAPTION) == WS_CAPTION;
+                if !captioned && GetMonitorInfoW(mon, &mut mi).as_bool() {
                     let mr = mi.rcMonitor;
                     wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
                 } else {
