@@ -215,11 +215,6 @@ export default function Dock() {
     setTimeout(() => invoke("whisper_accept", { id }), 120);
   };
 
-  const toggleCowork = (e: React.MouseEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    invoke("cowork_toggle", { goal: null, minutes: null }).catch(() => {});
-  };
-
   const onEyePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || busy.current) return;
     e.preventDefault();
@@ -374,19 +369,14 @@ export default function Dock() {
         )}
       </div>
       <div
-        className={`dock-eye ${dragging ? "dragging" : ""} ${pres.cowork ? "coworking" : ""}`}
+        className={`dock-eye ${dragging ? "dragging" : ""}`}
         ref={eyeRef}
         style={{ left: EYE.cx - EYE.size / 2, top: EYE.cy - EYE.size / 2 }}
         onPointerDown={onEyePointerDown}
         onPointerMove={onEyePointerMove}
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
-        onContextMenu={toggleCowork}
-        title={
-          pres.cowork
-            ? `同屏陪跑中：${pres.cowork.goal}（右键结束 · 点击打开）`
-            : "点击打开 · 拖动以移动 · 右键开启同屏陪跑"
-        }
+        title="点击打开 · 拖动以移动"
       >
         <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}

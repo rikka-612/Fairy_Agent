@@ -1559,12 +1559,33 @@ export default function App() {
 
   // Drag the card's bottom-left corner: it grows left and down, its top-right corner stays.
   const resizeRef = useRef<{ sx: number; sy: number; w: number; h: number; raf: number; last: [number, number] } | null>(null);
+  const resizeSyncRef = useRef<{ inFlight: boolean; pending: { w: number; h: number; done: boolean } | null }>({
+    inFlight: false,
+    pending: null,
+  });
   const applyCardSize = async (w: number, h: number, done: boolean) => {
-    const r = await invoke<{ dx: number; w: number; h: number }>("set_card_size", { w, h, done }).catch(() => null);
-    if (!r) return;
-    setCardWindow([r.w, r.h]);
-    setState((s) => (s ? { ...s, dx: r.dx, card: [r.w, r.h] } : s));
-    setCardTick((n) => n + 1);
+    const sync = resizeSyncRef.current;
+    if (sync.inFlight) {
+      sync.pending = { w, h, done: done || Boolean(sync.pending?.done) };
+      return;
+    }
+    sync.inFlight = true;
+    let cur: { w: number; h: number; done: boolean } | null = { w, h, done };
+    try {
+      while (cur) {
+        const next = cur;
+        sync.pending = null;
+        const r = await invoke<{ dx: number; w: number; h: number }>("set_card_size", next).catch(() => null);
+        if (r) {
+          setCardWindow([r.w, r.h]);
+          setState((s) => (s ? { ...s, dx: r.dx, card: [r.w, r.h] } : s));
+          if (next.done) setCardTick((n) => n + 1);
+        }
+        cur = sync.pending;
+      }
+    } finally {
+      sync.inFlight = false;
+    }
   };
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -1774,7 +1795,7 @@ export default function App() {
       <div
         className={`card ${glass ? "glass" : ""}`}
         ref={cardRef}
-        style={{ left: CARD.x, top: CARD.y, width: CARD.w, height: CARD.h, borderRadius: CARD.r }}
+        style={{ left: CARD.x, top: CARD.y, right: CARD.x, bottom: 48 - CARD.y, borderRadius: CARD.r }}
       >
         <div
           className="card-resize"
@@ -1930,7 +1951,7 @@ export default function App() {
         {!collapsing && dock !== "docked" && (
           <div
             className={`dot ${agentBusy ? "thinking" : status} ${flying ? "arriving" : ""}`}
-            style={{ left: DOT.cx - CARD.x - DOT.size / 2, top: DOT.cy - CARD.y - DOT.size / 2 }}
+            style={{ right: 26 - DOT.size / 2, top: 26 - DOT.size / 2 }}
             title={metrics}
           />
         )}

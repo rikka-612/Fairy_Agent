@@ -23,11 +23,8 @@ pub struct PresenceState {
     /// Ephemeral L2 whisper at the screen edge (never persisted unless clicked).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub whisper: Option<crate::companion::Whisper>,
-    /// L1 visual mood for FairyEye: "idle", "thinking", "alert", "cowork", "hint", "dnd", "sleepy".
+    /// L1 visual mood for FairyEye: "idle", "thinking", "alert", "hint", "dnd", "sleepy".
     pub eye_mood: &'static str,
-    /// Active opt-in Co-working session, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cowork: Option<crate::companion::CoWorkInfo>,
     /// Number of non-urgent notices currently deferred due to fullscreen / DND.
     pub deferred_count: usize,
 }
@@ -53,7 +50,6 @@ pub fn state(app: &AppHandle) -> PresenceState {
     let mut raw_notices = st.tasks.notices(None);
     raw_notices.splice(0..0, fairy_notice(&st));
     let active = st.tasks.active_count();
-    let cowork = st.companion.cowork_info();
     let defer = st.cfg.companion && st.companion.should_defer_non_urgent();
     let (notices, deferred_count, whisper) = if defer {
         let mut kept = Vec::new();
@@ -76,11 +72,11 @@ pub fn state(app: &AppHandle) -> PresenceState {
     let attention = notices.iter().any(|n| n.kind != "running") || whisper.is_some();
     let stay = match st.cfg.presence.as_str() {
         "always" => true,
-        "summon" => active > 0 || cowork.is_some(),
-        _ => active > 0 || attention || cowork.is_some(),
+        "summon" => active > 0,
+        _ => active > 0 || attention,
     };
     let eye_mood = st.companion.eye_mood(has_approval, active, deferred_count);
-    PresenceState { notices, active, stay, whisper, eye_mood, cowork, deferred_count }
+    PresenceState { notices, active, stay, whisper, eye_mood, deferred_count }
 }
 
 pub fn wants_to_stay(app: &AppHandle) -> bool {
@@ -91,7 +87,7 @@ pub fn wants_to_stay(app: &AppHandle) -> bool {
 fn should_appear(app: &AppHandle, s: &PresenceState) -> bool {
     let st = app.state::<App>();
     match st.cfg.presence.as_str() {
-        "summon" => s.notices.iter().any(|n| n.kind == "approval") || s.cowork.is_some(),
+        "summon" => s.notices.iter().any(|n| n.kind == "approval"),
         _ => s.stay,
     }
 }

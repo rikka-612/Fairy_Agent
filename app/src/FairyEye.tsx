@@ -8,12 +8,11 @@ import type React from "react";
 /**
  * Eye visual states:
  * - "alert": something needs the user (an approval): the eye glances out and glows amber.
- * - "cowork": active opt-in co-working session: subtle cyan/teal companion halo.
  * - "hint": L1 quiet presence (deferred notice or soft whisper available).
  * - "dnd": softly dimmed while the user is in fullscreen/meetings.
  * - "sleepy": calm low-contrast late-night presence.
  */
-export type FairyState = "idle" | "thinking" | "alert" | "cowork" | "hint" | "dnd" | "sleepy";
+export type FairyState = "idle" | "thinking" | "alert" | "hint" | "dnd" | "sleepy";
 export type FairyGlitch = "in" | "out" | null;
 
 // Geometry from mascot-geometry.js.

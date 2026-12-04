@@ -47,7 +47,6 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 用户想给助手加能力、装 skill（技能说明包，比如一个 GitHub 链接或本地文件夹）时调用 install_skill；它会先显示确认卡片，用户点安装才算装上，别说成已经装好。\
 skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\n\
 用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
-用户明确想让你接下来陪着做一件事（如“陪我看这篇论文”“接下来半小时陪我修这个 bug”）时，调用 start_cowork 开启同屏陪跑；用户说不用陪了就调用 stop_cowork。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
 建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
@@ -271,7 +270,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 /// Tools whose call changes something (what a "done" in a reply must rest on).
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
-    "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup", "start_cowork", "stop_cowork",
+    "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
     "update_settings", "api_key_setup", "remove_skill",
 ];
 
@@ -669,7 +668,6 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     t.extend(schedule_tools());
     t.extend(crate::mail::tools());
     t.extend(crate::mail::account_tools());
-    t.extend(crate::companion::tools());
     t.extend(crate::onboard::tools());
     t.extend(crate::skills::tools());
     if can_react {
@@ -746,10 +744,6 @@ fn system_prompt(app: &AppHandle) -> String {
         let act = st.companion.recent_activity_block();
         if !act.is_empty() {
             s += &format!("\n\n{act}");
-        }
-        let cowork = st.companion.cowork_prompt_block();
-        if !cowork.is_empty() {
-            s += &format!("\n\n{cowork}");
         }
     }
     let upcoming = schedule::list_text(&st);
@@ -1269,7 +1263,6 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_disconnect" => crate::mail::disconnect(&st, args["forget"].as_bool().unwrap_or(false)),
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
-        "start_cowork" | "stop_cowork" => crate::companion::run_tool(app, &c.name, &args).unwrap_or_default(),
         "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
         "list_skills" | "remove_skill" => crate::skills::run_tool(app, &c.name, &args),
         other => format!("工具 {other} 现在不可用。"),

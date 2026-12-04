@@ -32,27 +32,20 @@ export type Notice = {
 };
 export type Whisper = {
   id: string;
-  kind: "wake" | "cross_signal" | "stuck" | "cowork";
+  kind: "wake" | "cross_signal";
   text: string;
   actionLabel?: string;
   captureScreen: boolean;
   atMs: number;
   ttlMs: number;
 };
-export type CoWorkInfo = {
-  goal: string;
-  boundApp: string;
-  startedMs: number;
-  expiresMs: number;
-};
-export type EyeMood = "idle" | "thinking" | "alert" | "cowork" | "hint" | "dnd" | "sleepy";
+export type EyeMood = "idle" | "thinking" | "alert" | "hint" | "dnd" | "sleepy";
 export type PresenceState = {
   notices: Notice[];
   active: number;
   stay: boolean;
   whisper?: Whisper | null;
   eyeMood?: EyeMood;
-  cowork?: CoWorkInfo | null;
   deferredCount?: number;
 };
 

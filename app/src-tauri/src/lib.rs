@@ -70,7 +70,7 @@ struct App {
     schedule: schedule::Schedule,
     /// The user's mailbox, read only (mail/).
     mail: mail::Mail,
-    /// Ambient desktop companion: local activity ring buffer, state machine, whispers, cowork.
+    /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
@@ -245,10 +245,14 @@ const SPARE_W: f64 = 100.0;
 /// down from the launcher; without it the window is card-wide from the start, the
 /// launcher sits at its right edge, and expanding only grows downward.
 fn place(win: &WebviewWindow, mode: PanelMode, anchor: (i32, i32)) -> f64 {
-    place_with_height(win, mode, anchor, PanelMode::Compact.size().1)
+    place_inner(win, mode, anchor, PanelMode::Compact.size().1, false)
 }
 
-fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32), compact_h: f64) -> f64 {
+fn place_with_height(win: &WebviewWindow, mode: PanelMode, anchor: (i32, i32), compact_h: f64) -> f64 {
+    place_inner(win, mode, anchor, compact_h, false)
+}
+
+fn place_inner(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32), compact_h: f64, sync_card_blur: bool) -> f64 {
     let monitor = win
         .available_monitors()
         .ok()
@@ -296,17 +300,30 @@ fn place_with_height(win: &WebviewWindow, mode: PanelMode, (ax, ay): (i32, i32),
         PanelMode::Card => (cw, ch),
     };
     let a = uiscale::applied();
-    set_frame(win, ax - px(dx), ay, px(w), px(h), (w * a, h * a));
+    set_frame(win, ax - px(dx), ay, px(w), px(h), (w * a, h * a), sync_card_blur);
     dx
 }
 
 /// Move + resize atomically (no intermediate frame): one SetWindowPos on Windows,
 /// one NSWindow setFrame: on macOS, waited for so callers see the new frame.
-fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f64, f64)) {
+fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f64, f64), sync_card_blur: bool) {
     #[cfg(target_os = "macos")]
     {
         let addr = ns_window_addr(win);
-        let run = move || panel_macos::set_frame(addr as *mut std::ffi::c_void, x, y, logical.0, logical.1);
+        let run = move || {
+            if sync_card_blur {
+                let region = panel_macos::Region {
+                    x: 14.0,
+                    y: 14.0,
+                    w: (logical.0 - 28.0).max(0.0),
+                    h: (logical.1 - 48.0).max(0.0),
+                    r: 20.0,
+                };
+                panel_macos::set_frame_and_blur(addr as *mut std::ffi::c_void, x, y, logical.0, logical.1, region);
+            } else {
+                panel_macos::set_frame(addr as *mut std::ffi::c_void, x, y, logical.0, logical.1);
+            }
+        };
         if objc2::MainThreadMarker::new().is_some() {
             run();
         } else {
@@ -317,6 +334,8 @@ fn set_frame(win: &WebviewWindow, x: i32, y: i32, pw: i32, ph: i32, logical: (f6
         }
         let _ = (pw, ph);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = sync_card_blur;
     #[cfg(windows)]
     if let Ok(h) = win.hwnd() {
         use windows::Win32::Foundation::HWND;
@@ -406,7 +425,7 @@ fn set_card_size(app: AppHandle, state: State<App>, w: f64, h: f64, done: bool) 
     let h = room_below.map_or(h, |r| h.min(r));
     *CARD_SIZE.lock().unwrap() = (w.max(CARD_DEFAULT.0), h.max(CARD_MIN_H));
     if let Some(anchor) = anchor {
-        g.dx = place(&win, PanelMode::Card, anchor);
+        g.dx = place_inner(&win, PanelMode::Card, anchor, PanelMode::Compact.size().1, true);
     }
     // What `place` actually applied (it fits the card to the monitor).
     let size = win
@@ -499,7 +518,7 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
                         chosen.last_active = std::time::Instant::now();
                         state.timeline.touch_topic(&chosen);
                         if let Some(cur) = g.current.take() {
-                            card_later(&state, &cur);
+                            card_later(app, &state, &cur);
                             session::archive(&mut g.history, cur);
                         }
                         g.current = Some(chosen);
@@ -515,7 +534,7 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
         };
         if !continues {
             if let Some(cur) = g.current.take() {
-                card_later(&state, &cur);
+                card_later(app, &state, &cur);
                 session::archive(&mut g.history, cur);
                 session::save_history(&state.db, None, &g.history);
             }
@@ -939,7 +958,7 @@ fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
         // Back on screen: like new activity, it moves to the end of the timeline.
         state.timeline.touch_topic(&chosen);
         if let Some(cur) = g.current.take() {
-            card_later(state, &cur);
+            card_later(app, state, &cur);
             session::archive(&mut g.history, cur);
         }
         let is_agent = chosen.agent.is_some();
@@ -1015,12 +1034,12 @@ fn delete_conversation(app: AppHandle, state: State<App>, id: String) -> PanelSt
 }
 
 #[tauri::command]
-fn new_conversation(state: State<App>) -> PanelState {
+fn new_conversation(app: AppHandle, state: State<App>) -> PanelState {
     {
         let mut g = state.inner.lock().unwrap();
         g.view = View::Short;
         if let Some(cur) = g.current.take() {
-            card_later(&state, &cur);
+            card_later(&app, &state, &cur);
             session::archive(&mut g.history, cur);
         }
         g.continued = false;
@@ -1331,7 +1350,7 @@ async fn run_task(
                         st.timeline.touch_topic(c);
                         // Already archived (the user moved on): card it now, as archiving would have.
                         if in_history {
-                            card_later(&st, c);
+                            card_later(&app, &st, c);
                         }
                         true
                     }
@@ -1628,11 +1647,11 @@ fn run_memory_tool(mem: &Memory, call: &llm::ToolCall, workspace: &str) -> (Stri
 /// Card a finished conversation in the background (a cheap model call), so `recall`
 /// can find it later. Skips conversations from before memory existed and ones whose
 /// card is already up to date.
-fn card_later(state: &App, conv: &Conversation) {
+fn card_later(app: &AppHandle, state: &App, conv: &Conversation) {
     if conv.turns.is_empty() || conv.updated_at < state.memory.since() || !state.memory.needs_card(&conv.id, conv.turns.len()) {
         return;
     }
-    let (llm, cfg, mem, conv) = (state.llm.clone(), state.cfg.clone(), state.memory.clone(), conv.clone());
+    let (app, llm, cfg, mem, conv) = (app.clone(), state.llm.clone(), state.cfg.clone(), state.memory.clone(), conv.clone());
     let timeline = state.timeline.clone();
     tauri::async_runtime::spawn(async move {
         let workspace = conv.workspace().unwrap_or_default();
@@ -1640,8 +1659,25 @@ fn card_later(state: &App, conv: &Conversation) {
         match llm.complete_json(&cfg, &cfg.model, memory::card_prompt(&text)).await {
             Some(v) => match memory::card_from(&conv.id, &conv, &workspace, &v) {
                 Some(card) => {
+                    let title = card.title.clone();
                     timeline.set_card(&card.id, &card.title, &card.summary);
                     mem.put_card(card);
+                    if !title.is_empty() {
+                        let st = app.state::<App>();
+                        let mut guard = st.inner.lock().unwrap();
+                        let g = &mut *guard;
+                        let target = g
+                            .history
+                            .iter_mut()
+                            .chain(g.current.iter_mut())
+                            .find(|c| c.id == conv.id && !c.by_fairy);
+                        if let Some(c) = target {
+                            if c.title.as_deref() != Some(title.as_str()) {
+                                c.title = Some(title);
+                                session::save_history(&st.db, g.current.as_ref(), &g.history);
+                            }
+                        }
+                    }
                     // A conversation carded again (it went on) adds only what is new;
                     // the reconcile step drops repeats.
                     facts::absorb(&mem, &llm, &cfg, facts::parse(&v, &conv.id, conv.updated_at)).await;
@@ -1740,8 +1776,20 @@ pub fn run() {
             let db = Arc::new(db::Db::open(&data.join("rikka.db")).map_err(|e| format!("opening the database failed: {e}"))?);
             let doc = |name| db::DocStore::new(db.clone(), name);
             let embedder = Arc::new(embed::Embedder::new(data.join("models")));
-            let history = session::load_history(&db, &data.join("history.json"));
+            let mut history = session::load_history(&db, &data.join("history.json"));
             let memory = Arc::new(Memory::new(data.join("memory"), db.clone(), embedder.clone()));
+            let mut titled = false;
+            for c in &mut history {
+                if !c.by_fairy && c.title.is_none() {
+                    if let Some(title) = memory.card(&c.id).map(|card| card.title).filter(|t| !t.is_empty()) {
+                        c.title = Some(title);
+                        titled = true;
+                    }
+                }
+            }
+            if titled {
+                session::save_history(&db, None, &history);
+            }
             let tasks = Arc::new(Tasks::load(doc("tasks"), Some(&data.join("tasks.json"))));
             let timeline = Arc::new(Timeline::load(doc("timeline"), Some(&data.join("timeline.json")), &history, &memory));
             let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), &cfg);
@@ -1774,7 +1822,7 @@ pub fn run() {
                 let st = app.state::<App>();
                 let g = st.inner.lock().unwrap();
                 for c in &g.history {
-                    card_later(&st, c);
+                    card_later(app.handle(), &st, c);
                 }
             }
 
@@ -1981,7 +2029,6 @@ pub fn run() {
             presence::dock_regions,
             companion::whisper_accept,
             companion::whisper_dismiss,
-            companion::cowork_toggle,
             ask
         ])
         .run(tauri::generate_context!())

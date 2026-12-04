@@ -9,12 +9,11 @@
 //!    Window titles are third-party text (a web page sets its own): everything derived
 //!    from them is passed to the model as untrusted reference data.
 //! 2. Local desktop state machine (`Normal`, `DeepFocus`, `DoNotDisturb`, `Transition`,
-//!    `Thrashing`, `Idle`): enables Smart Deferral (holding non-urgent notices while in
+//!    `Idle`): enables Smart Deferral (holding non-urgent notices while in
 //!    fullscreen/meetings/deep focus and delivering them on the next boundary).
-//! 3. Progressive Presence: L1 eye moods (`idle`, `thinking`, `alert`, `cowork`, `hint`,
+//! 3. Progressive Presence: L1 eye moods (`idle`, `thinking`, `alert`, `hint`,
 //!    `dnd`, `sleepy`) and L2 Ephemeral Whispers (short, auto-fading edge hints that
 //!    never pollute the main conversation unless clicked, with negative-feedback backoff).
-//! 4. Opt-in Co-working sessions (`start_cowork` / `stop_cowork` / right-click eye).
 
 use super::*;
 use crate::context::AmbientSample;
@@ -35,11 +34,6 @@ const MAX_SPANS: usize = 120;
 const DEEP_FOCUS_MS: u64 = 5 * 60 * 1000;
 /// Idle threshold (no keyboard/mouse input) for `DesktopState::Idle`.
 const IDLE_SECS: u64 = 180;
-/// Thrashing detection window & switch threshold.
-/// 8 app switches within 2 minutes (15 s per app on average): ping-pong, not the normal
-/// editor ↔ terminal ↔ browser rhythm of work.
-const THRASH_WINDOW_MS: u64 = 2 * 60 * 1000;
-const THRASH_SWITCHES: usize = 8;
 /// Duration of a `Transition` window after leaving DND/DeepFocus.
 const TRANSITION_WINDOW_MS: u64 = 30 * 1000;
 /// Minimum dwell time in a workspace before checking cross-signal matches.
@@ -52,9 +46,6 @@ const MAX_WAKE_AGE_MS: u64 = 5 * 60 * 1000;
 const MIN_WHISPER_GAP_MS: u64 = 12 * 60 * 1000;
 /// Default auto-fade TTL for an L2 whisper.
 const DEFAULT_WHISPER_TTL_MS: u64 = 9_000;
-/// Default Co-working session duration (minutes).
-const DEFAULT_COWORK_MINS: u64 = 30;
-const MAX_COWORK_MINS: u64 = 180;
 /// Stay on a new non-private interface for this long before taking a 1-line visual digest.
 const DWELL_CAPTURE_MS: u64 = 3 * 60 * 1000;
 /// Do not re-capture the exact same interface within this cooldown.
@@ -183,7 +174,6 @@ pub enum DesktopState {
     DeepFocus,
     DoNotDisturb,
     Transition,
-    Thrashing,
     Idle,
 }
 
@@ -243,7 +233,7 @@ pub struct JournalEntry {
 #[serde(rename_all = "camelCase")]
 pub struct Whisper {
     pub id: String,
-    /// "wake" | "cross_signal" | "stuck" | "cowork"
+    /// "wake" | "cross_signal"
     pub kind: String,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,16 +249,6 @@ pub struct Whisper {
     pub ttl_ms: u64,
 }
 
-/// Active opt-in Co-working session info exposed to the UI.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoWorkInfo {
-    pub goal: String,
-    pub bound_app: String,
-    pub started_ms: u64,
-    pub expires_ms: u64,
-}
-
 #[derive(Default)]
 struct BackoffKind {
     last_shown_ms: u64,
@@ -278,8 +258,6 @@ struct BackoffKind {
 #[derive(Default)]
 struct State {
     spans: VecDeque<ActivitySpan>,
-    /// Timestamps of recent app/window switches `(ms, app_name)` for thrashing detection.
-    switches: VecDeque<(u64, String)>,
     desktop_state: DesktopState,
     transition_until_ms: u64,
     last_sample: AmbientSample,
@@ -294,8 +272,6 @@ struct State {
     seen_sources: (String, HashSet<String>),
     /// Last wake timestamp (`woke_ms`) already evaluated for a wake whisper.
     last_greeted_wake_ms: u64,
-    /// Active opt-in Co-working session.
-    cowork: Option<CoWorkInfo>,
     /// Persisted daily desktop trajectory entries (fed into reflect.rs).
     journal: Vec<JournalEntry>,
     /// Daily 3-min dwell screenshot digest count: `(YYYY-MM-DD, count)`.
@@ -343,9 +319,6 @@ impl Companion {
     /// True when non-urgent notifications should be held until the user hits a boundary.
     pub fn should_defer_non_urgent(&self) -> bool {
         let s = self.state.lock().unwrap();
-        if s.cowork.as_ref().is_some_and(|c| c.expires_ms > tasks::now_ms()) {
-            return false;
-        }
         matches!(s.desktop_state, DesktopState::DoNotDisturb)
     }
 
@@ -371,38 +344,6 @@ impl Companion {
         None
     }
 
-    /// Current active Co-working session (prunes if expired).
-    pub fn cowork_info(&self) -> Option<CoWorkInfo> {
-        let mut s = self.state.lock().unwrap();
-        let now = tasks::now_ms();
-        if let Some(c) = &s.cowork {
-            if now >= c.expires_ms {
-                s.cowork = None;
-                return None;
-            }
-            return Some(c.clone());
-        }
-        None
-    }
-
-    pub fn start_cowork(&self, goal: String, bound_app: String, minutes: u64) -> CoWorkInfo {
-        let now = tasks::now_ms();
-        let mins = minutes.clamp(5, MAX_COWORK_MINS);
-        let info = CoWorkInfo {
-            goal: if goal.trim().is_empty() { "同屏陪跑".into() } else { goal.trim().to_string() },
-            bound_app: bound_app.trim().to_string(),
-            started_ms: now,
-            expires_ms: now + mins * 60 * 1000,
-        };
-        let mut s = self.state.lock().unwrap();
-        s.cowork = Some(info.clone());
-        info
-    }
-
-    pub fn stop_cowork(&self) -> bool {
-        self.state.lock().unwrap().cowork.take().is_some()
-    }
-
     /// Compute the L1 visual mood for `FairyEye`.
     pub fn eye_mood(&self, has_approval: bool, active_tasks: usize, deferred_count: usize) -> &'static str {
         if has_approval {
@@ -413,9 +354,6 @@ impl Companion {
         }
         let now = tasks::now_ms();
         let s = self.state.lock().unwrap();
-        if s.cowork.as_ref().is_some_and(|c| c.expires_ms > now) {
-            return "cowork";
-        }
         if s.desktop_state == DesktopState::DoNotDisturb {
             return "dnd";
         }
@@ -434,21 +372,6 @@ impl Companion {
     pub fn recent_activity_block(&self) -> String {
         let s = self.state.lock().unwrap();
         format_activity_block(&s.spans, tasks::now_ms())
-    }
-
-    /// Active co-working block for Fairy's system prompt, if a session is running.
-    pub fn cowork_prompt_block(&self) -> String {
-        let Some(c) = self.cowork_info() else {
-            return String::new();
-        };
-        let left_mins = c.expires_ms.saturating_sub(tasks::now_ms()) / 60_000;
-        let bound = if c.bound_app.is_empty() { String::new() } else { format!("（主要围绕 {}）", c.bound_app) };
-        format!(
-            "<cowork_session>\n当前处于用户主动开启的「同屏陪跑」模式{bound}，目标：{}，剩余约 {} 分钟。\
-用户问到当前工作时可以更主动地结合屏幕和近期桌面轨迹给建议；用户说结束时调用 stop_cowork。\n</cowork_session>",
-            c.goal,
-            left_mins.max(1)
-        )
     }
 
     /// Record one ambient sample; returns `(state_changed, left_dnd_or_focus)` so the
@@ -477,8 +400,7 @@ impl Companion {
             }
             _ => {
                 finished_span = s.spans.back().cloned();
-                // Only a different app counts as a switch: changing tabs or files inside one
-                // app is reading or working, not thrashing.
+                // Only a different app counts as a switch (for leaving DeepFocus / DND).
                 let app_changed = s.spans.back().is_some_and(|l| l.app != sample.app);
                 s.spans.push_back(ActivitySpan {
                     app: sample.app.clone(),
@@ -501,15 +423,9 @@ impl Companion {
             }
         }
 
-        // Prune old spans & switches.
+        // Prune old spans.
         while s.spans.front().is_some_and(|sp| now_ms.saturating_sub(sp.end_ms) > HISTORY_WINDOW_MS) {
             s.spans.pop_front();
-        }
-        if switched && !private {
-            s.switches.push_back((now_ms, sample.app.clone()));
-        }
-        while s.switches.front().is_some_and(|(t, _)| now_ms.saturating_sub(*t) > THRASH_WINDOW_MS) {
-            s.switches.pop_front();
         }
 
         // Compute new desktop state.
@@ -524,9 +440,7 @@ impl Companion {
             if left_shield {
                 s.transition_until_ms = now_ms + TRANSITION_WINDOW_MS;
             }
-            if is_thrashing(&s.switches, sample.idle_secs) {
-                DesktopState::Thrashing
-            } else if is_deep_focus(&s.spans, &sample, now_ms) {
+            if is_deep_focus(&s.spans, &sample, now_ms) {
                 DesktopState::DeepFocus
             } else if now_ms < s.transition_until_ms {
                 DesktopState::Transition
@@ -795,7 +709,6 @@ fn base_cooldown_ms(kind: &str) -> u64 {
     match kind {
         "wake" => 4 * 3600 * 1000,
         "cross_signal" => 30 * 60 * 1000,
-        "stuck" => 45 * 60 * 1000,
         _ => 30 * 60 * 1000,
     }
 }
@@ -891,14 +804,6 @@ fn is_deep_focus(spans: &VecDeque<ActivitySpan>, sample: &AmbientSample, now_ms:
     continuous_ms >= DEEP_FOCUS_MS
 }
 
-fn is_thrashing(switches: &VecDeque<(u64, String)>, idle_secs: u64) -> bool {
-    if idle_secs >= 30 || switches.len() < THRASH_SWITCHES {
-        return false;
-    }
-    let unique_apps: HashSet<&str> = switches.iter().map(|(_, a)| a.as_str()).collect();
-    unique_apps.len() >= 2 && unique_apps.len() <= 4
-}
-
 fn format_activity_block(spans: &VecDeque<ActivitySpan>, now_ms: u64) -> String {
     const WINDOW_MS: u64 = 25 * 60 * 1000;
     // Merge adjacent spans that share the same app + label.
@@ -990,7 +895,7 @@ fn short_title(s: &str, max: usize) -> String {
     }
 }
 
-/// Evaluate the 3 pure-local proactive triggers (wake return, cross-signal, stuck)
+/// Evaluate the pure-local proactive triggers (wake return, cross-signal)
 /// and emit at most one L2 whisper if appropriate. Never calls an LLM or takes a screenshot.
 fn evaluate_triggers(app: &AppHandle, now_ms: u64) {
     let st = app.state::<App>();
@@ -1042,25 +947,6 @@ fn evaluate_triggers(app: &AppHandle, now_ms: u64) {
                     return;
                 }
             }
-        }
-    }
-
-    // 3. Stuck / thrashing gentle step (NO background screenshot; only if user clicks).
-    if st.companion.desktop_state() == DesktopState::Thrashing && st.companion.cowork_info().is_none() {
-        let w = Whisper {
-            id: new_whisper_id(),
-            kind: "stuck".into(),
-            text: "来回切了好几次，要我瞄一眼屏幕吗？".into(),
-            action_label: Some("看一眼".into()),
-            capture_screen: true,
-            open_prompt: "我刚才在几个窗口间来回切换有点卡住，帮我看看当前屏幕和最近的操作上下文，直接指出可能的问题或建议。".into(),
-            at_ms: now_ms,
-            ttl_ms: DEFAULT_WHISPER_TTL_MS,
-            mail_id: None,
-        };
-        if st.companion.try_emit_whisper(w, None, st.cfg.companion_whispers_per_day, now_ms) {
-            log!("companion: emitted stuck whisper");
-            presence::refresh(app);
         }
     }
 }
@@ -1235,18 +1121,13 @@ pub fn setup(app: &AppHandle) {
             let sample = context::probe_ambient();
             let now_ms = tasks::now_ms();
             let (state_changed, left_dnd) = h.state::<App>().companion.record_sample(sample, now_ms);
-            // Also prune expired whispers / cowork sessions and refresh UI if needed.
+            // Also prune expired whispers and refresh UI if needed.
             let expired_whisper = {
                 let st = h.state::<App>();
                 let had = st.companion.state.lock().unwrap().whisper.is_some();
                 had && st.companion.active_whisper().is_none()
             };
-            let expired_cowork = {
-                let st = h.state::<App>();
-                let had = st.companion.state.lock().unwrap().cowork.is_some();
-                had && st.companion.cowork_info().is_none()
-            };
-            if state_changed || left_dnd || expired_whisper || expired_cowork {
+            if state_changed || left_dnd || expired_whisper {
                 let h2 = h.clone();
                 let _ = h.run_on_main_thread(move || presence::refresh(&h2));
             }
@@ -1256,47 +1137,6 @@ pub fn setup(app: &AppHandle) {
             }
         }
     });
-}
-
-/// Tools exposed to Fairy for opt-in Co-working sessions.
-pub fn tools() -> Vec<Value> {
-    vec![
-        json!({"type": "function", "function": {
-            "name": "start_cowork",
-            "description": "开启用户主动请求的「同屏陪跑」模式（例如用户说“陪我看这篇论文”“接下来半小时陪我修这个 bug”）。开启后屏幕边缘的蓝眼睛会亮起陪跑光环，到期自动结束。",
-            "parameters": {"type": "object", "properties": {
-                "goal": {"type": "string", "description": "一起在做的事情简述，不超过 20 字"},
-                "minutes": {"type": "integer", "description": "持续分钟数，默认 30，最长 180"}
-            }, "required": ["goal"]}
-        }}),
-        json!({"type": "function", "function": {
-            "name": "stop_cowork",
-            "description": "结束当前的「同屏陪跑」模式，恢复平时的克制静默状态。",
-            "parameters": {"type": "object", "properties": {}}
-        }}),
-    ]
-}
-
-pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> Option<String> {
-    let st = app.state::<App>();
-    match name {
-        "start_cowork" => {
-            let goal = args["goal"].as_str().unwrap_or("同屏陪跑").to_string();
-            let mins = args["minutes"].as_u64().unwrap_or(DEFAULT_COWORK_MINS);
-            let bound = st.inner.lock().unwrap().snapshot.app.clone();
-            let info = st.companion.start_cowork(goal, bound, mins);
-            let h = app.clone();
-            let _ = app.run_on_main_thread(move || presence::refresh(&h));
-            Some(format!("已开启同屏陪跑（{}，约 {} 分钟）。", info.goal, mins.clamp(5, MAX_COWORK_MINS)))
-        }
-        "stop_cowork" => {
-            let stopped = st.companion.stop_cowork();
-            let h = app.clone();
-            let _ = app.run_on_main_thread(move || presence::refresh(&h));
-            Some(if stopped { "已结束同屏陪跑，恢复静默陪伴。".into() } else { "当前没有在同屏陪跑。".into() })
-        }
-        _ => None,
-    }
 }
 
 /// User clicked an L2 whisper action: capture screen if requested, open Fairy main
@@ -1355,24 +1195,6 @@ pub fn whisper_dismiss(app: AppHandle, id: String, explicit: bool) {
         log!("companion: whisper {id} dismissed (explicit={explicit})");
         presence::refresh(&app);
     }
-}
-
-/// Toggle opt-in Co-working mode directly from the dock eye (e.g. right-click).
-#[tauri::command]
-pub fn cowork_toggle(app: AppHandle, goal: Option<String>, minutes: Option<u64>) -> Option<CoWorkInfo> {
-    let st = app.state::<App>();
-    let res = if st.companion.cowork_info().is_some() {
-        st.companion.stop_cowork();
-        None
-    } else {
-        let bound = st.companion.last_sample().app;
-        let g = goal.unwrap_or_else(|| {
-            if bound.is_empty() { "同屏陪跑".into() } else { format!("陪你用 {bound}") }
-        });
-        Some(st.companion.start_cowork(g, bound, minutes.unwrap_or(DEFAULT_COWORK_MINS)))
-    };
-    presence::refresh(&app);
-    res
 }
 
 #[cfg(test)]
@@ -1452,50 +1274,12 @@ mod tests {
     }
 
     #[test]
-    fn normal_work_rhythm_and_tab_switching_are_not_thrashing() {
-        let c = Companion::new();
-        let mut t = 1_000_000;
-        // Editor ↔ terminal every 40 s for 8 minutes.
-        for i in 0..12 {
-            let s = if i % 2 == 0 { sample("Code", "main.rs", "/proj", false, 1) } else { sample("Terminal", "cargo test", "", false, 1) };
-            for _ in 0..10 {
-                c.record_sample(s.clone(), t);
-                t += 4_000;
-            }
-        }
-        assert_ne!(c.desktop_state(), DesktopState::Thrashing);
-        // Fast tab switching inside one browser.
-        let c = Companion::new();
-        for i in 0..20 {
-            c.record_sample(sample("Chrome", &format!("tab {}", i % 3), "", false, 1), t);
-            t += 4_000;
-        }
-        assert_ne!(c.desktop_state(), DesktopState::Thrashing);
-    }
-
-    #[test]
-    fn thrashing_detected_on_rapid_app_switches() {
-        let c = Companion::new();
-        let mut t = 1_000_000;
-        for i in 0..10 {
-            let s = if i % 2 == 0 {
-                sample("Code", "error.rs", "/proj", false, 1)
-            } else {
-                sample("Chrome", "Rust E0425 stackoverflow", "", false, 1)
-            };
-            c.record_sample(s, t);
-            t += 10_000;
-        }
-        assert_eq!(c.desktop_state(), DesktopState::Thrashing);
-    }
-
-    #[test]
     fn whisper_backoff_and_daily_cap_enforce_restraint() {
         let c = Companion::new();
         let t0 = 10_000_000;
         let mk = |id: &str, at: u64| Whisper {
             id: id.into(),
-            kind: "stuck".into(),
+            kind: "cross_signal".into(),
             text: "hi".into(),
             action_label: None,
             capture_screen: false,
@@ -1507,12 +1291,12 @@ mod tests {
         assert!(c.try_emit_whisper(mk("w1", t0), None, 2, t0));
         // Cannot stack a second whisper while one is active.
         assert!(!c.try_emit_whisper(mk("w2", t0 + 1000), None, 2, t0 + 1000));
-        // Dismiss explicitly -> streak increases, cooldown doubles.
+        // Dismiss explicitly -> streak increases, cooldown quadruples.
         assert!(c.dismiss_whisper_at("w1", true, t0 + 2000));
-        // Base cooldown (45m) is not enough after explicit dismissal (45m * 4 = 180m).
-        assert!(!c.try_emit_whisper(mk("w2", t0 + 50 * 60 * 1000), None, 2, t0 + 50 * 60 * 1000));
-        // After 185m it is allowed again.
-        assert!(c.try_emit_whisper(mk("w2", t0 + 185 * 60 * 1000), None, 2, t0 + 185 * 60 * 1000));
+        // Base cooldown (30m) is not enough after explicit dismissal (30m * 4 = 120m).
+        assert!(!c.try_emit_whisper(mk("w2", t0 + 35 * 60 * 1000), None, 2, t0 + 35 * 60 * 1000));
+        // After 125m it is allowed again.
+        assert!(c.try_emit_whisper(mk("w2", t0 + 125 * 60 * 1000), None, 2, t0 + 125 * 60 * 1000));
         // Accepting resets streak, but daily cap (2) still blocks a third.
         assert!(c.accept_whisper("w2").is_some());
         assert!(!c.try_emit_whisper(mk("w3", t0 + 400 * 60 * 1000), None, 2, t0 + 400 * 60 * 1000));

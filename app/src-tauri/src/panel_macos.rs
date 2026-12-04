@@ -127,6 +127,21 @@ pub fn set_frame(ns_window: *mut c_void, x: i32, y: i32, w: f64, h: f64) {
     win.setFrame_display(rect, true);
 }
 
+/// Move, resize, and immediately sync the primary blur view in one main-thread turn so
+/// `NSWindow` and `NSVisualEffectView` never paint out of sync while dragging to resize.
+pub fn set_frame_and_blur(ns_window: *mut c_void, x: i32, y: i32, w: f64, h: f64, region: Region) {
+    let (Some(win), Some(mtm)) = (window(ns_window), MainThreadMarker::new()) else { return };
+    let scale = win.backingScaleFactor();
+    let Some(primary_h) = objc2_app_kit::NSScreen::screens(mtm).firstObject().map(|s| s.frame().size.height) else {
+        return;
+    };
+    let (left, top) = (x as f64 / scale, y as f64 / scale);
+    let rect = NSRect::new(NSPoint::new(left, primary_h - top - h), NSSize::new(w, h));
+    win.setFrame_display(rect, false);
+    set_regions(ns_window, &[region], 0.0);
+    win.displayIfNeeded();
+}
+
 /// Move a window so its top-left corner is at Tauri's physical (x, y); size unchanged.
 pub fn set_top_left(ns_window: *mut c_void, x: i32, y: i32) {
     let (Some(win), Some(mtm)) = (window(ns_window), MainThreadMarker::new()) else { return };
@@ -211,15 +226,19 @@ pub fn set_regions(ns_window: *mut c_void, regions: &[Region], fade_ms: f64) {
             content.addSubview_positioned_relativeTo(&v, NSWindowOrderingMode::Below, None);
             blurs.push((v, None));
         }
-        // Reposition outside the animation group so frames jump instead of sliding;
-        // a view whose logical region changed restarts its fade from transparent, while
-        // a window-height change alone keeps its frame synced without flickering.
+        // Reposition outside the animation group so frames jump instead of sliding.
+        // Only restart the fade from transparent when a view appears from hidden or jumps
+        // to a different origin (e.g. pill → card); in-place resizes (same x/y) and
+        // instant updates (fade_ms <= 0) keep their current alpha so dragging never flashes.
         for (i, (view, current)) in blurs.iter_mut().enumerate() {
             if let Some(r) = regions.get(i).copied() {
                 let y = if flipped { r.y } else { height - r.y - r.h };
                 let target = NSRect::new(NSPoint::new(r.x, y), NSSize::new(r.w, r.h));
                 if *current != Some(r) {
-                    view.setAlphaValue(0.0);
+                    let same_origin = current.is_some_and(|p| p.x == r.x && p.y == r.y);
+                    if fade_ms > 0.0 && !same_origin {
+                        view.setAlphaValue(0.0);
+                    }
                     view.setFrame(target);
                     if let Some(layer) = view.layer() {
                         layer.setCornerRadius(r.r);
@@ -228,6 +247,14 @@ pub fn set_regions(ns_window: *mut c_void, regions: &[Region], fade_ms: f64) {
                     view.setFrame(target);
                 }
             }
+        }
+        if fade_ms <= 0.0 {
+            for (i, (view, current)) in blurs.iter_mut().enumerate() {
+                let region = regions.get(i).copied();
+                view.setAlphaValue(if region.is_some() { 1.0 } else { 0.0 });
+                *current = region;
+            }
+            return;
         }
         NSAnimationContext::beginGrouping();
         let ctx = NSAnimationContext::currentContext();
