@@ -58,8 +58,10 @@ pub fn state(app: &AppHandle) -> PresenceState {
     let (notices, deferred_count, whisper) = if defer {
         let mut kept = Vec::new();
         let mut held = 0usize;
+        // A reminder the user set is time-bound: it is delivered even in fullscreen / DND.
+        let reminder_due = st.fairy.unread_note().is_some_and(|m| m.reminder.is_some());
         for n in raw_notices {
-            if n.kind == "approval" {
+            if n.kind == "approval" || (n.fairy && reminder_due) {
                 kept.push(n);
             } else if n.kind != "running" {
                 held += 1;

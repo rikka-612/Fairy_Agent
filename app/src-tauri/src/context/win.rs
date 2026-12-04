@@ -76,6 +76,32 @@ pub fn front() -> PrevFocus {
     PrevFocus(unsafe { GetForegroundWindow() }.0 as isize)
 }
 
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount() -> u32;
+}
+
+/// Seconds since the last keyboard or mouse input in this session.
+fn idle_secs() -> u64 {
+    let mut lii = LastInputInfo { cb_size: std::mem::size_of::<LastInputInfo>() as u32, dw_time: 0 };
+    if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+        return 0;
+    }
+    // Both are 32-bit tick counts: wrapping_sub stays right across the 49.7-day wrap.
+    (unsafe { GetTickCount() }.wrapping_sub(lii.dw_time) / 1000) as u64
+}
+
 /// Lightweight background probe: frontmost app, window title, fullscreen state.
 /// Never touches COM / UIA / Explorer shell, never captures a screenshot.
 pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
@@ -111,7 +137,7 @@ pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
             }
         }
     };
-    (super::AmbientSample { app, window_title, workspace: String::new(), fullscreen, idle_secs: 0, is_self }, None)
+    (super::AmbientSample { app, window_title, workspace: String::new(), fullscreen, idle_secs: idle_secs(), is_self }, None)
 }
 
 pub fn restore_focus(prev: PrevFocus) {
