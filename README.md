@@ -26,6 +26,14 @@ It's a personal project. I use it every day, but expect rough edges.
 - **Stay out of the way.** While you're full screen or focused, non-urgent notices wait until you're back.
 - **Change its own settings.** There's no settings page. To change the hotkey, the model or the approval policy, just ask Fairy. You can also ask it to install skills.
 
+## Download
+
+Windows: grab `Fairy_x.y.z_x64-setup.exe` from [Releases](https://github.com/rikka-612/Fairy_Agent/releases/latest) and run it. It installs for your user only, no admin rights needed. The installer is about 500 MB because the voice model is bundled, so nothing else gets downloaded after install.
+
+The installer isn't code-signed, so on first run Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
+
+There's no Mac installer yet. On a Mac, build it from source (see below).
+
 ## Getting started
 
 On first launch it asks for one API key. These providers are recognized automatically, with a default model picked for you: DeepSeek, OpenAI, Gemini, OpenRouter, Qwen (DashScope), Kimi, SiliconFlow, Zhipu GLM, Groq, xAI, Mistral, Together, Fireworks, Cerebras, MiniMax, StepFun, Yi and Volcengine Ark.
@@ -75,3 +83,7 @@ Chats, memory and cached mail are all stored locally. Mail passwords go in the s
 - The eye graphics and animation are ported from `dsh-fairy-visual` in [Fairy-DSH](https://github.com/Chengzhibense/Fairy-DSH).
 - Background tasks run on the DeepSeek Harness (`dsh`) runtime.
 - Local models: [`openai/whisper-small`](https://huggingface.co/openai/whisper-small) for voice and [`BAAI/bge-small-zh-v1.5`](https://huggingface.co/BAAI/bge-small-zh-v1.5) for memory, both MIT licensed, both run on CPU with [candle](https://github.com/huggingface/candle).
+
+## License
+
+[MIT](LICENSE). The eye code comes from Fairy-DSH under Apache-2.0; see [NOTICE](NOTICE) for details.

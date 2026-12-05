@@ -1,0 +1,32 @@
+Fairy
+Copyright (c) 2026 rikka. Released under the MIT License (see LICENSE).
+
+Third-party material included in this repository or its installers:
+
+- app/src/FairyEye.tsx is ported and modified from dsh-fairy-visual in
+  Fairy-DSH (https://github.com/Chengzhibense/Fairy-DSH), licensed under the
+  Apache License, Version 2.0 (see licenses/Apache-2.0.txt). Its NOTICE reads:
+
+    Fairy-DSH
+    Copyright 2026 Chengzhibense.
+
+    This repository contains original Fairy-DSH code and configuration released
+    under the Apache License, Version 2.0. Third-party dependencies retain their
+    own licenses; see THIRD_PARTY_NOTICES.md.
+
+    Fairy, DSH, DeepSeek, Zenless Zone Zero, and related names or marks are not
+    licensed by this NOTICE. See TRADEMARKS.md. Game text, official assets,
+    private world data, user data, and personal corpora are intentionally not
+    distributed by this repository.
+
+- The Windows installer bundles the DeepSeek Harness runtime
+  (deepseek-harness-runtime-bin, MIT); its LICENSE and THIRD_PARTY_NOTICES.md
+  are installed alongside it.
+
+- The installers bundle openai/whisper-small (MIT) and the app downloads
+  BAAI/bge-small-zh-v1.5 (MIT).
+
+Fairy is an unofficial fan project inspired by Zenless Zone Zero. The name
+"Fairy" and related characters belong to HoYoverse; this project is not
+affiliated with or endorsed by HoYoverse. The MIT License above covers this
+project's code only, not those names or marks.

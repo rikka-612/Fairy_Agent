@@ -26,6 +26,14 @@
 - **不打扰**：你全屏或专注的时候，不急的提醒会等你空下来再说。
 - **改设置靠说**：没有设置页面。快捷键、模型、审批方式都直接跟 Fairy 说就行，装 skill 也一样。
 
+## 下载
+
+Windows：到 [Releases](https://github.com/rikka-612/Fairy_Agent/releases/latest) 下载 `Fairy_x.y.z_x64-setup.exe`，双击安装。只装在当前用户下，不需要管理员权限。安装包约 500 MB，因为语音模型已经打包在里面，装好后不用再下载别的东西。
+
+安装包没有代码签名，第一次运行时 Windows 可能会提示「Windows 已保护你的电脑」，点**更多信息**，再点**仍要运行**就行。
+
+Mac 暂时没有安装包，需要按下面的步骤自己编译。
+
 ## 开始使用
 
 第一次打开只需要填一个 API Key。下面这些厂商都能自动识别，并配好默认模型：DeepSeek、OpenAI、Gemini、OpenRouter、通义千问、Kimi、硅基流动、智谱 GLM、Groq、xAI、Mistral、Together、Fireworks、Cerebras、MiniMax、阶跃星辰、零一万物、火山方舟。
@@ -75,3 +83,7 @@ app/src-tauri/src/
 - 眼睛的图形和动画移植自 [Fairy-DSH](https://github.com/Chengzhibense/Fairy-DSH) 的 `dsh-fairy-visual`。
 - 后台任务基于 DeepSeek Harness（`dsh`）运行时。
 - 本地模型：语音用 [`openai/whisper-small`](https://huggingface.co/openai/whisper-small)，记忆用 [`BAAI/bge-small-zh-v1.5`](https://huggingface.co/BAAI/bge-small-zh-v1.5)，都是 MIT 许可，都通过 [candle](https://github.com/huggingface/candle) 在 CPU 上运行。
+
+## 许可证
+
+[MIT](LICENSE)。眼睛部分的代码来自 Fairy-DSH，使用 Apache-2.0 许可，详见 [NOTICE](NOTICE)。
