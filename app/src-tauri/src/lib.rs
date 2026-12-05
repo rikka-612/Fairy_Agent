@@ -1,6 +1,7 @@
 #[macro_use]
 mod log;
 mod companion;
+mod scout;
 mod computer;
 mod config;
 mod cu_overlay;
@@ -72,6 +73,8 @@ struct App {
     mail: mail::Mail,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
+    /// Low-frequency background web scout for ongoing user interests.
+    scout: scout::Scout,
     inner: Mutex<Inner>,
     /// Where the panel's top-right anchor is persisted between runs.
     anchor_file: std::path::PathBuf,
@@ -1858,10 +1861,12 @@ pub fn run() {
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let mail = mail::Mail::load(db.clone(), &cfg);
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
+            let scout = scout::Scout::load(doc("scout"));
             app.manage(App {
                 schedule,
                 mail,
                 companion,
+                scout,
                 reflector,
                 memory,
                 voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()),
@@ -1979,6 +1984,7 @@ pub fn run() {
             uiscale::refit_primary(app.handle());
             presence::setup(app.handle());
             companion::setup(app.handle());
+            scout::setup(app.handle());
             reflect::setup(app.handle());
             schedule::setup(app.handle());
             mail::setup(app.handle());

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// The profile's sections, in order.
-pub const SECTIONS: [&str; 4] = ["身份背景", "在做的事", "偏好习惯", "工具链"];
+pub const SECTIONS: [&str; 5] = ["身份背景", "在做的事", "兴趣与生活", "偏好习惯", "工具链"];
 /// Where a fact goes when no section is given.
 pub const DEFAULT_SECTION: &str = "偏好习惯";
 /// Marks a fact the reflection inferred but has not seen confirmed yet.
@@ -139,19 +139,15 @@ impl Memory {
         crate::log!("db: imported cards.jsonl ({} cards)", cards.len());
     }
 
-    /// Give the profile its sections (older ones were a flat list: those facts go
-    /// under the default section).
+    /// Give the profile its sections (preserving any existing sections/lines; older
+    /// flat lists without headings go under the default section).
     fn ensure_sections(&self) {
         let path = self.profile_path();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         if SECTIONS.iter().all(|s| text.contains(&format!("## {s}"))) {
             return;
         }
-        let facts: Vec<String> = text.lines().map(str::trim).filter(|l| l.starts_with("- ")).map(|l| l[2..].to_string()).collect();
-        let sections: Vec<(String, Vec<String>)> = SECTIONS
-            .iter()
-            .map(|s| (s.to_string(), if *s == DEFAULT_SECTION { facts.clone() } else { Vec::new() }))
-            .collect();
+        let sections = parse_profile(&text);
         let _ = std::fs::write(&path, render_profile(&sections));
     }
 

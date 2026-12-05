@@ -54,6 +54,7 @@ remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫�
 比如会议当天早上告诉他值得关注的报告（用 prepare_prompt 提前派人查），截止前几个小时问问做完没有。\
 一件事最多一个跟进，只在真的有帮助时才安排；安排了就在回复里顺口说一句（如“明早我帮你看看议程”），用户说不用就取消。\
 用户说过某类事不用提醒的，记住并照做。\n\
+用户提到自己或亲近的人有值得平时留意动态的喜好（如喜欢的乐队/演出、期待的新作品/展览），或明确让你平时帮忙留意某事时，可用 watch_add 加入后台低频关注清单；查看用 watch_list，不再关注用 watch_remove。\n\
 说“安排好了”“取消了”“派人去做了”之前，这一轮必须真的调用了对应的工具并看到成功的结果；没调用就不要这么说。\
 已有的日程和用户这次要的不完全一样（时间、内容不同），就新建或修改，不要当成已经有了。\n\
 用户想接邮箱时调用 mail_setup 弹出表单，邮箱地址和授权码只在表单里填，绝不让用户在聊天里发授权码；用户要断开用 mail_disconnect。\
@@ -273,7 +274,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
-    "update_settings", "api_key_setup", "remove_skill",
+    "update_settings", "api_key_setup", "remove_skill", "watch_add", "watch_remove",
 ];
 
 /// Words by which a reply says something was done or set up.
@@ -672,6 +673,7 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     t.extend(crate::mail::account_tools());
     t.extend(crate::onboard::tools());
     t.extend(crate::skills::tools());
+    t.extend(crate::scout::tools());
     if can_react {
         t.push(json!({"type": "function", "function": {
             "name": "react_to_message",
@@ -1275,6 +1277,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
         "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
         "list_skills" | "remove_skill" => crate::skills::run_tool(app, &c.name, &args),
+        "watch_add" | "watch_list" | "watch_remove" => crate::scout::run_tool(&st, &c.name, &args),
         other => format!("工具 {other} 现在不可用。"),
     }
 }

@@ -170,16 +170,22 @@ pub fn dock_recall(app: AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(225));
         hide_window(&app, &dock);
+        // Re-capture the frontmost app & selection so switching selected text while
+        // the eye was docked always refreshes `g.snapshot` instead of reusing stale text.
+        let (snap, captured_prev) = context::capture();
         let prev = if cfg!(target_os = "macos") {
             context::PrevFocus(0)
         } else {
-            context::capture().1
+            captured_prev
         };
         let state = app.state::<App>();
         {
             let mut g = state.inner.lock().unwrap();
             g.docked = false;
             g.prev_focus = prev;
+            if !snap.is_empty() {
+                g.snapshot = snap;
+            }
             g.show_gen += 1;
             g.hide_pending = None;
             g.shown_at = Some(std::time::Instant::now());
@@ -346,6 +352,7 @@ pub fn show_standalone(app: &AppHandle) {
 pub fn recall_from_hotkey(app: &AppHandle) -> bool {
     let docked = app.state::<App>().inner.lock().unwrap().docked;
     if docked {
+        context::allow_copy_fallback();
         if let Some(dock) = dock_window(app) {
             let _ = dock.emit("dock:recall", ());
         }

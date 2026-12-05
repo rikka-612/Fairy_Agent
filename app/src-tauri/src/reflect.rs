@@ -92,9 +92,10 @@ pub fn setup(app: &AppHandle) {
 }
 
 const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的对话材料和现有档案，提出对档案的修改。\n\
-档案只记关于用户这个人、几个月后大概率仍然成立的事，分四栏：\n\
+档案只记关于用户这个人、几个月后大概率仍然成立的事，分五栏：\n\
 - 身份背景：职业、学校、专业或研究方向、所在地、使用的语言\n\
 - 在做的事：长期的项目、课题、在学的东西\n\
+- 兴趣与生活：喜欢的乐队/歌手/演出、游戏/电影/书、运动、常去城市、以及用户提到过的伴侣/家人/朋友的喜好等值得惦记的生活线索\n\
 - 偏好习惯：希望回答的方式、工作方式、作息\n\
 - 工具链：常用的编程语言、框架、软件、设备\n\
 不要记：电脑配置、系统信息、目录和命令输出；一次性的任务、测试和临时状态；助手自己做了什么；只从一次任务结果里猜出来的东西。\
@@ -111,12 +112,15 @@ fact 写成一句简短的话，无主语，例如“物理方向博士生，做
 另外，找出材料里用户提到的、将来某个时间要发生的事（会议、出行、截止日期、考试、要交的东西），\
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
 about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
+另外，如果材料里出现了没有具体日期、但值得平时低频上网留意新动态的长期兴趣（如用户或他提到的人喜欢的乐队/演出/音乐节、期待的新游戏/新作品/展览等），\
+且现有关注清单里还没有的，放到 watches 里（宁缺毋滥，一次最多 2 条，工作杂事不要放）。\n\
 只输出 JSON：{\"ops\": [\
-{\"op\": \"add\", \"section\": \"四栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
+{\"op\": \"add\", \"section\": \"五栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"evidence\": [\"材料 id\"]}], \
-\"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}]}";
+\"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}], \
+\"watches\": [{\"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"cadence_days\": 3}]}";
 
 /// One reflection run (skipped when one is already running or there is nothing new).
 pub async fn reflect(app: &AppHandle) {
@@ -211,9 +215,10 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     let prompt = vec![
         json!({"role": "system", "content": PROMPT}),
         json!({"role": "user", "content": format!(
-            "现在是 {}。\n\n现有档案：\n{profile}\n\n现有日程：\n{}\n\n最近的对话材料：\n{material}",
+            "现在是 {}。\n\n现有档案：\n{profile}\n\n现有日程：\n{}\n\n现有关注清单：\n{}\n\n最近的对话材料：\n{material}",
             schedule::fmt(schedule::now()),
-            { let l = schedule::list_text_own(&st); if l.is_empty() { "（无）".to_string() } else { l } }
+            { let l = schedule::list_text_own(&st); if l.is_empty() { "（无）".to_string() } else { l } },
+            { let l = st.scout.list_text(); if l.is_empty() { "（无）".to_string() } else { l } },
         )}),
     ];
     log!("reflect: {} cards, {} main messages", cards.len(), main_said.len());
@@ -229,6 +234,19 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         let r = fairy::run_schedule_tool(&st, "plan_followup", &f, "reflect");
         log!("reflect: follow-up {:?} -> {r}", f["title"]);
         changes += usize::from(r.starts_with("跟进已安排"));
+    }
+    for w in v["watches"].as_array().cloned().unwrap_or_default().into_iter().take(2) {
+        let topic = w["topic"].as_str().unwrap_or_default();
+        let ctx = w["context"].as_str().unwrap_or_default();
+        let region = w["region"].as_str().unwrap_or_default();
+        let cadence = w["cadence_days"].as_u64().unwrap_or(3);
+        match st.scout.add(topic, ctx, region, cadence, "reflect") {
+            Ok(it) => {
+                log!("reflect: watch added {:?}", it.topic);
+                changes += 1;
+            }
+            Err(e) => log!("reflect: watch {:?} skipped: {e}", topic),
+        }
     }
     let mut s = st.reflector.state.lock().unwrap();
     // Guesses nobody backed up for a long time go away.

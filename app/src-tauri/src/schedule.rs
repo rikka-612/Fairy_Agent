@@ -282,7 +282,7 @@ impl Schedule {
     }
 
     /// One more follow-up may speak today (`limit` a day).
-    fn may_speak(&self, limit: u32) -> bool {
+    pub(crate) fn may_speak(&self, limit: u32) -> bool {
         let today = Local::now().format("%Y-%m-%d").to_string();
         let mut s = self.spoken.lock().unwrap();
         if s.0 != today {
