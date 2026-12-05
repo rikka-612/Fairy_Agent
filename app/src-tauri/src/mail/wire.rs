@@ -451,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    fn attachment_download_checks_uid_validity_and_requests_a_bounded_peek() {
+        use crate::mail::imap::{fetch_attachment_message, MAX_ATTACHMENT_MESSAGE_BYTES};
+
+        let selected = "* OK hi\r\n* OK [UIDVALIDITY 9] x\r\nr1 OK [READ-ONLY] done\r\n";
+        let mut stale = session(selected);
+        assert!(fetch_attachment_message(&mut stale, "INBOX", 7, Some(8)).is_err());
+        assert!(!String::from_utf8_lossy(&stale.io.get_ref().sent).contains("FETCH"));
+
+        let mut current = session(&format!(
+            "{selected}* 1 FETCH (UID 8 BODY[]<0> {{5}}\r\nother)\r\n\
+             * 2 FETCH (UID 7 RFC822.SIZE 50)\r\n* 2 FETCH (UID 7 BODY[]<0> {{4}}\r\nbody)\r\nr2 OK data\r\n"
+        ));
+        assert_eq!(fetch_attachment_message(&mut current, "INBOX", 7, Some(9)).unwrap(), b"body");
+        let sent = String::from_utf8_lossy(&current.io.get_ref().sent);
+        assert!(sent.contains(&format!("UID FETCH 7 (UID BODY.PEEK[]<0.{}>)", MAX_ATTACHMENT_MESSAGE_BYTES + 1)));
+        assert!(!sent.contains("RFC822.SIZE"));
+
+        let mut empty = session(&format!("{selected}* 1 FETCH (UID 7 BODY[]<0> {{0}}\r\n)\r\nr2 OK data\r\n"));
+        assert!(fetch_attachment_message(&mut empty, "INBOX", 7, None).is_err());
+
+        let body = "a".repeat(MAX_ATTACHMENT_MESSAGE_BYTES + 1);
+        let mut oversized = session(&format!(
+            "{selected}* 1 FETCH (UID 7 BODY[]<0> {{{}}}\r\n{body})\r\nr2 OK data\r\n",
+            body.len()
+        ));
+        assert!(fetch_attachment_message(&mut oversized, "INBOX", 7, None).unwrap_err().contains("7 MiB"));
+    }
+
+    #[test]
     fn list_and_login_quote_properly() {
         let mut s = session(
             "* OK hi\r\nr1 OK in\r\n\

@@ -141,7 +141,7 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
                 "reply": reply.join("\n"),
                 "user_msg": user_msg,
                 "consent": consent,
-                "held": st.fairy.held.lock().unwrap().as_ref().map(|h| json!({"tool": h.0, "parts": h.1}))
+                "held": crate::fairy::pending_mail_approval(&st.fairy)
             })
         }
         "approve" => {

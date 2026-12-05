@@ -1068,13 +1068,24 @@ fn open_task(app: AppHandle, state: State<App>, task_id: String) -> PanelState {
 
 #[tauri::command]
 fn delete_conversation(app: AppHandle, state: State<App>, id: String) -> PanelState {
-    {
+    let attachment_input = {
         let mut g = state.inner.lock().unwrap();
+        let input = g.history.iter().chain(g.current.iter()).find(|c| c.id == id)
+            .and_then(|c| c.agent.as_ref())
+            .and_then(|a| a.mail_source.as_ref().map(|source| (a.workspace.clone(), source.attachment_filename.clone())));
         g.history.retain(|c| c.id != id);
         session::save_history(&state.db, g.current.as_ref(), &g.history);
+        input
+    };
+    for task in state.tasks.in_conv(&id) {
+        if task.state.active() {
+            stop_task_now(&app, &task.id);
+        }
     }
-    for task in state.tasks.in_conv(&id).into_iter().filter(|t| t.state.active()) {
-        stop_task_now(&app, &task.id);
+    if let (Some((workspace, filename)), Ok(root)) = (attachment_input, mail::attachment_workspaces(&app)) {
+        if workspace.parent() == Some(root.as_path()) && root.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+            mail::remove_task_attachment(&workspace, filename.as_deref());
+        }
     }
     state.tasks.delete_conv(&id);
     state.timeline.remove_conv(&id);
@@ -1140,8 +1151,8 @@ fn answer_approval(app: AppHandle, state: State<App>, task_id: String, allow: bo
 }
 
 #[tauri::command]
-fn scout_approval_answer(app: AppHandle, msg_id: String, code: String, allow: bool) {
-    fairy::answer_scout_approval(&app, &msg_id, &code, allow);
+fn action_approval_answer(app: AppHandle, msg_id: String, code: String, allow: bool) {
+    fairy::answer_action_approval(&app, &msg_id, &code, allow);
 }
 
 /// A finished task's notice was waved away without opening it.
@@ -1198,6 +1209,10 @@ impl dsh::TurnSink for TaskSink {
         tauri::async_runtime::spawn(async move {
             let st = app.state::<App>();
             let Some(task) = st.tasks.get(&task_id).filter(|t| t.state.active()) else { return };
+            if task.mail_source.is_some() {
+                let _ = tx.send(false);
+                return;
+            }
             // The user already said "allow the rest of this".
             let granted = if st.tasks.allowed_rest(&task.conv_id) {
                 Some("你已授权这件事后面都允许".to_string())
@@ -1357,16 +1372,27 @@ async fn run_task(
 ) {
     let st = app.state::<App>();
     let sink = TaskSink { app: app.clone(), task_id: task_id.clone() };
-    if !dsh::TurnSink::is_active(&sink) { return }
+    let Some(mut task) = st.tasks.get(&task_id).filter(|t| t.state.active()) else { return };
+    if task.mail_source.is_none() && session.mail_source.is_some() {
+        let Some(updated) = st.tasks.update_active(&task_id, |t| t.mail_source = session.mail_source.clone()) else { return };
+        task = updated;
+    }
+    // Attachment content must not trigger automatic sandbox escalation.
+    let attachment_cfg = task.mail_source.is_some().then(|| {
+        let mut cfg = st.cfg.clone();
+        cfg.approvals = "ask".into();
+        cfg
+    });
+    let cfg = attachment_cfg.as_ref().unwrap_or(&st.cfg);
     // Dev builds under the mail evaluation: a fake agent that only records what it was
     // asked (evaldrive.rs), so scripted tests never act on the machine.
     #[cfg(debug_assertions)]
     let result = match evaldrive::fake_task(&text).await {
         Some(r) => r,
-        None => st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, &images, &sink).await,
+        None => st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await,
     };
     #[cfg(not(debug_assertions))]
-    let result = st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, &images, &sink).await;
+    let result = st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await;
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -1377,8 +1403,8 @@ async fn run_task(
         Ok(dsh::TurnResult { answer, steps, remembered }) => {
             // At most one fact per agent turn, and none from Fairy's helpers (they never
             // hear the user directly).
-            let fairy_task = st.tasks.get(&task_id).is_some_and(|t| t.origin == "fairy");
-            for fact in remembered.into_iter().take(if fairy_task { 0 } else { 1 }) {
+            let can_remember = task.origin != "fairy" && task.mail_source.is_none();
+            for fact in remembered.into_iter().take(usize::from(can_remember)) {
                 if let Some(fact) = st.memory.remember(&fact, None, None) {
                     ops.push(MemoryOp { kind: "remember".into(), text: fact });
                 }
@@ -1637,7 +1663,7 @@ async fn ask(
                 } else {
                     snap.workspace.clone().into()
                 };
-                let a = AgentSession { id: new_session_id(), workspace };
+                let a = AgentSession { id: new_session_id(), workspace, mail_source: None };
                 conv.agent = Some(a.clone());
                 state.timeline.start_topic(conv, &question);
                 (conv_id, a.clone(), conv.agent_handoff(&task, &question, context.as_ref(), &profile, recalled.trim()))
@@ -1718,7 +1744,7 @@ fn run_memory_tool(mem: &Memory, call: &llm::ToolCall, workspace: &str) -> (Stri
 /// can find it later. Skips conversations from before memory existed and ones whose
 /// card is already up to date.
 fn card_later(app: &AppHandle, state: &App, conv: &Conversation) {
-    if conv.turns.is_empty() || conv.updated_at < state.memory.since() || !state.memory.needs_card(&conv.id, conv.turns.len()) {
+    if conv.has_mail_attachment() || conv.turns.is_empty() || conv.updated_at < state.memory.since() || !state.memory.needs_card(&conv.id, conv.turns.len()) {
         return;
     }
     let (app, llm, cfg, mem, conv) = (app.clone(), state.llm.clone(), state.cfg.clone(), state.memory.clone(), conv.clone());
@@ -2091,7 +2117,7 @@ pub fn run() {
             stop,
             stop_task,
             answer_approval,
-            scout_approval_answer,
+            action_approval_answer,
             dismiss_notice,
             open_task,
             open_main,

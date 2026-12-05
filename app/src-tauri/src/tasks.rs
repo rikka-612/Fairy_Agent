@@ -47,6 +47,15 @@ pub struct Approval {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MailSource {
+    pub mailbox: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_filename: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
     pub conv_id: String,
@@ -81,6 +90,8 @@ pub struct Task {
     /// not reported).
     #[serde(default)]
     pub followup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_source: Option<MailSource>,
     /// Times it was picked up again after the app quit in the middle of it.
     #[serde(default)]
     pub resumes: u32,
@@ -240,6 +251,7 @@ impl Tasks {
             title: String::new(),
             queued: Vec::new(),
             followup: None,
+            mail_source: None,
             resumes: 0,
             seen: false,
             settled: false,

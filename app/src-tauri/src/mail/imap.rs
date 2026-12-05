@@ -237,7 +237,7 @@ fn new_uids(s: &mut Session, folder: &str, cursor: &mut Cursor) -> WireResult<Ve
 }
 
 /// New messages in the inbox: (uid, raw bytes; headers only when very large).
-pub fn fetch_new(s: &mut Session, folder: &str, cursor: &mut Cursor) -> WireResult<Vec<(u32, Vec<u8>)>> {
+pub fn fetch_new(s: &mut Session, folder: &str, cursor: &mut Cursor) -> WireResult<Vec<FetchedMessage>> {
     let uids = new_uids(s, folder, cursor)?;
     let mut out = Vec::new();
     for chunk in uids.chunks(20) {
@@ -245,19 +245,50 @@ pub fn fetch_new(s: &mut Session, folder: &str, cursor: &mut Cursor) -> WireResu
         let sizes: Vec<(u32, u32)> = s.uid_fetch(&set, "(UID RFC822.SIZE)")?.iter().filter_map(|f| f.uid.map(|u| (u, f.size.unwrap_or(0)))).collect();
         let small: Vec<u32> = sizes.iter().filter(|x| x.1 <= MAX_BODY_BYTES).map(|x| x.0).collect();
         let large: Vec<u32> = sizes.iter().filter(|x| x.1 > MAX_BODY_BYTES).map(|x| x.0).collect();
-        for (list, query) in [(small, "(UID BODY.PEEK[])"), (large, "(UID BODY.PEEK[HEADER])")] {
+        for (list, query, headers_only) in [(small, "(UID BODY.PEEK[])", false), (large, "(UID BODY.PEEK[HEADER])", true)] {
             if list.is_empty() {
                 continue;
             }
             let set = list.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
             for f in s.uid_fetch(&set, query)? {
                 let (Some(uid), Some(bytes)) = (f.uid, f.body) else { continue };
-                out.push((uid, bytes));
+                out.push(FetchedMessage { uid, bytes, headers_only });
             }
         }
     }
-    out.sort_by_key(|(u, _)| *u);
+    out.sort_by_key(|m| m.uid);
     Ok(out)
+}
+
+pub struct FetchedMessage {
+    pub uid: u32,
+    pub bytes: Vec<u8>,
+    pub headers_only: bool,
+}
+
+/// Leave room for response framing within wire.rs's 8 MiB response limit.
+pub(super) const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 7 * 1024 * 1024;
+
+/// Retrieve one indexed copy through the same read-only protocol as sync.
+pub(super) fn fetch_attachment_message<S: Read + Write>(
+    s: &mut super::wire::Session<S>, folder: &str, uid: u32, validity: Option<u32>,
+) -> Result<Vec<u8>, String> {
+    let selected = s.examine(folder).map_err(|e| e.to_string())?;
+    let current = selected.uid_validity.filter(|v| *v != 0);
+    if current.is_none() || validity.is_some_and(|expected| current != Some(expected)) {
+        return Err("邮件所在文件夹的编号已变化，无法确认原邮件。".into());
+    }
+    let uid_set = uid.to_string();
+    // Use the returned literal, since RFC822.SIZE can differ from its length.
+    // Request one extra byte to distinguish a message at the limit from a prefix.
+    let query = format!("(UID BODY.PEEK[]<0.{}>)", MAX_ATTACHMENT_MESSAGE_BYTES + 1);
+    let bytes = s.uid_fetch(&uid_set, &query).map_err(|e| e.to_string())?
+        .into_iter().filter(|f| f.uid == Some(uid)).find_map(|f| f.body.filter(|bytes| !bytes.is_empty()))
+        .ok_or("邮件已移动、删除，或服务器未返回邮件内容。")?;
+    if bytes.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
+        return Err("原邮件超过 7 MiB，无法在应用内取件。".into());
+    }
+    Ok(bytes)
 }
 
 /// To/Cc addresses of new messages in the sent folder (who the user writes to).

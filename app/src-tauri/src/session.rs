@@ -89,6 +89,8 @@ pub struct Step {
 pub struct AgentSession {
     pub id: String,
     pub workspace: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_source: Option<crate::tasks::MailSource>,
 }
 
 /// A short conversation in the ← history list.
@@ -143,6 +145,11 @@ impl Conversation {
             by_fairy: false,
             title: None,
         }
+    }
+
+    /// Results may contain raw third-party mail data; keep them out of memory.
+    pub fn has_mail_attachment(&self) -> bool {
+        self.agent.as_ref().is_some_and(|a| a.mail_source.is_some())
     }
 
     /// The folder this conversation was about: the agent's, else the latest known one.
@@ -312,6 +319,9 @@ fn save_all<'a>(db: &crate::db::Db, convs: impl Iterator<Item = &'a Conversation
 
 /// Make the conversation's turns searchable (each once; a turn never changes).
 pub(crate) fn index_turns(db: &crate::db::Db, c: &Conversation) {
+    if c.has_mail_attachment() {
+        return;
+    }
     let done = db.indexed_parts(&c.id);
     let pieces: Vec<crate::db::Piece> = c
         .turns

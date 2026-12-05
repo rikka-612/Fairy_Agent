@@ -63,11 +63,52 @@ pub struct Parsed {
     pub links: Vec<String>,
     pub attachments: Vec<Attachment>,
     pub events: Vec<CalEvent>,
+    /// IMAP UID namespace at the time this copy was indexed. Older rows have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uid_validity: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_source: Option<String>,
+    pub headers_only: bool,
 }
 
 fn hash(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+fn message_id(msg: &mail_parser::Message<'_>, raw: &[u8]) -> String {
+    let mid = msg.message_id().unwrap_or_default().trim();
+    if mid.is_empty() { hash(raw) } else { hash(mid.as_bytes()) }
+}
+
+const ATTACHMENT_LIMIT: usize = 20;
+
+fn attachment_info(part: &mail_parser::MessagePart<'_>) -> Attachment {
+    Attachment {
+        name: clean_line(part.attachment_name().unwrap_or("（无名附件）"), 120),
+        mime: part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default())).unwrap_or_default(),
+        size: part.decoded_len(),
+    }
+}
+
+/// Select using the same MIME traversal as the index, and verify the cached copy
+/// before releasing bytes. Legacy rows have no UIDVALIDITY to compare.
+pub(super) fn attachment_bytes(raw: &[u8], cached: &Parsed, number: usize) -> Option<Vec<u8>> {
+    let index = number.checked_sub(1)?;
+    let expected = cached.attachments.get(index)?;
+    let msg = MessageParser::new().parse(raw)?;
+    let parsed = parse_message(&msg, raw);
+    if cached.attachment_source.as_ref().is_some_and(|digest| Some(digest) != parsed.attachment_source.as_ref())
+        || cached.id.rsplit(':').next() != Some(parsed.id.as_str())
+        || cached.from_addr != parsed.from_addr
+        || cached.subject != parsed.subject
+        || !cached.body.is_empty() && cached.body != parsed.body
+        || Some(expected) != parsed.attachments.get(index)
+    {
+        return None;
+    }
+    let part = msg.parts().filter(|part| part.is_attachment()).nth(index)?;
+    Some(part.decoded().into_owned())
 }
 
 fn domain(addr: &str) -> String {
@@ -122,6 +163,10 @@ pub fn verified(headers: &[(String, String)], from_domain: &str) -> bool {
 
 pub fn parse(raw: &[u8]) -> Option<Parsed> {
     let msg = MessageParser::new().parse(raw)?;
+    Some(parse_message(&msg, raw))
+}
+
+fn parse_message(msg: &mail_parser::Message<'_>, raw: &[u8]) -> Parsed {
     let mut p = Parsed::default();
     let from = msg.from().and_then(|f| f.first());
     p.from_addr = from.and_then(|m| m.address()).unwrap_or_default().trim().to_ascii_lowercase();
@@ -134,8 +179,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         .collect();
     p.subject = clean_line(msg.subject().unwrap_or_default(), 200);
     p.date = msg.date().map(|d| d.to_timestamp()).unwrap_or_else(|| chrono::Local::now().timestamp());
-    let mid = msg.message_id().unwrap_or_default().trim().to_string();
-    p.id = if mid.is_empty() { hash(raw) } else { hash(mid.as_bytes()) };
+    p.id = message_id(msg, raw);
     let first_ref = msg.references().and_then(|r| r.first().map(str::to_string)).or_else(|| msg.in_reply_to().and_then(|r| r.first().map(str::to_string)));
     p.thread = match first_ref {
         Some(r) if !r.trim().is_empty() => hash(r.trim().as_bytes()),
@@ -182,18 +226,15 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
             let text = String::from_utf8_lossy(&part.decoded()).into_owned();
             p.events.extend(super::ics::parse(&text));
         }
-        if part.is_attachment() {
-            let mime = ct.map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or_default())).unwrap_or_default();
-            p.attachments.push(Attachment {
-                name: clean_line(part.attachment_name().unwrap_or("（无名附件）"), 120),
-                mime,
-                size: part.decoded_len(),
-            });
+        if part.is_attachment() && p.attachments.len() < ATTACHMENT_LIMIT {
+            p.attachments.push(attachment_info(&part));
         }
     }
-    p.attachments.truncate(20);
+    if !p.attachments.is_empty() {
+        p.attachment_source = Some(hash(raw));
+    }
     p.events.truncate(5);
-    Some(p)
+    p
 }
 
 /// Characters that render as nothing (or reorder text) and can hide instructions.
@@ -523,6 +564,31 @@ pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_bytes_select_the_ordinal_and_check_the_cached_copy() {
+        let raw = b"From: author@example.test\r\nSubject: Talk\r\nMessage-ID: <test@example.test>\r\n\
+                    Content-Type: multipart/mixed; boundary=marker\r\n\r\n\
+                    --marker\r\nContent-Type: text/plain\r\n\r\nTalk notes\r\n\
+                    --marker\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment;\r\n filename=\"talk 2026.pdf\"\r\n\
+                    Content-Transfer-Encoding: base64\r\n\r\nJVBERi0x\r\n\
+                    --marker\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"talk 2026.pdf\"\r\n\
+                    Content-Transfer-Encoding: base64\r\n\r\nJVBERi0y\r\n--marker--\r\n";
+        let mut cached = parse(raw).unwrap();
+        assert_eq!(cached.attachments.len(), 2);
+        assert_eq!(cached.attachments[0].name, "talk 2026.pdf");
+        assert_eq!(cached.attachments[0], cached.attachments[1]);
+        assert_eq!(attachment_bytes(raw, &cached, 1).as_deref(), Some(&b"%PDF-1"[..]));
+        assert_eq!(attachment_bytes(raw, &cached, 2).as_deref(), Some(&b"%PDF-2"[..]));
+        assert!(attachment_bytes(raw, &cached, 0).is_none());
+        assert!(attachment_bytes(raw, &cached, 3).is_none());
+        let changed = String::from_utf8_lossy(raw).replace("JVBERi0y", "JVBERi0z");
+        assert!(attachment_bytes(changed.as_bytes(), &cached, 2).is_none());
+        cached.attachment_source = None; // cached before attachment support
+        assert_eq!(attachment_bytes(raw, &cached, 2).as_deref(), Some(&b"%PDF-2"[..]));
+        let changed_id = String::from_utf8_lossy(raw).replace("<test@", "<other@");
+        assert!(attachment_bytes(changed_id.as_bytes(), &cached, 2).is_none());
+    }
 
     fn text(html: &str) -> (String, Vec<String>) {
         let mut links = Vec::new();

@@ -39,10 +39,12 @@ type ConversationSummary = { id: string; title: string; app: string; turnCount: 
 type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
 /** In-chat consent prompt before running a Computer Use task. */
 type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | "expired" | string };
-type ScoutApprovalCard = {
+type ActionApprovalCard = {
   code: string;
   action: string;
   args: string;
+  preview?: string;
+  retry?: boolean;
   decision?: "allowed" | "refused";
 };
 /** The main conversation with Fairy (fairy.rs). */
@@ -60,11 +62,11 @@ type MainMsg = {
   computerConsent?: ComputerConsent;
   taint?: string;
   scoutSources?: ScoutSource[];
-  scoutApproval?: ScoutApprovalCard;
+  actionApproval?: ActionApprovalCard;
 };
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
-type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingScoutApproval?: string | null };
+type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingActionApproval?: string | null };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -575,15 +577,16 @@ function MainChat({
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
                 </div>
               )}
-              {m.scoutApproval && (
-                !m.scoutApproval.decision && view?.pendingScoutApproval === m.scoutApproval.code ? (
+              {m.actionApproval?.preview && <pre className="action-preview">{m.actionApproval.preview}</pre>}
+              {m.actionApproval && (
+                !m.actionApproval.decision && view?.pendingActionApproval === m.actionApproval.code ? (
                   <div className="main-approve">
-                    <button onClick={() => invoke("scout_approval_answer", { msgId: m.id, code: m.scoutApproval!.code, allow: false })}>取消</button>
-                    <button className="primary" onClick={() => invoke("scout_approval_answer", { msgId: m.id, code: m.scoutApproval!.code, allow: true })}>确认执行</button>
+                    <button onClick={() => invoke("action_approval_answer", { msgId: m.id, code: m.actionApproval!.code, allow: false })}>取消</button>
+                    <button className="primary" onClick={() => invoke("action_approval_answer", { msgId: m.id, code: m.actionApproval!.code, allow: true })}>{m.actionApproval.retry ? "重试" : "确认执行"}</button>
                   </div>
                 ) : (
-                  <div className={`cu-consent-state ${m.scoutApproval.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
-                    {m.scoutApproval.decision === "allowed" ? "已确认" : m.scoutApproval.decision === "refused" ? "已取消" : "已失效"}
+                  <div className={`cu-consent-state ${m.actionApproval.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
+                    {m.actionApproval.decision === "allowed" ? "已确认" : m.actionApproval.decision === "refused" ? "已取消" : "已失效"}
                   </div>
                 )
               )}
@@ -782,7 +785,16 @@ export default function App() {
   // The main conversation with Fairy, and Fairy's reply while it streams in.
   const [mainView, setMainView] = useState<MainView | null>(null);
   const [mainLive, setMainLive] = useState<string | null>(null);
-  const refreshMain = useCallback(async () => setMainView(await invoke<MainView>("main_state")), []);
+  const mainRequest = useRef(0);
+  const refreshMain = useCallback(async () => {
+    const request = ++mainRequest.current;
+    try {
+      const next = await invoke<MainView>("main_state");
+      if (request === mainRequest.current) setMainView(next);
+    } catch (error) {
+      invoke("frontend_log", { msg: `main_state failed: ${error}` });
+    }
+  }, []);
   // Main-chat reply target (pill resting above the top-left of the composer) and its FLIP flight.
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
   const [replySeq, setReplySeq] = useState(0);
@@ -840,26 +852,29 @@ export default function App() {
   const [inputH, setInputH] = useState(INPUT_LINE_H);
   const compactHRef = useRef(204);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const mainScrollEntry = useRef<HTMLDivElement | null>(null);
+  const mainAtBottom = useRef(true);
   const cardRef = useRef<HTMLDivElement>(null);
   const cardInnerRef = useRef<HTMLDivElement>(null);
   const flyerRef = useRef<HTMLDivElement>(null);
   const expandPending = useRef(false);
 
   /** Take a panel state: the conversation, its task and the notices go with it. */
-  const takeState = useCallback((s: PanelState) => {
+  const takeState = useCallback((s: PanelState, fetchMain = true) => {
     if (s.card) setCardWindow(s.card);
     setState(s);
     convIdRef.current = s.convId;
     viewRef.current = s.view;
     setAgentTask(s.task);
     setNotices(s.notices);
-    if (s.view === "main") refreshMain();
+    if (s.view === "main" && fetchMain) refreshMain();
   }, [refreshMain]);
-  const applyState = useCallback((s: PanelState) => {
-    takeState(s);
+  const refresh = useCallback(async (prepareMain = false) => {
+    const s = await invoke<PanelState>("panel_state");
+    if (prepareMain && s.view === "main") await refreshMain();
+    takeState(s, !prepareMain);
     setMode(s.mode);
-  }, [takeState]);
-  const refresh = useCallback(async () => applyState(await invoke<PanelState>("panel_state")), [applyState]);
+  }, [takeState, refreshMain]);
 
   useEffect(() => {
     // Dev-only scripted keys (see the debug thread in lib.rs), e.g. "Enter", "ArrowUp",
@@ -914,7 +929,7 @@ export default function App() {
       // Fetch first, then reset everything in one batch: clearing `leaving` before the
       // await would paint the previous session's content for a frame (a visible flash)
       // until the remount below starts the entrance animation from transparent.
-      await refresh();
+      await refresh(true);
       foldAnims.current.forEach((a) => a.cancel());
       foldAnims.current = [];
       setRestored(false);
@@ -1238,8 +1253,18 @@ export default function App() {
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [state?.turns.length, state?.view, mainView?.messages.length, mainView?.tasks.length, mainLive, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
+    if (mode === "card" && state?.view === "main" && el) {
+      const entering = mainScrollEntry.current !== el;
+      mainScrollEntry.current = el;
+      if (entering || mainAtBottom.current) {
+        el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+        mainAtBottom.current = true;
+      }
+    } else {
+      mainScrollEntry.current = null;
+      el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    }
+  }, [mode, openSeq, state?.turns.length, state?.view, mainView, mainLive, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
 
   /** Compact → card with the full transition: pill grows into the card, the eye
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
@@ -1389,7 +1414,9 @@ export default function App() {
   /** ↓ in the launcher (or a Fairy notice): the main conversation with Fairy. */
   const openMain = async () => {
     if (historyOpen) closeHistory();
-    takeState(await invoke<PanelState>("open_main"));
+    const s = await invoke<PanelState>("open_main");
+    await refreshMain();
+    takeState(s, false);
     setLive(null);
     setStatus("idle");
     setMetrics("");
@@ -1493,6 +1520,7 @@ export default function App() {
     if (!scroller) return;
     const el = Array.from(scroller.querySelectorAll<HTMLElement>("[data-msg-id]")).find((n) => n.dataset.msgId === msgId);
     if (!el) return;
+    mainAtBottom.current = false;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     clearTimeout(highlightTimerRef.current);
     setHighlightedId(msgId);
@@ -2030,7 +2058,10 @@ export default function App() {
             </div>
           )}
 
-          <div className="scroll" ref={scrollRef}>
+          <div className="scroll" ref={scrollRef} onScroll={isMain ? (event) => {
+            const el = event.currentTarget;
+            mainAtBottom.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
+          } : undefined}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
             {isMain && (
               <MainChat

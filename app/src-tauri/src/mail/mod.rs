@@ -27,6 +27,8 @@ use crate::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -473,13 +475,15 @@ fn sync_inbox(app: &AppHandle, acc: &Account, revision: u64) -> bool {
 }
 
 fn store_inbox(
-    db: &Db, account: &str, folder: &str, cursor: &mut imap::Cursor, messages: Vec<(u32, Vec<u8>)>,
+    db: &Db, account: &str, folder: &str, cursor: &mut imap::Cursor, messages: Vec<imap::FetchedMessage>,
 ) -> rusqlite::Result<()> {
     let scope = account_tag(account);
-    for (uid, raw) in messages {
-        if let Some(mut p) = parse::parse(&raw).filter(|p| p.from_addr != account) {
+    for imap::FetchedMessage { uid, bytes, headers_only } in messages {
+        if let Some(mut p) = parse::parse(&bytes).filter(|p| p.from_addr != account) {
             p.id = format!("{scope}:{}", p.id);
             p.thread = format!("{scope}:{}", p.thread);
+            p.uid_validity = Some(cursor.validity).filter(|v| *v != 0);
+            p.headers_only = headers_only;
             store::insert(db, account, &p, uid, folder)?;
         }
         cursor.last_uid = cursor.last_uid.max(uid);
@@ -853,6 +857,147 @@ fn tell_first(app: &AppHandle, revision: u64, acc: &Account, triaged: &[(parse::
 
 // ---- Fairy's tools ----
 
+pub(crate) const ATTACHMENT_TASK: &str = "mail_start_attachment_task";
+
+const ATTACHMENT_EXTENSIONS: &[&str] = &[
+    "csv", "doc", "docx", "gif", "jpeg", "jpg", "odt", "ods", "odp", "png",
+    "ppt", "pptx", "tsv", "txt", "webp", "xls", "xlsx", "zip",
+];
+
+pub(crate) fn attachment_workspaces(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map(|dir| dir.join("mail-task-workspaces")).map_err(|_| "找不到应用的附件目录。".into())
+}
+
+pub(crate) fn write_task_attachment(workspace: &Path, original_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let root = workspace.parent().ok_or("找不到附件目录。")?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+            && root.symlink_metadata().is_ok_and(|meta| meta.file_type().is_dir()) => {}
+        Err(_) => return Err("无法创建附件目录。".into()),
+    }
+    builder.create(workspace).map_err(|_| "无法创建任务的附件目录。")?;
+    let extension = original_name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let extension = if bytes.starts_with(b"%PDF-") {
+        "pdf"
+    } else if ATTACHMENT_EXTENSIONS.contains(&extension.as_str()) {
+        &extension
+    } else {
+        "bin"
+    };
+    let filename = format!("attachment.{extension}");
+    let path = workspace.join(&filename);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if options.open(&path).and_then(|mut file| file.write_all(bytes)).is_err() {
+        remove_task_attachment(workspace, Some(&filename));
+        return Err("无法将附件写入任务目录。".into());
+    }
+    Ok(path)
+}
+
+pub(crate) fn remove_task_attachment(workspace: &Path, filename: Option<&str>) {
+    if !workspace.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    // Preserve other task files, even when they have a supported extension.
+    if let Some(filename) = filename {
+        if filename.strip_prefix("attachment.").is_some_and(|ext| {
+            matches!(ext, "pdf" | "bin") || ATTACHMENT_EXTENSIONS.contains(&ext)
+        }) {
+            let _ = std::fs::remove_file(workspace.join(filename));
+        }
+    } else {
+        // Earlier tasks only used these two names and did not store the filename.
+        for filename in ["attachment.pdf", "attachment.bin"] {
+            let _ = std::fs::remove_file(workspace.join(filename));
+        }
+    }
+    let _ = std::fs::remove_dir(workspace);
+}
+
+#[derive(Clone)]
+pub(crate) struct AttachmentRequest {
+    account: Account,
+    pub revision: u64,
+    folder: String,
+    uid: u32,
+    message: parse::Parsed,
+    number: usize,
+}
+
+impl AttachmentRequest {
+    pub fn attachment(&self) -> &parse::Attachment {
+        &self.message.attachments[self.number - 1]
+    }
+
+    pub fn description(&self) -> String {
+        let attachment = self.attachment();
+        format!("邮件：{}\n附件 {}：{}（{} 字节）", self.message.subject, self.number, attachment.name, attachment.size)
+    }
+
+    pub fn fetch(&self) -> Result<Vec<u8>, String> {
+        let account = &self.account;
+        let pw = password(&account.address).ok_or("找不到邮箱授权码，请重新连接邮箱。")?;
+        let servers = account.server.clone().map(|s| vec![s]).unwrap_or_else(|| imap::candidates(&account.address));
+        let (_, mut session) = imap::connect_any(&servers, &account.address, &pw).map_err(|e| match e {
+            imap::ConnectError::Unreachable(_) => "连不上邮件服务器，请稍后重试。",
+            imap::ConnectError::Login(_) => "邮箱登录失败，请检查连接。",
+        })?;
+        let raw = imap::fetch_attachment_message(&mut session, &self.folder, self.uid, self.message.uid_validity);
+        session.logout();
+        parse::attachment_bytes(&raw?, &self.message, self.number).ok_or_else(|| "原邮件或附件与缓存记录不符，请重新查找邮件。".into())
+    }
+}
+
+impl Mail {
+    pub(crate) fn active_revision(&self, mailbox: &str) -> Option<u64> {
+        let connection = self.connection.lock().unwrap();
+        (connection.active()?.address == mailbox).then_some(connection.revision)
+    }
+
+    pub(crate) fn attachment_request(&self, mailbox: &str, id: &str, number: usize) -> Result<AttachmentRequest, String> {
+        let connection = self.connection.lock().unwrap();
+        let account = connection.active().filter(|a| a.address == mailbox).ok_or("邮箱连接已变化。")?.clone();
+        let message = store::get(&self.db, mailbox, id).ok_or("当前邮箱没有这封邮件。")?.mail;
+        let (folder, uid) = store::location(&self.db, mailbox, id).ok_or("找不到原邮件在邮箱中的位置。")?;
+        if number == 0 || number > message.attachments.len() {
+            return Err("找不到这个附件序号。请先用 mail_read 查看可取件附件。".into());
+        }
+        Ok(AttachmentRequest { account, revision: connection.revision, folder, uid, message, number })
+    }
+
+    /// Hold the connection revision stable while delivering the downloaded file.
+    pub(crate) fn deliver_attachment<T>(&self, revision: u64, deliver: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _connection = self.current(revision).ok_or("邮箱连接已变化，请重新选择邮件。")?;
+        deliver()
+    }
+}
+
+pub(crate) fn attachment_task_tool() -> Value {
+    json!({"type": "function", "function": {
+        "name": ATTACHMENT_TASK,
+        "description": "用户要求处理邮件附件时，用 mail_read 给出的邮件 ID 和附件序号发起取件并派任务。用户确认后系统取件，成功才启动后台助手。后台助手无法直接访问邮箱。",
+        "parameters": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "邮件 ID"},
+            "attachment": {"type": "integer", "minimum": 1, "description": "mail_read 列出的附件序号"},
+            "title": {"type": "string", "description": "给用户看的任务标题"},
+            "prompt": {"type": "string", "description": "用户要求对这份附件做的事。系统会附上文件位置。"}
+        }, "required": ["id", "attachment", "title", "prompt"]}
+    }})
+}
+
 pub fn tools() -> Vec<Value> {
     vec![
         json!({"type": "function", "function": {
@@ -970,11 +1115,20 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
             store::set_status(&st.mail.db, &account, &m.mail.id, "seen");
             let t = m.triage.clone().unwrap_or_else(|| triage::fallback(&m.mail));
             let body: String = m.mail.body.chars().take(3000).collect();
-            let attachments: Vec<String> = m.mail.attachments.iter().map(|a| format!("{}（{}）", a.name, a.mime)).collect();
+            let attachments: Vec<String> = m.mail.attachments.iter().enumerate()
+                .map(|(index, a)| format!("{}. {}（{}，{} 字节）", index + 1, a.name, a.mime, a.size))
+                .collect();
+            let attachments = if m.mail.headers_only {
+                "同步时只取了邮件头，未读取附件列表。".into()
+            } else if attachments.is_empty() {
+                "缓存中没有附件记录。".into()
+            } else {
+                format!("\n{}", attachments.join("\n"))
+            };
             format!(
                 "{MAIL_NOTE_READ}\n{}\n附件：{}\n正文（链接只显示域名）：\n<mail_body>\n{}\n</mail_body>",
                 describe(&st.mail.db, &account, &m.mail, &t),
-                if attachments.is_empty() { "无".into() } else { attachments.join("、") },
+                attachments,
                 if body.is_empty() { "（正文已过保留期或为空）".to_string() } else { body }
             )
         }
@@ -987,12 +1141,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_attachments_use_safe_names_and_cleanup_preserves_work_products() {
+        let root = std::env::temp_dir().join(crate::new_session_id());
+        let samples = [
+            ("../../报告.DOCX", &b"document"[..], "attachment.docx"),
+            ("表格.XLSX", &b"spreadsheet"[..], "attachment.xlsx"),
+            ("演示.PPTX", &b"slides"[..], "attachment.pptx"),
+            ("图.PNG", &b"image"[..], "attachment.png"),
+            ("压缩包.ZIP", &b"archive"[..], "attachment.zip"),
+            ("report.csv.exe", &b"unknown"[..], "attachment.bin"),
+            ("not-a-pdf.pdf", &b"unknown"[..], "attachment.bin"),
+            ("attachment", &b"%PDF-1.7"[..], "attachment.pdf"),
+        ];
+        for (index, (original, bytes, expected)) in samples.into_iter().enumerate() {
+            let workspace = root.join(index.to_string());
+            let path = write_task_attachment(&workspace, original, bytes).unwrap();
+            assert_eq!(path, workspace.join(expected));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let work_product = workspace.join("attachment.csv");
+            std::fs::write(&work_product, b"result").unwrap();
+            remove_task_attachment(&workspace, Some(expected));
+            assert!(!path.exists());
+            assert_eq!(std::fs::read(&work_product).unwrap(), b"result");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_insert_error_keeps_that_uid_pending() {
         let db = crate::db::temp("mail-checkpoint");
         let account = "reader@example.com";
         let messages = || (1..=3).map(|uid| {
             let raw = format!("From: writer@example.com\r\nSubject: Message {uid}\r\nMessage-ID: <msg-{uid}@example.com>\r\n\r\nText");
-            (uid, raw.into_bytes())
+            imap::FetchedMessage { uid, bytes: raw.into_bytes(), headers_only: false }
         }).collect();
         db.with(|c| c.execute_batch(
             "CREATE TRIGGER fail_uid BEFORE INSERT ON mail_messages WHEN NEW.uid = 2
@@ -1054,15 +1235,15 @@ mod tests {
         let mut cur = imap::Cursor::default();
         let got = imap::fetch_new(&mut s, &inbox, &mut cur).unwrap();
         assert_eq!(got.len(), 4);
-        cur.last_uid = got.iter().map(|x| x.0).max().unwrap();
+        cur.last_uid = got.iter().map(|x| x.uid).max().unwrap();
         assert!(imap::fetch_new(&mut s, &inbox, &mut cur).unwrap().is_empty(), "nothing new the second time");
         let _ = s.logout();
 
         let db = crate::db::temp("mail-e2e");
         store::wrote_to(&db, "", &rec).unwrap();
         let mut out = Vec::new();
-        for (uid, raw) in &got {
-            let p = parse::parse(raw).unwrap();
+        for imap::FetchedMessage { uid, bytes, .. } in &got {
+            let p = parse::parse(bytes).unwrap();
             assert!(store::insert(&db, "", &p, *uid, "INBOX").unwrap());
             let fb = triage::fallback(&p);
             out.push(json!({"uid": uid, "parsed": p, "fallback": fb, "describe": describe(&db, "", &p, &fb), "prompt": triage::prompt(&p, "testnonce")}));

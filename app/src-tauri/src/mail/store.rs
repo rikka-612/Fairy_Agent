@@ -51,6 +51,14 @@ pub fn insert(db: &Db, account: &str, p: &Parsed, uid: u32, folder: &str) -> rus
                      name = CASE WHEN name = '' THEN excluded.name ELSE name END",
                 params![account, p.from_addr, p.from_name, p.date],
             )?;
+        } else if let (Some(validity), Some(digest)) = (p.uid_validity, &p.attachment_source) {
+            // A resync after UIDVALIDITY changes may find the exact same attachment
+            // message under a new UID. Update its location without repeating triage.
+            tx.execute(
+                "UPDATE mail_messages SET uid = ?1, folder = ?2, json = json_set(json, '$.uidValidity', ?3)
+                 WHERE account = ?4 AND id = ?5 AND json_extract(json, '$.attachmentSource') = ?6",
+                params![uid, folder, validity, account, p.id, digest],
+            )?;
         }
         tx.commit()?;
         Ok(n > 0)
@@ -79,6 +87,13 @@ pub fn get(db: &Db, account: &str, id: &str) -> Option<Stored> {
         c.query_row("SELECT json, triage, suspicious, status FROM mail_messages WHERE account = ?1 AND id = ?2",
             params![account, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
     }).ok().flatten().and_then(|(j, t, s, st)| row(j, t, s, st))
+}
+
+pub(super) fn location(db: &Db, account: &str, id: &str) -> Option<(String, u32)> {
+    db.with(|c| {
+        c.query_row("SELECT folder, uid FROM mail_messages WHERE account = ?1 AND id = ?2",
+            params![account, id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }).ok().flatten()
 }
 
 /// Messages newest first, optionally only those since `after` (Unix seconds).
