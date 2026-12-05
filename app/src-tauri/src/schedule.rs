@@ -92,6 +92,9 @@ pub fn now() -> i64 {
 }
 
 fn parse_at(s: &str) -> Option<DateTime<Local>> {
+    if let Ok(instant) = DateTime::parse_from_rfc3339(s.trim()) {
+        return Some(instant.with_timezone(&Local));
+    }
     let s = s.trim().replace('T', " ");
     let naive = NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S"))
@@ -210,26 +213,43 @@ impl Schedule {
         }
         let mut items = self.items.lock().unwrap();
         items.push(item.clone());
-        self.save(&items);
+        if let Err(e) = self.doc.try_save(&*items) {
+            items.pop();
+            return Err(e);
+        }
         log!("schedule: added {} {:?} at {}", item.kind, item.title, fmt(item.next_run.unwrap_or_default()));
         Ok(item)
     }
 
     pub fn remove(&self, id: &str) -> Option<Item> {
+        self.try_remove(id).unwrap_or_else(|e| { log!("schedule: removing {id}: {e}"); None })
+    }
+
+    pub(crate) fn try_remove(&self, id: &str) -> Result<Option<Item>, String> {
         let mut items = self.items.lock().unwrap();
-        let i = items.iter().position(|x| x.id == id)?;
+        let Some(i) = items.iter().position(|x| x.id == id) else { return Ok(None) };
         let it = items.remove(i);
-        self.save(&items);
-        Some(it)
+        if let Err(e) = self.doc.try_save(&*items) {
+            items.insert(i, it);
+            return Err(e);
+        }
+        Ok(Some(it))
     }
 
     pub fn update(&self, id: &str, f: impl FnOnce(&mut Item)) -> Option<Item> {
+        self.try_update(id, f).unwrap_or_else(|e| { log!("schedule: updating {id}: {e}"); None })
+    }
+
+    pub(crate) fn try_update(&self, id: &str, f: impl FnOnce(&mut Item)) -> Result<Option<Item>, String> {
         let mut items = self.items.lock().unwrap();
-        let it = items.iter_mut().find(|x| x.id == id)?;
-        f(it);
-        let it = it.clone();
-        self.save(&items);
-        Some(it)
+        let Some(i) = items.iter().position(|x| x.id == id) else { return Ok(None) };
+        let previous = items[i].clone();
+        f(&mut items[i]);
+        if let Err(e) = self.doc.try_save(&*items) {
+            items[i] = previous;
+            return Err(e);
+        }
+        Ok(Some(items[i].clone()))
     }
 
     /// An item by id, also one that already fired (kept until its reminder is answered).
@@ -264,6 +284,18 @@ impl Schedule {
         gone
     }
 
+    pub(crate) fn remove_from_mails(&self, mail_ids: &[String]) -> Result<(), String> {
+        let mut items = self.items.lock().unwrap();
+        let retained: Vec<_> = items.iter().filter(|it| {
+            it.mail.as_ref().is_none_or(|id| !mail_ids.contains(id))
+        }).cloned().collect();
+        if retained.len() != items.len() {
+            self.doc.try_save(&retained)?;
+            *items = retained;
+        }
+        Ok(())
+    }
+
     /// What is still coming, soonest first.
     pub fn upcoming(&self) -> Vec<Item> {
         let mut v: Vec<Item> = self.items.lock().unwrap().iter().filter(|x| x.next_run.is_some()).cloned().collect();
@@ -291,8 +323,17 @@ impl Schedule {
         s.1 < limit
     }
 
-    pub fn spoke(&self) {
-        self.spoken.lock().unwrap().1 += 1;
+    pub(crate) fn publish_proactively(&self, limit: u32, publish: impl FnOnce() -> bool) -> bool {
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let mut spent = self.spoken.lock().unwrap();
+        if spent.0 != today {
+            *spent = (today, 0);
+        }
+        if spent.1 >= limit || !publish() {
+            return false;
+        }
+        spent.1 += 1;
+        true
     }
 }
 
@@ -303,7 +344,14 @@ pub fn new_id() -> String {
 
 /// The list for Fairy's prompt and its schedule_list tool.
 pub fn list_text(st: &App) -> String {
-    list_items(&st.schedule.upcoming())
+    list_items(&upcoming_visible(st))
+}
+
+pub fn upcoming_visible(st: &App) -> Vec<Item> {
+    let account = st.mail.mailbox();
+    st.schedule.upcoming().into_iter().filter(|it| {
+        it.mail.as_deref().is_none_or(|id| crate::mail::store::contains(&st.db, &account, id))
+    }).collect()
 }
 
 /// The list without what mail added: for the memory reflection, which must learn
@@ -357,8 +405,7 @@ pub fn setup(app: &AppHandle) {
 fn tick(app: &AppHandle, t: i64) {
     let st = app.state::<App>();
     st.schedule.prune(t);
-    let items = st.schedule.upcoming();
-    for it in items {
+    for it in upcoming_visible(&st) {
         let Some(at) = it.next_run else { continue };
         // A follow-up's preparation starts ahead of time.
         if it.kind == "followup" && it.prep_task.is_none() && it.prepared.is_none() {
@@ -410,6 +457,9 @@ pub fn prepared(app: &AppHandle, item_id: &str, t: &Task) {
 fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
     let st = app.state::<App>();
     let late_note = if late > 5 * 60 { format!("（本该在 {} 发生，晚了约 {} 分钟：电脑之前睡着或者应用没开）", fmt(at), late / 60) } else { String::new() };
+    if it.mail.as_deref().is_some_and(|id| !st.mail.owns_message(id)) {
+        return;
+    }
     log!("schedule: firing {} {:?}{}", it.kind, it.title, if late > 0 { format!(" ({late} s late)") } else { String::new() });
     if it.kind == "mail_digest" {
         if late > it.rule.period() {
@@ -476,8 +526,10 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
 值得就主动、简短地说，像朋友一样关心或给出有用的信息；不值得就只回复 [静默]。",
                 it.title, it.text
             );
-            st.schedule.spoke();
-            spawn_event(app, text, None);
+            st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
+                spawn_event(app, text, None);
+                true
+            });
         }
     }
 }
@@ -536,6 +588,15 @@ mod tests {
 
     fn at(s: &str) -> i64 {
         parse_at(s).unwrap().timestamp()
+    }
+
+    #[test]
+    fn proactive_budget_counts_only_delivered_notices() {
+        let s = Schedule::load(crate::db::DocStore::new(crate::db::temp("schedule-budget"), "schedule"), None);
+        assert!(!s.publish_proactively(1, || false));
+        assert!(s.may_speak(1));
+        assert!(s.publish_proactively(1, || true));
+        assert!(!s.publish_proactively(1, || panic!("notification should be skipped")));
     }
 
     #[test]

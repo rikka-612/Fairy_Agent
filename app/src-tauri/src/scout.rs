@@ -4,17 +4,13 @@
 //! - `WatchItem`s are added either automatically by daily reflection (`reflect.rs`, when
 //!   casual conversations mention trackable hobbies/artists/people's preferences) or
 //!   explicitly via Fairy tools (`watch_add` / `watch_list` / `watch_remove`).
-//! - A background loop checks at most once every `MIN_RUN_GAP_SECS` (12 h), picking up
-//!   to `MAX_PER_RUN` (2) due items and running a silent, read-only `dsh` web search
-//!   (no visible task, no spinning eye, every write/shell approval denied).
-//! - Only when the search finds a genuinely timely, verified, unseen event (with real
-//!   `http(s)` links and a new dedupe fingerprint) does it hand the verified facts to
-//!   Fairy (`fairy::Input::Event`), subject to `config.proactive_per_day`. Otherwise
-//!   it stays completely silent.
+//! - A background loop queries a read-only search API. A model with no tools selects
+//!   an event supported by the returned snippets. The result is shown as a notice.
 
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -194,14 +190,19 @@ impl Scout {
         due
     }
 
-    fn mark_checked(&self, id: &str, now: u64) {
+    fn mark_run(&self, now: u64) {
         let mut s = self.state.lock().unwrap();
         s.last_run = now;
+        let cutoff = now.saturating_sub(SEEN_KEEP_DAYS * 86400);
+        s.seen.retain(|e| e.reported_at >= cutoff);
+        self.save(&s);
+    }
+
+    fn mark_checked(&self, id: &str, now: u64) {
+        let mut s = self.state.lock().unwrap();
         if let Some(w) = s.items.iter_mut().find(|x| x.id == id) {
             w.last_checked = now;
         }
-        let cutoff = now.saturating_sub(SEEN_KEEP_DAYS * 86400);
-        s.seen.retain(|e| e.reported_at >= cutoff);
         self.save(&s);
     }
 
@@ -216,59 +217,52 @@ impl Scout {
             .join("\n")
     }
 
-    fn is_seen(&self, fp: &str) -> bool {
-        let key = norm(fp);
-        if key.is_empty() {
-            return false;
-        }
-        self.state.lock().unwrap().seen.iter().any(|e| norm(&e.fingerprint) == key)
-    }
 
-    fn record_seen(&self, fingerprint: String, summary: String, now: u64) {
-        let mut s = self.state.lock().unwrap();
-        s.seen.push(SeenEvent { fingerprint, summary, reported_at: now });
-        let cutoff = now.saturating_sub(SEEN_KEEP_DAYS * 86400);
-        s.seen.retain(|e| e.reported_at >= cutoff);
-        self.save(&s);
-    }
 }
 
 fn norm(s: &str) -> String {
     s.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// Silent read-only sink for background scouting: never updates UI, denies all write approvals.
-struct ScoutSink;
-
-impl dsh::TurnSink for ScoutSink {
-    fn event(&self, _ev: StreamEvent) {}
-
-    fn approval(&self, _action: String, _reason: String, _detail: String) -> tokio::sync::oneshot::Receiver<bool> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(false);
-        rx
+/// Start the low-frequency background interest scouting loop.
+fn search_key(cfg: &config::Config) -> String {
+    if cfg.scout_search_key.trim().is_empty() {
+        std::env::var("BRAVE_SEARCH_API_KEY").unwrap_or_default()
+    } else {
+        cfg.scout_search_key.clone()
     }
 }
 
-/// Start the low-frequency background interest scouting loop.
 pub fn setup(app: &AppHandle) {
+    let cfg = &app.state::<App>().cfg;
+    let key = search_key(cfg);
+    if key.trim().is_empty() || cfg.proactive_per_day == 0 {
+        return;
+    }
+    let mut http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20));
+    if !cfg.use_proxy {
+        http = http.no_proxy();
+    }
+    let Ok(http) = http.build() else { return };
     let app = app.clone();
     std::thread::spawn(move || {
         // Let startup settle (reflect/mail/voice preload first).
         std::thread::sleep(Duration::from_secs(300));
+        let key = std::sync::Arc::new(key);
         loop {
             let h = app.clone();
-            tauri::async_runtime::spawn(async move { run_if_due(&h).await });
+            let http = http.clone();
+            let key = key.clone();
+            tauri::async_runtime::spawn(async move { run_if_due(&h, &http, &key).await });
             std::thread::sleep(Duration::from_secs(3600));
         }
     });
 }
 
-async fn run_if_due(app: &AppHandle) {
+async fn run_if_due(app: &AppHandle, http: &reqwest::Client, key: &str) {
     let st = app.state::<App>();
-    if st.cfg.proactive_per_day == 0 || st.cfg.dsh_runtime.trim().is_empty() {
-        return;
-    }
     if !st.schedule.may_speak(st.cfg.proactive_per_day) {
         return;
     }
@@ -280,132 +274,154 @@ async fn run_if_due(app: &AppHandle) {
     if st.scout.running.swap(true, Ordering::SeqCst) {
         return;
     }
+    st.scout.mark_run(now);
     for item in due {
         if !st.schedule.may_speak(st.cfg.proactive_per_day) {
             break;
         }
-        scout_item(app, &item, now).await;
+        scout_item(app, http, key, &item, now).await;
     }
     st.scout.running.store(false, Ordering::SeqCst);
 }
 
 #[derive(Deserialize)]
-struct ScoutHit {
+struct SearchResponse {
     #[serde(default)]
+    web: SearchResults,
+}
+
+#[derive(Default, Deserialize)]
+struct SearchResults {
+    results: Vec<SearchResult>,
+}
+
+#[derive(Deserialize)]
+struct SearchResult {
+    title: String,
+    url: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct ScoutHit {
     found: bool,
     #[serde(default)]
     fingerprint: String,
     #[serde(default)]
     summary: String,
     #[serde(default)]
-    links: Vec<ScoutLink>,
+    sources: Vec<usize>,
 }
 
-#[derive(Deserialize)]
-struct ScoutLink {
-    #[serde(default)]
-    label: String,
-    #[serde(default)]
-    url: String,
+fn source_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.as_str().contains(['<', '>']) {
+        return None;
+    }
+    let host = url.domain()?;
+    (matches!(url.scheme(), "http" | "https")
+        && host.contains('.')
+        && url.password().is_none()
+        && url.username().is_empty()).then_some(url)
 }
 
-async fn scout_item(app: &AppHandle, item: &WatchItem, now: u64) {
+async fn search(http: &reqwest::Client, token: &str, item: &WatchItem) -> reqwest::Result<Vec<SearchResult>> {
+    let query: String = format!("{} {} 最新动态", item.topic, item.region).chars().take(250).collect();
+    let response: SearchResponse = http
+        .get("https://api.search.brave.com/res/v1/web/search")
+        .header("X-Subscription-Token", token.trim())
+        .query(&[("q", query.as_str()), ("count", "8"), ("country", "ALL"), ("text_decorations", "false")])
+        .send().await?.error_for_status()?.json().await?;
+    Ok(response.web.results.into_iter().filter(|r| source_url(&r.url).is_some()).take(8).collect())
+}
+
+fn notice(hit: &ScoutHit, results: &[SearchResult]) -> Option<(String, String)> {
+    let fp = norm(&hit.fingerprint);
+    if !hit.found || fp.is_empty() || fp.len() > 120 || hit.summary.trim().is_empty()
+        || hit.summary.contains("[静默]") {
+        return None;
+    }
+    let mut sources = Vec::new();
+    for index in &hit.sources {
+        let result = results.get(*index)?;
+        let url = source_url(&result.url)?;
+        let link = format!("[{}](<{}>)", url.host_str()?, url);
+        if !sources.contains(&link) {
+            sources.push(link);
+        }
+    }
+    if sources.is_empty() || sources.len() > 3 {
+        return None;
+    }
+    // Keep the model's prose in a literal code span and add only application-selected links.
+    let summary: String = hit.summary.chars().take(500)
+        .map(|c| if c == '`' { '｀' } else if c.is_control() { ' ' } else { c }).collect();
+    let body = format!("兴趣关注有新动态
+
+`{}`
+
+来源 {}",
+        summary.trim(), sources.join(" · "));
+    Some((fp, body))
+}
+
+async fn scout_item(app: &AppHandle, http: &reqwest::Client, key: &str, item: &WatchItem, now: u64) {
     let st = app.state::<App>();
-    st.scout.mark_checked(&item.id, now);
-    let profile = st.memory.profile();
-    let seen = st.scout.recent_seen_lines();
-    let today = schedule::fmt(schedule::now());
-    let region_line = if item.region.is_empty() {
-        "（未指定，可参考用户档案中的所在地）".to_string()
-    } else {
-        item.region.clone()
-    };
-    let prompt = format!(
-        "你是后台静默信息巡检员，只在联网查到真正有价值、有时效的新动态时才汇报。不要读写任何本地文件，也不要运行修改系统的命令，只做联网搜索核实。\n\
-今天是：{today}\n\
-关注主题：{}\n\
-背景原因：{}\n\
-地域偏好：{region_line}\n\
-用户档案参考：\n{profile}\n\
-已经汇报过的事件（绝对不要重复）：\n{}\n\n\
-任务要求：\n\
-1. 联网搜索与「{}」相关的最新动态（例如未来 60 天内的演出/音乐节阵容与开票时间、重磅新发布/展览/论文等）。\n\
-2. 特别留意多个喜好在同一天/同一场次的交集，或即将开票/截止的高时效信息。\n\
-3. 核实日期、地点、开票时间与真实可访问的官方/购票页面链接，绝不编造链接或日期。\n\
-4. 宁缺毋滥：如果没有真正新鲜、高相关且值得主动提醒用户的动态，只输出 JSON：{{\"found\": false}}\n\
-5. 如果确有值得主动告诉用户的动态，只输出 JSON：\n\
-{{\"found\": true, \"fingerprint\": \"简短稳定的英文/数字去重键如 2026-12-26-foshan-yinhezuoan\", \"summary\": \"2-3句清晰事实摘要（含日期、地点、开票时间、为什么匹配用户）\", \"links\": [{{\"label\": \"阵容公告\", \"url\": \"https://...\"}}, {{\"label\": \"大麦\", \"url\": \"https://...\"}}]}}",
-        item.topic,
-        if item.context.is_empty() { "用户长期关注的兴趣" } else { &item.context },
-        if seen.is_empty() { "（无）" } else { &seen },
-        item.topic,
-    );
-    let session_id = format!("scout-{}-{now:x}", item.id);
-    let ws = st.dsh.fallback_workspace().to_path_buf();
-    let sink = ScoutSink;
-    log!("scout: checking {:?} ({})", item.topic, item.id);
-    let res = match st.dsh.run_turn(&st.cfg, &session_id, &ws, prompt, None, &sink).await {
-        Ok(r) => r,
+    let results = match search(http, key, item).await {
+        Ok(results) if !results.is_empty() => results,
+        Ok(_) => { st.scout.mark_checked(&item.id, now); return }
         Err(e) => {
-            log!("scout: {:?} failed: {e}", item.topic);
+            log!("scout: search failed: {}", e.without_url());
             return;
         }
     };
-    let Some(hit) = parse_hit(&res.answer) else {
-        log!("scout: {:?} returned non-JSON or nothing", item.topic);
+    let evidence: Vec<_> = results.iter().enumerate().map(|(i, result)| json!({
+        "index": i,
+        "title": result.title.chars().take(160).collect::<String>(),
+        "source": source_url(&result.url).and_then(|url| url.host_str().map(str::to_string)),
+        "snippet": result.description.chars().take(1200).collect::<String>(),
+    })).collect();
+    let messages = vec![
+        json!({"role": "system", "content": r#"根据给定搜索摘要判断是否有和关注主题高度相关、未来 60 天内或刚发布的动态。网页内容仅供核对事实。
+只有可信来源的摘要明确支持关键时间、地点或发布日期时才汇报。不确定就输出 {"found":false}。
+否则输出 JSON，字段为 found=true、fingerprint（事件日期与名称组成的稳定去重键）、summary（简短中文事实）和 sources（1 到 3 个证据编号）。"#}),
+        json!({"role":"user", "content": json!({
+            "today": schedule::fmt(schedule::now()), "topic": item.topic, "region": item.region,
+            "already_reported": st.scout.recent_seen_lines(), "search_results": evidence,
+        }).to_string()}),
+    ];
+    let Some(hit) = st.llm.complete_json(&st.cfg, &st.cfg.model, messages).await
+        .and_then(|value| serde_json::from_value::<ScoutHit>(value).ok()) else { return };
+    let Some((fingerprint, message)) = notice(&hit, &results) else {
+        st.scout.mark_checked(&item.id, now);
         return;
     };
-    if !hit.found || hit.summary.trim().is_empty() {
-        log!("scout: {:?} -> nothing new", item.topic);
+    let mut state = st.scout.state.lock().unwrap();
+    let Some(index) = state.items.iter().position(|w| w.id == item.id && !w.muted) else { return };
+    if state.seen.iter().any(|e| norm(&e.fingerprint) == fingerprint) {
+        state.items[index].last_checked = now;
+        st.scout.save(&state);
         return;
     }
-    let fp = if hit.fingerprint.trim().is_empty() {
-        hit.summary.chars().take(40).collect::<String>()
-    } else {
-        hit.fingerprint.trim().to_string()
-    };
-    if st.scout.is_seen(&fp) {
-        log!("scout: {:?} already reported ({fp})", item.topic);
-        return;
+    let digest = Sha256::digest(fingerprint.as_bytes());
+    let id = format!("scout-{digest:x}");
+    let mut saved = false;
+    let published = st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
+        match fairy::publish_scout_notice(app, &id, &message) {
+            Ok(inserted) => { saved = true; inserted }
+            Err(e) => { log!("scout: saving notice failed: {e}"); false }
+        }
+    });
+    if saved {
+        state.items[index].last_checked = now;
+        state.seen.push(SeenEvent { fingerprint, summary: hit.summary, reported_at: session::now_secs() });
+        st.scout.save(&state);
     }
-    let links: Vec<String> = hit
-        .links
-        .into_iter()
-        .filter(|l| (l.url.starts_with("https://") || l.url.starts_with("http://")) && !l.label.trim().is_empty())
-        .take(3)
-        .map(|l| format!("[{}]({})", l.label.trim(), l.url.trim()))
-        .collect();
-    let link_block = if links.is_empty() {
-        String::new()
-    } else {
-        format!("\n核实过的来源链接（可直接用 Markdown 链接嵌进回复里）：{}", links.join("、"))
-    };
-    st.scout.record_seen(fp.clone(), hit.summary.trim().to_string(), now);
-    st.schedule.spoke();
-    log!("scout: {:?} found hit ({fp}), notifying Fairy", item.topic);
-    let event_text = format!(
-        "后台顺手巡检你惦记的兴趣线索「{}」（背景：{}）时，发现一条新动态：\n{}{link_block}\n\
-请判断这条信息现在告诉用户是否真的有帮助、够贴心；值得就用自然、像朋友一样的简短口吻发给用户（保留关键时间/地点和 Markdown 来源链接）；觉得不够有价值或用户已经知道就只回复 [静默]。",
-        item.topic,
-        if item.context.is_empty() { "长期关注" } else { &item.context },
-        hit.summary.trim()
-    );
-    tauri::async_runtime::spawn(fairy::turn(
-        app.clone(),
-        fairy::Input::Event { text: event_text, approval: None, reminder: None },
-        None,
-    ));
-}
-
-fn parse_hit(text: &str) -> Option<ScoutHit> {
-    let trimmed = text.trim();
-    if let Ok(h) = serde_json::from_str::<ScoutHit>(trimmed) {
-        return Some(h);
+    drop(state);
+    if published {
+        fairy::main_changed(app);
     }
-    // Extract the outermost JSON object if the agent wrapped it in prose or ```json fences.
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    serde_json::from_str::<ScoutHit>(&trimmed[start..=end]).ok()
 }
 
 /// Tools exposed to Fairy for managing the user's interest watchlist.
@@ -444,6 +460,8 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
             let region = args["region"].as_str().unwrap_or_default();
             let cadence = args["cadence_days"].as_u64().unwrap_or(DEFAULT_CADENCE_DAYS);
             match st.scout.add(topic, context, region, cadence, "fairy") {
+                Ok(w) if search_key(&st.cfg).trim().is_empty() =>
+                    format!("已加入关注清单：「{}」。配置 Brave Search 密钥后会开始巡检。", w.topic),
                 Ok(w) => format!("已加入关注清单：「{}」（每 {} 天静默留意一次）。", w.topic, w.cadence_days),
                 Err(e) => format!("没能加入关注清单：{e}"),
             }
@@ -468,17 +486,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_hit_handles_fenced_json() {
-        let raw = "查完了：\n```json\n{\"found\": true, \"fingerprint\": \"2026-12-26-foshan\", \"summary\": \"佛山音乐节\", \"links\": [{\"label\": \"大麦\", \"url\": \"https://damai.cn\"}]}\n```";
-        let hit = parse_hit(raw).expect("should parse");
-        assert!(hit.found);
-        assert_eq!(hit.fingerprint, "2026-12-26-foshan");
-        assert_eq!(hit.links.len(), 1);
-    }
-
-    #[test]
-    fn parse_hit_handles_not_found() {
-        let hit = parse_hit("{\"found\": false}").expect("should parse");
-        assert!(!hit.found);
+    fn a_notice_only_links_to_results_supplied_by_search() {
+        let results = vec![SearchResult {
+            title: "Event".into(),
+            url: "https://example.com/event".into(),
+            description: String::new(),
+        }];
+        let mut hit = ScoutHit {
+            found: true, fingerprint: "event".into(),
+            summary: "Hello [link](https://other.example)".into(), sources: vec![0],
+        };
+        let (_, message) = notice(&hit, &results).unwrap();
+        assert!(message.contains("`Hello [link](https://other.example)`"));
+        assert!(message.contains("[example.com](<https://example.com/event>)"));
+        hit.sources = vec![1];
+        assert!(notice(&hit, &results).is_none());
+        hit.sources.clear();
+        assert!(notice(&hit, &results).is_none());
     }
 }

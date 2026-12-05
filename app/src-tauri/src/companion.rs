@@ -979,7 +979,7 @@ fn build_wake_whisper(st: &App, now_ms: u64) -> Option<Whisper> {
         });
     }
     // Recent important unread mail from the last 12 hours.
-    let new_mail = mail::store::recent(&st.db, now_s - 12 * 3600, 10)
+    let new_mail = st.mail.recent(now_s - 12 * 3600, 10)
         .into_iter()
         .find(|m| m.status == "new" && !m.mail.bulk && !m.suspicious && m.triage.as_ref().is_some_and(|t| t.importance >= 2));
     if let Some(m) = new_mail {
@@ -1001,7 +1001,7 @@ fn build_wake_whisper(st: &App, now_ms: u64) -> Option<Whisper> {
 fn build_cross_signal_whisper(st: &App, kws: &[String], now_ms: u64) -> Option<(Whisper, String)> {
     let now_s = schedule::now();
     // 1. Check upcoming schedule within 24 hours.
-    for it in st.schedule.upcoming() {
+    for it in schedule::upcoming_visible(st) {
         let Some(at) = it.next_run else { continue };
         if at <= now_s || at - now_s > 24 * 3600 {
             continue;
@@ -1025,7 +1025,7 @@ fn build_cross_signal_whisper(st: &App, kws: &[String], now_ms: u64) -> Option<(
         }
     }
     // 2. Check recent 48h unread non-bulk mail.
-    for m in mail::store::recent(&st.db, now_s - 48 * 3600, 15) {
+    for m in st.mail.recent(now_s - 48 * 3600, 15) {
         if m.status != "new" || m.mail.bulk || m.suspicious {
             continue;
         }

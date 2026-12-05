@@ -6,8 +6,6 @@ use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use std::ffi::c_void;
 
@@ -21,6 +19,7 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: *mut CFTypeRef) -> AXError;
+    fn AXUIElementCopyParameterizedAttributeValue(el: AXUIElementRef, attr: CFStringRef, parameter: CFTypeRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, seconds: f32) -> AXError;
 }
@@ -49,6 +48,25 @@ impl Element {
 
     fn string(&self, name: &'static str) -> Option<String> {
         self.attr(name).ok()?.downcast::<CFString>().map(|s| s.to_string())
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        if let Some(text) = self.string("AXSelectedText").filter(|s| !s.trim().is_empty()) {
+            return Some(text);
+        }
+        let range = self.attr("AXSelectedTextRange").ok()?;
+        let key = CFString::from_static_string("AXStringForRange");
+        let mut value: CFTypeRef = std::ptr::null();
+        let err = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                self.0, key.as_concrete_TypeRef(), range.as_CFTypeRef(), &mut value,
+            )
+        };
+        if err != AX_SUCCESS || value.is_null() {
+            return None;
+        }
+        let value = unsafe { CFType::wrap_under_create_rule(value) };
+        value.downcast::<CFString>().map(|s| s.to_string())
     }
 
     fn bool_attr(&self, name: &'static str) -> Option<bool> {
@@ -80,7 +98,6 @@ pub fn ensure_trusted() {
 }
 
 pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
-    let allow_copy = super::take_copy_fallback();
     let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
         return (Snapshot { note: Some("读不到前台应用".into()), ..Default::default() }, PrevFocus(0), None);
     };
@@ -114,145 +131,10 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
         workspace = finder_folder();
     }
     match app.element("AXFocusedUIElement") {
-        Ok(focused) => snap.selected_text = focused.string("AXSelectedText").unwrap_or_default(),
+        Ok(focused) => snap.selected_text = focused.selected_text().unwrap_or_default(),
         Err(e) => crate::log!("AXFocusedUIElement failed for {:?}: AXError {e}", snap.app),
     }
-    // SwiftUI (e.g. ChatGPT desktop), Electron, and custom-drawn views often omit
-    // AXSelectedText on AXFocusedUIElement: copy via Cmd+C and restore the pasteboard.
-    if snap.selected_text.trim().is_empty() && allow_copy {
-        let app_l = snap.app.to_lowercase();
-        let is_self = pid == std::process::id() as i32;
-        if !is_self && !NO_COPY_APPS.iter().any(|t| app_l.contains(t)) {
-            if let Some(text) = copy_selection() {
-                snap.selected_text = text;
-            }
-        }
-    }
     (snap, PrevFocus(pid as isize), workspace)
-}
-
-const NO_COPY_APPS: &[&str] = &[
-    "terminal", "iterm", "warp", "alacritty", "kitty", "wezterm", "ghostty", "hyper",
-];
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventCreateKeyboardEvent(source: *const c_void, virtual_key: u16, key_down: bool) -> *mut c_void;
-    fn CGEventSetFlags(event: *mut c_void, flags: u64);
-    fn CGEventPost(tap: u32, event: *mut c_void);
-}
-
-/// Read the frontmost app's selection by posting Cmd+C, then restore the pasteboard.
-fn copy_selection() -> Option<String> {
-    const VK_C: u16 = 8; // kVK_ANSI_C
-    const FLAG_COMMAND: u64 = 0x0010_0000; // kCGEventFlagMaskCommand
-    const HID_EVENT_TAP: u32 = 0; // kCGHIDEventTap
-
-    unsafe {
-        let pb_cls = AnyClass::get(c"NSPasteboard")?;
-        let pb: *mut AnyObject = msg_send![pb_cls, generalPasteboard];
-        if pb.is_null() {
-            return None;
-        }
-        let before: isize = msg_send![pb, changeCount];
-
-        // Snapshot current pasteboard types & raw bytes so we can restore them untouched.
-        let mut saved: Vec<(String, Vec<u8>)> = Vec::new();
-        let types: *mut AnyObject = msg_send![pb, types];
-        if !types.is_null() {
-            let count: usize = msg_send![types, count];
-            for i in 0..count {
-                let t: *mut AnyObject = msg_send![types, objectAtIndex: i];
-                if t.is_null() {
-                    continue;
-                }
-                let data: *mut AnyObject = msg_send![pb, dataForType: t];
-                if data.is_null() {
-                    continue;
-                }
-                let t_cstr: *const std::ffi::c_char = msg_send![t, UTF8String];
-                if t_cstr.is_null() {
-                    continue;
-                }
-                let t_str = std::ffi::CStr::from_ptr(t_cstr).to_string_lossy().into_owned();
-                let len: usize = msg_send![data, length];
-                let ptr: *const u8 = msg_send![data, bytes];
-                if !ptr.is_null() && len > 0 {
-                    saved.push((t_str, std::slice::from_raw_parts(ptr, len).to_vec()));
-                }
-            }
-        }
-
-        // Post Cmd+C (explicitly overriding modifier flags so Option from the hotkey doesn't leak).
-        let down = CGEventCreateKeyboardEvent(std::ptr::null(), VK_C, true);
-        let up = CGEventCreateKeyboardEvent(std::ptr::null(), VK_C, false);
-        if down.is_null() || up.is_null() {
-            if !down.is_null() { CFRelease(down); }
-            if !up.is_null() { CFRelease(up); }
-            return None;
-        }
-        CGEventSetFlags(down, FLAG_COMMAND);
-        CGEventSetFlags(up, FLAG_COMMAND);
-        CGEventPost(HID_EVENT_TAP, down);
-        CGEventPost(HID_EVENT_TAP, up);
-        CFRelease(down);
-        CFRelease(up);
-
-        // Wait up to ~150 ms for the frontmost app to update the pasteboard.
-        let mut changed = false;
-        for _ in 0..15 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let now: isize = msg_send![pb, changeCount];
-            if now != before {
-                changed = true;
-                break;
-            }
-        }
-        if !changed {
-            return None;
-        }
-
-        let str_type = ns_string("public.utf8-plain-text");
-        let copied: *mut AnyObject = if !str_type.is_null() {
-            msg_send![pb, stringForType: str_type]
-        } else {
-            std::ptr::null_mut()
-        };
-        let text = if !copied.is_null() {
-            let cstr: *const std::ffi::c_char = msg_send![copied, UTF8String];
-            if !cstr.is_null() {
-                Some(std::ffi::CStr::from_ptr(cstr).to_string_lossy().into_owned())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Restore the original pasteboard contents.
-        let _: isize = msg_send![pb, clearContents];
-        let data_cls = AnyClass::get(c"NSData");
-        if let Some(data_cls) = data_cls {
-            for (t_str, bytes) in saved {
-                let ns_t = ns_string(&t_str);
-                if ns_t.is_null() {
-                    continue;
-                }
-                let ns_d: *mut AnyObject = msg_send![data_cls, dataWithBytes: bytes.as_ptr() as *const c_void, length: bytes.len()];
-                if !ns_d.is_null() {
-                    let _: bool = msg_send![pb, setData: ns_d, forType: ns_t];
-                }
-            }
-        }
-
-        text.filter(|s| !s.trim().is_empty())
-    }
-}
-
-unsafe fn ns_string(s: &str) -> *mut AnyObject {
-    let Some(cls) = AnyClass::get(c"NSString") else { return std::ptr::null_mut() };
-    let Ok(cs) = std::ffi::CString::new(s) else { return std::ptr::null_mut() };
-    unsafe { msg_send![cls, stringWithUTF8String: cs.as_ptr()] }
 }
 
 /// "file:///Users/me/My%20Project/" → /Users/me/My Project/

@@ -42,10 +42,10 @@ impl Rule {
     }
 }
 
-pub fn all(db: &crate::db::Db) -> Vec<Rule> {
+pub fn all(db: &crate::db::Db, account: &str) -> Vec<Rule> {
     db.with(|c| {
-        let mut st = c.prepare("SELECT id, target, action, note FROM mail_rules ORDER BY id")?;
-        let rows = st.query_map([], |r| Ok(Rule { id: r.get(0)?, target: r.get(1)?, action: r.get(2)?, note: r.get(3)? }))?;
+        let mut st = c.prepare("SELECT id, target, action, note FROM mail_rules WHERE account = ?1 ORDER BY id")?;
+        let rows = st.query_map([account], |r| Ok(Rule { id: r.get(0)?, target: r.get(1)?, action: r.get(2)?, note: r.get(3)? }))?;
         Ok(rows.filter_map(Result::ok).collect())
     })
     .unwrap_or_default()
@@ -53,9 +53,9 @@ pub fn all(db: &crate::db::Db) -> Vec<Rule> {
 
 /// The actions of the rules that match a message. Later rules win on conflict
 /// ("mute" vs "always").
-pub fn actions(db: &crate::db::Db, p: &Parsed, t: &Triage) -> Vec<String> {
+pub fn actions(db: &crate::db::Db, account: &str, p: &Parsed, t: &Triage) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for r in all(db).iter().filter(|r| r.matches(p, t)) {
+    for r in all(db, account).iter().filter(|r| r.matches(p, t)) {
         out.retain(|a| !(r.action == "mute" && a == "always" || r.action == "always" && a == "mute"));
         if !out.contains(&r.action) {
             out.push(r.action.clone());
@@ -81,6 +81,7 @@ mute：这类邮件不单独告诉他（摘要里还会有）；always：这类�
 
 pub fn run_tool(st: &App, args: &Value) -> String {
     let db = &st.mail.db;
+    let account = st.mail.mailbox();
     let s = |k: &str| args[k].as_str().map(str::trim).unwrap_or_default().to_string();
     match s("op").as_str() {
         "add" => {
@@ -89,7 +90,7 @@ pub fn run_tool(st: &App, args: &Value) -> String {
                 return "要给 target 和 action（mute / always / no_schedule）。".into();
             }
             let note = s("note").chars().take(80).collect::<String>();
-            let r = db.with(|c| c.execute("INSERT INTO mail_rules (target, action, note, created) VALUES (?1, ?2, ?3, ?4)", params![target, action, note, crate::schedule::now()]));
+            let r = db.with(|c| c.execute("INSERT INTO mail_rules (target, action, note, created, account) VALUES (?1, ?2, ?3, ?4, ?5)", params![target, action, note, crate::schedule::now(), account]));
             match r {
                 Ok(_) => {
                     crate::log!("mail: rule {action} {target:?}");
@@ -100,13 +101,13 @@ pub fn run_tool(st: &App, args: &Value) -> String {
         }
         "remove" => {
             let id = args["id"].as_i64().unwrap_or(-1);
-            match db.with(|c| c.execute("DELETE FROM mail_rules WHERE id = ?1", [id])) {
+            match db.with(|c| c.execute("DELETE FROM mail_rules WHERE id = ?1 AND account = ?2", params![id, account])) {
                 Ok(1) => "删掉了。".into(),
                 _ => "没有这条规则。".into(),
             }
         }
         _ => {
-            let rules = all(db);
+            let rules = all(db, &account);
             if rules.is_empty() {
                 return "还没有关于邮件的规矩。".into();
             }
@@ -142,6 +143,6 @@ mod tests {
         add("@icbc.com.cn", "always");
         let p = Parsed { from_addr: "a@icbc.com.cn".into(), ..Default::default() };
         let t = Triage { category: "bill".into(), ..Default::default() };
-        assert_eq!(actions(&db, &p, &t), vec!["always"]);
+        assert_eq!(actions(&db, "", &p, &t), vec!["always"]);
     }
 }

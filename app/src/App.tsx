@@ -1720,6 +1720,7 @@ export default function App() {
             }}
             onKeyDown={onKeyDown}
             onKeyUp={voice.onKeyUp}
+            onBlur={voice.onBlur}
             spellCheck={false}
           />
         </div>

@@ -5,7 +5,7 @@ use super::parse::{clean_line, CalEvent};
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 /// Zones with a fixed offset (no daylight saving) that invitations commonly name.
-/// Other named zones are taken as the user's local time.
+/// IANA zones outside this list use their stored time zone rules.
 fn fixed_offset(tzid: &str) -> Option<i32> {
     let t = tzid.trim_matches('"').to_ascii_lowercase();
     if ["utc", "gmt", "etc/utc", "etc/gmt", "z"].contains(&t.as_str()) || t.starts_with("(utc) ") {
@@ -21,7 +21,7 @@ fn fixed_offset(tzid: &str) -> Option<i32> {
     None
 }
 
-/// An ICS date or date-time as local "YYYY-MM-DD HH:MM".
+/// An ICS date or date-time in local time, with an offset when the clock repeats.
 fn local_time(value: &str, tzid: Option<&str>) -> Option<String> {
     let v = value.trim();
     if v.len() == 8 {
@@ -35,12 +35,38 @@ fn local_time(value: &str, tzid: Option<&str>) -> Option<String> {
     let naive = NaiveDateTime::parse_from_str(body, "%Y%m%dT%H%M%S").or_else(|_| NaiveDateTime::parse_from_str(body, "%Y%m%dT%H%M")).ok()?;
     let ts = if utc {
         Utc.from_utc_datetime(&naive).timestamp()
-    } else if let Some(off) = tzid.and_then(fixed_offset) {
-        naive.and_utc().timestamp() - off as i64
+    } else if let Some(zone) = tzid {
+        named_timestamp(naive, zone)?
     } else {
-        Local.from_local_datetime(&naive).earliest()?.timestamp()
+        Local.from_local_datetime(&naive).single()?.timestamp()
     };
-    Some(Local.timestamp_opt(ts, 0).single()?.format("%Y-%m-%d %H:%M").to_string())
+    let local = Local.timestamp_opt(ts, 0).single()?;
+    if Local.from_local_datetime(&local.naive_local()).single().is_none() {
+        // A fall-back hour can appear twice on the user's clock.
+        Some(local.to_rfc3339())
+    } else {
+        Some(local.format("%Y-%m-%d %H:%M").to_string())
+    }
+}
+
+fn named_timestamp(naive: NaiveDateTime, zone: &str) -> Option<i64> {
+    let zone = zone.trim_matches('"');
+    if let Some(offset) = fixed_offset(zone) {
+        return Some(naive.and_utc().timestamp() - i64::from(offset));
+    }
+    // Common Windows identifiers used by Exchange invitations.
+    let iana = match zone.to_ascii_lowercase().as_str() {
+        "eastern standard time" => "America/New_York",
+        "central standard time" => "America/Chicago",
+        "mountain standard time" => "America/Denver",
+        "pacific standard time" => "America/Los_Angeles",
+        "gmt standard time" => "Europe/London",
+        "w. europe standard time" => "Europe/Berlin",
+        _ => zone,
+    };
+    let tz = jiff::tz::TimeZone::get(iana).ok()?;
+    let civil: jiff::civil::DateTime = naive.format("%Y-%m-%dT%H:%M:%S").to_string().parse().ok()?;
+    Some(tz.to_ambiguous_timestamp(civil).unambiguous().ok()?.as_second())
 }
 
 fn unescape(v: &str) -> String {
@@ -95,9 +121,7 @@ pub fn parse(text: &str) -> Vec<CalEvent> {
             }
             ("END", "VEVENT") => {
                 if let Some(e) = cur.take() {
-                    if !e.start.is_empty() {
-                        out.push(e);
-                    }
+                    out.push(e);
                 }
                 continue;
             }
@@ -136,6 +160,24 @@ pub fn parse(text: &str) -> Vec<CalEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_zones_apply_dst_and_reject_unresolved_times() {
+        let time = |input: &str| NaiveDateTime::parse_from_str(input, "%Y-%m-%d %H:%M").unwrap();
+        let winter = time("2026-01-12 09:00");
+        let summer = time("2026-07-12 09:00");
+        let zone = "America/New_York";
+        assert_eq!(named_timestamp(winter, zone), Some(winter.and_utc().timestamp() + 5 * 3600));
+        assert_eq!(named_timestamp(summer, zone), Some(summer.and_utc().timestamp() + 4 * 3600));
+        assert_eq!(named_timestamp(summer, "Eastern Standard Time"), named_timestamp(summer, zone));
+        assert_eq!(named_timestamp(time("2026-03-08 02:30"), zone), None);
+        assert_eq!(named_timestamp(time("2026-11-01 01:30"), zone), None);
+        assert_eq!(named_timestamp(summer, "Unresolved/Custom"), None);
+
+        let events = parse("BEGIN:VEVENT\nUID:example\nDTSTART;TZID=Unresolved/Custom:20260712T090000\nEND:VEVENT");
+        assert_eq!(events.len(), 1);
+        assert!(events[0].start.is_empty());
+    }
 
     #[test]
     fn an_invitation_is_read() {

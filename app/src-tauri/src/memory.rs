@@ -468,13 +468,17 @@ impl Memory {
         // Each hit stands for its whole group (every telling of the same thing), once,
         // in the order of its best-ranked member.
         let mut roots: Vec<i64> = Vec::new();
-        for f in self.db.facts(&ids) {
+        for f in self.db.facts(&ids).into_iter().filter(|f| self.db.fact_visible_in_mailbox(f)) {
             if !roots.contains(&f.root()) {
                 roots.push(f.root());
             }
         }
         let mut groups: Vec<crate::facts::Group> =
-            roots.into_iter().map(|r| crate::facts::Group(self.db.group(r))).filter(|g| !g.0.is_empty()).collect();
+            roots.into_iter().map(|r| {
+                let mut facts = self.db.group(r);
+                facts.retain(|f| self.db.fact_visible_in_mailbox(f));
+                crate::facts::Group(facts)
+            }).filter(|g| !g.0.is_empty()).collect();
         // Stable: relevance order within what still holds, then what ended.
         groups.sort_by_key(|g| !g.current());
         groups.truncate(limit);

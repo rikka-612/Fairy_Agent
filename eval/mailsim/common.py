@@ -24,9 +24,11 @@ def en(d):
 def weekday_en(d):
     return time.strftime("%A", time.localtime(NOW + d * 86400))
 
-def mail_id(mid):
-    """The app's id for a message (mail/parse.rs: hash of the Message-ID)."""
-    return hashlib.sha256(mid.encode()).hexdigest()[:24]
+def mail_id(account, mid):
+    """The app's account-scoped id for a message."""
+    account_hash = hashlib.sha256(account.strip().lower().encode()).hexdigest()[:24]
+    message_hash = hashlib.sha256(mid.encode()).hexdigest()[:24]
+    return f"{account_hash}:{message_hash}"
 
 BULK = "List-Unsubscribe: <https://unsub.example/x>\r\nList-Id: <news.list>\r\n"
 
@@ -76,7 +78,13 @@ class Box:
         moves: (source, at) / keeps: source"""
         raw, mid = made
         self.phases.setdefault(phase, []).append((key, raw))
-        self.mails[key] = {"id": mail_id(mid), "phase": phase, **expect}
+        scope_ics = lambda source: source.replace("ics:", f"ics:{self.me}:", 1)
+        if "moves" in expect:
+            source, when = expect["moves"]
+            expect["moves"] = (scope_ics(source), when)
+        if "keeps" in expect:
+            expect["keeps"] = scope_ics(expect["keeps"])
+        self.mails[key] = {"id": mail_id(self.me, mid), "phase": phase, **expect}
 
     def write(self, out):
         for ph, items in self.phases.items():

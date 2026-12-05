@@ -62,16 +62,18 @@ impl Snapshot {
 /// Max characters of selected text we keep (a long selection is still useful, a whole file is not).
 const MAX_SELECTION: usize = 20_000;
 
+#[cfg(windows)]
 static COPY_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Allow the next `capture` to read the selection by copying it (Windows, when UI
 /// Automation has none). Only for the hotkeys: the user just pressed them in that app,
 /// so sending it Ctrl+C is what they meant; not when the panel opens from the dock.
 pub fn allow_copy_fallback() {
+    #[cfg(windows)]
     COPY_FALLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-#[allow(dead_code)]
+#[cfg(windows)]
 pub(crate) fn take_copy_fallback() -> bool {
     COPY_FALLBACK.swap(false, std::sync::atomic::Ordering::SeqCst)
 }

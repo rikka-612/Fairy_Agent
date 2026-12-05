@@ -59,6 +59,36 @@ const MIGRATIONS: &[&str] = &[
                             received INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE mail_rules (id INTEGER PRIMARY KEY, target TEXT NOT NULL, action TEXT NOT NULL,
                               note TEXT NOT NULL, created INTEGER NOT NULL);",
+    // 6: scope cached mailbox data and track downstream work independently of IMAP.
+    "ALTER TABLE mail_messages ADD COLUMN account TEXT NOT NULL DEFAULT '';
+     ALTER TABLE mail_messages ADD COLUMN processed INTEGER NOT NULL DEFAULT 0;
+     UPDATE mail_messages SET processed = 1 WHERE triage IS NOT NULL;
+     UPDATE mail_messages SET account = COALESCE(
+        (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), '');
+     UPDATE docs SET json = (
+        SELECT json_group_array(json(CASE
+            WHEN m.id IS NOT NULL AND m.account != '' AND json_extract(item.value, '$.source') LIKE 'ics:%'
+            THEN json_set(item.value, '$.source', 'ics:' || m.account || ':' || substr(json_extract(item.value, '$.source'), 5))
+            ELSE item.value END))
+        FROM json_each(docs.json) AS item
+        LEFT JOIN mail_messages AS m ON m.id = json_extract(item.value, '$.mail')
+     ) WHERE name = 'schedule' AND json_valid(json) AND json_type(json) = 'array';
+     UPDATE main_messages SET json = json_set(json, '$.sourceMailbox', COALESCE(
+         (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), ''))
+       WHERE json_valid(json) AND json_extract(json, '$.taint') LIKE 'mail:%';
+     CREATE INDEX mail_account_pending ON mail_messages(account, processed, uid);
+     ALTER TABLE contacts RENAME TO legacy_contacts;
+     CREATE TABLE contacts (account TEXT NOT NULL, addr TEXT NOT NULL, name TEXT NOT NULL,
+                            sent INTEGER NOT NULL DEFAULT 0, received INTEGER NOT NULL DEFAULT 0,
+                            last INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account, addr));
+     INSERT INTO contacts SELECT COALESCE(
+        (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), ''),
+        addr, name, sent, received, last FROM legacy_contacts;
+     DROP TABLE legacy_contacts;
+     ALTER TABLE mail_rules ADD COLUMN account TEXT NOT NULL DEFAULT '';
+     UPDATE mail_rules SET account = COALESCE(
+        (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), '');",
+
 ];
 
 pub struct Db {
@@ -100,13 +130,7 @@ impl Db {
     }
 
     pub fn put_doc(&self, name: &str, json: &str) {
-        let c = self.conn.lock().unwrap();
-        let r = c.execute(
-            "INSERT INTO docs (name, json, updated) VALUES (?1, ?2, ?3)
-             ON CONFLICT(name) DO UPDATE SET json = excluded.json, updated = excluded.updated",
-            params![name, json, crate::session::now_secs() as i64],
-        );
-        if let Err(e) = r {
+        if let Err(e) = self.with(|c| write_doc(c, name, json)) {
             crate::log!("db: saving {name} failed: {e}");
         }
     }
@@ -237,6 +261,16 @@ impl Db {
                 .ok()
             })
             .collect()
+    }
+
+    /// Mail-derived facts follow the selected account, including its read-only archive.
+    pub(crate) fn fact_visible_in_mailbox(&self, fact: &crate::facts::Fact) -> bool {
+        let Some(mail_id) = fact.source.strip_prefix("email:") else { return true };
+        self.with(|c| c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE id = ?1 AND account = COALESCE(
+                (SELECT json_extract(json, '$.address') FROM docs WHERE name = 'mail_account' AND json_valid(json)), ''))",
+            [mail_id], |r| r.get(0),
+        )).unwrap_or(false)
     }
 
     /// Facts learned from a conversation, in order.
@@ -516,6 +550,15 @@ impl Db {
     }
 }
 
+pub(crate) fn write_doc(c: &Connection, name: &str, json: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO docs (name, json, updated) VALUES (?1, ?2, ?3)
+         ON CONFLICT(name) DO UPDATE SET json = excluded.json, updated = excluded.updated",
+        params![name, json, crate::session::now_secs() as i64],
+    )?;
+    Ok(())
+}
+
 /// One small state document (a row in `docs`), loaded and saved whole.
 pub struct DocStore {
     db: std::sync::Arc<Db>,
@@ -538,9 +581,14 @@ impl DocStore {
     }
 
     pub fn save<T: serde::Serialize + ?Sized>(&self, value: &T) {
-        if let Ok(json) = serde_json::to_string(value) {
-            self.db.put_doc(self.name, &json);
+        if let Err(e) = self.try_save(value) {
+            crate::log!("db: saving {} failed: {e}", self.name);
         }
+    }
+
+    pub fn try_save<T: serde::Serialize + ?Sized>(&self, value: &T) -> Result<(), String> {
+        let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        self.db.with(|c| write_doc(c, self.name, &json)).map_err(|e| e.to_string())
     }
 }
 
@@ -564,6 +612,33 @@ pub fn retire(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_mail_and_invitation_sources_follow_the_documented_account() {
+        let path = std::env::temp_dir().join(format!("rikka-mail-migrate-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..5] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 5").unwrap();
+            write_doc(&conn, "mail_account", r#"{"address":"Reader@example.com"}"#).unwrap();
+            write_doc(&conn, "schedule", r#"[{"mail":"original","source":"ics:meeting"},{"title":"unrelated"}]"#).unwrap();
+            conn.execute(
+                "INSERT INTO mail_messages (id, uid, folder, thread, from_addr, from_name, verified, bulk, subject, date, json, status, fetched)
+                 VALUES ('original', 1, 'INBOX', '', 'sender@example.com', '', 1, 0, '', 0, '{}', 'new', 0)", [],
+            ).unwrap();
+            conn.execute("INSERT INTO contacts (addr, name, sent) VALUES ('sender@example.com', '', 1)", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(crate::mail::store::contains(&db, "reader@example.com", "original"));
+        assert!(!crate::mail::store::contains(&db, "other@example.com", "original"));
+        assert!(crate::mail::store::known(&db, "reader@example.com", "sender@example.com"));
+        let list: serde_json::Value = serde_json::from_str(&db.get_doc("schedule").unwrap()).unwrap();
+        assert_eq!(list[0]["source"], "ics:reader@example.com:meeting");
+        assert_eq!(list[1]["title"], "unrelated");
+    }
 
     #[test]
     fn index_search_and_forget() {

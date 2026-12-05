@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 /** Voice input (voice.rs): local Whisper. Hold Space in the input to talk, or click the mic. */
-export type VoicePhase = "idle" | "downloading" | "recording" | "transcribing";
+export type VoicePhase = "idle" | "starting" | "downloading" | "recording" | "transcribing";
 type Status = { ready: boolean; downloading: boolean; recording: boolean };
 
 /** Holding Space longer than this (a key repeat arrives) means talking, not a space. */
@@ -29,6 +29,7 @@ export function useVoice(
   // turns out to be a hold).
   const space = useRef<{ t0: number; caret: number } | null>(null);
   const viaHold = useRef(false);
+  const afterStart = useRef<"stop" | "cancel" | null>(null);
 
   useEffect(() => {
     invoke<Status>("voice_status")
@@ -76,8 +77,13 @@ export function useVoice(
   const start = async () => {
     if (phaseRef.current !== "idle") return;
     setError(null);
+    afterStart.current = null;
+    setPhase("starting");
     const s = await invoke<Status>("voice_status").catch(() => null);
-    if (!s) return;
+    if (!s || afterStart.current) {
+      setPhase("idle");
+      return;
+    }
     if (!s.ready) {
       // The app fetches the model by itself after startup; still on its way.
       setPhase("downloading");
@@ -87,12 +93,19 @@ export function useVoice(
     try {
       await invoke("voice_start");
       setPhase("recording");
+      if (afterStart.current === "cancel") cancel();
+      else if (afterStart.current === "stop") await stop();
     } catch (e) {
       setError(String(e));
+      setPhase("idle");
     }
   };
 
   const stop = async () => {
+    if (phaseRef.current === "starting") {
+      if (!afterStart.current) afterStart.current = "stop";
+      return;
+    }
     if (phaseRef.current !== "recording") return;
     setPhase("transcribing");
     setLevel(0);
@@ -105,6 +118,10 @@ export function useVoice(
   };
 
   const cancel = () => {
+    if (phaseRef.current === "starting") {
+      afterStart.current = "cancel";
+      return;
+    }
     if (phaseRef.current !== "recording") return;
     invoke("voice_cancel").catch(() => {});
     setLevel(0);
@@ -112,13 +129,13 @@ export function useVoice(
   };
 
   const toggle = () => {
-    if (phaseRef.current === "recording") stop();
+    if (phaseRef.current === "recording" || phaseRef.current === "starting") stop();
     else start();
   };
 
   /** From the input's keydown (after IME checks). Returns true when handled. */
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (phaseRef.current === "recording" && e.key === "Escape") {
+    if ((phaseRef.current === "recording" || phaseRef.current === "starting") && e.key === "Escape") {
       e.preventDefault();
       cancel();
       return true;
@@ -142,16 +159,18 @@ export function useVoice(
     return true;
   };
 
-  const onKeyUp = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== " ") return;
+  const endHold = () => {
     space.current = null;
-    if (viaHold.current) {
-      viaHold.current = false;
-      stop();
-    }
+    if (!viaHold.current) return;
+    viaHold.current = false;
+    void stop();
   };
 
-  return { phase, pct, level, error, toggle, onKeyDown, onKeyUp };
+  const onKeyUp = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === " ") endHold();
+  };
+
+  return { phase, pct, level, error, toggle, onKeyDown, onKeyUp, onBlur: endHold };
 }
 
 export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
@@ -160,7 +179,9 @@ export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
       ? "正在听…（松开空格或再点一下结束，Esc 取消）"
       : v.phase === "transcribing"
         ? "正在转成文字…"
-        : v.phase === "downloading"
+        : v.phase === "starting"
+          ? "正在启动麦克风…"
+          : v.phase === "downloading"
           ? `语音模型还在准备中（${v.pct}%），好了就能用`
           : v.error
             ? v.error

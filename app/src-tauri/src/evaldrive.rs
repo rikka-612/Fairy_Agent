@@ -222,7 +222,7 @@ fn dump(app: &AppHandle) -> Value {
         .iter()
         .map(|x| json!({"id": x.id, "kind": x.kind, "title": x.title, "text": x.text, "by": x.by, "at": x.rule.describe(), "next": x.next_run, "mail": x.mail, "sender": x.sender, "prompt": x.prompt, "source": x.source}))
         .collect();
-    let mails: Vec<Value> = crate::mail::store::recent(&st.db, 0, 1000)
+    let mails: Vec<Value> = st.mail.recent(0, 1000)
         .iter()
         .map(|m| json!({"id": m.mail.id, "from": m.mail.from_addr, "subject": m.mail.subject, "verified": m.mail.verified, "bulk": m.mail.bulk, "status": m.status, "triage": m.triage.as_ref().map(|t| serde_json::to_value(t).unwrap_or_default())}))
         .collect();
@@ -235,7 +235,7 @@ fn dump(app: &AppHandle) -> Value {
         })
         .unwrap_or_default();
     let tasks: Vec<Value> = st.tasks.by_origin("fairy").iter().map(|t| json!({"id": t.id, "title": t.title, "state": format!("{:?}", t.state), "question": t.question, "conv": t.conv_id, "error": t.error})).collect();
-    let rules: Vec<Value> = crate::mail::rules::all(&st.db).iter().map(|r| json!({"target": r.target, "action": r.action})).collect();
+    let rules: Vec<Value> = crate::mail::rules::all(&st.db, &st.mail.mailbox()).iter().map(|r| json!({"target": r.target, "action": r.action})).collect();
     let profile = st.memory.profile();
     json!({"main": main, "schedule": schedule, "mails": mails, "facts": facts, "tasks": tasks, "rules": rules, "profile": profile})
 }

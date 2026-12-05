@@ -267,6 +267,15 @@ impl Tasks {
         Some(t)
     }
 
+    pub fn update_active(&self, id: &str, f: impl FnOnce(&mut Task)) -> Option<Task> {
+        let mut list = self.list.lock().unwrap();
+        let t = list.iter_mut().find(|t| t.id == id && t.state.active())?;
+        f(t);
+        let result = t.clone();
+        self.save(&list);
+        Some(result)
+    }
+
     pub fn get(&self, id: &str) -> Option<Task> {
         self.list.lock().unwrap().iter().find(|t| t.id == id).cloned()
     }
@@ -344,11 +353,14 @@ impl Tasks {
     /// answer, or an error when the task is stopped meanwhile.
     pub fn ask(&self, id: &str, approval: Approval) -> (Option<Task>, oneshot::Receiver<bool>) {
         let (tx, rx) = oneshot::channel();
-        self.approvals.lock().unwrap().insert(id.to_string(), tx);
-        let t = self.update(id, |t| {
+        let mut approvals = self.approvals.lock().unwrap();
+        let t = self.update_active(id, |t| {
             t.state = TaskState::NeedsApproval;
             t.approval = Some(approval);
         });
+        if t.is_some() {
+            approvals.insert(id.to_string(), tx);
+        }
         (t, rx)
     }
 
@@ -360,15 +372,17 @@ impl Tasks {
 
     /// `rest`: allow the rest of what this piece of work asks for too (`allow_rest`).
     pub fn answer_scoped(&self, id: &str, allow: bool, rest: bool) -> Option<Task> {
-        let tx = self.approvals.lock().unwrap().remove(id)?;
-        let _ = tx.send(allow);
-        self.update(id, |t| {
+        let mut approvals = self.approvals.lock().unwrap();
+        let tx = approvals.remove(id)?;
+        let task = self.update_active(id, |t| {
             t.state = TaskState::Running;
             t.approval = None;
             if allow && rest {
                 t.allow_rest = true;
             }
-        })
+        })?;
+        let _ = tx.send(allow);
+        Some(task)
     }
 
     /// Whether the user already allowed everything for the conversation `conv_id`'s work.

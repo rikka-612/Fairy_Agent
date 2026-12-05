@@ -1067,16 +1067,13 @@ fn open_task(app: AppHandle, state: State<App>, task_id: String) -> PanelState {
 
 #[tauri::command]
 fn delete_conversation(app: AppHandle, state: State<App>, id: String) -> PanelState {
-    let agent = {
+    {
         let mut g = state.inner.lock().unwrap();
-        let agent = g.history.iter().find(|c| c.id == id).and_then(|c| c.agent.clone());
         g.history.retain(|c| c.id != id);
         session::save_history(&state.db, g.current.as_ref(), &g.history);
-        agent
-    };
-    // Its running task stops; a deleted conversation is forgotten too.
-    if let (Some(a), true) = (agent, state.tasks.running_in_conv(&id)) {
-        state.dsh.stop(&a.id);
+    }
+    for task in state.tasks.in_conv(&id).into_iter().filter(|t| t.state.active()) {
+        stop_task_now(&app, &task.id);
     }
     state.tasks.delete_conv(&id);
     state.timeline.remove_conv(&id);
@@ -1108,23 +1105,18 @@ fn stop(state: State<App>) {
 
 pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
     let st = app.state::<App>();
-    let Some(t) = st.tasks.get(task_id) else { return false };
-    if !t.state.active() {
-        return false;
-    }
-    // Flag Computer Use first: dropping the approval wakes its consent wait, which reads it.
+    // Stop Computer Use before dropping its consent receiver.
     st.computer.stop(task_id);
-    st.tasks.drop_approval(task_id);
-    st.dsh.stop(&t.session);
-    if let Some(updated) = st.tasks.update(task_id, |t| {
+    let Some(updated) = st.tasks.update_active(task_id, |t| {
         t.state = TaskState::Stopped;
         t.approval = None;
         t.error = Some("agent 已停止".into());
         t.ended_ms = Some(tasks::now_ms());
         t.seen = true;
-    }) {
-        task_changed(app, &updated);
-    }
+    }) else { return false };
+    st.dsh.stop(&updated.session);
+    st.tasks.drop_approval(task_id);
+    task_changed(app, &updated);
     true
 }
 
@@ -1171,9 +1163,13 @@ struct TaskSink {
 }
 
 impl dsh::TurnSink for TaskSink {
+    fn is_active(&self) -> bool {
+        self.app.state::<App>().tasks.get(&self.task_id).is_some_and(|t| t.state.active())
+    }
+
     fn event(&self, ev: StreamEvent) {
         let st = self.app.state::<App>();
-        let t = st.tasks.update(&self.task_id, |t| match ev {
+        let t = st.tasks.update_active(&self.task_id, |t| match ev {
             StreamEvent::Step { step } => t.steps.push(step),
             StreamEvent::StepDone { id, ok, dur_ms } => {
                 if let Some(s) = t.steps.iter_mut().find(|s| s.id == id) {
@@ -1195,7 +1191,7 @@ impl dsh::TurnSink for TaskSink {
         let (app, task_id) = (self.app.clone(), self.task_id.clone());
         tauri::async_runtime::spawn(async move {
             let st = app.state::<App>();
-            let Some(task) = st.tasks.get(&task_id) else { return };
+            let Some(task) = st.tasks.get(&task_id).filter(|t| t.state.active()) else { return };
             // The user already said "allow the rest of this".
             let granted = if st.tasks.allowed_rest(&task.conv_id) {
                 Some("你已授权这件事后面都允许".to_string())
@@ -1212,7 +1208,7 @@ impl dsh::TurnSink for TaskSink {
             };
             if let Some(note) = granted {
                 log!("task {task_id}: auto-allowed: {action} — {note}");
-                if let Some(t) = st.tasks.update(&task_id, |t| {
+                if let Some(t) = st.tasks.update_active(&task_id, |t| {
                     t.steps.push(session::Step {
                         id: format!("auto-{}", tasks::now_ms()),
                         kind: "note".into(),
@@ -1223,8 +1219,8 @@ impl dsh::TurnSink for TaskSink {
                     });
                 }) {
                     task_changed(&app, &t);
+                    let _ = tx.send(true);
                 }
-                let _ = tx.send(true);
                 return;
             }
             let (t, user) = st.tasks.ask(&task_id, tasks::Approval { action: action.clone(), reason });
@@ -1296,7 +1292,7 @@ fn resume_after_sleep(app: &AppHandle, task_id: &str, session: &AgentSession, me
     let (app, session) = (app.clone(), session.clone());
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 15 })).await;
-        run_task(app, t.id, session, text, None, "（电脑睡眠醒来后，接着做被打断的任务）".into(), None, Vec::new()).await;
+        run_task(app, t.id, session, text, Vec::new(), "（电脑睡眠醒来后，接着做被打断的任务）".into(), None, Vec::new()).await;
     });
     true
 }
@@ -1335,7 +1331,7 @@ fn resume_interrupted(app: &AppHandle) {
             task_changed(&app, &t);
             let text = resume_text(&t, "电脑关机或应用退出了");
             // More than MAX_RUNNING: the runtime queues the rest.
-            tauri::async_runtime::spawn(run_task(app.clone(), t.id.clone(), session, text, None, "（应用重启后，接着做被打断的任务）".into(), None, Vec::new()));
+            tauri::async_runtime::spawn(run_task(app.clone(), t.id.clone(), session, text, Vec::new(), "（应用重启后，接着做被打断的任务）".into(), None, Vec::new()));
         }
     });
 }
@@ -1348,22 +1344,23 @@ async fn run_task(
     task_id: String,
     session: AgentSession,
     text: String,
-    image: Option<context::screen::Screenshot>,
+    images: Vec<context::screen::Screenshot>,
     question: String,
     context: Option<Snapshot>,
     mut ops: Vec<MemoryOp>,
 ) {
     let st = app.state::<App>();
     let sink = TaskSink { app: app.clone(), task_id: task_id.clone() };
+    if !dsh::TurnSink::is_active(&sink) { return }
     // Dev builds under the mail evaluation: a fake agent that only records what it was
     // asked (evaldrive.rs), so scripted tests never act on the machine.
     #[cfg(debug_assertions)]
     let result = match evaldrive::fake_task(&text).await {
         Some(r) => r,
-        None => st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await,
+        None => st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, &images, &sink).await,
     };
     #[cfg(not(debug_assertions))]
-    let result = st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, image.as_ref(), &sink).await;
+    let result = st.dsh.run_turn(&st.cfg, &session.id, &session.workspace, text, &images, &sink).await;
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -1388,7 +1385,7 @@ async fn run_task(
                     model: st.cfg.agent_model.clone(),
                     context,
                     steps: steps.clone(),
-                    screen: image.is_some(),
+                    screen: !images.is_empty(),
                     memory: ops.clone(),
                 };
                 let in_history = g.current.as_ref().is_none_or(|c| c.id != conv_id);
@@ -1412,7 +1409,7 @@ async fn run_task(
                 found
             };
             log!("task {task_id}: done, {} steps", steps.len());
-            st.tasks.update(&task_id, |t| {
+            st.tasks.update_active(&task_id, |t| {
                 t.state = TaskState::Done;
                 t.answer = answer;
                 t.steps = steps;
@@ -1431,7 +1428,7 @@ async fn run_task(
         Err(message) => {
             log!("task {task_id}: {message}");
             let stopped = message == "agent 已停止";
-            st.tasks.update(&task_id, |t| {
+            st.tasks.update_active(&task_id, |t| {
                 t.state = if stopped { TaskState::Stopped } else { TaskState::Failed };
                 t.error = Some(message);
                 t.approval = None;
@@ -1609,6 +1606,10 @@ async fn ask(
         }
     }
 
+    let agent_images = pasted_images.iter()
+        .map(|url| context::screen::Screenshot::from_data_url(url).ok_or("无法读取粘贴的图片"))
+        .collect::<Result<Vec<_>, _>>()?;
+
     // Agent path: a background task in the conversation's dsh session (opened now on
     // the first hand-off). The panel follows it through `task:update`.
     let (conv_id, session, text) = {
@@ -1653,10 +1654,9 @@ async fn ask(
         workspace,
         task_id: t.id.clone(),
     });
-    let image = screen
-        .filter(|_| attach)
-        .or_else(|| pasted_images.first().and_then(|u| context::screen::Screenshot::from_data_url(u)));
-    tauri::async_runtime::spawn(run_task(app.clone(), t.id, session, text, image, question, context, ops));
+    let mut images = agent_images;
+    images.extend(screen.filter(|_| attach));
+    tauri::async_runtime::spawn(run_task(app.clone(), t.id, session, text, images, question, context, ops));
     Ok(())
 }
 

@@ -44,6 +44,8 @@ pub struct Config {
     /// Follow-ups Fairy may bring up by itself per day (reminders and routines the user
     /// set do not count).
     pub proactive_per_day: u32,
+    /// Optional Brave Search token for read-only interest scouting.
+    pub scout_search_key: String,
     /// Ambient desktop companion: local window-activity context, smart notification
     /// deferral during fullscreen/focus, and restrained edge whispers.
     pub companion: bool,
@@ -82,6 +84,7 @@ impl Default for Config {
             approvals_v: 2,
             presence: "when_busy".into(),
             proactive_per_day: 3,
+            scout_search_key: String::new(),
             companion: true,
             companion_whispers_per_day: 6,
             companion_dwell_capture: true,

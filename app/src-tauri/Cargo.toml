@@ -33,6 +33,7 @@ tauri-plugin-single-instance = "2"
 cpal = "0.15"
 zip = { version = "7", default-features = false, features = ["deflate"] }
 chrono = "0.4"
+jiff = { version = "0.2.46", features = ["tzdb-bundle-always"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 candle-core = "0.9"
 candle-nn = "0.9"

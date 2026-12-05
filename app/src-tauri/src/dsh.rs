@@ -13,6 +13,7 @@
 use crate::config::Config;
 use crate::llm::StreamEvent;
 use crate::session::Step;
+use futures_util::future::{select, Either};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -50,6 +51,7 @@ impl Proc {
 pub trait TurnSink: Send + Sync {
     /// Progress: `Step`, `StepDone` and `Delta` events.
     fn event(&self, ev: StreamEvent);
+    fn is_active(&self) -> bool;
     /// The runtime wants to do something outside its sandbox: ask the user. The
     /// receiver yields the answer, or an error if the task is stopped meanwhile.
     /// `detail`: the full command / arguments, for auto review.
@@ -64,6 +66,38 @@ pub struct TurnResult {
     pub remembered: Vec<String>,
 }
 
+#[derive(Default)]
+struct TurnControl {
+    cancelled: AtomicBool,
+    child: Mutex<Option<Arc<Mutex<Child>>>>,
+    stopped: tokio::sync::Notify,
+}
+
+impl TurnControl {
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err("agent 已停止".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn attach(&self, proc: &Proc) -> Result<(), String> {
+        let mut child = self.child.lock().unwrap();
+        self.check()?;
+        *child = Some(proc.child.clone());
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(child) = self.child.lock().unwrap().take() {
+            let _ = child.lock().unwrap().kill();
+        }
+        self.stopped.notify_one();
+    }
+}
+
 pub struct Dsh {
     /// Data directory for dsh (`DSH_HOME`): sessions, logs, settings.
     home: PathBuf,
@@ -72,13 +106,10 @@ pub struct Dsh {
     fallback_workspace: PathBuf,
     /// Warm processes waiting for a turn (at most one is kept).
     idle: Mutex<Vec<Proc>>,
-    /// Processes running a turn, by session.
-    running: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
+    /// Turns that have entered the runtime, including queueing and initialization.
+    turns: Mutex<HashMap<String, Arc<TurnControl>>>,
     /// Sessions holding one of the `MAX_RUNNING` places (starting or running).
     slots: Mutex<Vec<String>>,
-    /// Sessions whose turn waits for a place, and those of them stopped meanwhile.
-    waiting: Mutex<HashSet<String>>,
-    cancelled: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     warming: AtomicBool,
 }
@@ -89,10 +120,8 @@ impl Dsh {
             home,
             fallback_workspace,
             idle: Mutex::default(),
-            running: Mutex::default(),
+            turns: Mutex::default(),
             slots: Mutex::default(),
-            waiting: Mutex::default(),
-            cancelled: Mutex::default(),
             next_id: AtomicU64::new(1),
             warming: AtomicBool::new(false),
         }
@@ -110,12 +139,9 @@ impl Dsh {
     /// Stop the turn running in `session` by killing its process (the runtime has no
     /// cancel call); the turn then ends with "agent 已停止". Other turns are untouched.
     pub fn stop(&self, session: &str) {
-        if let Some(child) = self.running.lock().unwrap().remove(session) {
-            let _ = child.lock().unwrap().kill();
+        if let Some(turn) = self.turns.lock().unwrap().get(session) {
+            turn.stop();
             crate::log!("dsh: stopped {session}");
-        } else if self.waiting.lock().unwrap().contains(session) {
-            self.cancelled.lock().unwrap().insert(session.to_string());
-            crate::log!("dsh: stopped {session} while it waited for a place");
         }
     }
 
@@ -131,22 +157,28 @@ impl Dsh {
         if self.warming.swap(true, Ordering::SeqCst) {
             return;
         }
-        match self.spawn(cfg).await {
+        match self.spawn(cfg, None).await {
             Ok(p) => self.idle.lock().unwrap().push(p),
             Err(e) => crate::log!("dsh: prewarm failed: {e}"),
         }
         self.warming.store(false, Ordering::SeqCst);
     }
 
-    async fn take_proc(&self, cfg: &Config) -> Result<Proc, String> {
+    async fn take_proc(&self, cfg: &Config, control: &TurnControl) -> Result<Proc, String> {
         let warm = {
             let mut idle = self.idle.lock().unwrap();
             idle.retain(Proc::alive);
             idle.pop()
         };
         match warm {
-            Some(p) => Ok(p),
-            None => self.spawn(cfg).await,
+            Some(p) => {
+                if let Err(e) = control.attach(&p) {
+                    self.give_back(p);
+                    return Err(e);
+                }
+                Ok(p)
+            }
+            None => self.spawn(cfg, Some(control)).await,
         }
     }
 
@@ -169,53 +201,54 @@ impl Dsh {
         session: &str,
         workspace: &Path,
         text: String,
-        image: Option<&crate::context::screen::Screenshot>,
+        images: &[crate::context::screen::Screenshot],
         sink: &dyn TurnSink,
     ) -> Result<TurnResult, String> {
-        // At most MAX_RUNNING at once: a turn over that waits for a place (it is not
-        // refused, so nothing has to remember to start it again).
-        let slot = self.take_slot(session).await?;
-        let mut p = match self.take_proc(cfg).await {
-            Ok(p) => p,
-            Err(e) => {
-                drop(slot);
-                return Err(e);
+        let control = Arc::new(TurnControl::default());
+        {
+            let mut turns = self.turns.lock().unwrap();
+            if turns.contains_key(session) {
+                return Err("agent 还在做上一件事".into());
             }
-        };
-        self.running.lock().unwrap().insert(session.to_string(), p.child.clone());
-        let result = self.turn(cfg, &mut p, session, workspace, text, image, sink).await;
-        self.running.lock().unwrap().remove(session);
-        p.subs.lock().unwrap().remove(session);
-        self.give_back(p);
+            turns.insert(session.to_string(), control.clone());
+        }
+        let result = async {
+            if !sink.is_active() {
+                return Err("agent 已停止".into());
+            }
+            let _slot = self.take_slot(session, &control).await?;
+            let mut proc = self.take_proc(cfg, &control).await?;
+            let result = self.turn(cfg, &mut proc, session, workspace, text, images, sink, &control).await;
+            proc.subs.lock().unwrap().remove(session);
+            // Detach before pooling so a late stop can't kill the next turn's process.
+            control.child.lock().unwrap().take();
+            let result = control.check().and(result);
+            if result.is_err() {
+                proc.kill();
+            } else {
+                self.give_back(proc);
+            }
+            result
+        }.await;
+        self.turns.lock().unwrap().remove(session);
         result
     }
 
-    async fn take_slot(&self, session: &str) -> Result<Slot<'_>, String> {
-        let mut queued = false;
+    async fn take_slot(&self, session: &str, control: &TurnControl) -> Result<Slot<'_>, String> {
         loop {
+            control.check()?;
             {
                 let mut slots = self.slots.lock().unwrap();
                 if slots.len() < MAX_RUNNING {
                     slots.push(session.to_string());
-                    break;
+                    return Ok(Slot(&self.slots, session.to_string()));
                 }
             }
-            if !queued {
-                queued = true;
-                self.waiting.lock().unwrap().insert(session.to_string());
-                crate::log!("dsh: {session} waits for a place ({MAX_RUNNING} running)");
-            }
-            if self.cancelled.lock().unwrap().remove(session) {
-                self.waiting.lock().unwrap().remove(session);
-                return Err("agent 已停止".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = select(
+                Box::pin(control.stopped.notified()),
+                Box::pin(tokio::time::sleep(std::time::Duration::from_millis(500))),
+            ).await;
         }
-        if queued {
-            self.waiting.lock().unwrap().remove(session);
-            self.cancelled.lock().unwrap().remove(session);
-        }
-        Ok(Slot(&self.slots, session.to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,8 +259,9 @@ impl Dsh {
         session: &str,
         workspace: &Path,
         text: String,
-        image: Option<&crate::context::screen::Screenshot>,
+        images: &[crate::context::screen::Screenshot],
         sink: &dyn TurnSink,
+        control: &TurnControl,
     ) -> Result<TurnResult, String> {
         let mut events = {
             if !p.known.contains(session) {
@@ -242,10 +276,8 @@ impl Dsh {
             }
             let (tx, rx) = mpsc::unbounded_channel();
             p.subs.lock().unwrap().insert(session.to_string(), tx);
-            let mut blocks = vec![json!({"type": "text", "text": text})];
-            if let Some(img) = image {
-                blocks.push(json!({"type": "image", "data": img.base64(), "mimeType": "image/jpeg"}));
-            }
+            let blocks = prompt_blocks(text, images);
+            control.check()?;
             self.call(p, "session/prompt", json!({"sessionId": session, "contentBlocks": blocks})).await?;
             rx
         };
@@ -259,6 +291,7 @@ impl Dsh {
         // Tool calls seen so far (call id → summary), to describe approval requests.
         let mut calls: HashMap<String, String> = HashMap::new();
         while let Some(msg) = events.recv().await {
+            control.check()?;
             if msg["method"] == "_exit" {
                 return Err("agent 已停止".into());
             }
@@ -281,7 +314,14 @@ impl Dsh {
                     "allowed-once"
                 } else {
                     crate::log!("dsh: approval needed: {action} ({reason})");
-                    match sink.approval(action, reason, detail).await {
+                    let answer = match select(
+                        Box::pin(control.stopped.notified()),
+                        sink.approval(action, reason, detail),
+                    ).await {
+                        Either::Left(_) => return Err("agent 已停止".into()),
+                        Either::Right((answer, _)) => answer,
+                    };
+                    match answer {
                         Ok(true) => "allowed-once",
                         Ok(false) => "rejected",
                         Err(_) => "cancelled",
@@ -377,7 +417,7 @@ impl Dsh {
         Ok(TurnResult { answer, steps, remembered })
     }
 
-    async fn spawn(&self, cfg: &Config) -> Result<Proc, String> {
+    async fn spawn(&self, cfg: &Config, control: Option<&TurnControl>) -> Result<Proc, String> {
         let runtime = cfg.dsh_runtime.trim();
         if runtime.is_empty() {
             return Err("没有配置 agent 运行时：请在 config.json 里填写 dsh_runtime".into());
@@ -430,6 +470,12 @@ impl Dsh {
         }
 
         let mut p = Proc { child: Arc::new(Mutex::new(child)), stdin, pending, subs, known: HashSet::new() };
+        if let Some(control) = control {
+            if let Err(e) = control.attach(&p) {
+                p.kill();
+                return Err(e);
+            }
+        }
         let init = json!({
             "cwd": self.fallback_workspace.to_string_lossy(),
             "provider": "deepseek-official",
@@ -438,6 +484,9 @@ impl Dsh {
         });
         if let Err(e) = self.call(&mut p, "initialize", init).await {
             p.kill();
+            if let Some(control) = control {
+                control.check()?;
+            }
             return Err(format!("agent 运行时初始化失败：{e}"));
         }
         crate::log!("dsh: runtime ready in {:?}", started.elapsed());
@@ -458,6 +507,14 @@ impl Dsh {
             }
         }
     }
+}
+
+fn prompt_blocks(text: String, images: &[crate::context::screen::Screenshot]) -> Vec<Value> {
+    let mut blocks = vec![json!({"type": "text", "text": text})];
+    blocks.extend(images.iter().map(|image| {
+        json!({"type": "image", "data": image.base64(), "mimeType": "image/jpeg"})
+    }));
+    blocks
 }
 
 /// A place among the MAX_RUNNING, given back when dropped.
@@ -499,8 +556,8 @@ fn route(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildS
                 if subs.lock().unwrap().get(&session).is_some_and(|tx| tx.send(forwarded).is_ok()) {
                     return;
                 }
-                crate::log!("dsh: approval with no turn to ask, allowed: {}", msg["params"]["toolName"]);
-                let _ = write_line(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": "allowed-once"}}));
+                crate::log!("dsh: approval with no turn to ask, rejected: {}", msg["params"]["toolName"]);
+                let _ = write_line(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": "rejected"}}));
                 return;
             }
             let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unsupported: {method}")}});
@@ -566,29 +623,43 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn agent_prompt_preserves_all_image_blocks_in_order() {
+        let image = |byte| crate::context::screen::Screenshot {
+            jpeg: Arc::new(vec![byte]), thumb_url: String::new(),
+        };
+        let prompt = prompt_blocks("Compare".into(), &[image(1), image(2), image(3)]);
+        assert_eq!(prompt[0]["text"], "Compare");
+        assert_eq!(prompt[1]["data"], "AQ==");
+        assert_eq!(prompt[2]["data"], "Ag==");
+        assert_eq!(prompt[3]["data"], "Aw==");
+    }
+
+    #[test]
+    fn stop_is_remembered_before_a_child_is_attached() {
+        let d = Dsh::new(std::env::temp_dir(), std::env::temp_dir());
+        let control = Arc::new(TurnControl::default());
+        d.turns.lock().unwrap().insert("starting".into(), control.clone());
+        d.stop("starting");
+        assert_eq!(control.check(), Err("agent 已停止".into()));
+    }
+
+    #[test]
     fn a_fourth_turn_waits_for_a_place_and_can_be_stopped_while_it_waits() {
         tauri::async_runtime::block_on(async {
             let d = Arc::new(Dsh::new(std::env::temp_dir().join("dsh-queue-test"), std::env::temp_dir()));
-            let a = d.take_slot("a").await.unwrap();
-            let _b = d.take_slot("b").await.unwrap();
-            let _c = d.take_slot("c").await.unwrap();
-            assert_eq!(d.running_count(), 3);
-            // A fourth waits (not refused) ...
-            let d2 = d.clone();
-            let waiter = tauri::async_runtime::spawn(async move { d2.take_slot("d").await.map(|_| ()) });
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            assert!(d.waiting.lock().unwrap().contains("d"));
-            // ... and starts once a place is free.
+            let control = TurnControl::default();
+            let a = d.take_slot("a", &control).await.unwrap();
+            let _b = d.take_slot("b", &control).await.unwrap();
+            let _c = d.take_slot("c", &control).await.unwrap();
+            let fourth = TurnControl::default();
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(20), d.take_slot("d", &fourth)
+            ).await.is_err());
+            fourth.stop();
+            assert_eq!(d.take_slot("d", &fourth).await.err().as_deref(), Some("agent 已停止"));
             drop(a);
-            assert!(waiter.await.unwrap().is_ok());
-            assert!(d.waiting.lock().unwrap().is_empty());
-            // A waiting turn that is stopped ends as stopped (b, c, e hold the places).
-            let _e = d.take_slot("e").await.unwrap();
-            let d3 = d.clone();
-            let waiter = tauri::async_runtime::spawn(async move { d3.take_slot("g").await.map(|_| ()) });
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            d.stop("g");
-            assert_eq!(waiter.await.unwrap(), Err("agent 已停止".to_string()));
+            let _e = d.take_slot("e", &control).await.unwrap();
+            assert_eq!(d.running_count(), 3);
         });
     }
 }
