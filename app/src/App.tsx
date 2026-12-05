@@ -3,7 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
-import { md } from "./markdown";
+import { renderMarkdown } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
@@ -194,8 +194,8 @@ const pillClip = (dx: number) => {
 const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
 const pillRegion = (dx: number, h = PILL.h) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h, r: PILL.h / 2 });
 
-function Markdown({ text }: { text: string }) {
-  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={{ __html: md.render(text) }} />;
+function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(text, streaming) }} />;
 }
 
 /** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */
@@ -603,7 +603,7 @@ function MainChat({
           <div className="main-eye">
             <FairyEye size={24} state="thinking" />
           </div>
-          <div className="main-say">{live ? <Markdown text={live} /> : <span className="main-typing"><i /><i /><i /></span>}</div>
+          <div className="main-say">{live ? <Markdown text={live} streaming /> : <span className="main-typing"><i /><i /><i /></span>}</div>
         </div>
       )}
       {(view?.tasks ?? []).map((t) => (
@@ -2080,7 +2080,7 @@ export default function App() {
                 )}
                 <Steps steps={liveShown.steps} running={!liveShown.answer && !liveShown.error} />
                 {liveShown.answer ? (
-                  <Markdown text={liveShown.answer} />
+                  <Markdown text={liveShown.answer} streaming={status === "thinking"} />
                 ) : (
                   !liveShown.error && (
                     <div className="thinking-line">

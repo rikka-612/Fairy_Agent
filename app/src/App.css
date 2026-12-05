@@ -18,6 +18,12 @@
   --accent-2: #2f45d6;
   --code: rgba(120, 120, 128, 0.1);
   --err: #d70015;
+  --chart-1: #3a56f0;
+  --chart-2: #e5484d;
+  --chart-3: #1f9d55;
+  --chart-4: #d97706;
+  --chart-5: #8b5cf6;
+  --chart-6: #0891b2;
   /* Sized to fit the window's transparent margins (14px sides, 34px below the card):
      a shadow reaching past them gets cut off in a hard line. */
   --shadow: 0 16px 28px -14px rgba(15, 20, 60, 0.3), 0 3px 10px -4px rgba(15, 20, 60, 0.12);
@@ -50,6 +56,12 @@
     --accent-2: #4a63f5;
     --code: rgba(255, 255, 255, 0.07);
     --err: #ff6961;
+    --chart-1: #6b84ff;
+    --chart-2: #ff6b6b;
+    --chart-3: #3dd68c;
+    --chart-4: #f5a524;
+    --chart-5: #a78bfa;
+    --chart-6: #22d3ee;
     --shadow: 0 16px 28px -14px rgba(0, 0, 0, 0.6), 0 3px 10px -4px rgba(0, 0, 0, 0.35);
   }
 }
@@ -641,6 +653,74 @@ button {
 .md a[data-blocked] { color: inherit; cursor: default; text-decoration: none; }
 .md .link-host { opacity: 0.6; font-size: 0.9em; }
 .md eqn { display: block; text-align: center; margin: 8px 0; overflow-x: auto; }
+
+.md figure.chart {
+  position: relative;
+  margin: 10px 0;
+  padding: 10px 10px 8px;
+  border-radius: 12px;
+  background: var(--code);
+  border: 0.5px solid var(--hairline);
+}
+.md figure.chart .chart-canvas {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+}
+.md figure.chart .chart-canvas svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+}
+.md figure.chart .chart-src {
+  margin-top: 6px;
+}
+.md figure.chart .chart-src > summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  color: var(--fg-2);
+  text-align: right;
+  opacity: 0.75;
+}
+.md figure.chart .chart-src > summary::-webkit-details-marker { display: none; }
+.md figure.chart .chart-src > summary:hover { opacity: 1; color: var(--fg); }
+.md figure.chart .chart-src > pre {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  max-height: 180px;
+  overflow: auto;
+}
+.md .figure.pending {
+  margin: 10px 0;
+  padding: 16px 14px;
+  border-radius: 12px;
+  background: var(--code);
+  border: 0.5px dashed var(--hairline);
+  color: var(--fg-2);
+  font-size: 12.5px;
+  text-align: center;
+}
+.md .plot-error {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--code);
+  border: 0.5px solid color-mix(in srgb, var(--err) 40%, transparent);
+}
+.md .plot-error-msg {
+  font-size: 12px;
+  color: var(--err);
+  margin-bottom: 6px;
+}
+.md .plot-error pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+}
 
 .card-foot {
   flex: none;
