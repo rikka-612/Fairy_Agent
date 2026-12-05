@@ -429,6 +429,8 @@ impl Dsh {
         let _ = std::fs::create_dir_all(&self.fallback_workspace);
         let started = std::time::Instant::now();
         let mut cmd = Command::new(runtime);
+        let provider = if cfg.provider.trim().is_empty() { "deepseek-official" } else { cfg.provider.trim() };
+        let base_url = cfg.base_url.trim().trim_end_matches('/');
         cmd.args(["--profile", "sdk"])
             .current_dir(&self.fallback_workspace)
             .env("DSH_HOME", &self.home)
@@ -436,6 +438,34 @@ impl Dsh {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !base_url.is_empty() && !base_url.starts_with("https://api.deepseek.com") {
+            cmd.env("DEEPSEEK_BASE_URL", base_url);
+        }
+        match provider {
+            "openai" => {
+                cmd.env("OPENAI_API_KEY", &cfg.api_key);
+                if !base_url.is_empty() {
+                    cmd.env("OPENAI_BASE_URL", base_url);
+                }
+            }
+            "google" => {
+                cmd.env("GEMINI_API_KEY", &cfg.api_key)
+                    .env("GOOGLE_API_KEY", &cfg.api_key);
+            }
+            "openrouter" => {
+                cmd.env("OPENROUTER_API_KEY", &cfg.api_key);
+            }
+            "groq" => {
+                cmd.env("GROQ_API_KEY", &cfg.api_key);
+            }
+            "xai" => {
+                cmd.env("XAI_API_KEY", &cfg.api_key);
+            }
+            "mistral" => {
+                cmd.env("MISTRAL_API_KEY", &cfg.api_key);
+            }
+            _ => {}
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -478,16 +508,30 @@ impl Dsh {
         }
         let init = json!({
             "cwd": self.fallback_workspace.to_string_lossy(),
-            "provider": "deepseek-official",
+            "provider": provider,
             "model": cfg.agent_model,
             "approvalRequests": true,
         });
         if let Err(e) = self.call(&mut p, "initialize", init).await {
-            p.kill();
-            if let Some(control) = control {
-                control.check()?;
+            let fallback_ok = if provider != "deepseek-official" {
+                crate::log!("dsh: provider {provider} init failed ({e}), falling back to deepseek-official with custom base_url");
+                let fb = json!({
+                    "cwd": self.fallback_workspace.to_string_lossy(),
+                    "provider": "deepseek-official",
+                    "model": cfg.agent_model,
+                    "approvalRequests": true,
+                });
+                self.call(&mut p, "initialize", fb).await.is_ok()
+            } else {
+                false
+            };
+            if !fallback_ok {
+                p.kill();
+                if let Some(control) = control {
+                    control.check()?;
+                }
+                return Err(format!("agent 运行时初始化失败：{e}"));
             }
-            return Err(format!("agent 运行时初始化失败：{e}"));
         }
         crate::log!("dsh: runtime ready in {:?}", started.elapsed());
         Ok(p)

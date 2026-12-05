@@ -4,134 +4,255 @@ import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import "./App.css";
 
 /** What `setup_api_key` (onboard.rs) answers. */
-export type KeyCheck = { ok: boolean; error: string | null; warning: string | null; hotkey: string };
+export type KeyCheck = { ok: boolean; hasSearch: boolean; error: string | null; warning: string | null; hotkey: string };
+type SearchKeyCheck = { ok: boolean; error: string | null };
 
-const KEY_PAGE = "https://platform.deepseek.com/api_keys";
-const CHECK_STEPS = ["正在验证 API Key…", "正在检测网络…", "正在配置模型和助手…"];
+const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
 
 /** Check a key; network failures come back as an error message too. */
 export async function checkKey(key: string, msgId: string | null = null): Promise<KeyCheck> {
-  return invoke<KeyCheck>("setup_api_key", { key, msgId }).catch((e) => ({ ok: false, error: String(e), warning: null, hotkey: "" }));
+  return invoke<KeyCheck>("setup_api_key", { key, msgId }).catch((e) => ({
+    ok: false,
+    hasSearch: false,
+    error: String(e),
+    warning: null,
+    hotkey: "",
+  }));
 }
 
-/** A pasted key looks complete enough to check right away (no extra click). */
-const looksLikeKey = (s: string) => /^sk-[A-Za-z0-9_-]{16,}$/.test(s.trim());
+function EnterIcon() {
+  return (
+    <svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden>
+      <path
+        d="M14 4.5v4a2 2 0 0 1-2 2H4.8M7.6 7.7 4.6 10.5l3 2.8"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+      <path d="M3.5 8.5 6.5 11.5 12.5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 /**
- * First run: the eye, one field for the DeepSeek API key, and nothing else. Everything
- * else is configured automatically (onboard.rs), then the app restarts and Fairy greets.
+ * First run: frameless floating Fairy eye with glitch entrance, typewriter intro,
+ * and minimal pill input(s) for API key (and optional search API key when needed).
  */
 export default function Welcome() {
+  const [typed, setTyped] = useState("");
+  const [showType, setShowType] = useState(false);
+  const [showPill, setShowPill] = useState(false);
   const [key, setKey] = useState("");
-  const [phase, setPhase] = useState<"key" | "checking" | "done">("key");
-  const [step, setStep] = useState(0);
+  const [searchKey, setSearchKey] = useState("");
+  const [phase, setPhase] = useState<"intro" | "key" | "checking" | "search" | "checkingSearch" | "leaving">("intro");
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<KeyCheck | null>(null);
   const [glitch, setGlitch] = useState<FairyGlitch>("in");
-  const inputRef = useRef<HTMLInputElement>(null);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const errTimer = useRef<number | null>(null);
 
+  // 1. Slow glitch-in the big eye -> 2. Slow typewriter intro -> 3. Reveal API key pill.
   useEffect(() => {
-    const t = window.setTimeout(() => setGlitch(null), 360);
-    inputRef.current?.focus();
-    return () => clearTimeout(t);
+    let typeTimer: number | null = null;
+    const afterGlitch = window.setTimeout(() => {
+      setGlitch(null);
+      setShowType(true);
+      let idx = 0;
+      typeTimer = window.setInterval(() => {
+        idx += 1;
+        setTyped(INTRO_LINE.slice(0, idx));
+        if (idx >= INTRO_LINE.length) {
+          if (typeTimer !== null) window.clearInterval(typeTimer);
+          window.setTimeout(() => {
+            setShowPill(true);
+            setPhase("key");
+            window.setTimeout(() => keyInputRef.current?.focus(), 60);
+          }, 380);
+        }
+      }, 72);
+    }, 1050);
+    return () => {
+      window.clearTimeout(afterGlitch);
+      if (typeTimer !== null) window.clearInterval(typeTimer);
+      if (errTimer.current !== null) window.clearTimeout(errTimer.current);
+    };
   }, []);
 
-  useEffect(() => {
-    if (phase !== "checking") return;
-    setStep(0);
-    const t = window.setInterval(() => setStep((s) => Math.min(s + 1, CHECK_STEPS.length - 1)), 1100);
-    return () => clearInterval(t);
-  }, [phase]);
-
-  const submit = async (value = key) => {
-    if (phase === "checking" || !value.trim()) return;
-    setError(null);
-    setPhase("checking");
-    const r = await checkKey(value);
-    if (!r.ok) {
-      setPhase("key");
-      setError(r.error ?? "没有成功，请再试一次");
-      window.setTimeout(() => inputRef.current?.select(), 0);
-      return;
-    }
-    setResult(r);
-    setPhase("done");
-    // Give the user a moment to read the hotkey, then restart into the real app.
-    window.setTimeout(() => invoke("setup_finish").catch(() => {}), r.warning ? 4200 : 2600);
+  const flashInvalid = (targetRef: React.RefObject<HTMLInputElement | null>) => {
+    setError("Invalid API key");
+    setGlitch("loop");
+    if (errTimer.current !== null) window.clearTimeout(errTimer.current);
+    errTimer.current = window.setTimeout(() => {
+      setGlitch(null);
+      errTimer.current = null;
+      targetRef.current?.focus();
+      targetRef.current?.select();
+    }, 3000);
   };
 
-  const eye: FairyState = phase === "checking" ? "thinking" : error ? "alert" : "idle";
-  const hotkey = result?.hotkey || "Alt+Space";
+  const finishWithGlitchOut = () => {
+    setError(null);
+    setPhase("leaving");
+    setGlitch("out");
+    window.setTimeout(() => {
+      invoke("setup_finish").catch(() => {});
+    }, 300);
+  };
+
+  const submitPrimary = async () => {
+    if (phase !== "key" || !key.trim()) return;
+    if (errTimer.current !== null) {
+      window.clearTimeout(errTimer.current);
+      errTimer.current = null;
+    }
+    setError(null);
+    setGlitch(null);
+    setPhase("checking");
+    const r = await checkKey(key);
+    if (!r.ok) {
+      setPhase("key");
+      flashInvalid(keyInputRef);
+      return;
+    }
+    if (r.hasSearch) {
+      finishWithGlitchOut();
+      return;
+    }
+    setPhase("search");
+    window.setTimeout(() => searchInputRef.current?.focus(), 60);
+  };
+
+  const submitSearch = async () => {
+    if (phase !== "search") return;
+    if (!searchKey.trim()) {
+      finishWithGlitchOut();
+      return;
+    }
+    if (errTimer.current !== null) {
+      window.clearTimeout(errTimer.current);
+      errTimer.current = null;
+    }
+    setError(null);
+    setGlitch(null);
+    setPhase("checkingSearch");
+    const r = await invoke<SearchKeyCheck>("setup_search_key", { key: searchKey }).catch((e) => ({
+      ok: false,
+      error: String(e),
+    }));
+    if (!r.ok) {
+      setPhase("search");
+      flashInvalid(searchInputRef);
+      return;
+    }
+    finishWithGlitchOut();
+  };
+
+  const eyeState: FairyState =
+    phase === "checking" || phase === "checkingSearch" ? "thinking" : error ? "alert" : "idle";
+  const primaryDone = phase === "search" || phase === "checkingSearch" || phase === "leaving";
 
   return (
-    <div className="welcome">
-      <div className="welcome-card">
-        <div className="welcome-drag" data-tauri-drag-region />
-        <button className="welcome-close" title="退出" aria-label="退出" onClick={() => invoke("welcome_close")}>
-          <svg viewBox="0 0 16 16" width="10" height="10">
-            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-          </svg>
-        </button>
-        <div className="welcome-eye">
-          <FairyEye size={132} state={eye} glitch={glitch} />
-        </div>
-        {phase !== "done" ? (
-          <>
-            <h1 className="welcome-title">你好，我是 Fairy</h1>
-            <p className="welcome-sub">住在你桌面上的助手。只需要一个 DeepSeek API Key，其余的我来配好。</p>
-            <form
-              className="welcome-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                submit();
-              }}
-            >
-              <input
-                ref={inputRef}
-                className={`welcome-input ${error ? "bad" : ""}`}
-                type="password"
-                placeholder="粘贴 API Key（sk-…）"
-                value={key}
-                disabled={phase === "checking"}
-                onChange={(e) => {
-                  setKey(e.target.value);
-                  setError(null);
-                }}
-                onPaste={(e) => {
-                  const text = e.clipboardData.getData("text").trim();
-                  if (looksLikeKey(text)) {
-                    e.preventDefault();
-                    setKey(text);
-                    submit(text);
-                  }
-                }}
-                autoComplete="off"
-                spellCheck={false}
-              />
-              <button className="welcome-go" type="submit" disabled={phase === "checking" || !key.trim()}>
-                {phase === "checking" ? <span className="welcome-spinner" /> : "开始"}
-              </button>
-            </form>
-            <div className={`welcome-status ${error ? "err" : ""}`}>
-              {phase === "checking" ? CHECK_STEPS[step] : error ?? ""}
-            </div>
-            <button className="welcome-link" onClick={() => invoke("open_link", { url: KEY_PAGE }).catch(() => {})}>
-              还没有 Key？去 DeepSeek 开放平台创建一个 →
-            </button>
-            <p className="welcome-fine">Key 只保存在这台电脑上，只用来调用 DeepSeek。</p>
-          </>
-        ) : (
-          <div className="welcome-done">
-            <h1 className="welcome-title">准备好了</h1>
-            <p className="welcome-sub">
-              以后按 <kbd>{hotkey}</kbd> 随时叫我。
-              <br />
-              马上为你打开 Fairy…
-            </p>
-            {result?.warning && <div className="welcome-status warn">{result.warning}</div>}
-          </div>
-        )}
+    <div className={`welcome${phase === "leaving" ? " leaving" : ""}`} data-tauri-drag-region>
+      <button className="welcome-close" title="退出" aria-label="退出" onClick={() => invoke("welcome_close")}>
+        <svg viewBox="0 0 16 16" width="10" height="10">
+          <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+      </button>
+
+      <div className="welcome-eye" data-tauri-drag-region>
+        <FairyEye size={136} state={eyeState} glitch={glitch} />
       </div>
+
+      <p className={`welcome-type${showType ? " shown" : ""}`} data-tauri-drag-region>
+        {typed}
+        {showType && typed.length < INTRO_LINE.length && <span className="welcome-caret" />}
+      </p>
+
+      {showPill && (
+        <div className="welcome-pills">
+          <form
+            className={`welcome-pill${error && !primaryDone ? " bad" : ""}${primaryDone ? " ok" : ""}`}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitPrimary();
+            }}
+          >
+            <input
+              ref={keyInputRef}
+              type="password"
+              placeholder="Enter an API key"
+              value={key}
+              disabled={phase !== "key"}
+              onChange={(e) => {
+                setKey(e.target.value);
+                if (error) setError(null);
+              }}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button
+              type="submit"
+              className={`welcome-enter${primaryDone ? " done" : key.trim() ? " ready" : ""}`}
+              disabled={phase !== "key" || !key.trim()}
+              aria-label="Submit API key"
+            >
+              {phase === "checking" ? <span className="welcome-spinner" /> : primaryDone ? <CheckIcon /> : <EnterIcon />}
+            </button>
+          </form>
+
+          {(phase === "search" || phase === "checkingSearch") && (
+            <>
+              <form
+                className={`welcome-pill${error ? " bad" : ""}`}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitSearch();
+                }}
+              >
+                <input
+                  ref={searchInputRef}
+                  type="password"
+                  placeholder="Enter a search API key (e.g. DeepSeek)"
+                  value={searchKey}
+                  disabled={phase === "checkingSearch"}
+                  onChange={(e) => {
+                    setSearchKey(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <button
+                  type="submit"
+                  className={`welcome-enter${searchKey.trim() ? " ready" : ""}`}
+                  disabled={phase === "checkingSearch"}
+                  aria-label="Submit search API key"
+                >
+                  {phase === "checkingSearch" ? <span className="welcome-spinner" /> : <EnterIcon />}
+                </button>
+              </form>
+              <button
+                type="button"
+                className="welcome-skip"
+                disabled={phase === "checkingSearch"}
+                onClick={finishWithGlitchOut}
+              >
+                Skip for now
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {error && <div className="welcome-err">{error}</div>}
     </div>
   );
 }
@@ -160,20 +281,23 @@ export function ApiKeyForm({ msgId, done }: { msgId: string; done: boolean }) {
       setError(r.error);
       return;
     }
-    setKey("");
     setOk(r);
-    window.setTimeout(() => invoke("setup_finish").catch(() => {}), r.warning ? 3500 : 1500);
+    window.setTimeout(() => invoke("setup_finish").catch(() => {}), 1400);
   };
   return (
     <form className="mail-form" onSubmit={submit}>
-      <input type="password" placeholder="新的 API Key（sk-…）" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" spellCheck={false} />
-      {error && <div className="mail-error">{error}</div>}
-      <div className="main-approve">
-        <button className="primary" type="submit" disabled={busy || !key.trim()}>
-          {busy ? "正在验证…" : "更换"}
-        </button>
-      </div>
-      <div className="mail-hint">Key 只保存在这台电脑上。验证通过后 Fairy 会自动重启一下。</div>
+      <input
+        type="password"
+        placeholder="粘贴新的 API Key（sk-…）"
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <button type="submit" disabled={busy || !key.trim()}>
+        {busy ? "验证中…" : "更换"}
+      </button>
+      {error && <div className="mail-form-err">{error}</div>}
     </form>
   );
 }

@@ -241,6 +241,7 @@ impl Llm {
             "messages": messages,
         });
         set_effort(&mut body, cfg, effort);
+        let has_tools = tools.is_some();
         if let Some(tools) = tools {
             body["tools"] = tools;
         }
@@ -294,6 +295,9 @@ impl Llm {
                     let _ = channel.send(StreamEvent::Reasoning { text: t.to_string() });
                 }
                 if let Some(calls_delta) = delta["tool_calls"].as_array() {
+                    if !has_tools && !calls_delta.is_empty() {
+                        return fail("模型在无工具回合里返回了工具调用".into());
+                    }
                     for (pos, c) in calls_delta.iter().enumerate() {
                         let i = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
                         if calls.len() <= i {

@@ -268,7 +268,7 @@ impl Db {
         let Some(mail_id) = fact.source.strip_prefix("email:") else { return true };
         self.with(|c| c.query_row(
             "SELECT EXISTS(SELECT 1 FROM mail_messages WHERE id = ?1 AND account = COALESCE(
-                (SELECT json_extract(json, '$.address') FROM docs WHERE name = 'mail_account' AND json_valid(json)), ''))",
+                (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), ''))",
             [mail_id], |r| r.get(0),
         )).unwrap_or(false)
     }
@@ -638,6 +638,18 @@ mod tests {
         let list: serde_json::Value = serde_json::from_str(&db.get_doc("schedule").unwrap()).unwrap();
         assert_eq!(list[0]["source"], "ics:reader@example.com:meeting");
         assert_eq!(list[1]["title"], "unrelated");
+    }
+
+    #[test]
+    fn mail_fact_matches_a_legacy_mixed_case_account() {
+        let db = temp("mail-fact-account");
+        db.put_doc("mail_account", r#"{"address":"Reader@Example.com"}"#);
+        let message = crate::mail::parse::Parsed { id: "m-1".into(), ..Default::default() };
+        assert!(crate::mail::store::insert(&db, "reader@example.com", &message, 1, "INBOX").unwrap());
+        let fact = crate::facts::Fact { source: "email:m-1".into(), ..Default::default() };
+        assert!(db.fact_visible_in_mailbox(&fact));
+        db.put_doc("mail_account", r#"{"address":"Other@Example.com"}"#);
+        assert!(!db.fact_visible_in_mailbox(&fact));
     }
 
     #[test]

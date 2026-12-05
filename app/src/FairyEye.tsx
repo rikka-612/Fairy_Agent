@@ -13,7 +13,7 @@ import type React from "react";
  * - "sleepy": calm low-contrast late-night presence.
  */
 export type FairyState = "idle" | "thinking" | "alert" | "hint" | "dnd" | "sleepy";
-export type FairyGlitch = "in" | "out" | null;
+export type FairyGlitch = "in" | "out" | "loop" | null;
 
 // Geometry from mascot-geometry.js.
 const G = {

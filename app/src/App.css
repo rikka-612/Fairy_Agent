@@ -12,6 +12,8 @@
   --hairline: rgba(0, 0, 0, 0.09);
   --fill: rgba(120, 120, 128, 0.12);
   --fill-2: rgba(120, 120, 128, 0.2);
+  --sb-thumb: rgba(0, 0, 0, 0.22);
+  --sb-thumb-hover: rgba(0, 0, 0, 0.36);
   --accent: #3a56f0;
   --accent-2: #2f45d6;
   --code: rgba(120, 120, 128, 0.1);
@@ -42,6 +44,8 @@
     --hairline: rgba(255, 255, 255, 0.11);
     --fill: rgba(120, 120, 128, 0.24);
     --fill-2: rgba(120, 120, 128, 0.34);
+    --sb-thumb: rgba(255, 255, 255, 0.24);
+    --sb-thumb-hover: rgba(255, 255, 255, 0.38);
     --accent: #5b74ff;
     --accent-2: #4a63f5;
     --code: rgba(255, 255, 255, 0.07);
@@ -59,6 +63,35 @@ body,
   overflow: hidden;
   user-select: none;
   cursor: default;
+}
+
+/* Unified minimal pill scrollbars (no arrows/track); hidden until scrolling or pointer is nearby. */
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  background-clip: padding-box;
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+*[data-sb-active="1"]::-webkit-scrollbar-thumb,
+*[data-sb-near="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--sb-thumb);
+}
+*[data-sb-active="1"]::-webkit-scrollbar-thumb:hover,
+*[data-sb-near="1"]::-webkit-scrollbar-thumb:hover {
+  background-color: var(--sb-thumb-hover);
 }
 
 /* No native blur (Windows): flat Apple-style surfaces instead of glass — solid
@@ -197,6 +230,36 @@ button {
 }
 .fairy-glitch.g-out .fairy-clone.c2 {
   animation: fairy-clone2-out 0.22s steps(1, end) forwards;
+}
+.fairy-glitch.g-loop .fairy-main {
+  animation: fairy-glitch-main-loop 0.42s steps(1, end) infinite;
+}
+.fairy-glitch.g-loop .fairy-clone.c1 {
+  animation: fairy-clone1-loop 0.42s steps(1, end) infinite;
+}
+.fairy-glitch.g-loop .fairy-clone.c2 {
+  animation: fairy-clone2-loop 0.42s steps(1, end) infinite;
+}
+@keyframes fairy-glitch-main-loop {
+  0%, 100% { opacity: 1; transform: none; }
+  18% { opacity: 0.55; transform: translateX(-4px) skewX(6deg) scale(0.98); }
+  36% { opacity: 0.95; transform: translateX(4px) skewX(-5deg) scale(1.02); }
+  54% { opacity: 0.4; transform: translateX(-3px) skewX(4deg); }
+  74% { opacity: 0.92; transform: translateX(2px) skewX(-2deg); }
+}
+@keyframes fairy-clone1-loop {
+  0%, 100% { opacity: 0; transform: none; clip-path: inset(0); }
+  18% { opacity: 0.8; transform: translate(9px, -2px); clip-path: inset(14% 0 46% 0); }
+  36% { opacity: 0.65; transform: translate(-7px, 2px); clip-path: inset(48% 0 14% 0); }
+  54% { opacity: 0.85; transform: translate(6px, -1px); clip-path: inset(26% 0 38% 0); }
+  74% { opacity: 0.35; transform: translate(-4px, 1px); clip-path: inset(58% 0 18% 0); }
+}
+@keyframes fairy-clone2-loop {
+  0%, 100% { opacity: 0; transform: none; clip-path: inset(0); }
+  18% { opacity: 0.75; transform: translate(-9px, 2px); clip-path: inset(44% 0 14% 0); }
+  36% { opacity: 0.6; transform: translate(7px, -2px); clip-path: inset(12% 0 52% 0); }
+  54% { opacity: 0.78; transform: translate(-5px, 1px); clip-path: inset(52% 0 18% 0); }
+  74% { opacity: 0.3; transform: translate(4px, 0); clip-path: inset(18% 0 54% 0); }
 }
 @keyframes fairy-glitch-main-in {
   0% { opacity: 0; transform: scale(0.84) translateX(-4px) skewX(8deg); }
@@ -414,12 +477,9 @@ button {
   padding: 0;
   overflow-x: hidden;
   overflow-y: hidden;
-  scrollbar-width: thin;
   user-select: text;
   caret-color: var(--accent);
 }
-.composer textarea::-webkit-scrollbar { width: 4px; }
-.composer textarea::-webkit-scrollbar-thumb { background: var(--fill-2); border-radius: 2px; }
 .composer textarea::placeholder { color: var(--fg-3); }
 .send {
   width: 30px;
@@ -505,10 +565,7 @@ button {
   overflow-y: auto;
   padding: 0 22px 8px;
   scroll-behavior: smooth;
-  scrollbar-width: thin;
 }
-.scroll::-webkit-scrollbar { width: 6px; }
-.scroll::-webkit-scrollbar-thumb { background: var(--fill-2); border-radius: 3px; }
 
 .turn { padding: 4px 0 14px; }
 .turn + .turn { border-top: 0.5px solid var(--hairline); padding-top: 14px; }
@@ -966,7 +1023,6 @@ button {
   padding: 0;
   max-height: 244px;
   overflow-y: auto;
-  scrollbar-width: thin;
 }
 .history-item {
   display: flex;
@@ -1111,6 +1167,19 @@ button {
 }
 .main-say .md > :first-child { margin-top: 0; }
 .main-say .md > :last-child { margin-bottom: 0; }
+.scout-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.scout-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.scout-sources a {
+  color: inherit;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
 
 /* Hover reply trigger (Dots-style subtle circle next to each bubble). */
 .msg-reply-btn {
@@ -1419,115 +1488,205 @@ button {
 @keyframes memory-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 .screen-note { align-self: flex-end; margin: -2px 2px 4px; font-size: 11px; color: var(--fg-3); text-align: right; }
 
-/* First-run window (Welcome.tsx): a card inside a transparent 440×560 window. */
+/* First-run window (Welcome.tsx): frameless transparent floating intro. */
 .welcome {
   position: fixed;
   inset: 0;
-  padding: 14px 14px 22px;
-  box-sizing: border-box;
-}
-.welcome-card {
-  position: relative;
-  height: 100%;
-  box-sizing: border-box;
-  padding: 30px 34px 22px;
-  border-radius: 22px;
-  background: var(--material);
-  box-shadow: var(--edge), var(--shadow);
   display: flex;
   flex-direction: column;
   align-items: center;
-  text-align: center;
-  animation: welcome-in 0.42s var(--spring) both;
+  justify-content: center;
+  padding: 24px 28px;
+  box-sizing: border-box;
+  background: transparent;
 }
-@keyframes welcome-in {
-  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+.welcome.leaving {
+  animation: welcome-glitch-out 0.28s steps(1, end) forwards;
+}
+@keyframes welcome-glitch-out {
+  0% { opacity: 1; transform: none; }
+  25% { opacity: 0.85; transform: translateX(4px) skewX(-5deg) scale(1.01); }
+  50% { opacity: 0.4; transform: translateX(-5px) skewX(6deg) scale(0.96); }
+  75% { opacity: 0.65; transform: translateX(3px) scale(0.9); }
+  100% { opacity: 0; transform: scale(0.84); }
+}
+.welcome-close {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--material);
+  box-shadow: var(--edge), 0 4px 12px rgba(0, 0, 0, 0.12);
+  color: var(--fg-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.18s ease, color 0.15s ease, transform 0.15s ease;
+  z-index: 5;
+}
+.welcome:hover .welcome-close,
+.welcome-close:focus-visible { opacity: 0.9; }
+.welcome-close:hover { color: var(--fg); transform: scale(1.06); }
+.welcome-eye {
+  margin-bottom: 36px;
+  filter: drop-shadow(0 0 24px rgba(72, 118, 255, 0.5)) drop-shadow(0 14px 28px rgba(48, 69, 220, 0.35));
+  cursor: grab;
+}
+.welcome-eye .fairy-glitch.g-in .fairy-main {
+  animation: fairy-glitch-main-in 0.95s steps(1, end) both;
+}
+.welcome-eye .fairy-glitch.g-in .fairy-clone.c1 {
+  animation: fairy-clone1-in 0.95s steps(1, end) both;
+}
+.welcome-eye .fairy-glitch.g-in .fairy-clone.c2 {
+  animation: fairy-clone2-in 0.95s steps(1, end) both;
+}
+.welcome-eye:active { cursor: grabbing; }
+.welcome-type {
+  min-height: 34px;
+  margin: 0 0 38px;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: 0.35px;
+  color: #1b36a8;
+  text-shadow:
+    0 0 12px rgba(76, 130, 255, 0.6),
+    0 0 26px rgba(64, 110, 255, 0.35),
+    0 0 2px rgba(255, 255, 255, 0.45);
+  text-align: center;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.welcome-type.shown { opacity: 1; }
+.welcome-caret {
+  display: inline-block;
+  width: 2px;
+  height: 20px;
+  margin-left: 3px;
+  vertical-align: -3px;
+  background: #3b6cff;
+  box-shadow: 0 0 10px rgba(76, 130, 255, 0.85);
+  animation: welcome-blink 0.9s steps(1, end) infinite;
+}
+@keyframes welcome-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+.welcome-pills {
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+.welcome-pill {
+  width: 100%;
+  height: 46px;
+  padding: 0 8px 0 18px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: var(--material-strong);
+  box-shadow: var(--edge), 0 10px 26px -8px rgba(15, 20, 60, 0.24), 0 2px 6px rgba(0, 0, 0, 0.08);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: welcome-pill-in 0.36s var(--spring) both;
+  transition: box-shadow 0.18s ease, opacity 0.2s ease;
+}
+.welcome-pill:focus-within {
+  box-shadow: inset 0 0 0 1.2px var(--accent), 0 12px 28px -8px rgba(58, 86, 240, 0.28), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.welcome-pill.bad {
+  box-shadow: inset 0 0 0 1.2px var(--err), 0 10px 24px -8px rgba(215, 0, 21, 0.26);
+}
+.welcome-pill.ok {
+  opacity: 0.72;
+}
+@keyframes welcome-pill-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
   to { opacity: 1; transform: none; }
 }
-.welcome-drag { position: absolute; inset: 0 0 auto 0; height: 44px; }
-.welcome-close {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 24px;
-  height: 24px;
+.welcome-pill input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
   border: 0;
-  border-radius: 12px;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: 13.5px ui-monospace, "SF Mono", Consolas, monospace;
+  user-select: text;
+}
+.welcome-pill input::placeholder {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  color: var(--fg-3);
+}
+.welcome-enter {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
   background: transparent;
   color: var(--fg-3);
   display: grid;
   place-items: center;
   cursor: pointer;
-  z-index: 1;
+  transition: color 0.15s ease, background 0.15s ease, transform 0.15s ease;
 }
-.welcome-close:hover { background: var(--fill); color: var(--fg-2); }
-.welcome-eye { margin: 18px 0 14px; filter: drop-shadow(0 10px 22px rgba(58, 86, 240, 0.28)); }
-.welcome-title { margin: 6px 0 8px; font-size: 22px; font-weight: 650; letter-spacing: 0.2px; }
-.welcome-sub { margin: 0 0 22px; color: var(--fg-2); font-size: 13.5px; line-height: 1.6; max-width: 300px; }
-.welcome-sub kbd {
-  padding: 1px 7px;
-  border-radius: 6px;
+.welcome-enter.ready { color: var(--fg-2); }
+.welcome-enter.ready:hover:not(:disabled) {
   background: var(--fill);
-  box-shadow: inset 0 -1px 0 var(--hairline);
-  font: 600 12.5px ui-monospace, "SF Mono", Consolas, monospace;
   color: var(--fg);
 }
-.welcome-form { display: flex; gap: 8px; width: 100%; }
-.welcome-input {
-  flex: 1;
-  min-width: 0;
-  height: 38px;
-  padding: 0 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 11px;
-  background: var(--material-strong);
-  color: var(--fg);
-  font: 13px ui-monospace, "SF Mono", Consolas, monospace;
-  outline: none;
-  user-select: text;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-.welcome-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--selection); }
-.welcome-input.bad { border-color: var(--err); }
-.welcome-go {
-  width: 74px;
-  height: 38px;
-  border: 0;
-  border-radius: 11px;
-  background: var(--accent);
-  color: #fff;
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-}
-.welcome-go:hover:not(:disabled) { background: var(--accent-2); }
-.welcome-go:disabled { opacity: 0.55; cursor: default; }
+.welcome-enter.done { color: #2da44e; cursor: default; }
+.welcome-enter:disabled { cursor: default; }
 .welcome-spinner {
-  width: 15px;
-  height: 15px;
-  border: 2px solid rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--fill-2);
+  border-top-color: var(--accent);
   border-radius: 50%;
-  animation: welcome-spin 0.8s linear infinite;
+  animation: welcome-spin 0.75s linear infinite;
 }
 @keyframes welcome-spin { to { transform: rotate(360deg); } }
-.welcome-status { min-height: 20px; margin-top: 10px; font-size: 12.5px; line-height: 1.5; color: var(--fg-2); }
-.welcome-status.err { color: var(--err); }
-.welcome-status.warn { color: #b26b00; }
-.welcome-link {
-  margin-top: auto;
+.welcome-err {
+  min-height: 20px;
+  margin-top: 8px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--material);
+  box-shadow: var(--edge);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--err);
+  animation: welcome-pill-in 0.22s var(--spring) both;
+}
+.welcome-skip {
+  margin-top: 2px;
   border: 0;
   background: none;
-  color: var(--accent);
+  color: var(--fg-3);
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
   cursor: pointer;
+  padding: 4px 10px;
+  border-radius: 999px;
+  transition: color 0.15s ease, background 0.15s ease;
 }
-.welcome-link:hover { text-decoration: underline; }
-.welcome-fine { margin: 8px 0 0; font-size: 11.5px; color: var(--fg-3); }
-.welcome-done { display: flex; flex-direction: column; align-items: center; animation: welcome-in 0.4s var(--spring) both; }
+.welcome-skip:hover {
+  color: var(--fg);
+  background: var(--material);
+}
 
 /* Skill install confirmation card (SkillCard.tsx) inside Fairy's bubble. */
 .skill-card { margin-top: 8px; padding: 10px 11px; border-radius: 12px; background: var(--fill); box-shadow: var(--edge); }

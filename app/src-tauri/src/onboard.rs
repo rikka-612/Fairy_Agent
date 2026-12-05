@@ -102,7 +102,7 @@ pub fn show_welcome(app: &AppHandle) {
     let a = crate::uiscale::applied();
     let built = WebviewWindowBuilder::new(app, "welcome", WebviewUrl::App("index.html".into()))
         .title("Fairy")
-        .inner_size(440.0 * a, 560.0 * a)
+        .inner_size(560.0 * a, 580.0 * a)
         .resizable(false)
         .maximizable(false)
         .decorations(false)
@@ -149,9 +149,9 @@ pub fn greet_if_new(app: &AppHandle) {
     crate::fairy::main_changed(app);
     let h = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(600));
         let h2 = h.clone();
-        let _ = h.run_on_main_thread(move || crate::show_main(&h2));
+        let _ = h.run_on_main_thread(move || crate::summon(&h2, None, false));
     });
 }
 
@@ -159,11 +159,19 @@ pub fn greet_if_new(app: &AppHandle) {
 #[serde(rename_all = "camelCase")]
 pub struct KeyCheck {
     ok: bool,
+    has_search: bool,
     error: Option<String>,
     /// Works, but the user should know (e.g. no balance left).
     warning: Option<String>,
     /// The hotkey to tell the user about.
     hotkey: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchKeyCheck {
+    ok: bool,
+    error: Option<String>,
 }
 
 enum Probe {
@@ -212,60 +220,182 @@ fn pick_model(current: &str, ids: &[String], prefer: &[&str]) -> String {
 
 /// Check an API key and, if it works, configure everything around it. The caller then
 /// restarts the app (`setup_finish`).
-#[tauri::command]
-pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) -> KeyCheck {
-    let fail = |e: &str| KeyCheck { ok: false, error: Some(e.to_string()), warning: None, hotkey: String::new() };
-    let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
-    if key.is_empty() {
-        return fail("请先粘贴 API Key");
-    }
-    if key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
-        return fail("API Key 里有空格或中文字符，请重新复制一次");
-    }
-    let dir = config_dir(&app);
-    let mut cfg = Config::load(&dir);
-    let first_run = cfg.api_key.trim().is_empty();
-    let base = cfg.base_url.trim_end_matches('/').to_string();
+#[derive(Clone, Copy)]
+struct ProviderSpec {
+    id: &'static str,
+    base_url: &'static str,
+    fast: &'static [&'static str],
+    deep: &'static [&'static str],
+    has_search: bool,
+}
 
-    // Direct first (faster); the system proxy only if direct cannot get through.
-    let (mut result, mut http) = probe(&base, &key, false).await;
+const PROVIDERS: &[ProviderSpec] = &[
+    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-chat", "flash", "chat"], deep: &["deepseek-reasoner", "pro", "flash", "chat"], has_search: true },
+    ProviderSpec { id: "openai", base_url: "https://api.openai.com/v1", fast: &["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o"], deep: &["o3", "o4-mini", "gpt-4.1", "gpt-4o"], has_search: false },
+    ProviderSpec { id: "google", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", fast: &["gemini-2.5-flash", "gemini-2.0-flash", "flash"], deep: &["gemini-2.5-pro", "pro", "flash"], has_search: false },
+    ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-chat", "openai/gpt-4.1-mini", "google/gemini-2.5-flash", "flash", "mini"], deep: &["deepseek/deepseek-r1", "anthropic/claude", "openai/gpt-4.1", "pro"], has_search: false },
+    ProviderSpec { id: "dashscope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", fast: &["qwen-plus", "qwen-turbo", "qwen3", "qwen"], deep: &["qwen-max", "qwq", "qwen-plus", "qwen"], has_search: false },
+    ProviderSpec { id: "moonshot", base_url: "https://api.moonshot.cn/v1", fast: &["kimi-k2", "moonshot-v1-32k", "moonshot-v1-8k", "moonshot"], deep: &["kimi-k2", "moonshot-v1-128k", "moonshot"], has_search: false },
+    ProviderSpec { id: "siliconflow", base_url: "https://api.siliconflow.cn/v1", fast: &["DeepSeek-V3", "Qwen", "deepseek", "chat"], deep: &["DeepSeek-R1", "DeepSeek-V3", "deepseek"], has_search: false },
+    ProviderSpec { id: "zhipu", base_url: "https://open.bigmodel.cn/api/paas/v4", fast: &["glm-4-flash", "glm-4-plus", "glm-4"], deep: &["glm-4-plus", "glm-z1", "glm-4"], has_search: false },
+    ProviderSpec { id: "groq", base_url: "https://api.groq.com/openai/v1", fast: &["llama-3.3-70b", "llama-3.1-8b", "llama"], deep: &["deepseek-r1", "llama-3.3-70b", "llama"], has_search: false },
+    ProviderSpec { id: "xai", base_url: "https://api.x.ai/v1", fast: &["grok-3-mini", "grok-2", "grok"], deep: &["grok-3", "grok-2", "grok"], has_search: false },
+    ProviderSpec { id: "mistral", base_url: "https://api.mistral.ai/v1", fast: &["mistral-small", "mistral-medium", "mistral"], deep: &["mistral-large", "magistral", "mistral"], has_search: false },
+    ProviderSpec { id: "together", base_url: "https://api.together.xyz/v1", fast: &["DeepSeek-V3", "Llama-3.3-70B", "Llama"], deep: &["DeepSeek-R1", "DeepSeek-V3", "Llama"], has_search: false },
+    ProviderSpec { id: "fireworks", base_url: "https://api.fireworks.ai/inference/v1", fast: &["deepseek-v3", "llama-v3p3", "llama"], deep: &["deepseek-r1", "deepseek-v3", "llama"], has_search: false },
+    ProviderSpec { id: "cerebras", base_url: "https://api.cerebras.ai/v1", fast: &["llama-3.3-70b", "llama3.1-8b", "llama"], deep: &["llama-3.3-70b", "qwen", "llama"], has_search: false },
+    ProviderSpec { id: "minimax", base_url: "https://api.minimax.chat/v1", fast: &["MiniMax-Text-01", "abab", "MiniMax"], deep: &["MiniMax-Text-01", "MiniMax"], has_search: false },
+    ProviderSpec { id: "stepfun", base_url: "https://api.stepfun.com/v1", fast: &["step-2-mini", "step-1-8k", "step"], deep: &["step-2-16k", "step-r1", "step"], has_search: false },
+    ProviderSpec { id: "yi", base_url: "https://api.lingyiwanwu.com/v1", fast: &["yi-lightning", "yi-large", "yi"], deep: &["yi-large", "yi-lightning", "yi"], has_search: false },
+    ProviderSpec { id: "volcengine", base_url: "https://ark.cn-beijing.volces.com/api/v3", fast: &["doubao", "deepseek"], deep: &["deepseek-r1", "doubao"], has_search: false },
+];
+
+/// Fast prefix / format hint so distinctive keys hit their exact provider first without extra requests.
+fn hinted_provider(key: &str) -> Option<&'static ProviderSpec> {
+    let find = |id: &str| PROVIDERS.iter().find(|p| p.id == id);
+    if key.starts_with("sk-or-v1-") {
+        return find("openrouter");
+    }
+    if key.starts_with("AIza") {
+        return find("google");
+    }
+    if key.starts_with("gsk_") {
+        return find("groq");
+    }
+    if key.starts_with("xai-") {
+        return find("xai");
+    }
+    if key.starts_with("sk-proj-") {
+        return find("openai");
+    }
+    if key.starts_with("fw_") {
+        return find("fireworks");
+    }
+    if key.starts_with("csk-") {
+        return find("cerebras");
+    }
+    if key.starts_with("tgp_v1_") {
+        return find("together");
+    }
+    // Zhipu keys: 32 hex chars + '.' + suffix
+    if let Some((left, right)) = key.split_once('.') {
+        if left.len() == 32 && left.chars().all(|c| c.is_ascii_hexdigit()) && !right.is_empty() && right.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return find("zhipu");
+        }
+    }
+    // Volcengine Ark keys: UUID v4 (8-4-4-4-12)
+    let parts: Vec<&str> = key.split('-').collect();
+    if parts.len() == 5 && [8, 4, 4, 4, 12].iter().enumerate().all(|(i, &n)| parts[i].len() == n && parts[i].chars().all(|c| c.is_ascii_hexdigit())) {
+        return find("volcengine");
+    }
+    None
+}
+
+async fn probe_auto(base: &str, key: &str) -> (Probe, Option<reqwest::Client>, bool) {
+    let (mut result, mut http) = probe(base, key, false).await;
     let mut use_proxy = false;
     if let Probe::Network(direct_err) = &result {
-        crate::log!("onboard: direct check failed ({direct_err}), trying the system proxy");
-        let (r2, h2) = probe(&base, &key, true).await;
+        crate::log!("onboard: direct check failed for {base} ({direct_err}), trying the system proxy");
+        let (r2, h2) = probe(base, key, true).await;
         if !matches!(r2, Probe::Network(_)) {
             use_proxy = true;
             result = r2;
             http = h2;
         }
     }
+    (result, http, use_proxy)
+}
+
+#[tauri::command]
+pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) -> KeyCheck {
+    let fail = |e: &str| KeyCheck { ok: false, has_search: false, error: Some(e.to_string()), warning: None, hotkey: String::new() };
+    let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
+        return fail("Invalid API key");
+    }
+    let dir = config_dir(&app);
+    let mut cfg = Config::load(&dir);
+    let first_run = cfg.api_key.trim().is_empty();
+    let mut base = cfg.base_url.trim_end_matches('/').to_string();
+    let mut matched_spec: Option<&'static ProviderSpec> = PROVIDERS.iter().find(|p| base.starts_with(p.base_url));
+
+    let (mut result, mut http, mut use_proxy) = if let Some(hint) = first_run.then(|| hinted_provider(&key)).flatten() {
+        let (r, h, p) = probe_auto(hint.base_url, &key).await;
+        if matches!(r, Probe::Ok(_)) {
+            base = hint.base_url.to_string();
+            matched_spec = Some(hint);
+            (r, h, p)
+        } else {
+            probe_auto(&base, &key).await
+        }
+    } else {
+        probe_auto(&base, &key).await
+    };
+
+    // Concurrent auto-detection across mainstream OpenAI-compatible providers when the default endpoint rejects the key.
+    if first_run && !matches!(result, Probe::Ok(_)) && base.starts_with("https://api.deepseek.com") {
+        let futs = PROVIDERS
+            .iter()
+            .filter(|spec| spec.base_url != base)
+            .map(|spec| {
+                let k = key.clone();
+                async move {
+                    let (r, h, p) = probe_auto(spec.base_url, &k).await;
+                    (spec, r, h, p)
+                }
+            });
+        for (spec, r, h, p) in futures_util::future::join_all(futs).await {
+            if matches!(r, Probe::Ok(_)) {
+                base = spec.base_url.to_string();
+                matched_spec = Some(spec);
+                result = r;
+                http = h;
+                use_proxy = p;
+                break;
+            }
+        }
+    }
+
     let ids = match result {
         Probe::Ok(ids) => ids,
-        Probe::BadKey => return fail("这个 API Key 不能用：请确认复制完整，并且没有在 DeepSeek 开放平台删除它"),
+        Probe::BadKey => return fail("Invalid API key"),
         Probe::Network(e) => {
             crate::log!("onboard: network: {e}");
-            return fail("连不上 DeepSeek：请检查网络（如果平时上网要开代理，先打开代理再试）");
+            return fail("Invalid API key");
         }
-        Probe::Other(e) => return fail(&format!("暂时无法验证：{e}，请稍后再试")),
+        Probe::Other(e) => return fail(&format!("Invalid API key ({e})")),
     };
-    crate::log!("onboard: key ok, models {ids:?}, proxy {use_proxy}");
+    let provider_id = matched_spec.map(|s| s.id).unwrap_or("deepseek-official");
+    crate::log!("onboard: key ok on {provider_id} ({base}), models {} total, proxy {use_proxy}", ids.len());
 
+    let is_official_deepseek = base.trim_end_matches('/').starts_with("https://api.deepseek.com");
     let mut warning = None;
-    if let Some(http) = http {
-        if let Ok(r) = http.get(format!("{base}/user/balance")).bearer_auth(&key).send().await {
-            if let Ok(v) = r.json::<Value>().await {
-                if v["is_available"].as_bool() == Some(false) {
-                    warning = Some("Key 有效，但账户余额不足：充值后 Fairy 才能回答。".to_string());
+    if is_official_deepseek {
+        if let Some(http) = &http {
+            if let Ok(r) = http.get(format!("{base}/user/balance")).bearer_auth(&key).send().await {
+                if let Ok(v) = r.json::<Value>().await {
+                    if v["is_available"].as_bool() == Some(false) {
+                        warning = Some("Key 有效，但账户余额不足：充值后 Fairy 才能回答。".to_string());
+                    }
                 }
             }
         }
     }
 
+    let has_search = is_official_deepseek
+        || matched_spec.is_some_and(|s| s.has_search)
+        || !cfg.scout_api_key.trim().is_empty()
+        || (cfg.scout_custom_search && crate::scout::search_url_for(&base, true).is_some());
+
+    let fast_prefs = matched_spec.map(|s| s.fast).unwrap_or(&["flash", "chat", "gpt-4o"]);
+    let deep_prefs = matched_spec.map(|s| s.deep).unwrap_or(&["pro", "flash", "chat", "gpt-4o"]);
     cfg.api_key = key;
+    cfg.base_url = base;
+    cfg.provider = provider_id.to_string();
     cfg.use_proxy = use_proxy;
-    cfg.model = pick_model(&cfg.model, &ids, &["flash", "chat"]);
-    cfg.agent_model = pick_model(&cfg.agent_model, &ids, &["flash", "chat"]);
-    cfg.deep_model = pick_model(&cfg.deep_model, &ids, &["flash", "pro", "chat"]);
+    cfg.model = pick_model(&cfg.model, &ids, fast_prefs);
+    cfg.agent_model = pick_model(&cfg.agent_model, &ids, fast_prefs);
+    cfg.deep_model = pick_model(&cfg.deep_model, &ids, deep_prefs);
     if let Err(e) = cfg.save(&dir) {
         return fail(&format!("保存设置失败：{e}"));
     }
@@ -283,7 +413,35 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
         let (h, _) = ACTIVE_HOTKEYS.lock().unwrap().clone();
         if h.is_empty() { cfg.hotkey.clone() } else { h }
     };
-    KeyCheck { ok: true, error: None, warning, hotkey }
+    KeyCheck { ok: true, has_search, error: None, warning, hotkey }
+}
+
+/// Validate and save a separate DeepSeek API key for background web search.
+#[tauri::command]
+pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
+    let fail = |e: &str| SearchKeyCheck { ok: false, error: Some(e.to_string()) };
+    let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
+        return fail("Invalid API key");
+    }
+    let ds = "https://api.deepseek.com";
+    let (mut result, _) = probe(ds, &key, false).await;
+    if matches!(result, Probe::Network(_)) {
+        let (r2, _) = probe(ds, &key, true).await;
+        if !matches!(r2, Probe::Network(_)) {
+            result = r2;
+        }
+    }
+    if !matches!(result, Probe::Ok(_)) {
+        return fail("Invalid API key");
+    }
+    let dir = config_dir(&app);
+    let mut cfg = Config::load(&dir);
+    cfg.scout_api_key = key;
+    if let Err(e) = cfg.save(&dir) {
+        return fail(&format!("保存设置失败：{e}"));
+    }
+    SearchKeyCheck { ok: true, error: None }
 }
 
 /// Restart into the configured app (after `setup_api_key`).
@@ -524,5 +682,20 @@ mod tests {
     fn masks_the_key() {
         assert_eq!(mask("sk-1234567890abcd"), "sk-…abcd");
         assert_eq!(mask(""), "（已设置）");
+    }
+
+    #[test]
+    fn hints_distinctive_provider_keys() {
+        assert_eq!(hinted_provider("sk-or-v1-abc").map(|p| p.id), Some("openrouter"));
+        assert_eq!(hinted_provider("AIzaSyDummyKey").map(|p| p.id), Some("google"));
+        assert_eq!(hinted_provider("gsk_dummy").map(|p| p.id), Some("groq"));
+        assert_eq!(hinted_provider("xai-dummy").map(|p| p.id), Some("xai"));
+        assert_eq!(hinted_provider("sk-proj-dummy").map(|p| p.id), Some("openai"));
+        assert_eq!(hinted_provider("fw_dummy").map(|p| p.id), Some("fireworks"));
+        assert_eq!(hinted_provider("csk-dummy").map(|p| p.id), Some("cerebras"));
+        assert_eq!(hinted_provider("tgp_v1_dummy").map(|p| p.id), Some("together"));
+        assert_eq!(hinted_provider("0123456789abcdef0123456789abcdef.AbCd12").map(|p| p.id), Some("zhipu"));
+        assert_eq!(hinted_provider("12345678-1234-1234-1234-123456789abc").map(|p| p.id), Some("volcengine"));
+        assert_eq!(hinted_provider("sk-generic123456").map(|p| p.id), None);
     }
 }

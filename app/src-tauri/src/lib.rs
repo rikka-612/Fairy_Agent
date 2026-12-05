@@ -1138,6 +1138,11 @@ fn answer_approval(app: AppHandle, state: State<App>, task_id: String, allow: bo
     }
 }
 
+#[tauri::command]
+fn scout_approval_answer(app: AppHandle, msg_id: String, code: String, allow: bool) {
+    fairy::answer_scout_approval(&app, &msg_id, &code, allow);
+}
+
 /// A finished task's notice was waved away without opening it.
 #[tauri::command]
 fn dismiss_notice(app: AppHandle, state: State<App>, task_id: String) {
@@ -1861,7 +1866,7 @@ pub fn run() {
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let mail = mail::Mail::load(db.clone(), &cfg);
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
-            let scout = scout::Scout::load(doc("scout"));
+            let scout = scout::Scout::load(doc("scout"), &cfg);
             app.manage(App {
                 schedule,
                 mail,
@@ -2051,6 +2056,7 @@ pub fn run() {
             set_card_size,
             finish_hide,
             onboard::setup_api_key,
+            onboard::setup_search_key,
             onboard::setup_finish,
             onboard::welcome_close,
             skills::skill_preview,
@@ -2084,6 +2090,7 @@ pub fn run() {
             stop,
             stop_task,
             answer_approval,
+            scout_approval_answer,
             dismiss_notice,
             open_task,
             open_main,

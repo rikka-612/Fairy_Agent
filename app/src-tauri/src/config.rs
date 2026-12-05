@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub api_key: String,
     pub base_url: String,
+    /// Provider route for the agent runtime (e.g. "deepseek-official", "openai", "openrouter", "google").
+    pub provider: String,
     /// Model for the quick path (Enter).
     pub model: String,
     /// Model for deep mode (Cmd/Ctrl+Enter).
@@ -44,8 +46,10 @@ pub struct Config {
     /// Follow-ups Fairy may bring up by itself per day (reminders and routines the user
     /// set do not count).
     pub proactive_per_day: u32,
-    /// Optional Brave Search token for read-only interest scouting.
-    pub scout_search_key: String,
+    /// A custom base URL explicitly supports the DeepSeek standalone Search API.
+    pub scout_custom_search: bool,
+    /// Optional separate DeepSeek API key used only for background web scouting when the primary key has no search capability.
+    pub scout_api_key: String,
     /// Ambient desktop companion: local window-activity context, smart notification
     /// deferral during fullscreen/focus, and restrained edge whispers.
     pub companion: bool,
@@ -68,6 +72,7 @@ impl Default for Config {
         Self {
             api_key: String::new(),
             base_url: "https://api.deepseek.com".into(),
+            provider: "deepseek-official".into(),
             model: "deepseek-flash".into(),
             deep_model: "deepseek-flash".into(),
             effort: "low".into(),
@@ -84,7 +89,8 @@ impl Default for Config {
             approvals_v: 2,
             presence: "when_busy".into(),
             proactive_per_day: 3,
-            scout_search_key: String::new(),
+            scout_custom_search: false,
+            scout_api_key: String::new(),
             companion: true,
             companion_whispers_per_day: 6,
             companion_dwell_capture: true,

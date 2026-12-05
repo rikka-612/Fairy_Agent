@@ -7,6 +7,7 @@ import { md } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
+import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
@@ -38,6 +39,12 @@ type ConversationSummary = { id: string; title: string; app: string; turnCount: 
 type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
 /** In-chat consent prompt before running a Computer Use task. */
 type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | "expired" | string };
+type ScoutApprovalCard = {
+  code: string;
+  action: string;
+  args: string;
+  decision?: "allowed" | "refused";
+};
 /** The main conversation with Fairy (fairy.rs). */
 type MainMsg = {
   id: string;
@@ -51,10 +58,13 @@ type MainMsg = {
   replyTo?: ReplyRef;
   reaction?: string;
   computerConsent?: ComputerConsent;
+  taint?: string;
+  scoutSources?: ScoutSource[];
+  scoutApproval?: ScoutApprovalCard;
 };
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
-type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[] };
+type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingScoutApproval?: string | null };
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -516,7 +526,13 @@ function MainChat({
               />
             </div>
             <div className="main-say">
-              {m.text && <Markdown text={m.text} />}
+              {m.text && (m.scoutSources || m.taint === "web:scout-reply"
+                ? <ScoutNotice
+                    text={m.text}
+                    sources={m.scoutSources}
+                    onOpen={(url) => { invoke("open_link", { url }).catch(() => {}); }}
+                  />
+                : <Markdown text={m.text} />)}
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
@@ -558,6 +574,18 @@ function MainChat({
                   <button onClick={() => answer(m.approvalTask!, true, true)} title="这件事后面再要类似权限都直接允许，不再问">后面都可以</button>
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
                 </div>
+              )}
+              {m.scoutApproval && (
+                !m.scoutApproval.decision && view?.pendingScoutApproval === m.scoutApproval.code ? (
+                  <div className="main-approve">
+                    <button onClick={() => invoke("scout_approval_answer", { msgId: m.id, code: m.scoutApproval!.code, allow: false })}>取消</button>
+                    <button className="primary" onClick={() => invoke("scout_approval_answer", { msgId: m.id, code: m.scoutApproval!.code, allow: true })}>确认执行</button>
+                  </div>
+                ) : (
+                  <div className={`cu-consent-state ${m.scoutApproval.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
+                    {m.scoutApproval.decision === "allowed" ? "已确认" : m.scoutApproval.decision === "refused" ? "已取消" : "已失效"}
+                  </div>
+                )
               )}
             </div>
             {m.text && (
@@ -619,7 +647,113 @@ function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void
   );
 }
 
+/** Show minimal vertical scrollbars only while scrolling or when the pointer is near the right edge. */
+function useAutoScrollbars() {
+  useEffect(() => {
+    const NEAR_PX = 28;
+    const HIDE_MS = 900;
+    const timers = new WeakMap<HTMLElement, number>();
+    const nearEls = new Set<HTMLElement>();
+
+    const isVertScrollable = (el: HTMLElement): boolean => {
+      if (el.scrollHeight <= el.clientHeight + 1) return false;
+      const oy = getComputedStyle(el).overflowY;
+      return oy === "auto" || oy === "scroll";
+    };
+
+    const flash = (el: HTMLElement) => {
+      el.dataset.sbActive = "1";
+      const prev = timers.get(el);
+      if (prev !== undefined) window.clearTimeout(prev);
+      timers.set(
+        el,
+        window.setTimeout(() => {
+          delete el.dataset.sbActive;
+          timers.delete(el);
+        }, HIDE_MS),
+      );
+    };
+
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (target instanceof HTMLElement && target.scrollHeight > target.clientHeight + 1) {
+        flash(target);
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      let cur = e.target instanceof HTMLElement ? e.target : null;
+      while (cur && cur !== document.documentElement) {
+        if (isVertScrollable(cur)) {
+          flash(cur);
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    };
+
+    const clearNear = () => {
+      for (const el of nearEls) delete el.dataset.sbNear;
+      nearEls.clear();
+    };
+
+    const updateNear = (clientX: number, clientY: number, target: EventTarget | null) => {
+      const next = new Set<HTMLElement>();
+      let cur = target instanceof HTMLElement ? target : null;
+      while (cur && cur !== document.documentElement) {
+        if (isVertScrollable(cur)) {
+          const rect = cur.getBoundingClientRect();
+          const distRight = rect.right - clientX;
+          if (distRight >= -4 && distRight <= NEAR_PX && clientY >= rect.top && clientY <= rect.bottom) {
+            next.add(cur);
+          }
+        }
+        cur = cur.parentElement;
+      }
+      for (const el of nearEls) {
+        if (!next.has(el)) {
+          delete el.dataset.sbNear;
+          nearEls.delete(el);
+        }
+      }
+      for (const el of next) {
+        if (!nearEls.has(el)) {
+          el.dataset.sbNear = "1";
+          nearEls.add(el);
+        }
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      // Keep the scrollbar visible while dragging its thumb even if the pointer drifts slightly.
+      if (e.buttons & 1 && nearEls.size > 0) return;
+      updateNear(e.clientX, e.clientY, e.target);
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      updateNear(e.clientX, e.clientY, e.target);
+    };
+
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    document.addEventListener("wheel", onWheel, { passive: true });
+    document.addEventListener("pointermove", onPointerMove, { passive: true });
+    document.addEventListener("pointerup", onPointerUp, { passive: true });
+    document.documentElement.addEventListener("mouseleave", clearNear);
+    window.addEventListener("blur", clearNear);
+    return () => {
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("wheel", onWheel);
+      document.removeEventListener("pointermove", onPointerMove);
+      document.removeEventListener("pointerup", onPointerUp);
+      document.documentElement.removeEventListener("mouseleave", clearNear);
+      window.removeEventListener("blur", clearNear);
+      clearNear();
+    };
+  }, []);
+}
+
 export default function App() {
+  useAutoScrollbars();
   const [state, setState] = useState<PanelState | null>(null);
   const dx = state?.dx ?? 0;
   /** Resize for a mode in Rust; keeps the launcher offset it reports. */

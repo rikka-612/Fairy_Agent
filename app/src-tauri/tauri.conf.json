@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "RikkaAgent",
+  "productName": "Fairy",
   "version": "0.1.0",
   "identifier": "com.rikka.agent",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "RikkaAgent",
+        "title": "Fairy",
         "width": 460,
         "height": 204,
         "decorations": false,
@@ -27,7 +27,7 @@
       },
       {
         "label": "dock",
-        "title": "RikkaAgent Dock",
+        "title": "Fairy Dock",
         "width": 360,
         "height": 112,
         "decorations": false,
