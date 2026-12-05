@@ -859,6 +859,7 @@ fn open_short(app: AppHandle, state: State<App>) -> PanelState {
 /// The main conversation: messages and Fairy's tasks at work.
 #[tauri::command]
 fn main_state(app: AppHandle) -> fairy::MainView {
+    onboard::ensure_intro(&app);
     fairy::view(&app)
 }
 

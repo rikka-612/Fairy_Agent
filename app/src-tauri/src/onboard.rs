@@ -127,26 +127,39 @@ pub fn welcome_close(app: AppHandle) {
     }
 }
 
-/// After the restart that followed a fresh key: say hello and open the main conversation.
+/// Build Fairy's first-open self-introduction for the main conversation.
+pub fn intro_text() -> String {
+    let (hotkey, main_hotkey) = ACTIVE_HOTKEYS.lock().unwrap().clone();
+    let mut text = String::from("你好，我是 Fairy，住在你桌面上的 AI 助手，很高兴认识你。\n\n");
+    if !hotkey.is_empty() {
+        text += &format!("- **随时叫我**：按 **{hotkey}** 就能呼出我，问当前屏幕上的东西，或者随手交代一件事。\n");
+    }
+    if !main_hotkey.is_empty() {
+        text += &format!("- **回到主对话**：按 **{main_hotkey}** 直接打开这里，和我继续聊。\n");
+    }
+    text += "- **连接邮箱**：支持接入你的邮箱（QQ / 163 / Gmail / iCloud 等 IMAP 邮箱），我可以帮你留意重要新邮件、自动把会议邀请和截止时间加进日程提醒。想接的话直接跟我说「帮我接邮箱」就行。\n\
+- **动手办事**：整理文件、查资料、操作软件这些活，我会派助手在后台做，做完告诉你。\n\
+- **顺手留意新动态**：平时聊到喜欢的演出、展览、游戏或作品，我会在后台帮你盯着，有好消息主动告诉你。\n\n\
+想改什么设置（快捷键、开机自启、主动提醒频率、换 API Key……）也直接跟我说就好。";
+    text
+}
+
+/// Ensure Fairy introduces herself the first time the user opens an empty main conversation.
+pub fn ensure_intro(app: &AppHandle) {
+    let st = app.state::<App>();
+    if st.cfg.api_key.trim().is_empty() || st.fairy.has_visible_messages() {
+        return;
+    }
+    st.fairy.say_intro_if_empty(&intro_text());
+}
+
+/// After the restart that followed a fresh key: open the compact eye + input bar.
 pub fn greet_if_new(app: &AppHandle) {
     let marker = config_dir(app).join(WELCOME_MARKER);
     if !marker.exists() {
         return;
     }
     let _ = std::fs::remove_file(&marker);
-    let (hotkey, main_hotkey) = ACTIVE_HOTKEYS.lock().unwrap().clone();
-    let mut text = String::from("你好，我是 Fairy，已经准备好了。\n\n");
-    if !hotkey.is_empty() {
-        text += &format!("- 任何时候按 **{hotkey}** 叫我出来，问当前屏幕上的东西或者随手交代件事。\n");
-    }
-    if !main_hotkey.is_empty() {
-        text += &format!("- 按 **{main_hotkey}** 直接打开这里，和我接着聊。\n");
-    }
-    text += "- 需要动手的活（整理文件、查资料、操作软件），我会派助手在后台做，做完告诉你。\n\n\
-想改什么（快捷键、开机自启、要不要我主动提醒、换 API Key……）直接跟我说就行。";
-    let st = app.state::<App>();
-    st.fairy.say(&text);
-    crate::fairy::main_changed(app);
     let h = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(600));

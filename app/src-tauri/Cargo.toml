@@ -4,6 +4,11 @@ version = "0.1.0"
 description = "Fairy"
 authors = ["you"]
 edition = "2024"
+default-run = "Fairy"
+
+[[bin]]
+name = "Fairy"
+path = "src/main.rs"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

@@ -479,8 +479,43 @@ impl Fairy {
     }
 
     /// A message from Fairy that nothing asked for (the first-run greeting), unread.
+    #[allow(dead_code)]
     pub fn say(&self, text: &str) -> MainMsg {
         self.push("fairy", text, None, None, true)
+    }
+
+    /// True if the main conversation already has at least one visible message.
+    pub fn has_visible_messages(&self) -> bool {
+        self.data.lock().unwrap().messages.iter().any(|m| m.role != "event")
+    }
+
+    /// Post the first-open self-introduction into an empty main conversation (already in view, so not unread).
+    pub fn say_intro_if_empty(&self, text: &str) -> bool {
+        let mut d = self.data.lock().unwrap();
+        if d.messages.iter().any(|m| m.role != "event") {
+            return false;
+        }
+        let m = MainMsg {
+            id: format!("m-{:x}-{}", tasks::now_ms(), d.messages.len()),
+            role: "fairy".into(),
+            text: text.trim().to_string(),
+            at_ms: tasks::now_ms(),
+            approval_task: None,
+            reminder: None,
+            acked: false,
+            taint: None,
+            source_mailbox: None,
+            scout_sources: None,
+            scout_approval: None,
+            form: None,
+            reply_to: None,
+            reaction: None,
+            computer_consent: None,
+            voice: false,
+        };
+        d.messages.push(m.clone());
+        self.save_message(&m);
+        true
     }
 
     /// Record the user's allow / refuse decision on an in-chat Computer Use consent card.
