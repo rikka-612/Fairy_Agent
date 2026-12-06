@@ -189,6 +189,11 @@ impl Llm {
         let prompt = usage["prompt_tokens"].as_u64()
             .or_else(|| usage["input_tokens"].as_u64())
             .unwrap_or(0);
+        let cached = usage["prompt_cache_hit_tokens"].as_u64()
+            .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["cache_read_input_tokens"].as_u64())
+            .unwrap_or(0)
+            .min(prompt);
         let completion = usage["completion_tokens"].as_u64()
             .or_else(|| usage["output_tokens"].as_u64())
             .unwrap_or(0);
@@ -207,9 +212,9 @@ impl Llm {
         let ts = chrono::Utc::now().timestamp();
         let _ = db.with(|c| {
             c.execute(
-                "INSERT INTO usage_logs (ts, slot, provider, model, prompt_tokens, completion_tokens, total_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![ts, slot, provider, model, prompt as i64, completion as i64, total as i64],
+                "INSERT INTO usage_logs (ts, slot, provider, model, prompt_tokens, cached_tokens, completion_tokens, total_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![ts, slot, provider, model, prompt as i64, cached as i64, completion as i64, total as i64],
             )
         });
     }
@@ -471,6 +476,7 @@ impl Llm {
 pub struct UsageBucket {
     pub calls: u64,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
 }
@@ -482,6 +488,7 @@ pub struct ModelUsage {
     pub provider: String,
     pub calls: u64,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
 }
@@ -527,14 +534,15 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
     let _ = db.with(|c| {
         let query_bucket = |since: i64| -> rusqlite::Result<UsageBucket> {
             c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)
                  FROM usage_logs WHERE ts >= ?1",
                 [since],
                 |r| Ok(UsageBucket {
                     calls: r.get::<_, i64>(0)? as u64,
                     prompt_tokens: r.get::<_, i64>(1)? as u64,
-                    completion_tokens: r.get::<_, i64>(2)? as u64,
-                    total_tokens: r.get::<_, i64>(3)? as u64,
+                    cached_tokens: r.get::<_, i64>(2)? as u64,
+                    completion_tokens: r.get::<_, i64>(3)? as u64,
+                    total_tokens: r.get::<_, i64>(4)? as u64,
                 }),
             )
         };
@@ -543,7 +551,7 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
         summary.all = query_bucket(0)?;
 
         let mut st_model = c.prepare(
-            "SELECT model, provider, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens)
+            "SELECT model, provider, COUNT(*), SUM(prompt_tokens), SUM(cached_tokens), SUM(completion_tokens), SUM(total_tokens)
              FROM usage_logs GROUP BY model, provider ORDER BY SUM(total_tokens) DESC LIMIT 12",
         )?;
         summary.by_model = st_model
@@ -553,8 +561,9 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
                     provider: r.get(1)?,
                     calls: r.get::<_, i64>(2)? as u64,
                     prompt_tokens: r.get::<_, i64>(3)? as u64,
-                    completion_tokens: r.get::<_, i64>(4)? as u64,
-                    total_tokens: r.get::<_, i64>(5)? as u64,
+                    cached_tokens: r.get::<_, i64>(4)? as u64,
+                    completion_tokens: r.get::<_, i64>(5)? as u64,
+                    total_tokens: r.get::<_, i64>(6)? as u64,
                 })
             })?
             .filter_map(Result::ok)

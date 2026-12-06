@@ -100,6 +100,8 @@ const MIGRATIONS: &[&str] = &[
        total_tokens INTEGER NOT NULL
      );
      CREATE INDEX usage_logs_ts ON usage_logs(ts);",
+    // 8: record prompt cache hit tokens for accurate /usage cost & hit-rate display.
+    "ALTER TABLE usage_logs ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;",
 
 ];
 

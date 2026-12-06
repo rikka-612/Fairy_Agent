@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 export type UsageBucket = {
   calls: number;
   promptTokens: number;
+  cachedTokens: number;
   completionTokens: number;
   totalTokens: number;
 };
@@ -13,6 +14,7 @@ export type ModelUsage = {
   provider: string;
   calls: number;
   promptTokens: number;
+  cachedTokens: number;
   completionTokens: number;
   totalTokens: number;
 };
@@ -51,54 +53,54 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
-/** Official API list prices in USD per 1M tokens: [inputPer1M, outputPer1M]. */
-function pricePerMillion(provider: string, model: string): [number, number] | null {
+/** Official API list prices in USD per 1M tokens: [inputPer1M, cacheHitPer1M, outputPer1M]. */
+function pricePerMillion(provider: string, model: string): [number, number, number] | null {
   const m = model.toLowerCase();
   const p = provider.toLowerCase();
-  // DeepSeek
+  // DeepSeek (cache hit = 0.1x)
   if (m.includes("deepseek")) {
-    if (m.includes("reasoner") || m.includes("r1") || m.includes("pro")) return [0.55, 2.19];
-    return [0.28, 0.42];
+    if (m.includes("reasoner") || m.includes("r1") || m.includes("pro")) return [0.55, 0.14, 2.19];
+    return [0.28, 0.028, 0.42];
   }
-  // Google Gemini / Gemma
+  // Google Gemini / Gemma (implicit cache hit ~0.1x–0.25x)
   if (p === "google" || m.includes("gemini") || m.includes("gemma")) {
-    if (m.includes("gemma") || m.includes("lite")) return [0.1, 0.4];
-    if (m.includes("carbon")) return [2.5, 15.0];
-    if (m.includes("pro") || m.includes("neon")) return [1.25, 10.0];
-    if (m.includes("flash") || m.includes("hydrogen")) return [0.3, 2.5];
-    return [1.25, 10.0];
+    if (m.includes("gemma") || m.includes("lite")) return [0.1, 0.025, 0.4];
+    if (m.includes("carbon")) return [2.5, 0.25, 15.0];
+    if (m.includes("pro") || m.includes("neon")) return [1.25, 0.125, 10.0];
+    if (m.includes("flash") || m.includes("hydrogen")) return [0.3, 0.03, 2.5];
+    return [1.25, 0.125, 10.0];
   }
-  // OpenAI
+  // OpenAI (cached input ~0.1x–0.25x)
   if (p === "openai" || m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) {
-    if (m.includes("mini") || m.includes("nano") || m.includes("luna")) return [0.25, 2.0];
-    if (m.includes("gpt-4o")) return [2.5, 10.0];
-    return [2.0, 10.0];
+    if (m.includes("mini") || m.includes("nano") || m.includes("luna")) return [0.25, 0.025, 2.0];
+    if (m.includes("gpt-4o")) return [2.5, 1.25, 10.0];
+    return [2.0, 0.2, 10.0];
   }
-  // Anthropic
+  // Anthropic (cache read = 0.1x)
   if (m.includes("claude")) {
-    if (m.includes("opus") || m.includes("fable")) return [15.0, 75.0];
-    if (m.includes("haiku")) return [0.8, 4.0];
-    return [3.0, 15.0];
+    if (m.includes("opus") || m.includes("fable")) return [15.0, 1.5, 75.0];
+    if (m.includes("haiku")) return [0.8, 0.08, 4.0];
+    return [3.0, 0.3, 15.0];
   }
   // Qwen / DashScope
   if (p === "dashscope" || m.includes("qwen")) {
-    if (m.includes("max")) return [1.6, 6.4];
-    if (m.includes("flash") || m.includes("turbo")) return [0.05, 0.2];
-    return [0.4, 1.2];
+    if (m.includes("max")) return [1.6, 0.32, 6.4];
+    if (m.includes("flash") || m.includes("turbo")) return [0.05, 0.01, 0.2];
+    return [0.4, 0.08, 1.2];
   }
   // Zhipu / GLM
   if (p === "zhipu" || m.includes("glm")) {
-    if (m.includes("flash")) return [0.02, 0.02];
-    return [0.7, 2.0];
+    if (m.includes("flash")) return [0.02, 0.005, 0.02];
+    return [0.7, 0.14, 2.0];
   }
   // Moonshot / Kimi
   if (p === "moonshot" || m.includes("kimi") || m.includes("moonshot")) {
-    return [0.6, 2.5];
+    return [0.6, 0.15, 2.5];
   }
   // xAI / Grok
   if (p === "xai" || m.includes("grok")) {
-    if (m.includes("mini")) return [0.3, 0.5];
-    return [3.0, 15.0];
+    if (m.includes("mini")) return [0.3, 0.075, 0.5];
+    return [3.0, 0.75, 15.0];
   }
   return null;
 }
@@ -108,9 +110,11 @@ const USD_TO_CNY = 7.25;
 function estimateModelUsd(m: ModelUsage): number | null {
   const rate = pricePerMillion(m.provider, m.model);
   if (!rate) return null;
+  const cached = Math.min(m.cachedTokens || 0, m.promptTokens);
+  const uncachedIn = Math.max(0, m.promptTokens - cached);
   // Thinking tokens (total - prompt - completion) are billed at output rate.
   const billableOut = Math.max(m.completionTokens, m.totalTokens - m.promptTokens);
-  return (m.promptTokens * rate[0] + billableOut * rate[1]) / 1_000_000;
+  return (uncachedIn * rate[0] + cached * rate[1] + billableOut * rate[2]) / 1_000_000;
 }
 
 function fmtCost(usd: number): string {
@@ -149,9 +153,9 @@ export function UsageView() {
   }
 
   const summary = data ?? {
-    today: { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-    week: { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-    all: { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    today: { calls: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalTokens: 0 },
+    week: { calls: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalTokens: 0 },
+    all: { calls: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalTokens: 0 },
     byModel: [],
     bySlot: [],
     daily: [],
@@ -242,7 +246,13 @@ export function UsageView() {
                       />
                     </div>
                     <div className="usage-row-sub">
-                      <span>输入 {fmtTokens(m.promptTokens)} · 输出 {fmtTokens(m.completionTokens)}</span>
+                      <span>
+                        输入 {fmtTokens(m.promptTokens)}
+                        {m.cachedTokens > 0 && m.promptTokens > 0
+                          ? `（缓存 ${Math.round((m.cachedTokens / m.promptTokens) * 100)}%）`
+                          : ""}
+                        {" · "}输出 {fmtTokens(m.completionTokens)}
+                      </span>
                       {(() => {
                         const cost = estimateModelUsd(m);
                         return cost !== null ? <span className="usage-row-cost">{fmtCost(cost)}</span> : null;
@@ -282,7 +292,7 @@ export function UsageView() {
               </ul>
             </section>
           )}
-          <div className="usage-footnote">按各供应商官网标准价估算（未计缓存命中折扣）</div>
+          <div className="usage-footnote">按各供应商官网标准价估算（已计缓存命中折扣）</div>
         </>
       )}
     </div>
