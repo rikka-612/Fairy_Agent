@@ -1,34 +1,27 @@
-//! What the screen shows while Computer Use drives it: a blue glow around the screen
-//! edges, and the Fairy eye at the top centre with "Fairy is using your computer". Esc
-//! stops the task at once.
-//!
-//! The overlay is one transparent, always-on-top, click-through window that never takes
-//! focus (Computer Use checks that its target app is in front before every input). The
-//! eye "teleports": the edge eye (dock) glitches out as the overlay eye glitches in at
-//! the top, and the other way round when it ends, so the screen goes back to how it was.
-//!
-//! Esc is a global hotkey only while a task runs. A registered hotkey swallows the key,
-//! so when the task itself has to press Esc in its app, the hotkey is let go for that
-//! moment (`EscPause`).
+//! Computer Use status lives in the Dock. The click-through screen overlay and
+//! emergency shortcut are only active while a foreground action owns them.
 
 use serde_json::json;
 use std::sync::Mutex;
-use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 const LABEL: &str = "cuoverlay";
-/// How long the exit animation runs before the window goes away (CuOverlay.tsx).
-const EXIT_MS: u64 = 520;
-
 #[derive(Default, Clone)]
 struct Active {
     task_id: String,
     app_name: String,
     stopping: bool,
+    full_overlay: bool,
+    foreground: bool,
+    esc_registered: bool,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+pub(crate) fn task_active() -> bool {
+    ACTIVE.lock().unwrap().is_some()
+}
 
 fn esc() -> Shortcut {
     "Escape".parse().expect("Escape is a valid shortcut")
@@ -78,141 +71,183 @@ fn cover(app: &AppHandle, w: &WebviewWindow, at: Option<(f64, f64)>) {
     }
 }
 
-fn show_passive(app: &AppHandle, w: &WebviewWindow) {
+/// Must be called on the main thread (all callers run inside `app.run_on_main_thread`).
+fn show_passive(w: &WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         let addr = crate::ns_window_addr(w);
-        crate::on_main(app, move || crate::panel_macos::show_passive(addr as *mut std::ffi::c_void));
+        crate::panel_macos::show_passive(addr as *mut std::ffi::c_void);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
         let _ = w.show();
     }
 }
 
-fn emit(app: &AppHandle, phase: &str) {
-    let a = ACTIVE.lock().unwrap().clone().unwrap_or_default();
-    let payload = json!({"phase": phase, "app": a.app_name, "stopping": a.stopping});
-    if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.emit("cu:overlay", payload);
-    }
-}
-
-/// The overlay asks what to show when it mounts (it may mount after `start`).
 #[tauri::command]
 pub fn cu_overlay_state() -> serde_json::Value {
-    match ACTIVE.lock().unwrap().clone() {
-        Some(a) => json!({"phase": "show", "app": a.app_name, "stopping": a.stopping}),
-        None => json!({"phase": "idle"}),
+    match ACTIVE.lock().unwrap().as_ref() {
+        Some(a) => json!({
+            "taskId": a.task_id, "app": a.app_name, "stopping": a.stopping,
+            "fullOverlay": a.full_overlay, "foreground": a.foreground,
+            "visible": a.full_overlay || a.foreground, "esc": a.esc_registered,
+        }),
+        None => json!({ "fullOverlay": false, "foreground": false, "visible": false, "esc": false }),
     }
 }
 
-/// A Computer Use task starts driving the screen.
-pub fn start(app: &AppHandle, task_id: &str, app_name: &str) {
-    *ACTIVE.lock().unwrap() = Some(Active { task_id: task_id.into(), app_name: app_name.into(), ..Default::default() });
-    let h = app.clone();
+/// Resolve the state on the main thread so a queued show from a short lease
+/// cannot reveal the overlay after the lease has already ended.
+fn publish(app: &AppHandle, center: Option<(f64, f64)>, prewarm: bool) -> std::sync::mpsc::Receiver<bool> {
+    let (ready, done) = std::sync::mpsc::channel();
+    let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        // The edge eye leaves first (glitch out) …
-        if let Some(dock) = h.get_webview_window("dock") {
-            let _ = dock.emit("dock:cu", json!({"on": true}));
+        let state = cu_overlay_state();
+        let visible = state["visible"].as_bool() == Some(true);
+        let overlay = if visible || prewarm {
+            window(&handle)
+        } else {
+            handle.get_webview_window(LABEL)
+        };
+        let mut shown = false;
+        if let Some(w) = overlay {
+            let _ = w.emit("cu:overlay", &state);
+            if visible {
+                if center.is_some() || !w.is_visible().unwrap_or(false) {
+                    cover(&handle, &w, center);
+                    show_passive(&w);
+                }
+                shown = w.is_visible().unwrap_or(false);
+            } else if w.is_visible().unwrap_or(false) {
+                crate::hide_window(&handle, &w);
+            }
         }
-        let Some(w) = window(&h) else { return };
-        cover(&h, &w, None);
-        show_passive(&h, &w);
-        // … and reappears at the top of the screen.
-        emit(&h, "show");
+        if let Some(dock) = handle.get_webview_window("dock") {
+            let _ = dock.emit("cu:overlay", &state);
+        }
+        if let Some(main) = handle.get_webview_window("main") {
+            let _ = main.emit("cu:overlay", &state);
+        }
+        let _ = ready.send(shown);
     });
-    register_esc(app);
+    done
 }
 
-/// Keep the overlay on the monitor of the window being driven (`center`: physical px).
-pub fn follow(app: &AppHandle, center: (f64, f64)) {
-    if ACTIVE.lock().unwrap().is_none() {
-        return;
-    }
-    let h = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(w) = h.get_webview_window(LABEL) {
-            cover(&h, &w, Some(center));
-        }
+pub fn start(app: &AppHandle, task_id: &str, app_name: &str, full_overlay: bool) {
+    let esc_registered = full_overlay && register_esc(app);
+    *ACTIVE.lock().unwrap() = Some(Active {
+        task_id: task_id.into(),
+        app_name: app_name.into(),
+        full_overlay,
+        esc_registered,
+        ..Default::default()
     });
+    let _ = publish(app, None, full_overlay);
+    crate::presence::refresh(app);
 }
 
-/// The task ended (done, failed or stopped): play the exit and put the edge eye back.
 pub fn end(app: &AppHandle) {
-    if ACTIVE.lock().unwrap().take().is_none() {
-        return;
+    if ACTIVE.lock().unwrap().take().is_some_and(|a| a.esc_registered) {
+        unregister_esc(app);
     }
-    unregister_esc(app);
-    if let Some(w) = app.get_webview_window(LABEL) {
-        let _ = w.emit("cu:overlay", json!({"phase": "hide"}));
-    }
-    let h = app.clone();
-    std::thread::spawn(move || {
-        // The overlay eye glitches out, then the edge eye glitches back in.
-        std::thread::sleep(Duration::from_millis(EXIT_MS / 2));
-        if let Some(dock) = h.get_webview_window("dock") {
-            let _ = dock.emit("dock:cu", json!({"on": false}));
-        }
-        std::thread::sleep(Duration::from_millis(EXIT_MS / 2));
-        if ACTIVE.lock().unwrap().is_some() {
-            return; // a new task started meanwhile
-        }
-        if let Some(w) = h.get_webview_window(LABEL) {
-            crate::hide_window(&h, &w);
-        }
-    });
+    let _ = publish(app, None, false);
 }
 
-/// Esc pressed while a task runs: stop it.
-pub fn on_esc(app: &AppHandle) {
+pub fn on_esc(app: &AppHandle) -> bool {
     let task = {
-        let mut g = ACTIVE.lock().unwrap();
-        let Some(a) = g.as_mut() else { return };
+        let mut active = ACTIVE.lock().unwrap();
+        let Some(a) = active.as_mut().filter(|a| (a.full_overlay || a.foreground) && a.esc_registered) else { return false };
         if a.stopping {
-            return;
+            return true;
         }
         a.stopping = true;
         a.task_id.clone()
     };
-    crate::log!("cu overlay: Esc, stopping {task}");
-    emit(app, "step");
     crate::stop_task_now(app, &task);
+    let _ = publish(app, None, false);
+    true
 }
 
-fn register_esc(app: &AppHandle) {
+fn register_esc(app: &AppHandle) -> bool {
     match app.global_shortcut().register(esc()) {
-        Ok(()) => crate::log!("cu overlay: Esc registered"),
-        Err(e) => crate::log!("cu overlay: Esc registration failed: {e}"),
+        Ok(()) => true,
+        Err(e) => {
+            crate::log!("cu overlay: Esc registration failed: {e}");
+            false
+        }
     }
 }
 
 fn unregister_esc(app: &AppHandle) {
-    let _ = app.global_shortcut().unregister(esc());
-}
-
-/// Let go of the Esc hotkey while the task presses Esc itself (a registered hotkey would
-/// swallow it); taken back when dropped.
-pub struct EscPause(Option<AppHandle>);
-
-impl EscPause {
-    pub fn new(app: &AppHandle) -> Self {
-        if ACTIVE.lock().unwrap().is_some() {
-            unregister_esc(app);
-            Self(Some(app.clone()))
-        } else {
-            Self(None)
-        }
+    if let Err(e) = app.global_shortcut().unregister(esc()) {
+        crate::log!("cu overlay: Esc unregister failed: {e}");
     }
 }
 
-impl Drop for EscPause {
-    fn drop(&mut self) {
-        if let Some(app) = self.0.take() {
-            if ACTIVE.lock().unwrap().is_some() {
-                register_esc(&app);
+pub(crate) struct ForegroundOverlay<'a> {
+    app: &'a AppHandle,
+    paused_full_esc: bool,
+}
+
+impl<'a> ForegroundOverlay<'a> {
+    pub(crate) fn enter(app: &'a AppHandle, center: Option<(f64, f64)>, sends_escape: bool) -> Result<Self, String> {
+        let (full_overlay, had_esc) = {
+            let mut active = ACTIVE.lock().unwrap();
+            let state = active.as_mut().ok_or("Computer Use 任务已结束")?;
+            state.foreground = true;
+            (state.full_overlay, state.esc_registered)
+        };
+        let mut paused_full_esc = false;
+        if sends_escape {
+            if had_esc {
+                unregister_esc(app);
+                if let Some(a) = ACTIVE.lock().unwrap().as_mut() {
+                    a.esc_registered = false;
+                }
+                paused_full_esc = true;
+            } else if app.global_shortcut().is_registered(esc()) {
+                if let Some(a) = ACTIVE.lock().unwrap().as_mut() {
+                    a.foreground = false;
+                }
+                return Err("Escape 已被 Fairy 的其他快捷键占用，无法发送到目标窗口".into());
+            }
+        } else if !had_esc && register_esc(app) {
+            if let Some(a) = ACTIVE.lock().unwrap().as_mut() {
+                a.esc_registered = true;
             }
         }
+        let lease = Self { app, paused_full_esc };
+        let ready = publish(app, center, full_overlay);
+        if ready.recv_timeout(std::time::Duration::from_millis(750)) != Ok(true) {
+            return Err("无法显示前台操作提示，已取消这一步".into());
+        }
+        Ok(lease)
+    }
+}
+
+impl Drop for ForegroundOverlay<'_> {
+    fn drop(&mut self) {
+        let (unregister, restore_esc) = {
+            let mut active = ACTIVE.lock().unwrap();
+            match active.as_mut() {
+                Some(a) => {
+                    a.foreground = false;
+                    if a.full_overlay {
+                        (false, self.paused_full_esc && !a.esc_registered)
+                    } else {
+                        (std::mem::take(&mut a.esc_registered), false)
+                    }
+                }
+                None => (false, false),
+            }
+        };
+        if unregister {
+            unregister_esc(self.app);
+        } else if restore_esc && register_esc(self.app) {
+            if let Some(a) = ACTIVE.lock().unwrap().as_mut() {
+                a.esc_registered = true;
+            }
+        }
+        let _ = publish(self.app, None, false);
     }
 }

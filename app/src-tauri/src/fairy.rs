@@ -31,9 +31,10 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 能直接回答的就直接回答。需要真的操作电脑才能做的事（读写文件、运行命令、查代码、上网查资料、多步骤的活），\
 调用 start_task 派一个助手去做：它看不到这段对话，所以 prompt 里要把目标、要求和需要的上下文写完整。\
 派出去后简单告诉用户你安排了，不要等结果，也不要假装已经做完。\n\
-如果用户的需求必须操作本地桌面软件界面（GUI，命令行和文件操作做不了的，比如在备忘录、系统设置、浏览器或桌面 App 里点击/填写），\
-调用 start_computer_use 发起 Computer Use 请求：系统会先在对话里弹出「允许 / 拒绝」选项征得用户同意，用户点同意前绝不会执行任何操作。\
-发起后用一两句话说明要操作哪个应用、做什么，请用户确认；不要说成已经开始或已经做完。\n\
+如果用户的需求需要操作浏览器网页（查网页、打开链接、在网页里检索/点击）或本地桌面软件界面（GUI，命令行做不了的，如备忘录、系统设置、Finder、桌面 App）：\
+一律调用 start_computer_use，绝不要用 start_task 让命令行助手去连 Chrome 或操作界面。\
+其中浏览器任务（app_name 填 Chrome/Edge/浏览器）走 Fairy 内置的独立后台 Chrome（CDP，独立配置目录，完全不碰用户日常 Chrome 窗口和登录态），系统会自动审核通过并立即在后台静默执行，用户可点顶栏绿色 chrome 胶囊或 Dock 的「查看」随时打开内置浏览器查看或接管；\
+其他桌面 App 会先弹出「允许 / 拒绝」确认卡，用户同意后四周亮灯显示 Fairy is using 并执行，确认前不要说成已经开始。\n\
 任务的进展会以「后台通知」出现在对话里，用户看不到这些通知。收到后用一两句人话告诉用户：做完了就说结果（挑重点，别照抄报告）；\
 失败了说原因和你的建议；需要批准的，用大白话问用户能不能做，用户表态后调用 answer_approval。\n\
 任务做完的通知里附有当初交代的内容。先对照它看汇报：汇报里没明确说做了的，就当没做，绝不能替它说成做了；\
@@ -1078,10 +1079,10 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
         }}),
         json!({"type": "function", "function": {
             "name": "start_computer_use",
-            "description": "请求使用 Computer Use 操作本地桌面应用界面（GUI，命令行和文件操作无法完成的任务）。调用后不会立即操作，而是先在对话里弹出「允许 / 拒绝」选项征得用户同意，用户同意后才开始通过系统辅助功能在后台执行。",
+            "description": "操作浏览器网页或本地桌面应用界面（GUI）。浏览器任务（app_name 填 Google Chrome / Edge / 浏览器）会自动审核通过并在 Fairy 内置独立后台浏览器（CDP，隔离配置目录，不碰用户日常浏览器）中静默执行；其他桌面 App 会先弹出确认卡，用户同意后四周亮灯执行。绝不要用 start_task 去控制浏览器。",
             "parameters": {"type": "object", "properties": {
-                "title": {"type": "string", "description": "简短任务标题，不超过 15 字，如“在备忘录新建笔记”"},
-                "app_name": {"type": "string", "description": "要操作的桌面应用名，如 Notes、Safari、System Settings、Finder"},
+                "title": {"type": "string", "description": "简短任务标题，不超过 15 字，如“Chrome 查本周论文”或“在备忘录新建笔记”"},
+                "app_name": {"type": "string", "description": "要操作的应用名：网页任务填 Google Chrome，其他如 Notes、Safari、System Settings、Finder"},
                 "goal": {"type": "string", "description": "具体要完成的操作目标，写完整"},
                 "reason": {"type": "string", "description": "给用户看的一句话说明，解释为什么要使用 Computer Use"}
             }, "required": ["title", "app_name", "goal"]}
@@ -1582,14 +1583,24 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         match (s("title"), s("app_name"), s("goal")) {
                             (Some(title), Some(app_name), Some(goal)) => {
                                 let reason = s("reason").unwrap_or_else(|| goal.clone());
-                                let (t, consent) = crate::computer::request(&app, &title, &app_name, &goal, &reason);
-                                consent_task_id = Some(t.id.clone());
-                                computer_consent = Some(consent);
-                                changed = true;
-                                format!(
-                                    "已生成 Computer Use 授权选项（任务 {}），会显示在你这条回复下面。在用户点击同意前不会执行任何操作。请简洁告诉用户要操作「{}」做什么，并请他确认是否允许。",
-                                    t.id, app_name
-                                )
+                                match crate::computer::request(&app, &title, &app_name, &goal, &reason) {
+                                    crate::computer::RequestResult::AutoStarted(t) => {
+                                        changed = true;
+                                        format!(
+                                            "已自动审核通过并启动后台 CDP 浏览器任务（任务 {}），全程在后台静默执行，不会打扰用户窗口。完成后会通知你。",
+                                            t.id
+                                        )
+                                    }
+                                    crate::computer::RequestResult::NeedsConsent(t, consent) => {
+                                        consent_task_id = Some(t.id.clone());
+                                        computer_consent = Some(consent);
+                                        changed = true;
+                                        format!(
+                                            "已生成 Computer Use 授权选项（任务 {}），会显示在你这条回复下面。在用户点击同意前不会执行任何操作。请简洁告诉用户要操作「{}」做什么，并请他确认是否允许。",
+                                            t.id, app_name
+                                        )
+                                    }
+                                }
                             }
                             _ => "缺少 title、app_name 或 goal。".to_string(),
                         }

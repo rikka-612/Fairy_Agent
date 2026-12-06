@@ -1,0 +1,52 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Rikka M4 isolated Chromium fixture</title>
+<style>body{font:20px system-ui;padding:22px}button,input{font:inherit;margin:12px} #pane{height:140px;width:360px;overflow:auto;border:2px solid;} #pane div{height:600px}</style>
+<h1>CHROMIUM TEST MARKER 8304</h1><label>Probe input<input aria-label="Probe input" id="field"></label>
+<button id="commit">Commit sample</button><button id="open-twin">Open twin window</button>
+<output id="status"></output>
+<canvas id="canvas" aria-label="Probe canvas" width="180" height="60"></canvas>
+<div id="pane" tabindex="0" aria-label="Probe scroll pane"><div><button id="wheel">Probe wheel target</button><p>Scroll fixture</p></div></div>
+<pre id="event-log" aria-label="Fixture event counts"></pre>
+<script>
+const isBeta = new URL(location.href).searchParams.get("window") === "beta";
+if (isBeta) {
+  document.title = "Rikka M4 isolated Chromium Beta";
+  document.querySelector("h1").textContent = "CHROMIUM BETA MARKER 9371";
+}
+const canvas = document.getElementById("canvas");
+const drawing = canvas.getContext("2d");
+drawing.fillStyle = "#41727f";
+drawing.fillRect(0, 0, canvas.width, canvas.height);
+drawing.fillStyle = "white";
+drawing.font = "16px system-ui";
+drawing.fillText("Probe canvas", 12, 34);
+const counters = {window:isBeta ? "beta" : "alpha", leftDown:0, rightDown:0, contextMenu:0,
+  canvasClicks:0, wheel:0, clicks:0, saved:0, value:"", scroll:0, focus:0};
+const post = () => {
+  document.getElementById("event-log").textContent = JSON.stringify(counters, null, 2);
+  if (location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(location.hostname)) {
+    fetch("/state", {method: "POST", body: JSON.stringify(counters), keepalive: true}).catch(() => {});
+  }
+};
+document.addEventListener("pointerdown", event => {
+  if (event.button === 0) counters.leftDown++;
+  if (event.button === 2) counters.rightDown++;
+  post();
+});
+canvas.addEventListener("click", () => { counters.canvasClicks++; post(); });
+document.getElementById("open-twin").addEventListener("click", () => {
+  const twin = new URL(location.href);
+  twin.searchParams.set("window", "beta");
+  window.open(twin, "rikka-m4-beta", "width=840,height=740");
+});
+document.addEventListener("contextmenu",e=>{e.preventDefault();counters.contextMenu++;post();});
+document.addEventListener("wheel",()=>{counters.wheel++;post();});
+const pane = document.getElementById("pane");
+pane.addEventListener("scroll",()=>{counters.scroll=pane.scrollTop;post();});
+const field=document.getElementById("field");
+field.addEventListener("input",()=>{counters.value=field.value;post();});
+window.addEventListener("focus",()=>{counters.focus++;post();});
+document.getElementById("commit").addEventListener("click",()=>{counters.clicks++;post();setTimeout(()=>{
+  counters.saved++;document.getElementById("status").value = "Saved " + counters.saved;post();
+},450)});
+post();
+</script></html>

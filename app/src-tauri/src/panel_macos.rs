@@ -93,6 +93,7 @@ fn convert_as(ns_window: *mut c_void, class: &AnyClass) {
         let _: () = unsafe { msg_send![win, _setPreventsActivation: true] };
     }
     win.setHidesOnDeactivate(false);
+    win.setAcceptsMouseMovedEvents(true);
     let panel: &NSPanel = unsafe { &*(win as *const NSWindow as *const NSPanel) };
     panel.setFloatingPanel(true);
     panel.setBecomesKeyOnlyIfNeeded(false);

@@ -70,7 +70,7 @@ pub fn state(app: &AppHandle) -> PresenceState {
     };
     let has_approval = notices.iter().any(|n| n.kind == "approval");
     let attention = notices.iter().any(|n| n.kind != "running") || whisper.is_some();
-    let stay = match st.cfg.presence.as_str() {
+    let stay = crate::cu_overlay::task_active() || match st.cfg.presence.as_str() {
         "always" => true,
         "summon" => active > 0,
         _ => active > 0 || attention,
@@ -85,6 +85,9 @@ pub fn wants_to_stay(app: &AppHandle) -> bool {
 
 /// Should the eye come up on its own now (the panel is not on screen)?
 fn should_appear(app: &AppHandle, s: &PresenceState) -> bool {
+    if crate::cu_overlay::task_active() {
+        return true;
+    }
     let st = app.state::<App>();
     match st.cfg.presence.as_str() {
         "summon" => s.notices.iter().any(|n| n.kind == "approval"),

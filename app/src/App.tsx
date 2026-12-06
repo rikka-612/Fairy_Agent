@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
 import { renderMarkdown } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
+import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
@@ -785,6 +786,8 @@ export default function App() {
   // The main conversation with Fairy, and Fairy's reply while it streams in.
   const [mainView, setMainView] = useState<MainView | null>(null);
   const [mainLive, setMainLive] = useState<string | null>(null);
+  const cuStatus = useComputerUseStatus();
+  const showCdpPill = !!cuStatus.taskId && !cuStatus.fullOverlay;
   const mainRequest = useRef(0);
   const refreshMain = useCallback(async () => {
     const request = ++mainRequest.current;
@@ -2042,7 +2045,21 @@ export default function App() {
               </button>
             </div>
             {isMain ? (
-              <span className="head-ctx main-title">Fairy</span>
+              <>
+                {showCdpPill && (
+                  <button
+                    type="button"
+                    className="cdp-head-pill"
+                    title="打开 Fairy 内置浏览器"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => invoke("cdp_browser_open").catch(() => {})}
+                  >
+                    <span className="cdp-head-dot" />
+                    <span>chrome</span>
+                  </button>
+                )}
+                <span className="head-ctx main-title">Fairy</span>
+              </>
             ) : (
               <>
                 {state?.screenThumb && (

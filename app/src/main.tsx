@@ -5,6 +5,7 @@ import App from "./App";
 import Dock from "./Dock";
 import Welcome from "./Welcome";
 import CuOverlay from "./CuOverlay";
+import CdpBrowser from "./CdpBrowser";
 
 // Forward frontend errors to the Rust log file (agent.log), since the panel has no visible devtools.
 const report = (msg: string) => invoke("frontend_log", { msg }).catch(() => {});
@@ -24,7 +25,15 @@ document.documentElement.classList.toggle("vibrant", /Mac/i.test(navigator.userA
 // Computer Use overlay ("cuoverlay", only while a task drives the screen).
 const label = getCurrentWindow().label;
 const root =
-  label === "dock" ? <Dock /> : label === "welcome" ? <Welcome /> : label === "cuoverlay" ? <CuOverlay /> : <App />;
+  label === "dock"
+    ? <Dock />
+    : label === "welcome"
+      ? <Welcome />
+      : label === "cuoverlay"
+        ? <CuOverlay />
+        : label === "cdpbrowser"
+          ? <CdpBrowser />
+          : <App />;
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(root);
 // devicePixelRatio = display scale × Windows text scale (× our zoom): lets agent.log show
 // whether the page and its window agree (uiscale.rs).

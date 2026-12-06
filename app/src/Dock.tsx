@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
+import { useComputerUseStatus } from "./CuOverlay";
 import type { Notice, PresenceState } from "./tasks";
 import "./App.css";
 
@@ -34,7 +35,7 @@ export default function Dock() {
   const [fading, setFading] = useState(false);
   const [dragging, setDragging] = useState(false);
   const eyeRef = useRef<HTMLDivElement>(null);
-  const bubbleRef = useRef<HTMLDivElement>(null);
+  const bubbleRef = useRef<HTMLElement | null>(null);
   const eyeAnimRef = useRef<Animation | null>(null);
   const busy = useRef(false);
   /** The eye came up on its own: no panel behind it to fly back into. */
@@ -45,13 +46,14 @@ export default function Dock() {
   // (a hidden window's animations may have paused).
   const [shown, setShown] = useState(0);
   const [eyeGlitch, setEyeGlitch] = useState<FairyGlitch>(null);
-  // Computer Use has the eye at the top of the screen (CuOverlay.tsx): this one is away.
-  const [cuAway, setCuAway] = useState(false);
-  const cuTimer = useRef(0);
+  const cu = useComputerUseStatus();
+  const [stopRequested, setStopRequested] = useState<string>();
+  const [hoverAct, setHoverAct] = useState<"view" | "stop" | null>(null);
+  const showComputerUse = !!cu.taskId && !leaving;
 
   const top = pres.notices[0];
   const whisper = !top ? (pres.whisper ?? null) : null;
-  const showBubble = pres.stay && (!!top || !!whisper) && landed && !leaving && !fading;
+  const showBubble = !showComputerUse && pres.stay && (!!top || !!whisper) && landed && !leaving && !fading;
   const eyeState: FairyState = !landed
     ? "idle" // during flights, so it matches the panel's eye at both hand-overs
     : pres.eyeMood ??
@@ -105,18 +107,6 @@ export default function Dock() {
         setLanded(true);
       }),
       listen("dock:recall", () => recall()),
-      // The eye "teleports" to the Computer Use overlay and back, with the same glitch.
-      listen<{ on: boolean }>("dock:cu", ({ payload }) => {
-        clearTimeout(cuTimer.current);
-        if (payload.on) {
-          setEyeGlitch("out");
-          cuTimer.current = window.setTimeout(() => setCuAway(true), 220);
-        } else {
-          setCuAway(false);
-          setEyeGlitch("in");
-          cuTimer.current = window.setTimeout(() => setEyeGlitch(null), 360);
-        }
-      }),
     ];
     return () => subs.forEach((s) => s.then((f) => f()));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -125,10 +115,10 @@ export default function Dock() {
   // Nothing to say: fade out 5 s after landing (paused only while actively dragging;
   // pointer hover is unreliable when a floating window flies past or hides under a stationary cursor).
   useEffect(() => {
-    if (!landed || pres.stay || leaving || dragging || fading) return;
+    if (!landed || pres.stay || showComputerUse || leaving || dragging || fading) return;
     const t = window.setTimeout(() => setFading(true), IDLE_TTL_MS);
     return () => clearTimeout(t);
-  }, [landed, pres.stay, leaving, dragging, fading]);
+  }, [landed, pres.stay, showComputerUse, leaving, dragging, fading]);
 
   // Once the fade-out finishes, let Rust hide the dock window.
   useEffect(() => {
@@ -168,7 +158,7 @@ export default function Dock() {
       const regions = [];
       if (!fading && !leaving) regions.push({ x: EYE.cx - EYE.size / 2, y: EYE.cy - EYE.size / 2, w: EYE.size, h: EYE.size });
       const b = bubbleRef.current;
-      if (showBubble && b) {
+      if ((showBubble || showComputerUse) && b) {
         const r = b.getBoundingClientRect();
         regions.push({ x: r.left, y: r.top, w: r.width, h: r.height });
       }
@@ -178,7 +168,7 @@ export default function Dock() {
     // Again once the bubble has slid into place.
     const t = window.setTimeout(send, 460);
     return () => clearTimeout(t);
-  }, [showBubble, fading, leaving, top?.taskId, top?.kind, top?.text, whisper?.id, whisper?.text, pres.active]);
+  }, [shown, showBubble, showComputerUse, cu.taskId, cu.foreground, cu.fullOverlay, cu.stopping, stopRequested, fading, leaving, top?.taskId, top?.kind, top?.text, whisper?.id, whisper?.text, pres.active]);
 
   const recall = () => {
     if (busy.current) return;
@@ -270,11 +260,59 @@ export default function Dock() {
     : "";
 
   return (
-    <div className={`dock ${fading ? "fading" : ""} ${cuAway ? "cu-away" : ""}`}>
+    <div className={`dock ${fading && !showComputerUse ? "fading" : ""}`}>
       <div className="dock-bubble-row" style={{ right: DOCK_W - (EYE.cx - EYE.size / 2) + 8 }}>
-        {top && (
+        {showComputerUse && cu.taskId && (
           <div
-            ref={bubbleRef}
+            ref={(node) => { bubbleRef.current = node; }}
+            className="dock-bubble n-running shown dock-cu-stop"
+            title={cu.app}
+          >
+            <span className="dock-bubble-line">
+              <span className="dock-mark" />
+              <span className="dock-text">
+                {cu.stopping || stopRequested === cu.taskId
+                  ? "正在停止…"
+                  : cu.fullOverlay || cu.foreground ? "操作中" : "后台浏览器"}
+              </span>
+              {!cu.fullOverlay && !cu.stopping && (
+                <button
+                  type="button"
+                  className={`dock-cu-act ${hoverAct === "view" ? "hovered" : ""}`}
+                  onPointerEnter={() => setHoverAct("view")}
+                  onPointerLeave={() => setHoverAct((v) => (v === "view" ? null : v))}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setHoverAct(null);
+                    invoke("cdp_browser_open").catch(() => {});
+                  }}
+                >
+                  查看
+                </button>
+              )}
+              <button
+                type="button"
+                className={`dock-cu-act stop ${hoverAct === "stop" ? "hovered" : ""}`}
+                disabled={cu.stopping || stopRequested === cu.taskId}
+                onPointerEnter={() => setHoverAct("stop")}
+                onPointerLeave={() => setHoverAct((v) => (v === "stop" ? null : v))}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setHoverAct(null);
+                  const taskId = cu.taskId;
+                  if (!taskId) return;
+                  setStopRequested(taskId);
+                  invoke("stop_task", { taskId }).catch(() => setStopRequested(undefined));
+                }}
+              >
+                停止
+              </button>
+            </span>
+          </div>
+        )}
+        {!showComputerUse && top && (
+          <div
+            ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-${top.kind} ${showBubble ? "shown" : ""}`}
             onClick={() => open(top.taskId)}
             title="打开这个任务的对话"
@@ -332,9 +370,9 @@ export default function Dock() {
             )}
           </div>
         )}
-        {!top && whisper && (
+        {!showComputerUse && !top && whisper && (
           <div
-            ref={bubbleRef}
+            ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-whisper ${showBubble ? "shown" : ""}`}
             onClick={() => acceptWhisper(whisper.id)}
             title="点击展开 · 几秒后自动淡出"

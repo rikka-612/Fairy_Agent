@@ -1928,8 +1928,7 @@ pub fn run() {
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
-                            if cu_overlay::is_esc(shortcut) {
-                                cu_overlay::on_esc(app);
+                            if cu_overlay::is_esc(shortcut) && cu_overlay::on_esc(app) {
                                 return;
                             }
                             log!("hotkey pressed: {shortcut}");
@@ -2088,6 +2087,14 @@ pub fn run() {
             onboard::welcome_close,
             skills::skill_preview,
             cu_overlay::cu_overlay_state,
+            computer::cdp_browser_open,
+            computer::cdp_browser_state,
+            computer::cdp_browser_click,
+            computer::cdp_browser_scroll,
+            computer::cdp_browser_type,
+            computer::cdp_browser_key,
+            computer::cdp_browser_navigate,
+            computer::cdp_browser_resume,
             voice::voice_status,
             voice::voice_prepare,
             voice::voice_start,

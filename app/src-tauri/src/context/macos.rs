@@ -341,17 +341,54 @@ pub fn probe_ambient() -> (super::AmbientSample, Option<std::path::PathBuf>) {
     (sample, workspace)
 }
 
+pub(crate) struct WindowInfo {
+    pub id: u32,
+    pub title: Option<String>,
+    pub bounds: (f64, f64, f64, f64),
+}
+
+/// Window Server order, front to back. AX titles can be available even when this
+/// list redacts titles because Screen Recording permission hasn't been granted.
+pub(crate) fn windows_for_pid(pid: i32, on_screen: bool) -> Vec<WindowInfo> {
+    use core_foundation::{array::CFArray, number::CFNumber};
+    let list = unsafe { CGWindowListCopyWindowInfo(16 | u32::from(on_screen), 0) };
+    if list.is_null() {
+        return Vec::new();
+    }
+    let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(list) };
+    let field = |d: &CFDictionary<CFString, CFType>, key: &'static str| {
+        d.find(CFString::from_static_string(key)).map(|v| (*v).clone())
+    };
+    let number = |d: &CFDictionary<CFString, CFType>, k| field(d, k)?.downcast::<CFNumber>();
+    windows.iter().filter_map(|w| {
+        if number(&w, "kCGWindowOwnerPID")?.to_i64()? != i64::from(pid)
+            || number(&w, "kCGWindowLayer")?.to_i64()? != 0
+        {
+            return None;
+        }
+        let id = u32::try_from(number(&w, "kCGWindowNumber")?.to_i64()?).ok()?;
+        let untyped = field(&w, "kCGWindowBounds")?.downcast::<CFDictionary>()?;
+        let bounds = unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(untyped.as_concrete_TypeRef()) };
+        let coordinate = |key| number(&bounds, key)?.to_f64();
+        let title = field(&w, "kCGWindowName").and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string());
+        Some(WindowInfo {
+            id,
+            title,
+            bounds: (coordinate("X")?, coordinate("Y")?, coordinate("Width")?, coordinate("Height")?),
+        })
+    }).collect()
+}
+
 /// The main window of app `pid` (frontmost on-screen, normal layer), as an image.
-/// Needs the Screen Recording permission; asks for it once and skips until granted.
 pub fn window_image(pid: i32) -> Option<image::DynamicImage> {
-    use core_foundation::array::CFArray;
-    use core_foundation::number::CFNumber;
+    window_image_by_id(windows_for_pid(pid, true).first()?.id)
+}
+
+/// Capture the exact window selected by the caller.
+pub(crate) fn window_image_by_id(id: u32) -> Option<image::DynamicImage> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ASKED: AtomicBool = AtomicBool::new(false);
 
-    if pid <= 0 {
-        return None;
-    }
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         if !ASKED.swap(true, Ordering::SeqCst) {
             crate::log!("screenshot: no Screen Recording permission, asking");
@@ -359,23 +396,6 @@ pub fn window_image(pid: i32) -> Option<image::DynamicImage> {
         }
         return None;
     }
-    // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, front to back.
-    let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
-    if list.is_null() {
-        return None;
-    }
-    let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(list) };
-    let num = |d: &CFDictionary<CFString, CFType>, key: &'static str| {
-        d.find(CFString::from_static_string(key)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i64())
-    };
-    let Some(id) = windows.iter().find_map(|w| {
-        (num(&w, "kCGWindowOwnerPID") == Some(pid as i64) && num(&w, "kCGWindowLayer") == Some(0))
-            .then(|| num(&w, "kCGWindowNumber"))
-            .flatten()
-    }) else {
-        crate::log!("screenshot: no on-screen window for pid {pid}");
-        return None;
-    };
     // One file per capture: the panel, Computer Use and the companion may capture at the
     // same time and must not read each other's image.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

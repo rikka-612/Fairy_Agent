@@ -57,22 +57,18 @@ pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
     Some(shot)
 }
 
-/// A region of that window at full resolution (then fitted to `MAX_EDGE`), to read small
-/// text. `region`: normalized `0..1000` window-relative `(x, y, w, h)`.
-pub fn capture_region(front: super::PrevFocus, region: (f64, f64, f64, f64)) -> Option<Screenshot> {
+/// Capture an already resolved CGWindowID/HWND, optionally cropping before encoding.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> Option<Screenshot> {
     #[cfg(target_os = "macos")]
-    let img = super::macos::window_image(front.0 as i32)?;
+    let img = super::macos::window_image_by_id(u32::try_from(id).ok()?)?;
     #[cfg(windows)]
-    let img = super::win::window_image(front.0)?;
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let img: DynamicImage = {
-        let _ = (front, region);
-        return None;
-    };
+    let img = super::win::window_image(id as isize)?;
+    let Some(region) = region else { return encode(img) };
     let (w, h) = (img.width() as f64, img.height() as f64);
     let (nx, ny, nw, nh) = region;
-    let x = (nx.clamp(0.0, 1000.0) / 1000.0 * w).floor() as u32;
-    let y = (ny.clamp(0.0, 1000.0) / 1000.0 * h).floor() as u32;
+    let x = ((nx.clamp(0.0, 1000.0) / 1000.0 * w).floor() as u32).min(img.width() - 1);
+    let y = ((ny.clamp(0.0, 1000.0) / 1000.0 * h).floor() as u32).min(img.height() - 1);
     let cw = ((nw.clamp(10.0, 1000.0) / 1000.0 * w).ceil() as u32).min(img.width().saturating_sub(x)).max(1);
     let ch = ((nh.clamp(10.0, 1000.0) / 1000.0 * h).ceil() as u32).min(img.height().saturating_sub(y)).max(1);
     encode(img.crop_imm(x, y, cw, ch))

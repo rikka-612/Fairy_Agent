@@ -6,20 +6,31 @@
 //! `ShellExecuteW` (no shell parsing of `&`, `|`, …) and the clipboard uses the Win32 API
 //! directly (UTF-16, so Chinese text survives regardless of the console code page).
 
-use super::{screen_rect_to_norm, Observation, RunningApp, TargetHandle, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH, MAX_VISITS, OBSERVE_BUDGET};
+use super::actions::{background_unsupported, verify_value, ActionResult, BackgroundAction, BackgroundInput, Effect, Reason};
+use super::{screen_rect_to_norm, Observation, RunningApp, ForegroundInput, WindowGeometry, WindowTarget, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH, MAX_VISITS, OBSERVE_BUDGET};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use windows::core::{Interface, BOOL, BSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY};
+use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationValuePattern,
-    UIA_InvokePatternId, UIA_ValuePatternId,
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_PATTERN_ID,
+    UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
+    GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
+    GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 // Direct user32 / shell32 / kernel32 FFI so no extra windows crate features are required.
@@ -77,9 +88,12 @@ struct WinInput {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn GetCursorPos(point: *mut POINT) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn IsIconic(hwnd: *mut c_void) -> i32;
+    fn IsWindowEnabled(hwnd: *mut c_void) -> i32;
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
@@ -277,33 +291,111 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Bring `hwnd` to the front without un-maximizing it, and confirm it really is in
-/// front: synthetic input must never land in whatever other window has focus.
-fn activate_hwnd(hwnd: isize) -> Result<(), String> {
-    let h = HWND(hwnd as *mut _);
-    let target_pid = window_pid(h);
-    let is_front = || window_pid(unsafe { GetForegroundWindow() }) == target_pid && target_pid != 0;
-    if is_front() {
+pub(crate) fn foreground_window() -> Option<WindowTarget> {
+    let window = unsafe { GetForegroundWindow() };
+    let pid = window_pid(window);
+    (pid != 0).then_some(WindowTarget { pid: i64::from(pid), id: window.0 as i64 })
+}
+
+pub(crate) fn is_foreground(target: WindowTarget) -> bool {
+    foreground_window() == Some(target)
+}
+
+pub(crate) fn owns_foreground(target: WindowTarget) -> bool {
+    let Some(front) = foreground_window() else { return false };
+    if front.pid != target.pid {
+        return false;
+    }
+    let mut window = HWND(front.id as *mut _);
+    for _ in 0..16 {
+        if window.0 as i64 == target.id {
+            return true;
+        }
+        let Ok(owner) = (unsafe { GetWindow(window, GW_OWNER) }) else { break };
+        window = owner;
+    }
+    false
+}
+
+pub(crate) fn restore_window(target: WindowTarget) {
+    let window = HWND(target.id as *mut _);
+    if i64::from(window_pid(window)) == target.pid {
+        crate::context::restore_focus(crate::context::PrevFocus(target.id as isize));
+    }
+}
+
+pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
+    let window = HWND(target.id as *mut _);
+    if i64::from(window_pid(window)) != target.pid {
+        return Err("目标窗口已关闭或已被替换，请重新 observe".into());
+    }
+    if is_foreground(target) {
         return Ok(());
     }
     unsafe {
-        if IsIconic(h.0) != 0 {
-            let _ = ShowWindow(h, SW_RESTORE);
+        if IsIconic(window.0) != 0 {
+            let _ = ShowWindow(window, SW_RESTORE);
         }
-        if !SetForegroundWindow(h).as_bool() {
-            // Foreground lock: a (harmless) Alt tap makes this process the last input
-            // source, which Windows requires before handing focus over.
+        if !SetForegroundWindow(window).as_bool() {
+            // Foreground lock: a harmless Alt tap lets this process hand focus over once
+            // without retrying later in the poll loop.
             let _ = send_inputs(&[key_event(VK_MENU, 0, 0), key_event(VK_MENU, 0, KEYEVENTF_KEYUP)]);
-            let _ = SetForegroundWindow(h);
+            let _ = SetForegroundWindow(window);
         }
     }
     for _ in 0..10 {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        if is_front() {
+        if is_foreground(target) {
             return Ok(());
         }
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
-    Err("无法把目标窗口切到前台，为避免误操作其他窗口已取消这一步；请重新 observe 或请用户手动切到该窗口".into())
+    Err("无法聚焦这一个目标窗口，请重新 observe 或手动切到该窗口".into())
+}
+
+pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, String> {
+    let hwnd = HWND(target.id as *mut _);
+    if i64::from(window_pid(hwnd)) != target.pid {
+        return Err("目标窗口已关闭或已被替换，请重新 observe".into());
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|_| "读不到目标窗口位置，请重新 observe")?;
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if dpi == 0 || width <= 0 || height <= 0 {
+        return Err("读不到目标窗口尺寸或 DPI，请重新 observe".into());
+    }
+    Ok(WindowGeometry {
+        rect: (rect.left.into(), rect.top.into(), width.into(), height.into()),
+        scale: f64::from(dpi) / 96.0,
+    })
+}
+
+fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    input.check()?;
+    let point = POINT { x: x.round() as i32, y: y.round() as i32 };
+    let hit = unsafe { WindowFromPoint(point) };
+    if (unsafe { GetAncestor(hit, GA_ROOT) }).0 as i64 != input.target.id {
+        return Err("坐标处当前显示的是另一窗口，请重新 observe".into());
+    }
+    Ok(())
+}
+
+fn check_cursor(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    let mut current = POINT::default();
+    if unsafe { GetCursorPos(&mut current) } == 0
+        || current.x != x.round() as i32 || current.y != y.round() as i32
+    {
+        return Err("指针位置已变化，操作可能已部分生效，请先 observe".into());
+    }
+    check_pointer(input, x, y)
+}
+
+fn move_pointer(x: f64, y: f64) -> Result<(), String> {
+    if unsafe { SetCursorPos(x.round() as i32, y.round() as i32) } == 0 {
+        return Err("系统拒绝了指针移动".into());
+    }
+    Ok(())
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -329,7 +421,7 @@ fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
 
 pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
     if let Some(w) = find_window(app_name) {
-        activate_hwnd(w.hwnd)?;
+        raise_window(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 })?;
         return Ok(format!("已唤起 {}", w.title));
     }
     let target = match app_name.trim().to_lowercase().as_str() {
@@ -376,26 +468,22 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     let Some(w) = find_window(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
-    let hwnd = HWND(w.hwnd as *mut _);
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|_| "读不到目标窗口位置，请重试 observe".to_string())?;
-    let win_rect = (
-        rect.left as f64,
-        rect.top as f64,
-        (rect.right - rect.left).max(1) as f64,
-        (rect.bottom - rect.top).max(1) as f64,
-    );
+    let target = WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 };
+    let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let elements = walk_uia(w.hwnd, win_rect, query.as_deref());
-    let image_data_url = crate::context::screen::capture(crate::context::PrevFocus(w.hwnd)).map(|s| s.data_url());
+    let elements = walk_uia(w.hwnd, geometry.rect, query.as_deref());
+    let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
+    if window_geometry(target)? != geometry {
+        return Err("观察期间窗口位置或 DPI 已变化，请重新 observe".into());
+    }
 
     Ok(Observation {
-        handle: TargetHandle(w.hwnd as i64),
-        pid: w.pid as i64,
+        target,
+        snapshot_id: 0,
         app_name: if w.exe.is_empty() { w.title.clone() } else { w.exe },
         window_title: w.title,
-        win_rect,
+        geometry,
         elements,
         image_data_url,
     })
@@ -439,10 +527,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) ->
                         .and_then(|vp| vp.CurrentValue().ok())
                         .map(|b| b.to_string())
                         .unwrap_or_default();
-                    let mut actions = Vec::new();
-                    if el.GetCurrentPattern(UIA_InvokePatternId).is_ok() {
-                        actions.push("Invoke".into());
-                    }
+                    let actions = uia_actions(&el);
                     let matches = query.is_none_or(|q| label.to_lowercase().contains(q) || val.to_lowercase().contains(q));
                     if matches && (!label.trim().is_empty() || !val.trim().is_empty() || !actions.is_empty()) {
                         let frame = el.CurrentBoundingRectangle().ok().and_then(|r| {
@@ -459,6 +544,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) ->
                             actions,
                             frame,
                             path: path.clone(),
+                            identity: ElementIdentity::capture(&el),
                         });
                     }
                 }
@@ -485,51 +571,181 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) ->
     out
 }
 
-/// Re-resolve an element by its tree path and check it is still the one the model saw
-/// (same role and label); a list that re-sorted must not get a different item pressed.
-fn resolve_uia(uia: &IUIAutomation, hwnd: isize, path: &[usize], role: &str, label: &str) -> Result<IUIAutomationElement, String> {
+/// Store only the opaque runtime ID across worker calls. UIA COM proxies stay
+/// on the thread that acquired them.
+#[derive(Clone, Debug)]
+pub(crate) struct ElementIdentity(Option<Vec<i32>>);
+
+impl ElementIdentity {
+    pub(crate) fn default_empty() -> Self {
+        Self(None)
+    }
+
+    fn capture(element: &IUIAutomationElement) -> Self {
+        Self(runtime_id(element))
+    }
+
+    fn matches(&self, element: &IUIAutomationElement) -> bool {
+        self.0.as_ref().is_some_and(|expected| runtime_id(element).as_ref() == Some(expected))
+    }
+}
+
+fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    struct RuntimeArray(*mut SAFEARRAY);
+    impl Drop for RuntimeArray {
+        fn drop(&mut self) {
+            let _ = unsafe { SafeArrayDestroy(self.0) };
+        }
+    }
     unsafe {
-        let mut cur = uia.ElementFromHandle(HWND(hwnd as *mut _)).map_err(|_| "无法获取窗口 UIA 元素".to_string())?;
-        let walker = uia.ControlViewWalker().map_err(|_| "无法创建 UIA Walker".to_string())?;
-        for &idx in path {
-            let mut child = walker.GetFirstChildElement(&cur).map_err(|_| "界面已变化，请重新 observe".to_string())?;
+        let raw = element.GetRuntimeId().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let array = RuntimeArray(raw);
+        if SafeArrayGetDim(array.0) != 1 || (*array.0).cbElements as usize != std::mem::size_of::<i32>() {
+            return None;
+        }
+        let low = SafeArrayGetLBound(array.0, 1).ok()?;
+        let high = SafeArrayGetUBound(array.0, 1).ok()?;
+        if high < low {
+            return None;
+        }
+        (low..=high).map(|index| {
+            let mut value: i32 = 0;
+            SafeArrayGetElement(array.0, &index, (&mut value as *mut i32).cast()).ok()?;
+            Some(value)
+        }).collect()
+    }
+}
+
+fn resolve_uia(uia: &IUIAutomation, hwnd: isize, snapshot: &UiElement) -> Result<IUIAutomationElement, ActionResult> {
+    let stale = || ActionResult::refused(Reason::StaleSnapshot, "控件已变化或身份无法核对，请重新 observe");
+    unsafe {
+        let mut cur = uia.ElementFromHandle(HWND(hwnd as *mut _)).map_err(|_| stale())?;
+        let walker = uia.ControlViewWalker().map_err(|_| stale())?;
+        for &idx in &snapshot.path {
+            let mut child = walker.GetFirstChildElement(&cur).map_err(|_| stale())?;
             for _ in 0..idx {
-                child = walker.GetNextSiblingElement(&child).map_err(|_| "界面已变化，请重新 observe".to_string())?;
+                child = walker.GetNextSiblingElement(&child).map_err(|_| stale())?;
             }
             cur = child;
         }
-        if element_role(&cur) != role || element_label(&cur) != label {
-            return Err("界面已变化（该编号对应的控件已不是原来那个），请重新 observe".into());
+        if !snapshot.identity.matches(&cur) || element_role(&cur) != snapshot.role || element_label(&cur) != snapshot.label {
+            return Err(stale());
         }
         Ok(cur)
     }
 }
 
-pub(crate) fn ax_press(handle: TargetHandle, path: &[usize], role: &str, label: &str) -> Result<(), String> {
+const UIA_ACTIONS: &[(UIA_PATTERN_ID, &[&str])] = &[
+    (UIA_InvokePatternId, &["invoke"]),
+    (UIA_TogglePatternId, &["toggle"]),
+    (UIA_SelectionItemPatternId, &["select"]),
+    (UIA_ExpandCollapsePatternId, &["expand", "collapse"]),
+    (UIA_ScrollItemPatternId, &["scroll_into_view"]),
+];
+
+fn uia_actions(element: &IUIAutomationElement) -> Vec<String> {
+    UIA_ACTIONS.iter().filter(|(pattern, _)| unsafe { element.GetCurrentPattern(*pattern) }.is_ok())
+        .flat_map(|(_, actions)| actions.iter().map(|name| (*name).to_owned()))
+        .collect()
+}
+
+pub(crate) fn ax_press(
+    target: WindowTarget, snapshot: &UiElement, action: &str,
+) -> Result<Effect, ActionResult> {
+    let Some((pattern, _)) = UIA_ACTIONS.iter().find(|(_, names)| names.contains(&action)) else {
+        return Err(ActionResult::refused(Reason::InvalidArguments, "未知 UIA 控件动作"));
+    };
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let res = (|| -> Result<(), String> {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-            let el = resolve_uia(&uia, handle.0 as isize, path, role, label)?;
-            let pat = el.GetCurrentPattern(UIA_InvokePatternId).map_err(|_| "该控件不支持后台 Invoke，请改用 click".to_string())?;
-            let inv: IUIAutomationInvokePattern = pat.cast().map_err(|e| e.to_string())?;
-            inv.Invoke().map_err(|e| format!("Invoke 失败：{e}"))
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()
+            .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
+        let result = (|| {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
+            let element = resolve_uia(&uia, target.id as isize, snapshot)?;
+            let pattern = element.GetCurrentPattern(*pattern)
+                .map_err(|_| ActionResult::refused(Reason::BackgroundUnsupported, "控件当前不支持该动作，请重新 observe"))?;
+            execute_pattern(&element, &pattern, action).map_err(|e| ActionResult::uncertain(e.to_string()))
         })();
         CoUninitialize();
-        res
+        result
     }
 }
 
-pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], role: &str, label: &str, value: &str) -> Result<(), String> {
+fn execute_pattern(
+    element: &IUIAutomationElement, pattern: &windows::core::IUnknown, action: &str,
+) -> windows::core::Result<Effect> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let res = (|| -> Result<(), String> {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-            let el = resolve_uia(&uia, handle.0 as isize, path, role, label)?;
-            let _ = el.SetFocus();
-            let pat = el.GetCurrentPattern(UIA_ValuePatternId).map_err(|_| "该控件不支持直接写入，请改用 click + type_text".to_string())?;
-            let vp: IUIAutomationValuePattern = pat.cast().map_err(|e| e.to_string())?;
-            vp.SetValue(&BSTR::from(value)).map_err(|e| format!("写入失败：{e}"))
+        match action {
+            "invoke" => {
+                pattern.cast::<IUIAutomationInvokePattern>()?.Invoke()?;
+                Ok(Effect::Unverifiable)
+            }
+            "toggle" => {
+                let toggle = pattern.cast::<IUIAutomationTogglePattern>()?;
+                let before = toggle.CurrentToggleState().ok();
+                toggle.Toggle()?;
+                Ok(super::actions::verify_change(before, || toggle.CurrentToggleState().ok()))
+            }
+            "select" => {
+                let selection = pattern.cast::<IUIAutomationSelectionItemPattern>()?;
+                let read = || selection.CurrentIsSelected().ok().map(|value| value.as_bool());
+                let before = read();
+                if before == Some(true) {
+                    return Ok(Effect::Confirmed);
+                }
+                selection.Select()?;
+                Ok(verify_value(before, true, read))
+            }
+            "expand" | "collapse" => {
+                let expansion = pattern.cast::<IUIAutomationExpandCollapsePattern>()?;
+                let read = || expansion.CurrentExpandCollapseState().ok();
+                let before = read();
+                let expected = if action == "expand" { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
+                if before == Some(expected) {
+                    return Ok(Effect::Confirmed);
+                }
+                if action == "expand" {
+                    expansion.Expand()?;
+                } else {
+                    expansion.Collapse()?;
+                }
+                Ok(verify_value(before, expected, read))
+            }
+            "scroll_into_view" => {
+                let scroll = pattern.cast::<IUIAutomationScrollItemPattern>()?;
+                let read = || element.CurrentIsOffscreen().ok().map(|value| value.as_bool());
+                let before = read();
+                scroll.ScrollIntoView()?;
+                Ok(verify_value(before, false, read))
+            }
+            _ => unreachable!("UIA action was checked before executing its pattern"),
+        }
+    }
+}
+
+pub(crate) fn ax_set_value(target: WindowTarget, snapshot: &UiElement, value: &str) -> Result<Effect, ActionResult> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()
+            .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
+        let res = (|| {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
+            let el = resolve_uia(&uia, target.id as isize, snapshot)?;
+            let pat = el.GetCurrentPattern(UIA_ValuePatternId)
+                .map_err(|_| background_unsupported("该控件不支持直接写入，请改用 click + type_text"))?;
+            let vp: IUIAutomationValuePattern = pat.cast().map_err(|e| ActionResult::uncertain(e.to_string()))?;
+            let secure = el.CurrentIsPassword().map_or(true, |is_password| is_password.as_bool());
+            let read = || vp.CurrentValue().ok();
+            let previous = if secure { None } else { read() };
+            let expected = BSTR::from(value);
+            vp.SetValue(&expected).map_err(|e| ActionResult::uncertain(format!("写入失败：{e}")))?;
+            if secure {
+                return Ok(Effect::Unverifiable);
+            }
+            Ok(verify_value(previous, expected, read))
         })();
         CoUninitialize();
         res
@@ -539,7 +755,7 @@ pub(crate) fn ax_set_value(handle: TargetHandle, path: &[usize], role: &str, lab
 /// All the text of the page or document in window `handle`, without scrolling: the UIA
 /// document's text range (browsers, Office, PDF readers), else the names of its text
 /// elements. Cut at `max` chars.
-pub(crate) fn read_text(handle: TargetHandle, max: usize) -> Result<String, String> {
+pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationTextPattern, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
@@ -549,7 +765,7 @@ pub(crate) fn read_text(handle: TargetHandle, max: usize) -> Result<String, Stri
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let res = (|| -> Result<String, String> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
-            let root = uia.ElementFromHandle(HWND(handle.0 as *mut _)).map_err(|_| "无法读取窗口".to_string())?;
+            let root = uia.ElementFromHandle(HWND(target.id as *mut _)).map_err(|_| "无法读取窗口".to_string())?;
             let doc_cond = uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
                 .map_err(|e| e.to_string())?;
@@ -590,25 +806,26 @@ pub(crate) fn read_text(handle: TargetHandle, max: usize) -> Result<String, Stri
     }
 }
 
-pub(crate) fn click(handle: TargetHandle, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
-    activate_hwnd(handle.0 as isize)?;
+pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
     let (down, up) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
-    unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+    check_pointer(input, x, y)?;
+    move_pointer(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     for _ in 0..count.max(1) {
+        check_cursor(input, x, y)?;
         send_inputs(&[mouse_event(down, 0), mouse_event(up, 0)])?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
 }
 
-pub(crate) fn hover(handle: TargetHandle, x: f64, y: f64) -> Result<(), String> {
-    activate_hwnd(handle.0 as isize)?;
-    unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    check_pointer(input, x, y)?;
+    move_pointer(x, y)?;
     Ok(())
 }
 
@@ -619,29 +836,42 @@ pub(crate) fn open_file(path: &str) -> Result<String, String> {
     Ok(format!("已用默认应用打开 {path}"))
 }
 
-pub(crate) fn drag(handle: TargetHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
-    activate_hwnd(handle.0 as isize)?;
-    unsafe { SetCursorPos(fx.round() as i32, fy.round() as i32) };
+pub(crate) fn drag(input: ForegroundInput<'_>, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
+    check_pointer(input, fx, fy)?;
+    move_pointer(fx, fy)?;
     std::thread::sleep(std::time::Duration::from_millis(25));
+    check_cursor(input, fx, fy)?;
     send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-    let steps = 12;
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        unsafe { SetCursorPos((fx + (tx - fx) * t).round() as i32, (fy + (ty - fy) * t).round() as i32) };
-        std::thread::sleep(std::time::Duration::from_millis(14));
-    }
-    send_inputs(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)])
+    let movement = (|| {
+        let mut previous = (fx, fy);
+        let steps = 12;
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let x = fx + (tx - fx) * t;
+            let y = fy + (ty - fy) * t;
+            check_cursor(input, previous.0, previous.1)?;
+            check_pointer(input, x, y)?;
+            move_pointer(x, y)?;
+            previous = (x, y);
+            std::thread::sleep(std::time::Duration::from_millis(14));
+        }
+        Ok(())
+    })();
+    let release = send_inputs(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)]);
+    movement.and(release)
 }
 
-pub(crate) fn scroll(handle: TargetHandle, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
-    activate_hwnd(handle.0 as isize)?;
-    unsafe { SetCursorPos(x.round() as i32, y.round() as i32) };
+pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
+    check_pointer(input, x, y)?;
+    move_pointer(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     // Positive `dy` scrolls down; Win32 WHEEL_DELTA is negative for scrolling down.
     if dy != 0 {
+        check_cursor(input, x, y)?;
         send_inputs(&[mouse_event(MOUSEEVENTF_WHEEL, (-dy) as u32)])?;
     }
     if dx != 0 {
+        check_cursor(input, x, y)?;
         send_inputs(&[mouse_event(MOUSEEVENTF_HWHEEL, dx as u32)])?;
     }
     Ok(())
@@ -680,8 +910,8 @@ fn vk_code(key: &str) -> Option<u16> {
     })
 }
 
-pub(crate) fn type_text(handle: TargetHandle, text: &str, press_enter: bool) -> Result<(), String> {
-    activate_hwnd(handle.0 as isize)?;
+pub(crate) fn type_text(input: ForegroundInput<'_>, text: &str, press_enter: bool) -> Result<(), String> {
+    input.check()?;
     let mut seq = Vec::new();
     for u in text.replace("\r\n", "\n").encode_utf16() {
         if u == '\n' as u16 {
@@ -696,19 +926,20 @@ pub(crate) fn type_text(handle: TargetHandle, text: &str, press_enter: bool) -> 
         seq.push(key_event(0, u, KEYEVENTF_UNICODE));
         seq.push(key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
+    input.check()?;
     send_inputs(&seq)?;
     if press_enter {
         std::thread::sleep(std::time::Duration::from_millis(30));
-        send_hotkey(handle, "return", &[])?;
+        send_hotkey(input, "return", &[])?;
     }
     Ok(())
 }
 
-pub(crate) fn send_hotkey(handle: TargetHandle, key: &str, modifiers: &[String]) -> Result<(), String> {
+pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[String]) -> Result<(), String> {
     let Some(vk) = vk_code(key) else {
         return Err(format!("不支持的按键：{key}"));
     };
-    activate_hwnd(handle.0 as isize)?;
+    input.check()?;
     let mut mod_vks = Vec::new();
     for m in modifiers {
         match m.to_lowercase().as_str() {
@@ -740,6 +971,127 @@ fn open_clipboard() -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Err("剪贴板被其他程序占用".into())
+}
+
+/// Resolve children relative to the bound HWND, independent of what is visible
+/// above it on the desktop. Client areas only, with no hit into an adjacent HWND.
+fn background_control(input: &BackgroundInput<'_>, point: POINT) -> Result<(HWND, POINT), ActionResult> {
+    input.check()?;
+    let root = HWND(input.target.id as *mut _);
+    if unsafe { IsIconic(root.0) } != 0 {
+        return Err(background_unsupported("后台消息要求目标窗口未最小化"));
+    }
+    let mut window = root;
+    for _ in 0..16 {
+        if unsafe { IsWindowEnabled(window.0) } == 0 {
+            return Err(background_unsupported("目标控件当前处于停用状态"));
+        }
+        let mut local = point;
+        let mut client = RECT::default();
+        if !unsafe { ScreenToClient(window, &mut local) }.as_bool()
+            || unsafe { GetClientRect(window, &mut client) }.is_err()
+            || local.x < client.left || local.x >= client.right
+            || local.y < client.top || local.y >= client.bottom
+        {
+            return Err(background_unsupported("选中位置不在 Win32 控件的客户区内"));
+        }
+        let child = unsafe {
+            ChildWindowFromPointEx(window, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+        };
+        if child.0.is_null() || child == window {
+            let mut buffer = [0u16; 128];
+            let length = unsafe { GetClassNameW(window, &mut buffer) }.max(0) as usize;
+            let class = String::from_utf16_lossy(&buffer[..length]).to_ascii_lowercase();
+            let supported = matches!(
+                class.as_str(),
+                "button" | "edit" | "listbox" | "combobox" | "scrollbar" | "syslistview32"
+                    | "systreeview32" | "systabcontrol32" | "richedit20w" | "richedit50w"
+            );
+            if !supported {
+                return Err(background_unsupported("后台消息原型只开放标准 Win32 子控件"));
+            }
+            return Ok((window, local));
+        }
+        if i64::from(window_pid(child)) != input.target.pid || !unsafe { IsChild(root, child) }.as_bool() {
+            return Err(background_unsupported("坐标对应的子控件不在目标进程和窗口内"));
+        }
+        window = child;
+    }
+    Err(background_unsupported("无法唯一定位目标子控件"))
+}
+
+fn mouse_position(point: POINT) -> Result<LPARAM, ActionResult> {
+    let x = i16::try_from(point.x);
+    let y = i16::try_from(point.y);
+    match (x, y) {
+        (Ok(x), Ok(y)) => Ok(LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize)),
+        _ => Err(background_unsupported("坐标超出 Win32 鼠标消息可表示的范围")),
+    }
+}
+
+fn post_background(
+    input: &BackgroundInput<'_>, window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+) -> Result<(), ActionResult> {
+    let root = HWND(input.target.id as *mut _);
+    if i64::from(window_pid(root)) != input.target.pid
+        || i64::from(window_pid(window)) != input.target.pid
+        || (window != root && !unsafe { IsChild(root, window) }.as_bool())
+    {
+        return Err(ActionResult::refused(Reason::WindowUnavailable, "消息接收窗口已关闭或变化，请重新 observe"));
+    }
+    unsafe { PostMessageW(Some(window), message, wparam, lparam) }.map_err(|error| {
+        if error.code().0 as u32 == 0x8007_0005 {
+            ActionResult::refused(Reason::PermissionDenied, "Windows 拒绝投递窗口消息（包括 UIPI 权限边界）")
+        } else {
+            ActionResult::refused(Reason::ActionFailed, format!("窗口消息投递失败：{error}"))
+        }
+    })?;
+    input.mark_posted();
+    Ok(())
+}
+
+pub(crate) fn background_action(input: &BackgroundInput<'_>, action: BackgroundAction<'_>) -> Result<(), ActionResult> {
+    let point = |x: f64, y: f64| POINT { x: x.round() as i32, y: y.round() as i32 };
+    match action {
+        BackgroundAction::Click { x, y, button, count } => {
+            let screen = point(x, y);
+            let (down, up, double, mask) = match button {
+                "left" => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 0x0001),
+                "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, 0x0002),
+                "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, 0x0010),
+                _ => return Err(ActionResult::refused(Reason::InvalidArguments, "不支持的鼠标键")),
+            };
+            let (window, local) = background_control(input, screen)?;
+            if count > 1 && unsafe { GetClassLongW(window, GCL_STYLE) } & CS_DBLCLKS.0 == 0 {
+                return Err(background_unsupported("目标控件不接收 Win32 双击消息"));
+            }
+            let position = mouse_position(local)?;
+            for n in 0..count {
+                if n > 0 && background_control(input, screen)? != (window, local) {
+                    return Err(ActionResult::refused(Reason::GeometryChanged, "接收控件已变化，请重新 observe"));
+                }
+                post_background(input, window, if n == 1 { double } else { down }, WPARAM(mask), position)?;
+                post_background(input, window, up, WPARAM(0), position)?;
+            }
+        }
+        BackgroundAction::Scroll { x, y, dx, dy } => {
+            let screen = point(x, y);
+            let (window, local) = background_control(input, screen)?;
+            let position = mouse_position(screen)?;
+            for (message, delta) in [(WM_MOUSEWHEEL, -dy), (WM_MOUSEHWHEEL, dx)] {
+                if delta != 0 {
+                    if background_control(input, screen)? != (window, local) {
+                        return Err(ActionResult::refused(Reason::GeometryChanged, "接收控件已变化，请重新 observe"));
+                    }
+                    post_background(input, window, message, WPARAM(usize::from(delta as i16 as u16) << 16), position)?;
+                }
+            }
+        }
+        BackgroundAction::Type { .. } | BackgroundAction::Hotkey { .. } => {
+            return Err(background_unsupported("Windows 后台键盘消息等待兼容性验证，可优先使用无障碍写值"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn clipboard_read() -> Result<String, String> {
@@ -798,27 +1150,24 @@ pub(crate) fn clipboard_write(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn window_control(handle: TargetHandle, action: &str) -> Result<String, String> {
-    let h = HWND(handle.0 as *mut _);
+pub(crate) fn window_control(target: WindowTarget, action: &str, input: ForegroundInput<'_>) -> Result<String, String> {
+    let h = HWND(target.id as *mut _);
     match action {
-        "focus" => {
-            activate_hwnd(handle.0 as isize)?;
-            Ok("已将窗口置顶聚焦".into())
-        }
+        "focus" => Ok("已将窗口置顶聚焦".into()),
         "maximize" => {
             unsafe {
                 let _ = ShowWindow(h, SW_MAXIMIZE);
             }
-            Ok("已最大化窗口".into())
+            Ok("已请求最大化窗口".into())
         }
         "minimize" => {
             unsafe {
                 let _ = ShowWindow(h, SW_MINIMIZE);
             }
-            Ok("已最小化窗口".into())
+            Ok("已请求最小化窗口".into())
         }
         "close_tab" => {
-            send_hotkey(handle, "w", &["mod".into()])?;
+            send_hotkey(input, "w", &["mod".into()])?;
             Ok("已关闭当前标签页".into())
         }
         other => Err(format!("不支持的窗口操作：{other}")),

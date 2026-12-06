@@ -6,7 +6,8 @@
     "main",
     "dock",
     "welcome",
-    "cuoverlay"
+    "cuoverlay",
+    "cdpbrowser"
   ],
   "permissions": [
     "core:default",
