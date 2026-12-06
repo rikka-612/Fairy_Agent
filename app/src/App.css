@@ -2893,6 +2893,16 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   color: var(--fg);
   line-height: 1.2;
 }
+.usage-kpi-cost {
+  margin-top: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .usage-kpi-sub {
   margin-top: 4px;
   font-size: 10.5px;
@@ -3019,8 +3029,23 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 .usage-row-sub {
   margin-top: 3px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 10.5px;
   color: var(--fg-3);
+}
+.usage-row-cost {
+  color: var(--accent);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.usage-footnote {
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  padding-top: 2px;
 }
 .usage-empty {
   padding: 28px 12px;

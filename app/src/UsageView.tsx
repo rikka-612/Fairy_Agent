@@ -51,6 +51,75 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
+/** Official API list prices in USD per 1M tokens: [inputPer1M, outputPer1M]. */
+function pricePerMillion(provider: string, model: string): [number, number] | null {
+  const m = model.toLowerCase();
+  const p = provider.toLowerCase();
+  // DeepSeek
+  if (m.includes("deepseek")) {
+    if (m.includes("reasoner") || m.includes("r1") || m.includes("pro")) return [0.55, 2.19];
+    return [0.28, 0.42];
+  }
+  // Google Gemini / Gemma
+  if (p === "google" || m.includes("gemini") || m.includes("gemma")) {
+    if (m.includes("gemma") || m.includes("lite")) return [0.1, 0.4];
+    if (m.includes("carbon")) return [2.5, 15.0];
+    if (m.includes("pro") || m.includes("neon")) return [1.25, 10.0];
+    if (m.includes("flash") || m.includes("hydrogen")) return [0.3, 2.5];
+    return [1.25, 10.0];
+  }
+  // OpenAI
+  if (p === "openai" || m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) {
+    if (m.includes("mini") || m.includes("nano") || m.includes("luna")) return [0.25, 2.0];
+    if (m.includes("gpt-4o")) return [2.5, 10.0];
+    return [2.0, 10.0];
+  }
+  // Anthropic
+  if (m.includes("claude")) {
+    if (m.includes("opus") || m.includes("fable")) return [15.0, 75.0];
+    if (m.includes("haiku")) return [0.8, 4.0];
+    return [3.0, 15.0];
+  }
+  // Qwen / DashScope
+  if (p === "dashscope" || m.includes("qwen")) {
+    if (m.includes("max")) return [1.6, 6.4];
+    if (m.includes("flash") || m.includes("turbo")) return [0.05, 0.2];
+    return [0.4, 1.2];
+  }
+  // Zhipu / GLM
+  if (p === "zhipu" || m.includes("glm")) {
+    if (m.includes("flash")) return [0.02, 0.02];
+    return [0.7, 2.0];
+  }
+  // Moonshot / Kimi
+  if (p === "moonshot" || m.includes("kimi") || m.includes("moonshot")) {
+    return [0.6, 2.5];
+  }
+  // xAI / Grok
+  if (p === "xai" || m.includes("grok")) {
+    if (m.includes("mini")) return [0.3, 0.5];
+    return [3.0, 15.0];
+  }
+  return null;
+}
+
+const USD_TO_CNY = 7.25;
+
+function estimateModelUsd(m: ModelUsage): number | null {
+  const rate = pricePerMillion(m.provider, m.model);
+  if (!rate) return null;
+  // Thinking tokens (total - prompt - completion) are billed at output rate.
+  const billableOut = Math.max(m.completionTokens, m.totalTokens - m.promptTokens);
+  return (m.promptTokens * rate[0] + billableOut * rate[1]) / 1_000_000;
+}
+
+function fmtCost(usd: number): string {
+  const cny = usd * USD_TO_CNY;
+  const usdStr = usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+  const cnyStr = cny < 0.01 ? `¥${cny.toFixed(4)}` : `¥${cny.toFixed(2)}`;
+  return `≈ ${cnyStr} (${usdStr})`;
+}
+
 export function UsageView() {
   const [data, setData] = useState<UsageSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -91,18 +160,23 @@ export function UsageView() {
   const maxDaily = Math.max(1, ...summary.daily.map((d) => d.totalTokens));
   const maxModel = Math.max(1, ...summary.byModel.map((m) => m.totalTokens));
   const maxSlot = Math.max(1, ...summary.bySlot.map((s) => s.totalTokens));
+  const allUsd = summary.byModel.reduce((acc, m) => acc + (estimateModelUsd(m) ?? 0), 0);
+  const avgUsdPerToken = summary.all.totalTokens > 0 ? allUsd / summary.all.totalTokens : 0;
 
   return (
     <div className="usage-view">
       <div className="usage-cards">
         {[
-          { label: "今日", bucket: summary.today },
-          { label: "近 7 天", bucket: summary.week },
-          { label: "累计", bucket: summary.all },
-        ].map(({ label, bucket }) => (
+          { label: "今日", bucket: summary.today, usd: summary.today.totalTokens * avgUsdPerToken },
+          { label: "近 7 天", bucket: summary.week, usd: summary.week.totalTokens * avgUsdPerToken },
+          { label: "累计", bucket: summary.all, usd: allUsd },
+        ].map(({ label, bucket, usd }) => (
           <div className="usage-kpi" key={label}>
             <div className="usage-kpi-label">{label}</div>
             <div className="usage-kpi-val">{fmtTokens(bucket.totalTokens)}</div>
+            {bucket.totalTokens > 0 && (
+              <div className="usage-kpi-cost">{fmtCost(usd)}</div>
+            )}
             <div className="usage-kpi-sub">
               {bucket.calls} 次 · 入 {fmtTokens(bucket.promptTokens)} / 出 {fmtTokens(bucket.completionTokens)}
             </div>
@@ -168,7 +242,11 @@ export function UsageView() {
                       />
                     </div>
                     <div className="usage-row-sub">
-                      输入 {fmtTokens(m.promptTokens)} · 输出 {fmtTokens(m.completionTokens)}
+                      <span>输入 {fmtTokens(m.promptTokens)} · 输出 {fmtTokens(m.completionTokens)}</span>
+                      {(() => {
+                        const cost = estimateModelUsd(m);
+                        return cost !== null ? <span className="usage-row-cost">{fmtCost(cost)}</span> : null;
+                      })()}
                     </div>
                   </li>
                 ))}
@@ -204,6 +282,7 @@ export function UsageView() {
               </ul>
             </section>
           )}
+          <div className="usage-footnote">按各供应商官网标准价估算（未计缓存命中折扣）</div>
         </>
       )}
     </div>
