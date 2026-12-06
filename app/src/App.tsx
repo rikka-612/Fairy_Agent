@@ -906,7 +906,7 @@ function TrackerPill() {
         aria-controls={open ? "tracker-popover" : undefined}
         onClick={() => { setOpen(!open); setError(""); }}
       >
-        盯盘 · {activeCount}
+        watching · {activeCount}
       </button>
       {open && (
         <div id="tracker-popover" className="tracker-popover" role="region" aria-label="持续跟踪器">
