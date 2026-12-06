@@ -24,7 +24,7 @@ const SUMMARIZE_AT: usize = 50;
 /// ...folding this many of the oldest into it.
 const SUMMARIZE_CHUNK: usize = 25;
 /// Tool rounds per turn before Fairy must answer.
-const MAX_ROUNDS: usize = 6;
+const MAX_ROUNDS: usize = 10;
 
 const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边上那只蓝色的大眼睛）。这里是你和用户的主对话。\
 像熟人聊天一样说话：简短、自然、口语化，一般一两句话；不用标题和列表，除非内容本身需要。默认用中文。\n\
@@ -377,6 +377,55 @@ pub fn claims_done(text: &str) -> bool {
 /// The reply says a task was handed more, or something will be arranged.
 pub fn claims_promise(text: &str) -> bool {
     PROMISE_WORDS.iter().any(|w| text.contains(w))
+}
+
+/// Semantic check (via fast model) for whether an assistant reply claims it performed,
+/// dispatched, scheduled, or will immediately re-run an action when NO mutating tool was called.
+/// Falls back to keyword heuristics only if the fast model call fails or times out.
+async fn semantic_unfulfilled_action(
+    llm: &Llm,
+    cfg: &Config,
+    is_event: bool,
+    context_msg: &str,
+    reply: &str,
+) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed, "[静默]" | "【静默】")
+        || trimmed.contains("[静默]")
+        || trimmed.contains("【静默】")
+    {
+        return false;
+    }
+    let fallback = if is_event { claims_promise(trimmed) } else { claims_done(trimmed) };
+    let mode_rule = if is_event {
+        "当前是后台任务汇报回合：单纯转述任务已经做完的结果不算违规；只有当助手声称自己【刚刚又派了新任务 / 重新提交 / 马上让助手再跑 / 已安排新提醒或跟进】却实际没调工具时，才判为 true。"
+    } else {
+        "当前是用户对话回合：只要助手声称【已经记下/安排/设置/修改/删除/派出/发送/取消/重新执行】了某项操作，或承诺【马上/现在就重新派/替你执行】某项系统操作，但实际没有调用任何工具，就判为 true。单纯回答知识问题、反问征求确认（如“要我帮你…吗？”）或如实说明做不到，判为 false。"
+    };
+    let ctx_short: String = context_msg.chars().take(300).collect();
+    let rep_short: String = trimmed.chars().take(500).collect();
+    let prompt = vec![
+        json!({
+            "role": "system",
+            "content": format!(
+                "你是一个严格的动作一致性检查器。本轮助手【没有调用任何执行/修改类工具】。\n{mode_rule}\n只输出 JSON：{{\"unfulfilled\": true或false}}"
+            )
+        }),
+        json!({
+            "role": "user",
+            "content": format!("输入上下文：{ctx_short}\n\n助手回复：{rep_short}")
+        }),
+    ];
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        llm.complete_json(cfg, &cfg.model, prompt),
+    )
+    .await;
+    match res {
+        Ok(Some(v)) => v["unfulfilled"].as_bool().unwrap_or(fallback),
+        _ => fallback,
+    }
 }
 
 /// Tools that read mail: their results are mail content.
@@ -1711,27 +1760,35 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
             // ask once for the call, or an honest answer. (Not in turns holding mail,
             // where nothing may be done anyway. In notices about a task's work only
             // promises count: "done" words there usually repeat the task's report.)
-            Outcome::Answer(a)
-                if !changed
+            // A reply claiming an action was done or will be dispatched when no mutating tool
+            // ran in this turn: verify semantically with the fast model and ask once for the
+            // actual tool call or an honest reply.
+            Outcome::Answer(a) => {
+                let can_check = !changed
                     && !scout_followup
                     && !checked_claim
                     && taint.is_none()
                     && rounds < MAX_ROUNDS
-                    && match &input {
-                        Input::User(_) | Input::UserReply { .. } => claims_done(&a),
-                        Input::Event { .. } => claims_promise(&a),
-                        Input::Mail { .. } | Input::ActionApprove { .. } => false,
-                    } =>
-            {
-                checked_claim = true;
-                log!("fairy: reply claims an action with no tool called; asking again");
-                extra.push(json!({"role": "assistant", "content": a}));
-                extra.push(json!({"role": "user", "content": "【系统检查，用户看不到】你刚才的回复说已经做了、让任务去做了，或者会再安排某件事，但这一轮没有调用任何工具，所以其实什么都没做。\
-如果要做，现在就调用对应的工具（tell_task、start_task、schedule_add 等）；如果做不了或不需要做，就重新回复用户，不要这么说。只输出给用户的新回复。"}));
-                rounds += 1;
-                continue;
+                    && matches!(input, Input::User(_) | Input::UserReply { .. } | Input::Event { .. });
+                if can_check {
+                    let is_event = matches!(input, Input::Event { .. });
+                    let ctx_msg = match &input {
+                        Input::User(t) | Input::UserReply { text: t, .. } => t.as_str(),
+                        Input::Event { text, .. } => text.as_str(),
+                        _ => "",
+                    };
+                    if semantic_unfulfilled_action(&st.fairy.llm, &st.cfg, is_event, ctx_msg, &a).await {
+                        checked_claim = true;
+                        log!("fairy: semantic check caught unfulfilled action claim with no tool called; asking again");
+                        extra.push(json!({"role": "assistant", "content": a}));
+                        extra.push(json!({"role": "user", "content": "【系统检查，用户看不到】你刚才的回复声称已经执行、派发、安排了某项操作，或承诺马上重派/执行，但这一轮没有调用任何工具，所以实际上什么都没发生。\
+如果要做，现在就调用对应的工具（start_task、tell_task、schedule_add、tracker_add、workflow_run 等）；如果做不了或只是想先征求确认，就如实重新回复用户。只输出给用户的新回复。"}));
+                        rounds += 1;
+                        continue;
+                    }
+                }
+                break a;
             }
-            Outcome::Answer(a) => break a,
             Outcome::Failed => {
                 if input.is_user() {
                     if st.fairy.llm.take_auth_failed() {

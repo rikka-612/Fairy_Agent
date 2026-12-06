@@ -95,7 +95,7 @@ impl Default for Config {
             deep_model: "deepseek-flash".into(),
             effort: "low".into(),
             deep_effort: "high".into(),
-            main_effort: "medium".into(),
+            main_effort: "high".into(),
             computer_effort: "medium".into(),
             use_proxy: false,
             providers: BTreeMap::new(),
