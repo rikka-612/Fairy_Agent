@@ -149,6 +149,12 @@ pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
     }
 }
 
+static USAGE_DB: std::sync::OnceLock<Arc<crate::db::Db>> = std::sync::OnceLock::new();
+
+pub fn init_usage_db(db: Arc<crate::db::Db>) {
+    let _ = USAGE_DB.set(db);
+}
+
 #[derive(Clone)]
 pub struct Llm {
     http_direct: reqwest::Client,
@@ -157,8 +163,6 @@ pub struct Llm {
     generation: Arc<AtomicU64>,
     /// Set when the last `stream()` failed due to missing/invalid/expired API key (401/402/403).
     last_auth_failed: Arc<std::sync::atomic::AtomicBool>,
-    /// Shared SQLite database for recording per-request token usage.
-    usage_db: std::sync::OnceLock<Arc<crate::db::Db>>,
 }
 
 impl Llm {
@@ -175,15 +179,10 @@ impl Llm {
             http_proxy: builder().build().expect("proxy http client"),
             generation: Arc::new(AtomicU64::new(0)),
             last_auth_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            usage_db: std::sync::OnceLock::new(),
         }
     }
 
-    pub fn attach_db(&self, db: Arc<crate::db::Db>) {
-        let _ = self.usage_db.set(db);
-    }
-
-    fn record_usage(&self, cfg: &Config, provider: &str, model: &str, usage: &Value) {
+    fn record_usage(&self, cfg: &Config, provider: &str, model: &str, usage: &Value, is_bg_fast: bool) {
         if usage.is_null() {
             return;
         }
@@ -197,11 +196,11 @@ impl Llm {
         if total == 0 {
             return;
         }
-        let Some(db) = self.usage_db.get() else { return };
-        let slot = if model == cfg.deep_model() {
+        let Some(db) = USAGE_DB.get() else { return };
+        let slot = if is_bg_fast {
+            "fast"
+        } else if model == cfg.deep_model() {
             "deep"
-        } else if model == cfg.agent_model {
-            "agent"
         } else {
             "fast"
         };
@@ -272,7 +271,7 @@ impl Llm {
         .await
         .ok()
         .flatten()?;
-        self.record_usage(cfg, &route.provider, model, &v["usage"]);
+        self.record_usage(cfg, &route.provider, model, &v["usage"], true);
         Self::json_completion(&v)
     }
 
@@ -283,7 +282,7 @@ impl Llm {
         let response = self.http(&route).post(url).bearer_auth(&route.api_key)
             .json(&Self::json_body(&route.base_url, model, messages)).send().await.ok()?;
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
-        self.record_usage(cfg, &route.provider, model, &value["usage"]);
+        self.record_usage(cfg, &route.provider, model, &value["usage"], true);
         Self::json_completion(&value)
     }
 
@@ -446,7 +445,7 @@ impl Llm {
             }
         }
         if let Some(usage) = &last_usage {
-            self.record_usage(cfg, &route.provider, model, usage);
+            self.record_usage(cfg, &route.provider, model, usage, false);
         }
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
         calls.retain(|c| !c.name.is_empty());

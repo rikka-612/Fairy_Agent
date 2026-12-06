@@ -2170,8 +2170,8 @@ pub fn run() {
             let wechat = wechat::Wechat::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
+            llm::init_usage_db(db.clone());
             let llm = Llm::new(&cfg);
-            llm.attach_db(db.clone());
             app.manage(App {
                 schedule,
                 trackers,
