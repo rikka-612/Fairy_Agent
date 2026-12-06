@@ -1890,7 +1890,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .welcome-close:focus-visible { opacity: 0.9; }
 .welcome-close:hover { color: var(--fg); transform: scale(1.06); }
 .welcome-eye {
-  margin-bottom: 36px;
+  margin-bottom: 24px;
   filter: drop-shadow(0 0 24px rgba(72, 118, 255, 0.5)) drop-shadow(0 14px 28px rgba(48, 69, 220, 0.35));
   cursor: grab;
 }
@@ -1905,21 +1905,23 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 .welcome-eye:active { cursor: grabbing; }
 .welcome-type {
-  min-height: 34px;
-  margin: 0 0 38px;
-  padding: 0;
+  min-height: 50px;
+  max-width: 660px;
+  margin: 0 0 24px;
+  padding: 0 8px;
   background: transparent;
   box-shadow: none;
-  font-size: 21px;
+  font-size: 18.5px;
   font-weight: 650;
-  letter-spacing: 0.35px;
+  line-height: 1.4;
+  letter-spacing: 0.25px;
   color: #1b36a8;
   text-shadow:
-    0 0 12px rgba(76, 130, 255, 0.6),
-    0 0 26px rgba(64, 110, 255, 0.35),
-    0 0 2px rgba(255, 255, 255, 0.45);
+    0 0 12px rgba(76, 130, 255, 0.55),
+    0 0 26px rgba(64, 110, 255, 0.3),
+    0 0 2px rgba(255, 255, 255, 0.5);
   text-align: center;
-  white-space: nowrap;
+  text-wrap: balance;
   opacity: 0;
   transition: opacity 0.25s ease;
 }
@@ -1927,7 +1929,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .welcome-caret {
   display: inline-block;
   width: 2px;
-  height: 20px;
+  height: 18px;
   margin-left: 3px;
   vertical-align: -3px;
   background: #3b6cff;
@@ -1938,26 +1940,37 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   0%, 49% { opacity: 1; }
   50%, 100% { opacity: 0; }
 }
-.welcome-pills {
+.welcome-rows {
   width: 100%;
-  max-width: 380px;
+  max-width: 660px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
+}
+.welcome-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  animation: welcome-pill-in 0.38s var(--spring) both;
+}
+.welcome-row-search .welcome-pill {
+  max-width: 420px;
+  margin: 2px auto 0;
 }
 .welcome-pill {
-  width: 100%;
-  height: 46px;
-  padding: 0 8px 0 18px;
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  padding: 0 8px 0 16px;
   box-sizing: border-box;
   border-radius: 999px;
   background: var(--material-strong);
-  box-shadow: var(--edge), 0 10px 26px -8px rgba(15, 20, 60, 0.24), 0 2px 6px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--edge), 0 10px 26px -8px rgba(15, 20, 60, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
   display: flex;
   align-items: center;
-  gap: 8px;
-  animation: welcome-pill-in 0.36s var(--spring) both;
+  gap: 6px;
   transition: box-shadow 0.18s ease, opacity 0.2s ease;
 }
 .welcome-pill:focus-within {
@@ -1967,10 +1980,10 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   box-shadow: inset 0 0 0 1.2px var(--err), 0 10px 24px -8px rgba(215, 0, 21, 0.26);
 }
 .welcome-pill.ok {
-  opacity: 0.72;
+  box-shadow: inset 0 0 0 1.1px rgba(45, 164, 78, 0.38), 0 10px 24px -8px rgba(15, 20, 60, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
 }
 @keyframes welcome-pill-in {
-  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+  from { opacity: 0; transform: translateY(12px) scale(0.96); }
   to { opacity: 1; transform: none; }
 }
 .welcome-pill input {
@@ -1981,13 +1994,135 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   outline: none;
   background: transparent;
   color: var(--fg);
-  font: 13.5px ui-monospace, "SF Mono", Consolas, monospace;
+  font: 13px ui-monospace, "SF Mono", Consolas, monospace;
   user-select: text;
 }
 .welcome-pill input::placeholder {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   color: var(--fg-3);
 }
+.welcome-select-wrap {
+  position: relative;
+  flex: none;
+}
+.welcome-select-wrap.open { z-index: 25; }
+.welcome-select-model { width: 196px; }
+.welcome-select-effort { width: 102px; }
+.welcome-select {
+  width: 100%;
+  height: 42px;
+  padding: 0 11px 0 14px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 999px;
+  background: var(--material-strong);
+  box-shadow: var(--edge), 0 10px 24px -8px rgba(15, 20, 60, 0.2), 0 2px 6px rgba(0, 0, 0, 0.07);
+  color: var(--fg-3);
+  font: 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  transition: box-shadow 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+.welcome-select.has-val {
+  color: var(--fg);
+  font-weight: 500;
+}
+.welcome-select:hover:not(:disabled),
+.welcome-select[aria-expanded="true"] {
+  box-shadow: inset 0 0 0 1.2px var(--accent), 0 10px 24px -8px rgba(58, 86, 240, 0.24), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.welcome-select.disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.welcome-select-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.welcome-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 100%;
+  max-width: 280px;
+  max-height: 200px;
+  overflow: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border-radius: 14px;
+  background: var(--material-strong);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow);
+  z-index: 30;
+  animation: welcome-pill-in 0.16s var(--spring) both;
+}
+.welcome-select-effort .welcome-dropdown {
+  left: auto;
+  right: 0;
+  min-width: 112px;
+}
+.welcome-dropdown li button {
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--fg);
+  font: 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.welcome-dropdown li button:hover {
+  background: var(--fill);
+}
+.welcome-dropdown li button.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: rgba(58, 86, 240, 0.08);
+}
+.welcome-dropdown-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.welcome-actions {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  animation: welcome-pill-in 0.3s var(--spring) both;
+}
+.welcome-start {
+  height: 38px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: 600 13.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  letter-spacing: 0.2px;
+  box-shadow: 0 10px 24px -8px rgba(58, 86, 240, 0.55), 0 2px 6px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  transition: transform 0.14s ease, filter 0.15s ease, opacity 0.15s ease;
+}
+.welcome-start:hover:not(:disabled) { filter: brightness(1.06); transform: translateY(-1px); }
+.welcome-start:active:not(:disabled) { transform: scale(0.97); }
+.welcome-start:disabled { opacity: 0.55; cursor: default; }
 .welcome-enter {
   width: 30px;
   height: 30px;

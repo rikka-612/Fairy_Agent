@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import "./App.css";
@@ -7,7 +7,79 @@ import "./App.css";
 export type KeyCheck = { ok: boolean; hasSearch: boolean; error: string | null; warning: string | null; hotkey: string };
 type SearchKeyCheck = { ok: boolean; error: string | null };
 
-const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
+type WelcomeKeyProbe = {
+  ok: boolean;
+  error: string | null;
+  warning: string | null;
+  provider: string;
+  baseUrl: string;
+  useProxy: boolean;
+  hasSearch: boolean;
+  models: string[];
+  defaultModel: string;
+  efforts: string[];
+  defaultEffort: string;
+};
+
+type SlotId = "deep" | "agent" | "fast";
+
+type SlotState = {
+  key: string;
+  probedKey: string;
+  status: "idle" | "checking" | "ok" | "bad";
+  provider: string;
+  baseUrl: string;
+  useProxy: boolean;
+  hasSearch: boolean;
+  models: string[];
+  model: string;
+  efforts: string[];
+  effort: string;
+};
+
+const INTRO_LINE = "Hi, I'm Fairy, your AI assistant";
+const SEARCH_HINT = "This is a search API, so I recommend to use DeepSeek";
+
+const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
+  {
+    id: "deep",
+    placeholder: "Main chat API key",
+    hint: "This is for main chat with Fairy, I recommend to use high intelligence model",
+  },
+  {
+    id: "agent",
+    placeholder: "Agent work API key",
+    hint: "This is for agent work, so I recommend a more cost-effective model",
+  },
+  {
+    id: "fast",
+    placeholder: "Background & quick API key",
+    hint: "This is for background tasks & quick replies, so I recommend a fast, lightweight model",
+  },
+];
+
+const EFFORT_LABELS: Record<string, string> = {
+  none: "Off",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+};
+
+function emptySlot(): SlotState {
+  return {
+    key: "",
+    probedKey: "",
+    status: "idle",
+    provider: "",
+    baseUrl: "",
+    useProxy: false,
+    hasSearch: false,
+    models: [],
+    model: "",
+    efforts: [],
+    effort: "",
+  };
+}
 
 /** Check a key; network failures come back as an error message too. */
 export async function checkKey(key: string, msgId: string | null = null, slot: string | null = null): Promise<KeyCheck> {
@@ -42,125 +114,321 @@ function CheckIcon() {
   );
 }
 
+function ChevronIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden>
+      <path d="M4.5 6.2 8 9.8l3.5-3.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function WelcomeSelect({
+  value,
+  options,
+  placeholder,
+  disabled,
+  open,
+  onToggle,
+  onSelect,
+  formatLabel,
+  className,
+}: {
+  value: string;
+  options: string[];
+  placeholder: string;
+  disabled: boolean;
+  open: boolean;
+  onToggle: () => void;
+  onSelect: (value: string) => void;
+  formatLabel?: (v: string) => string;
+  className?: string;
+}) {
+  const display = value ? (formatLabel ? formatLabel(value) : value) : placeholder;
+  return (
+    <div className={`welcome-select-wrap${className ? ` ${className}` : ""}${open ? " open" : ""}`}>
+      <button
+        type="button"
+        className={`welcome-select${disabled ? " disabled" : ""}${value ? " has-val" : ""}`}
+        disabled={disabled}
+        aria-expanded={open}
+        title={value || placeholder}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!disabled) onToggle();
+        }}
+      >
+        <span className="welcome-select-label">{display}</span>
+        <ChevronIcon />
+      </button>
+      {open && !disabled && options.length > 0 && (
+        <ul className="welcome-dropdown" role="listbox" onClick={(e) => e.stopPropagation()}>
+          {options.map((opt) => {
+            const active = opt === value;
+            return (
+              <li key={opt} role="option" aria-selected={active}>
+                <button
+                  type="button"
+                  className={active ? "active" : ""}
+                  onClick={() => onSelect(opt)}
+                >
+                  <span className="welcome-dropdown-text">{formatLabel ? formatLabel(opt) : opt}</span>
+                  {active && <CheckIcon />}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 /**
- * First run: frameless floating Fairy eye with glitch entrance, typewriter intro,
- * and minimal pill input(s) for API key (and optional search API key when needed).
+ * First run: frameless floating Fairy eye with glitch entrance, staggered 3-slot API key
+ * capsules (Main Chat, Agent Work, Background & Quick) with auto-detected Model & Effort
+ * dropdowns, plus a conditional 4th DeepSeek search key capsule when no DeepSeek key is used.
  */
 export default function Welcome() {
   const [typed, setTyped] = useState("");
+  const [targetLine, setTargetLine] = useState(INTRO_LINE);
   const [showType, setShowType] = useState(false);
-  const [showPill, setShowPill] = useState(false);
-  const [key, setKey] = useState("");
+  const [visibleRows, setVisibleRows] = useState(0);
+  const [slots, setSlots] = useState<Record<SlotId, SlotState>>({
+    deep: emptySlot(),
+    agent: emptySlot(),
+    fast: emptySlot(),
+  });
   const [searchKey, setSearchKey] = useState("");
-  const [phase, setPhase] = useState<"intro" | "key" | "checking" | "search" | "checkingSearch" | "leaving">("intro");
+  const [searchStatus, setSearchStatus] = useState<"idle" | "checking" | "ok" | "bad">("idle");
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [glitch, setGlitch] = useState<FairyGlitch>("in");
-  const keyInputRef = useRef<HTMLInputElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const errTimer = useRef<number | null>(null);
 
-  // 1. Slow glitch-in the big eye -> 2. Slow typewriter intro -> 3. Reveal API key pill.
-  useEffect(() => {
-    let typeTimer: number | null = null;
-    const afterGlitch = window.setTimeout(() => {
-      setGlitch(null);
-      setShowType(true);
-      let idx = 0;
-      typeTimer = window.setInterval(() => {
-        idx += 1;
-        setTyped(INTRO_LINE.slice(0, idx));
-        if (idx >= INTRO_LINE.length) {
-          if (typeTimer !== null) window.clearInterval(typeTimer);
-          window.setTimeout(() => {
-            setShowPill(true);
-            setPhase("key");
-            window.setTimeout(() => keyInputRef.current?.focus(), 60);
-          }, 380);
+  const typeTimerRef = useRef<number | null>(null);
+  const activeLineRef = useRef<string>("");
+  const errTimerRef = useRef<number | null>(null);
+  const searchPromptedRef = useRef(false);
+  const inputRefs = useRef<Partial<Record<SlotId, HTMLInputElement | null>>>({});
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const startTypewriter = useCallback((line: string, charMs: number, onDone?: () => void) => {
+    if (typeTimerRef.current !== null) {
+      window.clearInterval(typeTimerRef.current);
+      typeTimerRef.current = null;
+    }
+    activeLineRef.current = line;
+    setTargetLine(line);
+    setTyped("");
+    setShowType(true);
+    let idx = 0;
+    typeTimerRef.current = window.setInterval(() => {
+      idx += 1;
+      setTyped(line.slice(0, idx));
+      if (idx >= line.length) {
+        if (typeTimerRef.current !== null) {
+          window.clearInterval(typeTimerRef.current);
+          typeTimerRef.current = null;
         }
-      }, 72);
-    }, 1050);
-    return () => {
-      window.clearTimeout(afterGlitch);
-      if (typeTimer !== null) window.clearInterval(typeTimer);
-      if (errTimer.current !== null) window.clearTimeout(errTimer.current);
-    };
+        onDone?.();
+      }
+    }, charMs);
   }, []);
 
-  const flashInvalid = (targetRef: React.RefObject<HTMLInputElement | null>) => {
-    setError("Invalid API key");
-    setGlitch("loop");
-    if (errTimer.current !== null) window.clearTimeout(errTimer.current);
-    errTimer.current = window.setTimeout(() => {
+  const switchHint = useCallback((line: string) => {
+    if (!showType || activeLineRef.current === line) return;
+    startTypewriter(line, 24);
+  }, [showType, startTypewriter]);
+
+  // 1. Fairy eye glitches in (~950ms) -> 2. Pause 0.5s -> 3. Typewriter intro -> 4. Staggered 3 capsules.
+  useEffect(() => {
+    const timers: number[] = [];
+    const afterGlitch = window.setTimeout(() => {
       setGlitch(null);
-      errTimer.current = null;
-      targetRef.current?.focus();
-      targetRef.current?.select();
-    }, 3000);
-  };
+      const afterPause = window.setTimeout(() => {
+        startTypewriter(INTRO_LINE, 56, () => {
+          timers.push(window.setTimeout(() => setVisibleRows(1), 240));
+          timers.push(window.setTimeout(() => setVisibleRows(2), 480));
+          timers.push(window.setTimeout(() => setVisibleRows(3), 720));
+        });
+      }, 500);
+      timers.push(afterPause);
+    }, 950);
+    timers.push(afterGlitch);
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+      if (typeTimerRef.current !== null) window.clearInterval(typeTimerRef.current);
+      if (errTimerRef.current !== null) window.clearTimeout(errTimerRef.current);
+    };
+  }, [startTypewriter]);
 
-  const finishWithGlitchOut = () => {
-    setError(null);
-    setPhase("leaving");
-    setGlitch("out");
-    window.setTimeout(() => {
-      invoke("setup_finish").catch(() => {});
-    }, 300);
-  };
+  // Close open dropdown on outside click or Escape.
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = () => setOpenMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    document.addEventListener("click", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
 
-  const submitPrimary = async () => {
-    if (phase !== "key" || !key.trim()) return;
-    if (errTimer.current !== null) {
-      window.clearTimeout(errTimer.current);
-      errTimer.current = null;
+  const allThreeDone = slots.deep.status === "ok" && slots.agent.status === "ok" && slots.fast.status === "ok";
+  const hasDeepSeek = slots.deep.hasSearch || slots.agent.hasSearch || slots.fast.hasSearch;
+  const needSearch = allThreeDone && !hasDeepSeek;
+
+  useEffect(() => {
+    if (needSearch && !searchPromptedRef.current) {
+      searchPromptedRef.current = true;
+      startTypewriter(SEARCH_HINT, 24);
+      window.setTimeout(() => searchInputRef.current?.focus(), 140);
+    } else if (!needSearch) {
+      searchPromptedRef.current = false;
     }
+  }, [needSearch, startTypewriter]);
+
+  const flashError = (msg: string) => {
+    setError(msg);
+    setGlitch("loop");
+    if (errTimerRef.current !== null) window.clearTimeout(errTimerRef.current);
+    errTimerRef.current = window.setTimeout(() => {
+      setGlitch(null);
+      errTimerRef.current = null;
+    }, 2400);
+  };
+
+  const probeSlot = async (slotId: SlotId, rawKey?: string) => {
+    const key = (rawKey ?? slots[slotId].key).trim();
+    if (!key) return;
+    if (slots[slotId].status === "checking") return;
+    if (slots[slotId].status === "ok" && slots[slotId].probedKey === key) return;
+
     setError(null);
     setGlitch(null);
-    setPhase("checking");
-    const r = await checkKey(key);
+    setSlots((prev) => ({
+      ...prev,
+      [slotId]: { ...prev[slotId], status: "checking" },
+    }));
+
+    const r = await invoke<WelcomeKeyProbe>("probe_welcome_key", { key, slot: slotId }).catch((e) => ({
+      ok: false,
+      error: String(e),
+      warning: null,
+      provider: "",
+      baseUrl: "",
+      useProxy: false,
+      hasSearch: false,
+      models: [],
+      defaultModel: "",
+      efforts: [],
+      defaultEffort: "",
+    }));
+
     if (!r.ok) {
-      setPhase("key");
-      flashInvalid(keyInputRef);
+      setSlots((prev) => ({
+        ...prev,
+        [slotId]: { ...prev[slotId], status: "bad", probedKey: "", models: [], model: "", efforts: [], effort: "", hasSearch: false },
+      }));
+      flashError(r.error || "Invalid API key");
       return;
     }
-    if (r.hasSearch) {
-      finishWithGlitchOut();
-      return;
-    }
-    setPhase("search");
-    window.setTimeout(() => searchInputRef.current?.focus(), 60);
+
+    setSlots((prev) => ({
+      ...prev,
+      [slotId]: {
+        ...prev[slotId],
+        probedKey: key,
+        status: "ok",
+        provider: r.provider,
+        baseUrl: r.baseUrl,
+        useProxy: r.useProxy,
+        hasSearch: r.hasSearch,
+        models: r.models,
+        model: r.defaultModel,
+        efforts: r.efforts,
+        effort: r.defaultEffort,
+      },
+    }));
   };
 
   const submitSearch = async () => {
-    if (phase !== "search") return;
-    if (!searchKey.trim()) {
-      finishWithGlitchOut();
-      return;
-    }
-    if (errTimer.current !== null) {
-      window.clearTimeout(errTimer.current);
-      errTimer.current = null;
-    }
+    const key = searchKey.trim();
+    if (!key || searchStatus === "checking") return;
     setError(null);
     setGlitch(null);
-    setPhase("checkingSearch");
-    const r = await invoke<SearchKeyCheck>("setup_search_key", { key: searchKey }).catch((e) => ({
+    setSearchStatus("checking");
+    const r = await invoke<SearchKeyCheck>("setup_search_key", { key }).catch((e) => ({
       ok: false,
       error: String(e),
     }));
     if (!r.ok) {
-      setPhase("search");
-      flashInvalid(searchInputRef);
+      setSearchStatus("bad");
+      flashError(r.error || "Invalid DeepSeek API key");
       return;
     }
-    finishWithGlitchOut();
+    setSearchStatus("ok");
   };
 
-  const eyeState: FairyState =
-    phase === "checking" || phase === "checkingSearch" ? "thinking" : error ? "alert" : "idle";
-  const primaryDone = phase === "search" || phase === "checkingSearch" || phase === "leaving";
+  const finishSetup = async (skipSearch = false) => {
+    if (saving || !allThreeDone) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await invoke("save_welcome_config", {
+        input: {
+          deep: {
+            apiKey: slots.deep.key,
+            provider: slots.deep.provider,
+            baseUrl: slots.deep.baseUrl,
+            useProxy: slots.deep.useProxy,
+            model: slots.deep.model,
+            effort: slots.deep.effort,
+          },
+          agent: {
+            apiKey: slots.agent.key,
+            provider: slots.agent.provider,
+            baseUrl: slots.agent.baseUrl,
+            useProxy: slots.agent.useProxy,
+            model: slots.agent.model,
+            effort: slots.agent.effort,
+          },
+          fast: {
+            apiKey: slots.fast.key,
+            provider: slots.fast.provider,
+            baseUrl: slots.fast.baseUrl,
+            useProxy: slots.fast.useProxy,
+            model: slots.fast.model,
+            effort: slots.fast.effort,
+          },
+          searchKey: !skipSearch && searchStatus === "ok" ? searchKey.trim() : null,
+        },
+      });
+      setLeaving(true);
+      setGlitch("out");
+      window.setTimeout(() => {
+        invoke("setup_finish").catch(() => {});
+      }, 300);
+    } catch (e) {
+      setSaving(false);
+      flashError(String(e));
+    }
+  };
+
+  const anyChecking =
+    slots.deep.status === "checking" ||
+    slots.agent.status === "checking" ||
+    slots.fast.status === "checking" ||
+    searchStatus === "checking" ||
+    saving;
+  const eyeState: FairyState = anyChecking ? "thinking" : error ? "alert" : "idle";
 
   return (
-    <div className={`welcome${phase === "leaving" ? " leaving" : ""}`} data-tauri-drag-region>
+    <div className={`welcome${leaving ? " leaving" : ""}`} data-tauri-drag-region>
       <button className="welcome-close" title="退出" aria-label="退出" onClick={() => invoke("welcome_close")}>
         <svg viewBox="0 0 16 16" width="10" height="10">
           <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
@@ -168,50 +436,108 @@ export default function Welcome() {
       </button>
 
       <div className="welcome-eye" data-tauri-drag-region>
-        <FairyEye size={136} state={eyeState} glitch={glitch} />
+        <FairyEye size={124} state={eyeState} glitch={glitch} />
       </div>
 
       <p className={`welcome-type${showType ? " shown" : ""}`} data-tauri-drag-region>
         {typed}
-        {showType && typed.length < INTRO_LINE.length && <span className="welcome-caret" />}
+        {showType && typed.length < targetLine.length && <span className="welcome-caret" />}
       </p>
 
-      {showPill && (
-        <div className="welcome-pills">
-          <form
-            className={`welcome-pill${error && !primaryDone ? " bad" : ""}${primaryDone ? " ok" : ""}`}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitPrimary();
-            }}
-          >
-            <input
-              ref={keyInputRef}
-              type="password"
-              placeholder="Enter an API key"
-              value={key}
-              disabled={phase !== "key"}
-              onChange={(e) => {
-                setKey(e.target.value);
-                if (error) setError(null);
-              }}
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <button
-              type="submit"
-              className={`welcome-enter${primaryDone ? " done" : key.trim() ? " ready" : ""}`}
-              disabled={phase !== "key" || !key.trim()}
-              aria-label="Submit API key"
-            >
-              {phase === "checking" ? <span className="welcome-spinner" /> : primaryDone ? <CheckIcon /> : <EnterIcon />}
-            </button>
-          </form>
+      {visibleRows > 0 && (
+        <div className="welcome-rows">
+          {SLOTS.map((meta, idx) => {
+            if (idx >= visibleRows) return null;
+            const s = slots[meta.id];
+            const ok = s.status === "ok";
+            const checking = s.status === "checking";
+            const bad = s.status === "bad";
+            const modelMenuKey = `${meta.id}:model`;
+            const effortMenuKey = `${meta.id}:effort`;
+            return (
+              <div className="welcome-row" key={meta.id}>
+                <form
+                  className={`welcome-pill${bad ? " bad" : ""}${ok ? " ok" : ""}`}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void probeSlot(meta.id);
+                  }}
+                >
+                  <input
+                    ref={(el) => { inputRefs.current[meta.id] = el; }}
+                    type="password"
+                    placeholder={meta.placeholder}
+                    value={s.key}
+                    disabled={checking || saving}
+                    onFocus={() => switchHint(meta.hint)}
+                    onClick={() => switchHint(meta.hint)}
+                    onChange={(e) => {
+                      const nextKey = e.target.value;
+                      if (error) setError(null);
+                      setSlots((prev) => ({
+                        ...prev,
+                        [meta.id]: {
+                          ...prev[meta.id],
+                          key: nextKey,
+                          status: nextKey.trim() === prev[meta.id].probedKey && prev[meta.id].probedKey ? "ok" : "idle",
+                        },
+                      }));
+                    }}
+                    onBlur={(e) => {
+                      const trimmed = e.target.value.trim();
+                      if (trimmed.length >= 12 && trimmed !== s.probedKey) {
+                        void probeSlot(meta.id, trimmed);
+                      }
+                    }}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="submit"
+                    className={`welcome-enter${ok ? " done" : s.key.trim() ? " ready" : ""}`}
+                    disabled={checking || saving || !s.key.trim()}
+                    aria-label={`Verify ${meta.placeholder}`}
+                  >
+                    {checking ? <span className="welcome-spinner" /> : ok ? <CheckIcon /> : <EnterIcon />}
+                  </button>
+                </form>
 
-          {(phase === "search" || phase === "checkingSearch") && (
-            <>
+                <WelcomeSelect
+                  className="welcome-select-model"
+                  value={s.model}
+                  options={s.models}
+                  placeholder="Model"
+                  disabled={!ok || saving}
+                  open={openMenu === modelMenuKey}
+                  onToggle={() => setOpenMenu((cur) => (cur === modelMenuKey ? null : modelMenuKey))}
+                  onSelect={(model) => {
+                    setSlots((prev) => ({ ...prev, [meta.id]: { ...prev[meta.id], model } }));
+                    setOpenMenu(null);
+                  }}
+                />
+
+                <WelcomeSelect
+                  className="welcome-select-effort"
+                  value={s.effort}
+                  options={s.efforts}
+                  placeholder="Effort"
+                  disabled={!ok || saving}
+                  open={openMenu === effortMenuKey}
+                  onToggle={() => setOpenMenu((cur) => (cur === effortMenuKey ? null : effortMenuKey))}
+                  formatLabel={(v) => EFFORT_LABELS[v] ?? v}
+                  onSelect={(effort) => {
+                    setSlots((prev) => ({ ...prev, [meta.id]: { ...prev[meta.id], effort } }));
+                    setOpenMenu(null);
+                  }}
+                />
+              </div>
+            );
+          })}
+
+          {needSearch && (
+            <div className="welcome-row welcome-row-search">
               <form
-                className={`welcome-pill${error ? " bad" : ""}`}
+                className={`welcome-pill${searchStatus === "bad" ? " bad" : ""}${searchStatus === "ok" ? " ok" : ""}`}
                 onSubmit={(e) => {
                   e.preventDefault();
                   void submitSearch();
@@ -220,11 +546,14 @@ export default function Welcome() {
                 <input
                   ref={searchInputRef}
                   type="password"
-                  placeholder="Enter a search API key (e.g. DeepSeek)"
+                  placeholder="Search API key (DeepSeek recommended)"
                   value={searchKey}
-                  disabled={phase === "checkingSearch"}
+                  disabled={searchStatus === "checking" || saving}
+                  onFocus={() => switchHint(SEARCH_HINT)}
+                  onClick={() => switchHint(SEARCH_HINT)}
                   onChange={(e) => {
                     setSearchKey(e.target.value);
+                    if (searchStatus !== "idle") setSearchStatus("idle");
                     if (error) setError(null);
                   }}
                   autoComplete="off"
@@ -232,22 +561,27 @@ export default function Welcome() {
                 />
                 <button
                   type="submit"
-                  className={`welcome-enter${searchKey.trim() ? " ready" : ""}`}
-                  disabled={phase === "checkingSearch"}
-                  aria-label="Submit search API key"
+                  className={`welcome-enter${searchStatus === "ok" ? " done" : searchKey.trim() ? " ready" : ""}`}
+                  disabled={searchStatus === "checking" || saving || !searchKey.trim()}
+                  aria-label="Verify search API key"
                 >
-                  {phase === "checkingSearch" ? <span className="welcome-spinner" /> : <EnterIcon />}
+                  {searchStatus === "checking" ? <span className="welcome-spinner" /> : searchStatus === "ok" ? <CheckIcon /> : <EnterIcon />}
                 </button>
               </form>
+            </div>
+          )}
+
+          {allThreeDone && (
+            <div className="welcome-actions">
               <button
                 type="button"
-                className="welcome-skip"
-                disabled={phase === "checkingSearch"}
-                onClick={finishWithGlitchOut}
+                className="welcome-start"
+                disabled={saving || (needSearch && searchStatus === "checking")}
+                onClick={() => void finishSetup(false)}
               >
-                Skip for now
+                {saving ? "Starting…" : needSearch && searchStatus !== "ok" ? "Skip & Start" : "Start Fairy"}
               </button>
-            </>
+            </div>
           )}
         </div>
       )}
@@ -299,13 +633,10 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
         placeholder={(slot && API_KEY_PLACEHOLDERS[slot]) || "粘贴主默认供应商 API Key"}
         value={key}
         onChange={(e) => setKey(e.target.value)}
-        autoComplete="off"
-        spellCheck={false}
+        autoFocus
       />
-      <button type="submit" disabled={busy || !key.trim()}>
-        {busy ? "验证中…" : "保存"}
-      </button>
-      {error && <div className="mail-form-err">{error}</div>}
+      <button type="submit" disabled={busy || !key.trim()}>{busy ? "检查中…" : "确认"}</button>
+      {error && <div className="mail-err">{error}</div>}
     </form>
   );
 }

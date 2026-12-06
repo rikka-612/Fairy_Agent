@@ -31,6 +31,8 @@ pub struct Config {
     pub deep_effort: String,
     /// Reasoning effort for Fairy's main conversation.
     pub main_effort: String,
+    /// Reasoning effort for background agent tasks.
+    pub agent_effort: String,
     /// Reasoning effort for Computer Use planning steps.
     pub computer_effort: String,
     /// Route API traffic through the system/env proxy. Off by default: going direct
@@ -96,6 +98,7 @@ impl Default for Config {
             effort: "low".into(),
             deep_effort: "high".into(),
             main_effort: "high".into(),
+            agent_effort: "medium".into(),
             computer_effort: "medium".into(),
             use_proxy: false,
             providers: BTreeMap::new(),

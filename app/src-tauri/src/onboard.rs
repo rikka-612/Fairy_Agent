@@ -12,7 +12,7 @@
 
 use crate::config::{Config, ProviderAccount};
 use crate::App;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,7 +107,7 @@ pub fn show_welcome(app: &AppHandle) {
     let a = crate::uiscale::applied();
     let built = WebviewWindowBuilder::new(app, "welcome", WebviewUrl::App("index.html".into()))
         .title("Fairy")
-        .inner_size(560.0 * a, 580.0 * a)
+        .inner_size(760.0 * a, 620.0 * a)
         .resizable(false)
         .maximizable(false)
         .decorations(false)
@@ -191,6 +191,42 @@ pub struct KeyCheck {
 pub struct SearchKeyCheck {
     ok: bool,
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomeKeyProbe {
+    ok: bool,
+    error: Option<String>,
+    warning: Option<String>,
+    provider: String,
+    base_url: String,
+    use_proxy: bool,
+    has_search: bool,
+    models: Vec<String>,
+    default_model: String,
+    efforts: Vec<String>,
+    default_effort: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomeSlotConfig {
+    pub api_key: String,
+    pub provider: String,
+    pub base_url: String,
+    pub use_proxy: bool,
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomeConfigInput {
+    pub deep: WelcomeSlotConfig,
+    pub agent: Option<WelcomeSlotConfig>,
+    pub fast: Option<WelcomeSlotConfig>,
+    pub search_key: Option<String>,
 }
 
 enum Probe {
@@ -485,6 +521,287 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
         if h.is_empty() { cfg.hotkey.clone() } else { h }
     };
     KeyCheck { ok: true, has_search, error: None, warning, hotkey }
+}
+
+fn filter_chat_models(ids: &[String], prefer: &[&str]) -> Vec<String> {
+    const NON_CHAT: &[&str] = &[
+        "embedding", "embed", "whisper", "tts", "dall-e", "moderation",
+        "babbage", "davinci", "sora", "imagen", "veo", "lyria", "aqa",
+        "realtime", "transcribe", "speech", "rerank",
+    ];
+    let mut deduped: Vec<String> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|x| x == trimmed) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    let chat_only: Vec<String> = deduped
+        .iter()
+        .filter(|id| {
+            let lower = id.to_ascii_lowercase();
+            !NON_CHAT.iter().any(|bad| lower.contains(bad))
+        })
+        .cloned()
+        .collect();
+    let pool = if chat_only.is_empty() { deduped } else { chat_only };
+    let mut ordered: Vec<String> = Vec::with_capacity(pool.len());
+    for pref in prefer {
+        for id in &pool {
+            if id.contains(pref) && !ordered.iter().any(|x| x == id) {
+                ordered.push(id.clone());
+            }
+        }
+    }
+    for id in pool {
+        if !ordered.iter().any(|x| x == &id) {
+            ordered.push(id);
+        }
+    }
+    ordered.truncate(60);
+    ordered
+}
+
+fn supported_efforts(provider: &str, model: &str) -> Vec<String> {
+    if provider == "zhipu" {
+        return vec!["none".into(), "high".into()];
+    }
+    let lower = model.to_ascii_lowercase();
+    if provider == "deepseek-official" && (lower.contains("reasoner") || lower.contains("r1")) {
+        return vec!["low".into(), "medium".into(), "high".into()];
+    }
+    if provider == "openai" && (lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4")) {
+        return vec!["low".into(), "medium".into(), "high".into()];
+    }
+    vec!["none".into(), "low".into(), "medium".into(), "high".into()]
+}
+
+fn default_effort_for_slot(slot: &str, efforts: &[String]) -> String {
+    let want = match slot {
+        "deep" => "high",
+        "agent" => "medium",
+        "fast" => "low",
+        _ => "high",
+    };
+    if efforts.iter().any(|e| e == want) {
+        return want.to_string();
+    }
+    if slot == "fast" && efforts.iter().any(|e| e == "none") {
+        return "none".to_string();
+    }
+    efforts.last().cloned().unwrap_or_else(|| "high".to_string())
+}
+
+/// Probe an API key during first-run Welcome onboarding without mutating config.
+/// Detects the provider, available chat models, and supported reasoning efforts.
+#[tauri::command]
+pub async fn probe_welcome_key(key: String, slot: String) -> WelcomeKeyProbe {
+    let fail = |e: &str| WelcomeKeyProbe {
+        ok: false,
+        error: Some(e.to_string()),
+        warning: None,
+        provider: String::new(),
+        base_url: String::new(),
+        use_proxy: false,
+        has_search: false,
+        models: Vec::new(),
+        default_model: String::new(),
+        efforts: Vec::new(),
+        default_effort: String::new(),
+    };
+    if !matches!(slot.as_str(), "deep" | "agent" | "fast") {
+        return fail("Invalid slot");
+    }
+    let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
+        return fail("Invalid API key");
+    }
+
+    let hint = hinted_provider(&key);
+    let mut base = hint.map_or(DEEPSEEK_BASE, |p| p.base_url).to_string();
+    let mut matched_spec = hint.or_else(|| PROVIDERS.iter().find(|p| p.id == "deepseek-official"));
+
+    let (mut result, mut http, mut use_proxy) = probe_auto(&base, &key).await;
+
+    let usable = |p: &Probe| matches!(p, Probe::Ok(ids) if !ids.is_empty());
+    if hint.is_none() && !usable(&result) {
+        let futs = PROVIDERS
+            .iter()
+            .filter(|spec| Some(spec.id) != matched_spec.map(|s| s.id))
+            .map(|spec| {
+                let k = key.clone();
+                async move {
+                    let (r, h, p) = probe_auto(spec.base_url, &k).await;
+                    (spec, r, h, p)
+                }
+            });
+        for (spec, r, h, p) in futures_util::future::join_all(futs).await {
+            if usable(&r) {
+                base = spec.base_url.to_string();
+                matched_spec = Some(spec);
+                result = r;
+                http = h;
+                use_proxy = p;
+                break;
+            }
+        }
+    }
+
+    let ids = match result {
+        Probe::Ok(ids) if ids.is_empty() => return fail("No models available for this key"),
+        Probe::Ok(ids) => ids,
+        Probe::BadKey => return fail("Invalid API key"),
+        Probe::Network(e) => {
+            crate::log!("onboard: welcome probe network error: {e}");
+            return fail("Invalid API key");
+        }
+        Probe::Other(e) => return fail(&format!("Invalid API key ({e})")),
+    };
+
+    let provider = matched_spec.map_or("deepseek-official", |s| s.id);
+    let prefs = match slot.as_str() {
+        "deep" => matched_spec.map_or(&["pro", "flash", "chat"][..], |s| s.deep),
+        _ => matched_spec.map_or(&["flash", "chat", "mini"][..], |s| s.fast),
+    };
+    let models = filter_chat_models(&ids, prefs);
+    let default_model = pick_model("", &models, prefs);
+    let efforts = supported_efforts(provider, &default_model);
+    let default_effort = default_effort_for_slot(&slot, &efforts);
+    let is_official_deepseek = base == DEEPSEEK_BASE || base.strip_prefix(DEEPSEEK_BASE).is_some_and(|suffix| suffix.starts_with('/'));
+    let has_search = is_official_deepseek || matched_spec.is_some_and(|s| s.has_search);
+
+    let mut warning = None;
+    if is_official_deepseek {
+        if let Some(http) = &http {
+            if let Ok(r) = http.get(format!("{base}/user/balance")).bearer_auth(&key).send().await {
+                if let Ok(v) = r.json::<Value>().await {
+                    if v["is_available"].as_bool() == Some(false) {
+                        warning = Some("Key 有效，但账户余额不足。".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    crate::log!(
+        "onboard: welcome probe ok for {slot} on {provider} ({base}), models={} default={default_model} effort={default_effort} proxy={use_proxy}",
+        models.len()
+    );
+
+    WelcomeKeyProbe {
+        ok: true,
+        error: None,
+        warning,
+        provider: provider.to_string(),
+        base_url: base,
+        use_proxy,
+        has_search,
+        models,
+        default_model,
+        efforts,
+        default_effort,
+    }
+}
+
+/// Persist all Welcome onboarding slots (Main Chat, Agent, Background/Quick + optional Search key).
+#[tauri::command]
+pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> Result<(), String> {
+    let clean_key = |s: &str| s.trim().trim_start_matches("Bearer ").trim().to_string();
+    let deep_key = clean_key(&input.deep.api_key);
+    if deep_key.is_empty() {
+        return Err("Main chat API key is required".into());
+    }
+
+    let dir = config_dir(&app);
+    let _update = CONFIG_UPDATE.lock().unwrap();
+    let mut cfg = Config::load(&dir);
+
+    let mut register_slot = |slot_cfg: &WelcomeSlotConfig| -> ProviderAccount {
+        let key = clean_key(&slot_cfg.api_key);
+        let provider = if slot_cfg.provider.trim().is_empty() {
+            "deepseek-official".to_string()
+        } else {
+            slot_cfg.provider.trim().to_string()
+        };
+        let base_url = if slot_cfg.base_url.trim().is_empty() {
+            DEEPSEEK_BASE.to_string()
+        } else {
+            slot_cfg.base_url.trim_end_matches('/').to_string()
+        };
+        let account = ProviderAccount {
+            api_key: key,
+            base_url,
+            provider: provider.clone(),
+            use_proxy: slot_cfg.use_proxy,
+        };
+        cfg.providers.insert(provider, account.clone());
+        account
+    };
+
+    let deep_acc = register_slot(&input.deep);
+    cfg.api_key = deep_acc.api_key.clone();
+    cfg.base_url = deep_acc.base_url.clone();
+    cfg.provider = deep_acc.provider.clone();
+    cfg.use_proxy = deep_acc.use_proxy;
+
+    cfg.deep_provider = deep_acc.provider.clone();
+    if !input.deep.model.trim().is_empty() {
+        cfg.deep_model = input.deep.model.trim().to_string();
+    }
+    if !input.deep.effort.trim().is_empty() {
+        cfg.main_effort = input.deep.effort.trim().to_string();
+        cfg.deep_effort = input.deep.effort.trim().to_string();
+    }
+
+    let mut deepseek_key_from_slots: Option<String> =
+        (deep_acc.provider == "deepseek-official").then(|| deep_acc.api_key.clone());
+
+    if let Some(agent) = input.agent.as_ref().filter(|s| !clean_key(&s.api_key).is_empty()) {
+        let acc = register_slot(agent);
+        cfg.agent_provider = acc.provider.clone();
+        if !agent.model.trim().is_empty() {
+            cfg.agent_model = agent.model.trim().to_string();
+        }
+        if !agent.effort.trim().is_empty() {
+            cfg.agent_effort = agent.effort.trim().to_string();
+        }
+        if deepseek_key_from_slots.is_none() && acc.provider == "deepseek-official" {
+            deepseek_key_from_slots = Some(acc.api_key);
+        }
+    } else {
+        cfg.agent_provider = cfg.deep_provider.clone();
+        cfg.agent_model = cfg.deep_model.clone();
+    }
+
+    if let Some(fast) = input.fast.as_ref().filter(|s| !clean_key(&s.api_key).is_empty()) {
+        let acc = register_slot(fast);
+        cfg.fast_provider = acc.provider.clone();
+        if !fast.model.trim().is_empty() {
+            cfg.model = fast.model.trim().to_string();
+        }
+        if !fast.effort.trim().is_empty() {
+            cfg.effort = fast.effort.trim().to_string();
+        }
+        if deepseek_key_from_slots.is_none() && acc.provider == "deepseek-official" {
+            deepseek_key_from_slots = Some(acc.api_key);
+        }
+    } else {
+        cfg.fast_provider = cfg.deep_provider.clone();
+        cfg.model = cfg.deep_model.clone();
+    }
+
+    if let Some(sk) = input.search_key.as_deref().map(clean_key).filter(|s| !s.is_empty()) {
+        cfg.scout_api_key = sk;
+    } else if cfg.provider != "deepseek-official" {
+        if let Some(ds_key) = deepseek_key_from_slots {
+            cfg.scout_api_key = ds_key;
+        }
+    }
+
+    cfg.save(&dir).map_err(|e| format!("保存设置失败：{e}"))?;
+    auto_configure(&app, &mut cfg);
+    let _ = std::fs::write(dir.join(WELCOME_MARKER), b"");
+    Ok(())
 }
 
 /// Validate and save a separate DeepSeek API key for background web search.

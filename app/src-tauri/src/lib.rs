@@ -2360,6 +2360,8 @@ pub fn run() {
             set_card_size,
             finish_hide,
             onboard::setup_api_key,
+            onboard::probe_welcome_key,
+            onboard::save_welcome_config,
             onboard::setup_search_key,
             onboard::setup_finish,
             onboard::welcome_close,
