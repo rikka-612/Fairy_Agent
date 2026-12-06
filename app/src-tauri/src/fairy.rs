@@ -1434,12 +1434,48 @@ impl Drop for InFlight {
     }
 }
 
+/// Local offline escape hatch: `/key [primary|deep|fast|agent]` or `/apikey [...]`
+/// opens the API key form directly without calling any LLM, so users can never get locked out.
+fn parse_local_key_command(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    let rest = trimmed
+        .strip_prefix("/key")
+        .or_else(|| trimmed.strip_prefix("/apikey"))
+        .or_else(|| trimmed.strip_prefix("/KEY"))
+        .or_else(|| trimmed.strip_prefix("/APIKEY"))?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    match rest.trim().to_ascii_lowercase().as_str() {
+        "" | "primary" | "default" => Some("apikey"),
+        "deep" | "main" => Some("apikey:deep"),
+        "fast" | "quick" => Some("apikey:fast"),
+        "agent" => Some("apikey:agent"),
+        _ => None,
+    }
+}
+
 pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEvent>>) {
     IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _flight = InFlight;
     let st = app.state::<App>();
     let _one = st.fairy.turn.lock().await;
     let mailbox = st.mail.mailbox();
+    if let Input::User(ref text) = input {
+        if let Some(form_name) = parse_local_key_command(text) {
+            st.fairy.push_user(text, None, &mailbox);
+            let slot_label = match form_name {
+                "apikey:deep" => "主对话 / 深度模型",
+                "apikey:fast" => "轻量后台 / 短对话",
+                "apikey:agent" => "后台助手",
+                _ => "默认主力",
+            };
+            let reply = format!("请把新的{slot_label} API Key 粘贴到下方输入框，保存后几秒自动重启生效。");
+            st.fairy.push_full("fairy", &reply, None, None, !main_shown(&app), None, Some(form_name.into()), None, None, None);
+            main_changed(&app);
+            return;
+        }
+    }
     let mail_revision = match &input {
         Input::Mail { revision, .. } => *revision,
         _ => None,
@@ -1636,7 +1672,21 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                 continue;
             }
             Outcome::Answer(a) => break a,
-            Outcome::Failed => break String::new(),
+            Outcome::Failed => {
+                if input.is_user() {
+                    if st.fairy.llm.take_auth_failed() {
+                        form = Some(if !st.cfg.deep_provider.trim().is_empty() {
+                            "apikey:deep".into()
+                        } else {
+                            "apikey".into()
+                        });
+                        break "当前模型的 API Key 可能已失效、被删除或余额不足（鉴权失败）。你可以直接在下方粘贴新 Key，或随时输入 `/key` 更换。".into();
+                    } else if said.is_empty() {
+                        break "刚才请求模型失败了，请检查网络或代理后重试；如果是 Key 失效，可以直接输入 `/key` 更换。".into();
+                    }
+                }
+                break String::new();
+            }
             Outcome::Tools { mut calls, mut content, mut reasoning } => {
                 let mut unsafe_adds = std::collections::HashSet::new();
                 for call in calls.iter_mut().filter(|call| call.name == "mcp_add") {

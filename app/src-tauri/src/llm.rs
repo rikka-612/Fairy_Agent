@@ -145,6 +145,8 @@ pub struct Llm {
     http_proxy: reqwest::Client,
     /// Bumped by `cancel()`; a running stream stops when it no longer matches its own value.
     generation: Arc<AtomicU64>,
+    /// Set when the last `stream()` failed due to missing/invalid/expired API key (401/402/403).
+    last_auth_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Llm {
@@ -160,7 +162,12 @@ impl Llm {
             http_direct: builder().no_proxy().build().expect("direct http client"),
             http_proxy: builder().build().expect("proxy http client"),
             generation: Arc::new(AtomicU64::new(0)),
+            last_auth_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub fn take_auth_failed(&self) -> bool {
+        self.last_auth_failed.swap(false, Ordering::SeqCst)
     }
 
     fn http(&self, route: &ProviderAccount) -> &reqwest::Client {
@@ -260,6 +267,7 @@ impl Llm {
         channel: &Channel<StreamEvent>,
     ) -> Outcome {
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.last_auth_failed.store(false, Ordering::SeqCst);
         let started = std::time::Instant::now();
         let route = cfg.route_for_model(model);
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
@@ -279,6 +287,7 @@ impl Llm {
             Outcome::Failed
         };
         if route.api_key.trim().is_empty() {
+            self.last_auth_failed.store(true, Ordering::SeqCst);
             return fail("没有配置 API Key：请在 config.json 里填写 api_key".into());
         }
         let resp = match self.http(&route).post(url).bearer_auth(&route.api_key).json(&body).send().await {
@@ -287,6 +296,9 @@ impl Llm {
         };
         if !resp.status().is_success() {
             let status = resp.status();
+            if matches!(status.as_u16(), 401 | 402 | 403) {
+                self.last_auth_failed.store(true, Ordering::SeqCst);
+            }
             let text = resp.text().await.unwrap_or_default();
             return fail(format!("API 返回 {status}：{}", text.chars().take(400).collect::<String>()));
         }
