@@ -1314,6 +1314,8 @@ export default function App() {
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [showUsage, setShowUsage] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const usageReturnScrollRef = useRef<{ atBottom: boolean; top: number } | null>(null);
   useEffect(() => {
     let active = true;
     let updated = false;
@@ -1841,13 +1843,36 @@ export default function App() {
     });
   };
   const openUsage = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
+      usageReturnScrollRef.current = { atBottom: dist <= 24, top: el.scrollTop };
+    } else {
+      usageReturnScrollRef.current = { atBottom: true, top: 0 };
+    }
     dictatedRef.current = false;
     setInput("");
     setSlashDismissed(null);
     setSlashIndex(0);
+    setShowScrollBottom(false);
     setShowUsage(true);
     if (mode === "compact") expandToCard();
   }, [mode]);
+
+  useLayoutEffect(() => {
+    if (showUsage) return;
+    const saved = usageReturnScrollRef.current;
+    if (!saved) return;
+    usageReturnScrollRef.current = null;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.style.scrollBehavior = "auto";
+    el.scrollTop = saved.atBottom ? el.scrollHeight : saved.top;
+    el.style.scrollBehavior = "";
+    const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
+    if (isMain) mainAtBottom.current = dist <= 24;
+    setShowScrollBottom(dist > 140);
+  }, [showUsage, isMain]);
 
   useEffect(() => {
     if (!showUsage) return;
@@ -2867,10 +2892,13 @@ export default function App() {
           )}
 
           <DeliverablesContext.Provider value={{ wechatConnected, fillComposer, checklists }}>
-          <div className="scroll" ref={scrollRef} onScroll={isMain ? (event) => {
+          <div className="scroll-wrap">
+          <div className="scroll" ref={scrollRef} onScroll={(event) => {
             const el = event.currentTarget;
-            mainAtBottom.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
-          } : undefined}>
+            const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
+            if (isMain) mainAtBottom.current = dist <= 24;
+            setShowScrollBottom(dist > 140);
+          }}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
             {isMain && (
               <MainChat
@@ -2941,6 +2969,26 @@ export default function App() {
                 {liveShown.error && <div className={liveShown.error === STOPPED ? "stopped" : "error"}>{liveShown.error === STOPPED ? "已停止" : liveShown.error}</div>}
               </section>
             )}
+          </div>
+          {showScrollBottom && (
+            <button
+              type="button"
+              className="scroll-bottom-btn"
+              aria-label="回到底部"
+              title="回到底部"
+              onClick={() => {
+                const el = scrollRef.current;
+                if (!el) return;
+                el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+                mainAtBottom.current = true;
+                setShowScrollBottom(false);
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+                <path d="M8 3.5v8.5M4.5 8.8 8 12.3l3.5-3.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          )}
           </div>
           </DeliverablesContext.Provider>
 

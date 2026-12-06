@@ -668,11 +668,48 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   text-overflow: ellipsis;
 }
 
+.scroll-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .scroll {
   flex: 1;
   overflow-y: auto;
   padding: 0 22px 8px;
   scroll-behavior: smooth;
+}
+.scroll-bottom-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--material-strong);
+  box-shadow: var(--edge), 0 6px 18px -4px rgba(15, 20, 60, 0.24), 0 2px 5px rgba(0, 0, 0, 0.08);
+  color: var(--fg-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  z-index: 6;
+  animation: scroll-btn-in 0.2s var(--spring) both;
+  transition: color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+}
+.scroll-bottom-btn:hover {
+  color: var(--fg);
+  transform: translateX(-50%) translateY(-1px);
+}
+.scroll-bottom-btn:active {
+  transform: translateX(-50%) scale(0.94);
+}
+@keyframes scroll-btn-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(8px) scale(0.9); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
 }
 
 .action-preview {
