@@ -38,23 +38,23 @@ type SlotState = {
 };
 
 const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
-const SEARCH_HINT = "For web search, I recommend DeepSeek.";
+const SEARCH_HINT = "For searching the web, I'd love DeepSeek.";
 
 const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   {
     id: "deep",
     placeholder: "Main chat API key",
-    hint: "For our main chat, pick your smartest model — it costs little in daily use.",
+    hint: "For chatting with me, give me your smartest model — it costs little in daily use.",
   },
   {
     id: "agent",
     placeholder: "Agent work API key",
-    hint: "For agent work, I recommend a cost-effective model.",
+    hint: "For heavy lifting in the background, a cost-effective model serves me best.",
   },
   {
     id: "fast",
     placeholder: "Background & quick API key",
-    hint: "For quick tasks & routines, I recommend a fast, lightweight model.",
+    hint: "For quick checks & routines, give me something fast and light.",
   },
 ];
 
