@@ -402,6 +402,19 @@ impl Tasks {
         !conv_id.is_empty() && self.list.lock().unwrap().iter().any(|t| t.conv_id == conv_id && t.allow_rest)
     }
 
+    /// Return `(task_id, title)` of the latest task currently waiting for approval.
+    pub fn pending_approval(&self) -> Option<(String, String)> {
+        let approvals = self.approvals.lock().unwrap();
+        if approvals.is_empty() {
+            return None;
+        }
+        let list = self.list.lock().unwrap();
+        list.iter()
+            .rev()
+            .find(|t| t.state == TaskState::NeedsApproval && approvals.contains_key(&t.id))
+            .map(|t| (t.id.clone(), t.title.clone()))
+    }
+
     /// Forget a pending approval (the task is being stopped).
     pub fn drop_approval(&self, id: &str) {
         self.approvals.lock().unwrap().remove(id);

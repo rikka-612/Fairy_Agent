@@ -1621,6 +1621,10 @@ async fn execute_cdp_loop(
                             *st.computer.cdp_handoff.lock().unwrap() = Some((reason.clone(), tx));
                             open_cdp_browser_window(app);
                             let _ = app.emit("cdp:handoff", json!({ "reason": reason }));
+                            crate::wechat::push_reply(
+                                app,
+                                &format!("⏸️ 后台浏览器需要你协助：{reason}\n请在电脑上的 Fairy 浏览器里完成操作；完成后点「我已完成，继续」，或直接回复「继续」。"),
+                            );
                             let resumed = match futures_util::future::select(Box::pin(rx), Box::pin(until_stopped(stop))).await {
                                 futures_util::future::Either::Left((Ok(()), _)) => true,
                                 _ => false,
@@ -1913,12 +1917,20 @@ pub async fn cdp_browser_navigate(app: AppHandle, url: String) -> Result<(), Str
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub fn cdp_browser_resume(app: AppHandle) {
+/// Resume a waiting CDP `wait_for_user` handoff if one is active. Returns true if resumed.
+pub fn resume_cdp_handoff_if_waiting(app: &AppHandle) -> bool {
     let st = app.state::<App>();
     if let Some((_, tx)) = st.computer.cdp_handoff.lock().unwrap().take() {
         let _ = tx.send(());
+        true
+    } else {
+        false
     }
+}
+
+#[tauri::command]
+pub fn cdp_browser_resume(app: AppHandle) {
+    let _ = resume_cdp_handoff_if_waiting(&app);
 }
 
 #[cfg(any(target_os = "macos", windows))]

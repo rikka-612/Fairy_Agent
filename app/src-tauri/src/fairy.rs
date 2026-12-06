@@ -59,7 +59,7 @@ remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫�
 说“安排好了”“取消了”“派人去做了”之前，这一轮必须真的调用了对应的工具并看到成功的结果；没调用就不要这么说。\
 已有的日程和用户这次要的不完全一样（时间、内容不同），就新建或修改，不要当成已经有了。\n\
 用户想接邮箱时调用 mail_setup 弹出表单，邮箱地址和授权码只在表单里填，绝不让用户在聊天里发授权码；用户要断开用 mail_disconnect。\
-用户想连接个人微信（手机微信里和 Fairy 对话、派活）时调用 wechat_setup 弹出微信扫码绑定卡片；断开用 wechat_disconnect。\
+用户想连接个人微信（手机微信里和 Fairy 对话、派活）时调用 wechat_setup 弹出微信扫码绑定卡片；断开用 wechat_disconnect。用户要把电脑里的文件、报表、PDF、截图或图片发到手机微信时（或任务产出文件需要回传微信时），调用 wechat_send_file(path, caption)。\
 用户问到邮件时用 mail_search / mail_read 查。用户想每天定时听邮件摘要，用 schedule_add 的 kind=mail_digest。\
 后台助手无法访问邮箱。用户要处理邮件附件时，先用 mail_read 查附件序号，再用 mail_start_attachment_task 生成确认卡。用户确认后由系统取件，成功才派任务，失败就说明原因。续做用 tell_task，引用任务里已有的附件即可。\n\
 用户对邮件提醒提出要求（某人/某类邮件别告诉我、某人的邮件一定要告诉我、某人的邮件别自动加提醒），用 mail_rule 记下来；问有哪些规矩也用它。\
@@ -951,6 +951,33 @@ pub fn answer_action_approval(app: &AppHandle, msg_id: &str, code: &str, allow: 
     }
 }
 
+/// Refuse the currently pending ActionApproval (if any) without needing the message id.
+/// Used by remote channels such as WeChat when the user replies "拒绝"/"取消".
+pub fn try_refuse_pending_action_approval(app: &AppHandle) -> bool {
+    let st = app.state::<App>();
+    let mailbox = st.mail.mailbox();
+    let code = {
+        let mut slot = st.fairy.action_approval.lock().unwrap();
+        match slot.take().filter(|p| p.valid(&st.mail, &mailbox)) {
+            Some(p) => p.code,
+            None => return false,
+        }
+    };
+    let msg_id = {
+        let d = st.fairy.data.lock().unwrap();
+        d.messages
+            .iter()
+            .rev()
+            .find(|m| m.action_approval.as_ref().is_some_and(|c| c.code == code && c.decision.is_none()))
+            .map(|m| m.id.clone())
+    };
+    if let Some(id) = msg_id {
+        let _ = st.fairy.set_action_approval_decision(&id, &code, "refused");
+    }
+    main_changed(app);
+    true
+}
+
 fn publish_action_approval(app: &AppHandle, pending: ActionApproval, text: &str) {
     let st = app.state::<App>();
     let mailbox = pending.mail_revision.map(|_| pending.mailbox.clone());
@@ -1613,6 +1640,9 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                             }
                             _ => "缺少 title、app_name 或 goal。".to_string(),
                         }
+                    } else if c.name == "wechat_send_file" {
+                        changed = true;
+                        crate::wechat::send_file_tool(&app, &c.json()).await
                     } else {
                         if c.name == "api_key_setup" {
                             form = Some("apikey".into());
@@ -1676,8 +1706,14 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         let approval_id = approval.or(consent_task_id);
         let source_mailbox = taint.as_ref().map(|_| mailbox);
         let provenance = taint.or_else(|| scout_followup.then(|| SCOUT_REPLY.into()));
+        let has_remote_approval = approval_id.is_some();
         st.fairy.push_full("fairy", &text, approval_id, reminder, !shown, provenance, form, None, computer_consent, source_mailbox);
-        crate::wechat::push_reply(&app, &text);
+        if has_remote_approval {
+            let wx = format!("{}\n\n（在微信直接回复「允许」「都同意」或「拒绝」即可远程批复）", text.trim());
+            crate::wechat::push_reply(&app, &wx);
+        } else {
+            crate::wechat::push_reply(&app, &text);
+        }
     }
     main_changed(&app);
     drop(_one);
