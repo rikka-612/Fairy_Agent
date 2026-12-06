@@ -33,6 +33,8 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub args: String,
+    /// Provider-specific tool-call metadata (e.g. Google Gemini `thought_signature` in `extra_content`).
+    pub extra_content: Option<Value>,
 }
 
 impl ToolCall {
@@ -56,9 +58,17 @@ pub fn tool_call_message(calls: &[ToolCall], content: &str, reasoning: &str) -> 
     let mut m = json!({
         "role": "assistant",
         "content": content,
-        "tool_calls": calls.iter().map(|c| json!({
-            "id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.args}
-        })).collect::<Vec<_>>(),
+        "tool_calls": calls.iter().map(|c| {
+            let mut tc = json!({
+                "id": c.id,
+                "type": "function",
+                "function": {"name": c.name, "arguments": c.args}
+            });
+            if let Some(extra) = &c.extra_content {
+                tc["extra_content"] = extra.clone();
+            }
+            tc
+        }).collect::<Vec<_>>(),
     });
     if !reasoning.is_empty() {
         m["reasoning_content"] = json!(reasoning);
@@ -352,6 +362,9 @@ impl Llm {
                         }
                         if let Some(a) = c["function"]["arguments"].as_str() {
                             call.args.push_str(a);
+                        }
+                        if !c["extra_content"].is_null() {
+                            call.extra_content = Some(c["extra_content"].clone());
                         }
                     }
                 }

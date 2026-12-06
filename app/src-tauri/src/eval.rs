@@ -638,6 +638,7 @@ async fn answer(ctx: &Ctx, mem: &Memory, question: &str, now: u64) -> Trace {
                 id: c["id"].as_str().unwrap_or_default().into(),
                 name: c["function"]["name"].as_str().unwrap_or_default().into(),
                 args: c["function"]["arguments"].as_str().unwrap_or_default().into(),
+                extra_content: (!c["extra_content"].is_null()).then(|| c["extra_content"].clone()),
             })
             .collect();
         if calls.is_empty() {
