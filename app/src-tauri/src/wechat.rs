@@ -1050,6 +1050,7 @@ fn disconnect_inner(app: &AppHandle) {
         id
     };
     delete_token(&old_bot);
+    let _ = app.emit("wechat:connection", false);
     log!("wechat: disconnected");
 }
 
@@ -1123,6 +1124,7 @@ pub async fn wechat_qr_poll(app: AppHandle, qrcode: String) -> Result<Value, Str
             st.wechat.save_state(&s);
         }
         spawn_poller(&app);
+        let _ = app.emit("wechat:connection", true);
         log!("wechat: connected bot_id={bot_id} user_id={user_id}");
         return Ok(json!({ "status": "confirmed", "botId": bot_id, "userId": user_id }));
     }

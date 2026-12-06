@@ -39,6 +39,7 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 其他桌面 App 会先弹出「允许 / 拒绝」确认卡，用户同意后四周亮灯显示 Fairy is using 并执行，确认前不要说成已经开始。\n\
 任务的进展会以「后台通知」出现在对话里，用户看不到这些通知。收到后用一两句人话告诉用户：做完了就说结果（挑重点，别照抄报告）；\
 失败了说原因和你的建议；需要批准的，用大白话问用户能不能做，用户表态后调用 answer_approval。\n\
+汇报已生成的本地文件时，用 Markdown 链接 `[文件名](<绝对路径>)`，沿用任务汇报里的完整路径。\n\
 任务做完的通知里附有当初交代的内容。先对照它看汇报：汇报里没明确说做了的，就当没做，绝不能替它说成做了；\
 少了一部分而且能接着做的（没查到、漏了一步、只做了前半），直接 tell_task 让同一个任务补完，告诉用户一句哪些好了、哪些在补，不用先问；\
 补过两次还不齐，或者缺的部分要用户拿主意，就如实说明并问用户。\
@@ -1455,6 +1456,48 @@ fn parse_local_key_command(text: &str) -> Option<&'static str> {
     }
 }
 
+fn tool_activity(name: &str) -> &'static str {
+    match name {
+        "mail_search" => "正在搜索邮件…",
+        "mail_read" => "正在阅读邮件…",
+        "mail_setup" => "正在打开邮箱设置…",
+        "mail_disconnect" => "正在断开邮箱…",
+        crate::mail::ATTACHMENT_TASK => "正在准备邮件附件任务…",
+        "mail_rule" | "mail_undo" => "正在处理邮件…",
+        "calendar_list_events" => "正在查看 Apple 日历…",
+        "calendar_check_conflicts" => "正在检查日历冲突…",
+        "workflow_run" => "正在运行工作流…",
+        "workflow_list" => "正在查找工作流…",
+        "workflow_record_start" => "正在开始示范录制…",
+        "workflow_record_stop" => "正在保存工作流…",
+        "wechat_send_file" => "正在发送到微信…",
+        "wechat_setup" => "正在打开微信设置…",
+        "wechat_disconnect" => "正在断开微信…",
+        "start_task" => "正在安排任务…",
+        "tell_task" => "正在联系后台助手…",
+        "stop_task" => "正在停止任务…",
+        "start_computer_use" => "正在准备电脑操作…",
+        "answer_approval" => "正在处理任务授权…",
+        "remember" => "正在保存记忆…",
+        "recall" => "正在查找记忆…",
+        "forget_fact" => "正在清除记忆…",
+        "look_at_screen" => "正在查看屏幕…",
+        "schedule_list" => "正在查看日程安排…",
+        "schedule_add" | "plan_followup" => "正在安排提醒…",
+        "schedule_remove" => "正在取消安排…",
+        "tracker_list" | "watch_list" => "正在查看持续跟踪项…",
+        "react_to_message" => "正在回应消息…",
+        "get_settings" | "update_settings" | "api_key_setup" => "正在处理设置…",
+        "install_skill" | "list_skills" | "remove_skill" => "正在处理技能…",
+        mcp::SEARCH => "正在查找外部工具…",
+        name if name.starts_with("mcp__") => "正在调用外部工具…",
+        name if name.starts_with("mcp_") => "正在处理 MCP 设置…",
+        name if name.starts_with("workflow_") => "正在处理工作流…",
+        name if name.starts_with("tracker_") || name.starts_with("watch_") => "正在处理持续跟踪…",
+        _ => "正在处理…",
+    }
+}
+
 pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEvent>>) {
     IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _flight = InFlight;
@@ -1554,13 +1597,28 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
             (None, None)
         }
     };
+    let channel = channel.filter(|_| !scout_followup).unwrap_or_else(|| Channel::new(|_| Ok(())));
+    let started = std::time::Instant::now();
+    let show_tool = |call: &llm::ToolCall| {
+        let _ = channel.send(StreamEvent::Step {
+            step: session::Step {
+                id: call.id.clone(),
+                kind: "tool".into(),
+                text: tool_activity(&call.name).into(),
+                ok: None,
+                at_ms: started.elapsed().as_millis() as u64,
+                dur_ms: None,
+            },
+        });
+    };
     if approved.as_ref().is_some_and(|a| a.attachment.is_some()) {
-        execute_attachment_approval(&app, approved.take().unwrap()).await;
+        let approval = approved.take().unwrap();
+        show_tool(&approval.call);
+        execute_attachment_approval(&app, approval).await;
         main_changed(&app);
         return;
     }
     let _ = app.emit("main:changed", ());
-    let channel = channel.filter(|_| !scout_followup).unwrap_or_else(|| Channel::new(|_| Ok(())));
     let screen = st.inner.lock().unwrap().screen.clone().filter(|_| input.is_user() && !scout_followup);
     let pasted_images: Vec<String> = if input.is_user() {
         std::mem::take(&mut *st.fairy.next_images.lock().unwrap())
@@ -1703,9 +1761,12 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                     said += "\n\n";
                     let _ = channel.send(StreamEvent::Delta { text: "\n\n".into() });
                 }
-                if calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach && !tainted {
-                    attach = true;
-                    continue;
+                if screen.is_some() && !attach && !tainted {
+                    if let Some(call) = calls.iter().find(|c| c.name == "look_at_screen") {
+                        show_tool(call);
+                        attach = true;
+                        continue;
+                    }
                 }
                 extra.push(llm::tool_call_message(&calls, &content, &reasoning));
                 for c in &calls {
@@ -1810,6 +1871,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         said = "邮箱连接已变化，未执行已确认的操作。".into();
                         break;
                     }
+                    show_tool(c);
                     let result = if let Some(tool) = external {
                         match st.mcp.call(tool, c.json()).await {
                             Ok(value) => {
@@ -1927,8 +1989,14 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                                     let title = value["name"].as_str().unwrap_or("浏览器工作流");
                                     let remote = format!("工作流「{title}」已完成。");
                                     let details = serde_json::to_string_pretty(&value).unwrap_or_default();
-                                    let text = format!("{remote}\n\n{}",
+                                    let mut text = format!("{remote}\n\n{}",
                                         details.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+                                    if let Some(path) = value["last_download"].as_str().and_then(|path| regular_local_file(path).ok()) {
+                                        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("下载文件");
+                                        let size = path.metadata().map(|metadata| metadata.len()).unwrap_or_default();
+                                        text.push_str("\n\n");
+                                        text.push_str(&chat_file_marker(path, name, size));
+                                    }
                                     (text, remote)
                                 }
                                 Err(error) => {

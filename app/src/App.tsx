@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
-import { renderMarkdown } from "./markdown";
+import { parseChatMessage, renderMarkdown, type ChatFile } from "./markdown";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
@@ -15,9 +15,49 @@ import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
 
-/** Open a link from rendered markdown in the system browser, never in the panel. */
+const copyTimers = new WeakMap<HTMLButtonElement, number>();
+
+async function copyFromButton(button: HTMLButtonElement, text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Some WebViews do not expose the async clipboard on the app origin.
+    const input = document.createElement("textarea");
+    input.value = text;
+    input.style.cssText = "position:fixed;opacity:0;inset:0 auto auto 0;pointer-events:none";
+    input.readOnly = true;
+    const focused = document.activeElement;
+    document.body.append(input);
+    input.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+      return;
+    } finally {
+      input.remove();
+      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+    }
+    if (!copied) return;
+  }
+  button.dataset.copied = "";
+  window.clearTimeout(copyTimers.get(button));
+  copyTimers.set(button, window.setTimeout(() => {
+    delete button.dataset.copied;
+    copyTimers.delete(button);
+  }, 1200));
+}
+
 function onMarkdownClick(e: React.MouseEvent) {
-  const a = (e.target as HTMLElement).closest("a");
+  const target = e.target as Element;
+  const copy = target.closest<HTMLButtonElement>(".code-copy-btn");
+  if (copy) {
+    const code = copy.parentElement?.querySelector(":scope > code");
+    if (code) void copyFromButton(copy, code.textContent ?? "");
+    return;
+  }
+  // Open links in the system browser and keep the panel on the conversation.
+  const a = target.closest("a");
   if (!a) return;
   e.preventDefault();
   const href = a.getAttribute("href") ?? "";
@@ -131,6 +171,14 @@ const MOD = /Mac/i.test(navigator.userAgent) ? "⌘" : "Ctrl+";
 const STOPPED = "agent 已停止";
 type Status = "idle" | "thinking" | "done" | "error";
 
+const slashCommands = [
+  { name: "/key", hint: "更换 API Key · deep / fast / agent", input: "/key " },
+  { name: "/record", hint: "开始示范录制浏览器工作流", input: "看我操作一遍，开始录制浏览器工作流" },
+  { name: "/workflow", hint: "查看已保存的工作流", input: "列出我保存的工作流" },
+  { name: "/watch", hint: "查看持续跟踪项", input: "列出我当前的持续跟踪项" },
+  { name: "/wechat", hint: "连接或查看个人微信", input: "帮我连接个人微信" },
+];
+
 // Geometry shared by the layout and the expand animation, in window coordinates.
 // The window origin never moves between launcher and card; when the card has to
 // unfold to the left, the window is card-wide from the start and the launcher is
@@ -201,7 +249,88 @@ const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
 const pillRegion = (dx: number, h = PILL.h) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h, r: PILL.h / 2 });
 
 function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(text, streaming) }} />;
+  const html = useMemo(() => ({ __html: renderMarkdown(text, streaming) }), [text, streaming]);
+  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={html} />;
+}
+
+function FileIcon() {
+  return (
+    <svg className="attach-pill-ico" viewBox="0 0 16 16" width="12" height="12" aria-hidden>
+      <path d="M4.5 2.5h4.7L12 5.3v8.2H4.5zM9 2.5v3h3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function FileCapsule({ file, wechatConnected }: { file: ChatFile; wechatConnected: boolean }) {
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState("");
+  const open = async () => {
+    setError("");
+    try {
+      await invoke("open_local_file", { path: file.path });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  };
+  const send = async () => {
+    setSending(true);
+    setSent(false);
+    setError("");
+    try {
+      await invoke("wechat_send_file_cmd", { path: file.path });
+      setSent(true);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <div className="chat-file">
+      <div className="chat-file-row">
+        <button
+          type="button"
+          className="chat-file-name"
+          data-tip={[file.name, file.size].filter(Boolean).join(" · ")}
+          aria-label={`打开 ${file.name}`}
+          onClick={open}
+        >
+          <FileIcon />
+          <span className="attach-pill-name">{file.name}</span>
+        </button>
+        <div className="chat-file-actions">
+          <button type="button" onClick={open} aria-label={`打开 ${file.name}`}>打开</button>
+          {wechatConnected && (
+            <button type="button" onClick={send} disabled={sending} aria-label={`发微信 · ${file.name}`}>
+              {sending ? "发送中…" : "发微信"}
+            </button>
+          )}
+          {wechatConnected && sent && <span role="status">已发送</span>}
+        </div>
+      </div>
+      {error && <div className="chat-file-error" role="alert">{error}</div>}
+    </div>
+  );
+}
+
+function FileCapsules({ files, wechatConnected }: { files: ChatFile[]; wechatConnected: boolean }) {
+  if (!files.length) return null;
+  return (
+    <div className="chat-files">
+      {files.map((file) => <FileCapsule file={file} wechatConnected={wechatConnected} key={file.path} />)}
+    </div>
+  );
+}
+
+function TaskOutput({ text, wechatConnected }: { text: string; wechatConnected: boolean }) {
+  const parsed = useMemo(() => parseChatMessage(text, true), [text]);
+  return (
+    <>
+      {parsed.text && <Markdown text={parsed.text} />}
+      <FileCapsules files={parsed.files} wechatConnected={wechatConnected} />
+    </>
+  );
 }
 
 /** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */
@@ -344,7 +473,7 @@ function ApprovalBox({ task }: { task: Task }) {
 }
 
 /** The conversation's agent task as it runs (or how it ended, if it never became a turn). */
-function TaskView({ task }: { task: Task }) {
+function TaskView({ task, wechatConnected }: { task: Task; wechatConnected: boolean }) {
   const running = isActive(task);
   return (
     <section className="turn live">
@@ -358,7 +487,7 @@ function TaskView({ task }: { task: Task }) {
       <Steps steps={task.steps} running={running} />
       <ApprovalBox task={task} />
       {task.answer ? (
-        <Markdown text={task.answer} />
+        running ? <Markdown text={task.answer} /> : <TaskOutput text={task.answer} wechatConnected={wechatConnected} />
       ) : (
         running &&
         task.state !== "needsApproval" && (
@@ -488,11 +617,33 @@ function replySpring(t: number): number {
   return raw(t) / raw(1);
 }
 
+function MessageActions({ text, onReply }: { text: string; onReply: React.MouseEventHandler<HTMLButtonElement> }) {
+  if (!text) return null;
+  return (
+    <div className="msg-actions">
+      <button type="button" className="msg-copy-btn" onClick={(e) => void copyFromButton(e.currentTarget, text)} data-tip="复制" aria-label="复制消息">
+        <svg className="msg-copy-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+          <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+          <path d="M10 3H4.4A1.4 1.4 0 0 0 3 4.4V10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </svg>
+        <span className="msg-copy-check" aria-hidden>✓</span>
+      </button>
+      <button type="button" className="msg-reply-btn" onClick={onReply} data-tip="回复" aria-label="回复">
+        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+          <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
 /** The main conversation: only what the user and Fairy said, like a chat with a person.
  *  Fairy's tasks at work show as faint lines that open their short conversation. */
 function MainChat({
   view,
   live,
+  activity,
+  wechatConnected,
   onOpenConv,
   onReply,
   onJumpTo,
@@ -500,14 +651,21 @@ function MainChat({
 }: {
   view: MainView | null;
   live: string | null;
+  activity: string | null;
+  wechatConnected: boolean;
   onOpenConv: (convId: string) => void;
   onReply: (ref: ReplyRef, el: HTMLElement | null) => void;
   onJumpTo: (msgId: string) => void;
   highlightedId: string | null;
 }) {
-  const messages = view?.messages ?? [];
+  const messages = useMemo(() => (view?.messages ?? []).map((message) => {
+    const { text, files } = parseChatMessage(message.text, message.role === "fairy");
+    const fileNames = files.filter((file) => !text.includes(file.name)).map((file) => file.name);
+    return { message, text, files, displayText: [text, ...fileNames].filter(Boolean).join("\n") };
+  }), [view]);
+  const messageTextById = useMemo(() => new Map(messages.map(({ message, displayText }) => [message.id, displayText])), [messages]);
   const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
-  const triggerReply = (m: MainMsg, e: React.MouseEvent<HTMLButtonElement>) => {
+  const triggerReply = (m: MainMsg, copyText: string, e: React.MouseEvent<HTMLButtonElement>) => {
     const row = e.currentTarget.closest<HTMLElement>(".main-row");
     const bubble = row?.querySelector<HTMLElement>(m.role === "user" ? ".bubble" : ".main-say") ?? null;
     if (bubble) {
@@ -516,25 +674,20 @@ function MainChat({
         easing: SPRING,
       });
     }
-    onReply({ id: m.id, role: m.role, text: quoteSnippet(m.text) }, bubble);
+    onReply({ id: m.id, role: m.role, text: quoteSnippet(copyText) }, bubble);
   };
   return (
     <div className="main-chat">
       {messages.length === 0 && live === null && <div className="main-empty">跟 Fairy 说点什么吧。要动手的事交给它，它会派人去做、盯着进度，做完告诉你。</div>}
-      {messages.map((m) =>
-        m.role === "user" ? (
+      {messages.map(({ message: m, text, files, displayText }) => {
+        const actions = <MessageActions text={displayText} onReply={(e) => triggerReply(m, displayText, e)} />;
+        return m.role === "user" ? (
           <div
             className={`main-row user ${m.reaction ? "has-reaction" : ""} ${highlightedId === m.id ? "flash" : ""}`}
             data-msg-id={m.id}
             key={m.id}
           >
-            {m.text && (
-              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复" aria-label="回复">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-                  <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
-            )}
+            {actions}
             <div className="main-user-col">
               {m.replyTo && (
                 <button
@@ -544,11 +697,16 @@ function MainChat({
                 >
                   <span className={`main-quote-bar ${m.replyTo.role}`} />
                   <span className="main-quote-who">{m.replyTo.role === "fairy" ? "Fairy" : "我"}</span>
-                  <span className="main-quote-text">{m.replyTo.text}</span>
+                  <span className="main-quote-text">
+                    {quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0])}
+                  </span>
                 </button>
               )}
               <div className="main-bubble-wrap">
-                <div className="bubble">{m.text}</div>
+                <div className="bubble">
+                  {text}
+                  <FileCapsules files={files} wechatConnected={wechatConnected} />
+                </div>
                 {m.reaction && (
                   <span className="main-reaction" aria-label={`Fairy 回应了 ${m.reaction}`}>
                     {m.reaction}
@@ -571,15 +729,16 @@ function MainChat({
               />
             </div>
             <div className="main-say">
-              {m.text && (m.taint === TRACKER_NOTICE
-                ? <p className="tracker-notice-text">{m.text}</p>
+              {text && (m.taint === TRACKER_NOTICE
+                ? <p className="tracker-notice-text">{text}</p>
                 : m.scoutSources || m.taint === "web:scout-reply"
                 ? <ScoutNotice
-                    text={m.text}
+                    text={text}
                     sources={m.scoutSources}
                     onOpen={(url) => { invoke("open_link", { url }).catch(() => {}); }}
                   />
-                : <Markdown text={m.text} />)}
+                : <Markdown text={text} />)}
+              <FileCapsules files={files} wechatConnected={wechatConnected} />
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.form === "wechat" && <WechatForm />}
               {m.form === "browser-bridge" && <BrowserBridgeCard />}
@@ -650,22 +809,19 @@ function MainChat({
                 )
               })()}
             </div>
-            {m.text && (
-              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复" aria-label="回复">
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-                  <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
-            )}
+            {actions}
           </div>
-        ),
-      )}
+        );
+      })}
       {live !== null && (
         <div className="main-row fairy">
           <div className="main-eye">
             <FairyEye size={24} state="thinking" />
           </div>
-          <div className="main-say">{live ? <Markdown text={live} streaming /> : <span className="main-typing"><i /><i /><i /></span>}</div>
+          <div className="main-say">
+            {activity && <span className="live-activity-pill" role="status"><i />{activity}</span>}
+            {live ? <Markdown text={live} streaming /> : !activity && <span className="main-typing"><i /><i /><i /></span>}
+          </div>
         </div>
       )}
       {(view?.tasks ?? []).map((t) => (
@@ -914,6 +1070,8 @@ function TrackerPill() {
         ref={pill}
         className="tracker-pill"
         type="button"
+        data-tip="持续跟踪"
+        data-tip-side="below"
         aria-expanded={open}
         aria-controls={open ? "tracker-popover" : undefined}
         onClick={() => { setOpen(!open); setError(""); }}
@@ -985,6 +1143,28 @@ export default function App() {
   // The main conversation with Fairy, and Fairy's reply while it streams in.
   const [mainView, setMainView] = useState<MainView | null>(null);
   const [mainLive, setMainLive] = useState<string | null>(null);
+  const [mainLiveActivity, setMainLiveActivity] = useState<string | null>(null);
+  const mainStream = useRef(0);
+  const [wechatConnected, setWechatConnected] = useState(false);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  useEffect(() => {
+    let active = true;
+    let updated = false;
+    const subscription = listen<boolean>("wechat:connection", ({ payload }) => {
+      updated = true;
+      if (active) setWechatConnected(payload);
+    });
+    subscription.then(() => invoke<{ connected: boolean }>("wechat_status")).then(({ connected }) => {
+      if (active && !updated) setWechatConnected(connected);
+    }).catch(() => {});
+    return () => {
+      active = false;
+      subscription.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, []);
   const cuStatus = useComputerUseStatus();
   const showCdpPill = !!cuStatus.taskId && !cuStatus.fullOverlay;
   const mainRequest = useRef(0);
@@ -1126,6 +1306,7 @@ export default function App() {
       // Exit animation, then let Rust order the window out. Ending fully transparent
       // means the next show starts from a blank frame instead of flashing old content.
       setLeaving(true);
+      setDraggingFiles(false);
       blur([], 150);
       setTimeout(() => invoke("finish_hide"), 170);
     });
@@ -1147,7 +1328,9 @@ export default function App() {
       setIncludeContext(true);
       setAttachScreen(false);
       setLive(null);
+      mainStream.current += 1;
       setMainLive(null);
+      setMainLiveActivity(null);
       setReplyTo(null);
       setReplyFlying(false);
       clearTimeout(historyCloseTimer.current);
@@ -1260,7 +1443,9 @@ export default function App() {
       if (cancelled) return;
       takeState(await invoke<PanelState>("new_conversation"));
       setLive(null);
+      mainStream.current += 1;
       setMainLive(null);
+      setMainLiveActivity(null);
       setReplyTo(null);
       setReplyFlying(false);
       setStatus("idle");
@@ -1468,7 +1653,7 @@ export default function App() {
       mainScrollEntry.current = null;
       el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
-  }, [mode, openSeq, state?.turns.length, state?.view, mainView, mainLive, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
+  }, [mode, openSeq, state?.turns.length, state?.view, mainView, mainLive, mainLiveActivity, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
 
   /** Compact → card with the full transition: pill grows into the card, the eye
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
@@ -1477,6 +1662,19 @@ export default function App() {
   const agentBusy = isActive(agentTask);
   /** The card shows the main conversation with Fairy. */
   const isMain = mode === "card" && state?.view === "main";
+  const slashMatches = isMain && inputFocused && input !== slashDismissed && /^\/[a-z]*$/i.test(input)
+    ? slashCommands.filter(({ name }) => name.startsWith(input.toLowerCase()))
+    : [];
+  const slashActive = Math.min(slashIndex, slashMatches.length - 1);
+  const fillSlashCommand = (command: (typeof slashCommands)[number]) => {
+    setInput(command.input);
+    setSlashDismissed(command.input);
+    setSlashIndex(0);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.setSelectionRange(command.input.length, command.input.length);
+    });
+  };
   const busy = status === "thinking" || agentBusy;
 
   const expandToCard = () => {
@@ -1564,27 +1762,28 @@ export default function App() {
   };
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    getCurrentWindow()
-      .onDragDropEvent((event) => {
-        if (event.payload.type !== "drop") return;
-        const paths = event.payload.paths ?? [];
-        if (paths.length === 0) return;
+    const subscription = getCurrentWindow().onDragDropEvent(({ payload }) => {
+      // The over event only moves the pointer. Keep the file state from enter.
+      if (payload.type === "over") return;
+      if (payload.type === "enter") {
+        setDraggingFiles(payload.paths.length > 0);
+        return;
+      }
+      setDraggingFiles(false);
+      if (payload.type === "drop") {
         setAttachedFiles((prev) => {
           const next = [...prev];
-          for (const p of paths) {
-            if (!p || next.some((x) => x.path === p)) continue;
-            const segs = p.split(/[/\\]/);
-            const name = segs[segs.length - 1] || p;
-            next.push({ name, path: p, size: 0 });
+          for (const path of payload.paths) {
             if (next.length >= 5) break;
+            if (!path || next.some((file) => file.path === path)) continue;
+            const name = path.split(/[/\\]/).pop() || path;
+            next.push({ name, path, size: 0 });
           }
           return next;
         });
-      })
-      .then((fn) => { unlisten = fn; })
-      .catch(() => {});
-    return () => { unlisten?.(); };
+      }
+    }).catch(() => null);
+    return () => { subscription.then((unlisten) => unlisten?.()); };
   }, []);
 
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1896,14 +2095,25 @@ export default function App() {
     setReplyTo(null);
     setReplyFlying(false);
     replyOriginRef.current = null;
+    const stream = ++mainStream.current;
+    setMainLiveActivity(null);
     setMainLive("");
     let reply = "";
     let frame = 0;
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
-      if (ev.kind === "delta") reply += ev.text;
+      if (mainStream.current !== stream) return;
+      if (ev.kind === "step" && ev.step.kind === "tool") {
+        setMainLiveActivity(ev.step.text);
+      } else if (ev.kind === "done" || ev.kind === "error") {
+        setMainLiveActivity(null);
+      }
+      if (ev.kind !== "delta") return;
+      setMainLiveActivity(null);
+      reply += ev.text;
       if (!frame) frame = window.setTimeout(() => {
         frame = 0;
+        if (mainStream.current !== stream) return;
         const cleaned = reply.trim();
         // Suppress the internal `[静默]` marker while streaming (e.g. when Fairy only reacts with an emoji).
         const silentPrefix =
@@ -1924,8 +2134,9 @@ export default function App() {
       invoke("frontend_log", { msg: `main_ask failed: ${e}` });
     }
     clearTimeout(frame);
+    if (mainStream.current === stream) setMainLiveActivity(null);
     await refreshMain();
-    setMainLive(null);
+    if (mainStream.current === stream) setMainLive(null);
   };
 
   const onKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1938,6 +2149,24 @@ export default function App() {
       return;
     }
     if (voice.onKeyDown(e)) return;
+    if (slashActive >= 0) {
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const change = e.key === "ArrowUp" ? -1 : 1;
+        setSlashIndex((slashActive + change + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(input);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+        e.preventDefault();
+        fillSlashCommand(slashMatches[slashActive]);
+        return;
+      }
+    }
     if (e.key === "Tab" && ghost) {
       e.preventDefault();
       setInput(ghost);
@@ -2040,7 +2269,7 @@ export default function App() {
     }, 250);
     return () => clearTimeout(t);
   }, [settled, state?.convId, state?.view, state?.turns.length, suggestionMessage]);
-  const ghost = settled && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
+  const ghost = settled && !(isMain && input.startsWith("/")) && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
 
   // Drag the card's bottom-left corner: it grows left and down, its top-right corner stays.
   const resizeRef = useRef<{ sx: number; sy: number; w: number; h: number; raf: number; last: [number, number] } | null>(null);
@@ -2102,6 +2331,25 @@ export default function App() {
 
   const composer = (
     <div className={`composer in-${mode} ${pastedImages.length > 0 ? "has-paste" : ""}`}>
+      {slashMatches.length > 0 && (
+        <div className="slash-popover" id="slash-commands" role="listbox" aria-label="快捷命令">
+          {slashMatches.map((command, index) => (
+            <div
+              id={`slash-command-${index}`}
+              className="slash-option"
+              role="option"
+              aria-selected={index === slashActive}
+              key={command.name}
+              onMouseMove={() => setSlashIndex(index)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => fillSlashCommand(command)}
+            >
+              <span className="slash-name">{command.name}</span>
+              <span className="slash-hint">{command.hint}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {pastedImages.length > 0 && (
         <div className="paste-strip">
           {pastedImages.map((src, idx) => (
@@ -2150,8 +2398,13 @@ export default function App() {
             }
             onChange={(e) => {
               setInput(e.target.value);
+              setSlashDismissed(null);
+              setSlashIndex(0);
               if (e.target.value && historyOpen) closeHistory();
             }}
+            aria-controls={slashActive >= 0 ? "slash-commands" : undefined}
+            aria-activedescendant={slashActive >= 0 ? `slash-command-${slashActive}` : undefined}
+            aria-autocomplete={isMain ? "list" : undefined}
             onPaste={onPaste}
             onCompositionStart={() => {
               composingRef.current = true;
@@ -2162,7 +2415,11 @@ export default function App() {
             }}
             onKeyDown={onKeyDown}
             onKeyUp={voice.onKeyUp}
-            onBlur={voice.onBlur}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => {
+              setInputFocused(false);
+              voice.onBlur();
+            }}
             spellCheck={false}
           />
         </div>
@@ -2180,7 +2437,7 @@ export default function App() {
         <button
           type="button"
           className="attach-btn"
-          title="添加文件"
+          data-tip="添加文件"
           aria-label="添加文件"
           onClick={() => fileInputRef.current?.click()}
         >
@@ -2200,7 +2457,7 @@ export default function App() {
             className="send stop"
             onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
             aria-label="停止"
-            title="停止"
+            data-tip="停止"
           >
             <svg viewBox="0 0 16 16" width="12" height="12">
               <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
@@ -2336,10 +2593,10 @@ export default function App() {
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
             <div className="tools">
-              <button onClick={newConversation} title="新对话" aria-label="新对话">
+              <button onClick={newConversation} data-tip="新对话" data-tip-side="below" data-tip-align="start" aria-label="新对话">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
               </button>
-              <button className={state?.pinned ? "on" : ""} onClick={togglePin} title="钉住" aria-label="钉住">
+              <button className={state?.pinned ? "on" : ""} onClick={togglePin} data-tip={state?.pinned ? "取消钉住" : "钉住"} data-tip-side="below" aria-label="钉住" aria-pressed={!!state?.pinned}>
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 2.5h4l-.6 4 2.1 2H4.5l2.1-2zM8 8.5V14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>
               </button>
             </div>
@@ -2349,7 +2606,9 @@ export default function App() {
                   <button
                     type="button"
                     className="cdp-head-pill"
-                    title="打开浏览器"
+                    data-tip="打开浏览器"
+                    data-tip-side="below"
+                    aria-label="打开浏览器"
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => invoke("cdp_browser_open").catch(() => {})}
                   >
@@ -2384,6 +2643,8 @@ export default function App() {
               <MainChat
                 view={mainView}
                 live={mainLive}
+                activity={mainLiveActivity}
+                wechatConnected={wechatConnected}
                 onOpenConv={openConversation}
                 onReply={startReply}
                 onJumpTo={jumpToMessage}
@@ -2401,14 +2662,14 @@ export default function App() {
                     <Steps steps={t.steps} running={false} />
                   </details>
                 )}
-                <Markdown text={t.answer} />
+                <TaskOutput text={t.answer} wechatConnected={wechatConnected} />
                 <div className="turn-foot">
                   <button onClick={() => navigator.clipboard.writeText(t.answer)}>拷贝</button>
                   <span>{t.model}</span>
                 </div>
               </section>
             ))}
-            {!isMain && taskShown && <TaskView task={taskShown} />}
+            {!isMain && taskShown && <TaskView task={taskShown} wechatConnected={wechatConnected} />}
             {!isMain && liveShown && (
               <section className="turn live">
                 <div className="bubble">{liveShown.question}</div>
@@ -2462,7 +2723,7 @@ export default function App() {
                   </svg>
                   <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
                   <span className="reply-pill-text">{replyTo.text}</span>
-                  <button className="reply-pill-x" onClick={clearReply} title="取消" aria-label="取消回复">
+                  <button className="reply-pill-x" onClick={clearReply} data-tip="取消回复" aria-label="取消回复">
                     <svg viewBox="0 0 16 16" width="9" height="9">
                       <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
                     </svg>
@@ -2474,14 +2735,12 @@ export default function App() {
               <div className="attach-row">
                 {attachedFiles.map((f, idx) => (
                   <div className="attach-pill" key={`${f.path}-${idx}`} title={f.name}>
-                    <svg className="attach-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
-                      <path d="M4.5 2.5h4.7L12 5.3v8.2H4.5zM9 2.5v3h3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-                    </svg>
+                    <FileIcon />
                     <span className="attach-pill-name">{f.name}</span>
                     <button
                       type="button"
                       className="attach-pill-x"
-                      title="移除"
+                      data-tip="移除"
                       aria-label={`移除 ${f.name}`}
                       onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
                     >
@@ -2506,6 +2765,7 @@ export default function App() {
             </div>
           </footer>
         </div>
+        {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}
         {isMain && replyFlying && replyTo && (
           <div className={`reply-flyer ${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
             <div className="reply-flyer-inner">

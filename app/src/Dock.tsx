@@ -266,7 +266,7 @@ export default function Dock() {
           <div
             ref={(node) => { bubbleRef.current = node; }}
             className="dock-bubble n-running shown dock-cu-stop"
-            title={cu.app}
+            data-tip={cu.app}
           >
             <span className="dock-bubble-line">
               <span className="dock-mark" />
@@ -315,7 +315,7 @@ export default function Dock() {
             ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-${top.kind} ${showBubble ? "shown" : ""}`}
             onClick={() => open(top.taskId)}
-            title="打开对话"
+            data-tip="打开对话"
           >
             <div className="dock-bubble-line">
               <span className="dock-mark" />
@@ -326,7 +326,7 @@ export default function Dock() {
               {(top.kind === "done" || top.kind === "failed") && (
                 <button
                   className="dock-x"
-                  title="知道了"
+                  data-tip="知道了"
                   aria-label="知道了"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -349,7 +349,8 @@ export default function Dock() {
                   拒绝
                 </button>
                 <button
-                  title="全部允许"
+                  data-tip="全部允许"
+                  data-tip-side="below"
                   onClick={(e) => {
                     e.stopPropagation();
                     invoke("answer_approval", { taskId: top.taskId, allow: true, rest: true });
@@ -375,7 +376,7 @@ export default function Dock() {
             ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-whisper ${showBubble ? "shown" : ""}`}
             onClick={() => acceptWhisper(whisper.id)}
-            title="展开"
+            data-tip="展开"
           >
             <div className="dock-bubble-line">
               <span className="dock-mark" />
@@ -393,7 +394,7 @@ export default function Dock() {
               )}
               <button
                 className="dock-x"
-                title="不用"
+                data-tip="不用"
                 aria-label="不用"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -414,7 +415,9 @@ export default function Dock() {
         onPointerMove={onEyePointerMove}
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
-        title="打开"
+        data-tip="打开"
+        data-tip-side="below"
+        data-tip-align="end"
       >
         <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}

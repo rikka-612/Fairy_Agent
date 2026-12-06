@@ -191,7 +191,8 @@ export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
       className={`mic mic-${v.phase} ${v.error ? "mic-err" : ""}`}
       onMouseDown={(e) => e.preventDefault()}
       onClick={v.toggle}
-      title={title}
+      data-tip={title}
+      data-tip-align="end"
       aria-label="语音输入"
       style={{ "--mic-level": v.level } as React.CSSProperties}
     >

@@ -19,7 +19,7 @@ pub enum StreamEvent {
     Look,
     /// A memory operation: a fact saved, or past conversations searched.
     Memory { op: crate::memory::MemoryOp },
-    /// One agent step started: a tool call summary or a line of narration.
+    /// A tool call started or the agent narrated a step.
     Step { step: crate::session::Step },
     /// A tool call finished.
     StepDone { id: String, ok: bool, dur_ms: u64 },

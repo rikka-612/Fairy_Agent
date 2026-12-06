@@ -959,6 +959,10 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
+fn chat_file_marker(path: &std::path::Path, name: &str, size: u64) -> String {
+    format!("[附件：{name}（{}），路径：{}]", format_file_size(size), path.display())
+}
+
 fn is_inline_text_ext(path: &std::path::Path) -> bool {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     matches!(
@@ -983,7 +987,7 @@ fn format_chat_files(files: &[ChatFileAttachment]) -> String {
         } else {
             f.name.trim().to_string()
         };
-        let mut block = format!("[附件：{name}（{}），路径：{}]", format_file_size(size), p.display());
+        let mut block = chat_file_marker(p, &name, size);
         if size > 0 && (size as usize) <= MAX_INLINE_TEXT_BYTES && is_inline_text_ext(p) {
             if let Ok(bytes) = std::fs::read(p) {
                 if let Ok(content) = std::str::from_utf8(&bytes) {
@@ -1023,6 +1027,54 @@ fn save_chat_attachment(app: AppHandle, name: String, data_base64: String) -> Re
         "path": path.to_string_lossy().to_string(),
         "size": raw.len() as u64,
     }))
+}
+
+fn regular_local_file(path: &str) -> Result<&std::path::Path, String> {
+    let file = std::path::Path::new(path);
+    if !file.is_absolute() || path.contains('\0') {
+        return Err("需要本地文件的绝对路径。".into());
+    }
+    if !file.is_file() {
+        return Err("文件不存在或不是普通文件。".into());
+    }
+    Ok(file)
+}
+
+#[tauri::command]
+async fn open_local_file(path: String) -> Result<(), String> {
+    let file = regular_local_file(&path)?;
+    #[cfg(target_os = "macos")]
+    let result = tokio::process::Command::new("/usr/bin/open").arg(file).status().await;
+    #[cfg(windows)]
+    let result = {
+        if path.contains('"') || path.chars().any(char::is_control) {
+            return Err("文件路径含有无效字符。".into());
+        }
+        // Keep the command line fixed. Expand the path once inside quotes with
+        // delayed expansion disabled, so filename characters stay literal.
+        tokio::process::Command::new("cmd.exe")
+            .args(["/d", "/v:off", "/c"])
+            .raw_arg(r#"start "" "%FAIRY_LOCAL_FILE%""#)
+            .env("FAIRY_LOCAL_FILE", file)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .status()
+            .await
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let result: std::io::Result<std::process::ExitStatus> = {
+        let _ = file;
+        Err(std::io::Error::other("当前系统不支持打开文件"))
+    };
+    let status = result.map_err(|e| format!("打开文件失败：{e}"))?;
+    if !status.success() {
+        return Err("系统无法打开这个文件。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn wechat_send_file_cmd(app: AppHandle, path: String) -> Result<String, String> {
+    wechat::send_file_or_image(&app, regular_local_file(&path)?, None).await
 }
 
 /// Say something to Fairy; the reply streams to `on_event`.
@@ -2295,6 +2347,8 @@ pub fn run() {
             main_state,
             main_ask,
             save_chat_attachment,
+            open_local_file,
+            wechat_send_file_cmd,
             suggest_next,
             reminder_answer,
             presence::presence_state,

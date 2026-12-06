@@ -7,6 +7,7 @@ let compileExpr;
 let ExprError;
 let renderPlot;
 let renderMarkdown;
+let parseChatMessage;
 
 before(async () => {
   server = await createServer({
@@ -17,7 +18,7 @@ before(async () => {
   });
   ({ compileExpr, ExprError } = await server.ssrLoadModule("/src/plot/expr.ts"));
   ({ renderPlot } = await server.ssrLoadModule("/src/plot/render.ts"));
-  ({ renderMarkdown } = await server.ssrLoadModule("/src/markdown.ts"));
+  ({ renderMarkdown, parseChatMessage } = await server.ssrLoadModule("/src/markdown.ts"));
 });
 
 after(async () => {
@@ -185,5 +186,49 @@ describe("renderMarkdown integration", () => {
     assert.ok(html.includes("(example.com)"));
     assert.ok(html.includes("<pre><code"));
     assert.ok(html.includes("const a = 1;"));
+    assert.ok(html.includes('</code><button type="button" class="code-copy-btn">'));
+  });
+});
+
+describe("chat file capsules", () => {
+  it("keeps attachment preview contents out of the display even when a preview contains its own closing tag", () => {
+    const source = [
+      "请看这两份文件",
+      "",
+      "[附件：报告（初稿）.txt（38 B），路径：/tmp/报告 [初稿].txt]",
+      '<file name="报告（初稿）.txt">',
+      "private preview",
+      "</file>",
+      "still part of the preview",
+      "</file>",
+      "",
+      "[附件：总结.pdf（2.0 KB），路径：C:\\我的文档\\总结.pdf]",
+    ].join("\n");
+    assert.deepEqual(parseChatMessage(source), {
+      text: "请看这两份文件",
+      files: [
+        { name: "报告（初稿）.txt", size: "38 B", path: "/tmp/报告 [初稿].txt" },
+        { name: "总结.pdf", size: "2.0 KB", path: "C:\\我的文档\\总结.pdf" },
+      ],
+    });
+  });
+
+  it("extracts output links and paths while preserving fenced examples and web links", () => {
+    const source = [
+      "生成了 [报告.pdf](</tmp/我的报告 (2).pdf>)，并保存了 `C:\\Export\\结果.csv`。",
+      "[文档](https://example.com/report.pdf)",
+      "",
+      "```md",
+      "[示例](/tmp/example.pdf)",
+      "```",
+    ].join("\n");
+    const { text, files } = parseChatMessage(source, true);
+    assert.deepEqual(files, [
+      { name: "报告.pdf", path: "/tmp/我的报告 (2).pdf" },
+      { name: "结果.csv", path: "C:\\Export\\结果.csv" },
+    ]);
+    assert.ok(text.includes("生成了 报告.pdf，并保存了 结果.csv。"));
+    assert.ok(text.includes("[文档](https://example.com/report.pdf)"));
+    assert.ok(text.includes("```md\n[示例](/tmp/example.pdf)\n```"));
   });
 });
