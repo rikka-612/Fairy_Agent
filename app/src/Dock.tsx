@@ -415,9 +415,6 @@ export default function Dock() {
         onPointerMove={onEyePointerMove}
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
-        data-tip="打开"
-        data-tip-side="below"
-        data-tip-align="end"
       >
         <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}

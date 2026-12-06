@@ -2256,7 +2256,29 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 
 .tracker-head { margin-left: auto; flex: none; }
 .cdp-head-pill + .tracker-head,
+.tracker-head + .tracker-head,
 .tracker-head + .head-ctx { margin-left: 0; }
+.checklist-popover-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.checklist-popover-title {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.checklist-popover-title:hover { color: var(--accent); text-decoration: underline; }
+.checklist-popover-items { gap: 4px; }
+.checklist-popover-items .checklist-text { font-size: 12px; }
 .tracker-pill {
   padding: 2px 9px;
   border: 1px solid var(--hairline);

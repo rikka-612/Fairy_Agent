@@ -269,3 +269,21 @@ export function renderChatMarkdown(text: string, streaming = false) {
   const env: RenderEnv = { streaming, src: text, deliverables };
   return { html: md.render(text, env), deliverables };
 }
+
+export type ExtractedChecklist = { data: Checklist; index: number };
+
+/** Extract checklist cards from a message using the exact same parser & index rules as renderChatMarkdown. */
+export function extractChecklists(source: string): ExtractedChecklist[] {
+  if (!source.includes("checklist")) return [];
+  const results: ExtractedChecklist[] = [];
+  for (const token of md.parse(source, {})) {
+    if (token.type !== "fence") continue;
+    const lang = token.info.trim().split(/\s+/)[0]?.toLowerCase();
+    if (lang !== "checklist") continue;
+    const card = parseCard("checklist", token.content, results.length);
+    if (card && card.kind === "checklist") {
+      results.push({ data: card.data, index: card.index });
+    }
+  }
+  return results;
+}

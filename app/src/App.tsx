@@ -4,7 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
-import { parseChatMessage, renderChatMarkdown, type ChatFile } from "./markdown";
+import { extractChecklists, parseChatMessage, renderChatMarkdown, type ChatFile } from "./markdown";
 import { copyFromButton } from "./clipboard";
 import { ChecklistCard, DeliverablesContext, DraftCard, FigureActions, useChecklistStates } from "./InteractiveCards";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
@@ -983,6 +983,171 @@ function lastTrackerCheck(checked: number) {
   if (minutes < 60) return `${minutes} 分钟前`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
   return `${Math.floor(minutes / 1440)} 天前`;
+}
+
+const EMPTY_MAIN_MSGS: MainMsg[] = [];
+function ChecklistPill({
+  messages,
+  checklists,
+  onJumpTo,
+}: {
+  messages: MainMsg[];
+  checklists: ReturnType<typeof useChecklistStates>;
+  onJumpTo: (msgId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState("");
+  const root = useRef<HTMLDivElement>(null);
+  const pill = useRef<HTMLButtonElement>(null);
+
+  const parsed = useMemo(() => {
+    const out: Array<{ msgId: string; checklistId: string; title: string; items: ReturnType<typeof extractChecklists>[number]["data"]["items"] }> = [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role !== "fairy" || !m.id) continue;
+      const cards = extractChecklists(m.text);
+      for (let j = cards.length - 1; j >= 0; j--) {
+        const card = cards[j];
+        const checklistId = card.index ? `${m.id}-checklist-${card.index}` : m.id;
+        out.push({ msgId: m.id, checklistId, title: card.data.title, items: card.data.items });
+      }
+    }
+    return out;
+  }, [messages]);
+
+  const active = useMemo(() => {
+    const out: Array<{
+      msgId: string;
+      checklistId: string;
+      title: string;
+      completed: number;
+      remaining: number;
+      items: Array<{ id: string; text: string; done: boolean; note?: string }>;
+    }> = [];
+    for (const entry of parsed) {
+      const items = entry.items.map((item) => ({
+        ...item,
+        done: checklists.states.get(`${entry.checklistId}:${item.id}`) ?? item.done,
+      }));
+      const completed = items.filter((item) => item.done).length;
+      const remaining = items.length - completed;
+      if (remaining > 0) {
+        out.push({ ...entry, items, completed, remaining });
+      }
+    }
+    return out;
+  }, [parsed, checklists.states]);
+
+  const totalRemaining = active.reduce((sum, entry) => sum + entry.remaining, 0);
+
+  useEffect(() => {
+    if (active.length === 0) setOpen(false);
+  }, [active.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      pill.current?.focus();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape, true);
+    };
+  }, [open]);
+
+  async function toggleItem(checklistId: string, itemId: string, done: boolean) {
+    const key = `${checklistId}:${itemId}`;
+    if (pending.has(key)) return;
+    setError("");
+    setPending((previous) => new Set(previous).add(key));
+    try {
+      await checklists.toggle(checklistId, itemId, done);
+    } catch (reason) {
+      setError(`清单更新失败 · ${reason}`);
+    } finally {
+      setPending((previous) => {
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  if (active.length === 0) return null;
+  const tip = active.length > 1
+    ? `${active.length} 份清单 · ${totalRemaining} 项待办`
+    : `${totalRemaining} 项待办`;
+
+  return (
+    <div className="tracker-head" ref={root} onMouseDown={(event) => event.stopPropagation()}>
+      <button
+        ref={pill}
+        className="tracker-pill"
+        type="button"
+        data-tip={tip}
+        data-tip-side="below"
+        aria-expanded={open}
+        aria-controls={open ? "checklist-popover" : undefined}
+        onClick={() => { setOpen(!open); setError(""); }}
+      >
+        todo · {totalRemaining}
+      </button>
+      {open && (
+        <div id="checklist-popover" className="tracker-popover checklist-popover" role="region" aria-label="待办清单">
+          {error && <p className="tracker-error" role="alert">{error}</p>}
+          <ul>
+            {active.map((entry) => (
+              <li className="tracker-row" key={entry.checklistId}>
+                <div className="checklist-popover-head">
+                  <button
+                    type="button"
+                    className="checklist-popover-title"
+                    title="定位到消息"
+                    onClick={() => {
+                      setOpen(false);
+                      onJumpTo(entry.msgId);
+                    }}
+                  >
+                    {entry.title}
+                  </button>
+                  <span className="checklist-count">{entry.completed}/{entry.items.length}</span>
+                </div>
+                <ul className="checklist-items checklist-popover-items">
+                  {entry.items.map((item) => {
+                    const key = `${entry.checklistId}:${item.id}`;
+                    const busy = pending.has(key);
+                    return (
+                      <li className={`checklist-item${item.done ? " done" : ""}`} key={item.id}>
+                        <label className="checklist-label">
+                          <input
+                            type="checkbox"
+                            checked={item.done}
+                            aria-disabled={busy}
+                            onChange={(e) => { if (!busy) void toggleItem(entry.checklistId, item.id, e.currentTarget.checked); }}
+                          />
+                          <span className="checklist-box" aria-hidden="true" />
+                          <span className="checklist-text">{item.text}</span>
+                        </label>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function TrackerPill() {
@@ -2615,6 +2780,7 @@ export default function App() {
                     <span>chrome</span>
                   </button>
                 )}
+                <ChecklistPill messages={mainView?.messages ?? EMPTY_MAIN_MSGS} checklists={checklists} onJumpTo={jumpToMessage} />
                 <TrackerPill />
                 <span className="head-ctx main-title">Fairy</span>
               </>

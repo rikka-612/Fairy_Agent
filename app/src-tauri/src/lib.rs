@@ -1075,32 +1075,78 @@ fn regular_local_file(path: &str) -> Result<&std::path::Path, String> {
 async fn open_local_file(path: String) -> Result<(), String> {
     let file = regular_local_file(&path)?;
     #[cfg(target_os = "macos")]
-    let result = tokio::process::Command::new("/usr/bin/open").arg(file).status().await;
+    {
+        let output = tokio::process::Command::new("/usr/bin/open")
+            .arg(file)
+            .output()
+            .await
+            .map_err(|e| format!("打开文件失败：{e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        crate::log!("open_local_file: /usr/bin/open failed for {}: {}", path, stderr.trim());
+        let is_text = file
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "txt" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv"
+                        | "log" | "xml" | "html" | "css" | "js" | "ts" | "tsx" | "jsx" | "py"
+                        | "rs" | "sh" | "sql" | "ini" | "cfg" | "conf" | "tex" | "bib" | "rst"
+                )
+            })
+            .unwrap_or(false);
+        if is_text {
+            if let Ok(status) = tokio::process::Command::new("/usr/bin/open")
+                .args(["-t"])
+                .arg(file)
+                .status()
+                .await
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Ok(status) = tokio::process::Command::new("/usr/bin/open")
+            .args(["-R"])
+            .arg(file)
+            .status()
+            .await
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+        return Err("系统无法打开这个文件。".into());
+    }
     #[cfg(windows)]
-    let result = {
+    {
         if path.contains('"') || path.chars().any(char::is_control) {
             return Err("文件路径含有无效字符。".into());
         }
         // Keep the command line fixed. Expand the path once inside quotes with
         // delayed expansion disabled, so filename characters stay literal.
-        tokio::process::Command::new("cmd.exe")
+        let status = tokio::process::Command::new("cmd.exe")
             .args(["/d", "/v:off", "/c"])
             .raw_arg(r#"start "" "%FAIRY_LOCAL_FILE%""#)
             .env("FAIRY_LOCAL_FILE", file)
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .status()
             .await
-    };
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let result: std::io::Result<std::process::ExitStatus> = {
-        let _ = file;
-        Err(std::io::Error::other("当前系统不支持打开文件"))
-    };
-    let status = result.map_err(|e| format!("打开文件失败：{e}"))?;
-    if !status.success() {
-        return Err("系统无法打开这个文件。".into());
+            .map_err(|e| format!("打开文件失败：{e}"))?;
+        if !status.success() {
+            return Err("系统无法打开这个文件。".into());
+        }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = file;
+        Err("当前系统不支持打开文件。".into())
+    }
 }
 
 #[tauri::command]
