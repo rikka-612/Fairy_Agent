@@ -2108,8 +2108,8 @@ pub fn run() {
     tauri::Builder::default()
         // One instance only (two would fight over the hotkey): launching again from the
         // Start menu or the desktop just brings Fairy up.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if app.state::<App>().cfg.api_key.trim().is_empty() {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if argv.iter().any(|a| a == "--welcome") || app.state::<App>().cfg.api_key.trim().is_empty() {
                 onboard::show_welcome(app);
             } else {
                 show_main(app);
@@ -2304,7 +2304,7 @@ pub fn run() {
             wake::setup();
             resume_interrupted(app.handle());
             // First run: nothing works without a key, so that is all we ask for.
-            if app.state::<App>().cfg.api_key.trim().is_empty() {
+            if std::env::args().any(|a| a == "--welcome") || app.state::<App>().cfg.api_key.trim().is_empty() {
                 onboard::show_welcome(app.handle());
             } else {
                 onboard::greet_if_new(app.handle());
