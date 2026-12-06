@@ -321,7 +321,7 @@ fn hinted_provider(key: &str) -> Option<&'static ProviderSpec> {
     if key.starts_with("sk-or-v1-") {
         return find("openrouter");
     }
-    if key.starts_with("AIza") {
+    if key.starts_with("AIza") || key.starts_with("AQ.") {
         return find("google");
     }
     if key.starts_with("gsk_") {
@@ -424,9 +424,6 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
-    }
-    if key.starts_with("AQ.") {
-        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
     }
     let dir = config_dir(&app);
     let cfg = Config::load(&dir);
@@ -545,8 +542,9 @@ fn filter_chat_models(ids: &[String], prefer: &[&str]) -> Vec<String> {
     let mut deduped: Vec<String> = Vec::new();
     for id in ids {
         let trimmed = id.trim();
-        if !trimmed.is_empty() && !deduped.iter().any(|x| x == trimmed) {
-            deduped.push(trimmed.to_string());
+        let clean = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+        if !clean.is_empty() && !deduped.iter().any(|x| x == clean) {
+            deduped.push(clean.to_string());
         }
     }
     let chat_only: Vec<String> = deduped
@@ -628,9 +626,6 @@ pub async fn probe_welcome_key(key: String, slot: String) -> WelcomeKeyProbe {
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
-    }
-    if key.starts_with("AQ.") {
-        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
     }
 
     let hint = hinted_provider(&key);
@@ -827,9 +822,6 @@ pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
-    }
-    if key.starts_with("AQ.") {
-        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
     }
     let ds = DEEPSEEK_BASE;
     let (mut result, _) = probe(ds, &key, false).await;
