@@ -400,6 +400,17 @@ fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
         return false;
     };
     let st = app.state::<App>();
+    if !matches!(cmd, RemoteControl::Resume) && st.workflows.checkpoint_code().is_some() {
+        if st.tasks.pending_approval().is_some() {
+            push_reply(app, "有多个操作在等待确认，请在 Fairy 里选择要处理的卡片。");
+            return true;
+        }
+        let allow = matches!(cmd, RemoteControl::Allow | RemoteControl::AllowRest);
+        if st.workflows.answer_pending_checkpoint(app, allow) {
+            push_reply(app, if allow { "已批准工作流继续执行。" } else { "已取消工作流。" });
+            return true;
+        }
+    }
     match cmd {
         RemoteControl::Resume => {
             if computer::resume_cdp_handoff_if_waiting(app) {

@@ -1,0 +1,69 @@
+const el = id => document.getElementById(id);
+let tab;
+let origin;
+let state;
+let initialized = false;
+let localError = "";
+
+const ask = (type, args = {}) => chrome.runtime.sendMessage({ type, ...args });
+
+async function refresh() {
+  state = await ask("status");
+  const status = el("status");
+  status.textContent = state.connected ? "已连接 Fairy" : state.pairing ? "正在连接 Fairy…" : "未连接";
+  status.dataset.online = state.connected;
+  el("pair").hidden = state.connected;
+  if (!initialized) {
+    el("port").value = state.port;
+    initialized = true;
+  }
+  const site = el("site");
+  site.textContent = origin ? `当前网站 · ${new URL(tab.url).hostname}` : "请先打开要示范的网页";
+  el("actions").hidden = !state.connected;
+  el("start").hidden = state.recording;
+  el("start").disabled = !origin;
+  el("start").textContent = state.armed ? "授权并开始录制" : "开始示范录制";
+  el("authorize").disabled = !origin;
+  el("stop").hidden = !state.recording && !state.armed;
+  const message = localError || state.error || (state.unavailable ? "录制已暂停。登录后会继续，也可授权当前网站。" : "");
+  el("notice").textContent = message;
+  el("notice").hidden = !message;
+}
+
+el("pair").addEventListener("submit", async event => {
+  event.preventDefault();
+  localError = "";
+  const result = await ask("pair", { port: Number(el("port").value), code: el("code").value });
+  localError = result.error || "";
+  el("code").value = "";
+  await refresh();
+});
+
+async function grant(type) {
+  if (!origin) return;
+  try {
+    // This call must run in the popup's user gesture.
+    if (!await chrome.permissions.request({ origins: [origin] })) localError = "请允许扩展访问当前网站";
+    else localError = (await ask(type, { tabId: tab.id })).error || "";
+  } catch {
+    localError = "无法授权当前网站";
+  }
+  await refresh();
+}
+
+el("start").onclick = () => grant("start_record");
+el("authorize").onclick = () => grant("authorize");
+el("stop").onclick = async () => {
+  localError = (await ask("stop_record")).error || "";
+  await refresh();
+};
+
+(async () => {
+  [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  try {
+    const url = new URL(tab.url);
+    if (["http:", "https:"].includes(url.protocol)) origin = `${url.protocol}//${url.hostname}/*`;
+  } catch {}
+  await refresh();
+  setInterval(refresh, 800);
+})();

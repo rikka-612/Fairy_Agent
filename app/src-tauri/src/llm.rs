@@ -174,13 +174,7 @@ impl Llm {
     /// as memory cards). None on any failure.
     pub async fn complete_json(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
         let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let mut body = json!({
-            "model": model,
-            "messages": messages,
-            "response_format": {"type": "json_object"},
-        });
-        // Background extraction: little thinking (none on providers that switch it).
-        set_effort(&mut body, cfg, if cfg.base_url.contains("bigmodel.cn") { "none" } else { "low" });
+        let body = Self::json_body(cfg, model, messages);
         // Rate limits, overload, timeouts and dropped connections are retried with
         // backoff, each attempt with a deadline. The request runs as a task of its own
         // on the runtime, so it is read as soon as its connection has data, however
@@ -214,6 +208,30 @@ impl Llm {
         .await
         .ok()
         .flatten()?;
+        Self::json_completion(&v)
+    }
+
+    /// A single cancellable JSON request for an interactive recovery attempt.
+    pub async fn complete_json_once(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
+        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let response = self.http.post(url).bearer_auth(&cfg.api_key)
+            .json(&Self::json_body(cfg, model, messages)).send().await.ok()?;
+        let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
+        Self::json_completion(&value)
+    }
+
+    fn json_body(cfg: &Config, model: &str, messages: Vec<Value>) -> Value {
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+        });
+        // Background extraction: little thinking (none on providers that switch it).
+        set_effort(&mut body, cfg, if cfg.base_url.contains("bigmodel.cn") { "none" } else { "low" });
+        body
+    }
+
+    fn json_completion(v: &Value) -> Option<Value> {
         let text = v["choices"][0]["message"]["content"].as_str()?;
         serde_json::from_str(text.trim().trim_start_matches("```json").trim_end_matches("```")).ok()
     }

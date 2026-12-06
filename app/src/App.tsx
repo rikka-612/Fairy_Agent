@@ -9,6 +9,7 @@ import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
 import { WechatForm } from "./WechatForm";
+import { BrowserBridgeCard, WorkflowCard } from "./WorkflowCard";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
@@ -68,7 +69,7 @@ type MainMsg = {
 };
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
-type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingActionApproval?: string | null };
+type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingActionApproval?: string | null; pendingWorkflowCheckpoint?: string | null };
 const TRACKER_NOTICE = "tracker:notice";
 type PanelState = {
   mode: Mode;
@@ -581,6 +582,8 @@ function MainChat({
                 : <Markdown text={m.text} />)}
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.form === "wechat" && <WechatForm />}
+              {m.form === "browser-bridge" && <BrowserBridgeCard />}
+              {m.form?.startsWith("workflow:") && <WorkflowCard id={m.form.slice("workflow:".length)} />}
               {m.form?.startsWith("mcp-secret:") && <McpSecretForm msgId={m.id} name={m.form.slice("mcp-secret:".length)} />}
               {m.form === "mcp-secret-done" && <div className="mail-form done">MCP 凭据已保存</div>}
               {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
@@ -625,18 +628,25 @@ function MainChat({
                 </div>
               )}
               {m.actionApproval?.preview && <pre className="action-preview">{m.actionApproval.preview}</pre>}
-              {m.actionApproval && (
-                !m.actionApproval.decision && view?.pendingActionApproval === m.actionApproval.code ? (
+              {m.actionApproval && (() => {
+                const card = m.actionApproval;
+                const workflow = card.action === "workflow_checkpoint";
+                const pending = workflow ? view?.pendingWorkflowCheckpoint : view?.pendingActionApproval;
+                const answerAction = (allow: boolean) => invoke(
+                  workflow ? "workflow_answer_checkpoint" : "action_approval_answer",
+                  { msgId: m.id, code: card.code, allow },
+                );
+                return !card.decision && pending === card.code ? (
                   <div className="main-approve">
-                    <button onClick={() => invoke("action_approval_answer", { msgId: m.id, code: m.actionApproval!.code, allow: false })}>取消</button>
-                    <button className="primary" onClick={() => invoke("action_approval_answer", { msgId: m.id, code: m.actionApproval!.code, allow: true })}>{m.actionApproval.retry ? "重试" : "确认执行"}</button>
+                    <button onClick={() => void answerAction(false)}>取消</button>
+                    <button className="primary" onClick={() => void answerAction(true)}>{workflow ? "允许继续" : card.retry ? "重试" : "确认执行"}</button>
                   </div>
                 ) : (
-                  <div className={`cu-consent-state ${m.actionApproval.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
-                    {m.actionApproval.decision === "allowed" ? "已确认" : m.actionApproval.decision === "refused" ? "已取消" : "已失效"}
+                  <div className={`cu-consent-state ${card.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
+                    {card.decision === "allowed" ? "已确认" : card.decision === "refused" ? "已取消" : "已失效"}
                   </div>
                 )
-              )}
+              })()}
             </div>
             {m.text && (
               <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复这条消息" aria-label="回复这条消息">
@@ -1024,6 +1034,8 @@ export default function App() {
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
   const [pastedImages, setPastedImages] = useState<string[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<{ name: string; path: string; size: number }[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
   const eyeSlotRef = useRef<HTMLDivElement>(null);
@@ -1505,42 +1517,111 @@ export default function App() {
       img.src = url;
     });
 
-  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const blobs: Blob[] = [];
-    for (const item of Array.from(dt.items)) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        const f = item.getAsFile();
-        if (f) blobs.push(f);
-      }
+  const readFileBase64 = (file: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = typeof reader.result === "string" ? reader.result : "";
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+      reader.readAsDataURL(file);
+    });
+
+  const addFileObjects = async (files: File[]) => {
+    const imgFiles: File[] = [];
+    const docFiles: File[] = [];
+    for (const f of files) {
+      if (f.type.startsWith("image/")) imgFiles.push(f);
+      else docFiles.push(f);
     }
-    if (blobs.length === 0) {
-      for (const f of Array.from(dt.files)) {
-        if (f.type.startsWith("image/")) blobs.push(f);
-      }
-    }
-    if (blobs.length === 0) return;
-    e.preventDefault();
-    Promise.all(blobs.slice(0, 4).map(compressPastedImage)).then((urls) => {
+    if (imgFiles.length > 0) {
+      const urls = await Promise.all(imgFiles.slice(0, 4).map(compressPastedImage));
       const valid = urls.filter((u): u is string => !!u);
       if (valid.length > 0) {
         setPastedImages((prev) => [...prev, ...valid].slice(0, 4));
       }
-    });
+    }
+    for (const f of docFiles.slice(0, 5)) {
+      if (f.size > 25 * 1024 * 1024) continue;
+      try {
+        const dataBase64 = await readFileBase64(f);
+        const saved = await invoke<{ name: string; path: string; size: number }>("save_chat_attachment", {
+          name: f.name || "attachment",
+          dataBase64,
+        });
+        setAttachedFiles((prev) => {
+          if (prev.some((x) => x.path === saved.path)) return prev;
+          return [...prev, saved].slice(0, 5);
+        });
+      } catch (err) {
+        invoke("frontend_log", { msg: `save_chat_attachment failed: ${err}` });
+      }
+    }
+  };
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    getCurrentWindow()
+      .onDragDropEvent((event) => {
+        if (event.payload.type !== "drop") return;
+        const paths = event.payload.paths ?? [];
+        if (paths.length === 0) return;
+        setAttachedFiles((prev) => {
+          const next = [...prev];
+          for (const p of paths) {
+            if (!p || next.some((x) => x.path === p)) continue;
+            const segs = p.split(/[/\\]/);
+            const name = segs[segs.length - 1] || p;
+            next.push({ name, path: p, size: 0 });
+            if (next.length >= 5) break;
+          }
+          return next;
+        });
+      })
+      .then((fn) => { unlisten = fn; })
+      .catch(() => {});
+    return () => { unlisten?.(); };
+  }, []);
+
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    for (const item of Array.from(dt.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length === 0) {
+      for (const f of Array.from(dt.files)) {
+        files.push(f);
+      }
+    }
+    if (files.length === 0) return;
+    e.preventDefault();
+    void addFileObjects(files);
   };
 
   const send = async (deep: boolean) => {
-    // With selected text or pasted images attached, an empty input is still valid.
+    // With selected text, pasted images, or attached files, an empty input is still valid.
     const imgs = pastedImages;
+    const files = attachedFiles;
     const question =
       input.trim() ||
-      (imgs.length > 0 ? (imgs.length > 1 ? "看看这些图" : "看看这张图") : canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
+      (files.length > 0
+        ? (files.length > 1 ? "请看看我发的这些文件" : "请看看我发的这个文件")
+        : imgs.length > 0
+          ? (imgs.length > 1 ? "看看这些图" : "看看这张图")
+          : canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
     if (!question || busy) return;
     const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
     setInput("");
     setPastedImages([]);
+    setAttachedFiles([]);
     setMetrics("");
     setStatus("thinking");
     const pinnedScreen = (attachScreen && !!state?.screenThumb) || imgs.length > 0;
@@ -1588,7 +1669,7 @@ export default function App() {
       if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
-      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, onEvent: channel });
+      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, files, onEvent: channel });
     } catch (e) {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
@@ -1797,13 +1878,19 @@ export default function App() {
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
     const imgs = pastedImages;
-    const text = input.trim() || (imgs.length > 0 ? (imgs.length > 1 ? "看看这些图" : "看看这张图") : "");
+    const files = attachedFiles;
+    const text =
+      input.trim() ||
+      (files.length > 0
+        ? (files.length > 1 ? "请看看我发的这些文件" : "请看看我发的这个文件")
+        : imgs.length > 0 ? (imgs.length > 1 ? "看看这些图" : "看看这张图") : "");
     if (!text || mainLive !== null) return;
     const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
     const target = replyTo;
     setInput("");
     setPastedImages([]);
+    setAttachedFiles([]);
     setReplyTo(null);
     setReplyFlying(false);
     replyOriginRef.current = null;
@@ -1830,7 +1917,7 @@ export default function App() {
       }, 16);
     };
     try {
-      await invoke("main_ask", { text, replyTo: target?.id ?? null, voice: dictated, images: imgs, onEvent: channel });
+      await invoke("main_ask", { text, replyTo: target?.id ?? null, voice: dictated, images: imgs, files, onEvent: channel });
     } catch (e) {
       invoke("frontend_log", { msg: `main_ask failed: ${e}` });
     }
@@ -2077,9 +2164,31 @@ export default function App() {
             spellCheck={false}
           />
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const list = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = "";
+            if (list.length > 0) void addFileObjects(list);
+          }}
+        />
+        <button
+          type="button"
+          className="attach-btn"
+          title="添加文件（也可直接拖入窗口）"
+          aria-label="添加文件"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
+            <path d="M10.8 4.2 5.9 9.1a1.6 1.6 0 1 0 2.3 2.3l5.1-5.1a3 3 0 1 0-4.2-4.2L3.8 7.4a4.4 4.4 0 1 0 6.2 6.2l4.1-4.1" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
         <MicButton v={voice} />
         {isMain ? (
-          <button className={`send ${input.trim() || pastedImages.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
+          <button className={`send ${input.trim() || pastedImages.length > 0 || attachedFiles.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
             <svg viewBox="0 0 16 16" width="14" height="14">
               <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -2096,7 +2205,7 @@ export default function App() {
             </svg>
           </button>
         ) : (
-          <button className={`send ${input.trim() || canAskSelection || pastedImages.length > 0 ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
+          <button className={`send ${input.trim() || canAskSelection || pastedImages.length > 0 || attachedFiles.length > 0 ? "ready" : ""}`} onClick={() => send(false)} aria-label="发送">
             <svg viewBox="0 0 16 16" width="14" height="14">
               <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -2357,6 +2466,29 @@ export default function App() {
                     </svg>
                   </button>
                 </div>
+              </div>
+            )}
+            {attachedFiles.length > 0 && (
+              <div className="attach-row">
+                {attachedFiles.map((f, idx) => (
+                  <div className="attach-pill" key={`${f.path}-${idx}`} title={f.name}>
+                    <svg className="attach-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
+                      <path d="M4.5 2.5h4.7L12 5.3v8.2H4.5zM9 2.5v3h3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                    </svg>
+                    <span className="attach-pill-name">{f.name}</span>
+                    <button
+                      type="button"
+                      className="attach-pill-x"
+                      title="移除附件"
+                      aria-label={`移除 ${f.name}`}
+                      onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <svg viewBox="0 0 16 16" width="9" height="9">
+                        <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
             {composer}

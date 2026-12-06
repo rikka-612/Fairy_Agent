@@ -112,7 +112,7 @@ export function WechatForm() {
         <span className={`wx-dot ${phase === "confirmed" ? "on" : ""}`} />
         <span className="wx-title">个人微信连接（iLink）</span>
         {phase === "confirmed" && (
-          <button type="button" className="wx-btn ghost" onClick={disconnect}>
+          <button type="button" className="wx-btn wx-btn-subtle" onClick={disconnect}>
             断开连接
           </button>
         )}

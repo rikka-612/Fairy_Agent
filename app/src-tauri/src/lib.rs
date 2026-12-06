@@ -36,6 +36,7 @@ mod session;
 mod tasks;
 mod timeline;
 mod trackers;
+mod workflows;
 
 use config::Config;
 use context::{PrevFocus, Snapshot};
@@ -73,6 +74,7 @@ struct App {
     /// Reminders, routines and Fairy's follow-ups (schedule.rs).
     schedule: schedule::Schedule,
     pub trackers: Arc<trackers::Trackers>,
+    pub workflows: Arc<workflows::Workflows>,
     /// The user's mailbox, read only (mail/).
     mail: mail::Mail,
     pub mcp: mcp::McpManager,
@@ -915,6 +917,113 @@ fn reminder_answer(app: AppHandle, state: State<App>, msg_id: String, minutes: i
     presence::refresh(&app);
 }
 
+#[derive(serde::Deserialize)]
+struct ChatFileAttachment {
+    name: String,
+    path: String,
+    #[serde(default)]
+    size: u64,
+}
+
+const MAX_CHAT_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_INLINE_TEXT_BYTES: usize = 16 * 1024;
+
+fn sanitize_chat_filename(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() { "file.bin".into() } else { trimmed.to_string() }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn is_inline_text_ext(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt" | "md" | "markdown" | "csv" | "tsv" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "xml"
+            | "log" | "ini" | "conf" | "cfg" | "env" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx"
+            | "html" | "css" | "sql" | "sh" | "bash" | "zsh" | "ps1" | "c" | "cpp" | "h" | "hpp"
+            | "java" | "go" | "rb" | "swift" | "kt" | "tex"
+    )
+}
+
+fn format_chat_files(files: &[ChatFileAttachment]) -> String {
+    let mut parts = Vec::new();
+    for f in files.iter().take(5) {
+        let p = std::path::Path::new(f.path.trim());
+        if f.path.trim().is_empty() || !p.is_file() {
+            continue;
+        }
+        let size = if f.size > 0 { f.size } else { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) };
+        let name = if f.name.trim().is_empty() {
+            p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string()
+        } else {
+            f.name.trim().to_string()
+        };
+        let mut block = format!("[附件：{name}（{}），路径：{}]", format_file_size(size), p.display());
+        if size > 0 && (size as usize) <= MAX_INLINE_TEXT_BYTES && is_inline_text_ext(p) {
+            if let Ok(bytes) = std::fs::read(p) {
+                if let Ok(content) = std::str::from_utf8(&bytes) {
+                    let preview: String = content.chars().take(6000).collect();
+                    block.push_str(&format!("\n<file name=\"{name}\">\n{preview}\n</file>"));
+                }
+            }
+        }
+        parts.push(block);
+    }
+    parts.join("\n\n")
+}
+
+#[tauri::command]
+fn save_chat_attachment(app: AppHandle, name: String, data_base64: String) -> Result<serde_json::Value, String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| format!("文件解码失败：{e}"))?;
+    if raw.is_empty() {
+        return Err("文件为空".into());
+    }
+    if raw.len() > MAX_CHAT_UPLOAD_BYTES {
+        return Err(format!("文件过大（上限 {}）", format_file_size(MAX_CHAT_UPLOAD_BYTES as u64)));
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("chat-uploads");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建附件目录失败：{e}"))?;
+    let safe = sanitize_chat_filename(&name);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("{ts}-{safe}"));
+    std::fs::write(&path, &raw).map_err(|e| format!("保存附件失败：{e}"))?;
+    Ok(serde_json::json!({
+        "name": safe,
+        "path": path.to_string_lossy().to_string(),
+        "size": raw.len() as u64,
+    }))
+}
+
 /// Say something to Fairy; the reply streams to `on_event`.
 #[tauri::command]
 async fn main_ask(
@@ -923,6 +1032,7 @@ async fn main_ask(
     reply_to: Option<String>,
     voice: Option<bool>,
     images: Option<Vec<String>>,
+    files: Option<Vec<ChatFileAttachment>>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let imgs: Vec<String> = images
@@ -931,9 +1041,19 @@ async fn main_ask(
         .filter(|u| u.starts_with("data:image/"))
         .take(4)
         .collect();
+    let attached = files.unwrap_or_default();
+    let file_block = format_chat_files(&attached);
     let mut text = text.trim().to_string();
-    if text.is_empty() && !imgs.is_empty() {
+    if text.is_empty() && !attached.is_empty() {
+        text = if attached.len() > 1 { "请看看我发的这些文件".into() } else { "请看看我发的这个文件".into() };
+    } else if text.is_empty() && !imgs.is_empty() {
         text = if imgs.len() > 1 { "看看这些图".into() } else { "看看这张图".into() };
+    }
+    if !file_block.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&file_block);
     }
     if !text.is_empty() {
         let st = app.state::<App>();
@@ -1496,6 +1616,7 @@ async fn ask(
     attach_screen: bool,
     voice: Option<bool>,
     images: Option<Vec<String>>,
+    files: Option<Vec<ChatFileAttachment>>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let pasted_images: Vec<String> = images
@@ -1504,6 +1625,14 @@ async fn ask(
         .filter(|u| u.starts_with("data:image/"))
         .take(4)
         .collect();
+    let file_block = format_chat_files(&files.unwrap_or_default());
+    let question = if file_block.is_empty() {
+        question
+    } else if question.trim().is_empty() {
+        format!("请看看我发的这个文件\n\n{file_block}")
+    } else {
+        format!("{}\n\n{file_block}", question.trim())
+    };
     let (model, effort) = if deep {
         (state.cfg.deep_model().to_string(), state.cfg.deep_effort.clone())
     } else {
@@ -1900,6 +2029,7 @@ pub fn run() {
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let trackers = Arc::new(trackers::Trackers::load(doc("trackers"), cfg.use_proxy));
+            let workflows = Arc::new(workflows::Workflows::new(data.join("workflows"), doc("workflows_bridge")));
             let mail = mail::Mail::load(db.clone(), &cfg);
             let wechat = wechat::Wechat::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
@@ -1907,6 +2037,7 @@ pub fn run() {
             app.manage(App {
                 schedule,
                 trackers,
+                workflows,
                 mail,
                 mcp: mcp::McpManager::new(&config_dir),
                 wechat,
@@ -2033,6 +2164,7 @@ pub fn run() {
             reflect::setup(app.handle());
             schedule::setup(app.handle());
             trackers::setup(app.handle());
+            workflows::setup(app.handle());
             mail::setup(app.handle());
             #[cfg(debug_assertions)]
             evaldrive::setup(app.handle());
@@ -2141,6 +2273,12 @@ pub fn run() {
             trackers::tracker_toggle_pause,
             trackers::tracker_delete,
             trackers::tracker_run_now,
+            workflows::workflow_bridge_status,
+            workflows::workflow_bridge_pair_code,
+            workflows::workflow_open_extension_dir,
+            workflows::workflow_list_cmd,
+            workflows::workflow_run_cmd,
+            workflows::workflow_answer_checkpoint,
             wechat::wechat_status,
             wechat::wechat_qr_start,
             wechat::wechat_qr_poll,
@@ -2155,6 +2293,7 @@ pub fn run() {
             open_short,
             main_state,
             main_ask,
+            save_chat_attachment,
             suggest_next,
             reminder_answer,
             presence::presence_state,

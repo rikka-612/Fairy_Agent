@@ -31,8 +31,10 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 能直接回答的就直接回答。需要真的操作电脑才能做的事（读写文件、运行命令、查代码、上网查资料、多步骤的活），\
 调用 start_task 派一个助手去做：它看不到这段对话，所以 prompt 里要把目标、要求和需要的上下文写完整。\
 派出去后简单告诉用户你安排了，不要等结果，也不要假装已经做完。\n\
+用户想示范自己的 Chrome 或 Edge 工作流时，用 workflow_browser_setup 配对，workflow_record_start 开始录制，workflow_record_stop 保存。\n\
+用 workflow_list 查已有工作流及参数，用 workflow_run 重放用户指定的工作流，用户明确要求删除时用 workflow_delete。其他网页操作仍使用下方的电脑操控入口。\n\
 如果用户的需求需要操作浏览器网页（查网页、打开链接、在网页里检索/点击）或本地桌面软件界面（GUI，命令行做不了的，如备忘录、系统设置、Finder、桌面 App）：\
-一律调用 start_computer_use，绝不要用 start_task 让命令行助手去连 Chrome 或操作界面。\
+调用 start_computer_use，绝不要用 start_task 让命令行助手去连 Chrome 或操作界面。\
 其中浏览器任务（app_name 填 Chrome/Edge/浏览器）走 Fairy 内置的独立后台 Chrome（CDP，独立配置目录，完全不碰用户日常 Chrome 窗口和登录态），系统会自动审核通过并立即在后台静默执行，用户可点顶栏绿色 chrome 胶囊或 Dock 的「查看」随时打开内置浏览器查看或接管；\
 其他桌面 App 会先弹出「允许 / 拒绝」确认卡，用户同意后四周亮灯显示 Fairy is using 并执行，确认前不要说成已经开始。\n\
 任务的进展会以「后台通知」出现在对话里，用户看不到这些通知。收到后用一两句人话告诉用户：做完了就说结果（挑重点，别照抄报告）；\
@@ -151,8 +153,12 @@ impl MainMsg {
         self.taint.as_deref() == Some(TRACKER_NOTICE)
     }
 
+    fn is_workflow_notice(&self) -> bool {
+        self.taint.as_deref() == Some(WORKFLOW_NOTICE)
+    }
+
     fn visible_to_model(&self, mailbox: &str) -> bool {
-        !self.is_tracker_notice() && !self.is_legacy_scout_event()
+        !self.is_tracker_notice() && !self.is_workflow_notice() && !self.is_legacy_scout_event()
             && self.source_mailbox.as_deref().is_none_or(|source| source == mailbox)
     }
 
@@ -374,7 +380,7 @@ const MAIL_READING: &[&str] = &["mail_search", "mail_read"];
 /// What a turn holding mail content may still use: tools that only read or only
 /// make things stop (docs/email-design.md §5.3). Everything else, in particular
 /// anything that acts, persists, or approves, is neither offered nor run.
-const TAINTED_OK: &[&str] = &["stop_task", "recall", "schedule_list", "mail_search", "mail_read", "tracker_list"];
+const TAINTED_OK: &[&str] = &["stop_task", "recall", "schedule_list", "mail_search", "mail_read", "tracker_list", "workflow_list"];
 
 /// A task Fairy dispatched, as the main view shows it (a faint status line).
 #[derive(Clone, Serialize)]
@@ -399,6 +405,8 @@ pub struct MainView {
     /// Pending action confirmation code still active in memory, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_action_approval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_workflow_checkpoint: Option<String>,
 }
 
 impl Fairy {
@@ -711,7 +719,8 @@ pub fn view(app: &AppHandle) -> MainView {
     let pending = lines.iter().filter(|l| l.state == TaskState::NeedsApproval).map(|l| l.id.clone()).collect();
     let mailbox = st.mail.mailbox();
     let pending_action_approval = st.fairy.action_approval.lock().unwrap().as_ref().filter(|p| p.valid(&st.mail, &mailbox)).map(|p| p.code.clone());
-    MainView { messages: st.fairy.messages_for_view(120), tasks: lines, pending, pending_action_approval }
+    let pending_workflow_checkpoint = st.workflows.checkpoint_code();
+    MainView { messages: st.fairy.messages_for_view(120), tasks: lines, pending, pending_action_approval, pending_workflow_checkpoint }
 }
 
 pub fn main_changed(app: &AppHandle) {
@@ -722,6 +731,32 @@ pub fn main_changed(app: &AppHandle) {
 const SCOUT_NOTICE: &str = "web:scout";
 const SCOUT_REPLY: &str = "web:scout-reply";
 const TRACKER_NOTICE: &str = "tracker:notice";
+
+const WORKFLOW_NOTICE: &str = "workflow:notice";
+
+pub fn publish_workflow_notice(app: &AppHandle, text: &str, form: Option<&str>) {
+    app.state::<App>().fairy.push_full("fairy", text, None, None, !main_shown(app),
+        Some(WORKFLOW_NOTICE.into()), form.map(str::to_owned), None, None, None);
+}
+
+pub fn publish_workflow_checkpoint(app: &AppHandle, text: &str, code: &str) -> String {
+    let st = app.state::<App>();
+    let message = st.fairy.push_full("fairy", text, None, None, !main_shown(app),
+        Some(WORKFLOW_NOTICE.into()), None, None, None, None);
+    let mut data = st.fairy.data.lock().unwrap();
+    if let Some(msg) = data.messages.iter_mut().rev().find(|m| m.id == message.id) {
+        msg.action_approval = Some(ActionApprovalCard {
+            code: code.into(),
+            action: workflows::CHECKPOINT_ACTION.into(),
+            args: "{}".into(),
+            preview: None,
+            retry: false,
+            decision: None,
+        });
+        st.fairy.save_message(msg);
+    }
+    message.id
+}
 
 /// Deliver a vetted tracker notification without a tool-enabled model turn.
 pub fn deliver_event(app: &AppHandle, input: Input) {
@@ -857,6 +892,16 @@ fn publish_scout_notice(
     let st = app.state::<App>();
     let unread = !main_shown(app);
     let mut data = st.fairy.data.lock().unwrap();
+    let wx_text = if sources.is_empty() {
+        text.clone()
+    } else {
+        let hosts: Vec<&str> = sources.iter().map(|s| s.host.as_str()).filter(|h| !h.is_empty()).collect();
+        if hosts.is_empty() {
+            text.clone()
+        } else {
+            format!("{text}\n\n来源：{}", hosts.join(" · "))
+        }
+    };
     let message = MainMsg {
         id, role: "fairy".into(), text, at_ms: tasks::now_ms(),
         approval_task: None, reminder: None, acked: false, form: None, reply_to: None,
@@ -876,6 +921,8 @@ fn publish_scout_notice(
         data.unread += 1;
         st.fairy.save(&data);
     }
+    drop(data);
+    crate::wechat::push_reply(app, &wx_text);
     Ok(true)
 }
 
@@ -1190,6 +1237,7 @@ fn tools_for(
     t.extend(crate::skills::tools());
     t.extend(crate::scout::tools());
     t.extend(trackers::tools());
+    t.extend(workflows::tools());
     if can_react {
         t.push(json!({"type": "function", "function": {
             "name": "react_to_message",
@@ -1230,6 +1278,7 @@ fn tools_for(
                         && !crate::skills::USER_ONLY.contains(&n)
                         && !mcp::USER_ONLY.contains(&n)
                         && !trackers::USER_ONLY.contains(&n)
+                        && !workflows::USER_ONLY.contains(&n)
                         && !matches!(n, "wechat_setup" | "wechat_disconnect")
                 })
         });
@@ -1304,7 +1353,7 @@ fn history_messages(app: &AppHandle, mailbox: &str, scout: Option<&str>) -> Vec<
 }
 
 fn history_start(messages: &[MainMsg]) -> usize {
-    messages.iter().enumerate().rev().filter(|(_, message)| !message.is_tracker_notice())
+    messages.iter().enumerate().rev().filter(|(_, message)| !message.is_tracker_notice() && !message.is_workflow_notice())
         .nth(CONTEXT_MESSAGES - 1).map_or(0, |(index, _)| index)
 }
 
@@ -1492,6 +1541,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     };
     let can_react = user_msg_id.as_deref().is_some_and(|id| st.fairy.can_react_now(id));
     let mut reacted = false;
+    let mut reacted_emoji: Option<String> = None;
     let mut attach = false;
     let mut extra: Vec<Value> = Vec::new();
     let mut said = String::new();
@@ -1523,7 +1573,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         st.mcp.discover_pending().await;
     }
     let mut mcp_matches = Vec::new();
-    let answer = loop {
+    let answer = 'respond: loop {
         let mut msgs = vec![json!({"role": "system", "content": system_prompt(&app)})];
         msgs.extend(history_messages(&app, &mailbox, scout.as_deref()));
         if let (false, Some(last)) = (related.is_empty(), msgs.last_mut()) {
@@ -1606,6 +1656,10 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                 }
                 extra.push(llm::tool_call_message(&calls, &content, &reasoning));
                 for c in &calls {
+                    if workflows::USER_ONLY.contains(&c.name.as_str()) && (taint.is_some() || !input.is_user()) {
+                        extra.push(json!({"role":"tool","tool_call_id":c.id,"content":"只有用户发起且没有邮件内容的对话才能更改或运行工作流。"}));
+                        continue;
+                    }
                     if trackers::USER_ONLY.contains(&c.name.as_str()) && (taint.is_some() || !input.is_user()) {
                         extra.push(json!({"role":"tool","tool_call_id":c.id,"content":"只有用户发起且没有邮件内容的对话才能更改或运行跟踪器。"}));
                         continue;
@@ -1737,6 +1791,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         } else if let (Some(uid), Some(emoji)) = (user_msg_id.as_deref(), c.json()["emoji"].as_str()) {
                             if st.fairy.set_reaction(uid, emoji) {
                                 reacted = true;
+                                reacted_emoji = sanitize_emoji(emoji);
                                 main_changed(&app);
                                 if changed {
                                     "已贴上表情。因为这一轮还执行了日程/任务等操作，请简短确认一句结果，不要输出 [静默]。".to_string()
@@ -1811,6 +1866,38 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                     } else if c.name == "wechat_send_file" {
                         changed = true;
                         crate::wechat::send_file_tool(&app, &c.json()).await
+                    } else if c.name.starts_with("workflow_") {
+                        let result = workflows::run_tool(&app, &c.name, &c.json()).await;
+                        if c.name == "workflow_run" {
+                            let (text, remote) = match result {
+                                Ok(value) => {
+                                    let title = value["name"].as_str().unwrap_or("浏览器工作流");
+                                    let remote = format!("工作流「{title}」已完成。");
+                                    let details = serde_json::to_string_pretty(&value).unwrap_or_default();
+                                    let text = format!("{remote}\n\n{}",
+                                        details.lines().map(|line| format!("    {line}")).collect::<Vec<_>>().join("\n"));
+                                    (text, remote)
+                                }
+                                Err(error) => {
+                                    let text = format!("工作流未完成：{error}");
+                                    (text.clone(), text)
+                                }
+                            };
+                            publish_workflow_notice(&app, &text, None);
+                            crate::wechat::push_reply(&app, &remote);
+                            said.clear();
+                            break 'respond String::new();
+                        }
+                        match result {
+                            Ok(value) => {
+                                if c.name == "workflow_browser_setup" {
+                                    form = Some("browser-bridge".into());
+                                }
+                                changed |= workflows::USER_ONLY.contains(&c.name.as_str());
+                                value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
+                            }
+                            Err(error) => error,
+                        }
                     } else if c.name == "tracker_list" || trackers::USER_ONLY.contains(&c.name.as_str()) {
                         match trackers::run_tool(&app, &c.name, &c.json()).await {
                             Ok(value) => {
@@ -1841,7 +1928,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                             taint = Some("mail:search".into());
                         }
                     }
-                    if management || calendar || external.is_some() || c.name == mcp::SEARCH || c.name.starts_with("tracker_") {
+                    if management || calendar || external.is_some() || c.name == mcp::SEARCH || c.name.starts_with("tracker_") || c.name.starts_with("workflow_") {
                         log!("fairy: called {}", c.name);
                     } else {
                         log!("fairy: {}({}) -> {}", c.name, c.args.chars().take(120).collect::<String>(), result.chars().take(80).collect::<String>());
@@ -1879,8 +1966,11 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
     }
     // A follow-up that turned out not worth saying.
     let silent = text.trim().trim_matches(['[', ']', '【', '】']).trim() == "静默" || text.contains("[静默]");
-    if silent && computer_consent.is_none() {
+    if silent && computer_consent.is_none() && form.as_deref() != Some("browser-bridge") {
         log!("fairy: stayed silent");
+        if let Some(emoji) = reacted_emoji {
+            crate::wechat::push_reply(&app, &emoji);
+        }
     } else if !text.trim().is_empty() || form.is_some() || computer_consent.is_some() {
         let shown = main_shown(&app);
         let approval_id = approval.or(consent_task_id);
@@ -2183,7 +2273,7 @@ fn summarize_later(app: AppHandle) {
         }
         let chunk: Vec<String> = d.messages[d.summarized..d.summarized + SUMMARIZE_CHUNK]
             .iter()
-            .filter(|m| !m.is_scout_notice() && !m.is_legacy_scout_event() && !m.is_tracker_notice())
+            .filter(|m| !m.is_scout_notice() && !m.is_legacy_scout_event() && !m.is_tracker_notice() && !m.is_workflow_notice())
             .map(|m| {
                 let who = match m.role.as_str() {
                     "fairy" => "Fairy",
@@ -2468,6 +2558,23 @@ mod tests {
         }
         for offered in [&user, &event, &tainted_user, &mail] {
             assert!(offered.iter().any(|name| name == "tracker_list"));
+        }
+    }
+
+    #[test]
+    fn workflow_mutations_are_only_offered_in_clean_user_turns() {
+        let user = names(&tools(false, false, true));
+        let event = names(&tools(false, false, false));
+        let tainted_user = names(&tools(false, true, true));
+        let mail = names(&tools(false, true, false));
+        for tool in workflows::USER_ONLY {
+            assert!(user.iter().any(|name| name == tool), "{tool}");
+            for offered in [&event, &tainted_user, &mail] {
+                assert!(offered.iter().all(|name| name != tool), "{tool}");
+            }
+        }
+        for offered in [&user, &event, &tainted_user, &mail] {
+            assert!(offered.iter().any(|name| name == "workflow_list"));
         }
     }
 

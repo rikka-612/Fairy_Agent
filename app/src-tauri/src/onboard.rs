@@ -536,6 +536,8 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "use_proxy": c.use_proxy,
                 "api_key": mask(&c.api_key),
                 "agent_runtime": if c.dsh_runtime.trim().is_empty() { "未安装" } else { "已就绪" },
+                "wechat_connected": app.state::<App>().wechat.is_connected(),
+                "wechat_ready_to_push": !app.state::<App>().wechat.snapshot().context_token.is_empty(),
             })
             .to_string()
         }

@@ -2224,4 +2224,97 @@ button {
 }
 .wx-body .wx-btn { margin-left: 0; }
 .wx-btn:hover { background: var(--fill-strong, rgba(0, 0, 0, 0.08)); }
-.wx-btn.ghost { background: transparent; color: var(--fg-3); }
+.wx-btn.wx-btn-subtle { background: transparent; color: var(--fg-3); }
+
+/* Allow selecting and copying any message text (full or partial) in main chat. */
+.main-say,
+.main-say .md,
+.bubble,
+.scout-sources,
+.wx-done,
+.tracker-summary {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+.main-say button,
+.bubble button {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: pointer;
+}
+
+/* ---- Chat file attachment button & capsule strip above composer ---- */
+.attach-btn {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+.attach-btn:hover {
+  color: var(--fg);
+  background: var(--fill);
+}
+.attach-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 2px 6px;
+}
+.attach-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 190px;
+  padding: 4px 7px 4px 9px;
+  border-radius: 999px;
+  background: var(--material-strong);
+  box-shadow: var(--edge);
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 1.25;
+}
+.attach-pill-ico {
+  flex: none;
+  opacity: 0.72;
+}
+.attach-pill-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attach-pill-x {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-3);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.attach-pill-x:hover {
+  color: var(--fg);
+  background: var(--fill);
+}
+
+.workflow-card { color: var(--fg); min-width: 0; }
+.workflow-card-heading, .workflow-bridge-values { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; }
+.workflow-card-heading [data-connected="true"] { color: var(--accent); }
+.workflow-card-heading span, .workflow-card small, .workflow-directory { color: var(--fg-3); }
+.workflow-directory { font: 11px/1.4 ui-monospace, monospace; overflow-wrap: anywhere; }
+.workflow-card label { display: grid; gap: 4px; }
+.workflow-card label code { font-size: 11px; color: var(--fg-3); }
+.workflow-card textarea { font: inherit; color: inherit; background: var(--fill); border: 1px solid var(--border); border-radius: 6px; }
+.workflow-card button:disabled { opacity: .5; cursor: default; }
