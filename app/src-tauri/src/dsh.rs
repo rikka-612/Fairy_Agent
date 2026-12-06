@@ -439,8 +439,10 @@ impl Dsh {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if !base_url.is_empty() {
+        if !base_url.is_empty() && !base_url.starts_with("https://api.deepseek.com") {
             cmd.env("DEEPSEEK_BASE_URL", base_url);
+        } else {
+            cmd.env_remove("DEEPSEEK_BASE_URL");
         }
         if !route.use_proxy {
             if let Ok(url) = reqwest::Url::parse(base_url) {

@@ -365,7 +365,7 @@ const DONE_WORDS: &[&str] = &[
 /// arranged: true only if a tool was called for it. Checked in background-notice turns
 /// too (where the other words often just repeat what a task reported).
 const PROMISE_WORDS: &[&str] = &[
-    "我让它", "已经让它", "让它接着", "让它补", "让它改", "让它再", "让它确认", "让它重新", "催它", "叫它", "我再安排", "再安排一次", "我再派", "重新派了",
+    "我让它", "已经让它", "让它接着", "让它补", "让它改", "让它再", "让它确认", "让它重新", "催它", "叫它", "我再安排", "再安排一次", "我再派", "再派一次", "再派一个", "重新派", "帮你重派", "重派一个",
 ];
 
 /// The reply claims something was done (and is not just quoting what was done before).
