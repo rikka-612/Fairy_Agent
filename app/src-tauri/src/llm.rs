@@ -157,6 +157,8 @@ pub struct Llm {
     generation: Arc<AtomicU64>,
     /// Set when the last `stream()` failed due to missing/invalid/expired API key (401/402/403).
     last_auth_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared SQLite database for recording per-request token usage.
+    usage_db: std::sync::OnceLock<Arc<crate::db::Db>>,
 }
 
 impl Llm {
@@ -173,7 +175,44 @@ impl Llm {
             http_proxy: builder().build().expect("proxy http client"),
             generation: Arc::new(AtomicU64::new(0)),
             last_auth_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            usage_db: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn attach_db(&self, db: Arc<crate::db::Db>) {
+        let _ = self.usage_db.set(db);
+    }
+
+    fn record_usage(&self, cfg: &Config, provider: &str, model: &str, usage: &Value) {
+        if usage.is_null() {
+            return;
+        }
+        let prompt = usage["prompt_tokens"].as_u64()
+            .or_else(|| usage["input_tokens"].as_u64())
+            .unwrap_or(0);
+        let completion = usage["completion_tokens"].as_u64()
+            .or_else(|| usage["output_tokens"].as_u64())
+            .unwrap_or(0);
+        let total = usage["total_tokens"].as_u64().unwrap_or(prompt + completion);
+        if total == 0 {
+            return;
+        }
+        let Some(db) = self.usage_db.get() else { return };
+        let slot = if model == cfg.deep_model() {
+            "deep"
+        } else if model == cfg.agent_model {
+            "agent"
+        } else {
+            "fast"
+        };
+        let ts = chrono::Utc::now().timestamp();
+        let _ = db.with(|c| {
+            c.execute(
+                "INSERT INTO usage_logs (ts, slot, provider, model, prompt_tokens, completion_tokens, total_tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![ts, slot, provider, model, prompt as i64, completion as i64, total as i64],
+            )
+        });
     }
 
     pub fn take_auth_failed(&self) -> bool {
@@ -233,6 +272,7 @@ impl Llm {
         .await
         .ok()
         .flatten()?;
+        self.record_usage(cfg, &route.provider, model, &v["usage"]);
         Self::json_completion(&v)
     }
 
@@ -243,6 +283,7 @@ impl Llm {
         let response = self.http(&route).post(url).bearer_auth(&route.api_key)
             .json(&Self::json_body(&route.base_url, model, messages)).send().await.ok()?;
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
+        self.record_usage(cfg, &route.provider, model, &value["usage"]);
         Self::json_completion(&value)
     }
 
@@ -284,6 +325,7 @@ impl Llm {
         let mut body = json!({
             "model": model,
             "stream": true,
+            "stream_options": {"include_usage": true},
             "messages": messages,
         });
         set_effort(&mut body, &route.base_url, effort);
@@ -320,6 +362,7 @@ impl Llm {
         // Streamed tool calls, by index: id, name and JSON arguments arrive in pieces.
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut reasoning = String::new();
+        let mut last_usage: Option<Value> = None;
         while let Some(chunk) = stream.next().await {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 break; // cancelled or superseded
@@ -338,6 +381,9 @@ impl Llm {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                if !v["usage"].is_null() {
+                    last_usage = Some(v["usage"].clone());
+                }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(t) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
                     ttft.get_or_insert(started.elapsed().as_millis() as u64);
@@ -349,13 +395,37 @@ impl Llm {
                         return fail("模型在无工具回合里返回了工具调用".into());
                     }
                     for (pos, c) in calls_delta.iter().enumerate() {
-                        let i = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
-                        if calls.len() <= i {
-                            calls.resize(i + 1, ToolCall::default());
-                        }
-                        let call = &mut calls[i];
-                        if let Some(id) = c["id"].as_str() {
-                            call.id.push_str(id);
+                        let raw_idx = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+                        let new_id = c["id"].as_str().filter(|s| !s.is_empty());
+                        let target_idx = if let Some(id) = new_id {
+                            if let Some(existing) = calls.iter().position(|tc| tc.id == id) {
+                                existing
+                            } else if raw_idx < calls.len() && calls[raw_idx].id.is_empty() && calls[raw_idx].name.is_empty() {
+                                raw_idx
+                            } else if raw_idx < calls.len() {
+                                // Gemini sends parallel tool_calls with colliding index 0 and distinct ids.
+                                calls.push(ToolCall::default());
+                                calls.len() - 1
+                            } else {
+                                calls.resize(raw_idx + 1, ToolCall::default());
+                                raw_idx
+                            }
+                        } else {
+                            let idx = if raw_idx == 0 && calls.len() > 1 && c["index"].is_null() {
+                                calls.len() - 1
+                            } else {
+                                raw_idx
+                            };
+                            if calls.len() <= idx {
+                                calls.resize(idx + 1, ToolCall::default());
+                            }
+                            idx
+                        };
+                        let call = &mut calls[target_idx];
+                        if let Some(id) = new_id {
+                            if call.id.is_empty() {
+                                call.id = id.to_string();
+                            }
                         }
                         if let Some(n) = c["function"]["name"].as_str() {
                             call.name.push_str(n);
@@ -375,6 +445,9 @@ impl Llm {
                 }
             }
         }
+        if let Some(usage) = &last_usage {
+            self.record_usage(cfg, &route.provider, model, usage);
+        }
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
         calls.retain(|c| !c.name.is_empty());
         if self.generation.load(Ordering::SeqCst) == my_gen && !calls.is_empty() {
@@ -392,4 +465,139 @@ impl Llm {
         });
         Outcome::Answer(content)
     }
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucket {
+    pub calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub model: String,
+    pub provider: String,
+    pub calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotUsage {
+    pub slot: String,
+    pub calls: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyUsage {
+    pub day: String,
+    pub calls: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub today: UsageBucket,
+    pub week: UsageBucket,
+    pub all: UsageBucket,
+    pub by_model: Vec<ModelUsage>,
+    pub by_slot: Vec<SlotUsage>,
+    pub daily: Vec<DailyUsage>,
+}
+
+pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
+    use chrono::{Duration, Local, TimeZone};
+    let now_local = Local::now();
+    let today_start = Local
+        .from_local_datetime(&now_local.date_naive().and_hms_opt(0, 0, 0).unwrap())
+        .single()
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| now_local.timestamp() - 86_400);
+    let week_start = today_start - 6 * 86_400;
+
+    let mut summary = UsageSummary::default();
+    let _ = db.with(|c| {
+        let query_bucket = |since: i64| -> rusqlite::Result<UsageBucket> {
+            c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)
+                 FROM usage_logs WHERE ts >= ?1",
+                [since],
+                |r| Ok(UsageBucket {
+                    calls: r.get::<_, i64>(0)? as u64,
+                    prompt_tokens: r.get::<_, i64>(1)? as u64,
+                    completion_tokens: r.get::<_, i64>(2)? as u64,
+                    total_tokens: r.get::<_, i64>(3)? as u64,
+                }),
+            )
+        };
+        summary.today = query_bucket(today_start)?;
+        summary.week = query_bucket(week_start)?;
+        summary.all = query_bucket(0)?;
+
+        let mut st_model = c.prepare(
+            "SELECT model, provider, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens)
+             FROM usage_logs GROUP BY model, provider ORDER BY SUM(total_tokens) DESC LIMIT 12",
+        )?;
+        summary.by_model = st_model
+            .query_map([], |r| {
+                Ok(ModelUsage {
+                    model: r.get(0)?,
+                    provider: r.get(1)?,
+                    calls: r.get::<_, i64>(2)? as u64,
+                    prompt_tokens: r.get::<_, i64>(3)? as u64,
+                    completion_tokens: r.get::<_, i64>(4)? as u64,
+                    total_tokens: r.get::<_, i64>(5)? as u64,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut st_slot = c.prepare(
+            "SELECT slot, COUNT(*), SUM(total_tokens)
+             FROM usage_logs GROUP BY slot ORDER BY SUM(total_tokens) DESC",
+        )?;
+        summary.by_slot = st_slot
+            .query_map([], |r| {
+                Ok(SlotUsage {
+                    slot: r.get(0)?,
+                    calls: r.get::<_, i64>(1)? as u64,
+                    total_tokens: r.get::<_, i64>(2)? as u64,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut daily = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let day_date = now_local.date_naive() - Duration::days(offset);
+            let start = Local
+                .from_local_datetime(&day_date.and_hms_opt(0, 0, 0).unwrap())
+                .single()
+                .map(|d| d.timestamp())
+                .unwrap_or(today_start - offset * 86_400);
+            let end = start + 86_400;
+            let (calls, total) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(total_tokens), 0) FROM usage_logs WHERE ts >= ?1 AND ts < ?2",
+                rusqlite::params![start, end],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )?;
+            daily.push(DailyUsage {
+                day: day_date.format("%m-%d").to_string(),
+                calls,
+                total_tokens: total,
+            });
+        }
+        summary.daily = daily;
+        Ok(())
+    });
+    summary
 }

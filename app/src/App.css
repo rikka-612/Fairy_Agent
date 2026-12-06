@@ -2803,3 +2803,191 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .workflow-card label code { font-size: 11px; color: var(--fg-3); }
 .workflow-card textarea { font: inherit; color: inherit; background: var(--fill); border: 1px solid var(--border); border-radius: 6px; }
 .workflow-card button:disabled { opacity: .5; cursor: default; }
+
+/* ---- In-card /usage detail view ---- */
+.usage-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px 4px 7px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--fg);
+  font: 500 12.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.usage-back-btn:hover { background: var(--fill-2); }
+.usage-back-btn:active { transform: scale(0.96); }
+.usage-scroll {
+  padding: 6px 16px 20px;
+}
+.usage-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: usage-slide-in 0.24s var(--spring) both;
+}
+@keyframes usage-slide-in {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: none; }
+}
+.usage-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.usage-kpi {
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: var(--fill);
+  box-shadow: var(--edge);
+}
+.usage-kpi-label {
+  font-size: 11px;
+  color: var(--fg-2);
+  margin-bottom: 4px;
+}
+.usage-kpi-val {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: var(--fg);
+  line-height: 1.2;
+}
+.usage-kpi-sub {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.usage-section {
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--fill);
+  box-shadow: var(--edge);
+}
+.usage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-2);
+  margin-bottom: 10px;
+}
+.usage-refresh {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+.usage-refresh:hover:not(:disabled) { background: var(--fill-2); color: var(--fg); }
+.usage-bars {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  height: 76px;
+  align-items: end;
+}
+.usage-bar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+}
+.usage-bar-track {
+  flex: 1;
+  width: 100%;
+  max-width: 24px;
+  border-radius: 6px;
+  background: var(--fill-2);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+.usage-bar-fill {
+  width: 100%;
+  border-radius: 6px;
+  background: var(--accent);
+  transition: height 0.3s var(--spring);
+}
+.usage-bar-day {
+  font-size: 10.5px;
+  color: var(--fg-3);
+}
+.usage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.usage-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.usage-row-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.usage-row-name strong {
+  color: var(--fg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.usage-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--fill-2);
+  color: var(--fg-2);
+  font-size: 10px;
+}
+.usage-row-num {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.usage-meter {
+  margin-top: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--fill-2);
+  overflow: hidden;
+}
+.usage-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.usage-meter-fill.subtle {
+  background: var(--fg-2);
+}
+.usage-row-sub {
+  margin-top: 3px;
+  font-size: 10.5px;
+  color: var(--fg-3);
+}
+.usage-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--fg-3);
+  font-size: 12.5px;
+}

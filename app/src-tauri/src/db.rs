@@ -88,6 +88,18 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE mail_rules ADD COLUMN account TEXT NOT NULL DEFAULT '';
      UPDATE mail_rules SET account = COALESCE(
         (SELECT lower(json_extract(json, '$.address')) FROM docs WHERE name = 'mail_account' AND json_valid(json)), '');",
+    // 7: token usage tracking for /usage view.
+    "CREATE TABLE usage_logs (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       ts INTEGER NOT NULL,
+       slot TEXT NOT NULL,
+       provider TEXT NOT NULL,
+       model TEXT NOT NULL,
+       prompt_tokens INTEGER NOT NULL,
+       completion_tokens INTEGER NOT NULL,
+       total_tokens INTEGER NOT NULL
+     );
+     CREATE INDEX usage_logs_ts ON usage_logs(ts);",
 
 ];
 

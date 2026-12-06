@@ -14,6 +14,7 @@ import { SkillCard } from "./SkillCard";
 import { WechatForm } from "./WechatForm";
 import { BrowserBridgeCard, WorkflowCard } from "./WorkflowCard";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
+import { UsageView } from "./UsageView";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
@@ -141,6 +142,7 @@ const STOPPED = "agent 已停止";
 type Status = "idle" | "thinking" | "done" | "error";
 
 const slashCommands = [
+  { name: "/usage", hint: "查看模型用量详情", input: "/usage" },
   { name: "/key", hint: "更换 API Key · deep / fast / agent", input: "/key " },
   { name: "/record", hint: "开始示范录制浏览器工作流", input: "看我操作一遍，开始录制浏览器工作流" },
   { name: "/workflow", hint: "查看已保存的工作流", input: "列出我保存的工作流" },
@@ -1311,6 +1313,7 @@ export default function App() {
   const [inputFocused, setInputFocused] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [showUsage, setShowUsage] = useState(false);
   useEffect(() => {
     let active = true;
     let updated = false;
@@ -1837,7 +1840,36 @@ export default function App() {
       inputRef.current?.setSelectionRange(value.length, value.length);
     });
   };
-  const fillSlashCommand = (command: (typeof slashCommands)[number]) => fillComposer(command.input);
+  const openUsage = useCallback(() => {
+    dictatedRef.current = false;
+    setInput("");
+    setSlashDismissed(null);
+    setSlashIndex(0);
+    setShowUsage(true);
+    if (mode === "compact") expandToCard();
+  }, [mode]);
+
+  useEffect(() => {
+    if (!showUsage) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowUsage(false);
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [showUsage]);
+
+  const fillSlashCommand = (command: (typeof slashCommands)[number]) => {
+    if (command.name === "/usage") {
+      openUsage();
+      return;
+    }
+    fillComposer(command.input);
+  };
   const busy = status === "thinking" || agentBusy;
 
   const expandToCard = () => {
@@ -1970,6 +2002,10 @@ export default function App() {
   };
 
   const send = async (deep: boolean) => {
+    if (input.trim().toLowerCase() === "/usage") {
+      openUsage();
+      return;
+    }
     // With selected text, pasted images, or attached files, an empty input is still valid.
     const imgs = pastedImages;
     const files = attachedFiles;
@@ -2241,6 +2277,10 @@ export default function App() {
 
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
+    if (input.trim().toLowerCase() === "/usage") {
+      openUsage();
+      return;
+    }
     const imgs = pastedImages;
     const files = attachedFiles;
     const text =
@@ -2755,6 +2795,26 @@ export default function App() {
         />
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
+            {showUsage ? (
+              <>
+                <button
+                  type="button"
+                  className="usage-back-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    setShowUsage(false);
+                    requestAnimationFrame(() => inputRef.current?.focus());
+                  }}
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden>
+                    <path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span>返回</span>
+                </button>
+                <span className="head-ctx main-title">Usage</span>
+              </>
+            ) : (
+              <>
             <div className="tools">
               <button onClick={newConversation} data-tip="新对话" data-tip-side="below" data-tip-align="start" aria-label="新对话">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
@@ -2791,7 +2851,15 @@ export default function App() {
                 {label && <span className="head-ctx">{includeContext ? label : `${label}（未附带）`}</span>}
               </>
             )}
+              </>
+            )}
           </header>
+          {showUsage ? (
+            <div className="scroll usage-scroll">
+              <UsageView />
+            </div>
+          ) : (
+          <>
           {!isMain && notices.length > 0 && (
             <div className="notice-strip">
               <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />
@@ -2920,6 +2988,8 @@ export default function App() {
             )}
             {composer}
           </footer>
+          </>
+          )}
         </div>
         {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}
         {isMain && replyFlying && replyTo && (

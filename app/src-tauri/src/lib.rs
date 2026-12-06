@@ -1150,6 +1150,11 @@ async fn open_local_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn usage_summary(app: AppHandle) -> llm::UsageSummary {
+    llm::usage_summary(&app.state::<App>().db)
+}
+
+#[tauri::command]
 async fn wechat_send_file_cmd(app: AppHandle, path: String) -> Result<String, String> {
     wechat::send_file_or_image(&app, regular_local_file(&path)?, None).await
 }
@@ -2165,6 +2170,8 @@ pub fn run() {
             let wechat = wechat::Wechat::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
+            let llm = Llm::new(&cfg);
+            llm.attach_db(db.clone());
             app.manage(App {
                 schedule,
                 trackers,
@@ -2180,7 +2187,7 @@ pub fn run() {
                 tasks,
                 timeline,
                 fairy,
-                llm: Llm::new(&cfg),
+                llm,
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
                 computer: computer::ComputerUse::new(&cfg),
                 cfg,
@@ -2432,6 +2439,7 @@ pub fn run() {
             save_chat_attachment,
             save_figure_png,
             open_local_file,
+            usage_summary,
             wechat_send_file_cmd,
             suggest_next,
             reminder_answer,
