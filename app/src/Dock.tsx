@@ -315,7 +315,7 @@ export default function Dock() {
             ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-${top.kind} ${showBubble ? "shown" : ""}`}
             onClick={() => open(top.taskId)}
-            title="打开这个任务的对话"
+            title="打开对话"
           >
             <div className="dock-bubble-line">
               <span className="dock-mark" />
@@ -349,7 +349,7 @@ export default function Dock() {
                   拒绝
                 </button>
                 <button
-                  title="这件事后面再要类似权限都直接允许，不再问"
+                  title="全部允许"
                   onClick={(e) => {
                     e.stopPropagation();
                     invoke("answer_approval", { taskId: top.taskId, allow: true, rest: true });
@@ -375,7 +375,7 @@ export default function Dock() {
             ref={(node) => { bubbleRef.current = node; }}
             className={`dock-bubble n-whisper ${showBubble ? "shown" : ""}`}
             onClick={() => acceptWhisper(whisper.id)}
-            title="点击展开 · 几秒后自动淡出"
+            title="展开"
           >
             <div className="dock-bubble-line">
               <span className="dock-mark" />
@@ -414,7 +414,7 @@ export default function Dock() {
         onPointerMove={onEyePointerMove}
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
-        title="点击打开 · 拖动以移动"
+        title="打开"
       >
         <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}

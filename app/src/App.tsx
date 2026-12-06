@@ -228,7 +228,7 @@ function ScreenThumb({ src, on, onToggle, small, style }: { src: string; on: boo
       className={`screen-thumb ${on ? "on" : ""} ${small ? "small" : ""}`}
       style={style}
       onClick={onToggle}
-      title={on ? "截图会随问题一起发送（点击取消）" : "前台窗口截图：模型需要时会看；点击强制附带"}
+      title={on ? "取消附带截图" : "附带截图"}
     >
       <img src={src} alt="" />
       {on && (
@@ -269,7 +269,7 @@ function MemoryChips({ ops }: { ops?: MemoryOp[] }) {
     <div className="memory-chips">
       {ops.map((op, i) =>
         op.kind === "remember" ? (
-          <button key={i} className="memory-chip remember" onClick={() => invoke("open_profile")} title="打开记忆文件查看或修改">
+          <button key={i} className="memory-chip remember" onClick={() => invoke("open_profile")} title="查看记忆">
             <MemoryIcon kind="remember" />
             <span>记住了：{op.text}</span>
           </button>
@@ -336,7 +336,7 @@ function ApprovalBox({ task }: { task: Task }) {
       <div className="approval-reason">{task.approval.reason}</div>
       <div className="approval-buttons">
         <button onClick={() => answer(false)}>拒绝</button>
-        <button onClick={() => answer(true, true)} title="这件事后面再要类似权限都直接允许，不再问">这件事都允许</button>
+        <button onClick={() => answer(true, true)} title="全部允许">这件事都允许</button>
         <button className="primary" onClick={() => answer(true)}>允许</button>
       </div>
     </div>
@@ -529,7 +529,7 @@ function MainChat({
             key={m.id}
           >
             {m.text && (
-              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复这条消息" aria-label="回复这条消息">
+              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复" aria-label="回复">
                 <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
                   <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
@@ -540,7 +540,7 @@ function MainChat({
                 <button
                   className="main-quote"
                   onClick={() => onJumpTo(m.replyTo!.id)}
-                  title={`跳到原消息：${m.replyTo.text}`}
+                  title="查看原消息"
                 >
                   <span className={`main-quote-bar ${m.replyTo.role}`} />
                   <span className="main-quote-who">{m.replyTo.role === "fairy" ? "Fairy" : "我"}</span>
@@ -623,7 +623,7 @@ function MainChat({
               {!m.computerConsent && m.approvalTask && view?.pending.includes(m.approvalTask) && (
                 <div className="main-approve">
                   <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
-                  <button onClick={() => answer(m.approvalTask!, true, true)} title="这件事后面再要类似权限都直接允许，不再问">后面都可以</button>
+                  <button onClick={() => answer(m.approvalTask!, true, true)} title="全部允许">后面都可以</button>
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
                 </div>
               )}
@@ -649,7 +649,7 @@ function MainChat({
               })()}
             </div>
             {m.text && (
-              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复这条消息" aria-label="回复这条消息">
+              <button className="msg-reply-btn" onClick={(e) => triggerReply(m, e)} title="回复" aria-label="回复">
                 <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
                   <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
@@ -667,7 +667,7 @@ function MainChat({
         </div>
       )}
       {(view?.tasks ?? []).map((t) => (
-        <button className="main-task" key={t.id} onClick={() => onOpenConv(t.convId)} title="打开这件事的短对话">
+        <button className="main-task" key={t.id} onClick={() => onOpenConv(t.convId)} title="打开对话">
           <span className={`notice-mark ${t.state === "needsApproval" ? "wait" : ""}`} />
           <span className="main-task-text">
             {t.title}
@@ -687,14 +687,14 @@ function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void
   return (
     <div className={`notice-row n-${n.kind}`} onMouseDown={(e) => e.preventDefault()}>
       <span className="notice-mark" />
-      <button className="notice-text" onClick={() => onOpen(n)} title={n.fairy ? "打开和 Fairy 的主对话" : "打开这个任务的对话"}>
+      <button className="notice-text" onClick={() => onOpen(n)} title="打开对话">
         <span className="notice-kind">{n.fairy ? "Fairy" : NOTICE_LABEL[n.kind]}</span>
         <span className="notice-body">{n.kind === "done" || n.kind === "running" ? n.title : n.text}</span>
       </button>
       {n.kind === "approval" ? (
         <>
           <button className="notice-btn" onClick={() => answer(false)}>拒绝</button>
-          <button className="notice-btn" onClick={() => answer(true, true)} title="这件事后面再要类似权限都直接允许，不再问">都允许</button>
+          <button className="notice-btn" onClick={() => answer(true, true)} title="全部允许">都允许</button>
           <button className="notice-btn primary" onClick={() => answer(true)}>允许</button>
         </>
       ) : n.kind !== "running" ? (
@@ -2178,7 +2178,7 @@ export default function App() {
         <button
           type="button"
           className="attach-btn"
-          title="添加文件（也可直接拖入窗口）"
+          title="添加文件"
           aria-label="添加文件"
           onClick={() => fileInputRef.current?.click()}
         >
@@ -2198,7 +2198,7 @@ export default function App() {
             className="send stop"
             onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
             aria-label="停止"
-            title={agentBusy ? "停止 agent" : "停止（esc）"}
+            title="停止"
           >
             <svg viewBox="0 0 16 16" width="12" height="12">
               <rect x="3.5" y="3.5" width="9" height="9" rx="2" fill="currentColor" />
@@ -2228,7 +2228,7 @@ export default function App() {
         key={`c${openSeq}`}
         style={{ position: "absolute", top: 0, left: dx, width: 460 }}
       >
-        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动以移动">
+        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动">
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />
         </div>
         {notices.length > 0 && (
@@ -2241,7 +2241,7 @@ export default function App() {
             ref={chipRef}
             className={`chip ${includeContext ? "" : "off"}`}
             onClick={() => setIncludeContext((v) => !v)}
-            title="点击切换：是否把这段上下文发给模型"
+            title="切换上下文"
           >
             <span className="chip-dot" />
             {label}
@@ -2325,7 +2325,7 @@ export default function App() {
       >
         <div
           className="card-resize"
-          title="拖动调整大小"
+          title="调整大小"
           onPointerDown={startResize}
           onPointerMove={moveResize}
           onPointerUp={endResize}
@@ -2334,10 +2334,10 @@ export default function App() {
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
             <div className="tools">
-              <button onClick={newConversation} title={`新对话 ${MOD}N / ↑`} aria-label="新对话">
+              <button onClick={newConversation} title="新对话" aria-label="新对话">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M8 3.5v9M3.5 8h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>
               </button>
-              <button className={state?.pinned ? "on" : ""} onClick={togglePin} title="钉住：点到别处也不收起" aria-label="钉住">
+              <button className={state?.pinned ? "on" : ""} onClick={togglePin} title="钉住" aria-label="钉住">
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 2.5h4l-.6 4 2.1 2H4.5l2.1-2zM8 8.5V14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>
               </button>
             </div>
@@ -2347,7 +2347,7 @@ export default function App() {
                   <button
                     type="button"
                     className="cdp-head-pill"
-                    title="打开 Fairy 内置浏览器"
+                    title="打开浏览器"
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={() => invoke("cdp_browser_open").catch(() => {})}
                   >
@@ -2460,7 +2460,7 @@ export default function App() {
                   </svg>
                   <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
                   <span className="reply-pill-text">{replyTo.text}</span>
-                  <button className="reply-pill-x" onClick={clearReply} title="取消回复 (Esc)" aria-label="取消回复">
+                  <button className="reply-pill-x" onClick={clearReply} title="取消" aria-label="取消回复">
                     <svg viewBox="0 0 16 16" width="9" height="9">
                       <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
                     </svg>
@@ -2479,7 +2479,7 @@ export default function App() {
                     <button
                       type="button"
                       className="attach-pill-x"
-                      title="移除附件"
+                      title="移除"
                       aria-label={`移除 ${f.name}`}
                       onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
                     >

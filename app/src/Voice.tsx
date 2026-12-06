@@ -176,16 +176,16 @@ export function useVoice(
 export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
   const title =
     v.phase === "recording"
-      ? "正在听…（松开空格或再点一下结束，Esc 取消）"
+      ? "停止录音"
       : v.phase === "transcribing"
-        ? "正在转成文字…"
+        ? "转写中…"
         : v.phase === "starting"
-          ? "正在启动麦克风…"
+          ? "启动中…"
           : v.phase === "downloading"
-          ? `语音模型还在准备中（${v.pct}%），好了就能用`
+          ? `准备模型 ${v.pct}%`
           : v.error
             ? v.error
-            : "语音输入：按住空格说话，松开结束（也可以点这里）";
+            : "语音输入";
   return (
     <button
       className={`mic mic-${v.phase} ${v.error ? "mic-err" : ""}`}
