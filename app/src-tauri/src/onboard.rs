@@ -244,10 +244,10 @@ struct ProviderSpec {
 }
 
 const PROVIDERS: &[ProviderSpec] = &[
-    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-flash", "deepseek-chat", "flash", "chat"], deep: &["deepseek-pro", "deepseek-reasoner", "deepseek-flash", "pro", "chat"], has_search: true },
+    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-flash", "deepseek-chat", "flash", "chat"], deep: &["deepseek-flash", "deepseek-reasoner", "deepseek-pro", "flash", "chat"], has_search: true },
     ProviderSpec { id: "google", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", fast: &["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "flash"], deep: &["gemini-4-neon", "gemini-4-carbon", "pro", "flash"], has_search: false },
     ProviderSpec { id: "openai", base_url: "https://api.openai.com/v1", fast: &["gpt-luna", "gpt-5-mini", "gpt-4.1-mini", "mini"], deep: &["gpt-6.2-astra", "gpt-6.1-sol", "gpt-sol", "gpt-5", "o3"], has_search: false },
-    ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-flash", "google/gemini-4-hydrogen", "google/gemini-4-neon", "anthropic/claude-haiku-5.5", "openai/gpt-luna", "flash", "mini"], deep: &["google/gemini-4-neon", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "deepseek/deepseek-pro", "pro"], has_search: false },
+    ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-flash", "google/gemini-4-hydrogen", "google/gemini-4-neon", "anthropic/claude-haiku-5.5", "openai/gpt-luna", "flash", "mini"], deep: &["google/gemini-4-neon", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "deepseek/deepseek-flash", "pro"], has_search: false },
     ProviderSpec { id: "dashscope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", fast: &["qwen3.8-flash", "qwen3.6-plus", "qwen-plus", "qwen-turbo", "qwen"], deep: &["qwen3.8-max", "qwen-max", "qwen3.8-flash", "qwen"], has_search: false },
     ProviderSpec { id: "zhipu", base_url: "https://open.bigmodel.cn/api/paas/v4", fast: &["glm-5.3-flash", "glm-5.4", "glm-5", "glm-4-flash", "glm"], deep: &["glm-5.4", "glm-5.3", "glm-5", "glm-4-plus", "glm"], has_search: false },
     ProviderSpec { id: "moonshot", base_url: "https://api.moonshot.cn/v1", fast: &["kimi-k3", "kimi-k2.5", "kimi-k2", "moonshot"], deep: &["kimi-k3.1-pro", "kimi-k3", "kimi-k2.5", "moonshot"], has_search: false },
@@ -408,7 +408,7 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
     cfg.provider = provider_id.to_string();
     cfg.use_proxy = use_proxy;
     cfg.model = pick_model(&cfg.model, &ids, fast_prefs);
-    cfg.agent_model = pick_model(&cfg.agent_model, &ids, fast_prefs);
+    cfg.agent_model = pick_model(&cfg.agent_model, &ids, deep_prefs);
     cfg.deep_model = pick_model(&cfg.deep_model, &ids, deep_prefs);
     if let Err(e) = cfg.save(&dir) {
         return fail(&format!("保存设置失败：{e}"));
@@ -487,9 +487,9 @@ pub fn tools() -> Vec<Value> {
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
                 "companion_dwell_capture": {"type": "boolean", "description": "在一个界面停留 3 分钟以上时截一张图让模型总结一句（图不保存）"},
-                "model": {"type": "string", "description": "日常对话用的模型"},
-                "deep_model": {"type": "string", "description": "深度模式用的模型"},
-                "agent_model": {"type": "string", "description": "后台助手用的模型"},
+                "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
+                "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
+                "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
                 "use_proxy": {"type": "boolean", "description": "访问 DeepSeek 时走系统代理"}
             }}
         }}),
@@ -618,7 +618,7 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         c.companion_dwell_capture = v;
         changed.push(if v { "打开停留截图摘要".into() } else { "关闭停留截图摘要".into() });
     }
-    for (k, label) in [("model", "日常模型"), ("deep_model", "深度模型"), ("agent_model", "助手模型")] {
+    for (k, label) in [("model", "轻量模型"), ("deep_model", "主力/深度模型"), ("agent_model", "助手模型")] {
         if let Some(v) = s(k).filter(|v| !v.is_empty()) {
             let slot = match k {
                 "model" => &mut c.model,

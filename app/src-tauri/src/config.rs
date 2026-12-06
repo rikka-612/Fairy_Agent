@@ -12,9 +12,9 @@ pub struct Config {
     pub base_url: String,
     /// Provider route for the agent runtime (e.g. "deepseek-official", "openai", "openrouter", "google").
     pub provider: String,
-    /// Model for the quick path (Enter).
+    /// Fast/lightweight model (background triage, companion, scout, memory/reflection, quick ask).
     pub model: String,
-    /// Model for deep mode (Cmd/Ctrl+Enter).
+    /// High-intelligence model (Fairy main chat, Computer Use / CDP browser, deep ask).
     pub deep_model: String,
     /// Reasoning effort for the quick path; "low" keeps time-to-first-token short.
     pub effort: String,
@@ -102,6 +102,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// High-intelligence model for main chat, Computer Use, and deep mode.
+    /// Falls back to `model` if `deep_model` is empty.
+    pub fn deep_model(&self) -> &str {
+        if self.deep_model.trim().is_empty() {
+            &self.model
+        } else {
+            &self.deep_model
+        }
+    }
+
     pub fn path(config_dir: &Path) -> PathBuf {
         config_dir.join("config.json")
     }

@@ -1446,7 +1446,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
             Some(call) => Outcome::Tools {
                 calls: vec![call], content: String::new(), reasoning: String::new(),
             },
-            None => st.fairy.llm.stream(&st.cfg, &st.cfg.model, &st.cfg.main_effort, msgs, tools, &channel).await,
+            None => st.fairy.llm.stream(&st.cfg, st.cfg.deep_model(), &st.cfg.main_effort, msgs, tools, &channel).await,
         };
         match outcome {
             // A reply saying something is done when nothing was changed in this turn:

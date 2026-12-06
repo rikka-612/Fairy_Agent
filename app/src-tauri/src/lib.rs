@@ -1500,7 +1500,7 @@ async fn ask(
         .take(4)
         .collect();
     let (model, effort) = if deep {
-        (state.cfg.deep_model.clone(), state.cfg.deep_effort.clone())
+        (state.cfg.deep_model().to_string(), state.cfg.deep_effort.clone())
     } else {
         (state.cfg.model.clone(), state.cfg.effort.clone())
     };

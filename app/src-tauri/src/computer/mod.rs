@@ -266,7 +266,7 @@ pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reaso
     } else {
         format!("[Computer Use · {target_app}] {goal}")
     };
-    let t = st.tasks.create(&conv.id, &question, target_app, &st.cfg.model);
+    let t = st.tasks.create(&conv.id, &question, target_app, st.cfg.deep_model());
     let t = st
         .tasks
         .update(&t.id, |t| {
@@ -954,7 +954,7 @@ async fn execute_loop(
         let stream = st
             .computer
             .llm
-            .stream(&st.cfg, &st.cfg.model, &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
+            .stream(&st.cfg, st.cfg.deep_model(), &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
         let outcome = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((o, _)) => o,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),
@@ -1419,7 +1419,7 @@ async fn execute_cdp_loop(
         let stream = st
             .computer
             .llm
-            .stream(&st.cfg, &st.cfg.model, &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
+            .stream(&st.cfg, st.cfg.deep_model(), &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
         let outcome = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((o, _)) => o,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),
