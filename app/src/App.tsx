@@ -69,6 +69,7 @@ type MainMsg = {
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
 type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
 type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingActionApproval?: string | null };
+const TRACKER_NOTICE = "tracker:notice";
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -430,6 +431,45 @@ function MailForm({ msgId, done }: { msgId: string; done: boolean }) {
   );
 }
 
+function McpSecretForm({ msgId, name }: { msgId: string; name: string }) {
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (busy || !secret.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("mcp_save_secret", { msgId, secretName: name, secretValue: secret });
+      setSecret("");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form className="mail-form" onSubmit={submit}>
+      <input
+        type="password"
+        aria-label={`MCP 凭据 ${name}`}
+        placeholder={`钥匙串凭据 · ${name}`}
+        value={secret}
+        onChange={(event) => setSecret(event.target.value)}
+        autoComplete="off"
+        spellCheck={false}
+      />
+      <div className="main-approve">
+        <button className="primary" type="submit" disabled={busy || !secret.trim()}>
+          {busy ? "正在保存…" : "保存到钥匙串"}
+        </button>
+      </div>
+      {error && <div className="mail-error">{error}</div>}
+    </form>
+  );
+}
+
 /** Collapse whitespace and trim a message down to a short single-line quote preview. */
 function quoteSnippet(text: string): string {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -530,7 +570,9 @@ function MainChat({
               />
             </div>
             <div className="main-say">
-              {m.text && (m.scoutSources || m.taint === "web:scout-reply"
+              {m.text && (m.taint === TRACKER_NOTICE
+                ? <p className="tracker-notice-text">{m.text}</p>
+                : m.scoutSources || m.taint === "web:scout-reply"
                 ? <ScoutNotice
                     text={m.text}
                     sources={m.scoutSources}
@@ -539,6 +581,8 @@ function MainChat({
                 : <Markdown text={m.text} />)}
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.form === "wechat" && <WechatForm />}
+              {m.form?.startsWith("mcp-secret:") && <McpSecretForm msgId={m.id} name={m.form.slice("mcp-secret:".length)} />}
+              {m.form === "mcp-secret-done" && <div className="mail-form done">MCP 凭据已保存</div>}
               {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (
@@ -756,6 +800,147 @@ function useAutoScrollbars() {
       clearNear();
     };
   }, []);
+}
+
+const trackerKinds = { mail_reply: "邮件", web_watch: "网页", mcp_watch: "MCP", goal: "目标" };
+type Tracker = {
+  id: string;
+  title: string;
+  kind: keyof typeof trackerKinds;
+  state: "active" | "triggered" | "paused" | "completed" | "expired";
+  last_checked: number;
+  last_summary: string;
+};
+
+function lastTrackerCheck(checked: number) {
+  if (!checked) return "尚未检查";
+  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - checked) / 60));
+  if (minutes < 1) return "刚刚检查";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
+  return `${Math.floor(minutes / 1440)} 天前`;
+}
+
+function TrackerPill() {
+  const [trackers, setTrackers] = useState<Tracker[]>([]);
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState("");
+  const [, setClock] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const pill = useRef<HTMLButtonElement>(null);
+  const request = useRef(0);
+  const refresh = useCallback(async () => {
+    const sequence = ++request.current;
+    const items = await invoke<Tracker[]>("trackers_list");
+    if (sequence === request.current) setTrackers(items);
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const load = () => {
+      if (mounted) refresh().catch(() => {});
+    };
+    const unlisten = listen("trackers:changed", load);
+    unlisten.then(load).catch(load);
+    return () => {
+      mounted = false;
+      request.current++;
+      unlisten.then((un) => un()).catch(() => {});
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      pill.current?.focus();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape, true);
+    const timer = window.setInterval(() => setClock((clock) => clock + 1), 60_000);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape, true);
+      window.clearInterval(timer);
+    };
+  }, [open]);
+
+  const ongoing = trackers.filter((tracker) => tracker.state !== "completed" && tracker.state !== "expired");
+  const activeCount = ongoing.length;
+  useEffect(() => {
+    if (activeCount === 0) setOpen(false);
+  }, [activeCount]);
+
+  async function act(command: string, tracker: Tracker, args: Record<string, boolean> = {}) {
+    const key = `${tracker.id}:${command}`;
+    setPending((previous) => new Set(previous).add(key));
+    setError("");
+    try {
+      await invoke(command, { id: tracker.id, ...args });
+      await refresh();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setPending((previous) => {
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  if (activeCount === 0) return null;
+  return (
+    <div className="tracker-head" ref={root} onMouseDown={(event) => event.stopPropagation()}>
+      <button
+        ref={pill}
+        className="tracker-pill"
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? "tracker-popover" : undefined}
+        onClick={() => { setOpen(!open); setError(""); }}
+      >
+        盯盘 · {activeCount}
+      </button>
+      {open && (
+        <div id="tracker-popover" className="tracker-popover" role="region" aria-label="持续跟踪器">
+          {error && <p className="tracker-error" role="alert">{error}</p>}
+          <ul>
+            {ongoing.map((tracker) => {
+              const paused = tracker.state === "paused";
+              const checking = pending.has(`${tracker.id}:tracker_run_now`);
+              const mutating = pending.has(`${tracker.id}:tracker_toggle_pause`) || pending.has(`${tracker.id}:tracker_delete`);
+              return (
+                <li className="tracker-row" key={tracker.id}>
+                  <div className="tracker-row-title">
+                    <strong>{tracker.title}</strong>
+                    <span className="tracker-kind">{trackerKinds[tracker.kind]}</span>
+                  </div>
+                  <div className="tracker-meta">{paused && "已暂停 · "}{lastTrackerCheck(tracker.last_checked)}</div>
+                  {tracker.last_summary && <p className="tracker-summary">{tracker.last_summary}</p>}
+                  <div className="tracker-actions">
+                    <button type="button" disabled={checking || mutating} onClick={() => void act("tracker_run_now", tracker)}>
+                      {checking ? "检查中…" : "立即检查"}
+                    </button>
+                    <button type="button" disabled={mutating} onClick={() => void act("tracker_toggle_pause", tracker, { paused: !paused })}>
+                      {paused ? "恢复" : "暂停"}
+                    </button>
+                    <button type="button" disabled={mutating} onClick={() => void act("tracker_delete", tracker)}>结束</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function App() {
@@ -1755,6 +1940,7 @@ export default function App() {
   const liveShown = live && !isActive(agentTask) ? live : null;
   // Guess the next line whenever the conversation on screen settles on a new state.
   const settled = mode === "card" && status !== "thinking" && mainLive === null && !agentBusy && !collapsing;
+  const suggestionMessage = mainView?.messages.filter((message) => message.taint !== TRACKER_NOTICE).slice(-1)[0]?.id;
   useEffect(() => {
     const id = ++suggestSeq.current;
     setSuggestion("");
@@ -1764,7 +1950,7 @@ export default function App() {
       if (id === suggestSeq.current) setSuggestion(next);
     }, 250);
     return () => clearTimeout(t);
-  }, [settled, state?.convId, state?.view, state?.turns.length, mainView?.messages.length]);
+  }, [settled, state?.convId, state?.view, state?.turns.length, suggestionMessage]);
   const ghost = settled && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
 
   // Drag the card's bottom-left corner: it grows left and down, its top-right corner stays.
@@ -2060,6 +2246,7 @@ export default function App() {
                     <span>chrome</span>
                   </button>
                 )}
+                <TrackerPill />
                 <span className="head-ctx main-title">Fairy</span>
               </>
             ) : (

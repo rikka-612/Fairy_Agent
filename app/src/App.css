@@ -1970,6 +1970,59 @@ button {
   animation: dot-breathe 1.6s ease-in-out infinite;
 }
 
+.tracker-head { margin-left: auto; flex: none; }
+.cdp-head-pill + .tracker-head,
+.tracker-head + .head-ctx { margin-left: 0; }
+.tracker-pill {
+  padding: 2px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tracker-pill:hover,
+.tracker-pill[aria-expanded="true"] { background: var(--fill-2); color: var(--fg); }
+.tracker-popover {
+  position: absolute;
+  z-index: 8;
+  top: 46px;
+  right: 16px;
+  width: min(320px, calc(100% - 32px));
+  max-height: calc(100% - 104px);
+  overflow: auto;
+  background: var(--material-strong);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  font-size: 12px;
+}
+.tracker-popover ul { list-style: none; margin: 0; padding: 0; }
+.tracker-row { padding: 11px 13px; }
+.tracker-row + .tracker-row { border-top: 1px solid var(--hairline); }
+.tracker-row-title { display: flex; align-items: baseline; gap: 7px; overflow-wrap: anywhere; }
+.tracker-kind {
+  flex: none;
+  color: var(--fg-2);
+  background: var(--fill);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+}
+.tracker-meta { color: var(--fg-2); margin-top: 4px; }
+.tracker-summary, .tracker-error { margin: 5px 0 0; overflow-wrap: anywhere; }
+.tracker-notice-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tracker-error { margin: 10px 13px 0; color: var(--err); }
+.tracker-actions { display: flex; gap: 6px; margin-top: 8px; }
+.tracker-actions button { padding: 3px 7px; border-radius: 5px; color: var(--fg-2); cursor: pointer; }
+.tracker-actions button:first-child { color: var(--accent); }
+.tracker-actions button:hover:not(:disabled) { background: var(--fill); }
+.tracker-actions button:disabled { opacity: 0.5; cursor: default; }
+
 .dock-cu-stop { cursor: default; }
 .dock-cu-act {
   margin-left: 4px;

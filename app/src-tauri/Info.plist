@@ -4,5 +4,9 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Fairy 用麦克风做语音输入：按住空格说话，语音在本机转成文字，不会上传。</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Fairy 读取 Apple 日历来查看日程和检查时间冲突。</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Fairy 读取 Apple 日历来查看日程和检查时间冲突。</string>
 </dict>
 </plist>

@@ -535,7 +535,7 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
 }
 
 fn spawn_event(app: &AppHandle, text: String, reminder: Option<String>) {
-    tauri::async_runtime::spawn(fairy::turn(app.clone(), fairy::Input::Event { text, approval: None, reminder }, None));
+    fairy::deliver_event(app, fairy::Input::Event { text, approval: None, reminder, delivery: fairy::EventDelivery::Model });
 }
 
 /// A system notification (reminders only: easy to miss the eye in a full-screen app).
@@ -554,7 +554,7 @@ pub fn fire_now(app: &AppHandle, id: &str) -> bool {
     true
 }
 
-fn notify(app: &AppHandle, title: &str, body: &str) {
+pub(crate) fn notify(app: &AppHandle, title: &str, body: &str) {
     if std::env::var_os("RIKKA_EVAL_DIR").is_some() {
         return;
     }

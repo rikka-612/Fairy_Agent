@@ -106,6 +106,27 @@ pub fn recent(db: &Db, account: &str, after: i64, limit: usize) -> Vec<Stored> {
     }).unwrap_or_default()
 }
 
+/// Tracker checks scan headers only; bodies are loaded separately for changed results.
+pub(crate) fn reply_candidates(
+    db: &Db,
+    account: &str,
+    after: i64,
+    sender: Option<&str>,
+    thread: Option<&str>,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    db.with(|c| {
+        let mut q = c.prepare(
+            "SELECT id, subject FROM mail_messages
+             WHERE account = ?1 AND date > ?2 AND from_addr != ?1 COLLATE NOCASE
+               AND (?3 IS NULL OR from_addr = ?3 COLLATE NOCASE)
+               AND (?4 IS NULL OR thread = ?4 OR substr(thread, -65) = ':' || ?4)
+             ORDER BY date DESC, id",
+        )?;
+        q.query_map(params![account, after, sender, thread], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    })
+}
+
 pub fn pending(db: &Db, account: &str, limit: usize) -> rusqlite::Result<Vec<Stored>> {
     db.with(|c| {
         let mut st = c.prepare("SELECT json, triage, suspicious, status FROM mail_messages

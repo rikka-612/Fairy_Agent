@@ -687,7 +687,9 @@ fn say_error(app: &AppHandle, revision: u64, key: &str, text: &str) {
         st.mail.save_state(&s);
     }
     let text = format!("邮箱出了问题：{text}用一句话告诉用户，并调用 mail_setup 让他重新填。");
-    tauri::async_runtime::spawn(crate::fairy::turn(app.clone(), crate::fairy::Input::Event { text, approval: None, reminder: None }, None));
+    crate::fairy::deliver_event(app, crate::fairy::Input::Event {
+        text, approval: None, reminder: None, delivery: crate::fairy::EventDelivery::Model,
+    });
 }
 
 /// How Fairy is told about one message: built by code from checked fields only.

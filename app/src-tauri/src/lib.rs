@@ -18,6 +18,7 @@ mod facts;
 mod fairy;
 mod llm;
 mod mail;
+mod mcp;
 mod wechat;
 mod memory;
 mod autoreview;
@@ -34,6 +35,7 @@ mod schedule;
 mod session;
 mod tasks;
 mod timeline;
+mod trackers;
 
 use config::Config;
 use context::{PrevFocus, Snapshot};
@@ -70,8 +72,10 @@ struct App {
     reflector: reflect::Reflector,
     /// Reminders, routines and Fairy's follow-ups (schedule.rs).
     schedule: schedule::Schedule,
+    pub trackers: Arc<trackers::Trackers>,
     /// The user's mailbox, read only (mail/).
     mail: mail::Mail,
+    pub mcp: mcp::McpManager,
     wechat: wechat::Wechat,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
@@ -872,7 +876,8 @@ async fn suggest_next(state: State<'_, App>) -> Result<String, String> {
     let lines: Vec<String> = {
         let g = state.inner.lock().unwrap();
         if g.view == View::Main {
-            state.fairy.messages_for_view(8).into_iter().map(|m| format!("{}：{}", if m.role == "user" { "用户" } else { "助手" }, m.text)).collect()
+            state.fairy.messages_for_view(8).into_iter().filter(|m| !m.is_tracker_notice())
+                .map(|m| format!("{}：{}", if m.role == "user" { "用户" } else { "助手" }, m.text)).collect()
         } else {
             g.current
                 .iter()
@@ -1859,13 +1864,14 @@ pub fn run() {
 
             log::init(app.path().app_log_dir()?);
             log!("starting, pid {}", std::process::id());
-            let mut cfg = Config::load(&app.path().app_config_dir()?);
-            log!("config: {}", Config::path(&app.path().app_config_dir()?).display());
+            let config_dir = app.path().app_config_dir()?;
+            let mut cfg = Config::load(&config_dir);
+            log!("config: {}", Config::path(&config_dir).display());
             onboard::auto_configure(app.handle(), &mut cfg);
             // Empty or unparsable: no main-conversation hotkey.
             let main_hotkey: Option<Shortcut> = cfg.main_hotkey.trim().parse().ok();
             let main_id = main_hotkey.map(|h| h.id());
-            let anchor_file = app.path().app_config_dir()?.join("panel.json");
+            let anchor_file = config_dir.join("panel.json");
             let anchor = load_anchor(&anchor_file);
             if let Some(size) = load_card_size(&anchor_file) {
                 *CARD_SIZE.lock().unwrap() = size;
@@ -1893,13 +1899,16 @@ pub fn run() {
             let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), &cfg);
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
+            let trackers = Arc::new(trackers::Trackers::load(doc("trackers"), cfg.use_proxy));
             let mail = mail::Mail::load(db.clone(), &cfg);
             let wechat = wechat::Wechat::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
             app.manage(App {
                 schedule,
+                trackers,
                 mail,
+                mcp: mcp::McpManager::new(&config_dir),
                 wechat,
                 companion,
                 scout,
@@ -2023,6 +2032,7 @@ pub fn run() {
             scout::setup(app.handle());
             reflect::setup(app.handle());
             schedule::setup(app.handle());
+            trackers::setup(app.handle());
             mail::setup(app.handle());
             #[cfg(debug_assertions)]
             evaldrive::setup(app.handle());
@@ -2126,6 +2136,11 @@ pub fn run() {
             open_profile,
             open_link,
             mail::mail_connect,
+            fairy::mcp_save_secret,
+            trackers::trackers_list,
+            trackers::tracker_toggle_pause,
+            trackers::tracker_delete,
+            trackers::tracker_run_now,
             wechat::wechat_status,
             wechat::wechat_qr_start,
             wechat::wechat_qr_poll,

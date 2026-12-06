@@ -459,18 +459,59 @@ fn hides(attrs: &str) -> bool {
 /// Visible text of an HTML body. Content of hidden elements (by tag, attribute or
 /// inline style) and of quoted earlier messages is dropped; links become placeholders.
 pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
+    visible_html(html, Some(links), None)
+}
+
+/// Simple selectors for a static page. No scripting or browser is involved.
+pub(crate) enum HtmlSelector<'a> {
+    Tag(&'a str),
+    Id(&'a str),
+    Class(&'a str),
+}
+
+impl<'a> HtmlSelector<'a> {
+    pub(crate) fn parse(selector: &'a str) -> Option<Self> {
+        let (value, selector) = match selector.as_bytes().first() {
+            Some(b'#') => (&selector[1..], Self::Id(&selector[1..])),
+            Some(b'.') => (&selector[1..], Self::Class(&selector[1..])),
+            _ => (selector, Self::Tag(selector)),
+        };
+        (!value.is_empty() && value.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')))
+            .then_some(selector)
+    }
+
+    fn matches(&self, tag: &str, attrs: &str) -> bool {
+        match self {
+            Self::Tag(value) => tag.eq_ignore_ascii_case(value),
+            Self::Id(value) => attr(attrs, "id").as_deref() == Some(*value),
+            Self::Class(value) => attr(attrs, "class").is_some_and(|classes| classes.split_whitespace().any(|c| c == *value)),
+        }
+    }
+}
+
+pub(crate) fn web_text(html: &str, selector: Option<&HtmlSelector<'_>>) -> String {
+    visible_html(html, None, selector)
+}
+
+fn visible_html(html: &str, mut links: Option<&mut Vec<String>>, selector: Option<&HtmlSelector<'_>>) -> String {
     let mut out = String::new();
     // Open elements being skipped: (tag, nesting of that tag inside the skip).
     let mut skip: Option<(String, usize)> = None;
     // Hrefs of open links, to place their marks after the link text.
     let mut open_links: Vec<Option<String>> = Vec::new();
+    let mut focus: Option<(String, usize)> = None;
     let mut i = 0;
     let b = html.as_bytes();
     while i < html.len() {
         if b[i] != b'<' {
             let next = html[i..].find('<').map(|n| i + n).unwrap_or(html.len());
-            if skip.is_none() {
-                out.push_str(&mark_urls(&decode_entities(&html[i..next].replace(['\r', '\n', '\t'], " ")), links));
+            if skip.is_none() && (selector.is_none() || focus.is_some()) {
+                let text = decode_entities(&html[i..next].replace(['\r', '\n', '\t'], " "));
+                if let Some(links) = links.as_deref_mut() {
+                    out.push_str(&mark_urls(&text, links));
+                } else {
+                    out.push_str(&text);
+                }
             }
             i = next;
             continue;
@@ -502,7 +543,7 @@ pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
         let name_end = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
         let name = inner[..name_end].to_ascii_lowercase();
         if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-            if skip.is_none() {
+            if skip.is_none() && (selector.is_none() || focus.is_some()) {
                 out.push('<');
             }
             i = i.min(html.len());
@@ -510,6 +551,17 @@ pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
         }
         let attrs = &inner[name_end..];
         let self_closing = attrs.trim_end().ends_with('/') || VOID_TAGS.contains(&name.as_str());
+
+        // Raw script/style text can contain '<' that does not start an HTML tag.
+        if !closing && !self_closing && matches!(name.as_str(), "script" | "style") {
+            let close = format!("</{name}");
+            i = b[i..].windows(close.len() + 1).position(|window| {
+                window[..close.len()].eq_ignore_ascii_case(close.as_bytes())
+                    && (window[close.len()] == b'>' || window[close.len()].is_ascii_whitespace())
+            }).map_or(html.len(), |offset| i + offset + close.len());
+            i = html[i..].find('>').map_or(html.len(), |offset| i + offset + 1);
+            continue;
+        }
 
         if let Some((tag, depth)) = skip.as_mut() {
             if *tag == name && !self_closing {
@@ -526,8 +578,21 @@ pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
             continue;
         }
         if closing {
+            if let Some((tag, depth)) = focus.as_mut() {
+                if *tag == name {
+                    if *depth == 0 {
+                        focus = None;
+                        out.push('\n');
+                        continue;
+                    }
+                    *depth -= 1;
+                }
+            }
+            if selector.is_some() && focus.is_none() {
+                continue;
+            }
             if name == "a" {
-                if let Some(Some(href)) = open_links.pop() {
+                if let (Some(links), Some(Some(href))) = (links.as_deref_mut(), open_links.pop()) {
                     out.push(' ');
                     out.push_str(&link_mark(&href, links));
                 }
@@ -539,14 +604,25 @@ pub fn html_to_text(html: &str, links: &mut Vec<String>) -> String {
             }
             continue;
         }
-        let hidden = HIDDEN_TAGS.contains(&name.as_str()) || QUOTE_TAGS.contains(&name.as_str()) || hides(attrs);
+        let hidden = HIDDEN_TAGS.contains(&name.as_str()) || (links.is_some() && QUOTE_TAGS.contains(&name.as_str())) || hides(attrs);
         if hidden {
             if !self_closing {
                 skip = Some((name, 0));
             }
             continue;
         }
-        if name == "a" {
+        if let Some(selector) = selector {
+            if let Some((tag, depth)) = focus.as_mut() {
+                if !self_closing && *tag == name {
+                    *depth += 1;
+                }
+            } else if !self_closing && selector.matches(&name, attrs) {
+                focus = Some((name.clone(), 0));
+            } else {
+                continue;
+            }
+        }
+        if name == "a" && links.is_some() {
             let href = attr(attrs, "href").filter(|h| {
                 let h = h.trim().to_ascii_lowercase();
                 h.starts_with("http://") || h.starts_with("https://")
