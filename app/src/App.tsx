@@ -135,7 +135,6 @@ type Live = {
 };
 
 /** Modifier shown in shortcut hints: ⌘ on macOS, Ctrl elsewhere (the Win key is the OS's). */
-const MOD = /Mac/i.test(navigator.userAgent) ? "⌘" : "Ctrl+";
 
 /** The error text Rust sends when the user stopped the agent (shown as neutral, not red). */
 const STOPPED = "agent 已停止";
@@ -2920,16 +2919,6 @@ export default function App() {
               </div>
             )}
             {composer}
-            <div className="hint">
-              <span>
-                {isMain
-                  ? replyTo
-                    ? "↩ 发送回复 · esc 取消引用"
-                    : "↩ 发送 · esc 收起"
-                  : <>↩ 发送 · {MOD}↩ 深度 · esc {agentBusy ? "收到边缘（agent 继续做）" : status !== "thinking" ? "收起" : live?.workspace !== undefined ? "收到边缘" : "停止"}</>}
-              </span>
-              <span>{metrics}</span>
-            </div>
           </footer>
         </div>
         {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}

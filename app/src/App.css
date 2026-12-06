@@ -980,20 +980,8 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 
 .card-foot {
   flex: none;
-  padding: 8px 14px 8px;
+  padding: 8px 14px 12px;
 }
-.hint {
-  display: flex;
-  justify-content: space-between;
-  height: 16px;
-  margin-top: 6px;
-  padding: 0 6px;
-  font-size: 10.5px;
-  color: var(--fg-3);
-  opacity: 0;
-  transition: opacity 0.25s var(--spring);
-}
-.card-foot:hover .hint { opacity: 1; }
 
 /* ---------- status dot (Fairy, minimized) ---------- */
 .dot {
