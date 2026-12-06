@@ -87,6 +87,18 @@ impl Wechat {
         s.connected && !s.bot_id.is_empty() && !s.user_id.is_empty()
     }
 
+    fn outbound_session(&self) -> Result<(WechatState, String), String> {
+        let snap = self.snapshot();
+        if !snap.connected || snap.bot_id.is_empty() || snap.user_id.is_empty() {
+            return Err("个人微信尚未连接，请先扫码绑定。".into());
+        }
+        if snap.context_token.is_empty() {
+            return Err("请先在微信里给 Fairy 发一句消息，再从 Fairy 发送内容。".into());
+        }
+        let token = load_token(&snap.bot_id).ok_or("找不到本地微信凭据，请重新绑定微信。")?;
+        Ok((snap, token))
+    }
+
     fn save_state(&self, s: &WechatState) {
         if let Ok(json) = serde_json::to_string(s) {
             self.db.put_doc(STATE_DOC, &json);
@@ -730,16 +742,23 @@ pub fn push_reply(app: &AppHandle, text: &str) {
         return;
     }
     let st = app.state::<App>();
-    let snap = st.wechat.snapshot();
-    if !snap.connected || snap.bot_id.is_empty() || snap.user_id.is_empty() || snap.context_token.is_empty() {
-        return;
-    }
-    let Some(token) = load_token(&snap.bot_id) else { return };
+    let Ok((snap, token)) = st.wechat.outbound_session() else { return };
     let client = st.wechat.client.clone();
     let payload_text = trimmed.to_string();
     tauri::async_runtime::spawn(async move {
         let _ = send_text_now(&client, &snap, &token, &payload_text).await;
     });
+}
+
+#[tauri::command]
+pub async fn wechat_send_text_cmd(app: AppHandle, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("消息为空，无法发送。".into());
+    }
+    let st = app.state::<App>();
+    let (snap, token) = st.wechat.outbound_session()?;
+    let client = st.wechat.client.clone();
+    send_text_now(&client, &snap, &token, &text).await
 }
 
 async fn send_text_now(client: &reqwest::Client, snap: &WechatState, token: &str, text: &str) -> Result<(), String> {
@@ -868,14 +887,7 @@ pub async fn send_file_or_image(app: &AppHandle, path: &Path, caption: Option<&s
         return Err(format!("文件不存在：{}", path.display()));
     }
     let st = app.state::<App>();
-    let snap = st.wechat.snapshot();
-    if !snap.connected || snap.bot_id.is_empty() || snap.user_id.is_empty() {
-        return Err("个人微信尚未连接，请先让用户通过 wechat_setup 扫码绑定。".into());
-    }
-    if snap.context_token.is_empty() {
-        return Err("尚未收到过用户的微信消息（缺少 context_token），请先在微信里给 Fairy 发一句任意消息后再发送文件。".into());
-    }
-    let token = load_token(&snap.bot_id).ok_or("找不到本地微信凭据，请重新绑定微信。")?;
+    let (snap, token) = st.wechat.outbound_session()?;
     let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败：{e}"))?;
     if bytes.is_empty() {
         return Err("文件为空，无法发送。".into());

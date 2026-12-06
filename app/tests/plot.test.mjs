@@ -7,6 +7,7 @@ let compileExpr;
 let ExprError;
 let renderPlot;
 let renderMarkdown;
+let renderChatMarkdown;
 let parseChatMessage;
 
 before(async () => {
@@ -18,7 +19,7 @@ before(async () => {
   });
   ({ compileExpr, ExprError } = await server.ssrLoadModule("/src/plot/expr.ts"));
   ({ renderPlot } = await server.ssrLoadModule("/src/plot/render.ts"));
-  ({ renderMarkdown, parseChatMessage } = await server.ssrLoadModule("/src/markdown.ts"));
+  ({ renderMarkdown, renderChatMarkdown, parseChatMessage } = await server.ssrLoadModule("/src/markdown.ts"));
 });
 
 after(async () => {
@@ -167,7 +168,7 @@ describe("renderMarkdown integration", () => {
 
     const closed = '看下图像：\n\n```plot\n{"functions":[{"expr":"sin(x)"}]}\n```';
     const closedHtml = renderMarkdown(closed, true);
-    assert.ok(closedHtml.includes('<figure class="chart">'));
+    assert.ok(closedHtml.includes('<figure class="chart md-figure">'));
     assert.ok(closedHtml.includes("<svg"));
   });
 
@@ -187,6 +188,82 @@ describe("renderMarkdown integration", () => {
     assert.ok(html.includes("<pre><code"));
     assert.ok(html.includes("const a = 1;"));
     assert.ok(html.includes('</code><button type="button" class="code-copy-btn">'));
+  });
+});
+
+describe("deliverable fences", () => {
+  const fence = (lang, json) => `\`\`\`${lang}\n${JSON.stringify(json)}\n\`\`\``;
+  const checklist = {
+    title: "今日待办与简报",
+    items: [
+      { id: "1", text: "回复张总", done: false, note: "已过 24 小时" },
+      { id: "2", text: "项目评审会", done: true },
+    ],
+  };
+  const draft = {
+    kind: "email",
+    title: "催办邮件草稿",
+    to: "zhang@example.com",
+    subject: "关于合同终稿确认",
+    body: "张总您好，\n\n请确认合同。",
+  };
+
+  it("parses checklist defaults, notes, and each draft kind", () => {
+    for (const kind of ["email", "message", "note"]) {
+      const result = renderChatMarkdown(`${fence("checklist", checklist)}\n\n${fence("draft", { ...draft, kind })}`);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.deliverables)), [
+        { kind: "checklist", data: checklist, index: 0 },
+        { kind: "draft", data: { ...draft, kind } },
+      ]);
+      assert.match(result.html, /data-deliverable="0"/);
+      assert.match(result.html, /data-deliverable="1"/);
+      assert.doesNotMatch(result.html, /<pre>/);
+    }
+  });
+
+  it("shows pending for unclosed streaming fences, including complete JSON inside a quote", () => {
+    for (const [lang, data, label] of [["checklist", checklist, "正在整理清单"], ["draft", draft, "正在起草"]]) {
+      for (const source of [`\`\`\`${lang}`, `> \`\`\`${lang}\n> ${JSON.stringify(data)}`]) {
+        const result = renderChatMarkdown(source, true);
+        assert.match(result.html, /class="figure pending"/);
+        assert.ok(result.html.includes(label));
+        assert.doesNotMatch(result.html, /<pre>/);
+        assert.deepEqual(result.deliverables, []);
+      }
+      const closed = renderChatMarkdown(`> ${fence(lang, data).replaceAll("\n", "\n> ")}`, true);
+      assert.equal(closed.deliverables.length, 1);
+      assert.doesNotMatch(closed.html, /figure pending/);
+    }
+  });
+
+  it("falls back to copyable code for malformed JSON and invalid card fields", () => {
+    for (const lang of ["checklist", "draft"]) {
+      const result = renderChatMarkdown(`\`\`\`${lang}\n{ <img src=x>\n\`\`\``, true);
+      assert.deepEqual(result.deliverables, []);
+      assert.match(result.html, new RegExp(`language-${lang}`));
+      assert.match(result.html, /&lt;img src=x&gt;/);
+      assert.match(result.html, /code-copy-btn/);
+    }
+    assert.deepEqual(renderChatMarkdown(fence("checklist", { ...checklist, items: [checklist.items[0], checklist.items[0]] })).deliverables, []);
+    assert.deepEqual(renderChatMarkdown(fence("draft", { ...draft, body: 42 })).deliverables, []);
+  });
+
+  it("keeps cards in order among prose, figures, and Markdown containers", () => {
+    const text = [
+      "**简报**", "",
+      `> ${fence("checklist", checklist).replaceAll("\n", "\n> ")}`, "",
+      fence("plot", { functions: [{ expr: "x" }] }), "",
+      fence("draft", { ...draft, body: "<script>literal draft text</script>" }), "",
+      fence("checklist", checklist), "",
+      "[来源](https://example.com/)",
+    ].join("\n");
+    const result = renderChatMarkdown(text);
+    assert.deepEqual(result.deliverables.map((card) => card.kind), ["checklist", "figure", "draft", "checklist"]);
+    assert.equal(result.deliverables[3].index, 1);
+    assert.match(result.html, /<strong>简报<\/strong>[\s\S]*<blockquote>\n<div data-deliverable="0"/);
+    assert.match(result.html, /<svg[\s\S]*data-deliverable="1"[\s\S]*data-deliverable="2"[\s\S]*data-deliverable="3"[\s\S]*https:\/\/example\.com\//);
+    assert.equal(result.deliverables[2].data.body, "<script>literal draft text</script>");
+    assert.doesNotMatch(result.html, /<script>/);
   });
 });
 

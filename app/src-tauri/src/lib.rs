@@ -1,6 +1,7 @@
 #[macro_use]
 mod log;
 mod companion;
+mod checklists;
 mod scout;
 mod computer;
 mod config;
@@ -1027,6 +1028,36 @@ fn save_chat_attachment(app: AppHandle, name: String, data_base64: String) -> Re
         "path": path.to_string_lossy().to_string(),
         "size": raw.len() as u64,
     }))
+}
+
+#[tauri::command]
+fn save_figure_png(app: AppHandle, name: String, data_base64: String) -> Result<String, String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    let buffer = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|e| format!("图片解码失败：{e}"))?;
+    if !buffer.starts_with(b"\x89PNG\r\n\x1a\n") || buffer.len() > MAX_CHAT_UPLOAD_BYTES {
+        return Err("图片格式或大小无效。".into());
+    }
+
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    let name = sanitize_chat_filename(name.trim());
+    let stem: String = name.strip_suffix(".png").unwrap_or(&name).chars().take(55).collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("{stem}-{stamp}.png"));
+    let mut file = std::fs::File::create_new(&path).map_err(|e| format!("创建图片失败：{e}"))?;
+    if let Err(error) = file.write_all(&buffer) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("保存图片失败：{error}"));
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn regular_local_file(path: &str) -> Result<&std::path::Path, String> {
@@ -2060,6 +2091,7 @@ pub fn run() {
             }
             let data = app.path().app_data_dir()?;
             let db = Arc::new(db::Db::open(&data.join("rikka.db")).map_err(|e| format!("opening the database failed: {e}"))?);
+            app.manage(checklists::Checklists::new(db.clone()));
             let doc = |name| db::DocStore::new(db.clone(), name);
             let embedder = Arc::new(embed::Embedder::new(data.join("models")));
             let mut history = session::load_history(&db, &data.join("history.json"));
@@ -2336,6 +2368,7 @@ pub fn run() {
             wechat::wechat_qr_start,
             wechat::wechat_qr_poll,
             wechat::wechat_disconnect_cmd,
+            wechat::wechat_send_text_cmd,
             stop,
             stop_task,
             answer_approval,
@@ -2346,7 +2379,10 @@ pub fn run() {
             open_short,
             main_state,
             main_ask,
+            checklists::checklist_toggle,
+            checklists::checklists_state,
             save_chat_attachment,
+            save_figure_png,
             open_local_file,
             wechat_send_file_cmd,
             suggest_next,

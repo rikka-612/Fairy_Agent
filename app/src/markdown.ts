@@ -17,6 +17,46 @@ md.disable("image");
 
 export type ChatFile = { name: string; path: string; size?: string };
 
+export type ChecklistItem = { id: string; text: string; done: boolean; note?: string };
+export type Checklist = { title: string; items: ChecklistItem[] };
+export type Draft = { kind: "email" | "message" | "note"; title: string; to?: string; subject?: string; body: string };
+type Deliverable = { kind: "checklist"; data: Checklist; index: number } | { kind: "draft"; data: Draft } | { kind: "figure" };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const hasText = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+const optionalText = (value: unknown): value is string | undefined => value === undefined || typeof value === "string";
+
+function parseCard(lang: "checklist" | "draft", source: string, index: number): Deliverable | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || !hasText(value.title)) return null;
+
+  if (lang === "draft") {
+    const { kind, title, to, subject, body } = value;
+    if (kind !== "email" && kind !== "message" && kind !== "note") return null;
+    if (!optionalText(to) || !optionalText(subject) || typeof body !== "string") return null;
+    return { kind: "draft", data: { kind, title, to, subject, body } };
+  }
+
+  if (!Array.isArray(value.items)) return null;
+  const items: ChecklistItem[] = [];
+  const ids = new Set<string>();
+  for (const item of value.items as unknown[]) {
+    if (!isRecord(item)) return null;
+    const { id, text, done, note } = item;
+    if (!hasText(id) || ids.has(id) || !hasText(text) || typeof done !== "boolean" || !optionalText(note)) return null;
+    items.push({ id, text, done, note });
+    ids.add(id);
+  }
+  return { kind: "checklist", data: { title: value.title, items }, index };
+}
+
 // Chat uploads append each optional preview immediately after its attachment header.
 const attachment = /\[附件：([^\r\n]+?)（([^（）\r\n]+)），路径：((?:\[[^\]\r\n]*\]|[^\]\r\n])+?)\](?:[ \t]*(?:\r?\n)?<file name="[^\r\n]*?">(?:[\s\S]*?<\/file>(?=\s*(?:\[附件：|$))|[\s\S]*?<\/file>))?/g;
 const localMention = /\[([^\[\]\r\n]+)\]\((?:<([^>\r\n]+)>|((?:\([^\r\n()]*\)|[^\s()])+))\)|(\x60+)([^\x60\r\n]+)\4/g;
@@ -133,11 +173,11 @@ function withCodeCopy(html: string): string {
   return html.replace("</code></pre>", "</code>" + codeCopy + "</pre>");
 }
 
-function wrapFigure(rendered: string, raw: string): string {
-  if (rendered.startsWith('<div class="plot-error"')) return rendered;
+function wrapFigure(rendered: string, raw: string, actions: string): string {
   return (
-    `<figure class="chart">` +
+    '<figure class="chart md-figure">' +
     `<div class="chart-canvas">${rendered}</div>` +
+    actions +
     '<details class="chart-src"><summary>查看源码</summary>' +
     withCodeCopy(`<pre><code>${md.utils.escapeHtml(raw.trimEnd())}</code></pre>`) +
     "</details>" +
@@ -145,9 +185,17 @@ function wrapFigure(rendered: string, raw: string): string {
   );
 }
 
-interface RenderEnv {
+interface RenderEnv extends Record<PropertyKey, unknown> {
   streaming?: boolean;
   src?: string;
+  deliverables?: Deliverable[];
+  checklistCount?: number;
+}
+
+function deliverableSlot(env: RenderEnv, deliverable: Deliverable): string {
+  if (!env.deliverables) return "";
+  const index = env.deliverables.push(deliverable) - 1;
+  return `<div data-deliverable="${index}"></div>\n`;
 }
 
 function isUnclosedTrailingFence(tokens: Token[], idx: number, env: RenderEnv | undefined): boolean {
@@ -183,21 +231,41 @@ const defaultCodeBlock = md.renderer.rules.code_block;
 md.renderer.rules.code_block = (tokens, idx, opts, env, self) =>
   withCodeCopy(defaultCodeBlock!(tokens, idx, opts, env, self));
 
-md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
+md.renderer.rules.fence = (tokens, idx, opts, rendererEnv, self) => {
+  const env = rendererEnv as RenderEnv | undefined;
   const t = tokens[idx];
   const lang = t.info.trim().split(/\s+/)[0]?.toLowerCase();
   if (lang === "plot" || lang === "svg") {
-    if (isUnclosedTrailingFence(tokens, idx, env as RenderEnv | undefined)) {
-      return `<div class="figure pending">正在画图…</div>`;
+    if (isUnclosedTrailingFence(tokens, idx, env)) {
+      return '<div class="figure pending" role="status">正在画图…</div>\n';
     }
     const key = `${lang}:${t.content}`;
-    return cachedChart(key, () =>
-      wrapFigure(lang === "plot" ? renderPlot(t.content) : sanitizeSvg(t.content), t.content),
-    );
+    const rendered = cachedChart(key, () => lang === "plot" ? renderPlot(t.content) : sanitizeSvg(t.content));
+    if (rendered.startsWith('<div class="plot-error"')) return rendered;
+    return wrapFigure(rendered, t.content, env ? deliverableSlot(env, { kind: "figure" }) : "");
   }
-  return withCodeCopy(defaultFence!(tokens, idx, opts, env, self));
+  if (lang === "checklist" || lang === "draft") {
+    if (isUnclosedTrailingFence(tokens, idx, env)) {
+      const label = lang === "checklist" ? "正在整理清单…" : "正在起草…";
+      return `<div class="figure pending" role="status">${label}</div>\n`;
+    }
+    if (env?.deliverables) {
+      const card = parseCard(lang, t.content, env.checklistCount ?? 0);
+      if (card) {
+        if (card.kind === "checklist") env.checklistCount = card.index + 1;
+        return deliverableSlot(env, card);
+      }
+    }
+  }
+  return withCodeCopy(defaultFence!(tokens, idx, opts, rendererEnv, self));
 };
 
 export function renderMarkdown(text: string, streaming = false): string {
   return md.render(text, { streaming, src: text });
+}
+
+export function renderChatMarkdown(text: string, streaming = false) {
+  const deliverables: Deliverable[] = [];
+  const env: RenderEnv = { streaming, src: text, deliverables };
+  return { html: md.render(text, env), deliverables };
 }

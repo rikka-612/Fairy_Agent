@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "katex/dist/katex.min.css";
-import { parseChatMessage, renderMarkdown, type ChatFile } from "./markdown";
+import { parseChatMessage, renderChatMarkdown, type ChatFile } from "./markdown";
+import { copyFromButton } from "./clipboard";
+import { ChecklistCard, DeliverablesContext, DraftCard, FigureActions, useChecklistStates } from "./InteractiveCards";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
@@ -14,39 +17,6 @@ import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import "./App.css";
-
-const copyTimers = new WeakMap<HTMLButtonElement, number>();
-
-async function copyFromButton(button: HTMLButtonElement, text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    // Some WebViews do not expose the async clipboard on the app origin.
-    const input = document.createElement("textarea");
-    input.value = text;
-    input.style.cssText = "position:fixed;opacity:0;inset:0 auto auto 0;pointer-events:none";
-    input.readOnly = true;
-    const focused = document.activeElement;
-    document.body.append(input);
-    input.select();
-    let copied = false;
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      return;
-    } finally {
-      input.remove();
-      if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
-    }
-    if (!copied) return;
-  }
-  button.dataset.copied = "";
-  window.clearTimeout(copyTimers.get(button));
-  copyTimers.set(button, window.setTimeout(() => {
-    delete button.dataset.copied;
-    copyTimers.delete(button);
-  }, 1200));
-}
 
 function onMarkdownClick(e: React.MouseEvent) {
   const target = e.target as Element;
@@ -248,9 +218,35 @@ const pillClip = (dx: number) => {
 const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
 const pillRegion = (dx: number, h = PILL.h) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h, r: PILL.h / 2 });
 
-function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  const html = useMemo(() => ({ __html: renderMarkdown(text, streaming) }), [text, streaming]);
-  return <div className="md" onClick={onMarkdownClick} dangerouslySetInnerHTML={html} />;
+function Markdown({ text, msgId, streaming = false }: { text: string; msgId?: string; streaming?: boolean }) {
+  const rendered = useMemo(() => renderChatMarkdown(text, streaming), [text, streaming]);
+  const html = useMemo(() => ({ __html: rendered.html }), [rendered.html]);
+  const root = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState<{ html: string; slots: HTMLElement[] } | null>(null);
+
+  // Mount React controls inside markdown-it's block structure, including lists and quotes.
+  useLayoutEffect(() => {
+    const slots = root.current?.querySelectorAll<HTMLElement>("[data-deliverable]");
+    if (slots?.length) setMounted({ html: rendered.html, slots: Array.from(slots) });
+    else setMounted(null);
+  }, [rendered.html]);
+
+  return (
+    <>
+      <div className="md" ref={root} onClick={onMarkdownClick} dangerouslySetInnerHTML={html} />
+      {mounted?.html === rendered.html && rendered.deliverables.map((card, i) => {
+        const slot = mounted.slots[i];
+        if (!slot) return null;
+        if (card.kind === "checklist") {
+          const checklistId = msgId && !streaming ? (card.index ? `${msgId}-checklist-${card.index}` : msgId) : undefined;
+          return createPortal(<ChecklistCard data={card.data} msgId={checklistId} />, slot, i);
+        }
+        if (card.kind === "draft") return createPortal(<DraftCard data={card.data} streaming={streaming} />, slot, i);
+        const svg = slot.parentElement?.querySelector<SVGSVGElement>(":scope > .chart-canvas > svg");
+        return svg && !streaming ? createPortal(<FigureActions svg={svg} />, slot, i) : null;
+      })}
+    </>
+  );
 }
 
 function FileIcon() {
@@ -323,11 +319,11 @@ function FileCapsules({ files, wechatConnected }: { files: ChatFile[]; wechatCon
   );
 }
 
-function TaskOutput({ text, wechatConnected }: { text: string; wechatConnected: boolean }) {
+function TaskOutput({ text, msgId, wechatConnected }: { text: string; msgId: string; wechatConnected: boolean }) {
   const parsed = useMemo(() => parseChatMessage(text, true), [text]);
   return (
     <>
-      {parsed.text && <Markdown text={parsed.text} />}
+      {parsed.text && <Markdown text={parsed.text} msgId={msgId} />}
       <FileCapsules files={parsed.files} wechatConnected={wechatConnected} />
     </>
   );
@@ -487,7 +483,7 @@ function TaskView({ task, wechatConnected }: { task: Task; wechatConnected: bool
       <Steps steps={task.steps} running={running} />
       <ApprovalBox task={task} />
       {task.answer ? (
-        running ? <Markdown text={task.answer} /> : <TaskOutput text={task.answer} wechatConnected={wechatConnected} />
+        running ? <Markdown text={task.answer} streaming /> : <TaskOutput text={task.answer} msgId={task.id} wechatConnected={wechatConnected} />
       ) : (
         running &&
         task.state !== "needsApproval" && (
@@ -737,7 +733,7 @@ function MainChat({
                     sources={m.scoutSources}
                     onOpen={(url) => { invoke("open_link", { url }).catch(() => {}); }}
                   />
-                : <Markdown text={text} />)}
+                : <Markdown text={text} msgId={m.id} />)}
               <FileCapsules files={files} wechatConnected={wechatConnected} />
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.form === "wechat" && <WechatForm />}
@@ -1146,6 +1142,7 @@ export default function App() {
   const [mainLiveActivity, setMainLiveActivity] = useState<string | null>(null);
   const mainStream = useRef(0);
   const [wechatConnected, setWechatConnected] = useState(false);
+  const checklists = useChecklistStates();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
@@ -1666,15 +1663,17 @@ export default function App() {
     ? slashCommands.filter(({ name }) => name.startsWith(input.toLowerCase()))
     : [];
   const slashActive = Math.min(slashIndex, slashMatches.length - 1);
-  const fillSlashCommand = (command: (typeof slashCommands)[number]) => {
-    setInput(command.input);
-    setSlashDismissed(command.input);
+  const fillComposer = (value: string) => {
+    dictatedRef.current = false;
+    setInput(value);
+    setSlashDismissed(value);
     setSlashIndex(0);
     requestAnimationFrame(() => {
       inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(command.input.length, command.input.length);
+      inputRef.current?.setSelectionRange(value.length, value.length);
     });
   };
+  const fillSlashCommand = (command: (typeof slashCommands)[number]) => fillComposer(command.input);
   const busy = status === "thinking" || agentBusy;
 
   const expandToCard = () => {
@@ -2634,6 +2633,7 @@ export default function App() {
             </div>
           )}
 
+          <DeliverablesContext.Provider value={{ wechatConnected, fillComposer, checklists }}>
           <div className="scroll" ref={scrollRef} onScroll={isMain ? (event) => {
             const el = event.currentTarget;
             mainAtBottom.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
@@ -2652,7 +2652,7 @@ export default function App() {
               />
             )}
             {!isMain && turns.map((t, i) => (
-              <section className="turn" key={i}>
+              <section className="turn" key={`${state?.convId}-${i}`}>
                 <div className="bubble">{t.question}</div>
                 {t.screen && <div className="screen-note">附了屏幕截图</div>}
                 <MemoryChips ops={t.memory} />
@@ -2662,14 +2662,14 @@ export default function App() {
                     <Steps steps={t.steps} running={false} />
                   </details>
                 )}
-                <TaskOutput text={t.answer} wechatConnected={wechatConnected} />
+                <TaskOutput text={t.answer} msgId={`${state?.convId}-turn-${i}`} wechatConnected={wechatConnected} />
                 <div className="turn-foot">
                   <button onClick={() => navigator.clipboard.writeText(t.answer)}>拷贝</button>
                   <span>{t.model}</span>
                 </div>
               </section>
             ))}
-            {!isMain && taskShown && <TaskView task={taskShown} wechatConnected={wechatConnected} />}
+            {!isMain && taskShown && <TaskView key={taskShown.id} task={taskShown} wechatConnected={wechatConnected} />}
             {!isMain && liveShown && (
               <section className="turn live">
                 <div className="bubble">{liveShown.question}</div>
@@ -2709,6 +2709,7 @@ export default function App() {
               </section>
             )}
           </div>
+          </DeliverablesContext.Provider>
 
           <footer className="card-foot">
             {isMain && replyTo && (
