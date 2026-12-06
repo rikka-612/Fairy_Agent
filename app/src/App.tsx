@@ -8,6 +8,7 @@ import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
+import { WechatForm } from "./WechatForm";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
@@ -537,6 +538,7 @@ function MainChat({
                   />
                 : <Markdown text={m.text} />)}
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
+              {m.form === "wechat" && <WechatForm />}
               {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (

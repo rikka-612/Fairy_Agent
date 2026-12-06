@@ -18,6 +18,7 @@ mod facts;
 mod fairy;
 mod llm;
 mod mail;
+mod wechat;
 mod memory;
 mod autoreview;
 mod onboard;
@@ -71,6 +72,7 @@ struct App {
     schedule: schedule::Schedule,
     /// The user's mailbox, read only (mail/).
     mail: mail::Mail,
+    wechat: wechat::Wechat,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
     /// Low-frequency background web scout for ongoing user interests.
@@ -1892,11 +1894,13 @@ pub fn run() {
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let mail = mail::Mail::load(db.clone(), &cfg);
+            let wechat = wechat::Wechat::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
             app.manage(App {
                 schedule,
                 mail,
+                wechat,
                 companion,
                 scout,
                 reflector,
@@ -1915,6 +1919,7 @@ pub fn run() {
                 embedder,
             });
             context::ensure_permissions();
+            wechat::start(app.handle());
             // Conversations left open at the last quit were never archived: card them now.
             {
                 let st = app.state::<App>();
@@ -2121,6 +2126,10 @@ pub fn run() {
             open_profile,
             open_link,
             mail::mail_connect,
+            wechat::wechat_status,
+            wechat::wechat_qr_start,
+            wechat::wechat_qr_poll,
+            wechat::wechat_disconnect_cmd,
             stop,
             stop_task,
             answer_approval,

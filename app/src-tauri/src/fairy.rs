@@ -59,6 +59,7 @@ remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫�
 说“安排好了”“取消了”“派人去做了”之前，这一轮必须真的调用了对应的工具并看到成功的结果；没调用就不要这么说。\
 已有的日程和用户这次要的不完全一样（时间、内容不同），就新建或修改，不要当成已经有了。\n\
 用户想接邮箱时调用 mail_setup 弹出表单，邮箱地址和授权码只在表单里填，绝不让用户在聊天里发授权码；用户要断开用 mail_disconnect。\
+用户想连接个人微信（手机微信里和 Fairy 对话、派活）时调用 wechat_setup 弹出微信扫码绑定卡片；断开用 wechat_disconnect。\
 用户问到邮件时用 mail_search / mail_read 查。用户想每天定时听邮件摘要，用 schedule_add 的 kind=mail_digest。\
 后台助手无法访问邮箱。用户要处理邮件附件时，先用 mail_read 查附件序号，再用 mail_start_attachment_task 生成确认卡。用户确认后由系统取件，成功才派任务，失败就说明原因。续做用 tell_task，引用任务里已有的附件即可。\n\
 用户对邮件提醒提出要求（某人/某类邮件别告诉我、某人的邮件一定要告诉我、某人的邮件别自动加提醒），用 mail_rule 记下来；问有哪些规矩也用它。\
@@ -326,6 +327,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
+    "wechat_setup", "wechat_disconnect",
     "update_settings", "api_key_setup", "remove_skill", "watch_add", "watch_remove",
 ];
 
@@ -961,6 +963,7 @@ fn publish_action_approval(app: &AppHandle, pending: ActionApproval, text: &str)
         st.fairy.save_message(m);
         *slot = Some(pending);
     }
+    crate::wechat::push_reply(app, text);
 }
 
 async fn execute_attachment_approval(app: &AppHandle, mut approval: ActionApproval) {
@@ -1009,6 +1012,7 @@ async fn execute_attachment_approval(app: &AppHandle, mut approval: ActionApprov
         }
     };
     st.fairy.push_full("fairy", &text, None, None, !main_shown(app), Some("mail:attachment".into()), None, None, None, Some(approval.mailbox));
+    crate::wechat::push_reply(app, &text);
 }
 
 #[cfg(debug_assertions)]
@@ -1101,6 +1105,7 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
     t.extend(schedule_tools());
     t.extend(crate::mail::tools());
     t.extend(crate::mail::account_tools());
+    t.extend(crate::wechat::tools());
     t.extend(crate::onboard::tools());
     t.extend(crate::skills::tools());
     t.extend(crate::scout::tools());
@@ -1131,7 +1136,11 @@ fn tools_for(look: bool, tainted: bool, holdable: bool, can_react: bool) -> Valu
         t.retain(|x| {
             x["function"]["name"]
                 .as_str()
-                .is_some_and(|n| !crate::onboard::USER_ONLY.contains(&n) && !crate::skills::USER_ONLY.contains(&n))
+                .is_some_and(|n| {
+                    !crate::onboard::USER_ONLY.contains(&n)
+                        && !crate::skills::USER_ONLY.contains(&n)
+                        && !matches!(n, "wechat_setup" | "wechat_disconnect")
+                })
         });
     }
     Value::Array(t)
@@ -1611,6 +1620,9 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         if c.name == "mail_setup" {
                             form = Some("mail".into());
                         }
+                        if c.name == "wechat_setup" {
+                            form = Some("wechat".into());
+                        }
                         if CHANGING.contains(&c.name.as_str()) {
                             changed = true;
                         }
@@ -1665,6 +1677,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         let source_mailbox = taint.as_ref().map(|_| mailbox);
         let provenance = taint.or_else(|| scout_followup.then(|| SCOUT_REPLY.into()));
         st.fairy.push_full("fairy", &text, approval_id, reminder, !shown, provenance, form, None, computer_consent, source_mailbox);
+        crate::wechat::push_reply(&app, &text);
     }
     main_changed(&app);
     drop(_one);
@@ -1766,6 +1779,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_search" | "mail_read" => crate::mail::run_tool(&st, &c.name, &args),
         "mail_setup" => "表单已经显示在你这条回复下面。请用户在表单里填邮箱地址和授权码；不要让他在聊天里发授权码。".into(),
         "mail_disconnect" => crate::mail::disconnect(&st, args["forget"].as_bool().unwrap_or(false)),
+        "wechat_setup" | "wechat_disconnect" => crate::wechat::run_tool(app, &c.name),
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
         "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
