@@ -244,24 +244,24 @@ struct ProviderSpec {
 }
 
 const PROVIDERS: &[ProviderSpec] = &[
-    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-chat", "flash", "chat"], deep: &["deepseek-reasoner", "pro", "flash", "chat"], has_search: true },
-    ProviderSpec { id: "openai", base_url: "https://api.openai.com/v1", fast: &["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1", "gpt-4o"], deep: &["o3", "o4-mini", "gpt-4.1", "gpt-4o"], has_search: false },
-    ProviderSpec { id: "google", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", fast: &["gemini-2.5-flash", "gemini-2.0-flash", "flash"], deep: &["gemini-2.5-pro", "pro", "flash"], has_search: false },
-    ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-chat", "openai/gpt-4.1-mini", "google/gemini-2.5-flash", "flash", "mini"], deep: &["deepseek/deepseek-r1", "anthropic/claude", "openai/gpt-4.1", "pro"], has_search: false },
-    ProviderSpec { id: "dashscope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", fast: &["qwen-plus", "qwen-turbo", "qwen3", "qwen"], deep: &["qwen-max", "qwq", "qwen-plus", "qwen"], has_search: false },
-    ProviderSpec { id: "moonshot", base_url: "https://api.moonshot.cn/v1", fast: &["kimi-k2", "moonshot-v1-32k", "moonshot-v1-8k", "moonshot"], deep: &["kimi-k2", "moonshot-v1-128k", "moonshot"], has_search: false },
-    ProviderSpec { id: "siliconflow", base_url: "https://api.siliconflow.cn/v1", fast: &["DeepSeek-V3", "Qwen", "deepseek", "chat"], deep: &["DeepSeek-R1", "DeepSeek-V3", "deepseek"], has_search: false },
-    ProviderSpec { id: "zhipu", base_url: "https://open.bigmodel.cn/api/paas/v4", fast: &["glm-4-flash", "glm-4-plus", "glm-4"], deep: &["glm-4-plus", "glm-z1", "glm-4"], has_search: false },
+    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-flash", "deepseek-chat", "flash", "chat"], deep: &["deepseek-pro", "deepseek-reasoner", "deepseek-flash", "pro", "chat"], has_search: true },
+    ProviderSpec { id: "google", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", fast: &["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "flash"], deep: &["gemini-4-neon", "gemini-4-carbon", "pro", "flash"], has_search: false },
+    ProviderSpec { id: "openai", base_url: "https://api.openai.com/v1", fast: &["gpt-luna", "gpt-5-mini", "gpt-4.1-mini", "mini"], deep: &["gpt-6.2-astra", "gpt-6.1-sol", "gpt-sol", "gpt-5", "o3"], has_search: false },
+    ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-flash", "google/gemini-4-hydrogen", "google/gemini-4-neon", "anthropic/claude-haiku-5.5", "openai/gpt-luna", "flash", "mini"], deep: &["google/gemini-4-neon", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "deepseek/deepseek-pro", "pro"], has_search: false },
+    ProviderSpec { id: "dashscope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", fast: &["qwen3.8-flash", "qwen3.6-plus", "qwen-plus", "qwen-turbo", "qwen"], deep: &["qwen3.8-max", "qwen-max", "qwen3.8-flash", "qwen"], has_search: false },
+    ProviderSpec { id: "zhipu", base_url: "https://open.bigmodel.cn/api/paas/v4", fast: &["glm-5.3-flash", "glm-5.4", "glm-5", "glm-4-flash", "glm"], deep: &["glm-5.4", "glm-5.3", "glm-5", "glm-4-plus", "glm"], has_search: false },
+    ProviderSpec { id: "moonshot", base_url: "https://api.moonshot.cn/v1", fast: &["kimi-k3", "kimi-k2.5", "kimi-k2", "moonshot"], deep: &["kimi-k3.1-pro", "kimi-k3", "kimi-k2.5", "moonshot"], has_search: false },
+    ProviderSpec { id: "siliconflow", base_url: "https://api.siliconflow.cn/v1", fast: &["DeepSeek-V4", "DeepSeek-V3", "Qwen", "deepseek", "chat"], deep: &["DeepSeek-V4", "DeepSeek-R1", "DeepSeek-V3", "deepseek"], has_search: false },
     ProviderSpec { id: "groq", base_url: "https://api.groq.com/openai/v1", fast: &["llama-3.3-70b", "llama-3.1-8b", "llama"], deep: &["deepseek-r1", "llama-3.3-70b", "llama"], has_search: false },
-    ProviderSpec { id: "xai", base_url: "https://api.x.ai/v1", fast: &["grok-3-mini", "grok-2", "grok"], deep: &["grok-3", "grok-2", "grok"], has_search: false },
+    ProviderSpec { id: "xai", base_url: "https://api.x.ai/v1", fast: &["grok-4", "grok-3-mini", "grok"], deep: &["grok-4", "grok-3", "grok"], has_search: false },
     ProviderSpec { id: "mistral", base_url: "https://api.mistral.ai/v1", fast: &["mistral-small", "mistral-medium", "mistral"], deep: &["mistral-large", "magistral", "mistral"], has_search: false },
-    ProviderSpec { id: "together", base_url: "https://api.together.xyz/v1", fast: &["DeepSeek-V3", "Llama-3.3-70B", "Llama"], deep: &["DeepSeek-R1", "DeepSeek-V3", "Llama"], has_search: false },
-    ProviderSpec { id: "fireworks", base_url: "https://api.fireworks.ai/inference/v1", fast: &["deepseek-v3", "llama-v3p3", "llama"], deep: &["deepseek-r1", "deepseek-v3", "llama"], has_search: false },
+    ProviderSpec { id: "together", base_url: "https://api.together.xyz/v1", fast: &["DeepSeek-V4", "DeepSeek-V3", "Llama-3.3-70B", "Llama"], deep: &["DeepSeek-V4", "DeepSeek-R1", "DeepSeek-V3", "Llama"], has_search: false },
+    ProviderSpec { id: "fireworks", base_url: "https://api.fireworks.ai/inference/v1", fast: &["deepseek-v4", "deepseek-v3", "llama-v3p3", "llama"], deep: &["deepseek-v4", "deepseek-r1", "deepseek-v3", "llama"], has_search: false },
     ProviderSpec { id: "cerebras", base_url: "https://api.cerebras.ai/v1", fast: &["llama-3.3-70b", "llama3.1-8b", "llama"], deep: &["llama-3.3-70b", "qwen", "llama"], has_search: false },
-    ProviderSpec { id: "minimax", base_url: "https://api.minimax.chat/v1", fast: &["MiniMax-Text-01", "abab", "MiniMax"], deep: &["MiniMax-Text-01", "MiniMax"], has_search: false },
+    ProviderSpec { id: "minimax", base_url: "https://api.minimax.chat/v1", fast: &["MiniMax-M", "MiniMax-Text-01", "MiniMax"], deep: &["MiniMax-M", "MiniMax-Text-01", "MiniMax"], has_search: false },
     ProviderSpec { id: "stepfun", base_url: "https://api.stepfun.com/v1", fast: &["step-2-mini", "step-1-8k", "step"], deep: &["step-2-16k", "step-r1", "step"], has_search: false },
     ProviderSpec { id: "yi", base_url: "https://api.lingyiwanwu.com/v1", fast: &["yi-lightning", "yi-large", "yi"], deep: &["yi-large", "yi-lightning", "yi"], has_search: false },
-    ProviderSpec { id: "volcengine", base_url: "https://ark.cn-beijing.volces.com/api/v3", fast: &["doubao", "deepseek"], deep: &["deepseek-r1", "doubao"], has_search: false },
+    ProviderSpec { id: "volcengine", base_url: "https://ark.cn-beijing.volces.com/api/v3", fast: &["doubao", "deepseek"], deep: &["deepseek", "doubao"], has_search: false },
 ];
 
 /// Fast prefix / format hint so distinctive keys hit their exact provider first without extra requests.
