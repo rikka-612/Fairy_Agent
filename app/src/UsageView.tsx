@@ -292,7 +292,6 @@ export function UsageView() {
               </ul>
             </section>
           )}
-          <div className="usage-footnote">按各供应商官网标准价估算（已计缓存命中折扣）</div>
         </>
       )}
     </div>

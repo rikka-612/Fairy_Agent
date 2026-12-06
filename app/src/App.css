@@ -3041,12 +3041,6 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-.usage-footnote {
-  text-align: center;
-  font-size: 10.5px;
-  color: var(--fg-3);
-  padding-top: 2px;
-}
 .usage-empty {
   padding: 28px 12px;
   text-align: center;
