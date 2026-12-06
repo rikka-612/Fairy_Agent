@@ -658,7 +658,7 @@ async fn answer(ctx: &Ctx, mem: &Memory, question: &str, now: u64) -> Trace {
 /// One chat completion (non-streamed); the assistant message.
 async fn chat(ctx: &Ctx, msgs: &[Value], tools: Option<Value>) -> Option<Value> {
     let mut body = json!({"model": ctx.cfg.model, "messages": msgs});
-    llm::set_effort(&mut body, &ctx.cfg, &ctx.cfg.effort);
+    llm::set_effort(&mut body, &ctx.cfg.base_url, &ctx.cfg.effort);
     if let Some(t) = tools {
         body["tools"] = t;
     }

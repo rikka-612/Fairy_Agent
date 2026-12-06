@@ -1,6 +1,6 @@
-//! Quick path: direct streaming calls to the DeepSeek Chat Completions API.
+//! Streaming and JSON calls to OpenAI-compatible Chat Completions APIs.
 
-use crate::config::Config;
+use crate::config::{Config, ProviderAccount};
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -129,8 +129,8 @@ pub fn delegate_tool() -> Value {
 /// Set how much the model thinks, in the provider's own terms: DeepSeek takes
 /// `reasoning_effort`; Zhipu's GLM takes `thinking` on/off (it ignores
 /// `reasoning_effort`, and thinks by default). `effort` "none" turns thinking off.
-pub fn set_effort(body: &mut Value, cfg: &Config, effort: &str) {
-    if cfg.base_url.contains("bigmodel.cn") {
+pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
+    if base_url.contains("bigmodel.cn") {
         body["thinking"] = json!({"type": if effort == "none" { "disabled" } else { "enabled" }});
     } else if effort != "none" {
         body["reasoning_effort"] = json!(effort);
@@ -141,45 +141,53 @@ pub fn set_effort(body: &mut Value, cfg: &Config, effort: &str) {
 
 #[derive(Clone)]
 pub struct Llm {
-    http: reqwest::Client,
+    http_direct: reqwest::Client,
+    http_proxy: reqwest::Client,
     /// Bumped by `cancel()`; a running stream stops when it no longer matches its own value.
     generation: Arc<AtomicU64>,
 }
 
 impl Llm {
-    pub fn new(cfg: &Config) -> Self {
-        let mut b = reqwest::Client::builder()
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .tcp_keepalive(std::time::Duration::from_secs(30));
-        if !cfg.use_proxy {
-            b = b.no_proxy();
+    pub fn new(_cfg: &Config) -> Self {
+        let http1_only = std::env::var("RIKKA_HTTP1").is_ok();
+        let builder = || {
+            let b = reqwest::Client::builder()
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .tcp_keepalive(std::time::Duration::from_secs(30));
+            if http1_only { b.http1_only() } else { b }
+        };
+        Self {
+            http_direct: builder().no_proxy().build().expect("direct http client"),
+            http_proxy: builder().build().expect("proxy http client"),
+            generation: Arc::new(AtomicU64::new(0)),
         }
-        if std::env::var("RIKKA_HTTP1").is_ok() {
-            b = b.http1_only();
-        }
-        Self { http: b.build().expect("http client"), generation: Arc::new(AtomicU64::new(0)) }
+    }
+
+    fn http(&self, route: &ProviderAccount) -> &reqwest::Client {
+        if route.use_proxy { &self.http_proxy } else { &self.http_direct }
     }
 
     /// Open (or refresh) a pooled TLS connection while the user is still typing.
-    pub fn prewarm(&self, cfg: &Config) {
-        let http = self.http.clone();
-        let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
-        let key = cfg.api_key.clone();
+    pub fn prewarm(&self, cfg: &Config, model: &str) {
+        let route = cfg.route_for_model(model);
+        let http = self.http(&route).clone();
+        let url = format!("{}/models", route.base_url.trim_end_matches('/'));
         tauri::async_runtime::spawn(async move {
-            let _ = http.get(url).bearer_auth(key).send().await;
+            let _ = http.get(url).bearer_auth(route.api_key).send().await;
         });
     }
 
     /// One non-streamed completion answered as a JSON object (background jobs such
     /// as memory cards). None on any failure.
     pub async fn complete_json(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
-        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let body = Self::json_body(cfg, model, messages);
+        let route = cfg.route_for_model(model);
+        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
+        let body = Self::json_body(&route.base_url, model, messages);
         // Rate limits, overload, timeouts and dropped connections are retried with
         // backoff, each attempt with a deadline. The request runs as a task of its own
         // on the runtime, so it is read as soon as its connection has data, however
         // the caller's future is being polled.
-        let (http, key) = (self.http.clone(), cfg.api_key.clone());
+        let (http, key) = (self.http(&route).clone(), route.api_key);
         let v: Value = tauri::async_runtime::spawn(async move {
             let mut attempt = 0u32;
             loop {
@@ -213,21 +221,22 @@ impl Llm {
 
     /// A single cancellable JSON request for an interactive recovery attempt.
     pub async fn complete_json_once(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
-        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let response = self.http.post(url).bearer_auth(&cfg.api_key)
-            .json(&Self::json_body(cfg, model, messages)).send().await.ok()?;
+        let route = cfg.route_for_model(model);
+        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
+        let response = self.http(&route).post(url).bearer_auth(&route.api_key)
+            .json(&Self::json_body(&route.base_url, model, messages)).send().await.ok()?;
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
         Self::json_completion(&value)
     }
 
-    fn json_body(cfg: &Config, model: &str, messages: Vec<Value>) -> Value {
+    fn json_body(base_url: &str, model: &str, messages: Vec<Value>) -> Value {
         let mut body = json!({
             "model": model,
             "messages": messages,
             "response_format": {"type": "json_object"},
         });
         // Background extraction: little thinking (none on providers that switch it).
-        set_effort(&mut body, cfg, if cfg.base_url.contains("bigmodel.cn") { "none" } else { "low" });
+        set_effort(&mut body, base_url, if base_url.contains("bigmodel.cn") { "none" } else { "low" });
         body
     }
 
@@ -252,13 +261,14 @@ impl Llm {
     ) -> Outcome {
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let started = std::time::Instant::now();
-        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let route = cfg.route_for_model(model);
+        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
         let mut body = json!({
             "model": model,
             "stream": true,
             "messages": messages,
         });
-        set_effort(&mut body, cfg, effort);
+        set_effort(&mut body, &route.base_url, effort);
         let has_tools = tools.is_some();
         if let Some(tools) = tools {
             body["tools"] = tools;
@@ -268,10 +278,10 @@ impl Llm {
             let _ = channel.send(StreamEvent::Error { message });
             Outcome::Failed
         };
-        if cfg.api_key.trim().is_empty() {
+        if route.api_key.trim().is_empty() {
             return fail("没有配置 API Key：请在 config.json 里填写 api_key".into());
         }
-        let resp = match self.http.post(url).bearer_auth(&cfg.api_key).json(&body).send().await {
+        let resp = match self.http(&route).post(url).bearer_auth(&route.api_key).json(&body).send().await {
             Ok(r) => r,
             Err(e) => return fail(format!("请求失败：{e}")),
         };

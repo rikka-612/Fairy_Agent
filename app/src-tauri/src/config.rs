@@ -3,7 +3,17 @@
 //! else is set automatically (`onboard.rs`); later changes go through Fairy.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProviderAccount {
+    pub api_key: String,
+    pub base_url: String,
+    pub provider: String,
+    pub use_proxy: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,6 +36,14 @@ pub struct Config {
     /// Route API traffic through the system/env proxy. Off by default: going direct
     /// to api.deepseek.com measured ~1–2 s faster to first token.
     pub use_proxy: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderAccount>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fast_provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub deep_provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_provider: String,
     pub hotkey: String,
     /// Opens the main conversation (the timeline) directly. Empty: none.
     pub main_hotkey: String,
@@ -80,6 +98,10 @@ impl Default for Config {
             main_effort: "medium".into(),
             computer_effort: "medium".into(),
             use_proxy: false,
+            providers: BTreeMap::new(),
+            fast_provider: String::new(),
+            deep_provider: String::new(),
+            agent_provider: String::new(),
             hotkey: "Alt+Space".into(),
             main_hotkey: "Alt+Shift+Space".into(),
             resume_minutes: 5,
@@ -109,6 +131,43 @@ impl Config {
             &self.model
         } else {
             &self.deep_model
+        }
+    }
+
+    fn primary_route(&self) -> ProviderAccount {
+        ProviderAccount {
+            api_key: self.api_key.clone(),
+            base_url: self.base_url.clone(),
+            provider: self.provider.clone(),
+            use_proxy: self.use_proxy,
+        }
+    }
+
+    pub fn route_for_slot(&self, slot: &str) -> ProviderAccount {
+        let id = match slot {
+            "fast" => &self.fast_provider,
+            "deep" => &self.deep_provider,
+            "agent" => &self.agent_provider,
+            _ => return self.primary_route(),
+        }.trim();
+        if id.is_empty() {
+            return self.primary_route();
+        }
+        self.providers.get(id)
+            .filter(|account| !account.api_key.trim().is_empty() && !account.base_url.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| self.primary_route())
+    }
+
+    pub fn route_for_model(&self, model: &str) -> ProviderAccount {
+        if model == self.deep_model() && !self.deep_provider.trim().is_empty() {
+            self.route_for_slot("deep")
+        } else if model == self.model && !self.fast_provider.trim().is_empty() {
+            self.route_for_slot("fast")
+        } else if model == self.agent_model && !self.agent_provider.trim().is_empty() {
+            self.route_for_slot("agent")
+        } else {
+            self.primary_route()
         }
     }
 
@@ -147,5 +206,124 @@ impl Config {
             }
         }
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_routes_every_slot_and_model_to_primary() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "api_key": "legacy-key",
+            "base_url": "https://legacy.example/v1",
+            "provider": "openai",
+            "use_proxy": true,
+            "model": "legacy-fast",
+            "deep_model": "legacy-deep",
+            "agent_model": "legacy-agent"
+        }"#).unwrap();
+        let primary = ProviderAccount {
+            api_key: "legacy-key".into(),
+            base_url: "https://legacy.example/v1".into(),
+            provider: "openai".into(),
+            use_proxy: true,
+        };
+        for slot in ["deep", "fast", "agent"] {
+            assert_eq!(cfg.route_for_slot(slot), primary);
+        }
+        for model in ["legacy-deep", "legacy-fast", "legacy-agent", "other-model"] {
+            assert_eq!(cfg.route_for_model(model), primary);
+        }
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        for field in ["providers", "fast_provider", "deep_provider", "agent_provider"] {
+            assert!(serialized.get(field).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn mixed_accounts_keep_their_credentials_and_proxy_choices() {
+        let google = ProviderAccount {
+            api_key: "google-key".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            provider: "google".into(),
+            use_proxy: true,
+        };
+        let deepseek = ProviderAccount {
+            api_key: "deepseek-key".into(),
+            base_url: "https://api.deepseek.com".into(),
+            provider: "deepseek-official".into(),
+            use_proxy: false,
+        };
+        let cfg = Config {
+            api_key: "primary-key".into(),
+            deep_model: "gemini-4-neon".into(),
+            model: "deepseek-flash".into(),
+            agent_model: "deepseek-reasoner".into(),
+            providers: BTreeMap::from([
+                ("google".into(), google.clone()),
+                ("deepseek-official".into(), deepseek.clone()),
+            ]),
+            deep_provider: "google".into(),
+            fast_provider: "deepseek-official".into(),
+            agent_provider: "deepseek-official".into(),
+            ..Config::default()
+        };
+        let cfg: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        for (slot, model, account) in [
+            ("deep", "gemini-4-neon", &google),
+            ("fast", "deepseek-flash", &deepseek),
+            ("agent", "deepseek-reasoner", &deepseek),
+        ] {
+            assert_eq!(&cfg.route_for_slot(slot), account);
+            assert_eq!(&cfg.route_for_model(model), account);
+        }
+        assert_eq!(cfg.route_for_model("other-model").api_key, "primary-key");
+    }
+
+    #[test]
+    fn missing_or_incomplete_accounts_fall_back_to_primary() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "api_key": "primary-key",
+            "providers": {
+                "missing-key": {"base_url": "https://example.com", "api_key": " "},
+                "missing-url": {"api_key": "agent-key"}
+            },
+            "deep_provider": "unknown",
+            "fast_provider": "missing-key",
+            "agent_provider": "missing-url"
+        })).unwrap();
+        let primary = cfg.primary_route();
+        for slot in ["deep", "fast", "agent", "unknown"] {
+            assert_eq!(cfg.route_for_slot(slot), primary);
+        }
+        assert_eq!(cfg.route_for_model(&cfg.model), primary);
+    }
+
+    #[test]
+    fn shared_model_names_resolve_deep_then_fast_then_agent() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "api_key": "primary-key",
+            "model": "shared-model",
+            "deep_model": "",
+            "agent_model": "shared-model",
+            "providers": {
+                "deep": {"base_url": "https://deep.example", "api_key": "deep-key"},
+                "fast": {"base_url": "https://fast.example", "api_key": "fast-key"},
+                "agent": {"base_url": "https://agent.example", "api_key": "agent-key"}
+            },
+            "deep_provider": " deep ",
+            "fast_provider": "fast",
+            "agent_provider": "agent"
+        })).unwrap();
+        assert_eq!(cfg.route_for_model("shared-model").api_key, "deep-key");
+        assert_eq!(cfg.route_for_slot("fast").api_key, "fast-key");
+        cfg.deep_provider = " ".into();
+        assert_eq!(cfg.route_for_model("shared-model").api_key, "fast-key");
+        cfg.fast_provider.clear();
+        assert_eq!(cfg.route_for_model("shared-model").api_key, "agent-key");
+        cfg.agent_provider = "unknown".into();
+        assert_eq!(cfg.route_for_model("shared-model").api_key, "primary-key");
     }
 }

@@ -50,6 +50,7 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 用户想给助手加能力、装 skill（技能说明包，比如一个 GitHub 链接或本地文件夹）时调用 install_skill；它会先显示确认卡片，用户点安装才算装上，别说成已经装好。\
 skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\n\
 用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
+用户可以用 api_key_setup(slot=...) 给不同模型槽位绑定不同供应商的官方 Key，再用 update_settings 切换到已配置的供应商。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
 建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
@@ -646,7 +647,9 @@ impl Fairy {
     /// Change the form under a message (a filled-in form stays done after a restart).
     pub fn set_form(&self, msg_id: &str, form: &str) {
         let mut d = self.data.lock().unwrap();
-        if let Some(m) = d.messages.iter_mut().find(|m| m.id == msg_id && m.form.is_some()) {
+        if let Some(m) = d.messages.iter_mut().find(|m| m.id == msg_id && m.form.as_deref().is_some_and(|current| {
+            form != "apikey_done" || current == "apikey" || current.starts_with("apikey:")
+        })) {
             m.form = Some(form.to_string());
             let m = m.clone();
             self.save_message(&m);
@@ -1908,7 +1911,10 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         }
                     } else {
                         if c.name == "api_key_setup" {
-                            form = Some("apikey".into());
+                            form = Some(match c.json()["slot"].as_str() {
+                                Some(slot @ ("deep" | "fast" | "agent")) => format!("apikey:{slot}"),
+                                _ => "apikey".into(),
+                            });
                         }
                         if c.name == "mail_setup" {
                             form = Some("mail".into());

@@ -11,7 +11,7 @@ let renderMarkdown;
 before(async () => {
   server = await createServer({
     root: new URL("..", import.meta.url).pathname,
-    server: { middlewareMode: true, hmr: false },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
     logLevel: "error",
   });

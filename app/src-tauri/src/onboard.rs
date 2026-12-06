@@ -10,7 +10,7 @@
 //!   key never goes through the model). Settings take effect after an automatic restart,
 //!   once no task is running.
 
-use crate::config::Config;
+use crate::config::{Config, ProviderAccount};
 use crate::App;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -22,12 +22,16 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// Written when a key was just set up: the next start greets the user (once).
 const WELCOME_MARKER: &str = "welcome-pending";
+const DEEPSEEK_BASE: &str = "https://api.deepseek.com";
 
 /// Tried in order when the configured hotkey is taken by another app.
 pub const FALLBACK_HOTKEYS: &[&str] = &["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+Shift+F"];
 
 /// The hotkeys that actually got registered this run (for the greeting).
 static ACTIVE_HOTKEYS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+// Serialize config updates so a key probe finishing later cannot overwrite another slot.
+static CONFIG_UPDATE: Mutex<()> = Mutex::new(());
 
 pub fn set_active_hotkeys(hotkey: &str, main_hotkey: &str) {
     *ACTIVE_HOTKEYS.lock().unwrap() = (hotkey.to_string(), main_hotkey.to_string());
@@ -84,6 +88,7 @@ pub fn auto_configure(app: &AppHandle, cfg: &mut Config) {
 /// Persist a hotkey that had to replace the configured one (it was taken).
 pub fn remember_hotkey(app: &AppHandle, hotkey: &str) {
     let dir = config_dir(app);
+    let _update = CONFIG_UPDATE.lock().unwrap();
     let mut cfg = Config::load(&dir);
     if cfg.hotkey != hotkey {
         cfg.hotkey = hotkey.to_string();
@@ -244,7 +249,7 @@ struct ProviderSpec {
 }
 
 const PROVIDERS: &[ProviderSpec] = &[
-    ProviderSpec { id: "deepseek-official", base_url: "https://api.deepseek.com", fast: &["deepseek-flash", "deepseek-chat", "flash", "chat"], deep: &["deepseek-flash", "deepseek-reasoner", "deepseek-pro", "flash", "chat"], has_search: true },
+    ProviderSpec { id: "deepseek-official", base_url: DEEPSEEK_BASE, fast: &["deepseek-flash", "deepseek-chat", "flash", "chat"], deep: &["deepseek-flash", "deepseek-reasoner", "deepseek-pro", "flash", "chat"], has_search: true },
     ProviderSpec { id: "google", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", fast: &["gemini-4-hydrogen", "gemini-4-neon", "gemini-3.8-flash", "flash"], deep: &["gemini-4-neon", "gemini-4-carbon", "pro", "flash"], has_search: false },
     ProviderSpec { id: "openai", base_url: "https://api.openai.com/v1", fast: &["gpt-luna", "gpt-5-mini", "gpt-4.1-mini", "mini"], deep: &["gpt-6.2-astra", "gpt-6.1-sol", "gpt-sol", "gpt-5", "o3"], has_search: false },
     ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-flash", "google/gemini-4-hydrogen", "google/gemini-4-neon", "anthropic/claude-haiku-5.5", "openai/gpt-luna", "flash", "mini"], deep: &["google/gemini-4-neon", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "deepseek/deepseek-flash", "pro"], has_search: false },
@@ -320,20 +325,72 @@ async fn probe_auto(base: &str, key: &str) -> (Probe, Option<reqwest::Client>, b
     (result, http, use_proxy)
 }
 
+fn store_api_key(cfg: &mut Config, slot: &str, account: ProviderAccount, spec: Option<&ProviderSpec>, ids: &[String]) {
+    let provider_id = spec.map_or("custom", |s| s.id);
+    let fast_prefs = spec.map_or(&["flash", "chat", "gpt-4o"][..], |s| s.fast);
+    let deep_prefs = spec.map_or(&["pro", "flash", "chat", "gpt-4o"][..], |s| s.deep);
+    cfg.providers.insert(provider_id.into(), account.clone());
+
+    match slot {
+        "deep" => {
+            cfg.deep_provider = provider_id.into();
+            cfg.deep_model = pick_model("", ids, deep_prefs);
+        }
+        "fast" => {
+            cfg.fast_provider = provider_id.into();
+            cfg.model = pick_model("", ids, fast_prefs);
+        }
+        "agent" => {
+            cfg.agent_provider = provider_id.into();
+            cfg.agent_model = pick_model("", ids, deep_prefs);
+        }
+        _ => {
+            if cfg.api_key.trim().is_empty() {
+                cfg.fast_provider.clear();
+                cfg.deep_provider.clear();
+                cfg.agent_provider.clear();
+            }
+            cfg.api_key = account.api_key;
+            cfg.base_url = account.base_url;
+            cfg.provider = account.provider;
+            cfg.use_proxy = account.use_proxy;
+            if cfg.fast_provider.trim().is_empty() {
+                cfg.model = pick_model(&cfg.model, ids, fast_prefs);
+            }
+            if cfg.deep_provider.trim().is_empty() {
+                cfg.deep_model = pick_model(&cfg.deep_model, ids, deep_prefs);
+            }
+            if cfg.agent_provider.trim().is_empty() {
+                cfg.agent_model = pick_model(&cfg.agent_model, ids, deep_prefs);
+            }
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) -> KeyCheck {
+pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, slot: Option<String>) -> KeyCheck {
     let fail = |e: &str| KeyCheck { ok: false, has_search: false, error: Some(e.to_string()), warning: None, hotkey: String::new() };
+    let slot = slot.as_deref().unwrap_or("primary");
+    let primary = slot == "primary";
+    if !matches!(slot, "primary" | "deep" | "fast" | "agent") {
+        return fail("API Key 槽位必须是 primary、deep、fast 或 agent");
+    }
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
     }
     let dir = config_dir(&app);
-    let mut cfg = Config::load(&dir);
+    let cfg = Config::load(&dir);
     let first_run = cfg.api_key.trim().is_empty();
-    let mut base = cfg.base_url.trim_end_matches('/').to_string();
-    let mut matched_spec: Option<&'static ProviderSpec> = PROVIDERS.iter().find(|p| base.starts_with(p.base_url));
+    let hint = hinted_provider(&key);
+    let mut base = if primary {
+        cfg.base_url.trim_end_matches('/').to_string()
+    } else {
+        hint.map_or(DEEPSEEK_BASE, |p| p.base_url).to_string()
+    };
+    let mut matched_spec = PROVIDERS.iter().find(|p| base == p.base_url || base.strip_prefix(p.base_url).is_some_and(|suffix| suffix.starts_with('/')));
 
-    let (mut result, mut http, mut use_proxy) = if let Some(hint) = first_run.then(|| hinted_provider(&key)).flatten() {
+    let (mut result, mut http, mut use_proxy) = if let Some(hint) = hint.filter(|_| primary && first_run) {
         let (r, h, p) = probe_auto(hint.base_url, &key).await;
         if matches!(r, Probe::Ok(_)) {
             base = hint.base_url.to_string();
@@ -346,11 +403,13 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
         probe_auto(&base, &key).await
     };
 
-    // Concurrent auto-detection across mainstream OpenAI-compatible providers when the default endpoint rejects the key.
-    if first_run && !matches!(result, Probe::Ok(_)) && base.starts_with("https://api.deepseek.com") {
+    // Try the known endpoints when an unrecognized key fails on the default endpoint.
+    let auto_detect = if primary { first_run } else { hint.is_none() };
+    let usable = |p: &Probe| matches!(p, Probe::Ok(ids) if primary || !ids.is_empty());
+    if auto_detect && !usable(&result) && base.starts_with(DEEPSEEK_BASE) {
         let futs = PROVIDERS
             .iter()
-            .filter(|spec| spec.base_url != base)
+            .filter(|spec| Some(spec.id) != matched_spec.map(|s| s.id))
             .map(|spec| {
                 let k = key.clone();
                 async move {
@@ -359,7 +418,7 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
                 }
             });
         for (spec, r, h, p) in futures_util::future::join_all(futs).await {
-            if matches!(r, Probe::Ok(_)) {
+            if usable(&r) {
                 base = spec.base_url.to_string();
                 matched_spec = Some(spec);
                 result = r;
@@ -371,6 +430,7 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
     }
 
     let ids = match result {
+        Probe::Ok(ids) if !primary && ids.is_empty() => return fail("这个供应商没有返回可用模型，无法绑定这个槽位。"),
         Probe::Ok(ids) => ids,
         Probe::BadKey => return fail("Invalid API key"),
         Probe::Network(e) => {
@@ -379,10 +439,10 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
         }
         Probe::Other(e) => return fail(&format!("Invalid API key ({e})")),
     };
-    let provider_id = matched_spec.map(|s| s.id).unwrap_or("deepseek-official");
-    crate::log!("onboard: key ok on {provider_id} ({base}), models {} total, proxy {use_proxy}", ids.len());
+    let provider = matched_spec.map_or("deepseek-official", |s| s.id);
+    crate::log!("onboard: key ok for {slot} on {provider} ({base}), models {} total, proxy {use_proxy}", ids.len());
 
-    let is_official_deepseek = base.trim_end_matches('/').starts_with("https://api.deepseek.com");
+    let is_official_deepseek = base == DEEPSEEK_BASE || base.strip_prefix(DEEPSEEK_BASE).is_some_and(|suffix| suffix.starts_with('/'));
     let mut warning = None;
     if is_official_deepseek {
         if let Some(http) = &http {
@@ -396,27 +456,24 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>) 
         }
     }
 
-    let has_search = is_official_deepseek
-        || matched_spec.is_some_and(|s| s.has_search)
+    let cfg = {
+        let _update = CONFIG_UPDATE.lock().unwrap();
+        let mut cfg = Config::load(&dir);
+        let welcome = primary && cfg.api_key.trim().is_empty();
+        let account = ProviderAccount { api_key: key, base_url: base, provider: provider.into(), use_proxy };
+        store_api_key(&mut cfg, slot, account, matched_spec, &ids);
+        if let Err(e) = cfg.save(&dir) {
+            return fail(&format!("保存设置失败：{e}"));
+        }
+        auto_configure(&app, &mut cfg);
+        if welcome {
+            let _ = std::fs::write(dir.join(WELCOME_MARKER), b"");
+        }
+        cfg
+    };
+    let has_search = (primary && (is_official_deepseek || matched_spec.is_some_and(|s| s.has_search)))
         || !cfg.scout_api_key.trim().is_empty()
-        || (cfg.scout_custom_search && crate::scout::search_url_for(&base, true).is_some());
-
-    let fast_prefs = matched_spec.map(|s| s.fast).unwrap_or(&["flash", "chat", "gpt-4o"]);
-    let deep_prefs = matched_spec.map(|s| s.deep).unwrap_or(&["pro", "flash", "chat", "gpt-4o"]);
-    cfg.api_key = key;
-    cfg.base_url = base;
-    cfg.provider = provider_id.to_string();
-    cfg.use_proxy = use_proxy;
-    cfg.model = pick_model(&cfg.model, &ids, fast_prefs);
-    cfg.agent_model = pick_model(&cfg.agent_model, &ids, deep_prefs);
-    cfg.deep_model = pick_model(&cfg.deep_model, &ids, deep_prefs);
-    if let Err(e) = cfg.save(&dir) {
-        return fail(&format!("保存设置失败：{e}"));
-    }
-    auto_configure(&app, &mut cfg);
-    if first_run {
-        let _ = std::fs::write(dir.join(WELCOME_MARKER), b"");
-    }
+        || crate::scout::search_url_for(&cfg.base_url, cfg.scout_custom_search).is_some();
     // Asked for in the chat: that form is done (it must not come back after the restart).
     if let Some(id) = msg_id.filter(|id| !id.is_empty()) {
         if let Some(st) = app.try_state::<App>() {
@@ -438,7 +495,7 @@ pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
     }
-    let ds = "https://api.deepseek.com";
+    let ds = DEEPSEEK_BASE;
     let (mut result, _) = probe(ds, &key, false).await;
     if matches!(result, Probe::Network(_)) {
         let (r2, _) = probe(ds, &key, true).await;
@@ -450,6 +507,7 @@ pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
         return fail("Invalid API key");
     }
     let dir = config_dir(&app);
+    let _update = CONFIG_UPDATE.lock().unwrap();
     let mut cfg = Config::load(&dir);
     cfg.scout_api_key = key;
     if let Err(e) = cfg.save(&dir) {
@@ -490,13 +548,18 @@ pub fn tools() -> Vec<Value> {
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
                 "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
                 "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
-                "use_proxy": {"type": "boolean", "description": "访问 DeepSeek 时走系统代理"}
+                "fast_provider": {"type": "string", "description": "轻量槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
+                "deep_provider": {"type": "string", "description": "主对话与深度槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
+                "agent_provider": {"type": "string", "description": "后台干活助手的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
+                "use_proxy": {"type": "boolean", "description": "访问主默认供应商时走系统代理"}
             }}
         }}),
         json!({"type": "function", "function": {
             "name": "api_key_setup",
-            "description": "用户要更换 DeepSeek API Key 时调用：会在你这条回复下面显示一个填写框，用户在框里粘贴新 Key。不要让用户把 Key 发在聊天里。",
-            "parameters": {"type": "object", "properties": {}}
+            "description": "用户要设置或更换 API Key 时调用：会在你这条回复下面显示填写框，用户在框里粘贴新 Key。不要让用户把 Key 发在聊天里。",
+            "parameters": {"type": "object", "properties": {
+                "slot": {"type": "string", "enum": ["primary", "deep", "fast", "agent"], "description": "可选：只给某个槽位单独绑定一家官方 Key：deep=主对话与深度模型，fast=轻量后台与短对话，agent=后台干活助手，primary=主默认供应商"}
+            }}
         }}),
     ]
 }
@@ -520,6 +583,12 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
         "get_settings" => {
             let c = Config::load(&dir);
             let (hotkey, main_hotkey) = ACTIVE_HOTKEYS.lock().unwrap().clone();
+            let configured_providers: Vec<_> = c.providers.iter().map(|(id, account)| json!({
+                "id": id,
+                "base_url": account.base_url,
+                "use_proxy": account.use_proxy,
+                "api_key": mask(&account.api_key),
+            })).collect();
             json!({
                 "hotkey": if hotkey.is_empty() { c.hotkey.clone() } else { hotkey },
                 "main_hotkey": if main_hotkey.is_empty() { c.main_hotkey.clone() } else { main_hotkey },
@@ -533,6 +602,10 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "model": c.model,
                 "deep_model": c.deep_model,
                 "agent_model": c.agent_model,
+                "fast_provider": c.fast_provider,
+                "deep_provider": c.deep_provider,
+                "agent_provider": c.agent_provider,
+                "configured_providers": configured_providers,
                 "use_proxy": c.use_proxy,
                 "api_key": mask(&c.api_key),
                 "agent_runtime": if c.dsh_runtime.trim().is_empty() { "未安装" } else { "已就绪" },
@@ -560,6 +633,7 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
 
 /// Validate and write the requested changes; returns what changed (for the reply).
 fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
+    let _update = CONFIG_UPDATE.lock().unwrap();
     let mut c = Config::load(dir);
     let mut changed = Vec::new();
     let s = |k: &str| args.get(k).and_then(Value::as_str).map(|v| v.trim().to_string());
@@ -633,9 +707,25 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
             }
         }
     }
+    for (key, label, current) in [
+        ("fast_provider", "轻量槽位", &mut c.fast_provider),
+        ("deep_provider", "主对话与深度槽位", &mut c.deep_provider),
+        ("agent_provider", "后台干活助手", &mut c.agent_provider),
+    ] {
+        if let Some(id) = s(key) {
+            if !id.is_empty() && !c.providers.contains_key(&id) {
+                return Err(format!("{key} 的供应商「{id}」还没配置，请先用 api_key_setup 绑定 API Key"));
+            }
+            if id != *current {
+                let target = if id.is_empty() { "主默认供应商" } else { &id };
+                changed.push(format!("{label}改用{target}"));
+                *current = id;
+            }
+        }
+    }
     if let Some(v) = b("use_proxy").filter(|v| *v != c.use_proxy) {
         c.use_proxy = v;
-        changed.push(if v { "访问 DeepSeek 走系统代理".into() } else { "访问 DeepSeek 直连".into() });
+        changed.push(if v { "访问主默认供应商走系统代理".into() } else { "访问主默认供应商直连".into() });
     }
     if !changed.is_empty() {
         c.save(dir).map_err(|e| format!("写入设置失败：{e}"))?;
@@ -692,6 +782,99 @@ mod tests {
         assert_eq!(c.hotkey, "Ctrl+Shift+K");
         assert!(!c.autostart && c.main_hotkey.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_bind_and_clear_each_provider_and_reject_unknown_ids() {
+        let dir = std::env::temp_dir().join(format!("rikka-provider-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config { api_key: "primary-key".into(), ..Config::default() };
+        let google = hinted_provider("AIza-test").unwrap();
+        let deepseek = PROVIDERS.iter().find(|p| p.id == "deepseek-official").unwrap();
+        store_api_key(&mut cfg, "deep", test_account(google, true), Some(google), &["gemini-4-neon".into()]);
+        store_api_key(&mut cfg, "fast", test_account(deepseek, false), Some(deepseek), &["deepseek-flash".into()]);
+        cfg.save(&dir).unwrap();
+
+        let changes = apply(&dir, &json!({
+            "deep_provider": "deepseek-official",
+            "fast_provider": "google",
+            "agent_provider": "deepseek-official"
+        })).unwrap();
+        assert_eq!(changes.len(), 3);
+        let saved = Config::load(&dir);
+        assert_eq!(saved.deep_provider, "deepseek-official");
+        assert_eq!(saved.fast_provider, "google");
+        assert_eq!(saved.agent_provider, "deepseek-official");
+
+        let file = Config::path(&dir);
+        let before = std::fs::read(&file).unwrap();
+        for field in ["deep_provider", "fast_provider", "agent_provider"] {
+            let args = json!({(field): "unconfigured", "model": "other-model"});
+            let error = apply(&dir, &args).unwrap_err();
+            assert!(error.contains(field) && error.contains("unconfigured"));
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+
+        let clear = json!({"deep_provider": "", "fast_provider": "", "agent_provider": ""});
+        assert_eq!(apply(&dir, &clear).unwrap().len(), 3);
+        assert!(apply(&dir, &clear).unwrap().is_empty());
+        let saved = Config::load(&dir);
+        assert!(saved.deep_provider.is_empty() && saved.fast_provider.is_empty() && saved.agent_provider.is_empty());
+        assert_eq!(saved.providers, cfg.providers);
+        for slot in ["deep", "fast", "agent"] {
+            assert_eq!(saved.route_for_slot(slot).api_key, "primary-key");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_account(spec: &ProviderSpec, use_proxy: bool) -> ProviderAccount {
+        ProviderAccount {
+            api_key: format!("test-key-for-{}", spec.id),
+            base_url: spec.base_url.into(),
+            provider: spec.id.into(),
+            use_proxy,
+        }
+    }
+
+    #[test]
+    fn key_setup_picks_models_by_slot_and_preserves_existing_overrides() {
+        let google = hinted_provider("AIza-test").unwrap();
+        let deepseek = PROVIDERS.iter().find(|p| p.id == "deepseek-official").unwrap();
+        let google_account = test_account(google, true);
+        let deepseek_account = test_account(deepseek, false);
+        let google_models = ["deepseek-flash".into(), "gemini-4-hydrogen".into(), "gemini-4-neon".into()];
+        let deepseek_models = ["deepseek-flash".into()];
+        let mut cfg = Config {
+            fast_provider: "stale".into(),
+            deep_provider: "stale".into(),
+            agent_provider: "stale".into(),
+            ..Config::default()
+        };
+        store_api_key(&mut cfg, "primary", deepseek_account.clone(), Some(deepseek), &deepseek_models);
+        assert!(cfg.deep_provider.is_empty() && cfg.fast_provider.is_empty() && cfg.agent_provider.is_empty());
+        assert_eq!(cfg.providers.get(deepseek.id), Some(&deepseek_account));
+
+        store_api_key(&mut cfg, "deep", google_account.clone(), Some(google), &google_models);
+        assert_eq!(cfg.deep_model, "gemini-4-neon");
+        assert_eq!(cfg.model, "deepseek-flash");
+        assert_eq!(cfg.agent_model, "deepseek-flash");
+        store_api_key(&mut cfg, "fast", google_account.clone(), Some(google), &google_models);
+        assert_eq!(cfg.model, "gemini-4-hydrogen");
+        store_api_key(&mut cfg, "agent", google_account.clone(), Some(google), &google_models);
+        assert_eq!(cfg.agent_model, "gemini-4-neon");
+        assert_eq!(cfg.route_for_slot("primary"), deepseek_account);
+        assert_eq!(cfg.providers.get(google.id), Some(&google_account));
+
+        let deepseek_account = ProviderAccount { api_key: "new-primary-key".into(), ..deepseek_account };
+        store_api_key(&mut cfg, "primary", deepseek_account.clone(), Some(deepseek), &deepseek_models);
+        assert_eq!(cfg.route_for_slot("primary"), deepseek_account);
+        assert_eq!(cfg.providers.get(deepseek.id), Some(&deepseek_account));
+        for slot in ["deep", "fast", "agent"] {
+            assert_eq!(cfg.route_for_slot(slot), google_account);
+        }
+        assert_eq!(cfg.deep_model, "gemini-4-neon");
+        assert_eq!(cfg.model, "gemini-4-hydrogen");
+        assert_eq!(cfg.agent_model, "gemini-4-neon");
     }
 
     #[test]

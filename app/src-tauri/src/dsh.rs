@@ -422,47 +422,61 @@ impl Dsh {
         if runtime.is_empty() {
             return Err("没有配置 agent 运行时：请在 config.json 里填写 dsh_runtime".into());
         }
-        if cfg.api_key.trim().is_empty() {
+        let route = cfg.route_for_slot("agent");
+        if route.api_key.trim().is_empty() {
             return Err("没有配置 API Key：请在 config.json 里填写 api_key".into());
         }
         let _ = std::fs::create_dir_all(&self.home);
         let _ = std::fs::create_dir_all(&self.fallback_workspace);
         let started = std::time::Instant::now();
         let mut cmd = Command::new(runtime);
-        let provider = if cfg.provider.trim().is_empty() { "deepseek-official" } else { cfg.provider.trim() };
-        let base_url = cfg.base_url.trim().trim_end_matches('/');
+        let provider = if route.provider.trim().is_empty() { "deepseek-official" } else { route.provider.trim() };
+        let base_url = route.base_url.trim().trim_end_matches('/');
         cmd.args(["--profile", "sdk"])
             .current_dir(&self.fallback_workspace)
             .env("DSH_HOME", &self.home)
-            .env("DEEPSEEK_API_KEY", &cfg.api_key)
+            .env("DEEPSEEK_API_KEY", &route.api_key)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if !base_url.is_empty() && !base_url.starts_with("https://api.deepseek.com") {
+        if !base_url.is_empty() {
             cmd.env("DEEPSEEK_BASE_URL", base_url);
+        }
+        if !route.use_proxy {
+            if let Ok(url) = reqwest::Url::parse(base_url) {
+                if let Some(host) = url.host_str() {
+                    // Bypass the proxy for the model host while preserving it for agent tools.
+                    let mut no_proxy = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+                    if !no_proxy.is_empty() {
+                        no_proxy.push(',');
+                    }
+                    no_proxy.push_str(host);
+                    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+                }
+            }
         }
         match provider {
             "openai" => {
-                cmd.env("OPENAI_API_KEY", &cfg.api_key);
+                cmd.env("OPENAI_API_KEY", &route.api_key);
                 if !base_url.is_empty() {
                     cmd.env("OPENAI_BASE_URL", base_url);
                 }
             }
             "google" => {
-                cmd.env("GEMINI_API_KEY", &cfg.api_key)
-                    .env("GOOGLE_API_KEY", &cfg.api_key);
+                cmd.env("GEMINI_API_KEY", &route.api_key)
+                    .env("GOOGLE_API_KEY", &route.api_key);
             }
             "openrouter" => {
-                cmd.env("OPENROUTER_API_KEY", &cfg.api_key);
+                cmd.env("OPENROUTER_API_KEY", &route.api_key);
             }
             "groq" => {
-                cmd.env("GROQ_API_KEY", &cfg.api_key);
+                cmd.env("GROQ_API_KEY", &route.api_key);
             }
             "xai" => {
-                cmd.env("XAI_API_KEY", &cfg.api_key);
+                cmd.env("XAI_API_KEY", &route.api_key);
             }
             "mistral" => {
-                cmd.env("MISTRAL_API_KEY", &cfg.api_key);
+                cmd.env("MISTRAL_API_KEY", &route.api_key);
             }
             _ => {}
         }
@@ -489,7 +503,7 @@ impl Dsh {
             std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                    route(msg, &pending, &subs, &stdin);
+                    route_message(msg, &pending, &subs, &stdin);
                 }
                 crate::log!("dsh: runtime exited");
                 pending.lock().unwrap().clear();
@@ -579,7 +593,7 @@ fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
 }
 
 /// Dispatch one message from the runtime: a response, a request to us, or a notification.
-fn route(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildStdin>) {
+fn route_message(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildStdin>) {
     let id = msg.get("id").cloned();
     match (msg["method"].as_str(), id) {
         (None, Some(id)) => {

@@ -10,8 +10,8 @@ type SearchKeyCheck = { ok: boolean; error: string | null };
 const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
 
 /** Check a key; network failures come back as an error message too. */
-export async function checkKey(key: string, msgId: string | null = null): Promise<KeyCheck> {
-  return invoke<KeyCheck>("setup_api_key", { key, msgId }).catch((e) => ({
+export async function checkKey(key: string, msgId: string | null = null, slot: string | null = null): Promise<KeyCheck> {
+  return invoke<KeyCheck>("setup_api_key", { key, msgId, slot }).catch((e) => ({
     ok: false,
     hasSearch: false,
     error: String(e),
@@ -257,13 +257,20 @@ export default function Welcome() {
   );
 }
 
+const API_KEY_PLACEHOLDERS: Partial<Record<string, string>> = {
+  deep: "粘贴主对话 / 深度模型 API Key",
+  fast: "粘贴轻量后台 / 短对话 API Key",
+  agent: "粘贴后台干活助手 API Key",
+};
+
 /** In-chat form for a new key (Fairy's `api_key_setup`): the key never goes to the model. */
-export function ApiKeyForm({ msgId, done }: { msgId: string; done: boolean }) {
+export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<KeyCheck | null>(null);
-  if (done) return <div className="mail-form done">API Key 已更换</div>;
+  const slot = form.startsWith("apikey:") ? form.slice("apikey:".length) : null;
+  if (form === "apikey_done") return <div className="mail-form done">API Key 已保存</div>;
   if (ok)
     return (
       <div className="mail-form done">
@@ -275,12 +282,13 @@ export function ApiKeyForm({ msgId, done }: { msgId: string; done: boolean }) {
     if (busy || !key.trim()) return;
     setBusy(true);
     setError(null);
-    const r = await checkKey(key, msgId);
+    const r = await checkKey(key, msgId, slot);
     setBusy(false);
     if (!r.ok) {
       setError(r.error);
       return;
     }
+    setKey("");
     setOk(r);
     window.setTimeout(() => invoke("setup_finish").catch(() => {}), 1400);
   };
@@ -288,14 +296,14 @@ export function ApiKeyForm({ msgId, done }: { msgId: string; done: boolean }) {
     <form className="mail-form" onSubmit={submit}>
       <input
         type="password"
-        placeholder="粘贴新的 API Key（sk-…）"
+        placeholder={(slot && API_KEY_PLACEHOLDERS[slot]) || "粘贴主默认供应商 API Key"}
         value={key}
         onChange={(e) => setKey(e.target.value)}
         autoComplete="off"
         spellCheck={false}
       />
       <button type="submit" disabled={busy || !key.trim()}>
-        {busy ? "验证中…" : "更换"}
+        {busy ? "验证中…" : "保存"}
       </button>
       {error && <div className="mail-form-err">{error}</div>}
     </form>

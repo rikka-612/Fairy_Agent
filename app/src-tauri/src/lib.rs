@@ -589,7 +589,8 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
         }
         is_agent
     };
-    state.llm.prewarm(&state.cfg);
+    let model = if main { state.cfg.deep_model() } else { &state.cfg.model };
+    state.llm.prewarm(&state.cfg, model);
     if agent_conversation {
         let h = app.clone();
         tauri::async_runtime::spawn(async move {

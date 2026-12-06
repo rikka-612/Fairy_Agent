@@ -31,7 +31,7 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls", "system-proxy"] }
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"

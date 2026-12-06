@@ -586,7 +586,9 @@ function MainChat({
               {m.form?.startsWith("workflow:") && <WorkflowCard id={m.form.slice("workflow:".length)} />}
               {m.form?.startsWith("mcp-secret:") && <McpSecretForm msgId={m.id} name={m.form.slice("mcp-secret:".length)} />}
               {m.form === "mcp-secret-done" && <div className="mail-form done">MCP 凭据已保存</div>}
-              {(m.form === "apikey" || m.form === "apikey_done") && <ApiKeyForm msgId={m.id} done={m.form === "apikey_done"} />}
+              {(m.form === "apikey" || m.form === "apikey_done" || m.form?.startsWith("apikey:")) && (
+                <ApiKeyForm msgId={m.id} form={m.form} />
+              )}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (
                 <div className="main-approve">
