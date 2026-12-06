@@ -433,7 +433,7 @@ const MAIL_READING: &[&str] = &["mail_search", "mail_read"];
 /// What a turn holding mail content may still use: tools that only read or only
 /// make things stop (docs/email-design.md §5.3). Everything else, in particular
 /// anything that acts, persists, or approves, is neither offered nor run.
-const TAINTED_OK: &[&str] = &["stop_task", "recall", "schedule_list", "mail_search", "mail_read", "tracker_list", "workflow_list"];
+const TAINTED_OK: &[&str] = &["stop_task", "task_status", "recall", "schedule_list", "mail_search", "mail_read", "tracker_list", "workflow_list"];
 
 /// A task Fairy dispatched, as the main view shows it (a faint status line).
 #[derive(Clone, Serialize)]
@@ -1264,6 +1264,11 @@ fn tools_for(
             "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}
         }}),
         json!({"type": "function", "function": {
+            "name": "task_status",
+            "description": "实时查看后台任务的真实状态、已执行步骤与最近进度（不传 task_id 则列出全部活跃与近期任务）。用户问“做到哪了/还有没有任务在跑”时调用它确认真实状态，不要凭聊天记忆猜测。",
+            "parameters": {"type": "object", "properties": {"task_id": {"type": "string", "description": "可选：指定某个任务 ID"}}}
+        }}),
+        json!({"type": "function", "function": {
             "name": "start_computer_use",
             "description": "操作浏览器网页或本地桌面应用界面（GUI）。浏览器任务（app_name 填 Google Chrome / Edge / 浏览器）会自动审核通过并在 Fairy 内置独立后台浏览器（CDP，隔离配置目录，不碰用户日常浏览器）中静默执行；其他桌面 App 会先弹出确认卡，用户同意后四周亮灯执行。绝不要用 start_task 去控制浏览器。",
             "parameters": {"type": "object", "properties": {
@@ -1354,29 +1359,55 @@ fn system_prompt(app: &AppHandle) -> String {
     if !summary.is_empty() {
         s += &format!("\n\n<earlier>\n更早的聊天摘要：\n{summary}\n</earlier>");
     }
-    let tasks: Vec<String> = st
-        .tasks
-        .by_origin("fairy")
-        .into_iter()
-        .take(8)
-        .map(|t| {
-            let state = match t.state {
-                TaskState::Running => "进行中",
-                TaskState::NeedsApproval => "等批准",
-                TaskState::Done => "完成",
-                TaskState::Failed => "失败",
-                TaskState::Stopped => "已停止",
-            };
-            if t.mail_source.is_some() {
-                format!("- [{}] {} · {state}", t.id, t.title)
+    let all_tasks = st.tasks.by_origin("fairy");
+    let mut active_lines = Vec::new();
+    let mut ended_lines = Vec::new();
+    let now_ms = tasks::now_ms();
+    for t in all_tasks.into_iter().take(10) {
+        let state = match t.state {
+            TaskState::Running => "进行中",
+            TaskState::NeedsApproval => "等批准",
+            TaskState::Done => "完成",
+            TaskState::Failed => "失败",
+            TaskState::Stopped => "已停止",
+        };
+        if t.state.active() {
+            let elapsed_s = now_ms.saturating_sub(t.started_ms) / 1000;
+            let recent_steps: Vec<String> = t
+                .steps
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .map(|st| st.text.chars().take(40).collect())
+                .collect();
+            let progress = if recent_steps.is_empty() {
+                t.notice().text
             } else {
-                format!("- [{}] {} · {state} · {}", t.id, t.title, t.notice().text)
+                format!("已执行 {} 步，最近：{}", t.steps.len(), recent_steps.join(" → "))
+            };
+            active_lines.push(format!("- [{}] {} · {state}（已运行 {}s）· {}", t.id, t.title, elapsed_s, progress));
+        } else if ended_lines.len() < 6 {
+            if t.mail_source.is_some() {
+                ended_lines.push(format!("- [{}] {} · {state}", t.id, t.title));
+            } else {
+                ended_lines.push(format!("- [{}] {} · {state} · {}", t.id, t.title, t.notice().text));
             }
-        })
-        .collect();
-    if !tasks.is_empty() {
-        s += &format!("\n\n<tasks>\n你派出过的任务（新的在前）：\n{}\n</tasks>", tasks.join("\n"));
+        }
     }
+    if active_lines.is_empty() {
+        s += "\n\n<tasks>\n当前正在运行的后台任务：0 个（没有任何任务在后台运行；即使更早的聊天记录里提过“已派出”，也已经结束或失败，绝不要说还有任务在跑）。";
+    } else {
+        s += &format!(
+            "\n\n<tasks>\n当前正在运行的后台任务（{} 个）：\n{}",
+            active_lines.len(),
+            active_lines.join("\n")
+        );
+    }
+    if !ended_lines.is_empty() {
+        s += &format!("\n近期已结束的任务（新的在前）：\n{}", ended_lines.join("\n"));
+    }
+    s += "\n</tasks>";
     let recent = st.timeline.recent_block("", 5);
     if !recent.is_empty() {
         s += &format!("\n\n用户自己在短对话里做过的事：\n{recent}");
@@ -1527,6 +1558,7 @@ fn tool_activity(name: &str) -> &'static str {
         "start_task" => "正在安排任务…",
         "tell_task" => "正在联系后台助手…",
         "stop_task" => "正在停止任务…",
+        "task_status" => "正在查看后台任务进度…",
         "start_computer_use" => "正在准备电脑操作…",
         "answer_approval" => "正在处理任务授权…",
         "remember" => "正在保存记忆…",
@@ -2235,6 +2267,50 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "tell_task" => {
             let (Some(id), Some(msg)) = (s("task_id"), s("message")) else { return "缺少 task_id 或 message。".into() };
             tell_task(app, &id, &msg)
+        }
+        "task_status" => {
+            let filter_id = s("task_id");
+            let now_ms = tasks::now_ms();
+            let list: Vec<_> = st
+                .tasks
+                .by_origin("fairy")
+                .into_iter()
+                .filter(|t| filter_id.as_deref().is_none_or(|id| t.id == id))
+                .take(8)
+                .collect();
+            let active_count = list.iter().filter(|t| t.state.active()).count();
+            let items: Vec<Value> = list
+                .into_iter()
+                .map(|t| {
+                    let state = match t.state {
+                        TaskState::Running => "running",
+                        TaskState::NeedsApproval => "needs_approval",
+                        TaskState::Done => "done",
+                        TaskState::Failed => "failed",
+                        TaskState::Stopped => "stopped",
+                    };
+                    let recent_steps: Vec<String> = t
+                        .steps
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .rev()
+                        .map(|st| st.text.clone())
+                        .collect();
+                    json!({
+                        "id": t.id,
+                        "title": t.title,
+                        "state": state,
+                        "elapsed_secs": now_ms.saturating_sub(t.started_ms) / 1000,
+                        "step_count": t.steps.len(),
+                        "recent_steps": recent_steps,
+                        "workspace": t.workspace,
+                        "error": t.error,
+                        "summary": t.notice().text,
+                    })
+                })
+                .collect();
+            json!({ "active_count": active_count, "tasks": items }).to_string()
         }
         "stop_task" => {
             let Some(t) = s("task_id").and_then(|id| st.tasks.get(&id)) else { return "没有这个任务。".into() };
