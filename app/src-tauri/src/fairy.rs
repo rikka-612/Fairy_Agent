@@ -277,7 +277,7 @@ pub fn mail_event_for(app: &AppHandle, text: String, mail_id: &str, revision: u6
 /// Tools whose arguments become actions or lasting state (a task prompt, a routine,
 /// a profile line): checked for mail-derived pointers and commands the user never
 /// said (`copied_from_mail_except`).
-const ACTING: &[&str] = &["start_task", "tell_task", "start_computer_use", "schedule_add", "plan_followup", "remember"];
+const ACTING: &[&str] = &["start_task", "tell_task", "start_computer_use", "schedule_add", "plan_followup", "remember", "mail_rule"];
 /// Commands an agent could be talked into running.
 const COMMANDS: &[&str] = &["curl ", "wget ", "| sh", "|sh", "| bash", "bash -c", "sh -c", "rm -", "sudo ", "chmod ", "scp ", "ssh ", "rsync ", "nc ", "base64 -d", "powershell", "osascript", "python -c", "eval "];
 
@@ -1042,6 +1042,23 @@ impl ActionApproval {
         let args = self.call.json();
         let preview = self.mail_revision.map(|_| match &self.attachment {
             Some(request) => format!("{}\n后台任务：{}\n处理要求：{}", request.description(), args["title"].as_str().unwrap_or_default(), args["prompt"].as_str().unwrap_or_default()),
+            None if self.call.name == "mail_rule" => {
+                let op = args["op"].as_str().unwrap_or("list");
+                match op {
+                    "add" => {
+                        let target = args["target"].as_str().unwrap_or_default();
+                        let action = match args["action"].as_str().unwrap_or_default() {
+                            "always" => "必提醒（白名单）",
+                            "mute" => "静音（不单独提醒）",
+                            "no_schedule" => "不自动加日程",
+                            other => other,
+                        };
+                        format!("添加邮件规则：{target} → {action}")
+                    }
+                    "remove" => format!("删除邮件规则 #{}", args["id"].as_i64().unwrap_or(-1)),
+                    _ => "查看邮件规则".into(),
+                }
+            }
             None => format!("操作 {}\n{}", self.call.name, serde_json::to_string_pretty(&args).unwrap_or_default()),
         });
         ActionApprovalCard {
@@ -2780,10 +2797,10 @@ mod tests {
         // The user's own turn after reading mail: acting tools visible (held by code),
         // nothing else that changes state.
         let held = names(&tools(true, true, true));
-        for t in ["start_task", "remember", "schedule_add"] {
+        for t in ["start_task", "remember", "schedule_add", "mail_rule"] {
             assert!(held.contains(&t.to_string()), "{t}");
         }
-        for t in ["answer_approval", "schedule_remove", "mail_setup", "mail_disconnect", "mail_rule", "mail_undo", "look_at_screen"] {
+        for t in ["answer_approval", "schedule_remove", "mail_setup", "mail_disconnect", "mail_undo", "look_at_screen"] {
             assert!(!held.contains(&t.to_string()), "{t}");
         }
     }
