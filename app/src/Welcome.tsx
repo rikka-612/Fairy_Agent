@@ -454,8 +454,9 @@ export default function Welcome() {
             const bad = s.status === "bad";
             const modelMenuKey = `${meta.id}:model`;
             const effortMenuKey = `${meta.id}:effort`;
+            const rowOpen = openMenu === modelMenuKey || openMenu === effortMenuKey;
             return (
-              <div className="welcome-row" key={meta.id}>
+              <div className={`welcome-row${rowOpen ? " open-row" : ""}`} key={meta.id}>
                 <form
                   className={`welcome-pill${bad ? " bad" : ""}${ok ? " ok" : ""}`}
                   onSubmit={(e) => {
