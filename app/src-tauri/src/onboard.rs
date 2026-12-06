@@ -242,6 +242,16 @@ async fn probe(base: &str, key: &str, proxy: bool) -> (Probe, Option<reqwest::Cl
         b = b.no_proxy();
     }
     let Ok(http) = b.build() else { return (Probe::Other("网络组件初始化失败".into()), None) };
+    // OpenRouter's /models endpoint is public and returns 200 for any key, so verify
+    // authentication against /auth/key first.
+    if base.contains("openrouter.ai") {
+        match http.get(format!("{base}/auth/key")).bearer_auth(key).send().await {
+            Err(e) => return (Probe::Network(e.to_string()), Some(http)),
+            Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => return (Probe::BadKey, Some(http)),
+            Ok(r) if !r.status().is_success() => return (Probe::Other(format!("OpenRouter 返回了 {}", r.status())), Some(http)),
+            Ok(_) => {}
+        }
+    }
     let res = http.get(format!("{base}/models")).bearer_auth(key).send().await;
     let p = match res {
         Err(e) => Probe::Network(e.to_string()),
@@ -414,6 +424,9 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
+    }
+    if key.starts_with("AQ.") {
+        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
     }
     let dir = config_dir(&app);
     let cfg = Config::load(&dir);
@@ -616,6 +629,9 @@ pub async fn probe_welcome_key(key: String, slot: String) -> WelcomeKeyProbe {
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
     }
+    if key.starts_with("AQ.") {
+        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
+    }
 
     let hint = hinted_provider(&key);
     let mut base = hint.map_or(DEEPSEEK_BASE, |p| p.base_url).to_string();
@@ -811,6 +827,9 @@ pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
     let key = key.trim().trim_start_matches("Bearer ").trim().to_string();
     if key.is_empty() || key.chars().any(|c| c.is_whitespace() || !c.is_ascii()) {
         return fail("Invalid API key");
+    }
+    if key.starts_with("AQ.") {
+        return fail("Vertex AI Express (AQ.) keys aren't supported — please use a Google AI Studio key (AIza...)");
     }
     let ds = DEEPSEEK_BASE;
     let (mut result, _) = probe(ds, &key, false).await;
