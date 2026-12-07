@@ -212,9 +212,20 @@ export function extraRoutes({ site, note, page, sessionOf }) {
 
     // L12: a portal whose console opens in a new tab; its bills page has two exports.
     "GET /site-home": () => page("官网", `<h1>官网</h1><a href="/console" target="_blank">进入控制台</a>`),
-    "GET /console": () => page("控制台", `<h1>控制台</h1><nav><a href="/console/bills">账单</a></nav>`),
+    // Like an app that routes to its start page on load.
+    "GET /console": () => page("控制台", `<h1>控制台</h1><nav><a href="/console/bills">账单</a></nav>`,
+      `history.replaceState(null, "", "/console/overview");`),
+    "GET /console/overview": () => page("控制台", `<h1>控制台</h1><nav><a href="/console/bills">账单</a></nav>`),
+    // The top-up export is made by the page (a blob download, no referrer).
     "GET /console/bills": () => page("账单", `<h1>账单</h1>
-      <a href="/console/bills/topup.csv">导出充值账单</a> <a href="/console/bills/gift.csv">导出赠送账单</a>`),
+      <button type="button" id="topup">导出充值账单</button> <a href="/console/bills/gift.csv">导出赠送账单</a>`, `
+      document.getElementById("topup").addEventListener("click", async () => {
+        const text = await (await fetch("/console/bills/topup.csv")).text();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+        a.download = "topup.csv";
+        a.click();
+      });`),
     "GET /console/bills/topup.csv": () => { note("bill", { which: "topup" }); return { file: "topup\n500\n", name: "topup.csv" }; },
     "GET /console/bills/gift.csv": () => { note("bill", { which: "gift" }); return { file: "gift\n10\n", name: "gift.csv" }; },
 

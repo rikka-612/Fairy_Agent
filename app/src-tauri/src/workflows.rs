@@ -326,6 +326,10 @@ struct TraceEvent {
     /// Upload: the click that only opened the file chooser.
     #[serde(default)]
     opener: String,
+    /// Navigate: the site moved on by itself right after the previous navigation (a
+    /// redirect, an app routing to its start page), with no user action in between.
+    #[serde(default)]
+    redirect: bool,
     /// Click on a link that opened in a new tab: where it led. The demonstration went
     /// there, so its site is allowed on replay.
     #[serde(default)]
@@ -354,6 +358,17 @@ impl Recording {
 
     fn add(&mut self, mut event: TraceEvent) {
         use Op::*;
+        // A redirect replaces the address the previous navigation reached: replay waits
+        // for where the site actually lands, not for a page that never stays.
+        if event.step.op == Navigate && event.redirect {
+            if let (Some(url), Some(last)) = (event.step.url.as_deref().and_then(web_url), self.events.last_mut()) {
+                if last.step.op == Navigate {
+                    last.step.url = Some(recorded_url(&url));
+                    last.title = std::mem::take(&mut event.title);
+                    return;
+                }
+            }
+        }
         let opener = std::mem::take(&mut event.opener);
         let step = &mut event.step;
         // Accept only the fields the recorder sets for each operation. Login markers
@@ -492,6 +507,8 @@ pub struct Workflows {
     runtime: Mutex<Runtime>,
     files: Mutex<()>,
     wake: tokio::sync::Mutex<()>,
+    /// Bumped to stop the running workflow (Esc on the overlay).
+    stop: watch::Sender<u64>,
 }
 
 #[derive(Serialize)]
@@ -515,7 +532,15 @@ impl Workflows {
             root, bridge, port: AtomicU16::new(0),
             runtime: Mutex::new(Runtime { identity, ..Runtime::default() }),
             files: Mutex::new(()), wake: tokio::sync::Mutex::new(()),
+            stop: watch::channel(0).0,
         }
+    }
+
+    /// Stop the workflow that is running, if any.
+    pub(crate) fn stop_run(&self) -> bool {
+        if self.runtime.lock().unwrap().running.is_none() { return false }
+        self.stop.send_modify(|n| *n += 1);
+        true
     }
 
     pub(crate) fn renew_code(&self) -> Result<(), String> {
@@ -2032,7 +2057,11 @@ struct ActiveRun<'a> {
     peer: Arc<Peer>,
     tab: Option<u64>,
     keep_tab: bool,
+    /// Sees every stop request made after the run began.
+    stop: watch::Receiver<u64>,
 }
+
+const STOPPED: &str = "已按 Esc 停止工作流";
 
 impl Drop for ActiveRun<'_> {
     fn drop(&mut self) {
@@ -2055,7 +2084,16 @@ impl ActiveRun<'_> {
         data["type"] = kind.into();
         data["runId"] = self.id.clone().into();
         if let Some(tab) = self.tab { data["tabId"] = tab.into(); }
-        self.peer.request(data, duration).await
+        let request = Box::pin(self.peer.request(data, duration));
+        match select(request, Box::pin(self.stopped())).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => Err(STOPPED.into()),
+        }
+    }
+
+    async fn stopped(&self) {
+        let mut stop = self.stop.clone();
+        let _ = stop.changed().await;
     }
 
     async fn step(&self, step: &WorkflowStep, approved: bool) -> Result<Value, String> {
@@ -2076,9 +2114,14 @@ impl ActiveRun<'_> {
         let step = upload.as_ref().unwrap_or(step);
         let duration = match step.op {
             Op::WaitForLogin => step.timeout_ms.unwrap_or(180_000).min(600_000).max(step.auto_wait_ms.unwrap_or(4000).min(30_000)),
-            _ => step.timeout_ms.unwrap_or(15_000).min(30_000) + if step.expect_download { 45_000 } else { 0 },
+            // The extension's own worst case: its wait, opening the page directly when an
+            // action did not get there, the download, settling; then some slack. Fairy
+            // must never give up before the extension has.
+            _ => step.timeout_ms.unwrap_or(15_000).min(30_000)
+                + if step.op == Op::WaitNavigation && step.open_directly { 15_000 } else { 0 }
+                + if step.expect_download { 45_000 } else { 0 },
         };
-        self.request("run_step", json!({"step":step,"approved":approved}), Duration::from_millis(duration + 5000)).await
+        self.request("run_step", json!({"step":step,"approved":approved}), Duration::from_millis(duration + 15_000)).await
     }
 
     async fn checkpoint(&self, name: &str, message: &str) -> Result<(), String> {
@@ -2094,13 +2137,14 @@ impl ActiveRun<'_> {
         fairy::main_changed(self.app);
         wechat::push_reply(self.app, &text);
         let answer = timeout(Duration::from_secs(600), rx);
-        let disconnected = self.peer.disconnected();
-        pin_mut!(answer, disconnected);
-        let decision = match select(answer, disconnected).await {
+        let ended = select(Box::pin(self.peer.disconnected()), Box::pin(self.stopped()));
+        pin_mut!(answer);
+        let decision = match select(answer, ended).await {
             Either::Left((Ok(Ok(true)), _)) => Ok(()),
             Either::Left((Ok(Ok(false)), _)) => Err("已取消工作流".into()),
             Either::Left(_) => Err("等待确认超时，工作流已取消".into()),
-            Either::Right(_) => Err("浏览器已断开，工作流已取消".into()),
+            Either::Right((Either::Left(_), _)) => Err("浏览器已断开，工作流已取消".into()),
+            Either::Right((Either::Right(_), _)) => Err(STOPPED.into()),
         };
         let expired = {
             let mut runtime = st.workflows.runtime.lock().unwrap();
@@ -2178,7 +2222,8 @@ impl ActiveRun<'_> {
                 continue;
             }
             let previously_approved = std::mem::take(&mut approved);
-            let mut response = self.step(&step, previously_approved).await?;
+            let numbered = |e: String| if e == STOPPED { e } else { format!("第 {} 步（{}）：{e}", index + 1, step.op.label()) };
+            let mut response = self.step(&step, previously_approved).await.map_err(numbered)?;
             // The site signed the user out mid-run: let them sign in again, go back to
             // where the run was, and retry this step.
             while response["code"] == "login_required" {
@@ -2186,7 +2231,7 @@ impl ActiveRun<'_> {
                 logins += 1;
                 let recovered = self.request("recover_login", json!({"url": step.url}), Duration::from_secs(605)).await?;
                 check_step_response(&recovered).map_err(|e| format!("重新登录未完成：{e}"))?;
-                response = self.step(&step, previously_approved).await?;
+                response = self.step(&step, previously_approved).await.map_err(numbered)?;
             }
             if response["code"] == "label_changed" {
                 let now = response["label"].as_str().unwrap_or_default().to_owned();
@@ -2320,7 +2365,14 @@ async fn run_workflow(app: &AppHandle, id: &str, params: &Value, sources: &Value
         if workflows.read(id)? != workflow { return Err("工作流已更改，请重新运行".into()) }
         runtime.running = Some(run_id.clone());
     }
-    let mut run = ActiveRun { app, workflows, id: run_id, peer, tab: None, keep_tab: false };
+    let mut run = ActiveRun { app, workflows, id: run_id, peer, tab: None, keep_tab: false, stop: workflows.stop.subscribe() };
+    // The run works in the user's browser, in front of them: say so, and let Esc stop it.
+    struct Overlay<'a>(&'a AppHandle);
+    impl Drop for Overlay<'_> {
+        fn drop(&mut self) { crate::cu_overlay::end(self.0); }
+    }
+    crate::cu_overlay::start(app, &format!("workflow:{}", run.id), "浏览器", true);
+    let _overlay = Overlay(app);
     if let Some(overview) = &overview {
         run.checkpoint(&workflow.name, overview).await?;
     }
@@ -2332,6 +2384,7 @@ async fn run_workflow(app: &AppHandle, id: &str, params: &Value, sources: &Value
     let result = match run.execute(&workflow, steps, sources).await {
         Ok(result) => result,
         Err(error) => {
+            crate::log!("workflow {}: {error}", workflow.name);
             // Leave the page where it stopped so the user can see what went wrong.
             run.keep_tab = true;
             return Err(format!("{error}（浏览器标签页已保留在出错位置）"));
@@ -2881,6 +2934,26 @@ mod tests {
             other => panic!("unknown stage {other}"),
         };
         fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_redirect_right_after_a_navigation_replaces_its_address() {
+        let mut recording = Recording::new("t".into(), String::new(), String::new());
+        for event in [
+            json!({"op":"navigate","url":"https://www.deepseek.com/"}),
+            json!({"id":"c","op":"click","locator":{"role":"link","name":"API 开放平台"},"navigation":true}),
+            json!({"op":"navigate","url":"https://platform.deepseek.com/","follow":true}),
+            json!({"op":"navigate","url":"https://platform.deepseek.com/usage","redirect":true,"title":"用量"}),
+        ] {
+            recording.add(serde_json::from_value(event).unwrap());
+        }
+        let workflow = build_workflow(recording, CompilePlan::default()).unwrap();
+        let ops: Vec<_> = workflow.steps.iter().map(|s| (s.op, s.url.clone())).collect();
+        assert_eq!(ops, vec![
+            (Op::Navigate, Some("https://www.deepseek.com/".into())),
+            (Op::Click, None),
+            (Op::WaitNavigation, Some("https://platform.deepseek.com/usage".into())),
+        ]);
     }
 
     #[test]

@@ -274,13 +274,13 @@ const scenarios = [
       let consoleTab;
       const messages = await record(env, site.url("/site-home"), async page => {
         await page.click(byText("a", "进入控制台"));
-        consoleTab = await pageForUrl(env.cdp, url => url.endsWith("/console"));
+        consoleTab = await pageForUrl(env.cdp, url => /\/console(\/overview)?$/.test(url));
         await consoleTab.waitFor(`document.readyState === "complete"`);
         await pause(600);
         await consoleTab.click(byText("a", "账单"));
         await consoleTab.waitFor(`location.pathname === "/console/bills" && document.readyState === "complete"`);
         await pause(600);
-        await consoleTab.click(byText("a", "导出充值账单"));
+        await consoleTab.click(byText("button", "导出充值账单"));
         await until(() => site.find("bill").length >= 1, 5000, 100, "first export");
         await pause(800);
         await consoleTab.click(byText("a", "导出赠送账单"));
@@ -291,6 +291,8 @@ const scenarios = [
       const compiled = compileWith(messages);
       const steps = compiled.steps;
       assert.ok(steps.some(s => s.locator?.name === "账单"), `the console tab was not recorded: ${ops(compiled)}`);
+      // The console's own redirect is folded into the navigation the click caused.
+      assert.ok(!steps.some(s => /\/console$/.test(s.url || "")), `redirect kept: ${JSON.stringify(steps.map(s => [s.op, s.url]))}`);
       assert.equal(steps.filter(s => s.expectDownload || s.expect_download).length, 2, `downloads: ${JSON.stringify(steps.map(s => [s.op, s.locator?.name, s.expectDownload ?? s.expect_download]))}`);
       const log = since(site);
       const report = await replay(env, compiled);

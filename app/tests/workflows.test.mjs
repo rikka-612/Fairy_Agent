@@ -113,7 +113,7 @@ function bridgeFixture() {
   return { actions, state, response, command };
 }
 
-test("replay owns a background tab and refuses disallowed redirects before script injection", async () => {
+test("replay owns its tab and refuses disallowed redirects before script injection", async () => {
   const { actions, state, command } = bridgeFixture();
   await assert.rejects(command({
     type: "open_tab", runId: "run", url: "https://evil-corp.example/", allowedDomains: ["corp.example"],
@@ -122,7 +122,7 @@ test("replay owns a background tab and refuses disallowed redirects before scrip
   await command({
     type: "open_tab", runId: "run", url: "https://corp.example/reports", allowedDomains: ["corp.example"],
   });
-  assert.deepEqual(actions[0], { url: "https://corp.example/reports", active: false });
+  assert.deepEqual(actions[0], { url: "https://corp.example/reports", active: true });
   state.url = "https://corp.example.attacker.test/";
   await assert.rejects(command({ type: "dom_snapshot", runId: "run", tabId: 42 }), /授权/);
   await assert.rejects(command({ type: "run_step", runId: "run", tabId: 99, step: { op: "click" } }), /关闭/);

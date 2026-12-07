@@ -424,7 +424,9 @@ export async function replay(env, compiled, { onLoginNeeded } = {}) {
       const run = ok => bridge.request({ type: "run_step", runId, tabId: opened.tabId, step: sent, approved: ok }, 120000);
       const wasApproved = approved;
       approved = false;
+      const stepStart = Date.now();
       let response = await run(wasApproved);
+      if (process.env.STEP_TIMING) console.log("STEP", index + 1, step.op, Date.now() - stepStart, JSON.stringify(response).slice(0, 160));
       for (let tries = 0; response.code === "login_required" && tries < 3; tries++) {
         const recovered = await bridge.request({ type: "recover_login", runId, tabId: opened.tabId, url: step.url }, 605000);
         if (!recovered.ok) throw new Error(`login recovery failed: ${recovered.error}`);

@@ -209,9 +209,14 @@ async function attachRecorder(rec) {
   if (rec.path !== path) {
     // Navigation shortly after an action was caused by it (links, buttons wired to
     // location.href, selects that reload): replay waits for it instead of forcing it.
-    trace(rec, { op: "navigate", url: path, title: (tab.title || "").slice(0, 120),
+    // The site moved on by itself right after the last page loaded, with nothing done
+    // in between (a redirect, an app routing to its start page).
+    const redirect = !!rec.navigatedAt && Date.now() - rec.navigatedAt < 3000
+      && !(rec.lastEvent > rec.navigatedAt);
+    trace(rec, { op: "navigate", url: path, title: (tab.title || "").slice(0, 120), redirect,
       follow: rec.openedByAction || !!rec.lastAction && Date.now() - rec.lastAction.at < 2500 });
     rec.path = path;
+    rec.navigatedAt = Date.now();
     rec.openedByAction = false;
   }
   let documentId;
@@ -486,9 +491,15 @@ function sameDownloadPage(referrer, pageUrl) {
   return source.href === page.href;
 }
 
+// A file the page made itself (blob:https://site/…) names the site that made it; such
+// downloads carry no referrer.
+const blobOrigin = url => url?.startsWith("blob:") ? webUrl(url.slice(5))?.origin : undefined;
+
 chrome.downloads.onCreated.addListener(item => {
   const rec = recording;
-  if (rec?.lastAction?.id && Date.now() - rec.lastAction.at < 8000 && sameDownloadPage(item.referrer, rec.documentUrl)) {
+  const fromPage = sameDownloadPage(item.referrer, rec?.documentUrl)
+    || (!!blobOrigin(item.url) && blobOrigin(item.url) === webUrl(rec?.documentUrl)?.origin);
+  if (rec?.lastAction?.id && Date.now() - rec.lastAction.at < 8000 && fromPage) {
     send({ type: "mark_download", recordingId: rec.id, eventId: rec.lastAction.id });
   }
   for (const run of runs.values()) {
@@ -499,7 +510,7 @@ chrome.downloads.onCreated.addListener(item => {
     const sameLink = capture.link === item.url;
     const samePage = sameDownloadPage(item.referrer, capture.page);
     if ((sameLink && (!item.referrer || samePage || item.referrer === new URL(capture.page).origin + "/"))
-        || (!capture.link && samePage)) capture.ids.add(item.id);
+        || (!capture.link && (samePage || (!!blobOrigin(item.url) && blobOrigin(item.url) === webUrl(capture.page)?.origin)))) capture.ids.add(item.id);
   }
 });
 
@@ -679,7 +690,11 @@ async function command(message, ws) {
       try {
         if (!await hasAccess(webUrl(message.url))) throw new Error("请先在此网站打开 Fairy 扩展并授权当前网站");
         if (pending.cancelled) throw new Error("工作流已取消");
-        const tab = await chrome.tabs.create({ url: message.url, active: false });
+        // The run works in front of the user (Fairy shows that it is using the computer).
+        // With no browser window open (running in the background), open one.
+        const tab = await chrome.tabs.create({ url: message.url, active: true })
+          .catch(async () => (await chrome.windows.create({ url: message.url, focused: true })).tabs[0]);
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
         const run = { id: message.runId, tabId: tab.id, domains: message.allowedDomains };
         if (pending.cancelled || ws !== socket || !connected) {
           await chrome.tabs.remove(tab.id).catch(() => {});
@@ -739,6 +754,7 @@ async function local(message, sender) {
         || sender.documentId !== rec.documentId
         || webUrl(sender.url)?.origin !== webUrl(rec.documentUrl)?.origin) return {};
     if (message.type === "record_event") {
+      rec.lastEvent = Date.now();
       if (["click", "submit", "select", "press"].includes(message.step.op)) rec.lastAction = { ...message.step, at: Date.now() };
       trace(rec, message.step);
     } else if (message.type === "mark_parameter") {
