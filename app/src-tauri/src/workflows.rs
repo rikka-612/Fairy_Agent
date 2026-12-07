@@ -1165,6 +1165,11 @@ fn handle_bridge_message(app: &AppHandle, peer: &Arc<Peer>, message: Value) {
                 });
             }
         }
+        Some("record_paused") if runtime.recording.as_ref().is_some_and(|r| r.id == recording_id) => {
+            drop(runtime);
+            let host = message["host"].as_str().filter(|h| h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')).unwrap_or("这个网站");
+            notice(app, &format!("录制在 {host} 暂停了：Fairy 扩展还没有这个网站的权限。如果这里只是登录页，登录完回到授权过的网站会接着录；如果接下来要在这个网站上操作，点浏览器右上角的 Fairy 扩展，选「授权所有网站」，录制就会继续。"), None);
+        }
         Some("login_needed") if runtime.running.as_deref() == message["runId"].as_str() && runtime.running.is_some() => {
             drop(runtime);
             notice(app, RESUME_LOGIN, None);
@@ -1803,15 +1808,7 @@ fn build_workflow(recording: Recording, plan: CompilePlan) -> Result<Workflow, S
                 }
             }
             Op::WaitForLogin => {
-                has_login = true;
                 if steps.last().is_some_and(|s| s.op == Op::WaitForLogin) { continue }
-                // The page shown right before a login marker is the login page itself.
-                // Replaying it unconditionally would sign-out-loop a session that is
-                // already signed in, so keep it only as a fallback for the login wait.
-                if let Some(previous) = steps.last().filter(|s| matches!(s.op, Op::Navigate | Op::WaitNavigation)) {
-                    step.login_url = previous.url.clone();
-                    if steps.len() > 1 { steps.pop(); }
-                }
                 for (next_index, next) in events.iter().enumerate().skip(index + 1) {
                     if omitted(next_index, next) { continue }
                     if next.step.op == Op::Navigate {
@@ -1826,8 +1823,16 @@ fn build_workflow(recording: Recording, plan: CompilePlan) -> Result<Workflow, S
                         break;
                     }
                 }
-                if step.ready_selector.is_none() && step.ready_url.is_none() {
-                    return Err("登录后请示范至少一个网页操作，以便识别登录完成".into());
+                // Nothing was recorded after it (the demonstration ended on a sign-in page
+                // or a site the extension could not read): keep what came before.
+                if step.ready_selector.is_none() && step.ready_url.is_none() { continue }
+                has_login = true;
+                // The page shown right before a login marker is the login page itself.
+                // Replaying it unconditionally would sign-out-loop a session that is
+                // already signed in, so keep it only as a fallback for the login wait.
+                if let Some(previous) = steps.last().filter(|s| matches!(s.op, Op::Navigate | Op::WaitNavigation)) {
+                    step.login_url = previous.url.clone();
+                    if steps.len() > 1 { steps.pop(); }
                 }
             }
             Op::Checkpoint => {}
@@ -1928,9 +1933,19 @@ fn build_workflow(recording: Recording, plan: CompilePlan) -> Result<Workflow, S
 }
 
 async fn compile_and_save(app: &AppHandle, recording: Recording) -> Result<String, String> {
+    // What was recorded, without the values typed: logged when saving fails.
+    let outline = recording.events.iter().map(|e| format!("{} {}", e.step.op.label(), bounded(e.step.label(), 40)))
+        .collect::<Vec<_>>().join(" | ");
+    let result = organize_and_save(app, recording).await;
+    if let Err(e) = &result { crate::log!("workflow recording not saved: {e}; recorded: {outline}"); }
+    result
+}
+
+async fn organize_and_save(app: &AppHandle, recording: Recording) -> Result<String, String> {
     if recording.too_long || recording.events.is_empty() {
         return Err("录制为空或过长，请重新示范".into());
     }
+    let ended_paused = recording.events.last().is_some_and(|e| e.step.op == Op::WaitForLogin);
     // The model may label, remove incidental clicks, or parameterize existing
     // events. Observed URLs, locators, and literal input values stay authoritative.
     let st = app.state::<App>();
@@ -1958,6 +1973,7 @@ async fn compile_and_save(app: &AppHandle, recording: Recording) -> Result<Strin
         summary.push_str(&format!("\n· {}：{how}", bounded(&field.label, 40)));
     }
     if !fields.is_empty() { summary.push_str("\n可以在下方卡片里调整并确认，也可以直接告诉我哪里要改。"); }
+    if ended_paused { summary.push_str("\n录制最后停在了登录页或没有权限的网站，那之后的操作没有录到；如果需要，可以从那里接着重新示范。"); }
     if used_fallback { summary.push_str("模型整理暂不可用，已按原示范顺序保存；第一次运行前会再判断哪些步骤需要你确认。"); }
     notice(app, &summary, Some(&format!("workflow:{}", workflow.id)));
     Ok(workflow.name)
@@ -2934,6 +2950,23 @@ mod tests {
             other => panic!("unknown stage {other}"),
         };
         fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_recording_that_ends_on_a_login_page_keeps_what_came_before() {
+        let mut recording = Recording::new("t".into(), String::new(), String::new());
+        for event in [
+            json!({"op":"navigate","url":"https://peace.tsinghua.edu.cn/xycg.htm"}),
+            json!({"id":"c","op":"click","locator":{"role":"link","name":"校园服务"},"navigation":true}),
+            json!({"op":"navigate","url":"https://id.tsinghua.edu.cn/do/off/ui/auth/login/form/x","follow":true}),
+            json!({"op":"wait_for_login"}),
+        ] {
+            recording.add(serde_json::from_value(event).unwrap());
+        }
+        let workflow = build_workflow(recording, CompilePlan::default()).unwrap();
+        let ops: Vec<_> = workflow.steps.iter().map(|s| s.op).collect();
+        assert_eq!(ops, vec![Op::Navigate, Op::Click, Op::WaitNavigation]);
+        assert!(!workflow.requires_login);
     }
 
     #[test]

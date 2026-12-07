@@ -210,6 +210,11 @@ export function extraRoutes({ site, note, page, sessionOf }) {
       return { json: {} };
     },
 
+    // L13: a form whose next page is on another site the extension may not read
+    // (localhost is a different host from 127.0.0.1), like a single sign-on page.
+    "GET /sso-start": () => page("门户", `<h1>门户</h1><label>学号 <input id="sid"></label> <a id="out">统一身份认证</a>`,
+      `document.getElementById("out").href = "http://localhost:" + location.port + "/console/overview";`),
+
     // L12: a portal whose console opens in a new tab; its bills page has two exports.
     "GET /site-home": () => page("官网", `<h1>官网</h1><a href="/console" target="_blank">进入控制台</a>`),
     // Like an app that routes to its start page on load.

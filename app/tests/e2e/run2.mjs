@@ -303,6 +303,24 @@ const scenarios = [
     },
   },
   {
+    name: "L13 跳到没授权的网站（像统一身份认证）：录制暂停并告诉 Fairy，之前录到的照样保存",
+    async run({ env, site }) {
+      const messages = await record(env, site.url("/sso-start"), async page => {
+        await page.type(css("#sid"), "2023311317");
+        await page.click(css("#out"));
+        await page.waitFor(`location.hostname === "localhost" && document.readyState === "complete"`);
+        await pause(800);
+      });
+      const paused = messages.find(m => m.type === "record_paused");
+      assert.equal(paused?.host, "localhost", `no pause notice: ${JSON.stringify(messages.map(m => m.type))}`);
+      const compiled = compileWith(messages);
+      assert.ok(!compiled.error, `not saved: ${compiled.error}`);
+      assert.ok(compiled.steps.some(s => s.op === "fill") && compiled.steps.some(s => s.op === "click"), `steps: ${ops(compiled)}`);
+      assert.ok(!compiled.steps.some(s => s.op === "wait_for_login"), `a login wait with nothing after it was kept: ${ops(compiled)}`);
+      return { compiled, report: { approvals: [], skipped: [] } };
+    },
+  },
+  {
     name: "L9 每行都有「编辑」：重放时表格重新排序并多出一行，必须改到同一个人",
     async run({ env, site }) {
       const messages = await record(env, site.url("/team"), async page => {

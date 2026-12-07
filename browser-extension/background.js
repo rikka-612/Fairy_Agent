@@ -198,12 +198,22 @@ async function attachRecorder(rec) {
   if (rec !== recording) return;
   if (tab.pendingUrl && tab.pendingUrl !== tab.url) return retryAttach(rec, tab);
   const url = webUrl(tab.url);
-  if (!url || !await hasAccess(url)) {
-    if (!rec.unavailable) trace(rec, { op: "wait_for_login" });
+  // No web page yet (a new blank tab, a page making a download, a browser page): not
+  // a login, just not there yet.
+  if (!url) return retryAttach(rec, tab);
+  if (!await hasAccess(url)) {
+    // A site the extension may not read: usually a sign-in page on another domain.
+    // Recording resumes on the next site it may read; tell the user why it paused.
+    if (!rec.unavailable) {
+      trace(rec, { op: "wait_for_login" });
+      send({ type: "record_paused", recordingId: rec.id, host: url.hostname });
+      await chrome.action.setBadgeText({ text: "||" });
+    }
     rec.unavailable = true;
     return;
   }
   if (rec !== recording) return;
+  if (rec.unavailable) await chrome.action.setBadgeText({ text: "REC" });
   rec.unavailable = false;
   const path = recordedUrl(url);
   if (rec.path !== path) {
@@ -277,7 +287,8 @@ async function startRecording(id, selectedTabId) {
 // in case the permission bubble closed the popup before it could.
 chrome.permissions.onAdded.addListener(async ({ origins = [] }) => {
   const grant = pendingGrant;
-  if (!grant || !origins.includes(grant.origin) || Date.now() - grant.at > 120000) return;
+  if (!grant || !origins.length || Date.now() - grant.at > 120000) return;
+  if (!await chrome.permissions.contains({ origins: [grant.origin] })) return;
   pendingGrant = undefined;
   try {
     error = "";
@@ -298,7 +309,12 @@ async function stopRecording(save) {
   rec.stopping = true;
   clearTimeout(rec.retry);
   if (rec.documentId) {
-    await chrome.tabs.sendMessage(rec.tabId, { type: "stop_record" }, { documentId: rec.documentId }).catch(() => {});
+    // The recorded document may be gone (navigated away, kept in the back/forward
+    // cache): such a message never gets an answer, and stopping must not hang on it.
+    await Promise.race([
+      chrome.tabs.sendMessage(rec.tabId, { type: "stop_record" }, { documentId: rec.documentId }).catch(() => {}),
+      pause(1000),
+    ]);
   }
   if (recording === rec) recording = undefined;
   await chrome.action.setBadgeText({ text: "" });
