@@ -267,6 +267,12 @@ export function startSites() {
       res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64"));
       return;
     }
+    if (result.pdf) {
+      // Shown in the browser (its PDF viewer), not downloaded.
+      res.writeHead(200, { "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${result.name}"` });
+      res.end(result.pdf);
+      return;
+    }
     if (result.file) {
       res.writeHead(200, { "Content-Type": "text/csv", "Content-Disposition": `attachment; filename="${result.name}"` });
       res.end(result.file);

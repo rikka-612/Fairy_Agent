@@ -1,4 +1,6 @@
 // Batch 2 fixture sites: long, multi-step flows. Mounted by sites.mjs.
+const PDF_BYTES = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length 44>>stream\nBT /F1 18 Tf 30 100 Td (INVOICE 0457) Tj ET\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+
 export function extraRoutes({ site, note, page, sessionOf }) {
   site.claims ??= [];
   site.orders ??= Array.from({ length: 14 }, (_, i) => ({ id: 1031 + i, status: i % 3 ? "待发货" : "已发货", shipped: false }));
@@ -209,6 +211,66 @@ export function extraRoutes({ site, note, page, sessionOf }) {
       note("upload", parts);
       return { json: {} };
     },
+
+    // ---- Probes (run3.mjs): patterns real sites use that replay may not handle.
+    // V1: a button that ignores clicks not made by the user (event.isTrusted).
+    "GET /trusted": () => page("申请", `<button id="apply" type="button">提交申请</button><p id="out"></p>`, `
+      document.getElementById("apply").addEventListener("click", e => {
+        if (!e.isTrusted) { document.getElementById("out").textContent = "非用户操作，已忽略"; return; }
+        fetch("/api/trusted");
+      });`),
+    "GET /api/trusted": () => { note("trusted"); return { json: {} }; },
+
+    // V2: a menu that opens only on CSS :hover.
+    "GET /hover": () => page("门户", `<style>.menu{position:relative;display:inline-block;padding:6px;border:1px solid #ccc}
+      .menu .sub{display:none;position:absolute;top:100%;left:0;background:#fff;border:1px solid #999;padding:6px;white-space:nowrap}
+      .menu:hover .sub{display:block}</style>
+      <nav><div class="menu"><span>业务办理</span><div class="sub"><a href="/hover/grades">成绩查询</a></div></div></nav>`),
+    "GET /hover/grades": () => { note("grades"); return page("成绩", `<h1>成绩查询</h1>`); },
+
+    // V3: type, then pick from suggestions the page fetches as you type.
+    "GET /suggest": () => page("选择城市", `<label>城市 <input id="city" autocomplete="off"></label><ul id="list"></ul>
+      <input type="hidden" id="code"><button id="send" type="button">提交</button>`, `
+      const city = document.getElementById("city"), list = document.getElementById("list"), code = document.getElementById("code");
+      let timer;
+      city.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(async () => {
+        const found = await (await fetch("/api/cities?q=" + encodeURIComponent(city.value))).json();
+        list.innerHTML = found.map(c => '<li data-code="' + c.code + '" style="cursor:pointer">' + c.name + '</li>').join("");
+      }, 300); });
+      list.addEventListener("click", e => { const li = e.target.closest("li"); if (!li) return;
+        city.value = li.textContent; code.value = li.dataset.code; list.innerHTML = ""; });
+      document.getElementById("send").addEventListener("click", () => fetch("/api/city?code=" + code.value));`),
+    "GET /api/cities": (req, url) => ({ json: [{ name: "北京市", code: "110000" }, { name: "北京路（广州）", code: "440104" }, { name: "上海市", code: "310000" }]
+      .filter(c => c.name.includes(url.searchParams.get("q") || "")) }),
+    "GET /api/city": (req, url) => { note("city", { code: url.searchParams.get("code") }); return { json: {} }; },
+
+    // V4: a date picker whose calendar shows the current month (B: a month later).
+    "GET /datepick": () => page("预订", `<label>入住日期 <input id="date" readonly placeholder="选择日期"></label><div id="cal" hidden></div>
+      <button id="send" type="button">预订</button>`, `
+      const month = "${site.version === "B" ? "2027-01" : "2026-12"}";
+      const date = document.getElementById("date"), cal = document.getElementById("cal");
+      cal.innerHTML = "<b>" + month + "</b><br>" + Array.from({ length: 28 }, (_, i) => '<button type="button" class="day">' + (i + 1) + '</button>').join("");
+      date.addEventListener("click", () => { cal.hidden = false; });
+      cal.addEventListener("click", e => { const b = e.target.closest(".day"); if (!b) return;
+        date.value = month + "-" + String(b.textContent).padStart(2, "0"); cal.hidden = true; });
+      document.getElementById("send").addEventListener("click", () => fetch("/api/book?date=" + date.value));`),
+    "GET /api/book": (req, url) => { note("book", { date: url.searchParams.get("date") }); return { json: {} }; },
+
+    // V5: an invoice opened as a PDF in a new tab; the demonstration then confirms it.
+    "GET /invoices": () => page("发票", `<a id="view" href="/invoice.pdf" target="_blank">查看发票</a> <button id="ok" type="button">确认收票</button>`,
+      `document.getElementById("ok").addEventListener("click", () => fetch("/api/received"));`),
+    "GET /invoice.pdf": () => ({ pdf: PDF_BYTES, name: "invoice.pdf" }),
+    "GET /api/received": () => { note("received"); return { json: {} }; },
+
+    // V6: a QR-code sign-in page (no password field); signed in, it moves on by itself.
+    "GET /qr": (req) => /(?:^|;\s*)qr=1/.test(req.headers.cookie || "") ? { redirect: "/qr-home" } : page("统一身份认证 - 扫码登录", `
+      <h1>统一身份认证</h1><p>请使用企业微信扫描二维码登录</p><div style="width:120px;height:120px;background:#ddd">二维码</div>
+      <button id="scanned" type="button">我已扫码</button>`, `
+      document.getElementById("scanned").addEventListener("click", () => { document.cookie = "qr=1; path=/"; location.href = "/qr-home"; });`),
+    "GET /qr-home": (req) => !/(?:^|;\s*)qr=1/.test(req.headers.cookie || "") ? { redirect: "/qr" } : page("服务大厅", `
+      <h1>服务大厅</h1><button id="cert" type="button">开具在读证明</button>`, `
+      document.getElementById("cert").addEventListener("click", () => fetch("/api/cert"));`),
+    "GET /api/cert": () => { note("cert"); return { json: {} }; },
 
     // L13: a form whose next page is on another site the extension may not read
     // (localhost is a different host from 127.0.0.1), like a single sign-on page.

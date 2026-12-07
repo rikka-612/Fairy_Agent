@@ -413,6 +413,12 @@ impl Recording {
                 return;
             }
             WaitForLogin => WorkflowStep::new(WaitForLogin),
+            // The value a picker field ended up with: replay checks it.
+            WaitFor => {
+                if !step.locator.as_ref().is_some_and(Locator::valid) { return }
+                let Some(value) = step.value.take().filter(valid_literal) else { return };
+                WorkflowStep { locator: step.locator.take(), value: Some(value), ..WorkflowStep::new(WaitFor) }
+            }
             Checkpoint => WorkflowStep::checkpoint("执行示范中标记的操作".into()),
             Click | Fill | Select | Submit | Press => {
                 if !step.locator.as_ref().is_some_and(Locator::valid) { return }
@@ -1270,10 +1276,16 @@ fn upload_paths(value: Option<&Value>) -> Result<Vec<PathBuf>, String> {
     if raw.is_empty() { return Err("上传步骤缺少要上传的文件".into()) }
     let mut total = 0;
     raw.into_iter().map(|text| {
-        let path = match text.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
-                .ok_or("找不到用户主目录")?.join(rest),
-            None => PathBuf::from(text),
+        // As pasted: Windows Explorer's "Copy as path" adds quotes; a dragged file can
+        // arrive as a file:// URL; a home-relative path may use either slash.
+        let text = text.trim_matches(|c| c == '"' || c == '\'' || c == '“' || c == '”').trim();
+        let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).ok_or("找不到用户主目录");
+        let path = if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+            home()?.join(rest)
+        } else if let Some(file) = text.starts_with("file://").then(|| Url::parse(text).ok()?.to_file_path().ok()).flatten() {
+            file
+        } else {
+            PathBuf::from(text)
         };
         if !path.is_absolute() { return Err(format!("请给出要上传文件的完整路径：{text}")) }
         let meta = fs::metadata(&path).map_err(|_| format!("找不到要上传的文件：{text}"))?;
@@ -2973,6 +2985,30 @@ mod tests {
             other => panic!("unknown stage {other}"),
         };
         fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    /// Paths as people paste them: Windows Explorer's "Copy as path" adds quotes;
+    /// Windows uses backslashes, and names often have spaces and Chinese.
+    #[test]
+    fn upload_paths_accept_what_people_paste() {
+        let dir = std::env::temp_dir().join("fairy upload 测试");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("发票 2026-12.pdf");
+        fs::write(&file, b"%PDF-1.4").unwrap();
+        let plain = file.to_string_lossy().to_string();
+        let mut cases = vec![plain.clone(), format!("\"{plain}\""), format!("  {plain}  "),
+            Url::from_file_path(&file).unwrap().to_string()];
+        if cfg!(windows) {
+            cases.push(plain.replace('\\', "/"));
+            if let Ok(rest) = file.strip_prefix(std::env::var("USERPROFILE").unwrap_or_default()) {
+                cases.push(format!("~\\{}", rest.to_string_lossy()));
+            }
+        }
+        let failed: Vec<String> = cases.iter()
+            .filter(|case| upload_paths(Some(&json!(case))).map(|p| p.first().and_then(|p| fs::canonicalize(p).ok()) != fs::canonicalize(&file).ok()).unwrap_or(true))
+            .cloned().collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "not accepted: {failed:?}");
     }
 
     #[test]

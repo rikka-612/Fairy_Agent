@@ -194,9 +194,29 @@
 
   function emit(step) {
     if (!recording) return;
+    if (step.op !== "wait_for") checkPicker();
     if (count) count.textContent = ++recording.count;
     void send({ type: "record_event", recordingId: recording.id, step });
   }
+
+  // A field the user cannot type into (a date or region picker's read-only input)
+  // gets its value from clicks in a panel ("16" in a calendar). Record the value it
+  // ends up with, so replay can check it got the same (a calendar a month later
+  // would pick another date).
+  let picker;
+  function checkPicker() {
+    const watched = picker;
+    if (!watched || !recording) return;
+    const value = String(watched.el.value ?? "").trim();
+    if (!watched.el.isConnected || !value || value === watched.before) return;
+    picker = null;
+    if (count) count.textContent = ++recording.count;
+    void send({ type: "record_event", recordingId: recording.id,
+      step: { id: crypto.randomUUID(), op: "wait_for", locator: locator(watched.el), value: value.slice(0, 4000) } });
+  }
+  // Clicked, but not for typing: read-only, disabled for the keyboard, or inputmode=none.
+  const pickerField = el => el.matches?.("input,textarea") && !el.matches('input[type="file"]')
+    && (el.readOnly || el.getAttribute("inputmode") === "none");
 
   function flush() {
     if (!pending) return;
@@ -356,7 +376,11 @@
       markLogin();
       return;
     }
-    if (el.matches(fieldSelector) || el.matches("input[type=file]")) return;
+    if (el.matches(fieldSelector) && pickerField(el)) {
+      // Opening a picker is a click to replay; the value it ends up with is checked.
+      checkPicker();
+      picker = { el, before: String(el.value ?? "").trim() };
+    } else if (el.matches(fieldSelector) || el.matches("input[type=file]")) return;
     if (submits(el)) lastSubmitControl = { form: associatedForm(el), at: performance.now() };
     const anchor = el.closest("a[href]");
     const id = crypto.randomUUID();
@@ -517,6 +541,8 @@
 
   function stopRecording() {
     flush();
+    checkPicker();
+    picker = null;
     recording = null;
     host?.remove();
     host = null;
@@ -777,8 +803,14 @@
       return { error: "目标上的文字和示范时不同", code: "label_changed", label: ownLabel(el) || actionLabel(el) };
     }
     switch (step.op) {
-      case "wait_for":
-        return { ok: true };
+      case "wait_for": {
+        // A picker field must show what it showed in the demonstration (or what the
+        // run asked for); otherwise stop before anything is submitted with it.
+        if (step.value === undefined || step.value === null) return { ok: true };
+        const want = String(step.value).trim(), now = String(el.value ?? el.textContent ?? "").trim();
+        if (now === want) return { ok: true };
+        return { code: "not_ready", error: `「${ownLabel(el) || "字段"}」现在是「${now}」，不是要求的「${want}」，为避免提交错误的值已停止` };
+      }
       case "click": {
         const point = reach(el);
         if (!point) return { error: "目标元素被其他内容遮挡", code: "not_ready" };

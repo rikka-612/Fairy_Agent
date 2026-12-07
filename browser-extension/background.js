@@ -400,6 +400,8 @@ function moveRecording(rec, tabId, opened) {
   rec.documentUrl = undefined;
   rec.frames = new Set();
   rec.openedByAction = opened;
+  // The next page this tab shows is not a redirect of the previous tab's page.
+  rec.navigatedAt = undefined;
   if (previous.documentId) {
     chrome.tabs.sendMessage(previous.tabId, { type: "stop_record" }, { documentId: previous.documentId }).catch(() => {});
   }
