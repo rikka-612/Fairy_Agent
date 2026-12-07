@@ -110,6 +110,8 @@ pub struct Dsh {
     turns: Mutex<HashMap<String, Arc<TurnControl>>>,
     /// Sessions holding one of the `MAX_RUNNING` places (starting or running).
     slots: Mutex<Vec<String>>,
+    /// Fairy session id -> Codex CLI thread_id for follow-up `tell_task` resume.
+    codex_threads: Mutex<HashMap<String, String>>,
     next_id: AtomicU64,
     warming: AtomicBool,
 }
@@ -122,6 +124,7 @@ impl Dsh {
             idle: Mutex::default(),
             turns: Mutex::default(),
             slots: Mutex::default(),
+            codex_threads: Mutex::default(),
             next_id: AtomicU64::new(1),
             warming: AtomicBool::new(false),
         }
@@ -232,6 +235,326 @@ impl Dsh {
         }.await;
         self.turns.lock().unwrap().remove(session);
         result
+    }
+
+    /// Run one agent turn through the local Codex CLI (`codex exec --json`), with
+    /// automatic proxy detection, TLS CA cleanup, live step streaming, and session resume.
+    pub async fn run_codex_turn(
+        &self,
+        cfg: &Config,
+        session: &str,
+        workspace: &Path,
+        text: String,
+        images: &[crate::context::screen::Screenshot],
+        sink: &dyn TurnSink,
+    ) -> Result<TurnResult, String> {
+        let control = Arc::new(TurnControl::default());
+        {
+            let mut turns = self.turns.lock().unwrap();
+            if turns.contains_key(session) {
+                return Err("agent 还在做上一件事".into());
+            }
+            turns.insert(session.to_string(), control.clone());
+        }
+        let result = async {
+            if !sink.is_active() {
+                return Err("agent 已停止".into());
+            }
+            let _slot = self.take_slot(session, &control).await?;
+            self.codex_turn(cfg, session, workspace, text, images, sink, &control).await
+        }.await;
+        self.turns.lock().unwrap().remove(session);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn codex_turn(
+        &self,
+        cfg: &Config,
+        session: &str,
+        workspace: &Path,
+        text: String,
+        images: &[crate::context::screen::Screenshot],
+        sink: &dyn TurnSink,
+        control: &TurnControl,
+    ) -> Result<TurnResult, String> {
+        let bin = find_codex_bin().ok_or_else(|| "本机未找到 codex CLI，请先安装并登录 Codex CLI。".to_string())?;
+        let ws = if workspace.is_dir() { workspace } else { self.fallback_workspace.as_path() };
+        let _ = std::fs::create_dir_all(ws);
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        // Save any attached screenshots to temporary files for `codex exec -i`.
+        let mut temp_images: Vec<PathBuf> = Vec::new();
+        for (idx, img) in images.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "fairy-codex-{}-{}-{idx}.jpg",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+            ));
+            if std::fs::write(&path, img.jpeg.as_slice()).is_ok() {
+                temp_images.push(path);
+            }
+        }
+
+        let existing_thread = self.codex_threads.lock().unwrap().get(session).cloned();
+        let mut args: Vec<String> = Vec::new();
+        if let Some(tid) = existing_thread.as_deref() {
+            args.extend(["exec", "resume", tid, "--json", "--skip-git-repo-check"].into_iter().map(String::from));
+            for img_path in &temp_images {
+                args.push("-i".into());
+                args.push(img_path.to_string_lossy().into_owned());
+            }
+            args.push("-".into());
+        } else {
+            args.extend([
+                "exec", "--json", "--skip-git-repo-check",
+                "-s", "workspace-write",
+                "-C", &ws_str,
+            ].into_iter().map(String::from));
+            for img_path in &temp_images {
+                args.push("-i".into());
+                args.push(img_path.to_string_lossy().into_owned());
+            }
+            args.push("-".into());
+        }
+
+        let mut cmd = {
+            #[cfg(windows)]
+            {
+                let bin_str = bin.to_string_lossy().into_owned();
+                let lower = bin_str.to_ascii_lowercase();
+                if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                    let mut c = Command::new("cmd.exe");
+                    c.args(["/d", "/c", &bin_str]);
+                    c
+                } else {
+                    Command::new(&bin)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new(&bin)
+            }
+        };
+        cmd.args(&args)
+            .current_dir(ws)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Prevent custom CA bundle env vars from causing UnknownIssuer TLS errors on Codex WebSocket.
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("CURL_CA_BUNDLE")
+            .env_remove("REQUESTS_CA_BUNDLE")
+            .env_remove("AWS_CA_BUNDLE")
+            .env_remove("NODE_EXTRA_CA_CERTS");
+
+        if let Some(proxy) = resolve_codex_proxy(cfg) {
+            crate::log!("dsh/codex: using proxy {proxy}");
+            cmd.env("HTTP_PROXY", &proxy)
+                .env("HTTPS_PROXY", &proxy)
+                .env("http_proxy", &proxy)
+                .env("https_proxy", &proxy);
+        }
+        #[cfg(not(windows))]
+        {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let extra = format!("{home}/.local/bin:{home}/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:{cur_path}");
+            cmd.env("PATH", extra);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        let started = std::time::Instant::now();
+        crate::log!(
+            "dsh/codex: starting turn in {} (resume={})",
+            ws.display(),
+            existing_thread.is_some()
+        );
+        let mut child = cmd.spawn().map_err(|e| format!("启动 codex 失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.flush();
+        }
+        let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
+        let stderr = child.stderr.take();
+        let child_arc = Arc::new(Mutex::new(child));
+        {
+            let mut slot = control.child.lock().unwrap();
+            if let Err(e) = control.check() {
+                let _ = child_arc.lock().unwrap().kill();
+                for p in &temp_images { let _ = std::fs::remove_file(p); }
+                return Err(e);
+            }
+            *slot = Some(child_arc.clone());
+        }
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(err_stream) = stderr {
+            let buf = stderr_buf.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(err_stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let mut g = buf.lock().unwrap();
+                    if g.len() < 4000 {
+                        g.push_str(&line);
+                    }
+                    line.clear();
+                }
+            });
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut steps: Vec<Step> = Vec::new();
+        let mut answer = String::new();
+        let mut last_error: Option<String> = None;
+        let mut item_starts: HashMap<String, std::time::Instant> = HashMap::new();
+
+        loop {
+            let next = select(
+                Box::pin(rx.recv()),
+                Box::pin(control.stopped.notified()),
+            ).await;
+            let line = match next {
+                Either::Left((Some(l), _)) => l,
+                Either::Left((None, _)) => break,
+                Either::Right((_, _)) => {
+                    let _ = child_arc.lock().unwrap().kill();
+                    for p in &temp_images { let _ = std::fs::remove_file(p); }
+                    return Err("agent 已停止".into());
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+            match v["type"].as_str().unwrap_or_default() {
+                "thread.started" => {
+                    if let Some(tid) = v["thread_id"].as_str().filter(|s| !s.is_empty()) {
+                        self.codex_threads.lock().unwrap().insert(session.to_string(), tid.to_string());
+                    }
+                }
+                "item.started" => {
+                    let item = &v["item"];
+                    let id = item["id"].as_str().unwrap_or_default().to_string();
+                    let kind = item["type"].as_str().unwrap_or_default();
+                    if kind == "command_execution" {
+                        let cmd_text = item["command"].as_str().unwrap_or_default();
+                        let short = cmd_text.lines().next().unwrap_or(cmd_text).chars().take(72).collect::<String>();
+                        let step = Step {
+                            id: id.clone(),
+                            kind: "tool".into(),
+                            text: format!("运行 {short}"),
+                            ok: None,
+                            at_ms: started.elapsed().as_millis() as u64,
+                            dur_ms: None,
+                        };
+                        item_starts.insert(id, std::time::Instant::now());
+                        sink.event(StreamEvent::Step { step: step.clone() });
+                        steps.push(step);
+                    }
+                }
+                "item.completed" => {
+                    let item = &v["item"];
+                    let id = item["id"].as_str().unwrap_or_default().to_string();
+                    match item["type"].as_str().unwrap_or_default() {
+                        "command_execution" => {
+                            let ok = item["exit_code"].as_i64().unwrap_or(0) == 0;
+                            let dur_ms = item_starts.remove(&id).map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                            if let Some(s) = steps.iter_mut().find(|s| s.id == id) {
+                                s.ok = Some(ok);
+                                s.dur_ms = Some(dur_ms);
+                            }
+                            sink.event(StreamEvent::StepDone { id, ok, dur_ms });
+                        }
+                        "file_change" => {
+                            let files = item["changes"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| c["path"].as_str().map(|p| short_path(p, ws)))
+                                        .take(3)
+                                        .collect::<Vec<_>>()
+                                        .join("、")
+                                })
+                                .unwrap_or_default();
+                            if !files.is_empty() {
+                                let step = Step {
+                                    id: if id.is_empty() { format!("edit-{}", steps.len()) } else { id },
+                                    kind: "tool".into(),
+                                    text: format!("修改 {files}"),
+                                    ok: Some(true),
+                                    at_ms: started.elapsed().as_millis() as u64,
+                                    dur_ms: Some(0),
+                                };
+                                sink.event(StreamEvent::Step { step: step.clone() });
+                                steps.push(step);
+                            }
+                        }
+                        "agent_message" => {
+                            if let Some(msg) = item["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                if !answer.is_empty() {
+                                    answer.push_str("\n\n");
+                                    sink.event(StreamEvent::Delta { text: "\n\n".into() });
+                                }
+                                answer.push_str(msg);
+                                sink.event(StreamEvent::Delta { text: msg.to_string() });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "error" => {
+                    if let Some(m) = v["message"].as_str().filter(|s| !s.is_empty()) {
+                        last_error = Some(m.to_string());
+                    }
+                }
+                "turn.failed" => {
+                    if let Some(m) = v["error"]["message"].as_str().filter(|s| !s.is_empty()) {
+                        last_error = Some(m.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let status = child_arc.lock().unwrap().wait().ok();
+        control.child.lock().unwrap().take();
+        for p in &temp_images {
+            let _ = std::fs::remove_file(p);
+        }
+        control.check()?;
+
+        let success = status.is_some_and(|s| s.success());
+        if !success && answer.trim().is_empty() {
+            let err_tail = stderr_buf.lock().unwrap().trim().to_string();
+            let reason = last_error
+                .or_else(|| (!err_tail.is_empty()).then(|| err_tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
+                .unwrap_or_else(|| "Codex 执行失败".into());
+            return Err(format!("Codex 失败：{reason}"));
+        }
+
+        crate::log!(
+            "dsh/codex: turn done in {:?}, {} steps, answer {} chars",
+            started.elapsed(),
+            steps.len(),
+            answer.chars().count()
+        );
+        Ok(TurnResult { answer, steps, remembered: Vec::new() })
     }
 
     async fn take_slot(&self, session: &str, control: &TurnControl) -> Result<Slot<'_>, String> {
@@ -388,7 +711,7 @@ impl Dsh {
                             kind: "note".into(),
                             text: text.trim().to_string(),
                             ok: None,
-                            at_ms: ms(started),
+                            at_ms: started.elapsed().as_millis() as u64,
                             dur_ms: None,
                         };
                         sink.event(StreamEvent::Step { step: step.clone() });
@@ -676,6 +999,156 @@ fn short_path(text: &str, workspace: &Path) -> String {
     }
     let tail: PathBuf = parts[parts.len() - 3..].iter().collect();
     format!("…/{}", tail.to_string_lossy())
+}
+
+/// Locate the local `codex` CLI binary across PATH and common install directories.
+pub fn find_codex_bin() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["codex.cmd", "codex.exe", "codex"]
+    } else {
+        &["codex"]
+    };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("pnpm"));
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let h = PathBuf::from(home);
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+        }
+        for dir in dirs {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            dirs.insert(0, h.join(".local").join("bin"));
+            dirs.insert(1, h.join(".npm-global").join("bin"));
+        }
+        for dir in dirs {
+            let p = dir.join("codex");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chosen = if trimmed.contains('=') {
+        trimmed
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("https=").or_else(|| part.trim().strip_prefix("http=")))
+            .unwrap_or(trimmed)
+            .trim()
+    } else {
+        trimmed
+    };
+    if chosen.is_empty() {
+        return None;
+    }
+    if chosen.contains("://") {
+        Some(chosen.to_string())
+    } else {
+        Some(format!("http://{chosen}"))
+    }
+}
+
+/// Resolve the proxy URL for Codex CLI: explicit config -> env vars -> OS system proxy.
+pub fn resolve_codex_proxy(cfg: &Config) -> Option<String> {
+    if let Some(p) = normalize_proxy_url(&cfg.codex_proxy) {
+        return Some(p);
+    }
+    for var in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(p) = normalize_proxy_url(&val) {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])
+            .creation_flags(0x08000000)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let enabled = text.lines().any(|l| l.contains("ProxyEnable") && (l.contains("0x1") || l.trim_end().ends_with(" 1")));
+            if enabled {
+                if let Some(server) = text.lines().find_map(|l| {
+                    if !l.contains("ProxyServer") {
+                        return None;
+                    }
+                    l.split("REG_SZ").nth(1).map(str::trim)
+                }) {
+                    if let Some(p) = normalize_proxy_url(server) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/sbin/scutil").arg("--proxy").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let get = |key: &str| -> Option<String> {
+                text.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    (k.trim() == key).then(|| v.trim().to_string())
+                })
+            };
+            if get("HTTPSEnable").as_deref() == Some("1") {
+                if let (Some(host), Some(port)) = (get("HTTPSProxy"), get("HTTPSPort")) {
+                    if !host.is_empty() && !port.is_empty() {
+                        return Some(format!("http://{host}:{port}"));
+                    }
+                }
+            }
+            if get("HTTPEnable").as_deref() == Some("1") {
+                if let (Some(host), Some(port)) = (get("HTTPProxy"), get("HTTPPort")) {
+                    if !host.is_empty() && !port.is_empty() {
+                        return Some(format!("http://{host}:{port}"));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

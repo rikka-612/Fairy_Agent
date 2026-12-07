@@ -55,6 +55,12 @@ pub struct Config {
     pub dsh_runtime: String,
     /// Model the agent runs on.
     pub agent_model: String,
+    /// Agent execution backend: "dsh" (built-in runtime) or "codex" (local Codex CLI).
+    pub agent_backend: String,
+    /// Optional explicit proxy URL for Codex CLI (e.g. "http://127.0.0.1:7897").
+    /// Empty means auto-detect from env / system proxy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub codex_proxy: String,
     /// When the agent wants to leave its workspace sandbox: "ask" the user (the eye
     /// asks, the task waits), or "auto" allow it.
     pub approvals: String,
@@ -110,6 +116,8 @@ impl Default for Config {
             resume_minutes: 5,
             dsh_runtime: String::new(),
             agent_model: "deepseek-flash".into(),
+            agent_backend: "dsh".into(),
+            codex_proxy: String::new(),
             approvals: "smart".into(),
             approvals_v: 2,
             presence: "when_busy".into(),

@@ -76,6 +76,9 @@ pub struct Task {
     #[serde(default)]
     pub memory: Vec<MemoryOp>,
     pub model: String,
+    /// Agent execution backend ("dsh" or "codex"); empty falls back to config.agent_backend.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend: String,
     /// "user" (started from a short conversation) or "fairy" (dispatched by Fairy,
     /// who reports on it in the main conversation).
     #[serde(default = "user_origin")]
@@ -247,6 +250,7 @@ impl Tasks {
             approval: None,
             memory: Vec::new(),
             model: model.to_string(),
+            backend: String::new(),
             origin: user_origin(),
             title: String::new(),
             queued: Vec::new(),

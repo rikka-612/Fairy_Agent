@@ -1646,15 +1646,26 @@ async fn run_task(
         cfg
     });
     let cfg = attachment_cfg.as_ref().unwrap_or(&st.cfg);
+    let task_backend = st.tasks.get(&task_id).map(|t| t.backend).unwrap_or_default();
+    let use_codex = if !task_backend.is_empty() {
+        task_backend == "codex"
+    } else {
+        cfg.agent_backend == "codex"
+    };
     // Dev builds under the mail evaluation: a fake agent that only records what it was
     // asked (evaldrive.rs), so scripted tests never act on the machine.
     #[cfg(debug_assertions)]
     let result = match evaldrive::fake_task(&text).await {
         Some(r) => r,
+        None if use_codex => st.dsh.run_codex_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await,
         None => st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await,
     };
     #[cfg(not(debug_assertions))]
-    let result = st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await;
+    let result = if use_codex {
+        st.dsh.run_codex_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await
+    } else {
+        st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await
+    };
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -2367,6 +2378,7 @@ pub fn run() {
             set_card_size,
             finish_hide,
             onboard::setup_api_key,
+            onboard::welcome_env,
             onboard::probe_welcome_key,
             onboard::save_welcome_config,
             onboard::setup_search_key,

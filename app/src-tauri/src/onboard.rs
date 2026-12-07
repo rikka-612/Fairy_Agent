@@ -220,6 +220,22 @@ pub struct WelcomeSlotConfig {
     pub effort: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomeEnv {
+    pub codex_available: bool,
+    pub codex_proxy: Option<String>,
+}
+
+#[tauri::command]
+pub fn welcome_env() -> WelcomeEnv {
+    let cfg = Config::default();
+    WelcomeEnv {
+        codex_available: crate::dsh::find_codex_bin().is_some(),
+        codex_proxy: crate::dsh::resolve_codex_proxy(&cfg),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WelcomeConfigInput {
@@ -227,6 +243,7 @@ pub struct WelcomeConfigInput {
     pub agent: Option<WelcomeSlotConfig>,
     pub fast: Option<WelcomeSlotConfig>,
     pub search_key: Option<String>,
+    pub agent_backend: Option<String>,
 }
 
 enum Probe {
@@ -767,6 +784,10 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
     let mut deepseek_key_from_slots: Option<String> =
         (deep_acc.provider == "deepseek-official").then(|| deep_acc.api_key.clone());
 
+    if let Some(backend) = input.agent_backend.as_deref().filter(|b| matches!(*b, "dsh" | "codex")) {
+        cfg.agent_backend = backend.to_string();
+    }
+
     if let Some(agent) = input.agent.as_ref().filter(|s| !clean_key(&s.api_key).is_empty()) {
         let acc = register_slot(agent);
         cfg.agent_provider = acc.provider.clone();
@@ -876,6 +897,8 @@ pub fn tools() -> Vec<Value> {
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
                 "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
                 "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
+                "agent_backend": {"type": "string", "enum": ["dsh", "codex"], "description": "后台干活助手的默认引擎：dsh（内置默认）或 codex（本机 Codex CLI，自动走代理）"},
+                "codex_proxy": {"type": "string", "description": "Codex CLI 使用的代理地址（如 http://127.0.0.1:7897）；空字符串表示自动读取系统代理"},
                 "fast_provider": {"type": "string", "description": "轻量槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
                 "deep_provider": {"type": "string", "description": "主对话与深度槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
                 "agent_provider": {"type": "string", "description": "后台干活助手的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
@@ -930,6 +953,9 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "model": c.model,
                 "deep_model": c.deep_model,
                 "agent_model": c.agent_model,
+                "agent_backend": c.agent_backend,
+                "codex_proxy": c.codex_proxy,
+                "codex_cli": if crate::dsh::find_codex_bin().is_some() { "已就绪" } else { "未找到" },
                 "fast_provider": c.fast_provider,
                 "deep_provider": c.deep_provider,
                 "agent_provider": c.agent_provider,
@@ -1049,6 +1075,21 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
                 changed.push(format!("{label}改用{target}"));
                 *current = id;
             }
+        }
+    }
+    if let Some(v) = s("agent_backend") {
+        if !matches!(v.as_str(), "dsh" | "codex") {
+            return Err("agent_backend 只能是 dsh 或 codex".into());
+        }
+        if v != c.agent_backend {
+            c.agent_backend = v.clone();
+            changed.push(format!("后台助手引擎改为 {v}"));
+        }
+    }
+    if let Some(v) = s("codex_proxy") {
+        if v != c.codex_proxy {
+            c.codex_proxy = v.clone();
+            changed.push(if v.is_empty() { "Codex 代理改为自动检测".into() } else { format!("Codex 代理改为 {v}") });
         }
     }
     if let Some(v) = b("use_proxy").filter(|v| *v != c.use_proxy) {

@@ -2044,6 +2044,36 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   color: var(--fg-3);
 }
+.welcome-codex-active {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.welcome-codex-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.welcome-codex-toggle {
+  flex: none;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--accent);
+  font: 600 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.welcome-codex-toggle:hover:not(:disabled) { background: var(--fill-2); }
+.welcome-codex-toggle:active:not(:disabled) { transform: scale(0.96); }
 .welcome-select-wrap {
   position: relative;
   flex: none;

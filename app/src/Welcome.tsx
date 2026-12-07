@@ -39,6 +39,7 @@ type SlotState = {
 
 const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
 const SEARCH_HINT = "For searching the web, I'd love DeepSeek.";
+const CODEX_HINT = "Using your local Codex CLI for heavy lifting — proxy will be handled automatically.";
 
 const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   {
@@ -200,6 +201,8 @@ export default function Welcome() {
   });
   const [searchKey, setSearchKey] = useState("");
   const [searchStatus, setSearchStatus] = useState<"idle" | "checking" | "ok" | "bad">("idle");
+  const [codexAvailable, setCodexAvailable] = useState(false);
+  const [useCodex, setUseCodex] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -263,6 +266,13 @@ export default function Welcome() {
     };
   }, [startTypewriter]);
 
+  // Check if local Codex CLI is available on this machine.
+  useEffect(() => {
+    invoke<{ codexAvailable: boolean }>("welcome_env")
+      .then((env) => setCodexAvailable(!!env.codexAvailable))
+      .catch(() => {});
+  }, []);
+
   // Close open dropdown on outside click or Escape.
   useEffect(() => {
     if (!openMenu) return;
@@ -278,8 +288,9 @@ export default function Welcome() {
     };
   }, [openMenu]);
 
-  const allThreeDone = slots.deep.status === "ok" && slots.agent.status === "ok" && slots.fast.status === "ok";
-  const hasDeepSeek = slots.deep.hasSearch || slots.agent.hasSearch || slots.fast.hasSearch;
+  const agentReady = useCodex || slots.agent.status === "ok";
+  const allThreeDone = slots.deep.status === "ok" && agentReady && slots.fast.status === "ok";
+  const hasDeepSeek = slots.deep.hasSearch || (!useCodex && slots.agent.hasSearch) || slots.fast.hasSearch;
   const needSearch = allThreeDone && !hasDeepSeek;
 
   useEffect(() => {
@@ -389,7 +400,7 @@ export default function Welcome() {
             model: slots.deep.model,
             effort: slots.deep.effort,
           },
-          agent: {
+          agent: useCodex ? null : {
             apiKey: slots.agent.key,
             provider: slots.agent.provider,
             baseUrl: slots.agent.baseUrl,
@@ -397,6 +408,7 @@ export default function Welcome() {
             model: slots.agent.model,
             effort: slots.agent.effort,
           },
+          agentBackend: useCodex ? "codex" : "dsh",
           fast: {
             apiKey: slots.fast.key,
             provider: slots.fast.provider,
@@ -449,9 +461,10 @@ export default function Welcome() {
           {SLOTS.map((meta, idx) => {
             if (idx >= visibleRows) return null;
             const s = slots[meta.id];
-            const ok = s.status === "ok";
-            const checking = s.status === "checking";
-            const bad = s.status === "bad";
+            const isAgentCodex = meta.id === "agent" && useCodex;
+            const ok = isAgentCodex || s.status === "ok";
+            const checking = !isAgentCodex && s.status === "checking";
+            const bad = !isAgentCodex && s.status === "bad";
             const modelMenuKey = `${meta.id}:model`;
             const effortMenuKey = `${meta.id}:effort`;
             const rowOpen = openMenu === modelMenuKey || openMenu === effortMenuKey;
@@ -461,54 +474,94 @@ export default function Welcome() {
                   className={`welcome-pill${bad ? " bad" : ""}${ok ? " ok" : ""}`}
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void probeSlot(meta.id);
+                    if (!isAgentCodex) void probeSlot(meta.id);
                   }}
                 >
-                  <input
-                    ref={(el) => { inputRefs.current[meta.id] = el; }}
-                    type="password"
-                    placeholder={meta.placeholder}
-                    value={s.key}
-                    disabled={checking || saving}
-                    onFocus={() => switchHint(meta.hint)}
-                    onClick={() => switchHint(meta.hint)}
-                    onChange={(e) => {
-                      const nextKey = e.target.value;
-                      if (error) setError(null);
-                      setSlots((prev) => ({
-                        ...prev,
-                        [meta.id]: {
-                          ...prev[meta.id],
-                          key: nextKey,
-                          status: nextKey.trim() === prev[meta.id].probedKey && prev[meta.id].probedKey ? "ok" : "idle",
-                        },
-                      }));
-                    }}
-                    onBlur={(e) => {
-                      const trimmed = e.target.value.trim();
-                      if (trimmed.length >= 12 && trimmed !== s.probedKey) {
-                        void probeSlot(meta.id, trimmed);
-                      }
-                    }}
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <button
-                    type="submit"
-                    className={`welcome-enter${ok ? " done" : s.key.trim() ? " ready" : ""}`}
-                    disabled={checking || saving || !s.key.trim()}
-                    aria-label={`Verify ${meta.placeholder}`}
-                  >
-                    {checking ? <span className="welcome-spinner" /> : ok ? <CheckIcon /> : <EnterIcon />}
-                  </button>
+                  {isAgentCodex ? (
+                    <div
+                      className="welcome-codex-active"
+                      onClick={() => switchHint(CODEX_HINT)}
+                    >
+                      <span className="welcome-codex-label">Using local Codex CLI</span>
+                      <button
+                        type="button"
+                        className="welcome-codex-toggle"
+                        disabled={saving}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setUseCodex(false);
+                          switchHint(meta.hint);
+                          window.setTimeout(() => inputRefs.current.agent?.focus(), 40);
+                        }}
+                      >
+                        API key
+                      </button>
+                      <span className="welcome-enter done"><CheckIcon /></span>
+                    </div>
+                  ) : (
+                    <>
+                      <input
+                        ref={(el) => { inputRefs.current[meta.id] = el; }}
+                        type="password"
+                        placeholder={meta.placeholder}
+                        value={s.key}
+                        disabled={checking || saving}
+                        onFocus={() => switchHint(meta.hint)}
+                        onClick={() => switchHint(meta.hint)}
+                        onChange={(e) => {
+                          const nextKey = e.target.value;
+                          if (error) setError(null);
+                          setSlots((prev) => ({
+                            ...prev,
+                            [meta.id]: {
+                              ...prev[meta.id],
+                              key: nextKey,
+                              status: nextKey.trim() === prev[meta.id].probedKey && prev[meta.id].probedKey ? "ok" : "idle",
+                            },
+                          }));
+                        }}
+                        onBlur={(e) => {
+                          const trimmed = e.target.value.trim();
+                          if (trimmed.length >= 12 && trimmed !== s.probedKey) {
+                            void probeSlot(meta.id, trimmed);
+                          }
+                        }}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      {meta.id === "agent" && codexAvailable && !s.key.trim() && (
+                        <button
+                          type="button"
+                          className="welcome-codex-toggle"
+                          disabled={saving}
+                          onClick={() => {
+                            setUseCodex(true);
+                            setOpenMenu(null);
+                            if (error) setError(null);
+                            switchHint(CODEX_HINT);
+                          }}
+                        >
+                          Use Codex
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        className={`welcome-enter${ok ? " done" : s.key.trim() ? " ready" : ""}`}
+                        disabled={checking || saving || !s.key.trim()}
+                        aria-label={`Verify ${meta.placeholder}`}
+                      >
+                        {checking ? <span className="welcome-spinner" /> : ok ? <CheckIcon /> : <EnterIcon />}
+                      </button>
+                    </>
+                  )}
                 </form>
 
                 <WelcomeSelect
                   className="welcome-select-model"
-                  value={s.model}
-                  options={s.models}
+                  value={isAgentCodex ? "Codex CLI" : s.model}
+                  options={isAgentCodex ? ["Codex CLI"] : s.models}
                   placeholder="Model"
-                  disabled={!ok || saving}
+                  disabled={isAgentCodex || !ok || saving}
                   open={openMenu === modelMenuKey}
                   onToggle={() => setOpenMenu((cur) => (cur === modelMenuKey ? null : modelMenuKey))}
                   onSelect={(model) => {
@@ -519,10 +572,10 @@ export default function Welcome() {
 
                 <WelcomeSelect
                   className="welcome-select-effort"
-                  value={s.effort}
-                  options={s.efforts}
+                  value={isAgentCodex ? "Auto" : s.effort}
+                  options={isAgentCodex ? ["Auto"] : s.efforts}
                   placeholder="Effort"
-                  disabled={!ok || saving}
+                  disabled={isAgentCodex || !ok || saving}
                   open={openMenu === effortMenuKey}
                   onToggle={() => setOpenMenu((cur) => (cur === effortMenuKey ? null : effortMenuKey))}
                   formatLabel={(v) => EFFORT_LABELS[v] ?? v}

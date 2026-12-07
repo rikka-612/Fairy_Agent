@@ -52,6 +52,7 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\n\
 用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
 用户可以用 api_key_setup(slot=...) 给不同模型槽位绑定不同供应商的官方 Key，再用 update_settings 切换到已配置的供应商。\n\
+后台任务支持内置助手（dsh）和本机 Codex CLI（codex）：如果用户说用 codex 来做某事，就在 start_task 里传 backend=\"codex\"；想切换默认后台引擎或配置 Codex 代理，用 update_settings 改 agent_backend / codex_proxy。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
 建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
@@ -1174,7 +1175,7 @@ async fn execute_attachment_approval(app: &AppHandle, mut approval: ActionApprov
                 ),
                 filename, args["prompt"].as_str().unwrap_or_default()
             );
-            let result = start_task_in(app, args["title"].as_str().unwrap_or_default(), &prompt, workspace.clone(), Some(mail_source));
+            let result = start_task_in(app, args["title"].as_str().unwrap_or_default(), &prompt, workspace.clone(), Some(mail_source), None);
             if result.is_err() {
                 crate::mail::remove_task_attachment(&workspace, Some(filename.as_ref()));
             }
@@ -1264,7 +1265,8 @@ fn tools_for(
             "parameters": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "给用户看的简短标题，不超过 15 字，如“整理下载目录”"},
                 "prompt": {"type": "string", "description": "给助手的完整任务说明：目标、要求、约束、需要的上下文（它看不到这段对话）"},
-                "workspace": {"type": "string", "description": "在哪个文件夹里做（绝对路径，可选；不知道就不填）"}
+                "workspace": {"type": "string", "description": "在哪个文件夹里做（绝对路径，可选；不知道就不填）"},
+                "backend": {"type": "string", "enum": ["dsh", "codex"], "description": "可选：指定后台引擎。dsh=内置默认助手，codex=本机 Codex CLI（适合复杂代码/工程任务，自动走代理）。不填则按默认设置"}
             }, "required": ["title", "prompt"]}
         }}),
         json!({"type": "function", "function": {
@@ -2273,11 +2275,11 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
     match c.name.as_str() {
         "start_task" => {
             let (Some(title), Some(prompt)) = (s("title"), s("prompt")) else { return "缺少 title 或 prompt。".into() };
-            match start_task(app, &title, &prompt, s("workspace")) {
+            match start_task_with_backend(app, &title, &prompt, s("workspace"), s("backend")) {
                 Ok(t) if st.dsh.running_count() >= crate::dsh::MAX_RUNNING => {
-                    format!("已派出（任务 {}）。现在已经有 {} 个任务在跑，它先排队，空出位置自动开始，不用再派；进展会通知你。", t.id, crate::dsh::MAX_RUNNING)
+                    format!("已派出（任务 {}，引擎 {}）。现在已经有 {} 个任务在跑，它先排队，空出位置自动开始，不用再派；进展会通知你。", t.id, t.backend, crate::dsh::MAX_RUNNING)
                 }
-                Ok(t) => format!("已派出（任务 {}）。它在后台做，进展会通知你。", t.id),
+                Ok(t) => format!("已派出（任务 {}，引擎 {}）。它在后台做，进展会通知你。", t.id, t.backend),
                 Err(e) => format!("派不出去：{e}"),
             }
         }
@@ -2374,17 +2376,41 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
 /// Fairy dispatches a task: a short conversation of its own with an agent session,
 /// prompted with what Fairy wrote.
 pub fn start_task(app: &AppHandle, title: &str, prompt: &str, workspace: Option<String>) -> Result<Task, String> {
+    start_task_with_backend(app, title, prompt, workspace, None)
+}
+
+pub fn start_task_with_backend(
+    app: &AppHandle,
+    title: &str,
+    prompt: &str,
+    workspace: Option<String>,
+    backend: Option<String>,
+) -> Result<Task, String> {
     let st = app.state::<App>();
     let workspace = workspace
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
         .unwrap_or_else(|| st.dsh.fallback_workspace().to_path_buf());
-    start_task_in(app, title, prompt, workspace, None)
+    start_task_in(app, title, prompt, workspace, None, backend)
 }
 
-fn start_task_in(app: &AppHandle, title: &str, prompt: &str, workspace: PathBuf, mail_source: Option<tasks::MailSource>) -> Result<Task, String> {
+fn start_task_in(
+    app: &AppHandle,
+    title: &str,
+    prompt: &str,
+    workspace: PathBuf,
+    mail_source: Option<tasks::MailSource>,
+    backend: Option<String>,
+) -> Result<Task, String> {
     let st = app.state::<App>();
-    if st.cfg.dsh_runtime.trim().is_empty() {
+    let backend = backend
+        .filter(|b| b == "dsh" || b == "codex")
+        .unwrap_or_else(|| if st.cfg.agent_backend == "codex" { "codex".into() } else { "dsh".into() });
+    if backend == "codex" {
+        if crate::dsh::find_codex_bin().is_none() {
+            return Err("本机未找到 codex CLI，请先安装并登录 Codex CLI。".into());
+        }
+    } else if st.cfg.dsh_runtime.trim().is_empty() {
         return Err("没有配置 agent 运行时（config.json 的 dsh_runtime）。".into());
     }
     let mut conv = Conversation::new("Fairy");
@@ -2401,20 +2427,22 @@ fn start_task_in(app: &AppHandle, title: &str, prompt: &str, workspace: PathBuf,
         session::save_history(&st.db, g.current.as_ref(), &g.history);
     }
     st.timeline.start_topic(&conv, title);
-    Ok(spawn_turn(app, &conv.id, session, title, prompt, text))
+    Ok(spawn_turn(app, &conv.id, session, title, prompt, text, &backend))
 }
 
 /// Run a turn of a Fairy task's short conversation in the background.
-fn spawn_turn(app: &AppHandle, conv_id: &str, session: AgentSession, title: &str, question: &str, text: String) -> Task {
+fn spawn_turn(app: &AppHandle, conv_id: &str, session: AgentSession, title: &str, question: &str, text: String, backend: &str) -> Task {
     let st = app.state::<App>();
     let workspace = session.workspace.to_string_lossy().into_owned();
-    let t = st.tasks.create(conv_id, question, &workspace, &st.cfg.agent_model);
+    let model = if backend == "codex" { "codex" } else { &st.cfg.agent_model };
+    let t = st.tasks.create(conv_id, question, &workspace, model);
     let t = st
         .tasks
         .update(&t.id, |t| {
             t.session = session.id.clone();
             t.origin = "fairy".into();
             t.title = title.to_string();
+            t.backend = backend.to_string();
             t.mail_source = session.mail_source.clone();
         })
         .unwrap_or(t);
@@ -2435,7 +2463,7 @@ fn tell_task(app: &AppHandle, id: &str, message: &str) -> String {
     }
     let session = st.inner.lock().unwrap().history.iter().find(|c| c.id == t.conv_id).and_then(|c| c.agent.clone());
     let Some(session) = session else { return "那段对话已经不在了，需要的话重新派一个任务。".into() };
-    let next = spawn_turn(app, &t.conv_id, session, &t.title, message, message.to_string());
+    let next = spawn_turn(app, &t.conv_id, session, &t.title, message, message.to_string(), &t.backend);
     format!("已转达，它接着做了（任务 {}）。", next.id)
 }
 
@@ -2458,7 +2486,7 @@ pub fn task_ended(app: &AppHandle, t: &Task) {
             g.history.iter().chain(g.current.iter()).find(|c| c.id == t.conv_id).and_then(|c| c.agent.clone())
         };
         if let Some(session) = session {
-            spawn_turn(app, &t.conv_id, session, &t.title, &message, message.clone());
+            spawn_turn(app, &t.conv_id, session, &t.title, &message, message.clone(), &t.backend);
             return;
         }
     }
