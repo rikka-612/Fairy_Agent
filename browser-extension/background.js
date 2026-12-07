@@ -240,11 +240,44 @@ async function attachRecorder(rec) {
   rec.documentUrl = tab.url;
   if (documentId !== rec.documentId) {
     rec.documentId = documentId;
+    rec.frames = new Set();
     await chrome.tabs.sendMessage(rec.tabId, { type: "start_record", recordingId: rec.id, count: rec.count }, { documentId });
   }
+  await attachFrames(rec);
   // A reload to the same address may not have replaced the old document yet.
   retryAttach(rec, tab);
 }
+
+// The address that names an iframe in a workflow step: no query or fragment, which
+// often carry per-session tokens.
+const frameKey = url => { const u = webUrl(url); return u ? u.origin + u.pathname : ""; };
+
+// Cross-origin iframes (embedded forms, editors, sign-in or payment widgets) are out
+// of the page recorder's reach: give each its own recorder. Same-origin frames are
+// already covered by the page's recorder.
+async function attachFrames(rec) {
+  const top = webUrl(rec.documentUrl)?.origin;
+  const frames = await chrome.webNavigation.getAllFrames({ tabId: rec.tabId }).catch(() => null) || [];
+  for (const frame of frames) {
+    const url = webUrl(frame.url);
+    if (rec !== recording || frame.frameId === 0 || !frame.documentId || rec.frames.has(frame.documentId)) continue;
+    if (!url || url.origin === top || !await hasAccess(url)) continue;
+    try {
+      const target = { tabId: rec.tabId, documentIds: [frame.documentId] };
+      await chrome.scripting.executeScript({ target, func: installDialogShim, world: "MAIN", injectImmediately: true }).catch(() => {});
+      await chrome.scripting.executeScript({ target, files: ["content.js"], injectImmediately: true });
+      await chrome.tabs.sendMessage(rec.tabId, { type: "start_record", recordingId: rec.id, count: rec.count, frame: true },
+        { documentId: frame.documentId });
+      rec.frames.add(frame.documentId);
+    } catch {}
+  }
+}
+
+// An iframe that loads later (a dialog with an embedded form).
+chrome.webNavigation.onCompleted.addListener(({ tabId, frameId }) => {
+  const rec = recording;
+  if (rec && !rec.armed && !rec.stopping && rec.tabId === tabId && frameId !== 0 && rec.documentId) void attachFrames(rec);
+});
 
 function queueRecorder(rec) {
   rec.queue = rec.queue.then(() => attachRecorder(rec)).catch(() => {});
@@ -270,7 +303,7 @@ async function startRecording(id, selectedTabId) {
     await chrome.action.setBadgeText({ text: "!" });
     return { armed: true };
   }
-  const rec = { id, tabId: tab.id, count: 0, queue: Promise.resolve() };
+  const rec = { id, tabId: tab.id, count: 0, queue: Promise.resolve(), openers: [], frames: new Set() };
   recording = rec;
   await chrome.action.setBadgeText({ text: "REC" });
   send({ type: "record_started", recordingId: id });
@@ -316,6 +349,9 @@ async function stopRecording(save) {
       pause(1000),
     ]);
   }
+  for (const documentId of rec.frames || []) {
+    chrome.tabs.sendMessage(rec.tabId, { type: "stop_record" }, { documentId }).catch(() => {});
+  }
   if (recording === rec) recording = undefined;
   await chrome.action.setBadgeText({ text: "" });
   if (save) send({ type: rec.armed ? "record_aborted" : "record_finished", recordingId: rec.id });
@@ -333,23 +369,54 @@ chrome.tabs.onUpdated.addListener((id, change) => {
 // A link or button in the recorded tab opened a new tab (target=_blank, window.open):
 // the demonstration goes on there, so the recording follows it. Replay opens such
 // links in its own tab, so the recorded steps stay in one tab.
+// A tab opened in the background (Ctrl/middle-click) is followed only once the user
+// switches to it: the demonstration goes on where the user is.
 chrome.tabs.onCreated.addListener(tab => {
   const rec = recording;
   if (!rec || rec.armed || rec.stopping || tab.openerTabId !== rec.tabId) return;
   if (!rec.lastAction || Date.now() - rec.lastAction.at > 5000) return;
+  if (tab.active) moveRecording(rec, tab.id, true);
+  else rec.candidate = { tabId: tab.id, at: Date.now() };
+});
+
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const rec = recording;
+  if (!rec || rec.armed || rec.stopping || rec.tabId === tabId) return;
+  if (rec.candidate?.tabId === tabId && Date.now() - rec.candidate.at < 10000) {
+    rec.candidate = undefined;
+    moveRecording(rec, tabId, true);
+  } else if (rec.openers.includes(tabId)) {
+    // Back to the tab the demonstration came from (the other one may stay open).
+    rec.openers = rec.openers.slice(0, rec.openers.indexOf(tabId));
+    moveRecording(rec, tabId, false);
+  }
+});
+
+function moveRecording(rec, tabId, opened) {
   const previous = { tabId: rec.tabId, documentId: rec.documentId };
-  rec.tabId = tab.id;
+  if (opened) rec.openers.push(rec.tabId);
+  rec.tabId = tabId;
   rec.documentId = undefined;
   rec.documentUrl = undefined;
-  rec.openedByAction = true;
+  rec.frames = new Set();
+  rec.openedByAction = opened;
   if (previous.documentId) {
     chrome.tabs.sendMessage(previous.tabId, { type: "stop_record" }, { documentId: previous.documentId }).catch(() => {});
   }
   void queueRecorder(rec);
-});
+}
 
-chrome.tabs.onRemoved.addListener(id => {
-  if (recording?.tabId === id) void stopRecording(true);
+chrome.tabs.onRemoved.addListener(async id => {
+  const rec = recording;
+  if (rec?.tabId === id && !rec.stopping) {
+    // A followed tab closed (a sign-in popup, a page that only made a download, or
+    // the user): go on in the tab it came from, if that is still open.
+    while (rec.openers.length) {
+      const opener = rec.openers.pop();
+      if (await chrome.tabs.get(opener).catch(() => null)) return moveRecording(rec, opener, false);
+    }
+    void stopRecording(true);
+  }
   for (const run of runs.values()) {
     if (run.tabId === id) {
       run.closed = true;
@@ -384,6 +451,8 @@ async function page(run, tab, message) {
   if (!allowed(tab.url, run.domains) || tab.pendingUrl && tab.pendingUrl !== tab.url) {
     return { code: "page_changed", error: "目标网页正在切换" };
   }
+  const frameUrl = (message.step?.locator || message.locator)?.frameUrl;
+  if (frameUrl) return framePage(run, tab, message, frameUrl);
   if (!await hasAccess(webUrl(tab.url))) {
     throw new Error("扩展没有此网站的权限。请在该网站通过扩展弹窗授权后重试");
   }
@@ -404,6 +473,32 @@ async function page(run, tab, message) {
     const action = message.type === "run_step" && ["click", "fill", "select", "submit", "press", "upload"].includes(message.step.op);
     if (action) return { error: "网页在操作期间切换，无法确认操作结果" };
     return { code: "page_changed", error: "目标网页正在切换" };
+  }
+}
+
+// A step demonstrated inside a cross-origin iframe: find that frame on the page (by
+// its address) and act inside it.
+async function framePage(run, tab, message, frameUrl) {
+  try {
+    run.documentId = await inject(run.tabId, tab.url, run.documentId);
+    run.documentUrl = tab.url;
+  } catch {
+    run.documentId = undefined;
+    return { code: "page_changed", error: "目标网页正在切换或禁止扩展访问" };
+  }
+  const frames = await chrome.webNavigation.getAllFrames({ tabId: run.tabId }).catch(() => null) || [];
+  const frame = frames.find(f => f.frameId !== 0 && f.documentId && frameKey(f.url) === frameUrl);
+  if (!frame) return { code: "not_ready", error: "页面里还没有示范时操作过的内嵌框" };
+  if (!await hasAccess(webUrl(frame.url))) throw new Error("扩展没有内嵌框所在网站的权限，请在扩展弹窗里授权所有网站");
+  const target = { tabId: run.tabId, documentIds: [frame.documentId] };
+  try {
+    await chrome.scripting.executeScript({ target, func: installDialogShim, world: "MAIN", injectImmediately: true }).catch(() => {});
+    await chrome.scripting.executeScript({ target, files: ["content.js"], injectImmediately: true });
+    return await chrome.tabs.sendMessage(run.tabId, { ...message, expectedUrl: frame.url }, { documentId: frame.documentId });
+  } catch {
+    const action = message.type === "run_step" && ["click", "fill", "select", "submit", "press", "upload"].includes(message.step.op);
+    if (action) return { error: "内嵌框在操作期间切换，无法确认操作结果" };
+    return { code: "page_changed", error: "内嵌框正在切换" };
   }
 }
 
@@ -429,6 +524,18 @@ async function focusTab(run, tab) {
   const window = await chrome.windows.get(tab.windowId);
   await chrome.windows.update(window.id, window.state === "minimized" ? { state: "normal" } : { focused: true });
   if (window.state === "minimized") await chrome.windows.update(window.id, { focused: true });
+}
+
+// A path segment naming one record (an id, a long number, a hash) rather than a page.
+const idLike = s => /^[\w-]+$/.test(s) && (/^\d+$/.test(s) || (s.length >= 8 && /^[0-9a-f-]+$/i.test(s))
+  || (s.length >= 8 && /\d/.test(s) && /[a-z]/i.test(s)));
+const pageParts = url => [...url.pathname.split("/"),
+  ...(url.hash.startsWith("#/") ? url.hash.slice(1).split("?")[0].split("/") : [])];
+// Same site and the same page shape, record ids aside.
+function samePageKind(a, b) {
+  if (a.origin !== b.origin) return false;
+  const x = pageParts(a), y = pageParts(b);
+  return x.length === y.length && x.every((s, i) => s === y[i] || (idLike(s) && idLike(y[i])));
 }
 
 function matchPage(target, actual) {
@@ -559,10 +666,12 @@ async function runStep(run, step, approved, ws) {
     // A navigation an action causes is the right one when it reached the same page
     // (path) and the address changed: the exact query may carry the run's own
     // parameters (a search term), not the demonstration's.
+    // The same kind of page also counts when only its record ids differ: "新建" leads
+    // to /reports/9020 this time, not the demonstration's /reports/8812.
     const caused = url => {
       const target = webUrl(step.url), actual = webUrl(url);
       return step.op === "wait_navigation" && !!target && !!actual && run.beforeAction !== undefined
-        && target.origin + target.pathname === actual.origin + actual.pathname && url !== run.beforeAction;
+        && samePageKind(target, actual) && url !== run.beforeAction;
     };
     const arrived = async until => {
       do {
@@ -579,6 +688,15 @@ async function runStep(run, step, approved, ws) {
     if (await loginWall(run)) return { code: "login_required", error: "网站要求重新登录" };
     // The action that should have led here did not. When it was harmless to reach
     // the page directly (not the result of a form post or a confirmed action), do so.
+    // Never open an address naming one record (/reports/8812) directly: on this run
+    // it is the demonstration's record, not the one the action made or chose.
+    const target = webUrl(step.url);
+    if (step.op === "wait_navigation" && target && pageParts(target).some(idLike)) {
+      const now = webUrl((await tabFor(run, false)).url);
+      return { error: now && now.href !== run.beforeAction
+        ? `操作后打开了 ${now.host}${now.pathname}，和示范时的页面（${target.pathname}）对不上，为避免操作错误的记录已停止`
+        : `操作后没有打开示范时的那类页面（${target.pathname}），为避免操作错误的记录已停止` };
+    }
     if (step.op === "wait_navigation" && step.openDirectly) {
       await chrome.tabs.update(run.tabId, { url: step.url });
       if (await arrived(Date.now() + STEP_TIMEOUT_MS)) {
@@ -766,9 +884,12 @@ async function command(message, ws) {
 async function local(message, sender) {
   if (sender.tab) {
     const rec = recording;
-    if (!rec || rec.tabId !== sender.tab.id || sender.frameId !== 0 || rec.id !== message.recordingId
-        || sender.documentId !== rec.documentId
-        || webUrl(sender.url)?.origin !== webUrl(rec.documentUrl)?.origin) return {};
+    if (!rec || rec.tabId !== sender.tab.id || rec.id !== message.recordingId) return {};
+    const inFrame = sender.frameId !== 0;
+    if (inFrame ? !rec.frames.has(sender.documentId)
+        : sender.documentId !== rec.documentId || webUrl(sender.url)?.origin !== webUrl(rec.documentUrl)?.origin) return {};
+    // Steps inside a cross-origin iframe say which frame they belong to.
+    if (inFrame && message.type === "record_event" && message.step?.locator) message.step.locator.frameUrl = frameKey(sender.url);
     if (message.type === "record_event") {
       rec.lastEvent = Date.now();
       if (["click", "submit", "select", "press"].includes(message.step.op)) rec.lastAction = { ...message.step, at: Date.now() };

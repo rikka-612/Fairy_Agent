@@ -308,16 +308,118 @@ const scenarios = [
       const messages = await record(env, site.url("/sso-start"), async page => {
         await page.type(css("#sid"), "2023311317");
         await page.click(css("#out"));
-        await page.waitFor(`location.hostname === "localhost" && document.readyState === "complete"`);
+        await page.waitFor(`location.hostname === "[::1]" && document.readyState === "complete"`);
         await pause(800);
       });
       const paused = messages.find(m => m.type === "record_paused");
-      assert.equal(paused?.host, "localhost", `no pause notice: ${JSON.stringify(messages.map(m => m.type))}`);
+      assert.equal(paused?.host, "[::1]", `no pause notice: ${JSON.stringify(messages.map(m => m.type))}`);
       const compiled = compileWith(messages);
       assert.ok(!compiled.error, `not saved: ${compiled.error}`);
       assert.ok(compiled.steps.some(s => s.op === "fill") && compiled.steps.some(s => s.op === "click"), `steps: ${ops(compiled)}`);
       assert.ok(!compiled.steps.some(s => s.op === "wait_for_login"), `a login wait with nothing after it was kept: ${ops(compiled)}`);
       return { compiled, report: { approvals: [], skipped: [] } };
+    },
+  },
+  {
+    name: "L14 跨域内嵌框里的表单（如内嵌支付 / 登录小窗）：录得到，重放也在框里完成",
+    async run({ env, site }) {
+      // Click inside the cross-origin frame the way a person does: real mouse input at
+      // the element's position on screen (its frame's own target knows where it is).
+      const inFrame = async (page, selector) => {
+        const frame = await until(async () => (await env.cdp.send("Target.getTargets")).targetInfos
+          .find(t => t.type === "iframe" && t.url.includes("/frame-form")), 10000, 100, "iframe target");
+        const { sessionId } = await env.cdp.send("Target.attachToTarget", { targetId: frame.targetId, flatten: true });
+        const inner = new Page(env.cdp, frame.targetId, sessionId);
+        await inner.waitFor(`document.readyState === "complete" && !!document.querySelector(${JSON.stringify(selector)})`);
+        const r = await inner.eval(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+        const f = await page.eval(`(() => { const e = document.getElementById("pay"), b = e.getBoundingClientRect(); return { x: b.left + e.clientLeft, y: b.top + e.clientTop }; })()`);
+        const x = f.x + r.x, y = f.y + r.y;
+        for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+          await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+        }
+        await pause(250);
+      };
+      const messages = await record(env, site.url("/frame-host"), async page => {
+        await pause(800);
+        await inFrame(page, "#amt");
+        await page.send("Input.insertText", { text: "88" });
+        await pause(200);
+        await inFrame(page, "#go");
+        await until(() => site.find("frame").length, 5000, 100, "demonstrated payment");
+        await pause(500);
+      });
+      const compiled = compileWith(messages);
+      const framed = compiled.steps.filter(s => s.locator?.frameUrl);
+      assert.ok(framed.some(s => s.op === "fill") && framed.some(s => s.op === "click"),
+        `steps in the frame were not recorded: ${JSON.stringify(compiled.steps.map(s => [s.op, s.locator?.name, s.locator?.frameUrl]))}`);
+      const log = since(site);
+      const report = await replay(env, compiled);
+      assert.deepEqual(log("frame").map(e => e.amount), ["88"]);
+      return { compiled, report };
+    },
+  },
+  {
+    name: "L15 授权弹窗自己关掉后，录制回到原页面接着录",
+    async run({ env, site }) {
+      const messages = await record(env, site.url("/popup-start"), async page => {
+        await page.click(css("#auth"));
+        const popup = await pageForUrl(env.cdp, url => url.endsWith("/popup-auth"));
+        await popup.waitFor(`document.readyState === "complete"`);
+        await pause(600);
+        await popup.click(css("#ok"));
+        await until(() => site.find("popup-ok").length, 5000, 100, "popup authorized");
+        await pause(1200);
+        await page.type(css("#memo"), "已授权");
+        await page.click(css("#save"));
+        await until(() => site.find("popup-save").length, 5000, 100, "saved");
+        await pause(500);
+      });
+      const recorded = messages.filter(m => m.type === "record_event").map(m => [m.step.op, m.step.locator?.name]);
+      assert.ok(recorded.some(([op, name]) => op === "click" && name === "同意授权"), `popup not followed: ${JSON.stringify(recorded)}`);
+      assert.ok(recorded.some(([op, name]) => op === "click" && name === "保存"), `recording did not come back: ${JSON.stringify(recorded)}`);
+      return { compiled: { steps: [] }, report: { approvals: [], skipped: [] } };
+    },
+  },
+  {
+    name: "L16 Cmd+点击在后台打开链接，人还在原页面操作：录制不能被后台标签页拐走",
+    async run({ env, site }) {
+      const messages = await record(env, site.url("/bg-start"), async page => {
+        await page.click(css("#doc"), 4 /* ⌘: open in a background tab */);
+        await pause(800);
+        await page.click(css("#save"));
+        await until(() => site.find("bg-save").length, 5000, 100, "saved");
+        await pause(400);
+      });
+      const extra = (await env.cdp.send("Target.getTargets")).targetInfos.find(t => t.type === "page" && t.url.endsWith("/console/overview"));
+      if (extra) await env.cdp.send("Target.closeTarget", { targetId: extra.targetId });
+      const recorded = messages.filter(m => m.type === "record_event").map(m => [m.step.op, m.step.locator?.name]);
+      assert.ok(recorded.some(([op, name]) => op === "click" && name === "保存设置"), `recording went to the background tab: ${JSON.stringify(recorded)}`);
+      return { compiled: { steps: [] }, report: { approvals: [], skipped: [] } };
+    },
+  },
+  {
+    name: "L17 「新建」每次生成新编号：重放必须编辑这次新建的那条，不能回到示范时那条",
+    async run({ env, site }) {
+      const messages = await record(env, site.url("/reports"), async page => {
+        await page.click(css("#new"));
+        await page.waitFor(`/^\\/reports\\/\\d+\\/edit$/.test(location.pathname) && document.readyState === "complete"`);
+        await pause(600);
+        await page.type(css("#title"), "周报");
+        await page.click(css("#save"));
+        await until(() => site.find("report").length, 5000, 100, "demonstrated save");
+        await pause(400);
+      });
+      const demo = site.find("report").at(-1).id;
+      const compiled = compileWith(messages);
+      const wait = compiled.steps.find(s => s.op === "wait_navigation");
+      assert.ok(wait && !wait.openDirectly, `the record's own page may be opened directly: ${JSON.stringify(wait)}`);
+      const log = since(site);
+      const report = await replay(env, compiled);
+      const saved = log("report");
+      assert.equal(saved.length, 1, JSON.stringify(saved));
+      assert.notEqual(saved[0].id, demo, "replay edited the demonstration's record");
+      assert.equal(saved[0].title, "周报");
+      return { compiled, report };
     },
   },
   {

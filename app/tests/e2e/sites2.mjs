@@ -213,7 +213,38 @@ export function extraRoutes({ site, note, page, sessionOf }) {
     // L13: a form whose next page is on another site the extension may not read
     // (localhost is a different host from 127.0.0.1), like a single sign-on page.
     "GET /sso-start": () => page("门户", `<h1>门户</h1><label>学号 <input id="sid"></label> <a id="out">统一身份认证</a>`,
-      `document.getElementById("out").href = "http://localhost:" + location.port + "/console/overview";`),
+      `document.getElementById("out").href = "http://[::1]:" + location.port + "/console/overview";`),
+
+    // L14: a form inside a cross-origin iframe (localhost inside 127.0.0.1).
+    "GET /frame-host": () => page("报销单", `<h1>报销单</h1><iframe id="pay" style="width:520px;height:180px;border:1px solid #999"></iframe>`,
+      `document.getElementById("pay").src = "http://localhost:" + location.port + "/frame-form";`),
+    "GET /frame-form": () => page("支付", `<label>金额 <input id="amt"></label> <button id="go" type="button">确认支付</button>`,
+      `document.getElementById("go").addEventListener("click", () => fetch("/api/frame?amount=" + encodeURIComponent(document.getElementById("amt").value)));`),
+    "GET /api/frame": (req, url) => { note("frame", { amount: url.searchParams.get("amount") }); return { json: {} }; },
+
+    // L15: a sign-in popup that closes itself; the demonstration goes on in the page.
+    "GET /popup-start": () => page("设置", `<button id="auth" type="button">授权登录</button>
+      <label>备注 <input id="memo"></label> <button id="save" type="button">保存</button>`, `
+      document.getElementById("auth").addEventListener("click", () => window.open("/popup-auth", "_blank"));
+      document.getElementById("save").addEventListener("click", () => fetch("/api/popup-save?memo=" + encodeURIComponent(document.getElementById("memo").value)));`),
+    "GET /popup-auth": () => page("授权", `<button id="ok" type="button">同意授权</button>`,
+      `document.getElementById("ok").addEventListener("click", () => fetch("/api/popup-ok").then(() => window.close()));`),
+    "GET /api/popup-ok": () => { note("popup-ok"); return { json: {} }; },
+    "GET /api/popup-save": (req, url) => { note("popup-save", { memo: url.searchParams.get("memo") }); return { json: {} }; },
+
+    // L16: a link opened in a background tab while the demonstration stays here.
+    "GET /bg-start": () => page("偏好", `<a id="doc" href="/console/overview">帮助文档</a> <button id="save" type="button">保存设置</button>`,
+      `document.getElementById("save").addEventListener("click", () => fetch("/api/bg-save"));`),
+    "GET /api/bg-save": () => { note("bg-save"); return { json: {} }; },
+
+    // L17: "新建" makes a new record (and a new address) every time.
+    "GET /reports": () => page("报告", `<button id="new" type="button">新建报告</button>`, `
+      document.getElementById("new").addEventListener("click", async () => {
+        const { id } = await (await fetch("/api/reports/new", { method: "POST" })).json();
+        location.href = "/reports/" + id + "/edit";
+      });`),
+    "POST /api/reports/new": () => { site.reportSeq = (site.reportSeq || 100) + 1; return { json: { id: site.reportSeq } }; },
+    "GET /api/report": (req, url) => { note("report", { id: url.searchParams.get("id"), title: url.searchParams.get("title") }); return { json: {} }; },
 
     // L12: a portal whose console opens in a new tab; its bills page has two exports.
     "GET /site-home": () => page("官网", `<h1>官网</h1><a href="/console" target="_blank">进入控制台</a>`),

@@ -78,13 +78,14 @@ function bridgeFixture() {
     runtime: { onStartup: listener(), onInstalled: listener(), onMessage: listener() },
     permissions: { contains: async () => true, onAdded: { addListener() {} } },
     downloads: { onCreated: listener() },
+    webNavigation: { onCompleted: listener(), getAllFrames: async () => [] },
     scripting: { executeScript: async options => {
       actions.push(options.files ? "inject" : options.world === "MAIN" ? "shim" : "guard");
       return [{ result: true, documentId: state.document }];
     } },
     windows: { get: async () => ({ id: 1, state: "normal" }), update: async () => {} },
     tabs: {
-      onUpdated: listener(), onRemoved: listener(), onCreated: listener(),
+      onUpdated: listener(), onRemoved: listener(), onCreated: listener(), onActivated: listener(),
       create: async options => { actions.push({ ...options }); return { id: 42 }; },
       get: async () => ({ id: 42, windowId: 1, url: state.url, status: state.status }),
       update: async (_id, options) => {

@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "在已授权的网站上示范并重放 Fairy 工作流。",
   "minimum_chrome_version": "120",
-  "permissions": ["tabs", "scripting", "activeTab", "storage", "downloads", "alarms"],
+  "permissions": ["tabs", "scripting", "activeTab", "storage", "downloads", "alarms", "webNavigation"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html", "default_title": "Fairy 工作流" }

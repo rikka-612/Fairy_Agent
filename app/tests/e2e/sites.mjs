@@ -246,6 +246,14 @@ export function startSites() {
       res.end(page(id, `<h1>文档 ${id}</h1><p>正文</p>`));
       return;
     }
+    // L17: a record's own page (/reports/101/edit).
+    const report = url.pathname.match(/^\/reports\/(\d+)\/edit$/);
+    if (report && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(page(`报告 ${report[1]}`, `<h1>编辑报告 ${report[1]}</h1><label>标题 <input id="title"></label> <button id="save" type="button">保存报告</button>`,
+        `document.getElementById("save").addEventListener("click", () => fetch("/api/report?id=${report[1]}&title=" + encodeURIComponent(document.getElementById("title").value)));`));
+      return;
+    }
     const handler = routes[`${req.method} ${url.pathname}`];
     if (!handler) { res.writeHead(404); res.end("not found"); return; }
     let result = await handler(req, url, body);
@@ -267,7 +275,8 @@ export function startSites() {
     res.writeHead(200, { ...headers, "Content-Type": "text/html; charset=utf-8" });
     res.end(result.html);
   });
-  return new Promise(resolve => server.listen(0, "127.0.0.1", () => {
+  // Every loopback name (127.0.0.1, localhost, [::1]): separate sites for the browser.
+  return new Promise(resolve => server.listen(0, "::", () => {
     site.port = server.address().port;
     site.url = path => `http://127.0.0.1:${site.port}${path}`;
     site.close = () => server.close();

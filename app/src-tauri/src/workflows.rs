@@ -125,6 +125,10 @@ struct Locator {
     /// CSS paths of the same-origin iframes, outermost first, that contain the control.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     frames: Vec<String>,
+    /// The cross-origin iframe (its address, without query) whose own recorder saw
+    /// the control; replay acts inside that frame.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    frame_url: String,
 }
 
 impl Locator {
@@ -132,6 +136,7 @@ impl Locator {
         let fields = [&self.testid, &self.id, &self.role, &self.name, &self.aria_label, &self.text, &self.css];
         fields.iter().all(|s| s.len() <= 2048) && fields.iter().any(|s| !s.is_empty())
             && self.context.len() <= 2048 && self.row.len() <= 2048 && self.frames.len() <= 5 && self.frames.iter().all(|f| !f.is_empty() && f.len() <= 2048)
+            && self.frame_url.len() <= 2048 && (self.frame_url.is_empty() || web_url(&self.frame_url).is_some())
     }
 
     fn label(&self) -> &str {
@@ -1213,6 +1218,20 @@ fn domain_allowed(value: &str, domains: &[String]) -> bool {
     })
 }
 
+/// A path segment naming one record (an id, a long number, a hash) rather than a page.
+fn id_like(segment: &str) -> bool {
+    let alnum = !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    alnum && (segment.bytes().all(|b| b.is_ascii_digit())
+        || (segment.len() >= 8 && segment.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        || (segment.len() >= 8 && segment.bytes().any(|b| b.is_ascii_digit()) && segment.bytes().any(|b| b.is_ascii_alphabetic())))
+}
+
+/// Does the address name one record (in its path or a #/ route)?
+fn names_record(url: &Url) -> bool {
+    let route = url.fragment().filter(|f| f.starts_with('/')).map(|f| f.split('?').next().unwrap_or_default()).unwrap_or_default();
+    url.path().split('/').chain(route.split('/')).any(id_like)
+}
+
 fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 96 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
@@ -1804,7 +1823,10 @@ fn build_workflow(recording: Recording, plan: CompilePlan) -> Result<Workflow, S
                         address.contains(&value)
                             || url.query_pairs().any(|(_, v)| v.to_lowercase() == value)
                     });
-                    step.open_directly = !last_action_risky && !carries_input;
+                    // An address naming one record (/reports/8812) belongs to the
+                    // demonstration's own record: opening it on another run would act on
+                    // the wrong one.
+                    step.open_directly = !last_action_risky && !carries_input && !names_record(&url);
                 }
             }
             Op::WaitForLogin => {
@@ -2267,7 +2289,8 @@ impl ActiveRun<'_> {
                 step.label_accepted = true;
                 response = self.step(&step, true).await?;
             }
-            if step.op.healable() && response["code"] == "locator_missing" {
+            let in_frame = step.locator.as_ref().is_some_and(|l| !l.frame_url.is_empty());
+            if step.op.healable() && response["code"] == "locator_missing" && !in_frame {
                 let original = step.locator.clone();
                 let repaired = if heals.len() < MAX_HEALS { self.choose_locator(&step).await } else { Err("本次运行修复的步骤过多".into()) };
                 match repaired {
@@ -2950,6 +2973,32 @@ mod tests {
             other => panic!("unknown stage {other}"),
         };
         fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn addresses_naming_one_record_are_never_opened_directly() {
+        for (url, record) in [
+            ("https://corp.com/reports/8812/edit", true),
+            ("https://corp.com/orders/1794809894569SQUtFYjxXQCzjtl", true),
+            ("https://corp.com/doc/3f2a9c1e-77b0-4c1e-9a0f-2b6f1e0c9d11", true),
+            ("https://corp.com/#/tickets/2041", true),
+            ("https://platform.deepseek.com/transactions", false),
+            ("https://corp.com/reports/new?from=2026-12-01", false),
+            ("https://corp.com/settings/profile", false),
+        ] {
+            assert_eq!(names_record(&web_url(url).unwrap()), record, "{url}");
+        }
+        let mut recording = Recording::new("t".into(), String::new(), String::new());
+        for event in [
+            json!({"op":"navigate","url":"https://corp.com/reports"}),
+            json!({"id":"n","op":"click","locator":{"role":"button","name":"新建报告"}}),
+            json!({"op":"navigate","url":"https://corp.com/reports/8812/edit","follow":true}),
+        ] {
+            recording.add(serde_json::from_value(event).unwrap());
+        }
+        let workflow = build_workflow(recording, CompilePlan::default()).unwrap();
+        let wait = workflow.steps.iter().find(|s| s.op == Op::WaitNavigation).unwrap();
+        assert!(!wait.open_directly);
     }
 
     #[test]

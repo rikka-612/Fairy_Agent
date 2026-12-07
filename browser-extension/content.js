@@ -443,7 +443,9 @@
     if (recording && queryAll("input").some(el => loginField(el) && visible(el))) markLogin();
   }
 
-  function startRecording(id, initialCount) {
+  // `frame`: this recorder runs inside a cross-origin iframe; the page's own recorder
+  // shows the recording bar.
+  function startRecording(id, initialCount, frame = false) {
     if (recording?.id === id) return;
     stopRecording();
     recording = { id, count: initialCount };
@@ -453,6 +455,10 @@
     pendingKey = null;
     lastDown = null;
     emitted = new WeakMap();
+    if (frame) {
+      checkLoginForm();
+      return;
+    }
     host = document.createElement("div");
     host.style.cssText = "all:initial!important;position:fixed!important;top:10px!important;right:12px!important;z-index:2147483647!important";
     const root = host.attachShadow({ mode: "closed" });
@@ -860,7 +866,7 @@
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== chrome.runtime.id) return;
-    if (message.type === "start_record") startRecording(message.recordingId, message.count);
+    if (message.type === "start_record") startRecording(message.recordingId, message.count, !!message.frame);
     else if (message.type === "stop_record") stopRecording();
     // Hand the page back to the user whatever its address is now (a single-page app
     // may have changed it since the last step).

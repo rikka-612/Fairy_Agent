@@ -31,7 +31,8 @@ export async function launchChrome(work, extensionSource) {
   cpSync(extensionSource, ext, { recursive: true });
   // Pre-grant the fixture origin; in real use the user grants it from the popup.
   const manifest = JSON.parse(readFileSync(join(ext, "manifest.json"), "utf8"));
-  manifest.host_permissions = ["http://127.0.0.1/*"];
+  // localhost is another site (cross-origin iframes); [::1] stays unauthorized.
+  manifest.host_permissions = ["http://127.0.0.1/*", "http://localhost/*"];
   writeFileSync(join(ext, "manifest.json"), JSON.stringify(manifest, null, 2));
   const proc = spawn(CHROME, [
     process.env.HEADFUL ? "--no-startup-window" : "--headless=new",
