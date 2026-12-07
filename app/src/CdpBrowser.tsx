@@ -12,13 +12,20 @@ type BrowserState = {
   height?: number;
 };
 
+const SPECIAL_KEYS = ["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"];
+
 export default function CdpBrowser() {
   const [state, setState] = useState<BrowserState>({ active: false });
   const [urlInput, setUrlInput] = useState("");
   const [editingUrl, setEditingUrl] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
+  // Keyboard input lands in a hidden textarea, so the system input method (Chinese,
+  // Japanese...) and paste work as in any text field; what it receives is forwarded.
+  const sinkRef = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  // Input goes to the page strictly in the order it was typed.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
 
   const poll = useCallback(async () => {
     try {
@@ -45,6 +52,15 @@ export default function CdpBrowser() {
     };
   }, [poll]);
 
+  const enqueue = (command: string, args: Record<string, unknown>) => {
+    queue.current = queue.current
+      .then(() => invoke(command, args))
+      .catch(() => {})
+      .then(() => { setTimeout(poll, 100); });
+  };
+
+  const focusSink = () => sinkRef.current?.focus({ preventScroll: true });
+
   const toNorm = (e: React.MouseEvent | React.WheelEvent) => {
     const img = imgRef.current;
     if (!img) return null;
@@ -55,46 +71,54 @@ export default function CdpBrowser() {
     return { x, y };
   };
 
-  const onCanvasClick = async (e: React.MouseEvent) => {
-    stageRef.current?.focus();
+  const onCanvasMouseDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    focusSink();
     const pt = toNorm(e);
     if (!pt || !state.active) return;
     const button = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-    await invoke("cdp_browser_click", { x: pt.x, y: pt.y, button }).catch(() => {});
-    setTimeout(poll, 120);
+    enqueue("cdp_browser_click", { x: pt.x, y: pt.y, button });
   };
 
   const onCanvasWheel = (e: React.WheelEvent) => {
     const pt = toNorm(e);
     if (!pt || !state.active) return;
-    invoke("cdp_browser_scroll", {
-      x: pt.x,
-      y: pt.y,
-      dx: Math.round(e.deltaX),
-      dy: Math.round(e.deltaY),
-    }).catch(() => {});
+    enqueue("cdp_browser_scroll", { x: pt.x, y: pt.y, dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
   };
 
-  const onStageKeyDown = async (e: React.KeyboardEvent) => {
-    if (!state.active || editingUrl) return;
+  const sendText = (text: string) => {
+    if (text && state.active) enqueue("cdp_browser_type", { text });
+  };
+
+  const onSinkKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!state.active || composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
     const mods: string[] = [];
     if (e.ctrlKey) mods.push("ctrl");
     if (e.metaKey) mods.push("cmd");
     if (e.altKey) mods.push("alt");
     if (e.shiftKey) mods.push("shift");
+    const shortcut = e.ctrlKey || e.metaKey;
+    // Paste goes through the textarea and arrives as text, from the real clipboard.
+    if (shortcut && e.key.toLowerCase() === "v") return;
+    if (SPECIAL_KEYS.includes(e.key) || (shortcut && e.key.length === 1)) {
+      e.preventDefault();
+      enqueue("cdp_browser_key", { key: e.key, modifiers: mods });
+    }
+    // Printable keys fall through to the input event.
+  };
 
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      e.preventDefault();
-      await invoke("cdp_browser_type", { text: e.key }).catch(() => {});
-      setTimeout(poll, 100);
-      return;
-    }
-    const special = ["Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"];
-    if (special.includes(e.key) || mods.length > 0) {
-      e.preventDefault();
-      await invoke("cdp_browser_key", { key: e.key, modifiers: mods }).catch(() => {});
-      setTimeout(poll, 100);
-    }
+  const onSinkInput = (e: React.FormEvent<HTMLTextAreaElement>) => {
+    if (composing.current) return;
+    const sink = e.currentTarget;
+    sendText(sink.value);
+    sink.value = "";
+  };
+
+  const onCompositionEnd = (e: React.CompositionEvent<HTMLTextAreaElement>) => {
+    composing.current = false;
+    const sink = e.currentTarget;
+    sendText(e.data || sink.value);
+    sink.value = "";
   };
 
   const navigate = async (target: string) => {
@@ -149,13 +173,19 @@ export default function CdpBrowser() {
 
       {error && <div className="cdpb-err">{error}</div>}
 
-      <div
-        ref={stageRef}
-        className="cdpb-stage"
-        tabIndex={0}
-        onKeyDown={onStageKeyDown}
-        onContextMenu={(e) => e.preventDefault()}
-      >
+      <div className="cdpb-stage" onClick={focusSink} onContextMenu={(e) => e.preventDefault()} style={{ position: "relative" }}>
+        <textarea
+          ref={sinkRef}
+          aria-label="向网页输入文字"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          onKeyDown={onSinkKeyDown}
+          onInput={onSinkInput}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={onCompositionEnd}
+          style={{ position: "absolute", left: 12, bottom: 12, width: 1, height: 1, opacity: 0, padding: 0, border: 0, resize: "none" }}
+        />
         {state.active && state.image ? (
           <img
             ref={imgRef}
@@ -163,7 +193,7 @@ export default function CdpBrowser() {
             src={state.image}
             alt={state.title || "Fairy 内置浏览器"}
             draggable={false}
-            onMouseDown={onCanvasClick}
+            onMouseDown={onCanvasMouseDown}
             onWheel={onCanvasWheel}
           />
         ) : (

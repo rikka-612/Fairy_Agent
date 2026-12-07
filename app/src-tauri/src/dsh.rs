@@ -299,7 +299,9 @@ impl Dsh {
         let existing_thread = self.codex_threads.lock().unwrap().get(session).cloned();
         let mut args: Vec<String> = Vec::new();
         if let Some(tid) = existing_thread.as_deref() {
-            args.extend(["exec", "resume", tid, "--json", "--skip-git-repo-check"].into_iter().map(String::from));
+            // `exec resume` takes no -s: pass the sandbox as config, like the network grant.
+            args.extend(["exec", "resume", tid, "--json", "--skip-git-repo-check",
+                "-c", "sandbox_mode=\"workspace-write\"", "-c", CODEX_SANDBOX_NETWORK].into_iter().map(String::from));
             for img_path in &temp_images {
                 args.push("-i".into());
                 args.push(img_path.to_string_lossy().into_owned());
@@ -309,6 +311,7 @@ impl Dsh {
             args.extend([
                 "exec", "--json", "--skip-git-repo-check",
                 "-s", "workspace-write",
+                "-c", CODEX_SANDBOX_NETWORK,
                 "-C", &ws_str,
             ].into_iter().map(String::from));
             for img_path in &temp_images {
@@ -354,6 +357,10 @@ impl Dsh {
                 .env("HTTPS_PROXY", &proxy)
                 .env("http_proxy", &proxy)
                 .env("https_proxy", &proxy);
+            // Commands in the sandbox now reach the network with these variables; local
+            // servers they start or test must not be sent through the proxy.
+            let no_proxy = with_local_no_proxy(&std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default());
+            cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
         }
         #[cfg(not(windows))]
         {
@@ -421,6 +428,7 @@ impl Dsh {
         let mut steps: Vec<Step> = Vec::new();
         let mut answer = String::new();
         let mut last_error: Option<String> = None;
+        let mut turn_failed = false;
         let mut item_starts: HashMap<String, std::time::Instant> = HashMap::new();
 
         loop {
@@ -524,6 +532,7 @@ impl Dsh {
                     }
                 }
                 "turn.failed" => {
+                    turn_failed = true;
                     if let Some(m) = v["error"]["message"].as_str().filter(|s| !s.is_empty()) {
                         last_error = Some(m.to_string());
                     }
@@ -540,12 +549,18 @@ impl Dsh {
         control.check()?;
 
         let success = status.is_some_and(|s| s.success());
-        if !success && answer.trim().is_empty() {
+        if turn_failed || !success {
             let err_tail = stderr_buf.lock().unwrap().trim().to_string();
             let reason = last_error
                 .or_else(|| (!err_tail.is_empty()).then(|| err_tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
                 .unwrap_or_else(|| "Codex 执行失败".into());
-            return Err(format!("Codex 失败：{reason}"));
+            // The turn failed, but what it already said is still worth showing.
+            let partial: String = answer.trim().chars().take(2000).collect();
+            return Err(if partial.is_empty() {
+                format!("Codex 失败：{reason}")
+            } else {
+                format!("Codex 失败：{reason}\n\n失败前已输出：\n{partial}")
+            });
         }
 
         crate::log!(
@@ -1062,6 +1077,21 @@ pub fn find_codex_bin() -> Option<PathBuf> {
     None
 }
 
+/// Commands Codex runs in its workspace-write sandbox may use the network (installing
+/// packages, fetching docs); file access stays limited to the workspace.
+const CODEX_SANDBOX_NETWORK: &str = "sandbox_workspace_write.network_access=true";
+
+/// `existing` NO_PROXY plus the local addresses, each once.
+fn with_local_no_proxy(existing: &str) -> String {
+    let mut hosts: Vec<String> = existing.split(',').map(str::trim).filter(|h| !h.is_empty()).map(String::from).collect();
+    for local in ["localhost", "127.0.0.1", "::1"] {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(local)) {
+            hosts.push(local.into());
+        }
+    }
+    hosts.join(",")
+}
+
 fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1154,6 +1184,12 @@ pub fn resolve_codex_proxy(cfg: &Config) -> Option<String> {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_bypass_the_proxy_once() {
+        assert_eq!(with_local_no_proxy(""), "localhost,127.0.0.1,::1");
+        assert_eq!(with_local_no_proxy("corp.internal, LOCALHOST"), "corp.internal,LOCALHOST,127.0.0.1,::1");
+    }
 
     #[test]
     fn agent_prompt_preserves_all_image_blocks_in_order() {

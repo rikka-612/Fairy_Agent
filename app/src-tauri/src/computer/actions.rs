@@ -134,13 +134,15 @@ pub(super) fn window_for_read(target: WindowTarget, geometry: WindowGeometry, ne
 }
 
 struct ForegroundLease<'a> {
-    _overlay: crate::cu_overlay::ForegroundOverlay<'a>,
+    _overlay: Option<crate::cu_overlay::ForegroundOverlay<'a>>,
     restore: Option<(WindowTarget, WindowTarget)>,
 }
 
 impl<'a> ForegroundLease<'a> {
-    fn enter(app: &'a AppHandle, center: Option<(f64, f64)>, sends_escape: bool) -> Result<Self, ActionResult> {
-        let overlay = crate::cu_overlay::ForegroundOverlay::enter(app, center, sends_escape)
+    /// `app` is None only for the end-to-end tests, which run without Fairy's overlay.
+    fn enter(app: Option<&'a AppHandle>, center: Option<(f64, f64)>, sends_escape: bool) -> Result<Self, ActionResult> {
+        let overlay = app.map(|app| crate::cu_overlay::ForegroundOverlay::enter(app, center, sends_escape))
+            .transpose()
             .map_err(|error| ActionResult::refused(Reason::ForegroundUnavailable, error))?;
         Ok(Self { _overlay: overlay, restore: None })
     }
@@ -180,7 +182,7 @@ pub(super) async fn launch(
     let app = app.clone();
     let stop = stop.clone();
     dispatch(move || {
-        let _lease = match ForegroundLease::enter(&app, None, false) {
+        let _lease = match ForegroundLease::enter(Some(&app), None, false) {
             Ok(lease) => lease,
             Err(error) => return error,
         };
@@ -215,6 +217,22 @@ pub(super) async fn run(
     args: &Value,
     obs: &Observation,
 ) -> (bool, String) {
+    run_with(Some(app.clone()), stop, name, args, obs).await
+}
+
+/// The same action path without Fairy's on-screen overlay (end-to-end tests).
+#[cfg(test)]
+pub(super) async fn run_detached(stop: &Arc<AtomicBool>, name: &str, args: &Value, obs: &Observation) -> (bool, String) {
+    run_with(None, stop, name, args, obs).await
+}
+
+async fn run_with(
+    app: Option<AppHandle>,
+    stop: &Arc<AtomicBool>,
+    name: &str,
+    args: &Value,
+    obs: &Observation,
+) -> (bool, String) {
     let mode = match args.get("mode").cloned().map(serde_json::from_value::<DeliveryMode>).transpose() {
         Ok(value) => value.unwrap_or_default(),
         Err(_) => return ActionResult::refused(Reason::InvalidArguments, "mode 必须是 background 或 foreground").tool_output(),
@@ -234,7 +252,6 @@ pub(super) async fn run(
 
     let target = obs.target;
     let geometry = obs.geometry;
-    let app = app.clone();
     let stop = stop.clone();
     let element = args["ref_id"].as_u64().and_then(|id| obs.elements.iter().find(|e| e.id as u64 == id)).cloned();
     let name = name.to_owned();
@@ -297,14 +314,14 @@ pub(super) async fn run(
             if current.scale > 0.0 {
                 current.scale
             } else {
-                app.primary_monitor().ok().flatten().map(|m| m.scale_factor()).unwrap_or(1.0)
+                app.as_ref().and_then(|app| app.primary_monitor().ok().flatten()).map(|m| m.scale_factor()).unwrap_or(1.0)
             }
         } else {
             1.0
         };
         let center = Some(((x + w / 2.0) * scale, (y + h / 2.0) * scale));
         let restore = name != "window_control" || control == "close_tab";
-        let mut lease = match ForegroundLease::enter(&app, center, sends_escape) {
+        let mut lease = match ForegroundLease::enter(app.as_ref(), center, sends_escape) {
             Ok(lease) => lease,
             Err(error) => return error,
         };
@@ -548,7 +565,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
         }
         "type_text" => {
             let text = args["text"].as_str().ok_or("text 必须是文本")?;
-            if args["replace"].as_bool() == Some(true) {
+            if args["replace"].as_bool() == Some(true) && !platform::select_all_focused(input.target) {
                 platform::send_hotkey(input, "a", &["mod".into()])?;
                 std::thread::sleep(Duration::from_millis(60));
             }

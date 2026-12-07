@@ -5,6 +5,7 @@ mod checklists;
 mod scout;
 mod computer;
 mod config;
+mod docpages;
 mod cu_overlay;
 mod context;
 mod db;
@@ -2430,6 +2431,7 @@ pub fn run() {
             workflows::workflow_open_extension_dir,
             workflows::workflow_list_cmd,
             workflows::workflow_run_cmd,
+            workflows::workflow_set_fields_cmd,
             workflows::workflow_answer_checkpoint,
             wechat::wechat_status,
             wechat::wechat_qr_start,

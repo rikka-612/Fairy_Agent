@@ -291,7 +291,12 @@ impl Llm {
         Self::json_completion(&value)
     }
 
-    fn json_body(base_url: &str, model: &str, messages: Vec<Value>) -> Value {
+    fn json_body(base_url: &str, model: &str, mut messages: Vec<Value>) -> Value {
+        // JSON mode on some providers (DeepSeek) rejects a request whose prompt never
+        // says "json", and the call then silently yields nothing.
+        if !messages.iter().any(|m| m.to_string().to_lowercase().contains("json")) {
+            messages.insert(0, json!({"role": "system", "content": "Reply with a single JSON object."}));
+        }
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -300,6 +305,11 @@ impl Llm {
         // Background extraction: little thinking (none on providers that switch it).
         set_effort(&mut body, base_url, if base_url.contains("bigmodel.cn") { "none" } else { "low" });
         body
+    }
+
+    #[cfg(test)]
+    pub(crate) fn json_body_for_test(messages: Vec<Value>) -> Value {
+        Self::json_body("https://api.deepseek.com", "deepseek-chat", messages)
     }
 
     fn json_completion(v: &Value) -> Option<Value> {
@@ -608,4 +618,17 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
         Ok(())
     });
     summary
+}
+
+#[cfg(test)]
+mod json_mode_tests {
+    use super::*;
+
+    #[test]
+    fn json_mode_requests_always_mention_json() {
+        let body = Llm::json_body_for_test(vec![json!({"role": "user", "content": "Return {index: n}"})]);
+        assert!(body["messages"].to_string().to_lowercase().contains("json"));
+        let body = Llm::json_body_for_test(vec![json!({"role": "user", "content": "Return a JSON object"})]);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
 }

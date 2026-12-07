@@ -1173,3 +1173,9 @@ pub(crate) fn window_control(target: WindowTarget, action: &str, input: Foregrou
         other => Err(format!("不支持的窗口操作：{other}")),
     }
 }
+
+/// Selecting a field's text without the keyboard is not implemented on Windows yet;
+/// `type_text` with `replace` falls back to Ctrl+A.
+pub(crate) fn select_all_focused(_target: WindowTarget) -> bool {
+    false
+}

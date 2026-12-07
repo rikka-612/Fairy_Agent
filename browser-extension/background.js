@@ -1,4 +1,5 @@
 const DEFAULT_PORT = 17923;
+const STEP_TIMEOUT_MS = 15000;
 const browser = navigator.userAgent.includes("Edg/") ? "edge" : "chrome";
 const runs = new Map();
 const opening = new Map();
@@ -81,7 +82,12 @@ async function connect() {
 }
 
 function scheduleConnection() {
-  void chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  // Keep the pairing token away from content scripts where the browser supports it.
+  // Older Chrome only offers this on storage.session; a missing API must not stop
+  // the connection below from starting.
+  try {
+    chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" })?.catch?.(() => {});
+  } catch {}
   void chrome.alarms.create("fairy-reconnect", { periodInMinutes: 0.5 });
   void connect();
 }
@@ -106,17 +112,66 @@ function allowed(value, domains) {
 
 const permissionFor = url => `${url.protocol}//${url.hostname}/*`;
 const hasAccess = url => chrome.permissions.contains({ origins: [permissionFor(url)] });
-const recordedUrl = url => url.origin + url.pathname;
+// A page address as workflows store it: the query is kept (filters, pages, ids
+// decide which page it is) but parameters that look like credentials are dropped,
+// and so is the fragment.
+const SECRET_PARAM = /(token|secret|password|passwd|session|sid|auth|code|ticket|signature|sig|key|nonce|state|credential)/i;
+function recordedUrl(url) {
+  const query = new URLSearchParams();
+  for (const [name, value] of url.searchParams) if (!SECRET_PARAM.test(name)) query.append(name, value);
+  const search = query.toString();
+  return url.origin + url.pathname + (search ? "?" + search : "");
+}
 
-async function inject(tabId, expectedUrl) {
+// The page's own world, where native dialogs live. Replay uses the recorded
+// confirmation answer and reports prompts that need manual input.
+function installDialogShim() {
+  if (window.__fairyDialogShim) return;
+  window.__fairyDialogShim = true;
+  const root = () => document.documentElement;
+  const original = { confirm: window.confirm, alert: window.alert, prompt: window.prompt };
+  const answer = (type, message, fallback) => {
+    const mode = root()?.dataset.fairyDialogs;
+    const text = String(message ?? "").slice(0, 200);
+    if (mode === "replay") {
+      if (type === "alert") return;
+      if (type === "prompt" || !root().dataset.fairySeen) {
+        root().dataset.fairySeen = JSON.stringify({ type, message: text });
+      }
+      if (type === "prompt") return null;
+      return root().dataset.fairyAnswer === "accept";
+    }
+    const result = original[type].call(window, message, fallback);
+    if (mode === "record" && type === "confirm") {
+      window.postMessage({ fairyDialog: { type, accept: result } }, "*");
+    }
+    return result;
+  };
+  window.confirm = message => answer("confirm", message);
+  window.alert = message => answer("alert", message);
+  window.prompt = (message, fallback) => answer("prompt", message, fallback);
+  window.addEventListener("beforeunload", event => {
+    if (root()?.dataset.fairyDialogs === "replay") event.stopImmediatePropagation();
+  }, true);
+}
+
+// Resolve the document the tab's main frame shows right now, and make sure the
+// content script runs in it. Comparing document IDs (not URLs) catches reloads and
+// form posts that come back to the same address with a brand-new document.
+async function inject(tabId, expectedUrl, knownDocumentId) {
   // Bind subsequent calls to this document even if a redirect races with injection.
   const [guard] = await chrome.scripting.executeScript({
     target: { tabId },
     func: url => location.href === url,
     args: [expectedUrl],
+    injectImmediately: true,
   });
   if (!guard?.result || !guard.documentId) throw new Error("标签页已离开目标网页");
-  await chrome.scripting.executeScript({ target: { tabId, documentIds: [guard.documentId] }, files: ["content.js"] });
+  if (guard.documentId !== knownDocumentId) {
+    const target = { tabId, documentIds: [guard.documentId] };
+    await chrome.scripting.executeScript({ target, func: installDialogShim, world: "MAIN", injectImmediately: true }).catch(() => {});
+    await chrome.scripting.executeScript({ target, files: ["content.js"], injectImmediately: true });
+  }
   return guard.documentId;
 }
 
@@ -125,9 +180,20 @@ function trace(rec, step) {
   rec.count++;
 }
 
+// While a page is still loading, keep trying to attach: users often act on a page
+// long before every image and tracker has finished, and those actions must count.
+function retryAttach(rec, tab) {
+  if (tab?.status !== "loading" || rec.retry || rec !== recording || rec.stopping) return;
+  rec.retry = setTimeout(() => {
+    rec.retry = undefined;
+    if (rec === recording && !rec.stopping) void queueRecorder(rec);
+  }, 250);
+}
+
 async function attachRecorder(rec) {
   const tab = await chrome.tabs.get(rec.tabId);
-  if (rec !== recording || tab.status === "loading" || tab.pendingUrl && tab.pendingUrl !== tab.url) return;
+  if (rec !== recording) return;
+  if (tab.pendingUrl && tab.pendingUrl !== tab.url) return retryAttach(rec, tab);
   const url = webUrl(tab.url);
   if (!url || !await hasAccess(url)) {
     if (!rec.unavailable) trace(rec, { op: "wait_for_login" });
@@ -138,16 +204,27 @@ async function attachRecorder(rec) {
   rec.unavailable = false;
   const path = recordedUrl(url);
   if (rec.path !== path) {
-    trace(rec, { op: "navigate", url: path, follow: rec.lastAction?.navigation && Date.now() - rec.lastAction.at < 2500 });
+    // Navigation shortly after an action was caused by it (links, buttons wired to
+    // location.href, selects that reload): replay waits for it instead of forcing it.
+    trace(rec, { op: "navigate", url: path, title: (tab.title || "").slice(0, 120),
+      follow: !!rec.lastAction && Date.now() - rec.lastAction.at < 2500 });
     rec.path = path;
   }
-  if (rec.documentUrl === tab.url && rec.documentId && !rec.needsAttach) return;
-  const documentId = await inject(rec.tabId, tab.url);
+  let documentId;
+  try {
+    documentId = await inject(rec.tabId, tab.url, rec.documentId);
+  } catch (error) {
+    retryAttach(rec, tab);
+    throw error;
+  }
   if (rec !== recording) return;
-  rec.documentId = documentId;
   rec.documentUrl = tab.url;
-  rec.needsAttach = false;
-  await chrome.tabs.sendMessage(rec.tabId, { type: "start_record", recordingId: rec.id, count: rec.count }, { documentId });
+  if (documentId !== rec.documentId) {
+    rec.documentId = documentId;
+    await chrome.tabs.sendMessage(rec.tabId, { type: "start_record", recordingId: rec.id, count: rec.count }, { documentId });
+  }
+  // A reload to the same address may not have replaced the old document yet.
+  retryAttach(rec, tab);
 }
 
 function queueRecorder(rec) {
@@ -157,16 +234,18 @@ function queueRecorder(rec) {
 
 async function startRecording(id, selectedTabId) {
   if (runs.size) throw new Error("工作流正在执行，请等它完成");
-  if (recording) {
-    if (!recording.armed || selectedTabId === undefined) throw new Error("已有录制正在进行");
-    id = recording.id;
-    recording = undefined;
-  }
+  if (recording && (!recording.armed || selectedTabId === undefined)) throw new Error("已有录制正在进行");
   const tab = selectedTabId === undefined
     ? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]
     : await chrome.tabs.get(selectedTabId);
   const url = webUrl(tab?.url);
+  // Validate before consuming an armed recording, so a failed attempt keeps it armed
+  // and Fairy's state stays in step with ours.
   if (selectedTabId !== undefined && (!url || !tab.active || !await hasAccess(url))) throw new Error("请在当前网页授权录制");
+  if (recording?.armed) {
+    id = recording.id;
+    recording = undefined;
+  }
   if (selectedTabId === undefined && (!url || !await hasAccess(url))) {
     recording = { id, armed: true };
     await chrome.action.setBadgeText({ text: "!" });
@@ -189,6 +268,7 @@ async function stopRecording(save) {
   const rec = recording;
   if (!rec || rec.stopping) return;
   rec.stopping = true;
+  clearTimeout(rec.retry);
   if (rec.documentId) {
     await chrome.tabs.sendMessage(rec.tabId, { type: "stop_record" }, { documentId: rec.documentId }).catch(() => {});
   }
@@ -199,9 +279,11 @@ async function stopRecording(save) {
 
 chrome.tabs.onUpdated.addListener((id, change) => {
   const rec = recording;
-  if (rec?.tabId !== id || rec.stopping) return;
-  if (change.status === "loading") rec.needsAttach = true;
-  if (change.status === "complete" || change.url) void queueRecorder(rec);
+  if (rec?.tabId === id && !rec.stopping && (change.status || change.url)) void queueRecorder(rec);
+  // A new document invalidates the one a replay run was bound to.
+  for (const run of runs.values()) {
+    if (run.tabId === id && change.status === "loading") run.documentId = undefined;
+  }
 });
 
 chrome.tabs.onRemoved.addListener(id => {
@@ -243,23 +325,40 @@ async function page(run, tab, message) {
   if (!await hasAccess(webUrl(tab.url))) {
     throw new Error("扩展没有此网站的权限。请在该网站通过扩展弹窗授权后重试");
   }
-  if (run.documentUrl !== tab.url || !run.documentId) {
-    try {
-      run.documentId = await inject(run.tabId, tab.url);
-      run.documentUrl = tab.url;
-    } catch {
-      return { code: "page_changed", error: "目标网页正在切换或禁止扩展访问" };
-    }
+  // Always confirm which document is live: the one used by the previous step may have
+  // been replaced by a reload or a form post back to the same URL.
+  try {
+    run.documentId = await inject(run.tabId, tab.url, run.documentId);
+    run.documentUrl = tab.url;
+  } catch {
+    run.documentId = undefined;
+    return { code: "page_changed", error: "目标网页正在切换或禁止扩展访问" };
   }
   if (run.closed) throw new Error("工作流标签页已关闭");
   try {
     return await chrome.tabs.sendMessage(run.tabId, { ...message, expectedUrl: tab.url }, { documentId: run.documentId });
   } catch {
     run.documentId = undefined;
-    const action = message.type === "run_step" && ["click", "fill", "select", "submit"].includes(message.step.op);
+    const action = message.type === "run_step" && ["click", "fill", "select", "submit", "press", "upload"].includes(message.step.op);
     if (action) return { error: "网页在操作期间切换，无法确认操作结果" };
     return { code: "page_changed", error: "目标网页正在切换" };
   }
+}
+
+async function surface(run) {
+  const tab = await tabFor(run, false);
+  if (tab.active) return null;
+  const [previous] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+  await chrome.tabs.update(run.tabId, { active: true });
+  return { previous: previous?.id };
+}
+
+// Give the window back to the tab the user had, unless they have moved on.
+async function unsurface(run, surfaced) {
+  try {
+    const tab = await chrome.tabs.get(run.tabId);
+    if (tab.active && surfaced.previous !== undefined) await chrome.tabs.update(surfaced.previous, { active: true });
+  } catch {}
 }
 
 async function focusTab(run, tab) {
@@ -272,23 +371,60 @@ async function focusTab(run, tab) {
 
 function matchPage(target, actual) {
   const url = webUrl(actual);
-  return !!url && (target === url.href || target === recordedUrl(url));
+  if (!url) return false;
+  // Workflows saved before queries were kept name the path alone.
+  const bare = webUrl(target);
+  return target === url.href || target === recordedUrl(url) || (!!bare && !bare.search && target === url.origin + url.pathname);
 }
 
 async function waitForLogin(run, step, ws) {
-  if (step.readyUrl && !allowed(step.readyUrl, run.domains)) throw new Error("登录完成地址不在授权范围内");
+  for (const url of [step.readyUrl, step.loginUrl]) {
+    if (url && !allowed(url, run.domains)) throw new Error("登录相关地址不在授权范围内");
+  }
   const started = Date.now();
   const autoWait = Math.min(step.autoWaitMs ?? 4000, 30000);
   const timeout = Math.max(autoWait, Math.min(step.timeoutMs ?? 180000, 600000));
+  const target = typeof step.readySelector === "string" ? { css: step.readySelector } : step.readySelector;
   let notified = false;
+  let triedReady = false;
+  let triedLogin = false;
+  let calmSince = 0;
   do {
     const tab = await tabFor(run, false);
-    if (allowed(tab.url, run.domains) && (!step.readyUrl || matchPage(step.readyUrl, tab.url)) && tab.status === "complete") {
-      const target = typeof step.readySelector === "string" ? { css: step.readySelector } : step.readySelector;
-      const result = await page(run, tab, { type: "run_step", step: { op: "wait_for", locator: target, loginReady: true } });
-      if (result.ok) return result;
-    }
-    if (!notified && Date.now() - started >= autoWait) {
+    const settled = tab.status === "complete" && allowed(tab.url, run.domains) && !(tab.pendingUrl && tab.pendingUrl !== tab.url);
+    let loginVisible = false;
+    let atReady = false;
+    if (settled) {
+      atReady = !step.readyUrl || matchPage(step.readyUrl, tab.url);
+      // A page the extension cannot read yet (no host permission, mid-navigation)
+      // is simply "not ready"; keep waiting instead of failing the run.
+      const probe = await page(run, tab, {
+        type: "run_step", step: { op: "wait_for", locator: atReady ? target : undefined, loginReady: true },
+      }).catch(() => null);
+      loginVisible = !!probe?.login;
+      if (atReady && probe?.ok) return probe;
+      const calm = !!probe && !probe.login && probe.code !== "page_changed";
+      calmSince = calm ? calmSince || Date.now() : 0;
+      // Already signed in but on another page: give the redirect a moment, then
+      // open the page the demonstration reached after logging in.
+      if (!atReady && !triedReady && calmSince && Date.now() - calmSince >= 1500) {
+        triedReady = true;
+        await chrome.tabs.update(run.tabId, { url: step.readyUrl });
+        await pause(300);
+        continue;
+      }
+      // On the right page with no login form for a good while, but the marker the
+      // demonstration expected is missing (the site may have been redesigned). Go on
+      // and let the next step's own lookup and repair decide.
+      if (atReady && calmSince && Date.now() - calmSince >= autoWait + 8000) return { ok: true, assumed: true };
+    } else calmSince = 0;
+    if (!notified && Date.now() - started >= autoWait && !(atReady && calmSince)) {
+      // Not signed in and no login form in sight: show the login page from the
+      // demonstration so the user has somewhere to sign in.
+      if (settled && !atReady && !loginVisible && step.loginUrl && !triedLogin && !matchPage(step.loginUrl, tab.url)) {
+        triedLogin = true;
+        await chrome.tabs.update(run.tabId, { url: step.loginUrl });
+      }
       // A login redirect can be on an identity provider outside the allowlist.
       // Surface the owned tab for the user without injecting there.
       await focusTab(run, tab);
@@ -343,7 +479,8 @@ async function downloadResult(run, capture) {
 
 async function runStep(run, step, approved, ws) {
   if (step.op === "wait_for_login") return waitForLogin(run, step, ws);
-  const deadline = Date.now() + Math.min(step.timeoutMs ?? 8000, 30000);
+  // Generous by default: a slow page is far more common than a broken one.
+  const deadline = Date.now() + Math.min(step.timeoutMs ?? STEP_TIMEOUT_MS, 30000);
   if (step.op === "navigate" || step.op === "wait_navigation") {
     if (!allowed(step.url, run.domains)) throw new Error("导航地址不在授权范围内");
     const tab = await tabFor(run);
@@ -351,15 +488,45 @@ async function runStep(run, step, approved, ws) {
       await chrome.tabs.update(run.tabId, { url: step.url });
       return { ok: true };
     }
-    do {
-      const current = await tabFor(run);
-      if (current.status === "complete" && matchPage(step.url, current.url)) return { ok: true };
-      await pause(200);
-    } while (Date.now() < deadline);
+    // A navigation an action causes is the right one when it reached the same page
+    // (path) and the address changed: the exact query may carry the run's own
+    // parameters (a search term), not the demonstration's.
+    const caused = url => {
+      const target = webUrl(step.url), actual = webUrl(url);
+      return step.op === "wait_navigation" && !!target && !!actual && run.beforeAction !== undefined
+        && target.origin + target.pathname === actual.origin + actual.pathname && url !== run.beforeAction;
+    };
+    const arrived = async until => {
+      do {
+        const current = await tabFor(run, false);
+        if (current.status === "complete" && (matchPage(step.url, current.url) || caused(current.url))) return true;
+        await pause(200);
+      } while (Date.now() < until);
+      return false;
+    };
+    if (await arrived(deadline)) {
+      run.lastGoodUrl = step.url;
+      return { ok: true };
+    }
+    if (await loginWall(run)) return { code: "login_required", error: "网站要求重新登录" };
+    // The action that should have led here did not. When it was harmless to reach
+    // the page directly (not the result of a form post or a confirmed action), do so.
+    if (step.op === "wait_navigation" && step.openDirectly) {
+      await chrome.tabs.update(run.tabId, { url: step.url });
+      if (await arrived(Date.now() + STEP_TIMEOUT_MS)) {
+        run.lastGoodUrl = step.url;
+        return { ok: true, openedDirectly: true };
+      }
+      if (await loginWall(run)) return { code: "login_required", error: "网站要求重新登录" };
+    }
     return { error: "等待页面导航超时" };
   }
   let result;
-  do {
+  let scrolledOnce = false;
+  let misses = 0;
+  let surfaced = null;
+  try {
+  while (Date.now() < deadline) {
     const tab = await tabFor(run);
     if (tab.status !== "complete" || !allowed(tab.url, run.domains)) {
       await pause(200);
@@ -372,6 +539,10 @@ async function runStep(run, step, approved, ws) {
         capture = { page: tab.url, link: intent.url, ids: new Set() };
         run.download = capture;
       }
+      // Read a page only once it has stopped changing (a table re-rendering after
+      // the previous step's request, say).
+      if (step.op === "extract") await page(run, tab, { type: "settle", ms: 600, max: 6000 }).catch(() => {});
+      if (["click", "press", "submit", "select", "fill", "upload"].includes(step.op)) run.beforeAction = tab.url;
       result = await page(run, tab, { type: "run_step", step, approved });
       if (result?.navigateInTab) {
         if (!allowed(result.navigateInTab, run.domains)) throw new Error("链接地址不在工作流授权的网站内");
@@ -379,14 +550,72 @@ async function runStep(run, step, approved, ws) {
         await chrome.tabs.update(run.tabId, { url: result.navigateInTab });
         result = { ok: true };
       }
-      if (result?.ok) return capture ? await downloadResult(run, capture) : result;
-      if (result?.code !== "locator_missing" && result?.code !== "page_changed") return result;
+      if (result?.ok) {
+        run.lastGoodUrl = tab.url;
+        if (["click", "press", "submit", "select"].includes(step.op) && !capture) {
+          // Let the page react before the next step looks at it.
+          const after = await tabFor(run, false);
+          if (after.status === "complete" && after.url === tab.url) {
+            await page(run, after, { type: "settle", ms: 400, max: 3000 }).catch(() => {});
+          }
+        }
+        return capture ? await downloadResult(run, capture) : result;
+      }
+      if (!["locator_missing", "page_changed", "not_ready"].includes(result?.code)) return result;
+      // Scrolling to load more does nothing in a background tab: Chrome stops
+      // rendering it, and lazy lists load on render (IntersectionObserver). Show the
+      // run's tab in its window for a moment, without focusing the window.
+      if (result?.scrolled) scrolledOnce = true;
+      if (scrolledOnce && result?.code === "locator_missing" && ++misses >= 2 && !surfaced) surfaced = await surface(run);
     } finally {
       run.download = undefined;
     }
     await pause(200);
-  } while (Date.now() < deadline);
+  }
   return result || { error: "等待目标网页加载超时" };
+  } finally {
+    if (surfaced) await unsurface(run, surfaced);
+  }
+}
+
+// Is the tab showing a login (a form with a password, or a sign-in site outside the
+// workflow's own domains)?
+async function loginWall(run) {
+  const tab = await tabFor(run, false);
+  if (!allowed(tab.url, run.domains)) return !!webUrl(tab.url);
+  if (tab.status !== "complete") return false;
+  const probe = await page(run, tab, { type: "probe" }).catch(() => null);
+  return !!probe?.login;
+}
+
+// The session ran out mid-run: show the tab, let the user sign in, then go back to
+// where the run was so the interrupted step can be tried again.
+async function recoverLogin(run, url, ws) {
+  const back = url && allowed(url, run.domains) ? url : run.lastGoodUrl;
+  await focusTab(run, await tabFor(run, false));
+  send({ type: "login_needed", runId: run.id }, ws);
+  const deadline = Date.now() + 600000;
+  let calmSince = 0;
+  for (;;) {
+    if (Date.now() > deadline) return { error: "等待重新登录超时" };
+    const tab = await tabFor(run, false);
+    const settled = tab.status === "complete" && allowed(tab.url, run.domains) && !(tab.pendingUrl && tab.pendingUrl !== tab.url);
+    const probe = settled ? await page(run, tab, { type: "probe" }).catch(() => null) : null;
+    calmSince = probe && !probe.login && probe.code !== "page_changed" ? calmSince || Date.now() : 0;
+    if (calmSince && Date.now() - calmSince >= 1500) break;
+    await pause(300);
+  }
+  const tab = await tabFor(run, false);
+  if (back && !matchPage(back, tab.url)) {
+    await chrome.tabs.update(run.tabId, { url: back });
+    const until = Date.now() + STEP_TIMEOUT_MS;
+    while (Date.now() < until) {
+      const current = await tabFor(run, false);
+      if (current.status === "complete" && matchPage(back, current.url)) break;
+      await pause(200);
+    }
+  }
+  return { ok: true };
 }
 
 async function command(message, ws) {
@@ -428,8 +657,26 @@ async function command(message, ws) {
       if (run && (message.tabId === undefined || run.tabId === message.tabId)) await closeRun(run);
       return { ok: true };
     }
+    case "release_tab": {
+      // A failed run leaves its tab open where it stopped, no longer owned by Fairy.
+      const pending = opening.get(message.runId);
+      if (pending) pending.cancelled = true;
+      const run = runs.get(message.runId);
+      if (run && run.tabId === message.tabId) {
+        run.closed = true;
+        runs.delete(run.id);
+        if (run.documentId) {
+          await chrome.tabs.sendMessage(run.tabId, { type: "end_run", expectedUrl: run.documentUrl }, {
+            documentId: run.documentId,
+          }).catch(() => {});
+        }
+      }
+      return { ok: true };
+    }
     case "run_step":
       return runStep(owned(message), message.step, message.approved === true, ws);
+    case "recover_login":
+      return recoverLogin(owned(message), message.url, ws);
     case "bring_to_front": {
       const run = owned(message);
       await focusTab(run, await tabFor(run));
@@ -451,7 +698,7 @@ async function local(message, sender) {
         || sender.documentId !== rec.documentId
         || webUrl(sender.url)?.origin !== webUrl(rec.documentUrl)?.origin) return {};
     if (message.type === "record_event") {
-      if (["click", "submit", "select"].includes(message.step.op)) rec.lastAction = { ...message.step, at: Date.now() };
+      if (["click", "submit", "select", "press"].includes(message.step.op)) rec.lastAction = { ...message.step, at: Date.now() };
       trace(rec, message.step);
     } else if (message.type === "mark_parameter") {
       send(message);

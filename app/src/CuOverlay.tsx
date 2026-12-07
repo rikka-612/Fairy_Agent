@@ -12,6 +12,8 @@ export type ComputerUseStatus = {
   foreground: boolean;
   visible?: boolean;
   esc: boolean;
+  /** Recording a workflow: Fairy watches the user's demonstration. */
+  learning?: boolean;
 };
 
 export function useComputerUseStatus() {
@@ -35,8 +37,24 @@ export function useComputerUseStatus() {
 }
 
 export default function CuOverlay() {
-  const { app, fullOverlay, foreground, visible, stopping, esc } = useComputerUseStatus();
+  const { app, fullOverlay, foreground, visible, stopping, esc, learning } = useComputerUseStatus();
   if (!(visible ?? (fullOverlay || foreground))) return null;
+  if (learning) {
+    return (
+      <div className="cuo cuo-learning">
+        <div className="cuo-glow" />
+        <div className="cuo-head">
+          <div className="cuo-eye">
+            <FairyEye size={68} state="hint" />
+          </div>
+          <div className="cuo-banner">
+            <span className="cuo-dot" />
+            <span className="cuo-title">Fairy is learning</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="cuo">
       <div className="cuo-glow" />
