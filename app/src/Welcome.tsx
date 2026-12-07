@@ -39,7 +39,7 @@ type SlotState = {
 
 const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
 const SEARCH_HINT = "For searching the web, I'd love DeepSeek.";
-const CODEX_HINT = "Using your local Codex CLI for heavy lifting — proxy will be handled automatically.";
+const CODEX_HINT = "Using your local Codex CLI for heavy lifting.";
 
 const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   {
