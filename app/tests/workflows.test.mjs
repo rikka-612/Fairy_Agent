@@ -76,7 +76,7 @@ function bridgeFixture() {
     storage: { local: { setAccessLevel: async () => {}, get: async () => ({}) } },
     alarms: { create: async () => {}, onAlarm: listener() },
     runtime: { onStartup: listener(), onInstalled: listener(), onMessage: listener() },
-    permissions: { contains: async () => true },
+    permissions: { contains: async () => true, onAdded: { addListener() {} } },
     downloads: { onCreated: listener() },
     scripting: { executeScript: async options => {
       actions.push(options.files ? "inject" : options.world === "MAIN" ? "shim" : "guard");

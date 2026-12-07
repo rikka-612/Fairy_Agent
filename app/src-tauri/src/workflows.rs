@@ -326,6 +326,10 @@ struct TraceEvent {
     /// Upload: the click that only opened the file chooser.
     #[serde(default)]
     opener: String,
+    /// Click on a link that opened in a new tab: where it led. The demonstration went
+    /// there, so its site is allowed on replay.
+    #[serde(default)]
+    opens: String,
     #[serde(default, skip_deserializing)]
     parameter: bool,
     /// Ids of earlier edits of the same field merged into this event.
@@ -1404,13 +1408,17 @@ struct WorkflowInfo {
     fields_confirmed: bool,
     last_run_at: Option<String>,
     run_count: u64,
+    /// What each step does, briefly (first 20).
+    steps: Vec<String>,
 }
 
 impl From<Workflow> for WorkflowInfo {
     fn from(w: Workflow) -> Self {
         let fields = fields(&w);
+        let steps = w.steps.iter().filter(|s| s.op != Op::Checkpoint).take(20)
+            .map(|s| format!("{} {}", s.op.label(), bounded(s.label(), 60)).trim().to_owned()).collect();
         Self { id: w.id, name: w.name, description: w.description, runner: w.runner, params: w.params, fields,
-            fields_confirmed: w.fields_confirmed, last_run_at: w.last_run_at, run_count: w.run_count }
+            fields_confirmed: w.fields_confirmed, last_run_at: w.last_run_at, run_count: w.run_count, steps }
     }
 }
 
@@ -1744,6 +1752,10 @@ fn build_workflow(recording: Recording, plan: CompilePlan) -> Result<Workflow, S
     let mut typed: Vec<String> = Vec::new();
     for (index, event) in events.iter().enumerate() {
         let mut step = event.step.clone();
+        if let Some(url) = (step.op == Op::Click).then(|| web_url(&event.opens)).flatten() {
+            let host = host_of(&url);
+            if !allowed_domains.contains(&host) { allowed_domains.push(host); }
+        }
         match step.op {
             Op::Navigate => {
                 let Some(url) = step.url.as_deref().and_then(web_url) else { continue };
@@ -1902,9 +1914,16 @@ async fn compile_and_save(app: &AppHandle, recording: Recording) -> Result<Strin
     let used_fallback = plan.is_none();
     let mut workflow = build_workflow(recording, plan.unwrap_or_default())?;
     workflow.review = used_fallback;
+    let fields = fields(&workflow);
+    // Nothing to classify: there is nothing for the user to confirm.
+    if fields.is_empty() { workflow.fields_confirmed = true; }
     st.workflows.save_new(&workflow)?;
-    let mut summary = format!("已保存工作流「{}」，共 {} 步。请确认这些字段以后怎么填：", workflow.name, workflow.steps.len());
-    for field in fields(&workflow) {
+    let mut summary = if fields.is_empty() {
+        format!("已保存工作流「{}」，共 {} 步，没有需要填写的字段。", workflow.name, workflow.steps.len())
+    } else {
+        format!("已保存工作流「{}」，共 {} 步。请确认这些字段以后怎么填：", workflow.name, workflow.steps.len())
+    };
+    for field in &fields {
         let how = match field.kind.as_str() {
             "fixed" => format!("固定为「{}」", bounded(&value_text(field.value.as_ref()), 40)),
             "user" => "每次由你提供".to_owned(),
@@ -1913,7 +1932,7 @@ async fn compile_and_save(app: &AppHandle, recording: Recording) -> Result<Strin
         };
         summary.push_str(&format!("\n· {}：{how}", bounded(&field.label, 40)));
     }
-    summary.push_str("\n可以在下方卡片里调整并确认，也可以直接告诉我哪里要改。");
+    if !fields.is_empty() { summary.push_str("\n可以在下方卡片里调整并确认，也可以直接告诉我哪里要改。"); }
     if used_fallback { summary.push_str("模型整理暂不可用，已按原示范顺序保存；第一次运行前会再判断哪些步骤需要你确认。"); }
     notice(app, &summary, Some(&format!("workflow:{}", workflow.id)));
     Ok(workflow.name)
@@ -2862,6 +2881,21 @@ mod tests {
             other => panic!("unknown stage {other}"),
         };
         fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_link_opened_in_a_new_tab_allows_its_site() {
+        let mut recording = Recording::new("t".into(), "平台".into(), String::new());
+        for event in [
+            json!({"op":"navigate","url":"https://www.deepseek.com/"}),
+            json!({"id":"c","op":"click","locator":{"role":"link","name":"API 开放平台"},"navigation":true,"opens":"https://platform.deepseek.com/usage"}),
+        ] {
+            recording.add(serde_json::from_value(event).unwrap());
+        }
+        let workflow = build_workflow(recording, CompilePlan::default()).unwrap();
+        assert_eq!(workflow.allowed_domains, vec!["www.deepseek.com".to_owned(), "platform.deepseek.com".to_owned()]);
+        // Nothing to fill in: nothing for the user to confirm.
+        assert!(fields(&workflow).is_empty());
     }
 
     #[test]

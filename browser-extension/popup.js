@@ -42,6 +42,9 @@ el("pair").addEventListener("submit", async event => {
 async function grant(type) {
   if (!origin) return;
   try {
+    // If the permission bubble closes this popup, the background finishes the job.
+    // Not awaited: the request below must run in the popup's user gesture.
+    void ask("pending_grant", { kind: type, tabId: tab.id, origin });
     // This call must run in the popup's user gesture.
     if (!await chrome.permissions.request({ origins: [origin] })) localError = "请允许扩展访问当前网站";
     else localError = (await ask(type, { tabId: tab.id })).error || "";

@@ -12,6 +12,9 @@ let retryDelay = 500;
 let heartbeat;
 let lastMessage = 0;
 let error = "";
+// What the popup asked for just before requesting a site permission: the permission
+// bubble can close the popup, so the step after the grant happens here.
+let pendingGrant;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function send(message, ws = socket) {
@@ -263,6 +266,25 @@ async function startRecording(id, selectedTabId) {
   }
   return { ok: true };
 }
+
+// The site permission the popup asked for was granted: finish what it was asked to do,
+// in case the permission bubble closed the popup before it could.
+chrome.permissions.onAdded.addListener(async ({ origins = [] }) => {
+  const grant = pendingGrant;
+  if (!grant || !origins.includes(grant.origin) || Date.now() - grant.at > 120000) return;
+  pendingGrant = undefined;
+  try {
+    error = "";
+    if (grant.type === "start_record") {
+      if (!connected) throw new Error("请先连接 Fairy");
+      if (!(recording && !recording.armed && recording.tabId === grant.tabId)) await startRecording(crypto.randomUUID(), grant.tabId);
+    } else if (recording?.tabId === grant.tabId) {
+      await queueRecorder(recording);
+    }
+  } catch (err) {
+    error = err.message;
+  }
+});
 
 async function stopRecording(save) {
   const rec = recording;
@@ -731,10 +753,17 @@ async function local(message, sender) {
       await connect();
       return {};
     }
+    case "pending_grant":
+      pendingGrant = { type: message.kind, tabId: message.tabId, origin: message.origin, at: Date.now() };
+      return {};
     case "start_record":
+      if (pendingGrant?.tabId === message.tabId) pendingGrant = undefined;
       if (!connected) throw new Error("请先连接 Fairy");
+      // Already started after the grant, while the popup was waiting.
+      if (recording && !recording.armed && recording.tabId === message.tabId) return { ok: true };
       return startRecording(crypto.randomUUID(), message.tabId);
     case "authorize":
+      if (pendingGrant?.tabId === message.tabId) pendingGrant = undefined;
       if (recording?.tabId === message.tabId) await queueRecorder(recording);
       return {};
     case "stop_record":

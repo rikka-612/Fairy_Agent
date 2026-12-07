@@ -88,6 +88,7 @@ type WorkflowInfo = {
   params: { name: string; description: string; default?: ParamValue; multiple?: boolean; kind?: "file"; from?: string }[];
   fields: Field[];
   fieldsConfirmed: boolean;
+  steps?: string[];
 };
 type WorkflowResult = { outputs: unknown[]; last_download: string | null; healed_steps: number };
 
@@ -207,6 +208,8 @@ export function WorkflowCard({ id }: { id: string }) {
   return (
     <form className="mail-form workflow-card" onSubmit={run}>
       {info && <FieldsEditor id={id} info={info} />}
+      {info && !info.params.length && !info.fields.length && !!info.steps?.length &&
+        <ol className="workflow-steps">{info.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>}
       {info?.params.map(param => {
         const initial = Array.isArray(param.default) ? param.default.join("\n") : String(param.default ?? "");
         const props = {

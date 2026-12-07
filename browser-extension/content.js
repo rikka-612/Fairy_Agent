@@ -361,7 +361,10 @@
     const anchor = el.closest("a[href]");
     const id = crypto.randomUUID();
     lastClick = { id, at: performance.now() };
-    emit({ id, op: "click", locator: locator(el),
+    // A link that opens another tab: the recording stays here, so note where it led.
+    const target = anchor && (anchor.target || anchor.ownerDocument.querySelector("base[target]")?.target);
+    const opens = target && target.toLowerCase() !== "_self" && !anchor.hasAttribute("download") ? anchor.href : undefined;
+    emit({ id, op: "click", locator: locator(el), opens,
       navigation: !!anchor || submits(el),
       expectDownload: !!anchor?.hasAttribute("download"), incidental });
   }
