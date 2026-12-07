@@ -79,6 +79,7 @@ function bridgeFixture() {
     permissions: { contains: async () => true, onAdded: { addListener() {} } },
     downloads: { onCreated: listener() },
     webNavigation: { onCompleted: listener(), getAllFrames: async () => [] },
+    debugger: { attach: async () => {}, detach: async () => {}, sendCommand: async () => ({}), onDetach: listener(), onEvent: listener() },
     scripting: { executeScript: async options => {
       actions.push(options.files ? "inject" : options.world === "MAIN" ? "shim" : "guard");
       return [{ result: true, documentId: state.document }];

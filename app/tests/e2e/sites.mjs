@@ -3,6 +3,7 @@
 // variant that simulates a redesign, a slower load, or an overlay.
 import http from "node:http";
 import { extraRoutes } from "./sites2.mjs";
+import { moreRoutes } from "./sites3.mjs";
 
 const page = (title, body, script = "") => `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${title}</title>
 <style>body{font:14px system-ui;margin:24px;min-height:1400px} button,input,select,textarea{font:inherit;margin:4px}
@@ -213,7 +214,7 @@ export function startSites() {
     },
   };
 
-  Object.assign(routes, extraRoutes({ site, note, page, sessionOf }));
+  Object.assign(routes, extraRoutes({ site, note, page, sessionOf }), moreRoutes({ site, note, page }));
 
   function sessionOf(req) {
     return /(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie || "")?.[1];

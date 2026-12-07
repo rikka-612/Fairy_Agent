@@ -480,6 +480,8 @@
     lastDown = null;
     emitted = new WeakMap();
     if (frame) {
+      // No bar here, but the frame's own confirm dialogs are recorded like the page's.
+      dialogMode("record");
       checkLoginForm();
       return;
     }
@@ -683,6 +685,28 @@
       frameY += box.top + frame.clientTop;
       if (deepElementFromPoint(frame.ownerDocument, frameX, frameY) !== frame) return null;
     }
+    return { x, y, top: { x: frameX, y: frameY } };
+  }
+
+  // The nearest enclosing element that is shown: the part of a hover menu to point at.
+  function visibleAncestor(el) {
+    for (let node = el.parentElement; node && node !== node.ownerDocument.body; node = node.parentElement) {
+      const box = node.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0 && node.checkVisibility?.({ visibilityProperty: true }) !== false) return node;
+    }
+    return null;
+  }
+
+  // An element's center in the tab's top-level viewport (through same-origin frames).
+  function screenCenter(el) {
+    el.scrollIntoView({ block: "center", inline: "nearest" });
+    const box = el.getBoundingClientRect();
+    let x = box.left + Math.min(box.width / 2, 40), y = box.top + box.height / 2;
+    for (let frame = el.ownerDocument.defaultView.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+      const f = frame.getBoundingClientRect();
+      x += f.left + frame.clientLeft;
+      y += f.top + frame.clientTop;
+    }
     return { x, y };
   }
 
@@ -732,11 +756,20 @@
   // Act, answering any native dialog the action opens the way the demonstration did.
   // A confirm the demonstration never saw is declined and reported: the page may be
   // asking something new, and saying yes blindly is not safe.
-  function withDialogs(step, act) {
+  function armDialogs(step) {
     const root = document.documentElement;
     root.dataset.fairyAnswer = step.dialog === true ? "accept" : "dismiss";
     delete root.dataset.fairySeen;
-    const result = act();
+  }
+
+  function withDialogs(step, act) {
+    armDialogs(step);
+    return dialogOutcome(step, act());
+  }
+
+  // What the page asked in a dialog during the action, and whether that is acceptable.
+  function dialogOutcome(step, result) {
+    const root = document.documentElement;
     const seen = root.dataset.fairySeen && JSON.parse(root.dataset.fairySeen);
     delete root.dataset.fairySeen;
     root.dataset.fairyAnswer = "dismiss";
@@ -790,6 +823,12 @@
     }
     if (step.op === "wait_for" && !step.locator) return { ok: document.readyState === "complete" };
     const el = step.op === "extract" && !step.locator ? document.body : resolve(step.locator);
+    if (!el && message.trusted && step.op === "click") {
+      // Present but hidden: often an item of a menu that opens on hover.
+      const hidden = resolve(step.locator, { hidden: true });
+      const shown = hidden && visibleAncestor(hidden);
+      if (shown) return { code: "hover_needed", point: screenCenter(shown) };
+    }
     if (!el || (step.op !== "extract" && el.matches(":disabled,[aria-disabled=true]"))) {
       // A login form instead of the expected page: the session ran out mid-run.
       if (!el && loginVisible()) return { error: "网站要求重新登录", code: "login_required" };
@@ -823,6 +862,12 @@
           return { error: "该表单会打开另一个浏览上下文" };
         }
         if (typeof el.click !== "function") return { error: "此元素无法点击" };
+        // Real input: Fairy clicks at this point with the actual mouse; the answer to
+        // any dialog the click raises is set now and checked afterwards (dialog_result).
+        if (message.trusted) {
+          armDialogs(step);
+          return { realClick: point.top };
+        }
         return withDialogs(step, () => { pointerClick(el, point); return { ok: true }; });
       }
       case "press": {
@@ -904,7 +949,9 @@
     // may have changed it since the last step).
     else if (message.type === "end_run") dialogMode(null);
     else if (!message.expectedUrl || message.expectedUrl !== location.href) return reply({ error: "目标网页已更改", code: "page_changed" });
-    else if (message.type === "run_step") {
+    else if (message.type === "dialog_result") {
+      return reply(dialogOutcome(message.step, { ok: true }));
+    } else if (message.type === "run_step") {
       // During a run, dialogs never block the page and leaving it is never held up.
       dialogMode("replay");
       try { return reply(step(message)); } catch { return reply({ error: "网页拒绝执行该操作" }); }

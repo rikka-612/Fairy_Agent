@@ -433,7 +433,58 @@ function owned(message) {
   return run;
 }
 
+// Real mouse input for a run (chrome.debugger): sites that ignore script-made clicks
+// (event.isTrusted) and menus that open only on hover need it. Attached at the first
+// click of a run and kept until the run ends; the browser shows a bar meanwhile. If it
+// cannot attach (DevTools open) or the user cancels the bar, clicks fall back to
+// script-made ones.
+async function useDebugger(run) {
+  if (run.debug) return run.debug === "attached";
+  try {
+    await chrome.debugger.attach({ tabId: run.tabId }, "1.3");
+    run.debug = "attached";
+    // A real click is a user action, so the browser may show its own dialogs (leave
+    // this page? on unsaved changes): answer them as replay does (below).
+    await chrome.debugger.sendCommand({ tabId: run.tabId }, "Page.enable").catch(() => {});
+    await pause(250); // the bar may shift the page; let it settle before measuring
+  } catch {
+    run.debug = "unavailable";
+  }
+  return run.debug === "attached";
+}
+
+function releaseDebugger(run) {
+  if (run.debug === "attached") chrome.debugger.detach({ tabId: run.tabId }).catch(() => {});
+  run.debug = "released";
+}
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  for (const run of runs.values()) {
+    if (run.tabId === source.tabId && run.debug === "attached") run.debug = reason === "canceled_by_user" ? "canceled" : "unavailable";
+  }
+});
+
+// Native dialogs raised by a real click: leaving the page is never held up, alerts are
+// acknowledged, a confirm gets the demonstration's answer, anything else is declined.
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (method !== "Page.javascriptDialogOpening") return;
+  const run = [...runs.values()].find(r => r.tabId === source.tabId && r.debug === "attached");
+  if (!run) return;
+  const accept = params.type === "beforeunload" || params.type === "alert" || (params.type === "confirm" && run.dialogAnswer === true);
+  chrome.debugger.sendCommand(source, "Page.handleJavaScriptDialog", { accept }).catch(() => {});
+});
+
+const mouse = (run, type, { x, y }, extra = {}) =>
+  chrome.debugger.sendCommand({ tabId: run.tabId }, "Input.dispatchMouseEvent", { type, x, y, ...extra });
+
+async function realClick(run, point) {
+  await mouse(run, "mouseMoved", point);
+  await mouse(run, "mousePressed", point, { button: "left", buttons: 1, clickCount: 1 });
+  await mouse(run, "mouseReleased", point, { button: "left", buttons: 0, clickCount: 1 });
+}
+
 async function closeRun(run) {
+  releaseDebugger(run);
   run.closed = true;
   runs.delete(run.id);
   await chrome.tabs.remove(run.tabId).catch(() => {});
@@ -496,7 +547,8 @@ async function framePage(run, tab, message, frameUrl) {
   try {
     await chrome.scripting.executeScript({ target, func: installDialogShim, world: "MAIN", injectImmediately: true }).catch(() => {});
     await chrome.scripting.executeScript({ target, files: ["content.js"], injectImmediately: true });
-    return await chrome.tabs.sendMessage(run.tabId, { ...message, expectedUrl: frame.url }, { documentId: frame.documentId });
+    // Script-made input here: the frame's own coordinates are not the tab's.
+    return await chrome.tabs.sendMessage(run.tabId, { ...message, trusted: false, expectedUrl: frame.url }, { documentId: frame.documentId });
   } catch {
     const action = message.type === "run_step" && ["click", "fill", "select", "submit", "press", "upload"].includes(message.step.op);
     if (action) return { error: "内嵌框在操作期间切换，无法确认操作结果" };
@@ -713,6 +765,8 @@ async function runStep(run, step, approved, ws) {
   let scrolledOnce = false;
   let misses = 0;
   let surfaced = null;
+  let hovers = 0;
+  const real = step.op === "click" && await useDebugger(run);
   try {
   while (Date.now() < deadline) {
     const tab = await tabFor(run);
@@ -731,7 +785,31 @@ async function runStep(run, step, approved, ws) {
       // the previous step's request, say).
       if (step.op === "extract") await page(run, tab, { type: "settle", ms: 600, max: 6000 }).catch(() => {});
       if (["click", "press", "submit", "select", "fill", "upload"].includes(step.op)) run.beforeAction = tab.url;
-      result = await page(run, tab, { type: "run_step", step, approved });
+      result = await page(run, tab, { type: "run_step", step, approved, trusted: real && run.debug === "attached" });
+      // The target is in a menu that opens on hover: move the real mouse over the
+      // part of the menu that shows, then look again (menus can nest).
+      if (result?.code === "hover_needed") {
+        if (hovers++ < 4 && run.debug === "attached") {
+          await mouse(run, "mouseMoved", result.point).catch(() => {});
+          await pause(350);
+          continue;
+        }
+        result = { error: "找不到可用的目标元素", code: "locator_missing" };
+      }
+      if (result?.realClick) {
+        try {
+          run.dialogAnswer = step.dialog;
+          await realClick(run, result.realClick);
+        } catch {
+          result = { error: "无法点击目标（浏览器调试连接已断开）", code: "not_ready" };
+          continue;
+        }
+        // Did the click raise a dialog the page answered? A new document means the
+        // click navigated, which is fine.
+        const after = await tabFor(run, false);
+        const dialogs = after.status === "complete" ? await page(run, after, { type: "dialog_result", step }).catch(() => null) : null;
+        result = dialogs?.error && dialogs.code !== "page_changed" ? dialogs : { ok: true };
+      }
       if (result?.navigateInTab) {
         if (!allowed(result.navigateInTab, run.domains)) throw new Error("链接地址不在工作流授权的网站内");
         await tabFor(run);
@@ -855,6 +933,7 @@ async function command(message, ws) {
       if (pending) pending.cancelled = true;
       const run = runs.get(message.runId);
       if (run && run.tabId === message.tabId) {
+        releaseDebugger(run);
         run.closed = true;
         runs.delete(run.id);
         if (run.documentId) {
