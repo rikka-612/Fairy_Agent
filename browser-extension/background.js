@@ -210,8 +210,9 @@ async function attachRecorder(rec) {
     // Navigation shortly after an action was caused by it (links, buttons wired to
     // location.href, selects that reload): replay waits for it instead of forcing it.
     trace(rec, { op: "navigate", url: path, title: (tab.title || "").slice(0, 120),
-      follow: !!rec.lastAction && Date.now() - rec.lastAction.at < 2500 });
+      follow: rec.openedByAction || !!rec.lastAction && Date.now() - rec.lastAction.at < 2500 });
     rec.path = path;
+    rec.openedByAction = false;
   }
   let documentId;
   try {
@@ -306,6 +307,24 @@ chrome.tabs.onUpdated.addListener((id, change) => {
   for (const run of runs.values()) {
     if (run.tabId === id && change.status === "loading") run.documentId = undefined;
   }
+});
+
+// A link or button in the recorded tab opened a new tab (target=_blank, window.open):
+// the demonstration goes on there, so the recording follows it. Replay opens such
+// links in its own tab, so the recorded steps stay in one tab.
+chrome.tabs.onCreated.addListener(tab => {
+  const rec = recording;
+  if (!rec || rec.armed || rec.stopping || tab.openerTabId !== rec.tabId) return;
+  if (!rec.lastAction || Date.now() - rec.lastAction.at > 5000) return;
+  const previous = { tabId: rec.tabId, documentId: rec.documentId };
+  rec.tabId = tab.id;
+  rec.documentId = undefined;
+  rec.documentUrl = undefined;
+  rec.openedByAction = true;
+  if (previous.documentId) {
+    chrome.tabs.sendMessage(previous.tabId, { type: "stop_record" }, { documentId: previous.documentId }).catch(() => {});
+  }
+  void queueRecorder(rec);
 });
 
 chrome.tabs.onRemoved.addListener(id => {

@@ -1,11 +1,11 @@
 // Batch 2: long, multi-step record → compile → replay flows. Same setup as run.mjs:
 //   FAIRY_TEST_BINARY=<app_lib test binary> node tests/e2e/run2.mjs [name-filter]
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { compile, launchChrome, Page, pageForUrl, pairExtension, pause, record, replay, startBridge } from "./lib.mjs";
+import { compile, launchChrome, Page, pageForUrl, pairExtension, pause, record, replay, startBridge, until } from "./lib.mjs";
 import { startSites } from "./sites.mjs";
 
 const extensionSource = fileURLToPath(new URL("../../../browser-extension/", import.meta.url));
@@ -265,6 +265,38 @@ const scenarios = [
       assert.equal(report.approvals.length, 2, `approvals: ${JSON.stringify(report.approvals)}`);
       assert.ok(compiled.steps.some(step => step.review), "no field review before submitting");
       assert.equal(compiled.workflow.params.find(p => p.from)?.from, compiled.workflow.params.find(p => p.kind === "file")?.name, "金额 should be read from the invoice");
+      return { compiled, report };
+    },
+  },
+  {
+    name: "L12 官网点开控制台（新标签页）→ 账单 → 两次导出：录制跟到新标签页，重放在同一个标签页里完成",
+    async run({ env, site }) {
+      let consoleTab;
+      const messages = await record(env, site.url("/site-home"), async page => {
+        await page.click(byText("a", "进入控制台"));
+        consoleTab = await pageForUrl(env.cdp, url => url.endsWith("/console"));
+        await consoleTab.waitFor(`document.readyState === "complete"`);
+        await pause(600);
+        await consoleTab.click(byText("a", "账单"));
+        await consoleTab.waitFor(`location.pathname === "/console/bills" && document.readyState === "complete"`);
+        await pause(600);
+        await consoleTab.click(byText("a", "导出充值账单"));
+        await until(() => site.find("bill").length >= 1, 5000, 100, "first export");
+        await pause(800);
+        await consoleTab.click(byText("a", "导出赠送账单"));
+        await until(() => site.find("bill").length >= 2, 5000, 100, "second export");
+        await pause(800);
+      });
+      await consoleTab?.close();
+      const compiled = compileWith(messages);
+      const steps = compiled.steps;
+      assert.ok(steps.some(s => s.locator?.name === "账单"), `the console tab was not recorded: ${ops(compiled)}`);
+      assert.equal(steps.filter(s => s.expectDownload || s.expect_download).length, 2, `downloads: ${JSON.stringify(steps.map(s => [s.op, s.locator?.name, s.expectDownload ?? s.expect_download]))}`);
+      const log = since(site);
+      const report = await replay(env, compiled);
+      assert.deepEqual(log("bill").map(e => e.which), ["topup", "gift"]);
+      assert.equal(report.downloads.length, 2, JSON.stringify(report.downloads));
+      assert.ok(readFileSync(report.downloads[0], "utf8").startsWith("topup") && readFileSync(report.downloads[1], "utf8").startsWith("gift"));
       return { compiled, report };
     },
   },

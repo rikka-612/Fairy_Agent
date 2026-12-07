@@ -210,6 +210,14 @@ export function extraRoutes({ site, note, page, sessionOf }) {
       return { json: {} };
     },
 
+    // L12: a portal whose console opens in a new tab; its bills page has two exports.
+    "GET /site-home": () => page("官网", `<h1>官网</h1><a href="/console" target="_blank">进入控制台</a>`),
+    "GET /console": () => page("控制台", `<h1>控制台</h1><nav><a href="/console/bills">账单</a></nav>`),
+    "GET /console/bills": () => page("账单", `<h1>账单</h1>
+      <a href="/console/bills/topup.csv">导出充值账单</a> <a href="/console/bills/gift.csv">导出赠送账单</a>`),
+    "GET /console/bills/topup.csv": () => { note("bill", { which: "topup" }); return { file: "topup\n500\n", name: "topup.csv" }; },
+    "GET /console/bills/gift.csv": () => { note("bill", { which: "gift" }); return { file: "gift\n10\n", name: "gift.csv" }; },
+
     // L11: 个税住房租金专项附加扣除 — fields from a contract, a receipt, and the user.
     "GET /tax/rent": () => page("住房租金专项附加扣除", `
       <h1>住房租金专项附加扣除填报</h1><form id="f">
