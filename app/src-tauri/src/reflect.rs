@@ -15,8 +15,8 @@ use memory::{plain, SECTIONS, TENTATIVE};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// How often it runs.
-const EVERY_SECS: u64 = 24 * 3600;
+/// How often it runs (also runs on any new local calendar day).
+const EVERY_SECS: u64 = 6 * 3600;
 /// Unconfirmed guesses older than this are dropped.
 const FADE_DAYS: u64 = 60;
 /// Material per run, at most.
@@ -72,8 +72,13 @@ impl Reflector {
     }
 }
 
-/// Check every half hour (first shortly after start); reflect when a day has passed
-/// since the last run.
+fn local_day(ts: u64) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::from_timestamp(ts as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).date_naive())
+}
+
+/// Check every half hour (first shortly after start); reflect every 6 hours or whenever
+/// a new local calendar day has started (zero tokens when there is no new material).
 pub fn setup(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || loop {
@@ -81,7 +86,9 @@ pub fn setup(app: &AppHandle) {
         let due = {
             let st = app.state::<App>();
             let last = st.reflector.state.lock().unwrap().last_run;
-            session::now_secs().saturating_sub(last) >= EVERY_SECS
+            let now = session::now_secs();
+            let new_day = last > 0 && local_day(now) != local_day(last);
+            now.saturating_sub(last) >= EVERY_SECS || new_day
         };
         if due {
             let app = app.clone();
@@ -100,7 +107,7 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 - 工具链：常用的编程语言、框架、软件、设备\n\
 不要记：电脑配置、系统信息、目录和命令输出；一次性的任务、测试和临时状态；助手自己做了什么；只从一次任务结果里猜出来的东西。\
 助手或 agent 用了什么工具、跑了什么命令，不代表用户常用；只有用户自己提到或要求的才算。\n\
-证据来自用户自己说的话、用户反复在做的事，以及（若有）[desktop] 中的一天桌面轨迹（可辅助推断在做的项目、常用工具链与作息，但单次看到的记为 tentative=true，且不能凭 [desktop] 改动标着 [用户写的] 的条目）。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
+证据来自用户自己说的话、用户反复在做的事，以及（若有）[desktop] 中的桌面轨迹（可辅助推断在做的项目、常用工具链、作息，以及在玩的游戏/影音等兴趣娱乐并记入「兴趣与生活」，但单次看到的记为 tentative=true，且不能凭 [desktop] 改动标着 [用户写的] 的条目）。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
 但只在一段对话里看到、不完全确定的，tentative 设为 true（记为推测）。\n\
 材料里又提到了现有的某条（任何条目），说明它仍然成立，用 confirm。\n\
 人会变：和新材料冲突的条目要更新。情况变了（换了工作或学校、项目结束、换了工具、改了习惯）：有新情况用 replace，\
