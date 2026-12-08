@@ -50,7 +50,8 @@ const RULES: &str = "你是 Fairy，住在用户桌面上的助手（屏幕边�
 用户对正在做或做过的任务追加要求时，用 tell_task 转给同一个任务，不要另开；用户要停就 stop_task。\
 用户问到屏幕上的东西而你看不到时，调用 look_at_screen。\n\
 用户想给助手加能力、装 skill（技能说明包，比如一个 GitHub 链接或本地文件夹）时调用 install_skill；它会先显示确认卡片，用户点安装才算装上，别说成已经装好。\
-skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\n\
+skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\
+调研文献、精读论文、上网查资料写报告、润色或翻译学术文字这类以搜索、阅读和写作为主的活，用 start_task 派给后台助手（它能搜索和打开网页，并装有对应的 skill），不要用 start_computer_use。\n\
 用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
 用户可以用 api_key_setup(slot=...) 给不同模型槽位绑定不同供应商的官方 Key，再用 update_settings 切换到已配置的供应商。\n\
 后台任务支持内置助手（dsh）和本机 Codex CLI（codex）：如果用户说用 codex 来做某事，就在 start_task 里传 backend=\"codex\"；想切换默认后台引擎或配置 Codex 代理，用 update_settings 改 agent_backend / codex_proxy。\n\
@@ -1494,9 +1495,9 @@ fn model_history(d: &Data, mailbox: &str, scout: Option<&str>) -> Vec<Value> {
                 let content = match &m.reply_to {
                     Some(r) if !r.id.starts_with("scout-") && !d.messages.iter().rev().any(|m| m.id == r.id && m.is_scout_notice()) => {
                         let who = if r.role == "fairy" { "Fairy" } else { "用户自己" };
-                        format!("【回复 {who} 的消息：「{}」】\n{}", r.text, m.text)
+                        format!("【回复 {who} 的消息：「{}」】\n{}", expand_slash(&m.text), m.text)
                     }
-                    _ => m.text.clone(),
+                    _ => expand_slash(&m.text),
                 };
                 let content = if m.voice { format!("{}\n{content}", crate::voice::NOTE) } else { content };
                 json!({"role": "user", "content": content})
@@ -1546,6 +1547,32 @@ impl Drop for InFlight {
 
 /// Local offline escape hatch: `/key [primary|deep|fast|agent]` or `/apikey [...]`
 /// opens the API key form directly without calling any LLM, so users can never get locked out.
+/// Slash commands the user typed stay as typed in the chat; the model reads what
+/// they mean. `(command, meaning without arguments, meaning with arguments)`.
+const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
+    ("/record", "看我操作一遍，开始录制浏览器工作流。", "看我操作一遍，开始录制浏览器工作流。要录的是："),
+    ("/schedule", "列出我现在的定时安排。", "帮我加一个定时安排（提醒或定期做的事），按我说的时间和内容来："),
+    ("/workflow", "列出我保存的工作流。", "关于我保存的工作流："),
+    ("/watch", "列出我当前的持续跟踪项。", "关于持续跟踪："),
+    ("/wechat", "帮我连接个人微信。", "关于个人微信："),
+];
+
+/// What the model reads for a message: a known slash command becomes its meaning
+/// (the user still sees what they typed).
+fn expand_slash(text: &str) -> String {
+    let t = text.trim();
+    for (cmd, bare, with) in SLASH_COMMANDS {
+        let Some(rest) = t.strip_prefix(cmd) else { continue };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim();
+        let meaning = if rest.is_empty() { (*bare).to_string() } else { format!("{with}{rest}") };
+        return format!("（快捷命令 {cmd}）{meaning}");
+    }
+    text.to_string()
+}
+
 fn parse_local_key_command(text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
     let rest = trimmed
@@ -2758,6 +2785,16 @@ pub fn run_schedule_tool(st: &App, name: &str, args: &Value, by: &str) -> String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slash_commands_are_read_as_their_meaning() {
+        assert_eq!(super::expand_slash("/record"), "（快捷命令 /record）看我操作一遍，开始录制浏览器工作流。");
+        assert_eq!(super::expand_slash(" /schedule 每个工作日 9 点提醒我看邮件 "),
+            "（快捷命令 /schedule）帮我加一个定时安排（提醒或定期做的事），按我说的时间和内容来：每个工作日 9 点提醒我看邮件");
+        assert_eq!(super::expand_slash("/schedulex"), "/schedulex");
+        assert_eq!(super::expand_slash("/unknown 你好"), "/unknown 你好");
+        assert_eq!(super::expand_slash("帮我 /record"), "帮我 /record");
+    }
+
     use super::*;
 
     fn names(v: &serde_json::Value) -> Vec<String> {

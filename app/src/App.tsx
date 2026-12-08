@@ -141,13 +141,14 @@ type Live = {
 const STOPPED = "agent 已停止";
 type Status = "idle" | "thinking" | "done" | "error";
 
+// What a pick puts in the box: the command itself (the backend tells the model what
+// it means, fairy.rs `expand_slash`). /wechat and /watch still work when typed.
 const slashCommands = [
   { name: "/usage", hint: "查看模型用量详情", input: "/usage" },
+  { name: "/record", hint: "开始示范录制浏览器工作流", input: "/record" },
+  { name: "/workflow", hint: "查看和运行已保存的工作流", input: "/workflow" },
+  { name: "/schedule", hint: "定时任务 · 后面接一句话就是新加一个", input: "/schedule " },
   { name: "/key", hint: "更换 API Key · deep / fast / agent", input: "/key " },
-  { name: "/record", hint: "开始示范录制浏览器工作流", input: "看我操作一遍，开始录制浏览器工作流" },
-  { name: "/workflow", hint: "查看已保存的工作流", input: "列出我保存的工作流" },
-  { name: "/watch", hint: "查看持续跟踪项", input: "列出我当前的持续跟踪项" },
-  { name: "/wechat", hint: "连接或查看个人微信", input: "帮我连接个人微信" },
 ];
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
@@ -1275,6 +1276,169 @@ function TrackerPill() {
   );
 }
 
+type ScheduleItem = {
+  id: string;
+  kind: string;
+  title: string;
+  text: string;
+  next_run: number;
+  rule: string;
+  repeats: boolean;
+  by: string;
+  sender: string | null;
+};
+
+const scheduleKinds: Record<string, string> = { remind: "提醒", routine: "例行任务", followup: "跟进", mail_digest: "邮件摘要" };
+/** Asks the schedule pill to open (the `/schedule` command). */
+const SCHEDULE_OPEN = "fairy:schedule-open";
+
+function scheduleWhen(secs: number) {
+  const at = new Date(secs * 1000);
+  const time = at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const days = Math.floor((new Date(at).setHours(0, 0, 0, 0) - today.getTime()) / 86_400_000);
+  if (days === 0) return `今天 ${time}`;
+  if (days === 1) return `明天 ${time}`;
+  if (days === 2) return `后天 ${time}`;
+  const date = at.toLocaleDateString("zh-CN", {
+    year: at.getFullYear() === today.getFullYear() ? undefined : "numeric", month: "numeric", day: "numeric", weekday: "short",
+  });
+  return `${date} ${time}`;
+}
+
+function scheduleSource(item: ScheduleItem) {
+  if (item.by === "email") return `来自${item.sender || "邮件"}`;
+  if (item.by === "fairy" || item.by === "reflect") return "Fairy 安排的";
+  return "";
+}
+
+function SchedulePill() {
+  const [items, setItems] = useState<ScheduleItem[]>([]);
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState("");
+  const [, setClock] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const pill = useRef<HTMLButtonElement>(null);
+  const request = useRef(0);
+  const refresh = useCallback(async () => {
+    const sequence = ++request.current;
+    const list = await invoke<ScheduleItem[]>("schedule_list");
+    if (sequence === request.current) setItems(list);
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const load = () => {
+      if (mounted) refresh().catch(() => {});
+    };
+    const unlisten = listen("schedule:changed", load);
+    unlisten.then(load).catch(load);
+    const show = () => {
+      load();
+      setError("");
+      setOpen(true);
+    };
+    window.addEventListener(SCHEDULE_OPEN, show);
+    return () => {
+      mounted = false;
+      request.current++;
+      unlisten.then((un) => un()).catch(() => {});
+      window.removeEventListener(SCHEDULE_OPEN, show);
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setOpen(false);
+      pill.current?.focus();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape, true);
+    const timer = window.setInterval(() => setClock((clock) => clock + 1), 60_000);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape, true);
+      window.clearInterval(timer);
+    };
+  }, [open]);
+
+  async function cancel(item: ScheduleItem) {
+    setPending((previous) => new Set(previous).add(item.id));
+    setError("");
+    try {
+      await invoke("schedule_delete", { id: item.id });
+      await refresh();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setPending((previous) => {
+        const next = new Set(previous);
+        next.delete(item.id);
+        return next;
+      });
+    }
+  }
+
+  // Hidden while empty, unless `/schedule` asked to see the (empty) list.
+  if (items.length === 0 && !open) return null;
+  return (
+    <div className="tracker-head" ref={root} onMouseDown={(event) => event.stopPropagation()}>
+      <button
+        ref={pill}
+        className="tracker-pill"
+        type="button"
+        data-tip="定时任务"
+        data-tip-side="below"
+        aria-expanded={open}
+        aria-controls={open ? "schedule-popover" : undefined}
+        onClick={() => { setOpen(!open); setError(""); }}
+      >
+        schedule · {items.length}
+      </button>
+      {open && (
+        <div id="schedule-popover" className="tracker-popover" role="region" aria-label="定时任务">
+          {error && <p className="tracker-error" role="alert">{error}</p>}
+          {items.length === 0 ? (
+            <p className="schedule-empty">还没有定时任务。可以输入 /schedule 加一句话，比如“/schedule 每个工作日 9 点提醒我看邮件”。</p>
+          ) : (
+            <ul>
+              {items.map((item) => {
+                const source = scheduleSource(item);
+                const about = item.text && item.text !== item.title ? item.text : "";
+                return (
+                  <li className="tracker-row schedule-row" key={item.id}>
+                    <div className="tracker-row-title">
+                      <strong>{item.title}</strong>
+                      <span className="tracker-kind">{scheduleKinds[item.kind] ?? item.kind}</span>
+                    </div>
+                    <div className="tracker-meta">
+                      {scheduleWhen(item.next_run)}{item.repeats && ` · ${item.rule}`}{source && ` · ${source}`}
+                    </div>
+                    {about && <p className="tracker-summary">{about}</p>}
+                    <div className="tracker-actions">
+                      <button type="button" disabled={pending.has(item.id)} onClick={() => void cancel(item)}>
+                        {pending.has(item.id) ? "取消中…" : "取消"}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   useAutoScrollbars();
   const [state, setState] = useState<PanelState | null>(null);
@@ -2306,6 +2470,12 @@ export default function App() {
       openUsage();
       return;
     }
+    // A bare /schedule shows the list; with words after it, it goes to Fairy to add.
+    if (input.trim().toLowerCase() === "/schedule" && pastedImages.length === 0 && attachedFiles.length === 0) {
+      setInput("");
+      window.dispatchEvent(new Event(SCHEDULE_OPEN));
+      return;
+    }
     const imgs = pastedImages;
     const files = attachedFiles;
     const text =
@@ -2866,6 +3036,7 @@ export default function App() {
                 )}
                 <ChecklistPill messages={mainView?.messages ?? EMPTY_MAIN_MSGS} checklists={checklists} onJumpTo={jumpToMessage} />
                 <TrackerPill />
+                <SchedulePill />
                 <span className="head-ctx main-title">Fairy</span>
               </>
             ) : (

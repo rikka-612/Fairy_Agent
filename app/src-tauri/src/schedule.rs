@@ -85,6 +85,8 @@ pub struct Schedule {
     items: Mutex<Vec<Item>>,
     /// Follow-ups that spoke today: (local date, count).
     spoken: Mutex<(String, u32)>,
+    /// Called after every save (the app tells the frontend's schedule pill).
+    changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub fn now() -> i64 {
@@ -198,11 +200,26 @@ impl Schedule {
     /// `legacy`: the schedule.json of earlier versions, imported once.
     pub fn load(doc: crate::db::DocStore, legacy: Option<&std::path::Path>) -> Self {
         let items = doc.load(legacy).unwrap_or_default();
-        Self { doc, items: Mutex::new(items), spoken: Mutex::new((String::new(), 0)) }
+        Self { doc, items: Mutex::new(items), spoken: Mutex::new((String::new(), 0)), changed: std::sync::OnceLock::new() }
+    }
+
+    /// Run `f` whenever the list changes.
+    pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.changed.set(Box::new(f));
+    }
+
+    fn try_store(&self, items: &[Item]) -> Result<(), String> {
+        self.doc.try_save(items)?;
+        if let Some(f) = self.changed.get() {
+            f();
+        }
+        Ok(())
     }
 
     fn save(&self, items: &[Item]) {
-        self.doc.save(items);
+        if let Err(e) = self.try_store(items) {
+            log!("schedule: saving failed: {e}");
+        }
     }
 
     pub fn add(&self, mut item: Item) -> Result<Item, String> {
@@ -213,7 +230,7 @@ impl Schedule {
         }
         let mut items = self.items.lock().unwrap();
         items.push(item.clone());
-        if let Err(e) = self.doc.try_save(&*items) {
+        if let Err(e) = self.try_store(&*items) {
             items.pop();
             return Err(e);
         }
@@ -229,7 +246,7 @@ impl Schedule {
         let mut items = self.items.lock().unwrap();
         let Some(i) = items.iter().position(|x| x.id == id) else { return Ok(None) };
         let it = items.remove(i);
-        if let Err(e) = self.doc.try_save(&*items) {
+        if let Err(e) = self.try_store(&*items) {
             items.insert(i, it);
             return Err(e);
         }
@@ -245,7 +262,7 @@ impl Schedule {
         let Some(i) = items.iter().position(|x| x.id == id) else { return Ok(None) };
         let previous = items[i].clone();
         f(&mut items[i]);
-        if let Err(e) = self.doc.try_save(&*items) {
+        if let Err(e) = self.try_store(&*items) {
             items[i] = previous;
             return Err(e);
         }
@@ -290,7 +307,7 @@ impl Schedule {
             it.mail.as_ref().is_none_or(|id| !mail_ids.contains(id))
         }).cloned().collect();
         if retained.len() != items.len() {
-            self.doc.try_save(&retained)?;
+            self.try_store(&retained)?;
             *items = retained;
         }
         Ok(())
@@ -354,6 +371,44 @@ pub fn upcoming_visible(st: &App) -> Vec<Item> {
     }).collect()
 }
 
+/// One upcoming item, for the schedule pill.
+#[derive(serde::Serialize)]
+pub struct ScheduleView {
+    id: String,
+    kind: String,
+    title: String,
+    text: String,
+    /// Next run, unix secs.
+    next_run: i64,
+    /// The rule in words ("每天 09:00", or the one-off time).
+    rule: String,
+    repeats: bool,
+    by: String,
+    sender: Option<String>,
+}
+
+#[tauri::command]
+pub fn schedule_list(app: AppHandle) -> Vec<ScheduleView> {
+    let st = app.state::<App>();
+    upcoming_visible(&st).into_iter().map(|x| ScheduleView {
+        repeats: x.rule.every.is_some(),
+        rule: x.rule.describe(),
+        next_run: x.next_run.unwrap_or_default(),
+        id: x.id, kind: x.kind, title: x.title, text: x.text, by: x.by, sender: x.sender,
+    }).collect()
+}
+
+#[tauri::command]
+pub fn schedule_delete(app: AppHandle, id: String) -> Result<(), String> {
+    match app.state::<App>().schedule.try_remove(&id)? {
+        Some(it) => {
+            log!("schedule: {:?} removed from the pill", it.title);
+            Ok(())
+        }
+        None => Err("这项安排已经不在了".into()),
+    }
+}
+
 /// The list without what mail added: for the memory reflection, which must learn
 /// about the user only from the user (a reminder made from a message would
 /// otherwise end up in the profile as a guess).
@@ -387,6 +442,12 @@ fn list_items(items: &[Item]) -> String {
 /// The scheduler: wakes every 20 s (sooner after a sleep is noticed by the clock
 /// jumping) and runs what is due.
 pub fn setup(app: &AppHandle) {
+    {
+        let handle = app.clone();
+        app.state::<App>().schedule.on_change(move || {
+            let _ = handle.emit("schedule:changed", ());
+        });
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         let mut last = now();

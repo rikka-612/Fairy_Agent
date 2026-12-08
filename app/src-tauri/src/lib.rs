@@ -534,6 +534,36 @@ pub(crate) fn show_main(app: &AppHandle) {
     }
 }
 
+/// Windows: an icon in the notification area (the big eye). Clicking it opens the
+/// main conversation; its right-click menu opens Fairy or quits.
+#[cfg(windows)]
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let open = MenuItem::with_id(app, "open", "打开 Fairy", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 Fairy", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("fairy").tooltip("Fairy").menu(&menu).show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main(app),
+            "quit" => {
+                log!("tray: quit");
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     let win = panel(app);
     let state = app.state::<App>();
@@ -2308,6 +2338,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             panel_macos::convert(win.ns_window().unwrap_or(std::ptr::null_mut()));
             dock::setup(app.handle());
+            #[cfg(windows)]
+            if let Err(e) = setup_tray(app.handle()) {
+                log!("tray: {e}");
+            }
+            skills::install_defaults(app.handle());
             // Windows "Text size" scales the whole webview: size the windows to match.
             uiscale::refit_primary(app.handle());
             presence::setup(app.handle());
@@ -2425,6 +2460,8 @@ pub fn run() {
             mail::mail_connect,
             fairy::mcp_save_secret,
             trackers::trackers_list,
+            schedule::schedule_list,
+            schedule::schedule_delete,
             trackers::tracker_toggle_pause,
             trackers::tracker_delete,
             trackers::tracker_run_now,

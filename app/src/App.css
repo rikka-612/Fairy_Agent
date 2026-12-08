@@ -2531,6 +2531,9 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .tracker-actions button:first-child { color: var(--accent); }
 .tracker-actions button:hover:not(:disabled) { background: var(--fill); }
 .tracker-actions button:disabled { opacity: 0.5; cursor: default; }
+/* Cancelling a schedule is not the row's main action: no accent. */
+.schedule-row .tracker-actions button:first-child { color: var(--fg-2); }
+.schedule-empty { margin: 0; padding: 11px 13px; color: var(--fg-2); }
 
 .dock-cu-stop { cursor: default; }
 .dock-cu-act {

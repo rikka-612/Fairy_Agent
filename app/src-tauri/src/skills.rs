@@ -516,6 +516,58 @@ pub fn skill_confirm(app: AppHandle, id: String, allow: bool, msg_id: String) ->
     Ok(format!("已安装 {}", staged.name))
 }
 
+/// Skills that come with the app, installed for the background agent on first run.
+/// A copy the user edited is left alone; one the user removed stays removed
+/// (`defaults-removed`); an unedited copy follows the app's newer version.
+const DEFAULTS: &[(&str, &str)] = &[
+    ("literature-review", include_str!("../skills/literature-review/SKILL.md")),
+    ("paper-reading", include_str!("../skills/paper-reading/SKILL.md")),
+    ("web-research", include_str!("../skills/web-research/SKILL.md")),
+    ("academic-writing", include_str!("../skills/academic-writing/SKILL.md")),
+];
+/// In an installed default's folder: the hash of the version written there.
+const DEFAULT_MARK: &str = ".fairy-default";
+
+fn content_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn removed_defaults_path(home: &Path) -> PathBuf {
+    home.join("defaults-removed")
+}
+
+pub fn install_defaults(app: &AppHandle) {
+    sync_defaults(&dsh_home(app));
+}
+
+fn sync_defaults(home: &Path) {
+    let removed = std::fs::read_to_string(removed_defaults_path(home)).unwrap_or_default();
+    for (name, md) in DEFAULTS {
+        if removed.lines().any(|l| l.trim() == *name) {
+            continue;
+        }
+        let dir = home.join("skills").join(name);
+        let mark = dir.join(DEFAULT_MARK);
+        let new = content_hash(md);
+        if dir.exists() {
+            // The user's own skill of that name, or a copy they edited: leave it.
+            let Ok(written) = std::fs::read_to_string(&mark) else { continue };
+            let current = std::fs::read_to_string(dir.join("SKILL.md")).map(|t| content_hash(&t)).unwrap_or_default();
+            if current != written.trim() || current == new {
+                continue;
+            }
+        }
+        let wrote = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(dir.join("SKILL.md"), md))
+            .and_then(|_| std::fs::write(&mark, &new));
+        match wrote {
+            Ok(()) => crate::log!("skills: default {name} installed"),
+            Err(e) => crate::log!("skills: installing default {name} failed: {e}"),
+        }
+    }
+}
+
 /// Installed skills: `(name, description)`.
 fn installed(app: &AppHandle) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -576,6 +628,13 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
             let dir = skills_dir(app);
             let target = [dir.join(&n), dir.join(format!("{n}.md"))].into_iter().find(|p| p.exists());
             let Some(target) = target else { return format!("没有叫「{n}」的 skill。") };
+            if target.join(DEFAULT_MARK).exists() {
+                // A default the user removed: do not bring it back on the next start.
+                let path = removed_defaults_path(&dsh_home(app));
+                let mut list = std::fs::read_to_string(&path).unwrap_or_default();
+                list.push_str(&format!("{n}\n"));
+                let _ = std::fs::write(&path, list);
+            }
             let trash = dsh_home(app).join("skill-trash");
             let _ = std::fs::create_dir_all(&trash);
             match std::fs::rename(&target, trash.join(format!("{n}-{}", crate::tasks::now_ms()))) {
@@ -589,6 +648,37 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn defaults_install_update_and_respect_edits_and_removals() {
+        let home = std::env::temp_dir().join(format!("fairy-skill-defaults-{}", crate::tasks::now_ms()));
+        sync_defaults(&home);
+        let lit = home.join("skills/literature-review");
+        assert!(lit.join("SKILL.md").exists() && lit.join(DEFAULT_MARK).exists());
+        let (name, desc) = front_matter(&std::fs::read_to_string(lit.join("SKILL.md")).unwrap());
+        assert_eq!(name.as_deref(), Some("literature-review"));
+        assert!(desc.is_some_and(|d| d.contains("文献")));
+        // An unedited old version is updated.
+        std::fs::write(lit.join("SKILL.md"), "old").unwrap();
+        std::fs::write(lit.join(DEFAULT_MARK), content_hash("old")).unwrap();
+        sync_defaults(&home);
+        assert_ne!(std::fs::read_to_string(lit.join("SKILL.md")).unwrap(), "old");
+        // An edited copy is kept.
+        std::fs::write(lit.join("SKILL.md"), "my edits").unwrap();
+        sync_defaults(&home);
+        assert_eq!(std::fs::read_to_string(lit.join("SKILL.md")).unwrap(), "my edits");
+        // A removed default stays removed.
+        std::fs::remove_dir_all(home.join("skills/paper-reading")).unwrap();
+        std::fs::write(removed_defaults_path(&home), "paper-reading\n").unwrap();
+        sync_defaults(&home);
+        assert!(!home.join("skills/paper-reading").exists());
+        // Every default has valid front matter.
+        for (n, md) in DEFAULTS {
+            assert!(valid_name(n));
+            assert_eq!(front_matter(md).0.as_deref(), Some(*n));
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     use super::*;
 
     #[test]
