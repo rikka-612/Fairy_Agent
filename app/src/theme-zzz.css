@@ -399,6 +399,32 @@ html:not(.vibrant) .card.glass {
   transform: translateY(2px);
   box-shadow: 0 0 0 2.5px var(--ink), 0 1px 0 2.5px var(--ink);
 }
+/* A button placed straight in a form (not in an approve row) gets the capsule's padding,
+   and margin so its ring and drop stay inside the box around it. */
+.mail-form button:not(.main-approve button) {
+  padding: 6px 16px;
+  margin: 4px 0 6px 3px;
+  font-size: 13px;
+  line-height: 1.2;
+}
+/* Fields to confirm after recording a workflow: a dark well with capsule selects. */
+.workflow-fields {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--well);
+  box-shadow: inset 0 0 0 1.5px var(--line-strong);
+}
+.workflow-field select {
+  padding: 3px 10px;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+}
+.workflow-field select:focus { border-color: var(--signal); outline: none; }
+
 /* Secondary actions: black capsules with faint chevrons, white heavy italic text. */
 :is(.wx-btn.wx-btn-subtle, .tracker-actions button, .approval-buttons button:not(.primary), .main-approve button:not(.primary), .notice-btn:not(.primary)) {
   border-radius: 999px;

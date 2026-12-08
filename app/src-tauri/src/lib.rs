@@ -900,9 +900,9 @@ fn open_short(app: AppHandle, state: State<App>) -> PanelState {
 
 /// The main conversation: messages and Fairy's tasks at work.
 #[tauri::command]
-fn main_state(app: AppHandle) -> fairy::MainView {
+fn main_state(app: AppHandle, limit: Option<usize>) -> fairy::MainView {
     onboard::ensure_intro(&app);
-    fairy::view(&app)
+    fairy::view(&app, limit.unwrap_or(fairy::VIEW_MESSAGES).min(5000))
 }
 
 /// Guess what the user will say next in the conversation on screen (shown grey in
@@ -2506,7 +2506,6 @@ pub fn run() {
             workflows::workflow_bridge_pair_code,
             workflows::workflow_open_extension_dir,
             workflows::workflow_list_cmd,
-            workflows::workflow_run_cmd,
             workflows::workflow_set_fields_cmd,
             workflows::workflow_answer_checkpoint,
             wechat::wechat_status,

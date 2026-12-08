@@ -450,8 +450,10 @@ impl Dsh {
                             }
                         }
                         "agentMessage" => {
-                            if let Some(raw) = item["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                let (m, facts) = crate::memory::take_remember_tags(raw);
+                            // Codex calls the model itself, so its replies skip Llm's cleanup.
+                            let raw = item["text"].as_str().map(crate::llm::clean_reply).unwrap_or_default();
+                            if !raw.is_empty() {
+                                let (m, facts) = crate::memory::take_remember_tags(&raw);
                                 remembered.extend(facts);
                                 let m = m.trim();
                                 if !m.is_empty() {

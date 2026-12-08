@@ -34,7 +34,17 @@ const messages = [
   { id: "m3", role: "user", text: "/schedule 每个工作日 9 点提醒我看邮件", atMs: now - 120000, approvalTask: null, reminder: null, acked: true },
   { id: "m4", role: "fairy", text: "安排好了：每个工作日早上 9 点提醒你看邮件，最近一次是明天早上。", atMs: now - 110000, approvalTask: null, reminder: null, acked: true },
   { id: "m5", role: "fairy", text: "下面是 ChatGPT 连接卡片：", atMs: now - 60000, approvalTask: null, reminder: null, acked: true, form: "chatgpt" },
+  { id: "m6", role: "fairy", text: "已保存工作流「提交租房补贴」：", atMs: now - 30000, approvalTask: null, reminder: null, acked: true, form: "workflow:rent" },
 ];
+
+// `?many=N`: a long main chat, for checking how it scrolls and types.
+const many = Number(params.get("many") ?? 0);
+for (let i = 0; i < many; i++) {
+  messages.unshift(
+    { id: `u${i}`, role: "user", text: `第 ${i} 个问题：这个怎么弄？`, atMs: now - 9e6 + i * 1000, approvalTask: null, reminder: null, acked: true },
+    { id: `f${i}`, role: "fairy", text: i % 3 ? `好的，第 ${i} 条回复。**要点**：先这样，再那样。\n\n- 一\n- 二\n- 三` : md, atMs: now - 9e6 + i * 1000 + 500, approvalTask: null, reminder: null, acked: true },
+  );
+}
 
 const state = {
   mode: view === "compact" ? "compact" : "card",
@@ -71,6 +81,18 @@ const handlers: Record<string, (args: any) => unknown> = {
     models: [{ slug: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }, { slug: "gpt-6-luna", displayName: "GPT-6 Luna" }],
     defaultDeep: "gpt-6.2-sol", defaultFast: "gpt-6-luna", currentDeep: "gpt-6.2-sol", currentFast: "gpt-6-luna", currentCodex: "",
   }),
+  workflow_list_cmd: () => [{
+    id: "rent", fieldsConfirmed: false,
+    params: [
+      { name: "rental_contract", description: "租赁合同", kind: "file" },
+      { name: "lessor_name", description: "出租方姓名或名称（每次从 rental_contract 文件里读取）", from: "rental_contract" },
+    ],
+    fields: [
+      { step: 1, label: "主要工作城市", kind: "user" },
+      { step: 2, label: "联系电话", kind: "fixed", value: "13912345678" },
+      { step: 3, label: "租赁合同", kind: "upload" },
+    ],
+  }],
   set_panel_mode: () => 0,
   voice_status: () => ({ ready: true, recording: false }),
   suggest_next: () => "",

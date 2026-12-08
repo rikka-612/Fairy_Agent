@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -637,9 +637,25 @@ function MessageActions({ text, onReply }: { text: string; onReply: React.MouseE
   );
 }
 
+/** How many main-chat messages show at first, and how many more each time the user
+ *  scrolls up to the top. */
+const MAIN_PAGE = 40;
+
+/** One main-chat row, rendered again only when what it shows changes (`sig`). Typing
+ *  in the composer or a streaming reply re-renders the chat many times a second, and
+ *  redoing every row (Markdown, eyes, cards) each time made long chats lag. The row's
+ *  handlers only call stable callbacks or `invoke`, so an older render's are still right. */
+const ChatRow = memo(
+  function ChatRow({ children }: { sig: string; children: () => ReactNode }) {
+    return <>{children()}</>;
+  },
+  (a, b) => a.sig === b.sig,
+);
+
 /** The main conversation: only what the user and Fairy said, like a chat with a person.
- *  Fairy's tasks at work show as faint lines that open their short conversation. */
-function MainChat({
+ *  Fairy's tasks at work show as faint lines that open their short conversation. Only
+ *  the latest `shown` messages render; scrolling to the top shows more (`onOlder`). */
+const MainChat = memo(function MainChat({
   view,
   live,
   activity,
@@ -648,6 +664,9 @@ function MainChat({
   onReply,
   onJumpTo,
   highlightedId,
+  shown,
+  hasOlder,
+  onOlder,
 }: {
   view: MainView | null;
   live: string | null;
@@ -657,6 +676,9 @@ function MainChat({
   onReply: (ref: ReplyRef, el: HTMLElement | null) => void;
   onJumpTo: (msgId: string) => void;
   highlightedId: string | null;
+  shown: number;
+  hasOlder: boolean;
+  onOlder: () => void;
 }) {
   const messages = useMemo(() => (view?.messages ?? []).map((message) => {
     const { text, files } = parseChatMessage(message.text, message.role === "fairy");
@@ -664,6 +686,8 @@ function MainChat({
     return { message, text, files, displayText: [text, ...fileNames].filter(Boolean).join("\n") };
   }), [view]);
   const messageTextById = useMemo(() => new Map(messages.map(({ message, displayText }) => [message.id, displayText])), [messages]);
+  // What every row may show besides its own message: approvals waiting, WeChat linked.
+  const shared = JSON.stringify([view?.pending, view?.pendingActionApproval, view?.pendingWorkflowCheckpoint, wechatConnected]);
   const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
   const triggerReply = (m: MainMsg, copyText: string, e: React.MouseEvent<HTMLButtonElement>) => {
     const row = e.currentTarget.closest<HTMLElement>(".main-row");
@@ -679,7 +703,13 @@ function MainChat({
   return (
     <div className="main-chat">
       {messages.length === 0 && live === null && <div className="main-empty">跟 Fairy 说点什么吧。要动手的事交给它，它会派人去做、盯着进度，做完告诉你。</div>}
-      {messages.map(({ message: m, text, files, displayText }) => {
+      {(hasOlder || messages.length > shown) && (
+        <button type="button" className="main-older" onClick={onOlder}>更早的消息</button>
+      )}
+      {messages.slice(-shown).map(({ message: m, text, files, displayText }) => {
+        const quote = m.replyTo ? quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0]) : "";
+        const sig = `${shared}|${highlightedId === m.id}|${quote}|${JSON.stringify(m)}`;
+        return <ChatRow key={m.id} sig={sig}>{() => {
         const actions = <MessageActions text={displayText} onReply={(e) => triggerReply(m, displayText, e)} />;
         return m.role === "user" ? (
           <div
@@ -697,9 +727,7 @@ function MainChat({
                 >
                   <span className={`main-quote-bar ${m.replyTo.role}`} />
                   <span className="main-quote-who">{m.replyTo.role === "fairy" ? "Fairy" : "我"}</span>
-                  <span className="main-quote-text">
-                    {quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0])}
-                  </span>
+                  <span className="main-quote-text">{quote}</span>
                 </button>
               )}
               <div className="main-bubble-wrap">
@@ -813,6 +841,7 @@ function MainChat({
             {actions}
           </div>
         );
+        }}</ChatRow>;
       })}
       {live !== null && (
         <div className="main-row fairy">
@@ -836,7 +865,7 @@ function MainChat({
       ))}
     </div>
   );
-}
+});
 
 const NOTICE_LABEL: Record<Notice["kind"], string> = { approval: "要你确认", done: "做完了", failed: "没做成", running: "在做", fairy: "Fairy" };
 
@@ -1503,10 +1532,14 @@ export default function App() {
   const cuStatus = useComputerUseStatus();
   const showCdpPill = !!cuStatus.taskId && !cuStatus.fullOverlay;
   const mainRequest = useRef(0);
+  // How many of the latest messages to fetch (grows as the user scrolls up past them),
+  // and how many of those to render.
+  const mainLimit = useRef(120);
+  const [mainShown, setMainShown] = useState(MAIN_PAGE);
   const refreshMain = useCallback(async () => {
     const request = ++mainRequest.current;
     try {
-      const next = await invoke<MainView>("main_state");
+      const next = await invoke<MainView>("main_state", { limit: mainLimit.current });
       if (request === mainRequest.current) setMainView(next);
     } catch (error) {
       invoke("frontend_log", { msg: `main_state failed: ${error}` });
@@ -1980,6 +2013,11 @@ export default function App() {
     if (mode === "card" && state?.view === "main" && el) {
       const entering = mainScrollEntry.current !== el;
       mainScrollEntry.current = el;
+      if (entering) {
+        // Back in the main chat: start again from the latest page.
+        mainLimit.current = 120;
+        setMainShown(MAIN_PAGE);
+      }
       if (entering || mainAtBottom.current) {
         el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
         mainAtBottom.current = true;
@@ -2380,17 +2418,66 @@ export default function App() {
     requestAnimationFrame(() => inputRef.current?.focus());
   }, []);
 
+  const mainViewRef = useRef(mainView);
+  mainViewRef.current = mainView;
+  const mainShownRef = useRef(mainShown);
+  mainShownRef.current = mainShown;
+  const jumpAfterRender = useRef<string | null>(null);
   const jumpToMessage = useCallback((msgId: string) => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     const el = Array.from(scroller.querySelectorAll<HTMLElement>("[data-msg-id]")).find((n) => n.dataset.msgId === msgId);
-    if (!el) return;
+    if (!el) {
+      // Older than the rows on screen: show down to it, then jump.
+      const list = mainViewRef.current?.messages ?? [];
+      const at = list.findIndex((m) => m.id === msgId);
+      if (at >= 0 && list.length - at > mainShownRef.current) {
+        jumpAfterRender.current = msgId;
+        setMainShown(list.length - at);
+      }
+      return;
+    }
     mainAtBottom.current = false;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     clearTimeout(highlightTimerRef.current);
     setHighlightedId(msgId);
     highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1200);
   }, []);
+  useEffect(() => {
+    const id = jumpAfterRender.current;
+    if (!id) return;
+    jumpAfterRender.current = null;
+    requestAnimationFrame(() => jumpToMessage(id));
+  }, [mainShown, jumpToMessage]);
+
+  // Older messages: render the next page above, or fetch more when all fetched ones
+  // show. The distance from the bottom is kept, so the view does not jump.
+  const olderAnchor = useRef<{ gap: number; view: MainView | null; fetching: boolean } | null>(null);
+  const mainHasOlder = (mainView?.messages.length ?? 0) >= mainLimit.current;
+  const showOlder = useCallback(() => {
+    const el = scrollRef.current;
+    const loaded = mainViewRef.current?.messages.length ?? 0;
+    const fetching = mainShownRef.current >= loaded;
+    if (fetching && loaded < mainLimit.current) return;
+    if (el) olderAnchor.current = { gap: el.scrollHeight - el.scrollTop, view: mainViewRef.current, fetching };
+    setMainShown((n) => n + MAIN_PAGE);
+    if (fetching) {
+      mainLimit.current += 120;
+      void refreshMain();
+    }
+  }, [refreshMain]);
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current;
+    const el = scrollRef.current;
+    if (!anchor || !el) return;
+    el.style.scrollBehavior = "auto"; // the scroller is smooth; this must not glide
+    el.scrollTop = el.scrollHeight - anchor.gap;
+    el.style.scrollBehavior = "";
+    if (!anchor.fetching || mainView !== anchor.view) olderAnchor.current = null;
+  }, [mainShown, mainView]);
+  const openConvRef = useRef(openConversation);
+  openConvRef.current = openConversation;
+  const openConvStable = useCallback((convId: string) => void openConvRef.current(convId), []);
 
   // Apple-style FLIP bubble → capsule flight: shrinks the quoted message bubble along a
   // gentle spring arc and lands it on the top-left corner of the composer.
@@ -3072,7 +3159,11 @@ export default function App() {
           <div className="scroll" ref={scrollRef} onScroll={(event) => {
             const el = event.currentTarget;
             const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
-            if (isMain) mainAtBottom.current = dist <= 24;
+            if (isMain) {
+              mainAtBottom.current = dist <= 24;
+              const more = mainHasOlder || mainShown < (mainView?.messages.length ?? 0);
+              if (el.scrollTop < 120 && more && !olderAnchor.current) showOlder();
+            }
             setShowScrollBottom(dist > 140);
           }}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
@@ -3082,10 +3173,13 @@ export default function App() {
                 live={mainLive}
                 activity={mainLiveActivity}
                 wechatConnected={wechatConnected}
-                onOpenConv={openConversation}
+                onOpenConv={openConvStable}
                 onReply={startReply}
                 onJumpTo={jumpToMessage}
                 highlightedId={highlightedId}
+                shown={mainShown}
+                hasOlder={mainHasOlder}
+                onOlder={showOlder}
               />
             )}
             {!isMain && turns.map((t, i) => (

@@ -1514,6 +1514,9 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 /* ---------- the main conversation with Fairy: only what was said ---------- */
 .main-title { font-weight: 600; color: var(--fg); }
 .main-chat { padding: 4px 0 8px; }
+/* Above the rendered page of a long main chat; scrolling up there loads it too. */
+.main-older { display: block; margin: 2px auto 10px; padding: 4px 12px; border-radius: 999px; background: transparent; color: var(--fg-3); font-size: 12px; cursor: pointer; }
+.main-older:hover { color: var(--fg-2); background: var(--fill); }
 .main-empty { padding: 48px 28px; text-align: center; font-size: 13px; line-height: 1.6; color: var(--fg-3); }
 .main-row { margin: 0 0 12px; }
 .main-row.user { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }

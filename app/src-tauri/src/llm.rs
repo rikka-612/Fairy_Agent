@@ -118,6 +118,121 @@ fn background_is_deep(cfg: &Config, model: &str) -> bool {
     model == cfg.deep_model() && model != cfg.model
 }
 
+/// Tool-call markup that follows `<` and a few bars: DeepSeek (`<｜DSML｜function_calls>`,
+/// bars full- or half-width, sometimes doubled; older `<｜tool▁calls▁begin｜>`) and Kimi
+/// (`<|tool_calls_section_begin|>`).
+const MARKUP_AFTER_BARS: [&str; 3] = ["DSML", "tool▁call", "tool_call"];
+/// Tool-call tags written as is: GLM and Qwen (`<tool_call>`), MiniMax (`<minimax:tool_call>`).
+const MARKUP_TAGS: [&str; 2] = ["<tool_call>", "<minimax:tool_call>"];
+
+/// Whether `at` sits inside Markdown code (a fenced block, or backticks on its line),
+/// where a tag is being shown, not leaked.
+fn in_code(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let line = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
+    before.matches("```").count() % 2 == 1 || line.matches('`').count() % 2 == 1
+}
+
+/// Where raw tool-call markup starts in a model's text, if it leaked there: when a
+/// request carries no tools, or the server fails to parse a call, the model's own call
+/// syntax comes back as plain text.
+fn tool_markup_at(text: &str) -> Option<usize> {
+    let after_bars = MARKUP_AFTER_BARS.iter()
+        .flat_map(|tag| text.match_indices(tag).map(|(i, _)| i))
+        .filter_map(|i| {
+            let open = text[..i].rfind('<')?;
+            let between = &text[open + 1..i];
+            let bars = between.chars().filter(|c| matches!(c, '|' | '｜')).count();
+            (bars > 0 && between.chars().count() <= 4
+                && between.chars().all(|c| matches!(c, '|' | '｜' | '/') || c.is_whitespace()))
+                .then_some(open)
+        });
+    let tags = MARKUP_TAGS.iter().flat_map(|tag| text.match_indices(tag).map(|(i, _)| i));
+    after_bars.chain(tags).filter(|&i| !in_code(text, i)).min()
+}
+
+fn find_outside_code(text: &str, pat: &str) -> Option<usize> {
+    text.match_indices(pat).map(|(i, _)| i).find(|&i| !in_code(text, i))
+}
+
+/// A model's reply as the user should see it: thinking some providers write into the
+/// text (`<think>…</think>`, or only the closing tag when the template opened it) taken
+/// out, and leaked tool-call markup cut off with whatever follows it.
+pub(crate) fn clean_reply(text: &str) -> String {
+    let mut s = text.to_string();
+    while let Some(i) = find_outside_code(&s, "<think>") {
+        match s[i..].find("</think>") {
+            Some(j) => s.replace_range(i..i + j + "</think>".len(), ""),
+            None => s.truncate(i),
+        }
+    }
+    if let Some(j) = find_outside_code(&s, "</think>") {
+        s.replace_range(..j + "</think>".len(), "");
+    }
+    if let Some(at) = tool_markup_at(&s) {
+        s.truncate(at);
+    }
+    let s = s.trim();
+    if s.len() != text.trim().len() {
+        crate::log!("llm: took thinking or tool-call markup out of a reply");
+    }
+    s.to_string()
+}
+
+/// A reply streamed so far, shown only as far as it is clean: a trailing `<…` that may
+/// still turn into markup waits for the next delta.
+fn visible_so_far(content: &str) -> String {
+    let mut s = clean_reply(content);
+    if let Some(lt) = s.rfind('<') {
+        let tail = &s[lt..];
+        if tail.chars().count() <= 24 && !tail.contains('>') && !tail.contains('\n') {
+            s.truncate(lt);
+            s.truncate(s.trim_end().len());
+        }
+    }
+    s
+}
+
+/// Turns a streamed reply into the deltas the user sees. If cleaning ever changes text
+/// already shown (a closing `</think>` arriving late), it stops; the final answer is
+/// still the clean one.
+#[derive(Default)]
+struct LiveText {
+    shown: String,
+    stopped: bool,
+}
+
+impl LiveText {
+    fn advance(&mut self, visible: String) -> Option<String> {
+        if self.stopped {
+            return None;
+        }
+        if !visible.starts_with(&self.shown) {
+            self.stopped = true;
+            return None;
+        }
+        let delta = visible[self.shown.len()..].to_string();
+        self.shown = visible;
+        (!delta.is_empty()).then_some(delta)
+    }
+
+    /// The next delta for the reply streamed so far.
+    fn next(&mut self, content: &str) -> Option<String> {
+        self.advance(visible_so_far(content))
+    }
+
+    /// What is left to show of the finished, cleaned reply.
+    fn finish(&mut self, clean: &str) -> Option<String> {
+        self.advance(clean.to_string())
+    }
+}
+
+/// The finished reply cleaned; None when it held nothing but thinking or markup.
+fn final_reply(raw: &str) -> Option<String> {
+    let clean = clean_reply(raw);
+    (clean.is_empty() == raw.trim().is_empty()).then_some(clean)
+}
+
 /// Strip internal Fairy metadata fields (like `_response_items`) before posting to `/chat/completions`.
 fn strip_internal_fields(mut messages: Vec<Value>) -> Vec<Value> {
     for msg in &mut messages {
@@ -354,6 +469,8 @@ struct ResponsesStreamAcc {
     usage: Option<Value>,
     ttft: Option<u64>,
     emitted_visible: bool,
+    /// What of `content` the user has been shown (see `LiveText`).
+    live: LiveText,
     plan_exhausted: bool,
     auth_failed: bool,
     failed_message: Option<String>,
@@ -431,7 +548,9 @@ impl ResponsesStreamAcc {
                     self.ttft.get_or_insert(elapsed_ms);
                     self.emitted_visible = true;
                     self.content.push_str(t);
-                    emit(StreamEvent::Delta { text: t.to_string() });
+                    if let Some(d) = self.live.next(&self.content) {
+                        emit(StreamEvent::Delta { text: d });
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -489,7 +608,9 @@ impl ResponsesStreamAcc {
                                     self.ttft.get_or_insert(elapsed_ms);
                                     self.emitted_visible = true;
                                     self.content.push_str(t);
-                                    emit(StreamEvent::Delta { text: t.to_string() });
+                                    if let Some(d) = self.live.next(&self.content) {
+                                        emit(StreamEvent::Delta { text: d });
+                                    }
                                 }
                             }
                         }
@@ -512,7 +633,9 @@ impl ResponsesStreamAcc {
                                                 self.ttft.get_or_insert(elapsed_ms);
                                                 self.emitted_visible = true;
                                                 self.content.push_str(t);
-                                                emit(StreamEvent::Delta { text: t.to_string() });
+                                                if let Some(d) = self.live.next(&self.content) {
+                                                    emit(StreamEvent::Delta { text: d });
+                                                }
                                             }
                                         }
                                     }
@@ -857,7 +980,8 @@ impl Llm {
         if let Some(usage) = &acc.usage {
             self.record_usage(cfg, provider, model, usage, is_bg_fast);
         }
-        let raw = acc.content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+        let cleaned = clean_reply(&acc.content);
+        let raw = cleaned.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
         serde_json::from_str(raw).ok()
     }
 
@@ -884,7 +1008,7 @@ impl Llm {
 
     fn json_completion(v: &Value) -> Option<Value> {
         let text = v["choices"][0]["message"]["content"].as_str()?;
-        serde_json::from_str(text.trim().trim_start_matches("```json").trim_end_matches("```")).ok()
+        serde_json::from_str(clean_reply(text).trim_start_matches("```json").trim_end_matches("```")).ok()
     }
 
     pub fn cancel(&self) {
@@ -1061,6 +1185,7 @@ impl Llm {
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         let mut content = String::new();
+        let mut live = LiveText::default();
         let mut ttft: Option<u64> = None;
         // Streamed tool calls, by index: id, name and JSON arguments arrive in pieces.
         let mut calls: Vec<ToolCall> = Vec::new();
@@ -1144,7 +1269,9 @@ impl Llm {
                 if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                     ttft.get_or_insert(started.elapsed().as_millis() as u64);
                     content.push_str(t);
-                    let _ = channel.send(StreamEvent::Delta { text: t.to_string() });
+                    if let Some(d) = live.next(&content) {
+                        let _ = channel.send(StreamEvent::Delta { text: d });
+                    }
                 }
             }
         }
@@ -1159,7 +1286,11 @@ impl Llm {
                     c.id = format!("call_{i}");
                 }
             }
-            return Outcome::Tools { calls, content, reasoning, response_items: Vec::new() };
+            return Outcome::Tools { calls, content: clean_reply(&content), reasoning, response_items: Vec::new() };
+        }
+        let Some(content) = final_reply(&content) else { return Outcome::Failed };
+        if let Some(d) = live.finish(&content) {
+            let _ = channel.send(StreamEvent::Delta { text: d });
         }
         let _ = channel.send(StreamEvent::Done {
             content: content.clone(),
@@ -1318,17 +1449,21 @@ impl Llm {
             }
             return ResponsesAttempt::Ok(Outcome::Tools {
                 calls: acc.calls,
-                content: acc.content,
+                content: clean_reply(&acc.content),
                 reasoning: acc.reasoning,
                 response_items: acc.response_items,
             });
         }
+        let Some(content) = final_reply(&acc.content) else { return ResponsesAttempt::Ok(Outcome::Failed) };
+        if let Some(d) = acc.live.finish(&content) {
+            let _ = channel.send(StreamEvent::Delta { text: d });
+        }
         let _ = channel.send(StreamEvent::Done {
-            content: acc.content.clone(),
+            content: content.clone(),
             ttft_ms: acc.ttft,
             total_ms: started.elapsed().as_millis() as u64,
         });
-        ResponsesAttempt::Ok(Outcome::Answer(acc.content))
+        ResponsesAttempt::Ok(Outcome::Answer(content))
     }
 }
 
@@ -1474,6 +1609,58 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn leaked_markup_and_thinking_are_taken_out() {
+        let only = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"workflow_list\">\n\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        assert_eq!(clean_reply(only), "");
+        assert_eq!(final_reply(only), None);
+        let said = "好，我看看。\n<｜DSML｜function_calls><｜DSML｜invoke name=\"recall\"></｜DSML｜invoke></｜DSML｜function_calls>";
+        assert_eq!(clean_reply(said), "好，我看看。");
+        assert_eq!(clean_reply("x <|DSML|calls>"), "x");
+        assert_eq!(clean_reply("<｜tool▁calls▁begin｜>…"), "");
+        assert_eq!(clean_reply("行。<|tool_calls_section_begin|><|tool_call_begin|>functions.recall:0"), "行。");
+        assert_eq!(clean_reply("查一下\n<tool_call>\n{\"name\": \"recall\"}\n</tool_call>"), "查一下");
+        assert_eq!(clean_reply("<minimax:tool_call>\n<invoke name=\"x\">"), "");
+        assert_eq!(clean_reply("<think>先想想</think>\n\n答案是 4。"), "答案是 4。");
+        assert_eq!(clean_reply("模板替我开了标签\n</think>答案是 4。"), "答案是 4。");
+        assert_eq!(final_reply("<think>还没想完"), None);
+        assert_eq!(final_reply("  "), Some(String::new()));
+        for fine in [
+            "DSML 是 DeepSeek 的标记语言", "a < b | c DSML", "<b>tool▁call</b>",
+            "Qwen 用 `<tool_call>` 包工具调用", "```\n<think>x</think>\n<tool_call>\n```",
+        ] {
+            assert_eq!(clean_reply(fine), fine);
+        }
+    }
+
+    #[test]
+    fn streaming_never_shows_markup() {
+        let full = "好，我看看。<｜DSML｜function_calls><｜DSML｜invoke name=\"recall\">";
+        let mut live = LiveText::default();
+        let mut shown = String::new();
+        let mut so_far = String::new();
+        for ch in full.chars() {
+            so_far.push(ch);
+            if let Some(d) = live.next(&so_far) {
+                shown.push_str(&d);
+            }
+        }
+        assert_eq!(shown, "好，我看看。");
+        let mut live = LiveText::default();
+        let mut shown = String::new();
+        let mut so_far = String::new();
+        for piece in ["<thi", "nk>嗯", "……</think>", "1 < 2", "，对。"] {
+            so_far.push_str(piece);
+            if let Some(d) = live.next(&so_far) {
+                shown.push_str(&d);
+            }
+        }
+        if let Some(d) = live.finish(&clean_reply(&so_far)) {
+            shown.push_str(&d);
+        }
+        assert_eq!(shown, "1 < 2，对。");
+    }
 
     #[test]
     fn json_mode_requests_always_mention_json() {

@@ -2625,11 +2625,6 @@ pub fn workflow_set_fields_cmd(app: AppHandle, st: State<'_, App>, id: String, f
 }
 
 #[tauri::command]
-pub async fn workflow_run_cmd(app: AppHandle, id: String, params: Option<Value>) -> Result<Value, String> {
-    run_workflow(&app, &id, &params.unwrap_or(Value::Null), &Value::Null).await
-}
-
-#[tauri::command]
 pub fn workflow_answer_checkpoint(app: AppHandle, st: State<'_, App>, msg_id: String, code: String, allow: bool) -> bool {
     st.workflows.answer_checkpoint(&app, Some((&msg_id, &code)), allow)
 }

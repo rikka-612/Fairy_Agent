@@ -90,7 +90,6 @@ type WorkflowInfo = {
   fieldsConfirmed: boolean;
   steps?: string[];
 };
-type WorkflowResult = { outputs: unknown[]; last_download: string | null; healed_steps: number };
 
 const show = (value?: ParamValue) => Array.isArray(value) ? value.join("、") : String(value ?? "");
 
@@ -153,13 +152,13 @@ function FieldsEditor({ id, info }: { id: string; info: WorkflowInfo }) {
   );
 }
 
+// A saved workflow in the chat: its fields to confirm, or its steps. It runs when the
+// user asks Fairy in the chat, never from here: Fairy fills the values (reading files
+// as needed) and shows where each came from before anything is submitted.
 export function WorkflowCard({ id }: { id: string }) {
   const [info, setInfo] = useState<WorkflowInfo>();
   const [loaded, setLoaded] = useState(false);
-  const [fields, setFields] = useState<Record<string, string>>({});
-  const [result, setResult] = useState<WorkflowResult>();
   const [error, setError] = useState("");
-  const [running, setRunning] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -180,65 +179,14 @@ export function WorkflowCard({ id }: { id: string }) {
     };
   }, [id]);
 
-  async function run(event: React.FormEvent) {
-    event.preventDefault();
-    if (!info || running) return;
-    setResult(undefined);
-    setError("");
-    setRunning(true);
-    try {
-      const values: Record<string, ParamValue> = {};
-      for (const param of info.params) {
-        const field = fields[param.name];
-        if (field === undefined) {
-          if (param.default !== undefined) values[param.name] = param.default;
-        } else {
-          values[param.name] = param.multiple ? field.split("\n").filter(Boolean) : field;
-        }
-      }
-      setResult(await invoke<WorkflowResult>("workflow_run_cmd", { id, params: values }));
-    } catch (error) {
-      setError(String(error));
-    } finally {
-      setRunning(false);
-    }
-  }
-
   if (loaded && !info) return <div className="mail-form done">工作流已删除</div>;
   return (
-    <form className="mail-form workflow-card" onSubmit={run}>
+    <div className="mail-form workflow-card">
       {info && <FieldsEditor id={id} info={info} />}
-      {info && !info.params.length && !info.fields.length && !!info.steps?.length &&
+      {info && !info.fields.length && !!info.steps?.length &&
         <ol className="workflow-steps">{info.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>}
-      {info?.params.map(param => {
-        const initial = Array.isArray(param.default) ? param.default.join("\n") : String(param.default ?? "");
-        const props = {
-          value: fields[param.name] ?? initial,
-          disabled: running,
-          required: param.default === undefined,
-          onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
-            setFields(previous => ({ ...previous, [param.name]: event.target.value })),
-        };
-        return (
-          <label key={param.name}>
-            <span>{param.description || param.name} <code>{param.name}</code></span>
-            {param.multiple
-              ? <textarea {...props} placeholder={param.kind === "file" ? "每行一个本机文件的完整路径" : "每行一个选项"} rows={3} />
-              : <input {...props} placeholder={param.kind === "file" ? "本机文件的完整路径，如 /Users/你/Downloads/发票.pdf"
-                  : param.from ? `从 ${param.from} 文件里读出的值（在对话里让 Fairy 运行时会自动读取）` : undefined} />}
-          </label>
-        );
-      })}
-      <div className="main-approve">
-        <button type="submit" className="primary" disabled={!info || running}>{running ? "正在运行…" : "运行工作流"}</button>
-      </div>
+      {info && <small>以后在对话里跟 Fairy 说要做这件事，她会自己运行。</small>}
       {error && <small role="alert">{error}</small>}
-      {result && <>
-        <small role="status">已完成{result.healed_steps > 0 && " · 已修复 " + result.healed_steps + " 步"}</small>
-        {result.last_download && <div className="workflow-directory">{result.last_download}</div>}
-        {result.outputs.length > 0 && <pre className="action-preview">{result.outputs.map(output =>
-          typeof output === "string" ? output : JSON.stringify(output, null, 2)).join("\n\n")}</pre>}
-      </>}
-    </form>
+    </div>
   );
 }
