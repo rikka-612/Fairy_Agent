@@ -188,7 +188,8 @@ const dockClip = () => {
   return `inset(${t}px ${CARD.w - l - DOCK_EYE}px ${CARD.h - t - DOCK_EYE}px ${l}px round ${DOCK_EYE / 2}px)`;
 };
 /** Native macOS blur under these rects; the web surfaces above them are translucent. */
-const blur = (regions: Region[], fadeMs: number) => invoke("set_vibrancy", { regions, fadeMs }).catch(() => {});
+// Opaque surfaces only (theme-zzz.css): always clear the native blur.
+const blur = (_regions: Region[], fadeMs: number) => invoke("set_vibrancy", { regions: [], fadeMs }).catch(() => {});
 
 /** Keyframes for the eye's flight from its launcher spot (card coordinates) to the
  *  corner dot along a quadratic Bézier lifted above both ends; reversed to fly back. */
@@ -718,7 +719,7 @@ function MainChat({
           <div className={`main-row fairy ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
             <div className="main-eye">
               <FairyEye
-                size={24}
+                size={MAIN_EYE}
                 state={
                   (m.computerConsent && !m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId)) ||
                   (m.approvalTask && view?.pending.includes(m.approvalTask))
@@ -816,7 +817,7 @@ function MainChat({
       {live !== null && (
         <div className="main-row fairy">
           <div className="main-eye">
-            <FairyEye size={24} state="thinking" />
+            <FairyEye size={MAIN_EYE} state="thinking" />
           </div>
           <div className="main-say">
             {activity && <span className="live-activity-pill" role="status"><i />{activity}</span>}
@@ -989,6 +990,8 @@ function lastTrackerCheck(checked: number) {
   return `${Math.floor(minutes / 1440)} 天前`;
 }
 
+/** Fairy's eye beside her messages in the main chat (px; App.css .main-eye matches). */
+const MAIN_EYE = 34;
 const EMPTY_MAIN_MSGS: MainMsg[] = [];
 function ChecklistPill({
   messages,

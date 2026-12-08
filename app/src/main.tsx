@@ -6,6 +6,7 @@ import Dock from "./Dock";
 import Welcome from "./Welcome";
 import CuOverlay from "./CuOverlay";
 import CdpBrowser from "./CdpBrowser";
+import "./theme-zzz.css";
 
 // Forward frontend errors to the Rust log file (agent.log), since the panel has no visible devtools.
 const report = (msg: string) => invoke("frontend_log", { msg }).catch(() => {});
@@ -16,9 +17,8 @@ document.addEventListener("securitypolicyviolation", (e) =>
   report(`csp blocked ${e.effectiveDirective}: ${e.blockedURI.slice(0, 120)}`),
 );
 
-// Native blur (NSVisualEffectView) exists only on macOS so far; elsewhere the
-// translucent "glass" surfaces fall back to opaque ones (see App.css).
-document.documentElement.classList.toggle("vibrant", /Mac/i.test(navigator.userAgent));
+// No frosted glass anywhere: every surface is opaque (theme-zzz.css), so the native
+// blur (NSVisualEffectView, macOS) stays off and the "vibrant" class is never set.
 
 // One frontend, four windows: the panel ("main"), the dock (the eye at the screen
 // edge), the first-run window ("welcome", only until an API key is set), and the
