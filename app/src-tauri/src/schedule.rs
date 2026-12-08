@@ -20,7 +20,9 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Tim
 use serde::Deserialize;
 
 /// A follow-up this late is no longer worth saying.
-const FOLLOWUP_STALE_SECS: i64 = 6 * 3600;
+fn followup_stale_secs() -> i64 {
+    config::pacing().followup_stale_hours as i64 * 3600
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -561,7 +563,7 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
             }
         }
         _ => {
-            if late > FOLLOWUP_STALE_SECS {
+            if late > followup_stale_secs() {
                 log!("schedule: follow-up {:?} too late, dropped", it.title);
                 return;
             }

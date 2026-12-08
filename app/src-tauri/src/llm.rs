@@ -809,7 +809,7 @@ impl Llm {
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
             if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep)
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false)
                     .await
                 {
                     return Some(v);
@@ -825,7 +825,7 @@ impl Llm {
         }
         if route.wire_api.eq_ignore_ascii_case("responses") {
             return self
-                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep)
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false)
                 .await;
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
@@ -868,13 +868,27 @@ impl Llm {
     }
 
     /// A single cancellable JSON request for an interactive recovery attempt.
+    /// One JSON answer from the ChatGPT plan's light model with OpenAI's hosted web
+    /// search on; None when not signed in or the call fails.
+    pub async fn chatgpt_search_json(&self, cfg: &Config, messages: Vec<Value>) -> Option<Value> {
+        let (cg, model) = Self::chatgpt_target(cfg, false)?;
+        let token = cg.access_token(&crate::chatgpt::http(cfg)).await.ok()?;
+        self.complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &model, &messages, true, true)
+            .await
+    }
+
+    /// Whether the ChatGPT plan can be used now (signed in, plan usage allowed).
+    pub fn chatgpt_ready() -> bool {
+        CHATGPT.get().is_some_and(|cg| cg.ready())
+    }
+
     pub async fn complete_json_once(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
         let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
             if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep)
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false)
                     .await
                 {
                     return Some(v);
@@ -889,7 +903,7 @@ impl Llm {
         }
         if route.wire_api.eq_ignore_ascii_case("responses") {
             return self
-                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep)
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false)
                 .await;
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
@@ -911,13 +925,13 @@ impl Llm {
         model: &str,
         messages: &[Value],
         is_bg_fast: bool,
+        web_search: bool,
     ) -> Option<Value> {
-        let (mut instructions, input) = messages_to_responses_input(messages);
-        if !instructions.to_lowercase().contains("json") && !Value::Array(input.clone()).to_string().to_lowercase().contains("json") {
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str("Reply with a single JSON object.");
+        let (instructions, mut input) = messages_to_responses_input(messages);
+        // JSON mode on the Responses API wants the word in the input messages; the
+        // instructions do not count (our prompts say it there, so every call failed).
+        if !Value::Array(input.clone()).to_string().to_lowercase().contains("json") {
+            input.push(json!({"role": "user", "content": [{"type": "input_text", "text": "Reply with a single JSON object."}]}));
         }
         let mut body = json!({
             "model": model,
@@ -927,6 +941,14 @@ impl Llm {
             "text": {"format": {"type": "json_object"}},
             "reasoning": {"effort": "low"},
         });
+        if web_search {
+            // OpenAI's hosted search; the JSON comes from the instructions, as JSON
+            // mode and the search tool do not go together.
+            body["tools"] = json!([{"type": "web_search"}]);
+            if let Some(o) = body.as_object_mut() {
+                o.remove("text");
+            }
+        }
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
@@ -935,7 +957,7 @@ impl Llm {
             .post(&url)
             .bearer_auth(token)
             .json(&body)
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(if web_search { 240 } else { 120 }))
             .send()
             .await
             .ok()?;

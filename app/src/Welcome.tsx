@@ -38,10 +38,13 @@ type SlotState = {
   effort: string;
 };
 
-const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
-const SEARCH_HINT = "For searching the web, I'd love DeepSeek.";
-const BACKUP_HINT = "Optional: a backup key keeps me going when your ChatGPT plan runs out.";
-const CODEX_HINT = "Your ChatGPT plan powers main chat, quick tasks, and Codex agent work.";
+const INTRO_LINE = "Hi, I'm Fairy. Let's get you set up.";
+const CHOOSE_LINE = "How should I think? Sign in with ChatGPT, or bring your own keys.";
+const KEYS_LINE = "One key per job. They can come from different providers.";
+const SIGNING_IN_LINE = "Finish signing in with ChatGPT in your browser.";
+const SEARCH_HINT = "One more thing: a DeepSeek key lets me search the web.";
+const BACKUP_HINT = "Want a backup API key, in case your ChatGPT plan runs out?";
+const CODEX_HINT = "Your ChatGPT plan now powers everything: chat, agent work, and the quiet stuff.";
 
 const CODEX_DEFAULT = "Codex default";
 
@@ -49,17 +52,17 @@ const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   {
     id: "deep",
     placeholder: "Main chat API key",
-    hint: "For chatting with me, give me your smartest model — it costs little in daily use.",
+    hint: "For our chats, give me your smartest model. Everyday use costs little.",
   },
   {
     id: "agent",
-    placeholder: "Agent & short chat API key",
-    hint: "For agent work and short chats, a capable, cost-effective model serves me best.",
+    placeholder: "Agent & short chats API key",
+    hint: "For agent work and short chats, a capable, affordable model is ideal.",
   },
   {
     id: "fast",
     placeholder: "Background API key",
-    hint: "For background checks & routines, give me something fast and light.",
+    hint: "For background checks and routines, something fast and light is perfect.",
   },
 ];
 
@@ -198,6 +201,9 @@ export default function Welcome() {
   const [targetLine, setTargetLine] = useState(INTRO_LINE);
   const [showType, setShowType] = useState(false);
   const [visibleRows, setVisibleRows] = useState(0);
+  // First a choice (ChatGPT or API keys), then the key rows.
+  const [stage, setStage] = useState<"choose" | "keys">("choose");
+  const [choiceShown, setChoiceShown] = useState(false);
   const [slots, setSlots] = useState<Record<SlotId, SlotState>>({
     deep: emptySlot(),
     agent: emptySlot(),
@@ -257,16 +263,31 @@ export default function Welcome() {
     startTypewriter(line, 24);
   }, [showType, startTypewriter]);
 
-  // 1. Fairy eye glitches in (~950ms) -> 2. Pause 0.5s -> 3. Typewriter intro -> 4. Staggered 3 capsules.
+  const rowTimers = useRef<number[]>([]);
+  const keysShown = useRef(false);
+  /** Show the key rows one after another, with `line` typed above them. */
+  const showKeys = useCallback((line: string) => {
+    keysShown.current = true;
+    setStage("keys");
+    setVisibleRows(0);
+    rowTimers.current.forEach((t) => window.clearTimeout(t));
+    rowTimers.current = [1, 2, 3].map((n) => window.setTimeout(() => setVisibleRows(n), 120 + n * 200));
+    startTypewriter(line, 26);
+  }, [startTypewriter]);
+
+  // 1. Fairy eye glitches in (~950ms) -> 2. Pause 0.5s -> 3. Typewriter intro and the
+  // choice -> 4. Staggered key rows once one is picked.
   useEffect(() => {
     const timers: number[] = [];
     const afterGlitch = window.setTimeout(() => {
       setGlitch(null);
       const afterPause = window.setTimeout(() => {
-        startTypewriter(INTRO_LINE, 56, () => {
-          timers.push(window.setTimeout(() => setVisibleRows(1), 240));
-          timers.push(window.setTimeout(() => setVisibleRows(2), 480));
-          timers.push(window.setTimeout(() => setVisibleRows(3), 720));
+        if (keysShown.current) return; // already signed in from an earlier run
+        startTypewriter(INTRO_LINE, 52, () => {
+          timers.push(window.setTimeout(() => {
+            if (keysShown.current || activeLineRef.current !== INTRO_LINE) return; // already moved on
+            startTypewriter(CHOOSE_LINE, 30, () => setChoiceShown(true));
+          }, 700));
         });
       }, 500);
       timers.push(afterPause);
@@ -274,6 +295,7 @@ export default function Welcome() {
     timers.push(afterGlitch);
     return () => {
       timers.forEach((t) => window.clearTimeout(t));
+      rowTimers.current.forEach((t) => window.clearTimeout(t));
       if (typeTimerRef.current !== null) window.clearInterval(typeTimerRef.current);
       if (errTimerRef.current !== null) window.clearTimeout(errTimerRef.current);
     };
@@ -306,25 +328,29 @@ export default function Welcome() {
           setUseCodex(true);
           setChatgptEmail(s.email);
           fetchChatgptModels();
+          showKeys(BACKUP_HINT);
         }
       })
       .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchChatgptModels]);
 
   const continueWithChatgpt = async () => {
     setOpenMenu(null);
     if (error) setError(null);
     setSigningIn(true);
-    switchHint("Finish signing in with ChatGPT in your browser.");
+    startTypewriter(SIGNING_IN_LINE, 24);
     try {
       const s = await invoke<{ signedIn: boolean; planUsage: boolean; email: string }>("chatgpt_sign_in");
-      if (!s.planUsage) throw new Error("ChatGPT plan usage was not allowed");
+      if (!s.planUsage) throw new Error("You signed in, but didn't allow using your ChatGPT plan. Try again and allow it.");
       setChatgptEmail(s.email);
       setUseCodex(true);
       fetchChatgptModels();
-      switchHint(CODEX_HINT);
+      // Signed in: the key rows, asking only for an optional backup key.
+      showKeys(BACKUP_HINT);
     } catch (e) {
-      flashError(String(e));
+      startTypewriter(CHOOSE_LINE, 18);
+      flashError(String(e).replace(/^Error:\s*/, ""));
     } finally {
       setSigningIn(false);
     }
@@ -352,7 +378,8 @@ export default function Welcome() {
   // With ChatGPT, the main-chat row's key is the optional backup key (it also searches).
   const backupOk = useCodex && slots.deep.status === "ok";
   const hasDeepSeek = ((!useCodex || backupOk) && slots.deep.hasSearch) || (!useCodex && slots.agent.hasSearch) || (!useCodex && slots.fast.hasSearch);
-  const needSearch = allThreeDone && !hasDeepSeek;
+  // On the ChatGPT plan, search runs on the plan too: no search key needed.
+  const needSearch = allThreeDone && !useCodex && !hasDeepSeek;
 
   useEffect(() => {
     if (needSearch && !searchPromptedRef.current) {
@@ -522,7 +549,7 @@ export default function Welcome() {
 
   return (
     <div className={`welcome${leaving ? " leaving" : ""}`} data-tauri-drag-region>
-      <button className="welcome-close" title="退出" aria-label="退出" onClick={() => invoke("welcome_close")}>
+      <button className="welcome-close" title="Quit" aria-label="Quit" onClick={() => invoke("welcome_close")}>
         <svg viewBox="0 0 16 16" width="10" height="10">
           <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
         </svg>
@@ -537,7 +564,18 @@ export default function Welcome() {
         {showType && typed.length < targetLine.length && <span className="welcome-caret" />}
       </p>
 
-      {visibleRows > 0 && (
+      {stage === "choose" && choiceShown && (
+        <div className="welcome-choice">
+          <button type="button" className="welcome-start" disabled={signingIn} onClick={() => void continueWithChatgpt()}>
+            {signingIn ? "Waiting for your browser…" : "Sign in with ChatGPT"}
+          </button>
+          <button type="button" className="welcome-alt" disabled={signingIn} onClick={() => showKeys(KEYS_LINE)}>
+            Use an API key
+          </button>
+        </div>
+      )}
+
+      {stage === "keys" && visibleRows > 0 && (
         <div className="welcome-rows">
           {SLOTS.map((meta, idx) => {
             if (idx >= visibleRows) return null;
@@ -590,6 +628,7 @@ export default function Welcome() {
                           type="button"
                           className="welcome-codex-toggle"
                           disabled={saving}
+                          title="Sign out and use API keys instead"
                           onClick={(e) => {
                             e.stopPropagation();
                             setUseCodex(false);
@@ -600,7 +639,7 @@ export default function Welcome() {
                             window.setTimeout(() => inputRefs.current.deep?.focus(), 40);
                           }}
                         >
-                          API key
+                          Use API keys
                         </button>
                       )}
                       <span className="welcome-enter done"><CheckIcon /></span>
@@ -636,16 +675,6 @@ export default function Welcome() {
                         autoComplete="off"
                         spellCheck={false}
                       />
-                      {(meta.id === "deep" || meta.id === "agent") && !s.key.trim() && (
-                        <button
-                          type="button"
-                          className="welcome-codex-toggle"
-                          disabled={saving || signingIn}
-                          onClick={() => void continueWithChatgpt()}
-                        >
-                          {signingIn ? "Waiting…" : "Continue with ChatGPT"}
-                        </button>
-                      )}
                       <button
                         type="submit"
                         className={`welcome-enter${ok ? " done" : s.key.trim() ? " ready" : ""}`}
@@ -712,7 +741,7 @@ export default function Welcome() {
               >
                 <input
                   type="password"
-                  placeholder="Backup API key (optional, DeepSeek recommended)"
+                  placeholder="Backup API key (optional; DeepSeek works great)"
                   value={slots.deep.key}
                   disabled={slots.deep.status === "checking" || saving}
                   onFocus={() => switchHint(BACKUP_HINT)}
@@ -760,7 +789,7 @@ export default function Welcome() {
                 <input
                   ref={searchInputRef}
                   type="password"
-                  placeholder="Search API key (DeepSeek recommended)"
+                  placeholder="DeepSeek API key for web search"
                   value={searchKey}
                   disabled={searchStatus === "checking" || saving}
                   onFocus={() => switchHint(SEARCH_HINT)}
@@ -793,7 +822,13 @@ export default function Welcome() {
                 disabled={saving || (needSearch && searchStatus === "checking")}
                 onClick={() => void finishSetup(false)}
               >
-                {saving ? "Starting…" : needSearch && searchStatus !== "ok" ? "Skip & Start" : "Start Fairy"}
+                {saving
+                  ? "Starting…"
+                  : useCodex && !backupOk
+                  ? "No, start now"
+                  : needSearch && searchStatus !== "ok"
+                  ? "Skip and start"
+                  : "Start Fairy"}
               </button>
             </div>
           )}

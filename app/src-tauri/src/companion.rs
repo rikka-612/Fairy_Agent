@@ -31,7 +31,9 @@ const HISTORY_WINDOW_MS: u64 = 45 * 60 * 1000;
 /// Maximum activity spans retained in the ring buffer.
 const MAX_SPANS: usize = 120;
 /// Continuous active time on one work context before counting as DeepFocus.
-const DEEP_FOCUS_MS: u64 = 5 * 60 * 1000;
+fn deep_focus_ms() -> u64 {
+    config::pacing().focus_minutes * 60_000
+}
 /// Idle threshold (no keyboard/mouse input) for `DesktopState::Idle`.
 const IDLE_SECS: u64 = 180;
 /// Duration of a `Transition` window after leaving DND/DeepFocus.
@@ -43,11 +45,17 @@ const MIN_WAKE_SLEEP_MS: u64 = 30 * 60 * 1000;
 /// Maximum time after waking in which a wake whisper still feels timely.
 const MAX_WAKE_AGE_MS: u64 = 5 * 60 * 1000;
 /// Minimum gap between any two L2 whispers.
-const MIN_WHISPER_GAP_MS: u64 = 12 * 60 * 1000;
+fn min_whisper_gap_ms() -> u64 {
+    config::pacing().whisper_gap_minutes * 60_000
+}
 /// Default auto-fade TTL for an L2 whisper.
-const DEFAULT_WHISPER_TTL_MS: u64 = 9_000;
+fn whisper_ttl_ms() -> u64 {
+    config::pacing().whisper_seconds * 1000
+}
 /// Stay on a new non-private interface for this long before taking a 1-line visual digest.
-const DWELL_CAPTURE_MS: u64 = 3 * 60 * 1000;
+fn dwell_capture_ms() -> u64 {
+    config::pacing().dwell_minutes * 60_000
+}
 /// Do not re-capture the exact same interface within this cooldown.
 const DWELL_KEY_COOLDOWN_MS: u64 = 30 * 60 * 1000;
 /// Minimum span duration (seconds) worth persisting into the daily reflection journal.
@@ -473,7 +481,7 @@ impl Companion {
         if s.whisper_day.1 >= daily_limit {
             return false;
         }
-        if s.last_whisper_ms > 0 && now_ms.saturating_sub(s.last_whisper_ms) < MIN_WHISPER_GAP_MS {
+        if s.last_whisper_ms > 0 && now_ms.saturating_sub(s.last_whisper_ms) < min_whisper_gap_ms() {
             return false;
         }
         if s.seen_sources.0 != today {
@@ -556,7 +564,7 @@ impl Companion {
             return None;
         }
         let sp = s.spans.back()?.clone();
-        if sp.private || sp.summary.is_some() || sp.duration_ms() < DWELL_CAPTURE_MS {
+        if sp.private || sp.summary.is_some() || sp.duration_ms() < dwell_capture_ms() {
             return None;
         }
         let today = Local::now().format("%Y-%m-%d").to_string();
@@ -566,7 +574,7 @@ impl Companion {
         if s.dwell_day.1 >= daily_limit {
             return None;
         }
-        if s.last_dwell_capture_ms > 0 && now_ms.saturating_sub(s.last_dwell_capture_ms) < DWELL_CAPTURE_MS {
+        if s.last_dwell_capture_ms > 0 && now_ms.saturating_sub(s.last_dwell_capture_ms) < dwell_capture_ms() {
             return None;
         }
         let key = sp.interface_key();
@@ -795,13 +803,13 @@ fn is_deep_focus(spans: &VecDeque<ActivitySpan>, sample: &AmbientSample, now_ms:
     for sp in spans.iter().rev().skip(1) {
         if sp.app == last.app && (last.workspace.is_empty() || sp.workspace == last.workspace) {
             continuous_ms += sp.duration_ms();
-        } else if sp.duration_ms() < 15_000 && now_ms.saturating_sub(sp.end_ms) <= DEEP_FOCUS_MS {
+        } else if sp.duration_ms() < 15_000 && now_ms.saturating_sub(sp.end_ms) <= deep_focus_ms() {
             continue;
         } else {
             break;
         }
     }
-    continuous_ms >= DEEP_FOCUS_MS
+    continuous_ms >= deep_focus_ms()
 }
 
 fn format_activity_block(spans: &VecDeque<ActivitySpan>, now_ms: u64) -> String {
@@ -974,7 +982,7 @@ fn build_wake_whisper(st: &App, now_ms: u64) -> Option<Whisper> {
             capture_screen: false,
             open_prompt: format!("我刚唤醒电脑，帮我看一下接下来 {hhmm} 的「{}」需要提前准备什么。", it.title),
             at_ms: now_ms,
-            ttl_ms: DEFAULT_WHISPER_TTL_MS,
+            ttl_ms: whisper_ttl_ms(),
             mail_id: None,
         });
     }
@@ -991,7 +999,7 @@ fn build_wake_whisper(st: &App, now_ms: u64) -> Option<Whisper> {
             capture_screen: false,
             open_prompt: String::new(),
             at_ms: now_ms,
-            ttl_ms: DEFAULT_WHISPER_TTL_MS,
+            ttl_ms: whisper_ttl_ms(),
             mail_id: Some(m.mail.id.clone()),
         });
     }
@@ -1018,7 +1026,7 @@ fn build_cross_signal_whisper(st: &App, kws: &[String], now_ms: u64) -> Option<(
                 capture_screen: false,
                 open_prompt: format!("我刚切到和「{}」有关的窗口，帮我对照一下 {when} 的日程「{}」，有什么要注意的？", short_title(hit, 20), it.title),
                 at_ms: now_ms,
-                ttl_ms: DEFAULT_WHISPER_TTL_MS,
+                ttl_ms: whisper_ttl_ms(),
                 mail_id: None,
             };
             return Some((w, format!("schedule:{}", it.id)));
@@ -1039,7 +1047,7 @@ fn build_cross_signal_whisper(st: &App, kws: &[String], now_ms: u64) -> Option<(
                 capture_screen: false,
                 open_prompt: String::new(),
                 at_ms: now_ms,
-                ttl_ms: DEFAULT_WHISPER_TTL_MS,
+                ttl_ms: whisper_ttl_ms(),
                 mail_id: Some(m.mail.id.clone()),
             };
             return Some((w, format!("mail:{}", m.mail.id)));

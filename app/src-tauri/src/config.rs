@@ -93,6 +93,9 @@ pub struct Config {
     pub companion_dwell_capture: bool,
     /// Maximum 3-minute dwell screenshot digests per day.
     pub companion_dwell_captures_per_day: u32,
+    /// How often Fairy may interrupt, in the user's terms; Fairy sets these from what
+    /// the user says ("less often", "not while I'm working"), never the user directly.
+    pub pacing: Pacing,
     /// Start at login (release builds only), so reminders and routines keep running.
     pub autostart: bool,
     /// Search past conversations by meaning too (a local model, ~96 MB, downloaded
@@ -137,10 +140,60 @@ impl Default for Config {
             companion_whispers_per_day: 6,
             companion_dwell_capture: true,
             companion_dwell_captures_per_day: 24,
+            pacing: Pacing::default(),
             autostart: true,
             embeddings: true,
         }
     }
+}
+
+/// Pacing preferences (see `Config::pacing`). Bounds are in `clamped`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Pacing {
+    /// Least time between two whispers at the screen edge.
+    pub whisper_gap_minutes: u64,
+    /// How long a whisper stays up.
+    pub whisper_seconds: u64,
+    /// Time in one app after which the user counts as focused (no whispers then).
+    pub focus_minutes: u64,
+    /// Time on one screen before a dwell digest is taken.
+    pub dwell_minutes: u64,
+    /// A follow-up later than this is dropped instead of said.
+    pub followup_stale_hours: u64,
+    /// Follow-ups Fairy sends a background task by itself before asking the user.
+    pub task_followups: u32,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self { whisper_gap_minutes: 12, whisper_seconds: 9, focus_minutes: 5, dwell_minutes: 3, followup_stale_hours: 6, task_followups: 2 }
+    }
+}
+
+impl Pacing {
+    pub fn clamped(&self) -> Self {
+        Self {
+            whisper_gap_minutes: self.whisper_gap_minutes.clamp(3, 240),
+            whisper_seconds: self.whisper_seconds.clamp(4, 30),
+            focus_minutes: self.focus_minutes.clamp(1, 60),
+            dwell_minutes: self.dwell_minutes.clamp(1, 30),
+            followup_stale_hours: self.followup_stale_hours.clamp(1, 48),
+            task_followups: self.task_followups.min(5),
+        }
+    }
+}
+
+static PACING: std::sync::OnceLock<Pacing> = std::sync::OnceLock::new();
+
+/// This run's pacing (set once at startup; changes apply after the restart that
+/// follows a settings change). Defaults until set, as in tests.
+pub fn pacing() -> &'static Pacing {
+    PACING.get_or_init(Pacing::default)
+}
+
+pub fn set_pacing(p: &Pacing) {
+    let _ = PACING.set(p.clamped());
 }
 
 impl Config {

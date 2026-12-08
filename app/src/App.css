@@ -1964,11 +1964,35 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
     0 0 26px rgba(64, 110, 255, 0.3),
     0 0 2px rgba(255, 255, 255, 0.5);
   text-align: center;
-  white-space: nowrap;
+  /* Longer lines wrap (two lines at most) instead of running off the window; the
+     height stays put so the rows below do not jump while it types. */
+  max-width: min(600px, 92vw);
+  min-height: 2.8em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
   opacity: 0;
   transition: opacity 0.25s ease;
 }
 .welcome-type.shown { opacity: 1; }
+.welcome-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  animation: welcome-pill-in 0.3s var(--spring) both;
+}
+.welcome-alt {
+  height: 34px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-2);
+  font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  cursor: pointer;
+}
+.welcome-alt:hover:not(:disabled) { color: var(--fg); background: var(--fill); }
+.welcome-alt:disabled { opacity: 0.5; cursor: default; }
 .welcome-caret {
   display: inline-block;
   width: 2px;

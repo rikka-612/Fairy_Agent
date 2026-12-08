@@ -2205,6 +2205,7 @@ pub fn run() {
             let mut cfg = Config::load(&config_dir);
             log!("config: {}", Config::path(&config_dir).display());
             onboard::auto_configure(app.handle(), &mut cfg);
+            config::set_pacing(&cfg.pacing);
             // Empty or unparsable: no main-conversation hotkey.
             let main_hotkey: Option<Shortcut> = cfg.main_hotkey.trim().parse().ok();
             let main_id = main_hotkey.map(|h| h.id());

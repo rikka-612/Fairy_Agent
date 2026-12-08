@@ -892,10 +892,18 @@ pub fn tools() -> Vec<Value> {
                 "autostart": {"type": "boolean", "description": "开机自动启动"},
                 "presence": {"type": "string", "enum": ["always", "when_busy", "summon"], "description": "屏幕边缘的眼睛：always 一直在；when_busy 有任务或有结果没看时在（默认）；summon 只在需要你确认时出现"},
                 "approvals": {"type": "string", "enum": ["smart", "ask", "auto"], "description": "后台助手要越出工作目录操作时：smart 常规操作由 Fairy 审查后直接放行，删除/改系统/装软件/外发数据等才问用户（默认）；ask 每次都问；auto 全部直接允许。Computer Use 始终要用户点确认，不受影响"},
-                "proactive_per_day": {"type": "integer", "description": "Fairy 每天最多主动提起几件事（0 = 不主动）"},
+                "proactive_per_day": {"type": "integer", "description": "Fairy 每天最多主动跟进几件事（提醒的跟进、项目进展等；兴趣推送另有自己的额度，用 watch_settings 调）。0 = 完全不主动，兴趣推送也停"},
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
                 "companion_dwell_capture": {"type": "boolean", "description": "在一个界面停留 3 分钟以上时截一张图让模型总结一句（图不保存）"},
+                "pacing": {"type": "object", "description": "打扰节奏。用户不知道这些参数，他只会说“提示太频繁了”“我专心干活时别打扰”“提醒过了很久就别补了”这类话：你按他的意思自己定数字，改完用一句人话说变成了什么样，别报参数名。", "properties": {
+                    "whisper_gap_minutes": {"type": "integer", "description": "两次屏幕边缘轻提示至少隔几分钟（3-240，默认 12）"},
+                    "whisper_seconds": {"type": "integer", "description": "轻提示显示几秒后自己消失（4-30，默认 9）"},
+                    "focus_minutes": {"type": "integer", "description": "在同一个软件里连续用多久算专注、专注时不打扰（1-60 分钟，默认 5）"},
+                    "dwell_minutes": {"type": "integer", "description": "在一个界面停留多久才截图总结一句（1-30 分钟，默认 3）"},
+                    "followup_stale_hours": {"type": "integer", "description": "跟进晚了多少小时就不再说（1-48，默认 6）"},
+                    "task_followups": {"type": "integer", "description": "后台任务汇报后，你最多自己追问几次再来问用户（0-5，默认 2）"}
+                }},
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
                 "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
                 "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
@@ -959,6 +967,7 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "companion": c.companion,
                 "companion_whispers_per_day": c.companion_whispers_per_day,
                 "companion_dwell_capture": c.companion_dwell_capture,
+                "pacing": c.pacing.clamped(),
                 "model": c.model,
                 "deep_model": c.deep_model,
                 "agent_model": c.agent_model,
@@ -1059,6 +1068,21 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
     if let Some(v) = b("companion_dwell_capture").filter(|v| *v != c.companion_dwell_capture) {
         c.companion_dwell_capture = v;
         changed.push(if v { "打开停留截图摘要".into() } else { "关闭停留截图摘要".into() });
+    }
+    if let Some(p) = args.get("pacing").filter(|p| p.is_object()) {
+        let mut next = c.pacing.clone();
+        let get = |k: &str| p.get(k).and_then(Value::as_u64);
+        if let Some(v) = get("whisper_gap_minutes") { next.whisper_gap_minutes = v; }
+        if let Some(v) = get("whisper_seconds") { next.whisper_seconds = v; }
+        if let Some(v) = get("focus_minutes") { next.focus_minutes = v; }
+        if let Some(v) = get("dwell_minutes") { next.dwell_minutes = v; }
+        if let Some(v) = get("followup_stale_hours") { next.followup_stale_hours = v; }
+        if let Some(v) = get("task_followups") { next.task_followups = v.min(5) as u32; }
+        let next = next.clamped();
+        if next != c.pacing.clamped() {
+            changed.push("调整了打扰节奏".into());
+            c.pacing = next;
+        }
     }
     for (k, label) in [
         ("model", "轻量模型"),

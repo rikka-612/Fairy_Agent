@@ -76,7 +76,9 @@ const handlers: Record<string, (args: any) => unknown> = {
     { id: "s1", kind: "remind", title: "工作日看邮件", text: "看邮件", next_run: Math.floor(now / 1000) + 50000, rule: "工作日 09:00", repeats: true, by: "user", sender: null },
     { id: "s2", kind: "followup", title: "量子信息研讨会报名", text: "", next_run: Math.floor(now / 1000) + 200000, rule: "2026-12-11 09:00", repeats: false, by: "fairy", sender: null },
   ],
-  chatgpt_status: () => ({ signedIn: true, email: "rikka@example.com", planUsage: true, signingIn: false, usageUrl: "https://chatgpt.com/settings/usage" }),
+  // `?signedin=0`: not signed in yet (the welcome window then starts with the choice).
+  chatgpt_status: () => ({ signedIn: params.get("signedin") !== "0", email: "rikka@example.com", planUsage: true, signingIn: false, usageUrl: "https://chatgpt.com/settings/usage" }),
+  chatgpt_sign_in: () => new Promise((r) => setTimeout(() => r({ signedIn: true, email: "rikka@example.com", planUsage: true }), 600)),
   chatgpt_models: () => ({
     models: [{ slug: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }, { slug: "gpt-6-luna", displayName: "GPT-6 Luna" }],
     defaultDeep: "gpt-6.2-sol", defaultFast: "gpt-6-luna", currentDeep: "gpt-6.2-sol", currentFast: "gpt-6-luna", currentCodex: "",
