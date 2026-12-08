@@ -585,8 +585,9 @@ fn remember(st: &App, p: &parse::Parsed, t: &triage::Triage) -> Result<(), Strin
     let source = format!("email:{}", p.id);
     let existing = st.mail.db.facts_from(&source);
     let day = chrono::DateTime::from_timestamp(p.date, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default();
-    for text in t.facts.iter().filter(|text| !existing.iter().any(|fact| fact.text == **text)) {
-        let f = crate::facts::Fact {
+    let new: Vec<crate::facts::Fact> = t.facts.iter()
+        .filter(|text| !existing.iter().any(|fact| fact.text == **text))
+        .map(|text| crate::facts::Fact {
             text: text.clone(),
             kind: "事件".into(),
             entities: if p.from_name.is_empty() { p.from_addr.clone() } else { format!("{}（发件人）", p.from_name) },
@@ -595,8 +596,17 @@ fn remember(st: &App, p: &parse::Parsed, t: &triage::Triage) -> Result<(), Strin
             last_seen: p.date.max(0) as u64,
             source: source.clone(),
             ..Default::default()
-        };
-        st.mail.db.add_fact(&f).ok_or("无法保存邮件事实")?;
+        })
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    // Linked to what was known like a conversation's facts, so a contact or event
+    // that several messages repeat is one group (same_as), not separate facts.
+    let wanted = new.len();
+    let decided = tauri::async_runtime::block_on(crate::facts::absorb(&st.memory, &st.mail.llm, &st.cfg, new));
+    if decided.len() < wanted || decided.iter().any(|d| d.id.is_none()) {
+        return Err("无法保存邮件事实".into());
     }
     Ok(())
 }

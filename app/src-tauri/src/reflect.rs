@@ -127,7 +127,7 @@ about 写清用户说了什么、到时打算做什么；需要提前查资料�
 {\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"evidence\": [\"材料 id\"]}], \
 \"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}], \
-\"watches\": [{\"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"公开检索词(可选，不含私人信息，如国际服/兑换码/开票)\", \"cadence_hours\": 72}]}";
+\"watches\": [{\"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"公开检索词(可选，不含私人信息，如国际服/兑换码/开票)\", \"cadence_hours\": 24}]}";
 
 /// One reflection run (skipped when one is already running or there is nothing new).
 pub async fn reflect(app: &AppHandle) {
@@ -249,7 +249,7 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         let keywords = w["keywords"].as_str().unwrap_or_default();
         let hours = w["cadence_hours"]
             .as_u64()
-            .unwrap_or_else(|| w["cadence_days"].as_u64().unwrap_or(3) * 24);
+            .unwrap_or_else(|| w["cadence_days"].as_u64().unwrap_or(1) * 24);
         match st.scout.add_with_options(topic, ctx, region, keywords, hours, "reflect") {
             Ok(it) => {
                 log!("reflect: watch added {:?}", it.topic);

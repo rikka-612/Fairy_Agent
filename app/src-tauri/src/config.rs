@@ -121,7 +121,7 @@ impl Default for Config {
             approvals: "smart".into(),
             approvals_v: 2,
             presence: "when_busy".into(),
-            proactive_per_day: 3,
+            proactive_per_day: 5,
             scout_custom_search: false,
             scout_api_key: String::new(),
             companion: true,

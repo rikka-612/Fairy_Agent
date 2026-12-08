@@ -19,11 +19,11 @@ use std::time::Duration;
 /// Maximum active (non-muted) watchlist items kept at once.
 const MAX_WATCHES: usize = 12;
 /// Minimum interval between background scout runs (seconds).
-const MIN_RUN_GAP_SECS: u64 = 6 * 3600;
+const MIN_RUN_GAP_SECS: u64 = 2 * 3600;
 /// Maximum due watchlist items checked in a single background run.
-const MAX_PER_RUN: usize = 2;
+const MAX_PER_RUN: usize = 4;
 /// Default check cadence (days / hours) and allowed bounds.
-const DEFAULT_CADENCE_DAYS: u64 = 3;
+const DEFAULT_CADENCE_DAYS: u64 = 1;
 const MIN_CADENCE_DAYS: u64 = 1;
 const MAX_CADENCE_DAYS: u64 = 14;
 const MIN_CADENCE_HOURS: u64 = 12;
@@ -470,7 +470,7 @@ fn search_request(
 ) -> reqwest::RequestBuilder {
     http.post(endpoint.clone())
         .bearer_auth(token.trim())
-        .json(&json!({"query": search_query(item), "count": 8, "need_content": true}))
+        .json(&json!({"query": search_query(item), "count": 15, "need_content": true}))
 }
 
 async fn search(
@@ -571,7 +571,7 @@ pub fn tools() -> Vec<Value> {
                 "region": {"type": "string", "description": "地域偏好（可选，如“广东/大湾区”）"},
                 "keywords": {"type": "string", "description": "公开检索关键词（可选，不含私人信息，如“国际服 前瞻 兑换码”或“大麦 开票 阵容”）"},
                 "cadence_hours": {"type": "integer", "description": "每隔几小时留意一次（可选，范围 12-336；兑换码、抢票等高时效主题可填 12 或 24）"},
-                "cadence_days": {"type": "integer", "description": "每隔几天留意一次，默认 3（范围 1-14；若传了 cadence_hours 则以小时为准）"}
+                "cadence_days": {"type": "integer", "description": "每隔几天留意一次，默认 1（范围 1-14；若传了 cadence_hours 则以小时为准）"}
             }, "required": ["topic"]}
         }}),
         json!({"type": "function", "function": {
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(request.headers()["authorization"], "Bearer test-key");
         assert_eq!(request.headers()["content-type"], "application/json");
         let body: Value = serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body, json!({"query": "原神 国际服 前瞻 兑换码", "count": 8, "need_content": true}));
+        assert_eq!(body, json!({"query": "原神 国际服 前瞻 兑换码", "count": 15, "need_content": true}));
         assert!(!body.to_string().contains("私人偏好"));
     }
 

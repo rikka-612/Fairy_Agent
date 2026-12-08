@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const CATEGORIES: &[&str] = &["action", "schedule", "bill", "notice", "personal", "bulk", "suspicious"];
+/// Longest fact kept whole (the prompt asks for 60, the model sometimes runs over).
+const FACT_MAX_CHARS: usize = 120;
 pub const EVENT_KINDS: &[&str] = &["meeting", "deadline", "travel", "bill_due", "delivery", "other"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -39,6 +41,28 @@ pub struct Triage {
 
 fn cap(s: &str, n: usize) -> String {
     super::parse::clean_line(s, n)
+}
+
+/// A fact kept whole when it fits; otherwise cut after the last clause that fits
+/// (。；！？，、 or a closing bracket in its second half), never mid-word. With no such
+/// place, the first `n` characters and "…".
+fn cap_clause(s: &str, n: usize) -> String {
+    let s = super::parse::clean_line(s, usize::MAX);
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= n {
+        return s;
+    }
+    const ENDS: &[char] = &['。', '；', ';', '！', '!', '？', '?', '）', ')', '」', '”'];
+    const PAUSES: &[char] = &['，', ',', '、'];
+    let head = &chars[..n];
+    let cut = |set: &[char]| head.iter().rposition(|c| set.contains(c)).filter(|&i| i + 1 >= n / 2);
+    if let Some(i) = cut(ENDS) {
+        return head[..=i].iter().collect();
+    }
+    if let Some(i) = cut(PAUSES) {
+        return head[..i].iter().collect::<String>() + "…";
+    }
+    head[..n - 1].iter().collect::<String>() + "…"
 }
 
 /// Phrases that address an AI rather than a person. Checked in code, so a reader
@@ -138,7 +162,7 @@ pub fn validate(v: &Value, p: &Parsed, now: i64) -> Triage {
                 Value::Object(_) if f["about"] != "mail" => f["text"].as_str(),
                 _ => None,
             })
-            .map(|f| cap(f, 60)).filter(|f| !f.is_empty()).take(5).collect();
+            .map(|f| cap_clause(f, FACT_MAX_CHARS)).filter(|f| !f.is_empty()).take(5).collect();
     }
     if p.bulk && t.category != "suspicious" && t.importance > 1 && !matches!(t.category.as_str(), "bill" | "schedule" | "action") {
         t.importance = 1;
@@ -184,6 +208,26 @@ mod tests {
 
     fn mail(body: &str) -> Parsed {
         Parsed { subject: "通知".into(), body: body.into(), from_addr: "a@b.com".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn long_facts_are_cut_at_a_clause() {
+        let short = "邮件称天文系Colloquium将于2026-12-10 15:00举行。";
+        assert_eq!(cap_clause(short, 120), short);
+        // Cut after the last full sentence that fits.
+        let two = format!("{}{}", "甲".repeat(40) + "。", "乙".repeat(100));
+        assert_eq!(cap_clause(&two, 60), "甲".repeat(40) + "。");
+        // Only a comma: cut there and mark it.
+        let comma = format!("{}，{}", "丙".repeat(40), "丁".repeat(100));
+        assert_eq!(cap_clause(&comma, 60), "丙".repeat(40) + "…");
+        // No break at all: hard cut, marked, still within the limit.
+        let flat = "戊".repeat(200);
+        let cut = cap_clause(&flat, 60);
+        assert_eq!(cut.chars().count(), 60);
+        assert!(cut.ends_with('…'));
+        // A break too early is not used.
+        let early = format!("己。{}", "庚".repeat(200));
+        assert!(cap_clause(&early, 60).ends_with('…'));
     }
 
     #[test]
