@@ -1057,7 +1057,7 @@ const DWELL_PROMPT: &str = "你在帮桌面助手记一条极简工作轨迹。�
 /// in-memory screenshot, distill it into a 1-line text summary, and discard the image.
 fn maybe_dwell_capture(app: &AppHandle, now_ms: u64) {
     let st = app.state::<App>();
-    if !st.cfg.companion || !st.cfg.companion_dwell_capture || st.cfg.api_key.trim().is_empty() {
+    if !st.cfg.companion || !st.cfg.companion_dwell_capture || !st.is_configured() {
         return;
     }
     if panel(app).is_visible().unwrap_or(false) {

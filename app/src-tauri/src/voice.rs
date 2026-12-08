@@ -451,7 +451,7 @@ pub fn setup(app: &AppHandle) {
             if st.voice.ready() {
                 return;
             }
-            if st.cfg.api_key.trim().is_empty() {
+            if !st.is_configured() {
                 // Not set up yet: the restart after the key brings us back here.
                 return;
             }

@@ -92,10 +92,10 @@ pub fn show_welcome(app: &AppHandle) {
     }
 }
 
-/// The user closed the welcome window: without a key nothing can work, so quit.
+/// The user closed the welcome window: without a key or a ChatGPT sign-in nothing can work, so quit.
 #[tauri::command]
 pub fn welcome_close(app: AppHandle) {
-    if app.state::<App>().cfg.api_key.trim().is_empty() {
+    if !app.state::<App>().is_configured() {
         app.exit(0);
     } else if let Some(w) = app.get_webview_window("welcome") {
         let _ = w.close();
@@ -123,7 +123,7 @@ pub fn intro_text() -> String {
 /// Ensure Fairy introduces herself the first time the user opens an empty main conversation.
 pub fn ensure_intro(app: &AppHandle) {
     let st = app.state::<App>();
-    if st.cfg.api_key.trim().is_empty() || st.fairy.has_visible_messages() {
+    if !st.is_configured() || st.fairy.has_visible_messages() {
         return;
     }
     st.fairy.say_intro_if_empty(&intro_text());
