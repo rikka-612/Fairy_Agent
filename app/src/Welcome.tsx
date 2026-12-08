@@ -287,7 +287,7 @@ export default function Welcome() {
           timers.push(window.setTimeout(() => {
             if (keysShown.current || activeLineRef.current !== INTRO_LINE) return; // already moved on
             startTypewriter(CHOOSE_LINE, 30, () => setChoiceShown(true));
-          }, 700));
+          }, 1600));
         });
       }, 500);
       timers.push(afterPause);
@@ -561,7 +561,12 @@ export default function Welcome() {
 
       <p className={`welcome-type${showType ? " shown" : ""}`} data-tauri-drag-region>
         {typed}
-        {showType && typed.length < targetLine.length && <span className="welcome-caret" />}
+        {showType && typed.length < targetLine.length && (
+          <span className="welcome-caret-anchor"><span className="welcome-caret" /></span>
+        )}
+        {/* The untyped rest, invisible but laid out: line breaks are final from the
+            first character, so a word never starts on one line and jumps to the next. */}
+        <span className="welcome-type-rest" aria-hidden>{targetLine.slice(typed.length)}</span>
       </p>
 
       {stage === "choose" && choiceShown && (

@@ -1974,6 +1974,9 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   transition: opacity 0.25s ease;
 }
 .welcome-type.shown { opacity: 1; }
+.welcome-type-rest { visibility: hidden; }
+/* The caret takes no room, so the text does not move when it goes away. */
+.welcome-caret-anchor { display: inline-block; width: 0; white-space: nowrap; }
 .welcome-choice {
   display: flex;
   flex-direction: column;
