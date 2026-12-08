@@ -120,14 +120,14 @@ fact 写成一句简短的话，无主语，例如“物理方向博士生，做
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
 about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
 另外，如果材料里出现了没有具体日期、但值得平时低频上网留意新动态的长期兴趣（如用户或他提到的人喜欢的乐队/演出/音乐节、期待的新游戏/新作品/展览等），\
-且现有关注清单里还没有的，放到 watches 里（宁缺毋滥，一次最多 2 条，工作杂事不要放）。\n\
+且现有关注清单里还没有的，放到 watches 里（宁缺毋滥，一次最多 2 条）。用户本人长期的研究或专业方向（如某个课题）也可以放，kind 写 research；一次性的工作杂事不要放。\n\
 只输出 JSON：{\"ops\": [\
 {\"op\": \"add\", \"section\": \"五栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"evidence\": [\"材料 id\"]}], \
 \"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}], \
-\"watches\": [{\"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"公开检索词(可选，不含私人信息，如国际服/兑换码/开票)\", \"cadence_hours\": 24}]}";
+\"watches\": [{\"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"公开检索词(可选，不含私人信息，如国际服/兑换码/开票)\", \"cadence_hours\": 24, \"kind\": \"interest 或 research\"}]}";
 
 /// One reflection run (skipped when one is already running or there is nothing new).
 pub async fn reflect(app: &AppHandle) {
@@ -250,7 +250,8 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         let hours = w["cadence_hours"]
             .as_u64()
             .unwrap_or_else(|| w["cadence_days"].as_u64().unwrap_or(1) * 24);
-        match st.scout.add_with_options(topic, ctx, region, keywords, hours, "reflect") {
+        let kind = w["kind"].as_str().unwrap_or_default();
+        match st.scout.add_with_options(topic, ctx, region, keywords, hours, "reflect", kind) {
             Ok(it) => {
                 log!("reflect: watch added {:?}", it.topic);
                 changes += 1;
