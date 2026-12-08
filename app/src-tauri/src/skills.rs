@@ -541,6 +541,12 @@ pub fn install_defaults(app: &AppHandle) {
     sync_defaults(&dsh_home(app));
 }
 
+/// The defaults also go to Codex app-server's home (`$CODEX_HOME/skills`), for agent
+/// tasks run on the ChatGPT plan (dsh.rs `codex_app_turn`).
+pub(crate) fn sync_defaults_into(home: &Path) {
+    sync_defaults(home);
+}
+
 fn sync_defaults(home: &Path) {
     let removed = std::fs::read_to_string(removed_defaults_path(home)).unwrap_or_default();
     for (name, md) in DEFAULTS {

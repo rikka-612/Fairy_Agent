@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ChatgptCard } from "./ChatgptCard";
 import { invoke } from "@tauri-apps/api/core";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import "./App.css";
@@ -39,7 +40,7 @@ type SlotState = {
 
 const INTRO_LINE = "Hi, I'm Fairy — your AI assistant.";
 const SEARCH_HINT = "For searching the web, I'd love DeepSeek.";
-const CODEX_HINT = "Using your local Codex CLI for heavy lifting.";
+const CODEX_HINT = "Codex will do the heavy lifting on your ChatGPT plan.";
 
 const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   {
@@ -201,8 +202,10 @@ export default function Welcome() {
   });
   const [searchKey, setSearchKey] = useState("");
   const [searchStatus, setSearchStatus] = useState<"idle" | "checking" | "ok" | "bad">("idle");
-  const [codexAvailable, setCodexAvailable] = useState(false);
+  // Agent work on the user's ChatGPT plan (Sign in with ChatGPT, chatgpt.rs).
   const [useCodex, setUseCodex] = useState(false);
+  const [chatgptEmail, setChatgptEmail] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -266,12 +269,35 @@ export default function Welcome() {
     };
   }, [startTypewriter]);
 
-  // Check if local Codex CLI is available on this machine.
+  // Already signed in with ChatGPT (an earlier run): agent work uses the plan.
   useEffect(() => {
-    invoke<{ codexAvailable: boolean }>("welcome_env")
-      .then((env) => setCodexAvailable(!!env.codexAvailable))
+    invoke<{ signedIn: boolean; planUsage: boolean; email: string }>("chatgpt_status")
+      .then((s) => {
+        if (s.signedIn && s.planUsage) {
+          setUseCodex(true);
+          setChatgptEmail(s.email);
+        }
+      })
       .catch(() => {});
   }, []);
+
+  const continueWithChatgpt = async () => {
+    setOpenMenu(null);
+    if (error) setError(null);
+    setSigningIn(true);
+    switchHint("Finish signing in with ChatGPT in your browser.");
+    try {
+      const s = await invoke<{ signedIn: boolean; planUsage: boolean; email: string }>("chatgpt_sign_in");
+      if (!s.planUsage) throw new Error("ChatGPT plan usage was not allowed");
+      setChatgptEmail(s.email);
+      setUseCodex(true);
+      switchHint(CODEX_HINT);
+    } catch (e) {
+      flashError(String(e));
+    } finally {
+      setSigningIn(false);
+    }
+  };
 
   // Close open dropdown on outside click or Escape.
   useEffect(() => {
@@ -482,7 +508,7 @@ export default function Welcome() {
                       className="welcome-codex-active"
                       onClick={() => switchHint(CODEX_HINT)}
                     >
-                      <span className="welcome-codex-label">Using local Codex CLI</span>
+                      <span className="welcome-codex-label">ChatGPT{chatgptEmail ? ` · ${chatgptEmail}` : ""}</span>
                       <button
                         type="button"
                         className="welcome-codex-toggle"
@@ -490,6 +516,8 @@ export default function Welcome() {
                         onClick={(e) => {
                           e.stopPropagation();
                           setUseCodex(false);
+                          setChatgptEmail("");
+                          invoke("chatgpt_sign_out").catch(() => {});
                           switchHint(meta.hint);
                           window.setTimeout(() => inputRefs.current.agent?.focus(), 40);
                         }}
@@ -529,19 +557,14 @@ export default function Welcome() {
                         autoComplete="off"
                         spellCheck={false}
                       />
-                      {meta.id === "agent" && codexAvailable && !s.key.trim() && (
+                      {meta.id === "agent" && !s.key.trim() && (
                         <button
                           type="button"
                           className="welcome-codex-toggle"
-                          disabled={saving}
-                          onClick={() => {
-                            setUseCodex(true);
-                            setOpenMenu(null);
-                            if (error) setError(null);
-                            switchHint(CODEX_HINT);
-                          }}
+                          disabled={saving || signingIn}
+                          onClick={() => void continueWithChatgpt()}
                         >
-                          Use Codex
+                          {signingIn ? "Waiting…" : "Continue with ChatGPT"}
                         </button>
                       )}
                       <button
@@ -680,17 +703,28 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
     setOk(r);
     window.setTimeout(() => invoke("setup_finish").catch(() => {}), 1400);
   };
-  return (
+  const keyForm = (
     <form className="mail-form" onSubmit={submit}>
+      {slot === "agent" && <div className="mail-form-note">或者用 API Key（DeepSeek 等支持 Responses API 的模型）；用 ChatGPT 时，套餐额度用完也会改用它。</div>}
       <input
         type="password"
         placeholder={(slot && API_KEY_PLACEHOLDERS[slot]) || "粘贴主默认供应商 API Key"}
         value={key}
         onChange={(e) => setKey(e.target.value)}
-        autoFocus
+        autoFocus={slot !== "agent"}
       />
       <button type="submit" disabled={busy || !key.trim()}>{busy ? "检查中…" : "确认"}</button>
       {error && <div className="mail-err">{error}</div>}
     </form>
   );
+  // Agent work: the ChatGPT plan first, the API key as the alternative and fallback.
+  if (slot === "agent") {
+    return (
+      <>
+        <ChatgptCard />
+        {keyForm}
+      </>
+    );
+  }
+  return keyForm;
 }

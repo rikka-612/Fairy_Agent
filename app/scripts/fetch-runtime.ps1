@@ -1,49 +1,62 @@
-# Fetch the DeepSeek Harness SDK runtime (the agent behind Fairy's background tasks) into
+# Fetch the official Codex CLI Windows x64 runtime (`@openai/codex-win32-x64`) into
 # src-tauri/runtime/win-x64/, from where `pnpm tauri build` bundles it into the installer.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\fetch-runtime.ps1            # from PyPI
-#   powershell -ExecutionPolicy Bypass -File scripts\fetch-runtime.ps1 -Wheel D:\dsh\runtime.whl
+#   powershell -ExecutionPolicy Bypass -File scripts\fetch-runtime.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\fetch-runtime.ps1 -Version 0.174.0
+#   powershell -ExecutionPolicy Bypass -File scripts\fetch-runtime.ps1 -Source D:\codex-latest\node_modules\@openai\codex-win32-x64
 param(
-    [string]$Version = "0.2.2rc2",
-    [string]$Wheel = ""
+    [string]$Version = "latest",
+    [string]$Source = ""
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-Write-Output "fetch-runtime"
+Write-Output "fetch-runtime (codex)"
 
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "src-tauri\runtime\win-x64"
-$exe = Join-Path $dest "deepseek-harness-sdk-runtime-win-x64.exe"
-if ((Test-Path $exe) -and -not $Wheel) {
-    Write-Output "runtime already present: $exe"
+$exe = Join-Path $dest "bin\codex.exe"
+if ((Test-Path $exe) -and -not $Source) {
+    Write-Output "codex runtime already present: $exe"
     exit 0
 }
 
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("dsh-runtime-" + [Guid]::NewGuid().ToString("N"))
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("codex-runtime-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
-    if (-not $Wheel) {
-        $meta = Invoke-RestMethod "https://pypi.org/pypi/deepseek-harness-runtime-bin/$Version/json"
-        $file = $meta.urls | Where-Object { $_.filename -like "*win_amd64.whl" } | Select-Object -First 1
-        if (-not $file) { throw "no win_amd64 wheel for version $Version" }
-        $Wheel = Join-Path $tmp $file.filename
-        Write-Output "downloading $($file.url)"
-        Invoke-WebRequest $file.url -OutFile $Wheel
-        $hash = (Get-FileHash $Wheel -Algorithm SHA256).Hash.ToLower()
-        if ($hash -ne $file.digests.sha256) { throw "sha256 mismatch for $($file.filename)" }
+    $pkgRoot = $Source
+    if (-not $pkgRoot) {
+        $meta = Invoke-RestMethod "https://registry.npmjs.org/@openai/codex/$Version"
+        $platVer = $meta.optionalDependencies.'@openai/codex-win32-x64'
+        if (-not $platVer) { throw "no @openai/codex-win32-x64 dependency found for @openai/codex@$Version" }
+        $platMeta = Invoke-RestMethod "https://registry.npmjs.org/@openai/codex-win32-x64/$platVer"
+        $tarUrl = $platMeta.dist.tarball
+        if (-not $tarUrl) { throw "no tarball URL for @openai/codex-win32-x64@$platVer" }
+        $tgz = Join-Path $tmp "codex-win32-x64.tgz"
+        Write-Output "downloading $tarUrl"
+        Invoke-WebRequest $tarUrl -OutFile $tgz
+        $extract = Join-Path $tmp "x"
+        New-Item -ItemType Directory -Force -Path $extract | Out-Null
+        tar -xzf $tgz -C $extract
+        $pkgRoot = Join-Path $extract "package"
     }
-    $zip = Join-Path $tmp "wheel.zip"
-    Copy-Item $Wheel $zip
-    Expand-Archive $zip -DestinationPath (Join-Path $tmp "x") -Force
-    $src = Join-Path $tmp "x\deepseek_harness_runtime\runtime"
-    if (-not (Test-Path (Join-Path $src "deepseek-harness-sdk-runtime-win-x64.exe"))) { throw "runtime exe not found in the wheel" }
+
+    $vendor = Join-Path $pkgRoot "vendor\x86_64-pc-windows-msvc"
+    if (-not (Test-Path (Join-Path $vendor "bin\codex.exe"))) {
+        throw "bin\codex.exe not found under $vendor"
+    }
+
     if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item -Recurse (Join-Path $src "*") $dest
-    # Its licenses travel with it.
-    Get-ChildItem (Join-Path $tmp "x") -Recurse -Include LICENSE, THIRD_PARTY_NOTICES.md |
-        ForEach-Object { Copy-Item $_.FullName (Join-Path $dest $_.Name) -Force }
-    Get-ChildItem -Recurse $dest | Where-Object { -not $_.PSIsContainer } | ForEach-Object { Write-Output ("{0,12}  {1}" -f $_.Length, $_.FullName.Substring($dest.Length + 1)) }
+    Copy-Item -Recurse (Join-Path $vendor "*") $dest
+    # Fairy ships its own voice pipeline; drop Codex's GStreamer voice bundle (~19 MB).
+    $voiceDir = Join-Path $dest "codex-resources\voice"
+    if (Test-Path $voiceDir) { Remove-Item -Recurse -Force $voiceDir }
+    foreach ($doc in @("LICENSE", "NOTICE", "README.md")) {
+        $srcDoc = Join-Path $pkgRoot $doc
+        if (Test-Path $srcDoc) { Copy-Item $srcDoc (Join-Path $dest $doc) -Force }
+    }
+    Get-ChildItem -Recurse $dest | Where-Object { -not $_.PSIsContainer } |
+        ForEach-Object { Write-Output ("{0,12}  {1}" -f $_.Length, $_.FullName.Substring($dest.Length + 1)) }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

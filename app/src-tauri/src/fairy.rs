@@ -54,7 +54,8 @@ skill 是给后台助手用的：之后派的任务里，助手遇到匹配的�
 调研文献、精读论文、上网查资料写报告、润色或翻译学术文字这类以搜索、阅读和写作为主的活，用 start_task 派给后台助手（它能搜索和打开网页，并装有对应的 skill），不要用 start_computer_use。\n\
 用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
 用户可以用 api_key_setup(slot=...) 给不同模型槽位绑定不同供应商的官方 Key，再用 update_settings 切换到已配置的供应商。\n\
-后台任务支持内置助手（dsh）和本机 Codex CLI（codex）：如果用户说用 codex 来做某事，就在 start_task 里传 backend=\"codex\"；想切换默认后台引擎或配置 Codex 代理，用 update_settings 改 agent_backend / codex_proxy。\n\
+后台任务都由官方 Codex 来做：用户用 ChatGPT 账号登录过 Fairy 就用他的 ChatGPT 套餐额度，没登录就用后台任务那一栏的 API Key（DeepSeek 等支持 Responses API 的模型）；套餐额度用完时会自动改用 API Key 接着做。\
+用户想用 ChatGPT 套餐跑任务，或任务报“还没配置”“登录失效”时，调用 chatgpt_setup。代理地址用 update_settings 改 codex_proxy。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
 用户要你在某个时间提醒，或者定期做某件事，用 schedule_add；问有哪些安排用 schedule_list，取消用 schedule_remove。\
 建好后用一句话确认时间。时间都按用户本地时间写。凌晨（0–5 点）用户说的“明天”一般指天亮以后的今天，拿不准就问一句。\n\
@@ -353,7 +354,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
-    "wechat_setup", "wechat_disconnect",
+    "wechat_setup", "wechat_disconnect", "chatgpt_setup", "chatgpt_disconnect",
     "update_settings", "api_key_setup", "remove_skill", "watch_add", "watch_remove",
 ];
 
@@ -1268,7 +1269,7 @@ fn tools_for(
                 "title": {"type": "string", "description": "给用户看的简短标题，不超过 15 字，如“整理下载目录”"},
                 "prompt": {"type": "string", "description": "给助手的完整任务说明：目标、要求、约束、需要的上下文（它看不到这段对话）"},
                 "workspace": {"type": "string", "description": "在哪个文件夹里做（绝对路径，可选；不知道就不填）"},
-                "backend": {"type": "string", "enum": ["dsh", "codex"], "description": "可选：指定后台引擎。dsh=内置默认助手，codex=本机 Codex CLI（适合复杂代码/工程任务，自动走代理）。不填则按默认设置"}
+                "backend": {"type": "string", "enum": ["codex"], "description": "已废弃，不用填：后台任务都由 Codex 来做"}
             }, "required": ["title", "prompt"]}
         }}),
         json!({"type": "function", "function": {
@@ -1314,6 +1315,7 @@ fn tools_for(
     t.extend(crate::mail::tools());
     t.extend(crate::mail::account_tools());
     t.extend(crate::wechat::tools());
+    t.extend(crate::chatgpt::tools());
     t.extend(crate::onboard::tools());
     t.extend(crate::skills::tools());
     t.extend(crate::scout::tools());
@@ -1367,7 +1369,7 @@ fn tools_for(
                         && !mcp::USER_ONLY.contains(&n)
                         && !trackers::USER_ONLY.contains(&n)
                         && !workflows::USER_ONLY.contains(&n)
-                        && !matches!(n, "wechat_setup" | "wechat_disconnect")
+                        && !matches!(n, "wechat_setup" | "wechat_disconnect" | "chatgpt_setup" | "chatgpt_disconnect")
                 })
         });
     }
@@ -1609,6 +1611,8 @@ fn tool_activity(name: &str) -> &'static str {
         "wechat_send_file" => "正在发送到微信…",
         "wechat_setup" => "正在打开微信设置…",
         "wechat_disconnect" => "正在断开微信…",
+        "chatgpt_setup" => "正在准备 ChatGPT 登录…",
+        "chatgpt_disconnect" => "正在断开 ChatGPT…",
         "start_task" => "正在安排任务…",
         "tell_task" => "正在联系后台助手…",
         "stop_task" => "正在停止任务…",
@@ -2207,6 +2211,9 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         if c.name == "wechat_setup" {
                             form = Some("wechat".into());
                         }
+                        if c.name == "chatgpt_setup" {
+                            form = Some("chatgpt".into());
+                        }
                         if CHANGING.contains(&c.name.as_str()) {
                             changed = true;
                         }
@@ -2426,6 +2433,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "mail_setup" => "表单已经显示在你这条回复下面。请用户在表单里填邮箱地址和授权码；不要让他在聊天里发授权码。".into(),
         "mail_disconnect" => crate::mail::disconnect(&st, args["forget"].as_bool().unwrap_or(false)),
         "wechat_setup" | "wechat_disconnect" => crate::wechat::run_tool(app, &c.name),
+        "chatgpt_setup" | "chatgpt_disconnect" => crate::chatgpt::run_tool(app, &c.name),
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
         "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
@@ -2465,16 +2473,13 @@ fn start_task_in(
     backend: Option<String>,
 ) -> Result<Task, String> {
     let st = app.state::<App>();
-    let backend = backend
-        .filter(|b| b == "dsh" || b == "codex")
-        .unwrap_or_else(|| if st.cfg.agent_backend == "codex" { "codex".into() } else { "dsh".into() });
-    if backend == "codex" {
-        if crate::dsh::find_codex_bin().is_none() {
-            return Err("本机未找到 codex CLI，请先安装并登录 Codex CLI。".into());
-        }
-    } else if st.cfg.dsh_runtime.trim().is_empty() {
-        return Err("没有配置 agent 运行时（config.json 的 dsh_runtime）。".into());
-    }
+    // Codex does every agent task (lib.rs `run_task`).
+    let _ = backend;
+    let backend = if crate::dsh::codex_available() {
+        "codex".to_string()
+    } else {
+        return Err("本机没有 codex，后台任务做不了（安装包里应自带 codex，请重新安装 Fairy）。".into());
+    };
     let mut conv = Conversation::new("Fairy");
     conv.by_fairy = true;
     conv.title = Some(title.to_string());

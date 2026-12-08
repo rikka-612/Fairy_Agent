@@ -51,12 +51,10 @@ pub struct Config {
     pub main_hotkey: String,
     /// Minutes within which re-summoning in the same app continues the last conversation.
     pub resume_minutes: u64,
-    /// Path to the DeepSeek Harness SDK runtime executable (agent mode). Empty: agent mode off.
-    pub dsh_runtime: String,
-    /// Model the agent runs on.
+    /// Model the agent runs on (when using an API key).
     pub agent_model: String,
-    /// Agent execution backend: "dsh" (built-in runtime) or "codex" (local Codex CLI).
-    pub agent_backend: String,
+    /// When the ChatGPT plan's usage runs out mid-task, go on with the agent API key.
+    pub agent_fallback_key: bool,
     /// Optional explicit proxy URL for Codex CLI (e.g. "http://127.0.0.1:7897").
     /// Empty means auto-detect from env / system proxy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -114,9 +112,8 @@ impl Default for Config {
             hotkey: "Alt+Space".into(),
             main_hotkey: "Alt+Shift+Space".into(),
             resume_minutes: 5,
-            dsh_runtime: String::new(),
             agent_model: "deepseek-flash".into(),
-            agent_backend: "dsh".into(),
+            agent_fallback_key: true,
             codex_proxy: String::new(),
             approvals: "smart".into(),
             approvals_v: 2,

@@ -3095,3 +3095,8 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .workflow-field b { font-weight: 500; min-width: 6em; color: var(--fg-2); }
 .workflow-field small { color: var(--fg-3); }
 .workflow-fields button { justify-self: start; }
+
+.chatgpt-actions { display: flex; gap: 8px; margin-top: 8px; }
+.chatgpt-continue { font-weight: 600; }
+.chatgpt-error { color: var(--err); margin-top: 6px; }
+.mail-form-note { color: var(--fg-2); font-size: 12px; }

@@ -2,6 +2,7 @@
 mod log;
 mod companion;
 mod checklists;
+mod chatgpt;
 mod scout;
 mod computer;
 mod config;
@@ -81,6 +82,8 @@ struct App {
     mail: mail::Mail,
     pub mcp: mcp::McpManager,
     wechat: wechat::Wechat,
+    /// Sign in with ChatGPT: Fairy's own authorization to use the user's plan (chatgpt.rs).
+    chatgpt: chatgpt::ChatGpt,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
     /// Low-frequency background web scout for ongoing user interests.
@@ -623,13 +626,7 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     };
     let model = if main { state.cfg.deep_model() } else { &state.cfg.model };
     state.llm.prewarm(&state.cfg, model);
-    if agent_conversation {
-        let h = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let st = h.state::<App>();
-            st.dsh.prewarm(&st.cfg).await;
-        });
-    }
+    let _ = agent_conversation;
     show_fresh(app, &win);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
     let _ = app.emit("panel:open", ());
@@ -1313,13 +1310,7 @@ fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
         session::save_history(&state.db, g.current.as_ref(), &g.history);
         is_agent
     };
-    if agent {
-        let h = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let st = h.state::<App>();
-            st.dsh.prewarm(&st.cfg).await;
-        });
-    }
+    let _ = agent;
 }
 
 #[tauri::command]
@@ -1679,26 +1670,58 @@ async fn run_task(
         cfg
     });
     let cfg = attachment_cfg.as_ref().unwrap_or(&st.cfg);
-    let task_backend = st.tasks.get(&task_id).map(|t| t.backend).unwrap_or_default();
-    let use_codex = if !task_backend.is_empty() {
-        task_backend == "codex"
-    } else {
-        cfg.agent_backend == "codex"
+    // Agent turns run on the official Codex app-server: on the user's ChatGPT plan when
+    // Fairy is signed in with ChatGPT (chatgpt.rs), else with the agent slot's API key
+    // (any provider that speaks the Responses API).
+    let codex_text = text.clone();
+    let codex = async {
+        let route = cfg.route_for_slot("agent");
+        let key_auth = || (!route.api_key.trim().is_empty()).then(|| dsh::CodexAuth::Provider {
+            base_url: route.base_url.clone(),
+            api_key: route.api_key.clone(),
+            model: cfg.agent_model.clone(),
+            use_proxy: route.use_proxy,
+        });
+        let run = |auth: dsh::CodexAuth, text: String| st.dsh.run_codex_turn(cfg, &session.id, &session.workspace, text, &images, &sink, auth);
+        if !st.chatgpt.ready() {
+            return match key_auth() {
+                Some(auth) => run(auth, codex_text).await,
+                None => Err("后台任务还没配置：用 ChatGPT 账号登录（chatgpt_setup），或在 /key agent 填一个 API Key".into()),
+            };
+        }
+        let token = match st.chatgpt.access_token(&chatgpt::http(cfg)).await {
+            Ok(t) => t,
+            Err(e) => match key_auth() {
+                Some(auth) => {
+                    log!("task {task_id}: ChatGPT unavailable ({e}); using the API key");
+                    return run(auth, codex_text).await;
+                }
+                None => return Err(format!("ChatGPT 登录：{e}")),
+            },
+        };
+        let result = run(dsh::CodexAuth::ChatGpt(token), codex_text.clone()).await;
+        match (result, key_auth()) {
+            // The plan's usage ran out: the same thread goes on with the API key.
+            (Err(e), Some(auth)) if cfg.agent_fallback_key && dsh::plan_exhausted(&e) => {
+                log!("task {task_id}: ChatGPT plan usage ran out; continuing with the API key");
+                dsh::TurnSink::event(&sink, StreamEvent::Step { step: session::Step {
+                    id: format!("fallback-{}", tasks::now_ms()), kind: "note".into(),
+                    text: "ChatGPT 套餐额度用完了，改用 API Key 接着做".into(), ok: None, at_ms: 0, dur_ms: None,
+                } });
+                run(auth, codex_text).await
+            }
+            (result, _) => result,
+        }
     };
     // Dev builds under the mail evaluation: a fake agent that only records what it was
     // asked (evaldrive.rs), so scripted tests never act on the machine.
     #[cfg(debug_assertions)]
     let result = match evaldrive::fake_task(&text).await {
         Some(r) => r,
-        None if use_codex => st.dsh.run_codex_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await,
-        None => st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await,
+        None => codex.await,
     };
     #[cfg(not(debug_assertions))]
-    let result = if use_codex {
-        st.dsh.run_codex_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await
-    } else {
-        st.dsh.run_turn(cfg, &session.id, &session.workspace, text, &images, &sink).await
-    };
+    let result = codex.await;
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -1869,7 +1892,7 @@ async fn ask(
     let mut recalled = String::new();
     if !sticky && forced.is_none() {
         let started = std::time::Instant::now();
-        let can_delegate = !state.cfg.dsh_runtime.trim().is_empty();
+        let can_delegate = dsh::codex_available();
         // Tool round trips within this turn (memory calls and their results).
         let mut extra: Vec<Value> = Vec::new();
         // Text the model streamed before calling tools; part of the shown answer.
@@ -2217,6 +2240,7 @@ pub fn run() {
             llm::init_usage_db(db.clone());
             let llm = Llm::new(&cfg);
             app.manage(App {
+                chatgpt: chatgpt::ChatGpt::load(&data),
                 schedule,
                 trackers,
                 workflows,
@@ -2461,6 +2485,9 @@ pub fn run() {
             fairy::mcp_save_secret,
             trackers::trackers_list,
             schedule::schedule_list,
+            chatgpt::chatgpt_status,
+            chatgpt::chatgpt_sign_in,
+            chatgpt::chatgpt_sign_out,
             schedule::schedule_delete,
             trackers::tracker_toggle_pause,
             trackers::tracker_delete,

@@ -41,23 +41,7 @@ fn config_dir(app: &AppHandle) -> PathBuf {
     app.path().app_config_dir().unwrap_or_default()
 }
 
-/// The agent runtime shipped inside the app (bundle resource `runtime/`), if present.
-fn bundled_runtime(app: &AppHandle) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "deepseek-harness-sdk-runtime-win-x64.exe"
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "deepseek-harness-sdk-runtime-darwin-arm64"
-    } else if cfg!(target_os = "macos") {
-        "deepseek-harness-sdk-runtime-darwin-x64"
-    } else {
-        return None;
-    };
-    let p = app.path().resource_dir().ok()?.join("runtime").join(name);
-    p.is_file().then_some(p)
-}
-
-/// Settings that can be derived instead of asked for, fixed up on every start (an app
-/// update moves the bundled runtime, a hand-edited path may have gone stale).
+/// Settings that can be derived instead of asked for, fixed up on every start.
 pub fn auto_configure(app: &AppHandle, cfg: &mut Config) {
     // Files from before auto review hold the old default "ask" (nobody chose it): move
     // them to "smart" once.
@@ -68,20 +52,6 @@ pub fn auto_configure(app: &AppHandle, cfg: &mut Config) {
         cfg.approvals_v = 2;
         let _ = cfg.save(&config_dir(app));
         crate::log!("onboard: approvals -> {}", cfg.approvals);
-    }
-    let current = cfg.dsh_runtime.trim().to_string();
-    if !current.is_empty() && Path::new(&current).is_file() {
-        return;
-    }
-    let Some(bundled) = bundled_runtime(app) else { return };
-    let b = bundled.to_string_lossy().into_owned();
-    if b == current {
-        return;
-    }
-    crate::log!("onboard: agent runtime -> {b}");
-    cfg.dsh_runtime = b;
-    if let Err(e) = cfg.save(&config_dir(app)) {
-        crate::log!("onboard: saving config failed: {e}");
     }
 }
 
@@ -243,7 +213,6 @@ pub struct WelcomeConfigInput {
     pub agent: Option<WelcomeSlotConfig>,
     pub fast: Option<WelcomeSlotConfig>,
     pub search_key: Option<String>,
-    pub agent_backend: Option<String>,
 }
 
 enum Probe {
@@ -784,10 +753,6 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
     let mut deepseek_key_from_slots: Option<String> =
         (deep_acc.provider == "deepseek-official").then(|| deep_acc.api_key.clone());
 
-    if let Some(backend) = input.agent_backend.as_deref().filter(|b| matches!(*b, "dsh" | "codex")) {
-        cfg.agent_backend = backend.to_string();
-    }
-
     if let Some(agent) = input.agent.as_ref().filter(|s| !clean_key(&s.api_key).is_empty()) {
         let acc = register_slot(agent);
         cfg.agent_provider = acc.provider.clone();
@@ -897,7 +862,7 @@ pub fn tools() -> Vec<Value> {
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
                 "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
                 "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
-                "agent_backend": {"type": "string", "enum": ["dsh", "codex"], "description": "后台干活助手的默认引擎：dsh（内置默认）或 codex（本机 Codex CLI，自动走代理）"},
+                "agent_fallback_key": {"type": "boolean", "description": "ChatGPT 套餐额度用完时，后台任务是否自动改用 API Key 接着做（默认开）"},
                 "codex_proxy": {"type": "string", "description": "Codex CLI 使用的代理地址（如 http://127.0.0.1:7897）；空字符串表示自动读取系统代理"},
                 "fast_provider": {"type": "string", "description": "轻量槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
                 "deep_provider": {"type": "string", "description": "主对话与深度槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
@@ -933,6 +898,12 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
     match name {
         "get_settings" => {
             let c = Config::load(&dir);
+            let g = app.state::<crate::App>().chatgpt.status();
+            let chatgpt = if g.signed_in {
+                format!("已登录 {}{}", g.email, if g.plan_usage { "（后台任务用 ChatGPT 套餐）" } else { "（未允许使用套餐额度）" })
+            } else {
+                "未登录".to_string()
+            };
             let (hotkey, main_hotkey) = ACTIVE_HOTKEYS.lock().unwrap().clone();
             let configured_providers: Vec<_> = c.providers.iter().map(|(id, account)| json!({
                 "id": id,
@@ -953,7 +924,8 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "model": c.model,
                 "deep_model": c.deep_model,
                 "agent_model": c.agent_model,
-                "agent_backend": c.agent_backend,
+                "agent_fallback_key": c.agent_fallback_key,
+                "chatgpt": chatgpt,
                 "codex_proxy": c.codex_proxy,
                 "codex_cli": if crate::dsh::find_codex_bin().is_some() { "已就绪" } else { "未找到" },
                 "fast_provider": c.fast_provider,
@@ -962,7 +934,6 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "configured_providers": configured_providers,
                 "use_proxy": c.use_proxy,
                 "api_key": mask(&c.api_key),
-                "agent_runtime": if c.dsh_runtime.trim().is_empty() { "未安装" } else { "已就绪" },
                 "wechat_connected": app.state::<App>().wechat.is_connected(),
                 "wechat_ready_to_push": !app.state::<App>().wechat.snapshot().context_token.is_empty(),
             })
@@ -1077,14 +1048,9 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
             }
         }
     }
-    if let Some(v) = s("agent_backend") {
-        if !matches!(v.as_str(), "dsh" | "codex") {
-            return Err("agent_backend 只能是 dsh 或 codex".into());
-        }
-        if v != c.agent_backend {
-            c.agent_backend = v.clone();
-            changed.push(format!("后台助手引擎改为 {v}"));
-        }
+    if let Some(v) = b("agent_fallback_key").filter(|v| *v != c.agent_fallback_key) {
+        c.agent_fallback_key = v;
+        changed.push(if v { "ChatGPT 额度用完时改用 API Key 接着做".into() } else { "ChatGPT 额度用完时不再改用 API Key".into() });
     }
     if let Some(v) = s("codex_proxy") {
         if v != c.codex_proxy {

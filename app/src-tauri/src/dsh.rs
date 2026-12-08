@@ -1,51 +1,29 @@
-//! Agent mode: the DeepSeek Harness SDK runtime as sidecar processes, spoken to over
+//! Agent mode: the official Codex app-server as one process per turn, spoken to over
 //! stdio JSON-RPC (one JSON object per line).
 //!
-//! - A small pool: each running turn has a runtime process of its own (the runtime has
-//!   no cancel call, so stopping a turn kills its process, and that must not take other
-//!   tasks with it). One idle process is kept warm (startup ≈2–4 s, ≈260 MB resident).
-//! - Each conversation is a dsh session with its own working directory; sessions are
-//!   persisted under `DSH_HOME`, so any process can pick one up with `session/resume`.
-//! - The runtime runs in its "workspace-write" sandbox and asks (`approval/request`)
-//!   only for operations that leave it. Those go to the user through the turn's sink
-//!   (`TurnSink::approval`: auto review, then the user), unless `approvals` is "auto".
+//! - At most `MAX_RUNNING` turns run at once; stopping a turn kills its process without
+//!   disturbing other tasks.
+//! - Each conversation maps to a Codex thread persisted under Fairy's own `CODEX_HOME`,
+//!   resumed with `thread/resume` on follow-ups.
+//! - Codex runs in its `workspace-write` sandbox and asks for approval only when leaving
+//!   it. Those go through `TurnSink::approval` (auto review, then the user), unless
+//!   `approvals` is `"auto"`.
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
 use crate::session::Step;
 use futures_util::future::{select, Either};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-type Subscribers = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>;
-
-/// Turns running at once (each holds a runtime process).
+/// Turns running at once (each holds a Codex app-server process).
 pub const MAX_RUNNING: usize = 3;
-
-struct Proc {
-    child: Arc<Mutex<Child>>,
-    stdin: Arc<Mutex<ChildStdin>>,
-    pending: Pending,
-    subs: Subscribers,
-    /// Sessions this process has opened or restored (a fresh process knows none).
-    known: HashSet<String>,
-}
-
-impl Proc {
-    fn alive(&self) -> bool {
-        self.child.lock().unwrap().try_wait().ok().flatten().is_none()
-    }
-    fn kill(&self) {
-        let _ = self.child.lock().unwrap().kill();
-    }
-}
 
 /// Where a turn reports to (the task that owns it).
 pub trait TurnSink: Send + Sync {
@@ -82,13 +60,6 @@ impl TurnControl {
         }
     }
 
-    fn attach(&self, proc: &Proc) -> Result<(), String> {
-        let mut child = self.child.lock().unwrap();
-        self.check()?;
-        *child = Some(proc.child.clone());
-        Ok(())
-    }
-
     fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(child) = self.child.lock().unwrap().take() {
@@ -99,21 +70,17 @@ impl TurnControl {
 }
 
 pub struct Dsh {
-    /// Data directory for dsh (`DSH_HOME`): sessions, logs, settings.
+    /// App data subdirectory; sibling `codex-home` stores Codex threads and skills.
     home: PathBuf,
-    /// Fallback workspace, also the runtime's process working directory. On Windows it
-    /// must be on C: (the runtime cannot load its native modules from another drive).
+    /// Fallback workspace when a task's workspace directory is missing.
     fallback_workspace: PathBuf,
-    /// Warm processes waiting for a turn (at most one is kept).
-    idle: Mutex<Vec<Proc>>,
-    /// Turns that have entered the runtime, including queueing and initialization.
+    /// Turns currently queued or running.
     turns: Mutex<HashMap<String, Arc<TurnControl>>>,
     /// Sessions holding one of the `MAX_RUNNING` places (starting or running).
     slots: Mutex<Vec<String>>,
-    /// Fairy session id -> Codex CLI thread_id for follow-up `tell_task` resume.
-    codex_threads: Mutex<HashMap<String, String>>,
-    next_id: AtomicU64,
-    warming: AtomicBool,
+    /// Fairy session id -> Codex app-server thread id, for follow-up `tell_task` resume
+    /// (threads live in Fairy's own CODEX_HOME).
+    codex_app_threads: Mutex<HashMap<String, String>>,
 }
 
 impl Dsh {
@@ -121,12 +88,9 @@ impl Dsh {
         Self {
             home,
             fallback_workspace,
-            idle: Mutex::default(),
             turns: Mutex::default(),
             slots: Mutex::default(),
-            codex_threads: Mutex::default(),
-            next_id: AtomicU64::new(1),
-            warming: AtomicBool::new(false),
+            codex_app_threads: Mutex::default(),
         }
     }
 
@@ -139,106 +103,19 @@ impl Dsh {
         &self.fallback_workspace
     }
 
-    /// Stop the turn running in `session` by killing its process (the runtime has no
-    /// cancel call); the turn then ends with "agent 已停止". Other turns are untouched.
+    /// Stop the turn running in `session` by killing its process; the turn then ends
+    /// with "agent 已停止". Other turns are untouched.
     pub fn stop(&self, session: &str) {
         if let Some(turn) = self.turns.lock().unwrap().get(session) {
             turn.stop();
-            crate::log!("dsh: stopped {session}");
+            crate::log!("codex: stopped {session}");
         }
     }
 
-    /// Start a warm process now if none is idle, so the next turn skips the 2–4 s startup.
-    pub async fn prewarm(&self, cfg: &Config) {
-        {
-            let mut idle = self.idle.lock().unwrap();
-            idle.retain(Proc::alive);
-            if !idle.is_empty() {
-                return;
-            }
-        }
-        if self.warming.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        match self.spawn(cfg, None).await {
-            Ok(p) => self.idle.lock().unwrap().push(p),
-            Err(e) => crate::log!("dsh: prewarm failed: {e}"),
-        }
-        self.warming.store(false, Ordering::SeqCst);
-    }
-
-    async fn take_proc(&self, cfg: &Config, control: &TurnControl) -> Result<Proc, String> {
-        let warm = {
-            let mut idle = self.idle.lock().unwrap();
-            idle.retain(Proc::alive);
-            idle.pop()
-        };
-        match warm {
-            Some(p) => {
-                if let Err(e) = control.attach(&p) {
-                    self.give_back(p);
-                    return Err(e);
-                }
-                Ok(p)
-            }
-            None => self.spawn(cfg, Some(control)).await,
-        }
-    }
-
-    /// A process whose turn ended: keep one warm, let the rest go.
-    fn give_back(&self, p: Proc) {
-        let mut idle = self.idle.lock().unwrap();
-        if p.alive() && idle.is_empty() {
-            idle.push(p);
-        } else {
-            p.kill();
-        }
-    }
-
-    /// Run one agent turn in `session` (created in `workspace` if new), reporting its
-    /// progress to `sink`. Returns the final answer, the step summaries and any facts
-    /// the agent asked to remember.
-    pub async fn run_turn(
-        &self,
-        cfg: &Config,
-        session: &str,
-        workspace: &Path,
-        text: String,
-        images: &[crate::context::screen::Screenshot],
-        sink: &dyn TurnSink,
-    ) -> Result<TurnResult, String> {
-        let control = Arc::new(TurnControl::default());
-        {
-            let mut turns = self.turns.lock().unwrap();
-            if turns.contains_key(session) {
-                return Err("agent 还在做上一件事".into());
-            }
-            turns.insert(session.to_string(), control.clone());
-        }
-        let result = async {
-            if !sink.is_active() {
-                return Err("agent 已停止".into());
-            }
-            let _slot = self.take_slot(session, &control).await?;
-            let mut proc = self.take_proc(cfg, &control).await?;
-            let result = self.turn(cfg, &mut proc, session, workspace, text, images, sink, &control).await;
-            proc.subs.lock().unwrap().remove(session);
-            // Detach before pooling so a late stop can't kill the next turn's process.
-            control.child.lock().unwrap().take();
-            let result = control.check().and(result);
-            if result.is_err() {
-                proc.kill();
-            } else {
-                self.give_back(proc);
-            }
-            result
-        }.await;
-        self.turns.lock().unwrap().remove(session);
-        result
-    }
-
-    /// Run one agent turn through the local Codex CLI (`codex exec --json`), with
-    /// automatic proxy detection, TLS CA cleanup, live step streaming, and session resume.
+    /// Run one agent turn with the official Codex app-server, paid by `auth` (the
+    /// user's ChatGPT plan, or an API key for a provider that speaks the Responses API),
+    /// with live step streaming, approvals through the sink, and session resume.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_codex_turn(
         &self,
         cfg: &Config,
@@ -247,6 +124,7 @@ impl Dsh {
         text: String,
         images: &[crate::context::screen::Screenshot],
         sink: &dyn TurnSink,
+        auth: CodexAuth,
     ) -> Result<TurnResult, String> {
         let control = Arc::new(TurnControl::default());
         {
@@ -261,14 +139,20 @@ impl Dsh {
                 return Err("agent 已停止".into());
             }
             let _slot = self.take_slot(session, &control).await?;
-            self.codex_turn(cfg, session, workspace, text, images, sink, &control).await
+            self.codex_app_turn(cfg, session, workspace, text, images, sink, &control, auth).await
         }.await;
         self.turns.lock().unwrap().remove(session);
         result
     }
 
+    /// One agent turn through the official Codex app-server, paid by the user's ChatGPT
+    /// plan: the SIWC access token goes to a fresh app-server process as `ACCESS_TOKEN`
+    /// for the `openai_chatgpt_plan` provider (developers.openai.com/siwc, "Codex
+    /// app-server"). One process per turn, so every turn starts with a fresh token; the
+    /// thread is resumed (`thread/resume`) for follow-ups. Codex's approval requests go to
+    /// the user like the built-in agent's (`TurnSink::approval`).
     #[allow(clippy::too_many_arguments)]
-    async fn codex_turn(
+    async fn codex_app_turn(
         &self,
         cfg: &Config,
         session: &str,
@@ -277,211 +161,271 @@ impl Dsh {
         images: &[crate::context::screen::Screenshot],
         sink: &dyn TurnSink,
         control: &TurnControl,
+        auth: CodexAuth,
     ) -> Result<TurnResult, String> {
-        let bin = find_codex_bin().ok_or_else(|| "本机未找到 codex CLI，请先安装并登录 Codex CLI。".to_string())?;
+        let bin = find_codex_bin().ok_or_else(|| "本机未找到 codex，请先安装 Codex CLI（app-server 随它一起提供）。".to_string())?;
         let ws = if workspace.is_dir() { workspace } else { self.fallback_workspace.as_path() };
         let _ = std::fs::create_dir_all(ws);
-        let ws_str = ws.to_string_lossy().into_owned();
-
-        // Save any attached screenshots to temporary files for `codex exec -i`.
-        let mut temp_images: Vec<PathBuf> = Vec::new();
-        for (idx, img) in images.iter().enumerate() {
-            let path = std::env::temp_dir().join(format!(
-                "fairy-codex-{}-{}-{idx}.jpg",
-                std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-            ));
-            if std::fs::write(&path, img.jpeg.as_slice()).is_ok() {
-                temp_images.push(path);
-            }
-        }
-
-        let existing_thread = self.codex_threads.lock().unwrap().get(session).cloned();
-        let mut args: Vec<String> = Vec::new();
-        if let Some(tid) = existing_thread.as_deref() {
-            // `exec resume` takes no -s: pass the sandbox as config, like the network grant.
-            args.extend(["exec", "resume", tid, "--json", "--skip-git-repo-check",
-                "-c", "sandbox_mode=\"workspace-write\"", "-c", CODEX_SANDBOX_NETWORK].into_iter().map(String::from));
-            for img_path in &temp_images {
-                args.push("-i".into());
-                args.push(img_path.to_string_lossy().into_owned());
-            }
-            args.push("-".into());
-        } else {
-            args.extend([
-                "exec", "--json", "--skip-git-repo-check",
-                "-s", "workspace-write",
-                "-c", CODEX_SANDBOX_NETWORK,
-                "-C", &ws_str,
-            ].into_iter().map(String::from));
-            for img_path in &temp_images {
-                args.push("-i".into());
-                args.push(img_path.to_string_lossy().into_owned());
-            }
-            args.push("-".into());
-        }
-
-        let mut cmd = {
-            #[cfg(windows)]
-            {
-                let bin_str = bin.to_string_lossy().into_owned();
-                let lower = bin_str.to_ascii_lowercase();
-                if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                    let mut c = Command::new("cmd.exe");
-                    c.args(["/d", "/c", &bin_str]);
-                    c
-                } else {
-                    Command::new(&bin)
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                Command::new(&bin)
+        let codex_home = self.codex_home();
+        let _ = std::fs::create_dir_all(&codex_home);
+        crate::skills::sync_defaults_into(&codex_home);
+        let temp_images = save_temp_images(images);
+        let cleanup = |child: &Arc<Mutex<Child>>| {
+            let mut c = child.lock().unwrap();
+            let _ = c.kill();
+            let _ = c.wait();
+            for p in &temp_images {
+                let _ = std::fs::remove_file(p);
             }
         };
-        cmd.args(&args)
-            .current_dir(ws)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Prevent custom CA bundle env vars from causing UnknownIssuer TLS errors on Codex WebSocket.
-            .env_remove("SSL_CERT_FILE")
-            .env_remove("CURL_CA_BUNDLE")
-            .env_remove("REQUESTS_CA_BUNDLE")
-            .env_remove("AWS_CA_BUNDLE")
-            .env_remove("NODE_EXTRA_CA_CERTS");
 
-        if let Some(proxy) = resolve_codex_proxy(cfg) {
-            crate::log!("dsh/codex: using proxy {proxy}");
-            cmd.env("HTTP_PROXY", &proxy)
-                .env("HTTPS_PROXY", &proxy)
-                .env("http_proxy", &proxy)
-                .env("https_proxy", &proxy);
-            // Commands in the sandbox now reach the network with these variables; local
-            // servers they start or test must not be sent through the proxy.
-            let no_proxy = with_local_no_proxy(&std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default());
-            cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+        // The proxy: always for OpenAI (ChatGPT plan); for an API provider only when its
+        // account says so (domestic providers fail through many proxies).
+        let proxy = match &auth {
+            CodexAuth::Provider { use_proxy: false, .. } => None,
+            _ => resolve_codex_proxy(cfg),
+        };
+        let mut cmd = codex_command(proxy.as_deref(), &bin, ws);
+        if proxy.is_none() {
+            for v in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                cmd.env_remove(v);
+            }
         }
-        #[cfg(not(windows))]
-        {
-            let cur_path = std::env::var("PATH").unwrap_or_default();
-            let home = std::env::var("HOME").unwrap_or_default();
-            let extra = format!("{home}/.local/bin:{home}/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:{cur_path}");
-            cmd.env("PATH", extra);
+        cmd.args(["app-server", "--listen", "stdio://"]);
+        let mut model: Option<String> = None;
+        match &auth {
+            CodexAuth::ChatGpt(token) => {
+                for c in APP_SERVER_PLAN_PROVIDER {
+                    cmd.args(["-c", c]);
+                }
+                cmd.env("CODEX_HOME", &codex_home).env("ACCESS_TOKEN", token);
+            }
+            CodexAuth::Provider { base_url, api_key, model: m, .. } => {
+                for c in provider_overrides(base_url, m) {
+                    cmd.args(["-c", &c]);
+                }
+                cmd.env("CODEX_HOME", &codex_home).env("FAIRY_API_KEY", api_key);
+                model = Some(m.clone());
+            }
+            CodexAuth::Local => {}
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-
-        let started = std::time::Instant::now();
-        crate::log!(
-            "dsh/codex: starting turn in {} (resume={})",
-            ws.display(),
-            existing_thread.is_some()
-        );
-        let mut child = cmd.spawn().map_err(|e| format!("启动 codex 失败：{e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-            let _ = stdin.flush();
-        }
+        let mut child = cmd.spawn().map_err(|e| format!("启动 codex app-server 失败：{e}"))?;
+        let mut stdin = child.stdin.take().ok_or("codex stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
         let stderr = child.stderr.take();
         let child_arc = Arc::new(Mutex::new(child));
         {
             let mut slot = control.child.lock().unwrap();
             if let Err(e) = control.check() {
-                let _ = child_arc.lock().unwrap().kill();
-                for p in &temp_images { let _ = std::fs::remove_file(p); }
+                drop(slot);
+                cleanup(&child_arc);
                 return Err(e);
             }
             *slot = Some(child_arc.clone());
         }
-
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         if let Some(err_stream) = stderr {
             let buf = stderr_buf.clone();
             std::thread::spawn(move || {
-                let mut reader = BufReader::new(err_stream);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
                     let mut g = buf.lock().unwrap();
                     if g.len() < 4000 {
                         g.push_str(&line);
+                        g.push('\n');
                     }
-                    line.clear();
                 }
             });
         }
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
                 }
             }
         });
 
+        let started = std::time::Instant::now();
+        let mut next_id: u64 = 0;
+        let mut send = |msg: Value| -> Result<(), String> {
+            let mut line = msg.to_string();
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("codex app-server 已退出：{e}"))
+        };
+        let stderr_tail = || {
+            let t = stderr_buf.lock().unwrap();
+            t.trim().lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+        };
+
         let mut steps: Vec<Step> = Vec::new();
         let mut answer = String::new();
+        let mut remembered: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
-        let mut turn_failed = false;
         let mut item_starts: HashMap<String, std::time::Instant> = HashMap::new();
+        // Requests this side made, waiting for their response: id -> method.
+        let mut waiting: Option<(u64, &'static str)> = None;
+        let mut turn_id = String::new();
+        let mut outcome: Option<Result<(), String>> = None;
+        let resume = self.codex_app_threads.lock().unwrap().get(session).cloned();
 
-        loop {
-            let next = select(
-                Box::pin(rx.recv()),
-                Box::pin(control.stopped.notified()),
-            ).await;
-            let line = match next {
-                Either::Left((Some(l), _)) => l,
-                Either::Left((None, _)) => break,
-                Either::Right((_, _)) => {
-                    let _ = child_arc.lock().unwrap().kill();
-                    for p in &temp_images { let _ = std::fs::remove_file(p); }
+        // initialize → initialized → thread/start|resume → turn/start → events until turn/completed.
+        let mut request = |method: &'static str, params: Value, waiting: &mut Option<(u64, &'static str)>, send: &mut dyn FnMut(Value) -> Result<(), String>| -> Result<(), String> {
+            next_id += 1;
+            *waiting = Some((next_id, method));
+            send(json!({"id": next_id, "method": method, "params": params}))
+        };
+        let thread_params = |extra: Value| {
+            // "auto": Codex never asks (what the sandbox blocks just fails); otherwise its
+            // requests go through the sink (Fairy's review, then the user).
+            let mut p = json!({
+                "cwd": ws.to_string_lossy(),
+                "sandbox": "workspace-write",
+                "approvalPolicy": if cfg.approvals == "auto" { "never" } else { "on-request" },
+            });
+            if let Some(m) = &model {
+                p["model"] = json!(m);
+            }
+            if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(e.clone());
+            }
+            p
+        };
+        let first = request("initialize", json!({
+            "clientInfo": {"name": crate::chatgpt::APP_NAME, "title": crate::chatgpt::APP_NAME, "version": env!("CARGO_PKG_VERSION")},
+        }), &mut waiting, &mut send);
+        if let Err(e) = first {
+            cleanup(&child_arc);
+            return Err(e);
+        }
+        crate::log!("dsh/codex-app: starting turn in {} (resume={})", ws.display(), resume.is_some());
+
+        while outcome.is_none() {
+            let next = select(Box::pin(rx.recv()), Box::pin(control.stopped.notified())).await;
+            let msg = match next {
+                Either::Left((Some(m), _)) => m,
+                Either::Left((None, _)) => {
+                    let tail = stderr_tail();
+                    outcome = Some(Err(if tail.is_empty() { "codex app-server 意外退出".into() } else { format!("codex app-server 意外退出：{tail}") }));
+                    break;
+                }
+                Either::Right(_) => {
+                    cleanup(&child_arc);
                     return Err("agent 已停止".into());
                 }
             };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let method = msg["method"].as_str().unwrap_or_default().to_string();
+            // A response to one of our requests.
+            if method.is_empty() {
+                let Some((id, what)) = waiting else { continue };
+                if msg["id"].as_u64() != Some(id) {
+                    continue;
+                }
+                waiting = None;
+                let err = msg.get("error").map(|e| e["message"].as_str().unwrap_or("未知错误").to_string());
+                let step: Result<(), String> = match (what, err) {
+                    ("initialize", None) => send(json!({"method": "initialized"})).and_then(|_| match &resume {
+                        Some(t) => request("thread/resume", thread_params(json!({"threadId": t})), &mut waiting, &mut send),
+                        None => request("thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting, &mut send),
+                    }),
+                    // The thread is gone (another CODEX_HOME, cleaned up): start a new one.
+                    ("thread/resume", Some(e)) => {
+                        crate::log!("dsh/codex-app: resume failed ({e}); new thread");
+                        request("thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting, &mut send)
+                    }
+                    ("thread/start" | "thread/resume", None) => {
+                        let thread_id = msg["result"]["thread"]["id"].as_str().unwrap_or_default().to_string();
+                        self.codex_app_threads.lock().unwrap().insert(session.to_string(), thread_id.clone());
+                        let mut input = vec![json!({"type": "text", "text": text})];
+                        input.extend(temp_images.iter().map(|p| json!({"type": "localImage", "path": p.to_string_lossy()})));
+                        request("turn/start", json!({
+                            "threadId": thread_id,
+                            "input": input,
+                            "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": true},
+                        }), &mut waiting, &mut send)
+                    }
+                    ("turn/start", None) => {
+                        turn_id = msg["result"]["turn"]["id"].as_str().unwrap_or_default().to_string();
+                        Ok(())
+                    }
+                    (what, Some(e)) => Err(format!("Codex {what} 失败：{e}")),
+                    _ => Ok(()),
+                };
+                if let Err(e) = step {
+                    outcome = Some(Err(e));
+                }
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-            match v["type"].as_str().unwrap_or_default() {
-                "thread.started" => {
-                    if let Some(tid) = v["thread_id"].as_str().filter(|s| !s.is_empty()) {
-                        self.codex_threads.lock().unwrap().insert(session.to_string(), tid.to_string());
+            // A request from Codex: approvals go to the user; anything else is declined.
+            if let Some(req_id) = msg.get("id").cloned() {
+                let p = &msg["params"];
+                let ask = match method.as_str() {
+                    "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                        let command = p["command"].as_str().map(str::to_string)
+                            .or_else(|| p["command"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")))
+                            .unwrap_or_default();
+                        let short: String = command.lines().next().unwrap_or_default().chars().take(72).collect();
+                        Some((format!("运行 {short}"), p["reason"].as_str().unwrap_or("Codex 想在沙盒外运行这条命令").to_string(), command))
                     }
-                }
-                "item.started" => {
-                    let item = &v["item"];
-                    let id = item["id"].as_str().unwrap_or_default().to_string();
-                    let kind = item["type"].as_str().unwrap_or_default();
-                    if kind == "command_execution" {
-                        let cmd_text = item["command"].as_str().unwrap_or_default();
-                        let short = cmd_text.lines().next().unwrap_or(cmd_text).chars().take(72).collect::<String>();
-                        let step = Step {
-                            id: id.clone(),
-                            kind: "tool".into(),
-                            text: format!("运行 {short}"),
-                            ok: None,
-                            at_ms: started.elapsed().as_millis() as u64,
-                            dur_ms: None,
+                    "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                        let root = p["grantRoot"].as_str().unwrap_or_default();
+                        Some(("修改沙盒外的文件".to_string(), p["reason"].as_str().unwrap_or("Codex 想修改工作目录以外的文件").to_string(), root.to_string()))
+                    }
+                    "item/permissions/requestApproval" => Some((
+                        "给 Codex 额外的权限".to_string(),
+                        p["reason"].as_str().unwrap_or("Codex 请求更多权限").to_string(),
+                        p["permissions"].to_string(),
+                    )),
+                    _ => None,
+                };
+                let reply = match ask {
+                    Some((action, reason, detail)) => {
+                        let answer_rx = sink.approval(action, reason, detail);
+                        let allowed = match select(Box::pin(answer_rx), Box::pin(control.stopped.notified())).await {
+                            Either::Left((Ok(ok), _)) => ok,
+                            Either::Left((Err(_), _)) => false,
+                            Either::Right(_) => {
+                                cleanup(&child_arc);
+                                return Err("agent 已停止".into());
+                            }
                         };
+                        json!({"id": req_id, "result": approval_result(&method, allowed, p)})
+                    }
+                    None if method == "item/tool/requestUserInput" => json!({"id": req_id, "result": {"answers": {}}}),
+                    None => json!({"id": req_id, "error": {"code": -32601, "message": format!("Fairy does not support {method}")}}),
+                };
+                if let Err(e) = send(reply) {
+                    outcome = Some(Err(e));
+                }
+                continue;
+            }
+            // Notifications.
+            match method.as_str() {
+                "item/started" => {
+                    let item = &msg["params"]["item"];
+                    let id = item["id"].as_str().unwrap_or_default().to_string();
+                    let label = match item["type"].as_str().unwrap_or_default() {
+                        "commandExecution" => {
+                            let c = item["command"].as_str().unwrap_or_default();
+                            Some(format!("运行 {}", c.lines().next().unwrap_or(c).chars().take(72).collect::<String>()))
+                        }
+                        "webSearch" => Some(format!("搜索 {}", item["query"].as_str().unwrap_or_default().chars().take(60).collect::<String>())),
+                        _ => None,
+                    };
+                    if let Some(text) = label {
+                        let step = Step { id: id.clone(), kind: "tool".into(), text, ok: None, at_ms: started.elapsed().as_millis() as u64, dur_ms: None };
                         item_starts.insert(id, std::time::Instant::now());
                         sink.event(StreamEvent::Step { step: step.clone() });
                         steps.push(step);
                     }
                 }
-                "item.completed" => {
-                    let item = &v["item"];
+                "item/completed" => {
+                    let item = &msg["params"]["item"];
                     let id = item["id"].as_str().unwrap_or_default().to_string();
                     match item["type"].as_str().unwrap_or_default() {
-                        "command_execution" => {
-                            let ok = item["exit_code"].as_i64().unwrap_or(0) == 0;
+                        kind @ ("commandExecution" | "webSearch") => {
+                            let ok = kind == "webSearch" || (item["status"] == "completed" && item["exitCode"].as_i64().unwrap_or(0) == 0);
                             let dur_ms = item_starts.remove(&id).map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
                             if let Some(s) = steps.iter_mut().find(|s| s.id == id) {
                                 s.ok = Some(ok);
@@ -489,87 +433,77 @@ impl Dsh {
                             }
                             sink.event(StreamEvent::StepDone { id, ok, dur_ms });
                         }
-                        "file_change" => {
-                            let files = item["changes"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|c| c["path"].as_str().map(|p| short_path(p, ws)))
-                                        .take(3)
-                                        .collect::<Vec<_>>()
-                                        .join("、")
-                                })
+                        "fileChange" => {
+                            let files = item["changes"].as_array()
+                                .map(|arr| arr.iter().filter_map(|c| c["path"].as_str().map(|p| short_path(p, ws))).take(3).collect::<Vec<_>>().join("、"))
                                 .unwrap_or_default();
                             if !files.is_empty() {
+                                let ok = item["status"] != "failed" && item["status"] != "declined";
                                 let step = Step {
                                     id: if id.is_empty() { format!("edit-{}", steps.len()) } else { id },
-                                    kind: "tool".into(),
-                                    text: format!("修改 {files}"),
-                                    ok: Some(true),
-                                    at_ms: started.elapsed().as_millis() as u64,
-                                    dur_ms: Some(0),
+                                    kind: "tool".into(), text: format!("修改 {files}"), ok: Some(ok),
+                                    at_ms: started.elapsed().as_millis() as u64, dur_ms: Some(0),
                                 };
                                 sink.event(StreamEvent::Step { step: step.clone() });
                                 steps.push(step);
                             }
                         }
-                        "agent_message" => {
-                            if let Some(msg) = item["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                if !answer.is_empty() {
-                                    answer.push_str("\n\n");
-                                    sink.event(StreamEvent::Delta { text: "\n\n".into() });
+                        "agentMessage" => {
+                            if let Some(raw) = item["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                let (m, facts) = crate::memory::take_remember_tags(raw);
+                                remembered.extend(facts);
+                                let m = m.trim();
+                                if !m.is_empty() {
+                                    if !answer.is_empty() {
+                                        answer.push_str("\n\n");
+                                        sink.event(StreamEvent::Delta { text: "\n\n".into() });
+                                    }
+                                    answer.push_str(m);
+                                    sink.event(StreamEvent::Delta { text: m.to_string() });
                                 }
-                                answer.push_str(msg);
-                                sink.event(StreamEvent::Delta { text: msg.to_string() });
                             }
                         }
                         _ => {}
                     }
                 }
                 "error" => {
-                    if let Some(m) = v["message"].as_str().filter(|s| !s.is_empty()) {
-                        last_error = Some(m.to_string());
+                    let p = &msg["params"];
+                    if !p["willRetry"].as_bool().unwrap_or(false) {
+                        if let Some(m) = p["error"]["message"].as_str().filter(|s| !s.is_empty()) {
+                            last_error = Some(m.to_string());
+                        }
                     }
                 }
-                "turn.failed" => {
-                    turn_failed = true;
-                    if let Some(m) = v["error"]["message"].as_str().filter(|s| !s.is_empty()) {
-                        last_error = Some(m.to_string());
+                "turn/completed" => {
+                    let turn = &msg["params"]["turn"];
+                    if turn_id.is_empty() || turn["id"].as_str() == Some(turn_id.as_str()) {
+                        outcome = Some(match turn["status"].as_str().unwrap_or_default() {
+                            "completed" => Ok(()),
+                            status => Err(turn["error"]["message"].as_str().map(str::to_string)
+                                .or_else(|| last_error.clone())
+                                .unwrap_or_else(|| format!("回合结束状态：{status}"))),
+                        });
                     }
                 }
                 _ => {}
             }
         }
-
-        let status = child_arc.lock().unwrap().wait().ok();
+        cleanup(&child_arc);
         control.child.lock().unwrap().take();
-        for p in &temp_images {
-            let _ = std::fs::remove_file(p);
-        }
         control.check()?;
-
-        let success = status.is_some_and(|s| s.success());
-        if turn_failed || !success {
-            let err_tail = stderr_buf.lock().unwrap().trim().to_string();
-            let reason = last_error
-                .or_else(|| (!err_tail.is_empty()).then(|| err_tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))
-                .unwrap_or_else(|| "Codex 执行失败".into());
-            // The turn failed, but what it already said is still worth showing.
+        if let Err(reason) = outcome.unwrap_or(Ok(())) {
+            let reason = plan_error_hint(&reason);
             let partial: String = answer.trim().chars().take(2000).collect();
-            return Err(if partial.is_empty() {
-                format!("Codex 失败：{reason}")
-            } else {
-                format!("Codex 失败：{reason}\n\n失败前已输出：\n{partial}")
-            });
+            return Err(if partial.is_empty() { format!("Codex 失败：{reason}") } else { format!("Codex 失败：{reason}\n\n失败前已输出：\n{partial}") });
         }
+        crate::log!("dsh/codex-app: turn done in {:?}, {} steps, answer {} chars", started.elapsed(), steps.len(), answer.chars().count());
+        Ok(TurnResult { answer, steps, remembered })
+    }
 
-        crate::log!(
-            "dsh/codex: turn done in {:?}, {} steps, answer {} chars",
-            started.elapsed(),
-            steps.len(),
-            answer.chars().count()
-        );
-        Ok(TurnResult { answer, steps, remembered: Vec::new() })
+    /// Codex app-server's home for turns on the ChatGPT plan: kept apart from the user's
+    /// own `~/.codex` (its login, sessions and settings stay untouched).
+    fn codex_home(&self) -> PathBuf {
+        self.home.parent().unwrap_or(&self.home).join("codex-home")
     }
 
     async fn take_slot(&self, session: &str, control: &TurnControl) -> Result<Slot<'_>, String> {
@@ -588,331 +522,6 @@ impl Dsh {
             ).await;
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn turn(
-        &self,
-        cfg: &Config,
-        p: &mut Proc,
-        session: &str,
-        workspace: &Path,
-        text: String,
-        images: &[crate::context::screen::Screenshot],
-        sink: &dyn TurnSink,
-        control: &TurnControl,
-    ) -> Result<TurnResult, String> {
-        let mut events = {
-            if !p.known.contains(session) {
-                // Restore a session from an earlier process; a new one just fails here.
-                let restored = self.call(p, "session/resume", json!({"sessionId": session})).await.is_ok();
-                if !restored {
-                    let dir = workspace.to_string_lossy();
-                    self.call(p, "session/working-directory/set", json!({"sessionId": session, "path": dir})).await?;
-                }
-                crate::log!("dsh: session {session} {} in {}", if restored { "resumed" } else { "opened" }, workspace.display());
-                p.known.insert(session.to_string());
-            }
-            let (tx, rx) = mpsc::unbounded_channel();
-            p.subs.lock().unwrap().insert(session.to_string(), tx);
-            let blocks = prompt_blocks(text, images);
-            control.check()?;
-            self.call(p, "session/prompt", json!({"sessionId": session, "contentBlocks": blocks})).await?;
-            rx
-        };
-
-        let started = std::time::Instant::now();
-        let mut steps: Vec<Step> = Vec::new();
-        let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
-        let mut answer = String::new();
-        let mut remembered: Vec<String> = Vec::new();
-        let mut running = false;
-        // Tool calls seen so far (call id → summary), to describe approval requests.
-        let mut calls: HashMap<String, String> = HashMap::new();
-        while let Some(msg) = events.recv().await {
-            control.check()?;
-            if msg["method"] == "_exit" {
-                return Err("agent 已停止".into());
-            }
-            if msg["method"] == "_approval" {
-                let params = &msg["params"];
-                let tool = params["toolName"].as_str().unwrap_or("tool");
-                let action = params["callId"]
-                    .as_str()
-                    .and_then(|id| calls.get(id).cloned())
-                    .unwrap_or_else(|| describe_tool(tool, &params["arguments"], workspace));
-                let reason = params["reason"].as_str().filter(|r| !r.trim().is_empty()).unwrap_or("超出了工作区的权限").to_string();
-                let detail: String = match &params["arguments"] {
-                    Value::String(s) => s.clone(),
-                    v => v.to_string(),
-                }
-                .chars()
-                .take(4000)
-                .collect();
-                let outcome = if cfg.approvals == "auto" {
-                    "allowed-once"
-                } else {
-                    crate::log!("dsh: approval needed: {action} ({reason})");
-                    let answer = match select(
-                        Box::pin(control.stopped.notified()),
-                        sink.approval(action, reason, detail),
-                    ).await {
-                        Either::Left(_) => return Err("agent 已停止".into()),
-                        Either::Right((answer, _)) => answer,
-                    };
-                    match answer {
-                        Ok(true) => "allowed-once",
-                        Ok(false) => "rejected",
-                        Err(_) => "cancelled",
-                    }
-                };
-                crate::log!("dsh: approval {tool} -> {outcome}");
-                let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}});
-                let _ = write_line(&p.stdin, &reply);
-                continue;
-            }
-            if msg["method"] == "session.status" {
-                match msg["params"]["status"].as_str() {
-                    Some("running") => running = true,
-                    Some("idle") if running => break,
-                    _ => {}
-                }
-                continue;
-            }
-            let ev = &msg["params"]["event"];
-            let data = &ev["data"];
-            match ev["type"].as_str().unwrap_or_default() {
-                "tool/call" => {
-                    let step = Step {
-                        id: data["callId"].as_str().unwrap_or_default().to_string(),
-                        kind: "tool".into(),
-                        text: describe_tool(data["name"].as_str().unwrap_or("tool"), &data["arguments"], workspace),
-                        ok: None,
-                        at_ms: ms(started),
-                        dur_ms: None,
-                    };
-                    calls.insert(step.id.clone(), step.text.clone());
-                    sink.event(StreamEvent::Step { step: step.clone() });
-                    steps.push(step);
-                }
-                "tool/result" => {
-                    let id = data["message"]["toolCallId"].as_str().unwrap_or_default();
-                    let text = data["message"]["content"][0]["text"].as_str().unwrap_or_default();
-                    let ok = !text.trim_start().starts_with("Error");
-                    if let Some(step) = steps.iter_mut().find(|s| s.id == id) {
-                        let dur = ms(started).saturating_sub(step.at_ms);
-                        step.ok = Some(ok);
-                        step.dur_ms = Some(dur);
-                        sink.event(StreamEvent::StepDone { id: id.to_string(), ok, dur_ms: dur });
-                    }
-                }
-                "assistant/message" => {
-                    let content = data["message"]["content"].as_array().cloned().unwrap_or_default();
-                    let text: String = content
-                        .iter()
-                        .filter(|c| c["type"] == "text")
-                        .filter_map(|c| c["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("");
-                    let calls_tools = content.iter().any(|c| c["type"] == "tool-call");
-                    let (text, facts) = crate::memory::take_remember_tags(&text);
-                    remembered.extend(facts);
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    if calls_tools {
-                        // Narration between steps ("I'll read the file.").
-                        let step = Step {
-                            id: format!("note-{}", steps.len()),
-                            kind: "note".into(),
-                            text: text.trim().to_string(),
-                            ok: None,
-                            at_ms: started.elapsed().as_millis() as u64,
-                            dur_ms: None,
-                        };
-                        sink.event(StreamEvent::Step { step: step.clone() });
-                        steps.push(step);
-                    } else {
-                        if !answer.is_empty() {
-                            answer.push_str("\n\n");
-                            sink.event(StreamEvent::Delta { text: "\n\n".into() });
-                        }
-                        answer.push_str(&text);
-                        sink.event(StreamEvent::Delta { text });
-                    }
-                }
-                "turn/end" => {
-                    let reason = &data["reason"];
-                    if reason["kind"] == "completed" {
-                        break;
-                    }
-                    let message = reason["error"]["message"].as_str().unwrap_or("agent 出错").to_string();
-                    return Err(message);
-                }
-                _ => {}
-            }
-        }
-        crate::log!("dsh: turn done in {:?}, {} steps, answer {} chars", started.elapsed(), steps.len(), answer.chars().count());
-        Ok(TurnResult { answer, steps, remembered })
-    }
-
-    async fn spawn(&self, cfg: &Config, control: Option<&TurnControl>) -> Result<Proc, String> {
-        let runtime = cfg.dsh_runtime.trim();
-        if runtime.is_empty() {
-            return Err("没有配置 agent 运行时：请在 config.json 里填写 dsh_runtime".into());
-        }
-        let route = cfg.route_for_slot("agent");
-        if route.api_key.trim().is_empty() {
-            return Err("没有配置 API Key：请在 config.json 里填写 api_key".into());
-        }
-        let _ = std::fs::create_dir_all(&self.home);
-        let _ = std::fs::create_dir_all(&self.fallback_workspace);
-        let started = std::time::Instant::now();
-        let mut cmd = Command::new(runtime);
-        let provider = if route.provider.trim().is_empty() { "deepseek-official" } else { route.provider.trim() };
-        let base_url = route.base_url.trim().trim_end_matches('/');
-        cmd.args(["--profile", "sdk"])
-            .current_dir(&self.fallback_workspace)
-            .env("DSH_HOME", &self.home)
-            .env("DEEPSEEK_API_KEY", &route.api_key)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !base_url.is_empty() && !base_url.starts_with("https://api.deepseek.com") {
-            cmd.env("DEEPSEEK_BASE_URL", base_url);
-        } else {
-            cmd.env_remove("DEEPSEEK_BASE_URL");
-        }
-        if !route.use_proxy {
-            if let Ok(url) = reqwest::Url::parse(base_url) {
-                if let Some(host) = url.host_str() {
-                    // Bypass the proxy for the model host while preserving it for agent tools.
-                    let mut no_proxy = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
-                    if !no_proxy.is_empty() {
-                        no_proxy.push(',');
-                    }
-                    no_proxy.push_str(host);
-                    cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
-                }
-            }
-        }
-        match provider {
-            "openai" => {
-                cmd.env("OPENAI_API_KEY", &route.api_key);
-                if !base_url.is_empty() {
-                    cmd.env("OPENAI_BASE_URL", base_url);
-                }
-            }
-            "google" => {
-                cmd.env("GEMINI_API_KEY", &route.api_key)
-                    .env("GOOGLE_API_KEY", &route.api_key);
-            }
-            "openrouter" => {
-                cmd.env("OPENROUTER_API_KEY", &route.api_key);
-            }
-            "groq" => {
-                cmd.env("GROQ_API_KEY", &route.api_key);
-            }
-            "xai" => {
-                cmd.env("XAI_API_KEY", &route.api_key);
-            }
-            "mistral" => {
-                cmd.env("MISTRAL_API_KEY", &route.api_key);
-            }
-            _ => {}
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("启动 agent 运行时失败（{runtime}）：{e}"))?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin")));
-        let stdout = child.stdout.take().expect("stdout");
-        let stderr = child.stderr.take().expect("stderr");
-        let pending: Pending = Arc::default();
-        let subs: Subscribers = Arc::default();
-
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                crate::log!("dsh stderr: {}", line.chars().take(300).collect::<String>());
-            }
-        });
-        {
-            let (pending, subs, stdin) = (pending.clone(), subs.clone(), stdin.clone());
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-                    route_message(msg, &pending, &subs, &stdin);
-                }
-                crate::log!("dsh: runtime exited");
-                pending.lock().unwrap().clear();
-                for (_, tx) in subs.lock().unwrap().drain() {
-                    let _ = tx.send(json!({"method": "_exit"}));
-                }
-            });
-        }
-
-        let mut p = Proc { child: Arc::new(Mutex::new(child)), stdin, pending, subs, known: HashSet::new() };
-        if let Some(control) = control {
-            if let Err(e) = control.attach(&p) {
-                p.kill();
-                return Err(e);
-            }
-        }
-        let init = json!({
-            "cwd": self.fallback_workspace.to_string_lossy(),
-            "provider": provider,
-            "model": cfg.agent_model,
-            "approvalRequests": true,
-        });
-        if let Err(e) = self.call(&mut p, "initialize", init).await {
-            let fallback_ok = if provider != "deepseek-official" {
-                crate::log!("dsh: provider {provider} init failed ({e}), falling back to deepseek-official with custom base_url");
-                let fb = json!({
-                    "cwd": self.fallback_workspace.to_string_lossy(),
-                    "provider": "deepseek-official",
-                    "model": cfg.agent_model,
-                    "approvalRequests": true,
-                });
-                self.call(&mut p, "initialize", fb).await.is_ok()
-            } else {
-                false
-            };
-            if !fallback_ok {
-                p.kill();
-                if let Some(control) = control {
-                    control.check()?;
-                }
-                return Err(format!("agent 运行时初始化失败：{e}"));
-            }
-        }
-        crate::log!("dsh: runtime ready in {:?}", started.elapsed());
-        Ok(p)
-    }
-
-    async fn call(&self, p: &mut Proc, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        p.pending.lock().unwrap().insert(id, tx);
-        write_line(&p.stdin, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err("agent 运行时已退出".into()),
-            Err(_) => {
-                p.pending.lock().unwrap().remove(&id);
-                Err(format!("{method} 超时"))
-            }
-        }
-    }
-}
-
-fn prompt_blocks(text: String, images: &[crate::context::screen::Screenshot]) -> Vec<Value> {
-    let mut blocks = vec![json!({"type": "text", "text": text})];
-    blocks.extend(images.iter().map(|image| {
-        json!({"type": "image", "data": image.base64(), "mimeType": "image/jpeg"})
-    }));
-    blocks
 }
 
 /// A place among the MAX_RUNNING, given back when dropped.
@@ -925,77 +534,6 @@ impl Drop for Slot<'_> {
             v.remove(i);
         }
     }
-}
-
-fn write_line(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
-    let mut w = stdin.lock().unwrap();
-    writeln!(w, "{msg}").and_then(|_| w.flush()).map_err(|e| format!("写入 agent 运行时失败：{e}"))
-}
-
-/// Dispatch one message from the runtime: a response, a request to us, or a notification.
-fn route_message(msg: Value, pending: &Pending, subs: &Subscribers, stdin: &Mutex<ChildStdin>) {
-    let id = msg.get("id").cloned();
-    match (msg["method"].as_str(), id) {
-        (None, Some(id)) => {
-            let Some(id) = id.as_u64() else { return };
-            if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                let result = match msg.get("error") {
-                    Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
-                    None => Ok(msg["result"].clone()),
-                };
-                let _ = tx.send(result);
-            }
-        }
-        (Some(method), Some(id)) => {
-            if method == "approval/request" {
-                // The turn of that session decides (it may ask the user).
-                let session = msg["params"]["sessionId"].as_str().unwrap_or_default().to_string();
-                let forwarded = json!({"method": "_approval", "id": id, "params": msg["params"]});
-                if subs.lock().unwrap().get(&session).is_some_and(|tx| tx.send(forwarded).is_ok()) {
-                    return;
-                }
-                crate::log!("dsh: approval with no turn to ask, rejected: {}", msg["params"]["toolName"]);
-                let _ = write_line(stdin, &json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": "rejected"}}));
-                return;
-            }
-            let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("unsupported: {method}")}});
-            let _ = write_line(stdin, &reply);
-        }
-        (Some(_), None) => {
-            let session = msg["params"]["sessionId"].as_str().unwrap_or_default().to_string();
-            let mut subs = subs.lock().unwrap();
-            if let Some(tx) = subs.get(&session) {
-                if tx.send(msg).is_err() {
-                    subs.remove(&session);
-                }
-            }
-        }
-        (None, None) => {}
-    }
-}
-
-/// One-line, human-readable summary of a tool call ("读取 src/main.rs").
-fn describe_tool(name: &str, arguments: &Value, workspace: &Path) -> String {
-    let args: Value = match arguments {
-        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-        v => v.clone(),
-    };
-    let pick = |keys: &[&str]| keys.iter().find_map(|k| args[*k].as_str().map(str::to_string));
-    let detail = pick(&["description", "command", "file_path", "path", "pattern", "query", "url", "name"]).unwrap_or_default();
-    let label = match name {
-        "read" => "读取",
-        "write" => "写入",
-        "edit" | "multi_edit" => "编辑",
-        "glob" => "查找文件",
-        "grep" => "搜索",
-        "bash" | "pwsh" | "shell" => "运行",
-        "web_search" | "websearch" => "搜索网页",
-        "web_fetch" | "webfetch" | "fetch" => "打开网页",
-        other => other,
-    };
-    let detail = short_path(detail.lines().next().unwrap_or_default(), workspace);
-    let detail: String = detail.chars().take(80).collect();
-    if detail.is_empty() { label.to_string() } else { format!("{label} {detail}") }
 }
 
 /// Paths read better short: relative to the workspace, else the last three components.
@@ -1016,8 +554,204 @@ fn short_path(text: &str, workspace: &Path) -> String {
     format!("…/{}", tail.to_string_lossy())
 }
 
-/// Locate the local `codex` CLI binary across PATH and common install directories.
+/// Who pays for a turn run by Codex app-server.
+pub enum CodexAuth {
+    /// The user's ChatGPT plan: a SIWC access token (chatgpt.rs).
+    ChatGpt(String),
+    /// Any provider that speaks the Responses API, with an API key (DeepSeek, OpenAI…).
+    Provider { base_url: String, api_key: String, model: String, use_proxy: bool },
+    /// The machine's own Codex login and home (`~/.codex`): tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Local,
+}
+
+/// A TOML string value for `-c key=value`.
+fn toml_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// `-c` overrides for a Responses-API provider reached with an API key.
+fn provider_overrides(base_url: &str, model: &str) -> Vec<String> {
+    vec![
+        "model_provider=\"fairy_api\"".into(),
+        "model_providers.fairy_api.name=\"Fairy API\"".into(),
+        format!("model_providers.fairy_api.base_url={}", toml_str(base_url.trim_end_matches('/'))),
+        "model_providers.fairy_api.env_key=\"FAIRY_API_KEY\"".into(),
+        "model_providers.fairy_api.wire_api=\"responses\"".into(),
+        "model_providers.fairy_api.requires_openai_auth=false".into(),
+        "model_providers.fairy_api.supports_websockets=false".into(),
+        format!("model={}", toml_str(model)),
+    ]
+}
+
+/// The model provider that makes Codex app-server send the SIWC access token
+/// (`ACCESS_TOKEN`) to the public Responses API, as documented for ChatGPT plan usage.
+const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
+    "model_provider=\"openai_chatgpt_plan\"",
+    "model_providers.openai_chatgpt_plan.name=\"ChatGPT plan\"",
+    "model_providers.openai_chatgpt_plan.base_url=\"https://api.openai.com/v1\"",
+    "model_providers.openai_chatgpt_plan.env_key=\"ACCESS_TOKEN\"",
+    "model_providers.openai_chatgpt_plan.wire_api=\"responses\"",
+    "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
+    "model_providers.openai_chatgpt_plan.supports_websockets=false",
+];
+
+/// What to answer an approval request with, in the shape its method expects.
+fn approval_result(method: &str, allowed: bool, params: &Value) -> Value {
+    match method {
+        // Legacy (v1) requests take a ReviewDecision.
+        "execCommandApproval" | "applyPatchApproval" => json!({"decision": if allowed { "approved" } else { "denied" }}),
+        "item/permissions/requestApproval" => {
+            if allowed {
+                json!({"permissions": params["permissions"], "scope": "turn"})
+            } else {
+                json!({"permissions": {}})
+            }
+        }
+        _ => json!({"decision": if allowed { "accept" } else { "decline" }}),
+    }
+}
+
+/// Whether a codex binary is there to run agent turns.
+pub fn codex_available() -> bool {
+    find_codex_bin().is_some()
+}
+
+/// The turn failed because the ChatGPT plan's usage ran out.
+pub fn plan_exhausted(error: &str) -> bool {
+    error.contains("subscription_sharing_usage_limit_exceeded") || error.contains("套餐额度用完")
+}
+
+/// Plan-usage errors in words the user can act on (developers.openai.com/siwc, "Errors
+/// and recovery").
+fn plan_error_hint(reason: &str) -> String {
+    let hint = if reason.contains("subscription_sharing_usage_limit_exceeded") {
+        "ChatGPT 套餐额度用完了，可以在 https://chatgpt.com/settings/usage 查看或调整"
+    } else if reason.contains("subscription_sharing_user_not_eligible") {
+        "这个 ChatGPT 账号不能用套餐额度跑第三方应用（需要 Plus 或 Pro）"
+    } else if reason.contains("subscription_sharing_usage_unavailable") || reason.contains("subscription_sharing_user_unavailable") {
+        "ChatGPT 套餐额度暂时不可用，稍后再试"
+    } else if reason.contains("subscription_sharing_invalid_user") || reason.contains("401") {
+        "ChatGPT 登录失效了，请重新登录（chatgpt_setup）"
+    } else {
+        return reason.to_string();
+    };
+    format!("{hint}（{}）", reason.chars().take(200).collect::<String>())
+}
+
+/// Attached screenshots as temporary files (Codex takes image paths).
+fn save_temp_images(images: &[crate::context::screen::Screenshot]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (idx, img) in images.iter().enumerate() {
+        let path = std::env::temp_dir().join(format!(
+            "fairy-codex-{}-{}-{idx}.jpg",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        if std::fs::write(&path, img.jpeg.as_slice()).is_ok() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// The `codex` command with what every run needs: the workspace as working directory,
+/// piped stdio, no custom CA bundles, the user's proxy, a PATH that finds tools, and no
+/// console window on Windows.
+fn codex_command(proxy: Option<&str>, bin: &Path, ws: &Path) -> Command {
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let bin_str = bin.to_string_lossy().into_owned();
+            let lower = bin_str.to_ascii_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", &bin_str]);
+                c
+            } else {
+                Command::new(&bin)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new(&bin)
+        }
+    };
+    cmd.current_dir(ws)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Prevent custom CA bundle env vars from causing UnknownIssuer TLS errors on Codex WebSocket.
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("CURL_CA_BUNDLE")
+        .env_remove("REQUESTS_CA_BUNDLE")
+        .env_remove("AWS_CA_BUNDLE")
+        .env_remove("NODE_EXTRA_CA_CERTS");
+
+    if let Some(proxy) = proxy {
+        crate::log!("dsh/codex: using proxy {proxy}");
+        cmd.env("HTTP_PROXY", proxy)
+            .env("HTTPS_PROXY", proxy)
+            .env("http_proxy", proxy)
+            .env("https_proxy", proxy);
+        // Commands in the sandbox now reach the network with these variables; local
+        // servers they start or test must not be sent through the proxy.
+        let no_proxy = with_local_no_proxy(&std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default());
+        cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+    }
+    #[cfg(not(windows))]
+    {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let extra = format!("{home}/.local/bin:{home}/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:{cur_path}");
+        cmd.env("PATH", extra);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        // When running a bundled codex.exe (`runtime/bin/codex.exe`), put its sibling
+        // `codex-path/` (e.g. rg.exe) on PATH just like the npm wrapper does.
+        if let Some(codex_path) = bin.parent().and_then(Path::parent).map(|p| p.join("codex-path")).filter(|p| p.is_dir()) {
+            let cur_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![codex_path];
+            paths.extend(std::env::split_paths(&cur_path));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    cmd
+}
+
+/// Check for a `codex` binary bundled inside the app's `runtime/` resource directory.
+fn find_bundled_codex_bin(exe: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let exe_dir = exe.parent()?;
+    let mut roots = vec![exe_dir.join("runtime")];
+    if cfg!(target_os = "macos") {
+        // Fairy.app/Contents/MacOS/Fairy -> Fairy.app/Contents/Resources/runtime
+        if let Some(contents) = exe_dir.parent() {
+            roots.insert(0, contents.join("Resources").join("runtime"));
+        }
+    }
+    for root in roots {
+        for rel in [Path::new("bin").join(exe_name), PathBuf::from(exe_name)] {
+            let p = root.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the `codex` binary: bundled copy inside the app first, then PATH and common
+/// install directories.
 pub fn find_codex_bin() -> Option<PathBuf> {
+    if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| find_bundled_codex_bin(&exe)) {
+        return Some(bundled);
+    }
     let names: &[&str] = if cfg!(windows) {
         &["codex.cmd", "codex.exe", "codex"]
     } else {
@@ -1079,7 +813,6 @@ pub fn find_codex_bin() -> Option<PathBuf> {
 
 /// Commands Codex runs in its workspace-write sandbox may use the network (installing
 /// packages, fetching docs); file access stays limited to the workspace.
-const CODEX_SANDBOX_NETWORK: &str = "sandbox_workspace_write.network_access=true";
 
 /// `existing` NO_PROXY plus the local addresses, each once.
 fn with_local_no_proxy(existing: &str) -> String {
@@ -1186,21 +919,131 @@ mod queue_tests {
     use super::*;
 
     #[test]
+    fn approvals_are_answered_in_each_methods_shape() {
+        let p = json!({"permissions": {"network": {"enabled": true}}});
+        assert_eq!(approval_result("item/commandExecution/requestApproval", true, &p), json!({"decision": "accept"}));
+        assert_eq!(approval_result("item/fileChange/requestApproval", false, &p), json!({"decision": "decline"}));
+        assert_eq!(approval_result("execCommandApproval", false, &p), json!({"decision": "denied"}));
+        assert_eq!(approval_result("item/permissions/requestApproval", true, &p), json!({"permissions": {"network": {"enabled": true}}, "scope": "turn"}));
+        assert_eq!(approval_result("item/permissions/requestApproval", false, &p), json!({"permissions": {}}));
+        assert!(plan_error_hint("stream failed: subscription_sharing_usage_limit_exceeded").contains("chatgpt.com/settings/usage"));
+        assert_eq!(plan_error_hint("something else"), "something else");
+        assert_eq!(APP_SERVER_PLAN_PROVIDER[0], "model_provider=\"openai_chatgpt_plan\"");
+    }
+
+    struct RecordingSink {
+        events: Mutex<Vec<String>>,
+        approvals: Mutex<Vec<String>>,
+    }
+
+    impl TurnSink for RecordingSink {
+        fn event(&self, ev: StreamEvent) {
+            let line = match ev {
+                StreamEvent::Step { step } => format!("step {}", step.text),
+                StreamEvent::StepDone { ok, .. } => format!("done ok={ok}"),
+                StreamEvent::Delta { text } => format!("delta {}", text.chars().take(80).collect::<String>()),
+                _ => return,
+            };
+            self.events.lock().unwrap().push(line);
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn approval(&self, action: String, reason: String, _detail: String) -> oneshot::Receiver<bool> {
+            self.approvals.lock().unwrap().push(format!("{action} / {reason}"));
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(true);
+            rx
+        }
+    }
+
+    /// The auth for the live test: `FAIRY_CODEX_BASE_URL` + `FAIRY_CODEX_KEY` (+
+    /// `FAIRY_CODEX_MODEL`) for an API provider, else the machine's own Codex login.
+    fn live_auth() -> CodexAuth {
+        match (std::env::var("FAIRY_CODEX_BASE_URL"), std::env::var("FAIRY_CODEX_KEY")) {
+            (Ok(base_url), Ok(api_key)) => CodexAuth::Provider {
+                base_url, api_key, model: std::env::var("FAIRY_CODEX_MODEL").unwrap_or_else(|_| "deepseek-flash".into()),
+                use_proxy: std::env::var("FAIRY_CODEX_PROXY").is_ok(),
+            },
+            _ => CodexAuth::Local,
+        }
+    }
+
+    #[test]
+    fn provider_overrides_quote_values() {
+        let o = provider_overrides("https://api.deepseek.com/", "deepseek-v4-pro");
+        assert!(o.contains(&"model_providers.fairy_api.base_url=\"https://api.deepseek.com\"".to_string()));
+        assert!(o.contains(&"model=\"deepseek-v4-pro\"".to_string()));
+        assert_eq!(toml_str("a\"b"), "\"a\\\"b\"");
+    }
+
+    /// Drives the real `codex app-server` (JSON-RPC over stdio) through a turn and a
+    /// resumed follow-up, with this machine's own Codex login (no SIWC token):
+    /// `cargo test --lib codex_app_server_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn codex_app_server_live() {
+        let dir = std::env::temp_dir().join(format!("fairy-codex-app-{}", std::process::id()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let dsh = Dsh::new(dir.join("dsh-home"), ws.clone());
+        let cfg = Config::default();
+        let sink = RecordingSink { events: Mutex::default(), approvals: Mutex::default() };
+        tauri::async_runtime::block_on(async {
+            for (n, prompt) in [
+                "Create a file named hello.txt in the current folder containing exactly the word hi, then reply with the file's content.",
+                "What did you write into hello.txt? Answer in one word.",
+            ].iter().enumerate() {
+                let control = TurnControl::default();
+                let r = dsh.codex_app_turn(&cfg, "s1", &ws, prompt.to_string(), &[], &sink, &control, live_auth()).await;
+                println!("turn {n}: {:?}", r.as_ref().map(|t| (t.answer.clone(), t.steps.len())));
+                assert!(r.is_ok(), "{:?}", r.err());
+            }
+        });
+        if let Ok(outside) = std::env::var("FAIRY_APPROVAL_PATH") {
+            // Writing outside the workspace needs the user's approval.
+            tauri::async_runtime::block_on(async {
+                let control = TurnControl::default();
+                let prompt = format!("Write the word ok into the file {outside} (create it). If the sandbox blocks it, request approval to run the command outside the sandbox.");
+                let r = dsh.codex_app_turn(&cfg, "s1", &ws, prompt, &[], &sink, &control, live_auth()).await;
+                println!("approval turn: {:?}", r.as_ref().map(|t| t.answer.clone()).map_err(|e| e.clone()));
+            });
+            assert!(!sink.approvals.lock().unwrap().is_empty(), "no approval was asked");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap_or_default().trim(), "ok");
+            let _ = std::fs::remove_file(&outside);
+        }
+        println!("events: {:#?}", sink.events.lock().unwrap());
+        println!("approvals: {:?}", sink.approvals.lock().unwrap());
+        assert_eq!(std::fs::read_to_string(ws.join("hello.txt")).unwrap().trim(), "hi");
+        assert!(dsh.codex_app_threads.lock().unwrap().contains_key("s1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn local_addresses_bypass_the_proxy_once() {
         assert_eq!(with_local_no_proxy(""), "localhost,127.0.0.1,::1");
         assert_eq!(with_local_no_proxy("corp.internal, LOCALHOST"), "corp.internal,LOCALHOST,127.0.0.1,::1");
     }
 
     #[test]
-    fn agent_prompt_preserves_all_image_blocks_in_order() {
-        let image = |byte| crate::context::screen::Screenshot {
-            jpeg: Arc::new(vec![byte]), thumb_url: String::new(),
+    fn bundled_codex_bin_is_found_under_runtime() {
+        let base = std::env::temp_dir().join(format!("fairy-bundled-codex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe = if cfg!(target_os = "macos") {
+            let bin = base.join("Contents/Resources/runtime/bin/codex");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, b"").unwrap();
+            base.join("Contents/MacOS/Fairy")
+        } else {
+            let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+            let bin = base.join("runtime/bin").join(name);
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            std::fs::write(&bin, b"").unwrap();
+            base.join("Fairy.exe")
         };
-        let prompt = prompt_blocks("Compare".into(), &[image(1), image(2), image(3)]);
-        assert_eq!(prompt[0]["text"], "Compare");
-        assert_eq!(prompt[1]["data"], "AQ==");
-        assert_eq!(prompt[2]["data"], "Ag==");
-        assert_eq!(prompt[3]["data"], "Aw==");
+        let found = find_bundled_codex_bin(&exe);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(found.is_some());
     }
 
     #[test]

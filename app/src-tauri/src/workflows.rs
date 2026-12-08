@@ -689,13 +689,13 @@ fn secure_eq(expected: &str, incoming: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn os_random(bytes: &mut [u8]) -> io::Result<()> {
+pub(crate) fn os_random(bytes: &mut [u8]) -> io::Result<()> {
     use std::io::Read;
     fs::File::open("/dev/urandom")?.read_exact(bytes)
 }
 
 #[cfg(windows)]
-fn os_random(bytes: &mut [u8]) -> io::Result<()> {
+pub(crate) fn os_random(bytes: &mut [u8]) -> io::Result<()> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, bytes: *mut u8, len: u32, flags: u32) -> i32;
