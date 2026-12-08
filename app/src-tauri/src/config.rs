@@ -13,6 +13,9 @@ pub struct ProviderAccount {
     pub base_url: String,
     pub provider: String,
     pub use_proxy: bool,
+    /// Optional wire protocol override ("responses" to use POST /responses; empty uses /chat/completions).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wire_api: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +56,13 @@ pub struct Config {
     pub resume_minutes: u64,
     /// Model the agent runs on (when using an API key).
     pub agent_model: String,
-    /// When the ChatGPT plan's usage runs out mid-task, go on with the agent API key.
+    /// Main chat / deep model when running on the user's ChatGPT plan (SIWC Responses API).
+    pub chatgpt_model: String,
+    /// Fast / lightweight background model when running on the user's ChatGPT plan.
+    pub chatgpt_fast_model: String,
+    /// Model for Codex agent tasks on the ChatGPT plan; empty: Codex's own default.
+    pub chatgpt_codex_model: String,
+    /// When the ChatGPT plan's usage runs out, fall back to the configured API key.
     pub agent_fallback_key: bool,
     /// Optional explicit proxy URL for Codex CLI (e.g. "http://127.0.0.1:7897").
     /// Empty means auto-detect from env / system proxy.
@@ -113,6 +122,9 @@ impl Default for Config {
             main_hotkey: "Alt+Shift+Space".into(),
             resume_minutes: 5,
             agent_model: "deepseek-flash".into(),
+            chatgpt_model: "gpt-5.4".into(),
+            chatgpt_fast_model: "gpt-5.4-mini".into(),
+            chatgpt_codex_model: String::new(),
             agent_fallback_key: true,
             codex_proxy: String::new(),
             approvals: "smart".into(),
@@ -142,12 +154,25 @@ impl Config {
         }
     }
 
+    /// Model for deep / main chat when using the ChatGPT plan.
+    pub fn chatgpt_model(&self) -> &str {
+        let m = self.chatgpt_model.trim();
+        if m.is_empty() { "gpt-5.4" } else { m }
+    }
+
+    /// Model for quick / lightweight background tasks when using the ChatGPT plan.
+    pub fn chatgpt_fast_model(&self) -> &str {
+        let m = self.chatgpt_fast_model.trim();
+        if m.is_empty() { "gpt-5.4-mini" } else { m }
+    }
+
     fn primary_route(&self) -> ProviderAccount {
         ProviderAccount {
             api_key: self.api_key.clone(),
             base_url: self.base_url.clone(),
             provider: self.provider.clone(),
             use_proxy: self.use_proxy,
+            wire_api: String::new(),
         }
     }
 
@@ -237,6 +262,7 @@ mod tests {
             base_url: "https://legacy.example/v1".into(),
             provider: "openai".into(),
             use_proxy: true,
+            wire_api: String::new(),
         };
         for slot in ["deep", "fast", "agent"] {
             assert_eq!(cfg.route_for_slot(slot), primary);
@@ -257,12 +283,14 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
             provider: "google".into(),
             use_proxy: true,
+            wire_api: String::new(),
         };
         let deepseek = ProviderAccount {
             api_key: "deepseek-key".into(),
             base_url: "https://api.deepseek.com".into(),
             provider: "deepseek-official".into(),
             use_proxy: false,
+            wire_api: String::new(),
         };
         let cfg = Config {
             api_key: "primary-key".into(),

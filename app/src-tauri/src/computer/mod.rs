@@ -972,8 +972,8 @@ async fn execute_loop(
                 return Err("模型未返回结果".into());
             }
             Outcome::Failed => return Err("模型调用失败".into()),
-            Outcome::Tools { calls, content, reasoning } => {
-                msgs.push(llm::tool_call_message(&calls, &content, &reasoning));
+            Outcome::Tools { calls, content, reasoning, response_items } => {
+                msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 let mut nudge: Option<&'static str> = None;
                 for c in &calls {
                     if stop.load(Ordering::SeqCst) {
@@ -1446,8 +1446,8 @@ async fn execute_cdp_loop(
                 return Err("模型未返回结果".into());
             }
             Outcome::Failed => return Err("模型调用失败".into()),
-            Outcome::Tools { calls, content, reasoning } => {
-                msgs.push(llm::tool_call_message(&calls, &content, &reasoning));
+            Outcome::Tools { calls, content, reasoning, response_items } => {
+                msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 let mut nudge: Option<&'static str> = None;
                 for c in &calls {
                     if stop.load(Ordering::SeqCst) {

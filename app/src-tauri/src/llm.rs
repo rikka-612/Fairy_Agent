@@ -1,11 +1,13 @@
-//! Streaming and JSON calls to OpenAI-compatible Chat Completions APIs.
+//! Streaming and JSON calls to OpenAI-compatible Chat Completions and Responses APIs
+//! (including Sign in with ChatGPT plan-backed `POST /v1/responses`).
 
 use crate::config::{Config, ProviderAccount};
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tauri::ipc::Channel;
 
 #[derive(Clone, Serialize)]
@@ -47,14 +49,33 @@ impl ToolCall {
 pub enum Outcome {
     Answer(String),
     /// The model called tools (`delegate_to_agent`, `look_at_screen`, `remember`,
-    /// `recall`); `content` and `reasoning` are what it said before calling them.
-    Tools { calls: Vec<ToolCall>, content: String, reasoning: String },
+    /// `recall`, Fairy tools, etc.); `content` and `reasoning` are what it said before
+    /// calling them, and `response_items` holds verbatim Responses API output items
+    /// (including encrypted reasoning for `store: false` replay).
+    Tools {
+        calls: Vec<ToolCall>,
+        content: String,
+        reasoning: String,
+        response_items: Vec<Value>,
+    },
     Failed,
 }
 
 /// The assistant message that made `calls`, for continuing the conversation after
 /// running them (thinking models need their reasoning back within the same turn).
 pub fn tool_call_message(calls: &[ToolCall], content: &str, reasoning: &str) -> Value {
+    tool_call_message_with_items(calls, content, reasoning, &[])
+}
+
+/// Same as `tool_call_message`, plus verbatim Responses API output items (`reasoning`
+/// with `encrypted_content`, `message`, `function_call`) for lossless `store: false`
+/// multi-round replay. Stripped automatically before sending to `/chat/completions`.
+pub fn tool_call_message_with_items(
+    calls: &[ToolCall],
+    content: &str,
+    reasoning: &str,
+    response_items: &[Value],
+) -> Value {
     let mut m = json!({
         "role": "assistant",
         "content": content,
@@ -73,7 +94,168 @@ pub fn tool_call_message(calls: &[ToolCall], content: &str, reasoning: &str) -> 
     if !reasoning.is_empty() {
         m["reasoning_content"] = json!(reasoning);
     }
+    if !response_items.is_empty() {
+        m["_response_items"] = Value::Array(response_items.to_vec());
+    }
     m
+}
+
+/// Which configured model a call is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Main chat.
+    Deep,
+    /// Background jobs.
+    Fast,
+    /// Agent work: Codex tasks and short chats.
+    Agent,
+}
+
+/// Whether a background (JSON) call asked for the deep model. When the light and deep
+/// slots name the same model (the default config), it is the light one: on the ChatGPT
+/// plan, background jobs must not run on the plan's deep model.
+fn background_is_deep(cfg: &Config, model: &str) -> bool {
+    model == cfg.deep_model() && model != cfg.model
+}
+
+/// Strip internal Fairy metadata fields (like `_response_items`) before posting to `/chat/completions`.
+fn strip_internal_fields(mut messages: Vec<Value>) -> Vec<Value> {
+    for msg in &mut messages {
+        if let Some(obj) = msg.as_object_mut() {
+            obj.remove("_response_items");
+        }
+    }
+    messages
+}
+
+/// Convert Chat Completions-shaped messages into Responses API `(instructions, input)`.
+pub(crate) fn messages_to_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut instructions: Vec<String> = Vec::new();
+    let mut input: Vec<Value> = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or_default();
+        match role {
+            "system" | "developer" => {
+                if let Some(text) = extract_text_content(&msg["content"]) {
+                    if !text.is_empty() {
+                        instructions.push(text);
+                    }
+                }
+            }
+            "user" => {
+                let parts = match &msg["content"] {
+                    Value::String(s) => vec![json!({"type": "input_text", "text": s})],
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|p| match p["type"].as_str().unwrap_or_default() {
+                            "text" | "input_text" => p["text"].as_str().map(|t| json!({"type": "input_text", "text": t})),
+                            "image_url" => {
+                                let url = p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str())?;
+                                Some(json!({"type": "input_image", "image_url": url}))
+                            }
+                            "input_image" => Some(p.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !parts.is_empty() {
+                    input.push(json!({"type": "message", "role": "user", "content": parts}));
+                }
+            }
+            "assistant" => {
+                if let Some(items) = msg["_response_items"].as_array().filter(|a| !a.is_empty()) {
+                    input.extend(items.iter().cloned());
+                    continue;
+                }
+                if let Some(text) = extract_text_content(&msg["content"]) {
+                    if !text.is_empty() {
+                        input.push(json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }));
+                    }
+                }
+                if let Some(tool_calls) = msg["tool_calls"].as_array() {
+                    for tc in tool_calls {
+                        let call_id = tc["id"].as_str().unwrap_or_default();
+                        let name = tc["function"]["name"].as_str().or_else(|| tc["name"].as_str()).unwrap_or_default();
+                        let args = tc["function"]["arguments"]
+                            .as_str()
+                            .or_else(|| tc["arguments"].as_str())
+                            .unwrap_or("{}");
+                        if !name.is_empty() {
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": args,
+                            }));
+                        }
+                    }
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or_default();
+                let output = extract_text_content(&msg["content"]).unwrap_or_default();
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }));
+            }
+            _ => {}
+        }
+    }
+    (instructions.join("\n\n"), input)
+}
+
+fn extract_text_content(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(arr) => {
+            let joined = arr
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!joined.is_empty()).then_some(joined)
+        }
+        _ => None,
+    }
+}
+
+/// Flatten Chat Completions function tools (`{type:"function", function:{...}}`) into
+/// Responses API tools (`{type:"function", name, description, parameters}`).
+pub(crate) fn tools_to_responses(tools: &Value) -> Value {
+    let Some(arr) = tools.as_array() else { return tools.clone() };
+    Value::Array(
+        arr.iter()
+            .map(|t| {
+                if t["type"] == "function" {
+                    if let Some(f) = t.get("function").and_then(Value::as_object) {
+                        let mut out = serde_json::Map::new();
+                        out.insert("type".into(), json!("function"));
+                        if let Some(v) = f.get("name") {
+                            out.insert("name".into(), v.clone());
+                        }
+                        if let Some(v) = f.get("description") {
+                            out.insert("description".into(), v.clone());
+                        }
+                        if let Some(v) = f.get("parameters") {
+                            out.insert("parameters".into(), v.clone());
+                        }
+                        if let Some(v) = f.get("strict") {
+                            out.insert("strict".into(), v.clone());
+                        }
+                        return Value::Object(out);
+                    }
+                }
+                t.clone()
+            })
+            .collect(),
+    )
 }
 
 /// Tools offered on the quick path: routing to the agent, looking at the screenshot,
@@ -149,10 +331,232 @@ pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
     }
 }
 
-static USAGE_DB: std::sync::OnceLock<Arc<crate::db::Db>> = std::sync::OnceLock::new();
+static USAGE_DB: OnceLock<Arc<crate::db::Db>> = OnceLock::new();
+static CHATGPT: OnceLock<Arc<crate::chatgpt::ChatGpt>> = OnceLock::new();
 
 pub fn init_usage_db(db: Arc<crate::db::Db>) {
     let _ = USAGE_DB.set(db);
+}
+
+pub fn init_chatgpt(chatgpt: Arc<crate::chatgpt::ChatGpt>) {
+    let _ = CHATGPT.set(chatgpt);
+}
+
+/// Stateful accumulator for OpenAI Responses API SSE events (`POST /v1/responses`).
+#[derive(Default)]
+struct ResponsesStreamAcc {
+    content: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    call_by_item_id: HashMap<String, usize>,
+    call_by_output_index: HashMap<usize, usize>,
+    response_items: Vec<Value>,
+    usage: Option<Value>,
+    ttft: Option<u64>,
+    emitted_visible: bool,
+    plan_exhausted: bool,
+    auth_failed: bool,
+    failed_message: Option<String>,
+}
+
+impl ResponsesStreamAcc {
+    fn ensure_call(&mut self, item_id: Option<&str>, output_index: Option<usize>) -> usize {
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            if let Some(&idx) = self.call_by_item_id.get(id) {
+                return idx;
+            }
+        }
+        if let Some(oi) = output_index {
+            if let Some(&idx) = self.call_by_output_index.get(&oi) {
+                if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+                    self.call_by_item_id.insert(id.to_string(), idx);
+                }
+                return idx;
+            }
+        }
+        let idx = self.calls.len();
+        self.calls.push(ToolCall::default());
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.call_by_item_id.insert(id.to_string(), idx);
+        }
+        if let Some(oi) = output_index {
+            self.call_by_output_index.insert(oi, idx);
+        }
+        idx
+    }
+
+    fn feed_event(
+        &mut self,
+        event_name: Option<&str>,
+        v: &Value,
+        elapsed_ms: u64,
+        has_tools: bool,
+        mut emit: impl FnMut(StreamEvent),
+    ) -> Result<(), String> {
+        let kind = v["type"].as_str().or(event_name).unwrap_or_default();
+        match kind {
+            "response.output_item.added" => {
+                let item = &v["item"];
+                if item["type"] == "function_call" {
+                    if !has_tools {
+                        return Err("模型在无工具回合里返回了工具调用".into());
+                    }
+                    let item_id = item["id"].as_str();
+                    let oi = v["output_index"].as_u64().map(|n| n as usize);
+                    let idx = self.ensure_call(item_id, oi);
+                    let call = &mut self.calls[idx];
+                    if let Some(cid) = item["call_id"].as_str().or(item_id).filter(|s| !s.is_empty()) {
+                        call.id = cid.to_string();
+                    }
+                    if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
+                        call.name = name.to_string();
+                    }
+                    if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
+                        if call.args.is_empty() {
+                            call.args.push_str(args);
+                        }
+                    }
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(t) = v["delta"].as_str().filter(|t| !t.is_empty()) {
+                    self.ttft.get_or_insert(elapsed_ms);
+                    self.emitted_visible = true;
+                    self.reasoning.push_str(t);
+                    emit(StreamEvent::Reasoning { text: t.to_string() });
+                }
+            }
+            "response.output_text.delta" => {
+                if let Some(t) = v["delta"].as_str().filter(|t| !t.is_empty()) {
+                    self.ttft.get_or_insert(elapsed_ms);
+                    self.emitted_visible = true;
+                    self.content.push_str(t);
+                    emit(StreamEvent::Delta { text: t.to_string() });
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                if !has_tools {
+                    return Err("模型在无工具回合里返回了工具调用".into());
+                }
+                if let Some(d) = v["delta"].as_str().filter(|s| !s.is_empty()) {
+                    let item_id = v["item_id"].as_str();
+                    let oi = v["output_index"].as_u64().map(|n| n as usize);
+                    let idx = self.ensure_call(item_id, oi);
+                    self.calls[idx].args.push_str(d);
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if !has_tools {
+                    return Err("模型在无工具回合里返回了工具调用".into());
+                }
+                if let Some(args) = v["arguments"].as_str() {
+                    let item_id = v["item_id"].as_str();
+                    let oi = v["output_index"].as_u64().map(|n| n as usize);
+                    let idx = self.ensure_call(item_id, oi);
+                    if self.calls[idx].args.is_empty() || !args.is_empty() {
+                        self.calls[idx].args = args.to_string();
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                let item = &v["item"];
+                let item_type = item["type"].as_str().unwrap_or_default();
+                if matches!(item_type, "reasoning" | "function_call" | "message") {
+                    self.response_items.push(item.clone());
+                }
+                if item_type == "function_call" {
+                    if !has_tools {
+                        return Err("模型在无工具回合里返回了工具调用".into());
+                    }
+                    let item_id = item["id"].as_str();
+                    let oi = v["output_index"].as_u64().map(|n| n as usize);
+                    let idx = self.ensure_call(item_id, oi);
+                    let call = &mut self.calls[idx];
+                    if let Some(cid) = item["call_id"].as_str().or(item_id).filter(|s| !s.is_empty()) {
+                        call.id = cid.to_string();
+                    }
+                    if let Some(name) = item["name"].as_str().filter(|s| !s.is_empty()) {
+                        call.name = name.to_string();
+                    }
+                    if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
+                        call.args = args.to_string();
+                    }
+                } else if item_type == "message" && self.content.is_empty() {
+                    if let Some(parts) = item["content"].as_array() {
+                        for p in parts {
+                            if p["type"] == "output_text" {
+                                if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                                    self.ttft.get_or_insert(elapsed_ms);
+                                    self.emitted_visible = true;
+                                    self.content.push_str(t);
+                                    emit(StreamEvent::Delta { text: t.to_string() });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "response.completed" => {
+                let resp = &v["response"];
+                if !resp["usage"].is_null() {
+                    self.usage = Some(resp["usage"].clone());
+                }
+                if self.content.is_empty() && self.calls.is_empty() {
+                    if let Some(output) = resp["output"].as_array() {
+                        for item in output {
+                            if item["type"] == "message" {
+                                if let Some(parts) = item["content"].as_array() {
+                                    for p in parts {
+                                        if p["type"] == "output_text" {
+                                            if let Some(t) = p["text"].as_str().filter(|s| !s.is_empty()) {
+                                                self.ttft.get_or_insert(elapsed_ms);
+                                                self.emitted_visible = true;
+                                                self.content.push_str(t);
+                                                emit(StreamEvent::Delta { text: t.to_string() });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "response.failed" | "error" => {
+                let err = if !v["response"]["error"].is_null() {
+                    &v["response"]["error"]
+                } else if !v["error"].is_null() {
+                    &v["error"]
+                } else {
+                    v
+                };
+                let code = err["code"].as_str().unwrap_or_default();
+                let msg = err["message"].as_str().unwrap_or("Responses API 请求失败");
+                let combined = if code.is_empty() { msg.to_string() } else { format!("{code}: {msg}") };
+                if code == "subscription_sharing_usage_limit_exceeded"
+                    || combined.contains("subscription_sharing_usage_limit_exceeded")
+                {
+                    self.plan_exhausted = true;
+                }
+                if matches!(
+                    code,
+                    "invalid_api_key" | "authentication_error" | "invalid_token" | "subscription_sharing_invalid_user"
+                        | "subscription_sharing_user_not_eligible" | "chatpass_v2_scope_not_authorized"
+                ) {
+                    self.auth_failed = true;
+                }
+                self.failed_message = Some(combined);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+enum ResponsesAttempt {
+    Ok(Outcome),
+    PreOutputErr { message: String, auth_failed: bool, plan_exhausted: bool },
+    MidStreamFailed,
 }
 
 #[derive(Clone)]
@@ -161,8 +565,10 @@ pub struct Llm {
     http_proxy: reqwest::Client,
     /// Bumped by `cancel()`; a running stream stops when it no longer matches its own value.
     generation: Arc<AtomicU64>,
-    /// Set when the last `stream()` failed due to missing/invalid/expired API key (401/402/403).
-    last_auth_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the last `stream()` failed due to missing/invalid/expired credentials (401/402/403).
+    last_auth_failed: Arc<AtomicBool>,
+    /// Set when the last `stream()` failed because ChatGPT plan usage ran out.
+    last_plan_exhausted: Arc<AtomicBool>,
 }
 
 impl Llm {
@@ -178,8 +584,28 @@ impl Llm {
             http_direct: builder().no_proxy().build().expect("direct http client"),
             http_proxy: builder().build().expect("proxy http client"),
             generation: Arc::new(AtomicU64::new(0)),
-            last_auth_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_auth_failed: Arc::new(AtomicBool::new(false)),
+            last_plan_exhausted: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn chatgpt_target(cfg: &Config, is_deep: bool) -> Option<(Arc<crate::chatgpt::ChatGpt>, String)> {
+        Self::chatgpt_target_for(cfg, if is_deep { Slot::Deep } else { Slot::Fast })
+    }
+
+    /// The plan's model for a slot. Agent work (short chats; Codex tasks run apart)
+    /// uses the Codex task model, or the main model while that is Codex's default.
+    fn chatgpt_target_for(cfg: &Config, slot: Slot) -> Option<(Arc<crate::chatgpt::ChatGpt>, String)> {
+        let cg = CHATGPT.get()?.clone();
+        if !cg.ready() {
+            return None;
+        }
+        let model = match slot {
+            Slot::Deep => cg.active_deep_model(cfg),
+            Slot::Fast => cg.active_fast_model(cfg),
+            Slot::Agent => cg.active_codex_model(cfg).unwrap_or_else(|| cg.active_deep_model(cfg)),
+        };
+        Some((cg, model))
     }
 
     fn record_usage(&self, cfg: &Config, provider: &str, model: &str, usage: &Value, is_bg_fast: bool) {
@@ -191,6 +617,7 @@ impl Llm {
             .unwrap_or(0);
         let cached = usage["prompt_cache_hit_tokens"].as_u64()
             .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
             .or_else(|| usage["cache_read_input_tokens"].as_u64())
             .unwrap_or(0)
             .min(prompt);
@@ -204,7 +631,7 @@ impl Llm {
         let Some(db) = USAGE_DB.get() else { return };
         let slot = if is_bg_fast {
             "fast"
-        } else if model == cfg.deep_model() {
+        } else if model == cfg.deep_model() || provider == "chatgpt-plan" && model == cfg.chatgpt_model() {
             "deep"
         } else {
             "fast"
@@ -223,13 +650,27 @@ impl Llm {
         self.last_auth_failed.swap(false, Ordering::SeqCst)
     }
 
+    pub fn take_plan_exhausted(&self) -> bool {
+        self.last_plan_exhausted.swap(false, Ordering::SeqCst)
+    }
+
     fn http(&self, route: &ProviderAccount) -> &reqwest::Client {
         if route.use_proxy { &self.http_proxy } else { &self.http_direct }
     }
 
     /// Open (or refresh) a pooled TLS connection while the user is still typing.
     pub fn prewarm(&self, cfg: &Config, model: &str) {
+        if CHATGPT.get().is_some_and(|cg| cg.ready()) {
+            let http = crate::chatgpt::http_stream(cfg);
+            tauri::async_runtime::spawn(async move {
+                let _ = http.head(format!("{}/models", crate::chatgpt::API_BASE)).send().await;
+            });
+            return;
+        }
         let route = cfg.route_for_model(model);
+        if route.api_key.trim().is_empty() {
+            return;
+        }
         let http = self.http(&route).clone();
         let url = format!("{}/models", route.base_url.trim_end_matches('/'));
         tauri::async_runtime::spawn(async move {
@@ -240,9 +681,32 @@ impl Llm {
     /// One non-streamed completion answered as a JSON object (background jobs such
     /// as memory cards). None on any failure.
     pub async fn complete_json(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
+        let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
+        if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
+            if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
+                if let Some(v) = self
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep)
+                    .await
+                {
+                    return Some(v);
+                }
+            }
+            if !cfg.agent_fallback_key || route.api_key.trim().is_empty() {
+                return None;
+            }
+            crate::log!("complete_json: ChatGPT plan failed; falling back to API key");
+        }
+        if route.api_key.trim().is_empty() {
+            return None;
+        }
+        if route.wire_api.eq_ignore_ascii_case("responses") {
+            return self
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep)
+                .await;
+        }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
-        let body = Self::json_body(&route.base_url, model, messages);
+        let body = Self::json_body(&route.base_url, model, strip_internal_fields(messages));
         // Rate limits, overload, timeouts and dropped connections are retried with
         // backoff, each attempt with a deadline. The request runs as a task of its own
         // on the runtime, so it is read as soon as its connection has data, however
@@ -282,13 +746,119 @@ impl Llm {
 
     /// A single cancellable JSON request for an interactive recovery attempt.
     pub async fn complete_json_once(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
+        let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
+        if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
+            if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
+                if let Some(v) = self
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep)
+                    .await
+                {
+                    return Some(v);
+                }
+            }
+            if !cfg.agent_fallback_key || route.api_key.trim().is_empty() {
+                return None;
+            }
+        }
+        if route.api_key.trim().is_empty() {
+            return None;
+        }
+        if route.wire_api.eq_ignore_ascii_case("responses") {
+            return self
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep)
+                .await;
+        }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
         let response = self.http(&route).post(url).bearer_auth(&route.api_key)
-            .json(&Self::json_body(&route.base_url, model, messages)).send().await.ok()?;
+            .json(&Self::json_body(&route.base_url, model, strip_internal_fields(messages))).send().await.ok()?;
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
         self.record_usage(cfg, &route.provider, model, &value["usage"], true);
         Self::json_completion(&value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_json_responses(
+        &self,
+        cfg: &Config,
+        http: &reqwest::Client,
+        base_url: &str,
+        token: &str,
+        provider: &str,
+        model: &str,
+        messages: &[Value],
+        is_bg_fast: bool,
+    ) -> Option<Value> {
+        let (mut instructions, input) = messages_to_responses_input(messages);
+        if !instructions.to_lowercase().contains("json") && !Value::Array(input.clone()).to_string().to_lowercase().contains("json") {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str("Reply with a single JSON object.");
+        }
+        let mut body = json!({
+            "model": model,
+            "stream": true,
+            "store": false,
+            "input": input,
+            "text": {"format": {"type": "json_object"}},
+            "reasoning": {"effort": "low"},
+        });
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions);
+        }
+        let url = format!("{}/responses", base_url.trim_end_matches('/'));
+        let resp = http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            crate::log!("complete_json_responses: HTTP {status} {}", text.chars().take(200).collect::<String>());
+            return None;
+        }
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut current_event: Option<String> = None;
+        let mut acc = ResponsesStreamAcc::default();
+        while let Some(chunk) = stream.next().await {
+            let Ok(c) = chunk else { return None };
+            buf.extend_from_slice(&c);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    current_event = None;
+                    continue;
+                }
+                if let Some(ev) = trimmed.strip_prefix("event:") {
+                    current_event = Some(ev.trim().to_string());
+                    continue;
+                }
+                let Some(data) = trimmed.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let _ = acc.feed_event(current_event.as_deref(), &v, 0, false, |_| {});
+            }
+        }
+        if let Some(err) = acc.failed_message {
+            crate::log!("complete_json_responses: failed: {err}");
+            return None;
+        }
+        if let Some(usage) = &acc.usage {
+            self.record_usage(cfg, provider, model, usage, is_bg_fast);
+        }
+        let raw = acc.content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+        serde_json::from_str(raw).ok()
     }
 
     fn json_body(base_url: &str, model: &str, mut messages: Vec<Value>) -> Value {
@@ -331,30 +901,149 @@ impl Llm {
         tools: Option<Value>,
         channel: &Channel<StreamEvent>,
     ) -> Outcome {
+        let slot = if model == cfg.deep_model() { Slot::Deep } else { Slot::Fast };
+        self.stream_inner(cfg, slot, model, cfg.route_for_model(model), effort, messages, tools, channel).await
+    }
+
+    /// `stream` for a slot named outright (model and provider from that slot), where
+    /// two slots may share a model name.
+    pub async fn stream_slot(
+        &self,
+        cfg: &Config,
+        slot: Slot,
+        effort: &str,
+        messages: Vec<Value>,
+        tools: Option<Value>,
+        channel: &Channel<StreamEvent>,
+    ) -> Outcome {
+        let (model, name) = match slot {
+            Slot::Deep => (cfg.deep_model().to_string(), "deep"),
+            Slot::Fast => (cfg.model.clone(), "fast"),
+            Slot::Agent => (cfg.agent_model.clone(), "agent"),
+        };
+        self.stream_inner(cfg, slot, &model, cfg.route_for_slot(name), effort, messages, tools, channel).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_inner(
+        &self,
+        cfg: &Config,
+        slot: Slot,
+        model: &str,
+        route: ProviderAccount,
+        effort: &str,
+        messages: Vec<Value>,
+        tools: Option<Value>,
+        channel: &Channel<StreamEvent>,
+    ) -> Outcome {
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.last_auth_failed.store(false, Ordering::SeqCst);
+        self.last_plan_exhausted.store(false, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let route = cfg.route_for_model(model);
-        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
-        let mut body = json!({
-            "model": model,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-            "messages": messages,
-        });
-        set_effort(&mut body, &route.base_url, effort);
-        let has_tools = tools.is_some();
-        if let Some(tools) = tools {
-            body["tools"] = tools;
-        }
+        let is_deep = slot != Slot::Fast;
         let fail = |message: String| {
             crate::log!("llm error: {message}");
             let _ = channel.send(StreamEvent::Error { message });
             Outcome::Failed
         };
+
+        // Priority 1: ChatGPT plan via SIWC Responses API (`POST /v1/responses`),
+        // with automatic fallback to the slot's API key on quota/auth/pre-output errors.
+        if let Some((cg, cg_model)) = Self::chatgpt_target_for(cfg, slot) {
+            let can_fallback = cfg.agent_fallback_key && !route.api_key.trim().is_empty();
+            let attempt = match cg.access_token(&crate::chatgpt::http(cfg)).await {
+                Ok(token) => {
+                    self.stream_responses_raw(
+                        cfg,
+                        &crate::chatgpt::http_stream(cfg),
+                        crate::chatgpt::API_BASE,
+                        &token,
+                        "chatgpt-plan",
+                        &cg_model,
+                        effort,
+                        &messages,
+                        tools.as_ref(),
+                        my_gen,
+                        started,
+                        channel,
+                        !is_deep,
+                    )
+                    .await
+                }
+                Err(e) => ResponsesAttempt::PreOutputErr {
+                    message: format!("ChatGPT 登录不可用：{e}"),
+                    auth_failed: true,
+                    plan_exhausted: false,
+                },
+            };
+            match attempt {
+                ResponsesAttempt::Ok(outcome) => return outcome,
+                ResponsesAttempt::MidStreamFailed => return Outcome::Failed,
+                ResponsesAttempt::PreOutputErr { message, auth_failed, plan_exhausted } => {
+                    if can_fallback {
+                        crate::log!("llm: ChatGPT plan unavailable ({message}); falling back to API key");
+                    } else {
+                        if auth_failed {
+                            self.last_auth_failed.store(true, Ordering::SeqCst);
+                        }
+                        if plan_exhausted {
+                            self.last_plan_exhausted.store(true, Ordering::SeqCst);
+                        }
+                        return fail(message);
+                    }
+                }
+            }
+        }
+
         if route.api_key.trim().is_empty() {
             self.last_auth_failed.store(true, Ordering::SeqCst);
-            return fail("没有配置 API Key：请在 config.json 里填写 api_key".into());
+            return fail("没有配置 API Key：请先用 ChatGPT 账号登录，或输入 `/key` 配置 API Key".into());
+        }
+
+        if route.wire_api.eq_ignore_ascii_case("responses") {
+            return match self
+                .stream_responses_raw(
+                    cfg,
+                    self.http(&route),
+                    &route.base_url,
+                    &route.api_key,
+                    &route.provider,
+                    model,
+                    effort,
+                    &messages,
+                    tools.as_ref(),
+                    my_gen,
+                    started,
+                    channel,
+                    !is_deep,
+                )
+                .await
+            {
+                ResponsesAttempt::Ok(outcome) => outcome,
+                ResponsesAttempt::MidStreamFailed => Outcome::Failed,
+                ResponsesAttempt::PreOutputErr { message, auth_failed, plan_exhausted } => {
+                    if auth_failed {
+                        self.last_auth_failed.store(true, Ordering::SeqCst);
+                    }
+                    if plan_exhausted {
+                        self.last_plan_exhausted.store(true, Ordering::SeqCst);
+                    }
+                    fail(message)
+                }
+            };
+        }
+
+        let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
+        let mut body = json!({
+            "model": model,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": strip_internal_fields(messages),
+        });
+        set_effort(&mut body, &route.base_url, effort);
+        let has_tools = tools.is_some();
+        if let Some(tools) = tools {
+            body["tools"] = tools;
         }
         let resp = match self.http(&route).post(url).bearer_auth(&route.api_key).json(&body).send().await {
             Ok(r) => r,
@@ -470,7 +1159,7 @@ impl Llm {
                     c.id = format!("call_{i}");
                 }
             }
-            return Outcome::Tools { calls, content, reasoning };
+            return Outcome::Tools { calls, content, reasoning, response_items: Vec::new() };
         }
         let _ = channel.send(StreamEvent::Done {
             content: content.clone(),
@@ -478,6 +1167,168 @@ impl Llm {
             total_ms: started.elapsed().as_millis() as u64,
         });
         Outcome::Answer(content)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_responses_raw(
+        &self,
+        cfg: &Config,
+        http: &reqwest::Client,
+        base_url: &str,
+        token: &str,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        messages: &[Value],
+        tools: Option<&Value>,
+        my_gen: u64,
+        started: std::time::Instant,
+        channel: &Channel<StreamEvent>,
+        is_bg_fast: bool,
+    ) -> ResponsesAttempt {
+        let (instructions, input) = messages_to_responses_input(messages);
+        let mut body = json!({
+            "model": model,
+            "stream": true,
+            "store": false,
+            "input": input,
+        });
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions);
+        }
+        let has_tools = tools.is_some();
+        if let Some(t) = tools {
+            body["tools"] = tools_to_responses(t);
+        }
+        if effort != "none" {
+            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+            if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
+                body["include"] = json!(["reasoning.encrypted_content"]);
+            }
+        }
+        let url = format!("{}/responses", base_url.trim_end_matches('/'));
+        let resp = match http.post(&url).bearer_auth(token).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return ResponsesAttempt::PreOutputErr {
+                    message: format!("请求失败：{}", e.without_url()),
+                    auth_failed: false,
+                    plan_exhausted: false,
+                };
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let plan_exhausted = status.as_u16() == 429 && text.contains("subscription_sharing_usage_limit_exceeded");
+            let auth_failed = matches!(status.as_u16(), 401 | 402 | 403);
+            let message = if plan_exhausted {
+                "ChatGPT 套餐额度已用完，可在 ChatGPT 用量页查看或改用 API Key".into()
+            } else {
+                format!("API 返回 {status}：{}", text.chars().take(400).collect::<String>())
+            };
+            return ResponsesAttempt::PreOutputErr { message, auth_failed, plan_exhausted };
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut current_event: Option<String> = None;
+        let mut acc = ResponsesStreamAcc::default();
+        while let Some(chunk) = stream.next().await {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("流中断：{e}");
+                    if !acc.emitted_visible {
+                        return ResponsesAttempt::PreOutputErr { message: msg, auth_failed: false, plan_exhausted: false };
+                    }
+                    crate::log!("llm responses error: {msg}");
+                    let _ = channel.send(StreamEvent::Error { message: msg });
+                    return ResponsesAttempt::MidStreamFailed;
+                }
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    current_event = None;
+                    continue;
+                }
+                if let Some(ev) = trimmed.strip_prefix("event:") {
+                    current_event = Some(ev.trim().to_string());
+                    continue;
+                }
+                let Some(data) = trimmed.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let elapsed = started.elapsed().as_millis() as u64;
+                if let Err(msg) = acc.feed_event(current_event.as_deref(), &v, elapsed, has_tools, |ev| {
+                    let _ = channel.send(ev);
+                }) {
+                    if !acc.emitted_visible {
+                        return ResponsesAttempt::PreOutputErr { message: msg, auth_failed: false, plan_exhausted: false };
+                    }
+                    crate::log!("llm responses error: {msg}");
+                    let _ = channel.send(StreamEvent::Error { message: msg });
+                    return ResponsesAttempt::MidStreamFailed;
+                }
+            }
+        }
+        if let Some(err) = acc.failed_message {
+            let message = if acc.plan_exhausted {
+                "ChatGPT 套餐额度已用完，可在 ChatGPT 用量页查看或改用 API Key".into()
+            } else {
+                err
+            };
+            if !acc.emitted_visible {
+                return ResponsesAttempt::PreOutputErr {
+                    message,
+                    auth_failed: acc.auth_failed,
+                    plan_exhausted: acc.plan_exhausted,
+                };
+            }
+            if acc.auth_failed {
+                self.last_auth_failed.store(true, Ordering::SeqCst);
+            }
+            if acc.plan_exhausted {
+                self.last_plan_exhausted.store(true, Ordering::SeqCst);
+            }
+            crate::log!("llm responses error: {message}");
+            let _ = channel.send(StreamEvent::Error { message });
+            return ResponsesAttempt::MidStreamFailed;
+        }
+        if let Some(usage) = &acc.usage {
+            self.record_usage(cfg, provider, model, usage, is_bg_fast);
+        }
+        crate::log!("llm responses stream ({provider}/{model}): ttft={:?}ms total={}ms", acc.ttft, started.elapsed().as_millis());
+        acc.calls.retain(|c| !c.name.is_empty());
+        if self.generation.load(Ordering::SeqCst) == my_gen && !acc.calls.is_empty() {
+            for (i, c) in acc.calls.iter_mut().enumerate() {
+                if c.id.is_empty() {
+                    c.id = format!("call_{i}");
+                }
+            }
+            return ResponsesAttempt::Ok(Outcome::Tools {
+                calls: acc.calls,
+                content: acc.content,
+                reasoning: acc.reasoning,
+                response_items: acc.response_items,
+            });
+        }
+        let _ = channel.send(StreamEvent::Done {
+            content: acc.content.clone(),
+            ttft_ms: acc.ttft,
+            total_ms: started.elapsed().as_millis() as u64,
+        });
+        ResponsesAttempt::Ok(Outcome::Answer(acc.content))
     }
 }
 
@@ -630,5 +1481,89 @@ mod json_mode_tests {
         assert!(body["messages"].to_string().to_lowercase().contains("json"));
         let body = Llm::json_body_for_test(vec![json!({"role": "user", "content": "Return a JSON object"})]);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn messages_convert_to_responses_input_with_images_and_encrypted_reasoning() {
+        let encrypted = json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "enc_blob", "summary": []});
+        let fc = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "recall", "arguments": "{\"q\":\"hi\"}"});
+        let assistant_turn = tool_call_message_with_items(
+            &[ToolCall { id: "call_1".into(), name: "recall".into(), args: "{\"q\":\"hi\"}".into(), extra_content: None }],
+            "",
+            "thinking",
+            &[encrypted.clone(), fc.clone()],
+        );
+        let msgs = vec![
+            json!({"role": "system", "content": "You are Fairy."}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "Look at this"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}
+            ]}),
+            assistant_turn.clone(),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "found"}),
+        ];
+        let (instructions, input) = messages_to_responses_input(&msgs);
+        assert_eq!(instructions, "You are Fairy.");
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][1], json!({"type": "input_image", "image_url": "data:image/jpeg;base64,AA=="}));
+        assert_eq!(input[1], encrypted);
+        assert_eq!(input[2], fc);
+        assert_eq!(input[3], json!({"type": "function_call_output", "call_id": "call_1", "output": "found"}));
+
+        let stripped = strip_internal_fields(vec![assistant_turn]);
+        assert!(stripped[0].get("_response_items").is_none());
+    }
+
+    #[test]
+    fn background_calls_stay_light_when_slots_share_a_model() {
+        let mut cfg = Config::default();
+        cfg.model = "deepseek-flash".into();
+        cfg.deep_model = "deepseek-flash".into();
+        assert!(!background_is_deep(&cfg, "deepseek-flash"));
+        cfg.deep_model = "deepseek-v4-pro".into();
+        assert!(background_is_deep(&cfg, "deepseek-v4-pro"));
+        assert!(!background_is_deep(&cfg, "deepseek-flash"));
+    }
+
+    #[test]
+    fn tools_flatten_for_responses_api() {
+        let nested = json!([
+            {"type": "function", "function": {"name": "foo", "description": "bar", "parameters": {"type": "object"}}},
+            {"type": "function", "name": "already_flat", "description": "ok", "parameters": {"type": "object"}}
+        ]);
+        let flat = tools_to_responses(&nested);
+        assert_eq!(flat[0]["name"], "foo");
+        assert!(flat[0].get("function").is_none());
+        assert_eq!(flat[1]["name"], "already_flat");
+    }
+
+    #[test]
+    fn responses_sse_accumulator_parses_reasoning_tools_usage_and_limits() {
+        let mut acc = ResponsesStreamAcc::default();
+        let mut events = Vec::new();
+        let mut push = |v: Value| {
+            acc.feed_event(None, &v, 42, true, |e| events.push(e)).unwrap();
+        };
+        push(json!({"type": "response.reasoning_summary_text.delta", "delta": "step 1"}));
+        push(json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "xyz"}}));
+        push(json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_abc", "name": "start_task", "arguments": ""}}));
+        push(json!({"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_1", "delta": "{\"title\":"}));
+        push(json!({"type": "response.function_call_arguments.delta", "output_index": 1, "item_id": "fc_1", "delta": "\"hi\"}"}));
+        push(json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_abc", "name": "start_task", "arguments": "{\"title\":\"hi\"}"}}));
+        push(json!({"type": "response.completed", "response": {"usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60}, "output_tokens": 20, "total_tokens": 120}}}));
+        assert_eq!(acc.reasoning, "step 1");
+        assert_eq!(acc.calls.len(), 1);
+        assert_eq!(acc.calls[0].id, "call_abc");
+        assert_eq!(acc.calls[0].name, "start_task");
+        assert_eq!(acc.calls[0].args, "{\"title\":\"hi\"}");
+        assert_eq!(acc.response_items.len(), 2);
+        assert_eq!(acc.response_items[0]["encrypted_content"], "xyz");
+        assert_eq!(acc.usage.as_ref().unwrap()["input_tokens_details"]["cached_tokens"], 60);
+
+        let mut acc2 = ResponsesStreamAcc::default();
+        acc2.feed_event(None, &json!({"type": "response.failed", "response": {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "cap reached"}}}), 10, false, |_| {}).unwrap();
+        assert!(acc2.plan_exhausted);
+        assert!(acc2.failed_message.unwrap().contains("subscription_sharing_usage_limit_exceeded"));
     }
 }

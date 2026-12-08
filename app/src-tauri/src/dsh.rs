@@ -194,7 +194,8 @@ impl Dsh {
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut model: Option<String> = None;
         match &auth {
-            CodexAuth::ChatGpt(token) => {
+            CodexAuth::ChatGpt { token, model: m } => {
+                model = m.clone();
                 for c in APP_SERVER_PLAN_PROVIDER {
                     cmd.args(["-c", c]);
                 }
@@ -556,8 +557,9 @@ fn short_path(text: &str, workspace: &Path) -> String {
 
 /// Who pays for a turn run by Codex app-server.
 pub enum CodexAuth {
-    /// The user's ChatGPT plan: a SIWC access token (chatgpt.rs).
-    ChatGpt(String),
+    /// The user's ChatGPT plan: a SIWC access token (chatgpt.rs), and the model chosen
+    /// for Codex tasks (None: Codex's own default).
+    ChatGpt { token: String, model: Option<String> },
     /// Any provider that speaks the Responses API, with an API key (DeepSeek, OpenAI…).
     Provider { base_url: String, api_key: String, model: String, use_proxy: bool },
     /// The machine's own Codex login and home (`~/.codex`): tests.
@@ -751,6 +753,15 @@ fn find_bundled_codex_bin(exe: &Path) -> Option<PathBuf> {
 pub fn find_codex_bin() -> Option<PathBuf> {
     if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| find_bundled_codex_bin(&exe)) {
         return Some(bundled);
+    }
+    // Dev builds: the copy scripts/fetch-runtime.ps1 put in the source tree (an older
+    // global codex on PATH may not speak the current app-server protocol).
+    #[cfg(all(debug_assertions, windows))]
+    {
+        let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("win-x64").join("bin").join("codex.exe");
+        if dev.is_file() {
+            return Some(dev);
+        }
     }
     let names: &[&str] = if cfg!(windows) {
         &["codex.cmd", "codex.exe", "codex"]

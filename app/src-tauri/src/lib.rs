@@ -83,7 +83,7 @@ struct App {
     pub mcp: mcp::McpManager,
     wechat: wechat::Wechat,
     /// Sign in with ChatGPT: Fairy's own authorization to use the user's plan (chatgpt.rs).
-    chatgpt: chatgpt::ChatGpt,
+    chatgpt: Arc<chatgpt::ChatGpt>,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
     companion: Arc<companion::Companion>,
     /// Low-frequency background web scout for ongoing user interests.
@@ -166,6 +166,10 @@ struct PanelState {
 }
 
 impl App {
+    fn is_configured(&self) -> bool {
+        !self.cfg.api_key.trim().is_empty() || self.chatgpt.ready()
+    }
+
     fn panel_state(&self) -> PanelState {
         let g = self.inner.lock().unwrap();
         let conv_id = g.current.as_ref().filter(|c| !c.turns.is_empty() || self.tasks.open_for_conv(&c.id).is_some()).map(|c| c.id.clone());
@@ -183,9 +187,9 @@ impl App {
             pinned: g.pinned,
             dx: g.dx,
             card: card_size(),
-            model: self.cfg.model.clone(),
-            deep_model: self.cfg.deep_model.clone(),
-            has_api_key: !self.cfg.api_key.trim().is_empty(),
+            model: if self.chatgpt.ready() { self.chatgpt.active_fast_model(&self.cfg) } else { self.cfg.model.clone() },
+            deep_model: if self.chatgpt.ready() { self.chatgpt.active_deep_model(&self.cfg) } else { self.cfg.deep_model.clone() },
+            has_api_key: self.is_configured(),
             screen_thumb: g.screen.as_ref().map(|s| s.thumb_url.clone()),
             history: g.history.iter().map(Conversation::summary).collect(),
             view: if g.view == View::Main { "main" } else { "short" },
@@ -486,7 +490,7 @@ fn panel(app: &AppHandle) -> WebviewWindow {
 
 /// Hotkey: capture context first (before our window takes focus), then show the panel.
 fn on_hotkey(app: &AppHandle) {
-    if app.state::<App>().cfg.api_key.trim().is_empty() {
+    if !app.state::<App>().is_configured() {
         onboard::show_welcome(app);
         return;
     }
@@ -506,7 +510,7 @@ fn on_hotkey(app: &AppHandle) {
 
 /// The main-conversation hotkey: open (or close) the panel on the timeline.
 fn on_main_hotkey(app: &AppHandle) {
-    if app.state::<App>().cfg.api_key.trim().is_empty() {
+    if !app.state::<App>().is_configured() {
         onboard::show_welcome(app);
         return;
     }
@@ -1699,7 +1703,7 @@ async fn run_task(
                 None => return Err(format!("ChatGPT 登录：{e}")),
             },
         };
-        let result = run(dsh::CodexAuth::ChatGpt(token), codex_text.clone()).await;
+        let result = run(dsh::CodexAuth::ChatGpt { token, model: st.chatgpt.active_codex_model(cfg) }, codex_text.clone()).await;
         match (result, key_auth()) {
             // The plan's usage ran out: the same thread goes on with the API key.
             (Err(e), Some(auth)) if cfg.agent_fallback_key && dsh::plan_exhausted(&e) => {
@@ -1835,10 +1839,12 @@ async fn ask(
     } else {
         format!("{}\n\n{file_block}", question.trim())
     };
-    let (model, effort) = if deep {
-        (state.cfg.deep_model().to_string(), state.cfg.deep_effort.clone())
+    // Short chats run on the agent's model (Codex's on the ChatGPT plan): smart enough,
+    // and the main model when asked to think deeply.
+    let (slot, model, effort) = if deep {
+        (llm::Slot::Deep, state.cfg.deep_model().to_string(), state.cfg.deep_effort.clone())
     } else {
-        (state.cfg.model.clone(), state.cfg.effort.clone())
+        (llm::Slot::Agent, state.cfg.agent_model.clone(), state.cfg.agent_effort.clone())
     };
     // "/task" always goes to the agent.
     let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
@@ -1913,10 +1919,10 @@ async fn ask(
             }
             msgs.extend(extra.iter().cloned());
             let tools = llm::quick_tools(can_delegate, !attach && screen.is_some(), rounds < MAX_MEMORY_ROUNDS);
-            match state.llm.stream(&state.cfg, &model, &effort, msgs, tools, &on_event).await {
+            match state.llm.stream_slot(&state.cfg, slot, &effort, msgs, tools, &on_event).await {
                 Outcome::Answer(a) => break Quick::Answer(a),
                 Outcome::Failed => break Quick::Failed,
-                Outcome::Tools { calls, content, reasoning } => {
+                Outcome::Tools { calls, content, reasoning, response_items } => {
                     if let Some(d) = calls.iter().find(|c| c.name == "delegate_to_agent") {
                         break Quick::Delegate(d.json()["task"].as_str().unwrap_or_default().trim().to_string());
                     }
@@ -1931,7 +1937,7 @@ async fn ask(
                         said += "\n\n";
                         let _ = on_event.send(StreamEvent::Delta { text: "\n\n".into() });
                     }
-                    extra.push(llm::tool_call_message(&calls, &content, &reasoning));
+                    extra.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                     for c in &calls {
                         let (result, op) = if c.name == "remind" {
                             let r = fairy::run_schedule_tool(&state, "remind", &c.json(), "user");
@@ -2181,7 +2187,7 @@ pub fn run() {
         // One instance only (two would fight over the hotkey): launching again from the
         // Start menu or the desktop just brings Fairy up.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if argv.iter().any(|a| a == "--welcome") || app.state::<App>().cfg.api_key.trim().is_empty() {
+            if argv.iter().any(|a| a == "--welcome") || !app.state::<App>().is_configured() {
                 onboard::show_welcome(app);
             } else {
                 show_main(app);
@@ -2238,9 +2244,11 @@ pub fn run() {
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
             llm::init_usage_db(db.clone());
+            let chatgpt = Arc::new(chatgpt::ChatGpt::load(&data));
+            llm::init_chatgpt(chatgpt.clone());
             let llm = Llm::new(&cfg);
             app.manage(App {
-                chatgpt: chatgpt::ChatGpt::load(&data),
+                chatgpt,
                 schedule,
                 trackers,
                 workflows,
@@ -2383,8 +2391,8 @@ pub fn run() {
             voice::setup(app.handle());
             wake::setup();
             resume_interrupted(app.handle());
-            // First run: nothing works without a key, so that is all we ask for.
-            if std::env::args().any(|a| a == "--welcome") || app.state::<App>().cfg.api_key.trim().is_empty() {
+            // First run: nothing works without a ChatGPT login or API key, so that is all we ask for.
+            if std::env::args().any(|a| a == "--welcome") || !app.state::<App>().is_configured() {
                 onboard::show_welcome(app.handle());
             } else {
                 onboard::greet_if_new(app.handle());
@@ -2488,6 +2496,8 @@ pub fn run() {
             chatgpt::chatgpt_status,
             chatgpt::chatgpt_sign_in,
             chatgpt::chatgpt_sign_out,
+            chatgpt::chatgpt_models,
+            chatgpt::chatgpt_set_models,
             schedule::schedule_delete,
             trackers::tracker_toggle_pause,
             trackers::tracker_delete,

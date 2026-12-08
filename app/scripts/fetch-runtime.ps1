@@ -26,14 +26,28 @@ try {
     $pkgRoot = $Source
     if (-not $pkgRoot) {
         $meta = Invoke-RestMethod "https://registry.npmjs.org/@openai/codex/$Version"
-        $platVer = $meta.optionalDependencies.'@openai/codex-win32-x64'
-        if (-not $platVer) { throw "no @openai/codex-win32-x64 dependency found for @openai/codex@$Version" }
-        $platMeta = Invoke-RestMethod "https://registry.npmjs.org/@openai/codex-win32-x64/$platVer"
+        $platDep = $meta.optionalDependencies.'@openai/codex-win32-x64'
+        if (-not $platDep) { throw "no @openai/codex-win32-x64 dependency found for @openai/codex@$Version" }
+        # The platform package is an npm alias ("npm:@openai/codex@0.174.0-win32-x64"),
+        # a version of @openai/codex itself, not a package of its own.
+        if ($platDep -match '^npm:(@[^@]+/[^@]+)@(.+)$') {
+            $platName = $Matches[1]; $platVer = $Matches[2]
+        } else {
+            $platName = "@openai/codex-win32-x64"; $platVer = $platDep
+        }
+        $platMeta = Invoke-RestMethod "https://registry.npmjs.org/$platName/$platVer"
         $tarUrl = $platMeta.dist.tarball
-        if (-not $tarUrl) { throw "no tarball URL for @openai/codex-win32-x64@$platVer" }
+        if (-not $tarUrl) { throw "no tarball URL for $platName@$platVer" }
         $tgz = Join-Path $tmp "codex-win32-x64.tgz"
         Write-Output "downloading $tarUrl"
         Invoke-WebRequest $tarUrl -OutFile $tgz
+        # npm's integrity is "sha512-<base64>": check the download against it.
+        if ($platMeta.dist.integrity -match '^sha512-(.+)$') {
+            $sha = [System.Security.Cryptography.SHA512]::Create()
+            $fs = [IO.File]::OpenRead($tgz)
+            try { $got = [Convert]::ToBase64String($sha.ComputeHash($fs)) } finally { $fs.Dispose() }
+            if ($got -ne $Matches[1]) { throw "sha512 mismatch for $tarUrl" }
+        }
         $extract = Join-Path $tmp "x"
         New-Item -ItemType Directory -Force -Path $extract | Out-Null
         tar -xzf $tgz -C $extract

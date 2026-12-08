@@ -31,7 +31,7 @@ pub const FALLBACK_HOTKEYS: &[&str] = &["Alt+Space", "Ctrl+Alt+Space", "Ctrl+Shi
 static ACTIVE_HOTKEYS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
 // Serialize config updates so a key probe finishing later cannot overwrite another slot.
-static CONFIG_UPDATE: Mutex<()> = Mutex::new(());
+pub(crate) static CONFIG_UPDATE: Mutex<()> = Mutex::new(());
 
 pub fn set_active_hotkeys(hotkey: &str, main_hotkey: &str) {
     *ACTIVE_HOTKEYS.lock().unwrap() = (hotkey.to_string(), main_hotkey.to_string());
@@ -209,10 +209,14 @@ pub fn welcome_env() -> WelcomeEnv {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WelcomeConfigInput {
-    pub deep: WelcomeSlotConfig,
+    pub deep: Option<WelcomeSlotConfig>,
     pub agent: Option<WelcomeSlotConfig>,
     pub fast: Option<WelcomeSlotConfig>,
     pub search_key: Option<String>,
+    pub chatgpt_model: Option<String>,
+    pub chatgpt_fast_model: Option<String>,
+    /// Codex tasks and short chats on the plan; empty: Codex's own default.
+    pub chatgpt_codex_model: Option<String>,
 }
 
 enum Probe {
@@ -492,7 +496,7 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
         let _update = CONFIG_UPDATE.lock().unwrap();
         let mut cfg = Config::load(&dir);
         let welcome = primary && cfg.api_key.trim().is_empty();
-        let account = ProviderAccount { api_key: key, base_url: base, provider: provider.into(), use_proxy };
+        let account = ProviderAccount { api_key: key, base_url: base, provider: provider.into(), use_proxy, wire_api: String::new() };
         store_api_key(&mut cfg, slot, account, matched_spec, &ids);
         if let Err(e) = cfg.save(&dir) {
             return fail(&format!("保存设置失败：{e}"));
@@ -704,14 +708,30 @@ pub async fn probe_welcome_key(key: String, slot: String) -> WelcomeKeyProbe {
 #[tauri::command]
 pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> Result<(), String> {
     let clean_key = |s: &str| s.trim().trim_start_matches("Bearer ").trim().to_string();
-    let deep_key = clean_key(&input.deep.api_key);
-    if deep_key.is_empty() {
-        return Err("Main chat API key is required".into());
+    let chatgpt_ready = app.state::<crate::App>().chatgpt.ready();
+    let deep_slot = input.deep.as_ref().filter(|s| !clean_key(&s.api_key).is_empty());
+    if deep_slot.is_none() && !chatgpt_ready {
+        return Err("Sign in with ChatGPT or provide a Main chat API key".into());
     }
 
     let dir = config_dir(&app);
     let _update = CONFIG_UPDATE.lock().unwrap();
     let mut cfg = Config::load(&dir);
+
+    if let Some(m) = input.chatgpt_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.chatgpt_model = m.to_string();
+    }
+    if let Some(m) = input.chatgpt_fast_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.chatgpt_fast_model = m.to_string();
+    }
+    app.state::<crate::App>().chatgpt.set_model_overrides(
+        input.chatgpt_model.clone(),
+        input.chatgpt_fast_model.clone(),
+    );
+    if let Some(m) = input.chatgpt_codex_model.as_deref().map(str::trim) {
+        cfg.chatgpt_codex_model = m.to_string();
+        app.state::<crate::App>().chatgpt.set_codex_override(m);
+    }
 
     let mut register_slot = |slot_cfg: &WelcomeSlotConfig| -> ProviderAccount {
         let key = clean_key(&slot_cfg.api_key);
@@ -730,28 +750,37 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
             base_url,
             provider: provider.clone(),
             use_proxy: slot_cfg.use_proxy,
+            wire_api: String::new(),
         };
         cfg.providers.insert(provider, account.clone());
         account
     };
 
-    let deep_acc = register_slot(&input.deep);
-    cfg.api_key = deep_acc.api_key.clone();
-    cfg.base_url = deep_acc.base_url.clone();
-    cfg.provider = deep_acc.provider.clone();
-    cfg.use_proxy = deep_acc.use_proxy;
+    let mut deepseek_key_from_slots: Option<String> = None;
 
-    cfg.deep_provider = deep_acc.provider.clone();
-    if !input.deep.model.trim().is_empty() {
-        cfg.deep_model = input.deep.model.trim().to_string();
+    if let Some(deep) = deep_slot {
+        let deep_acc = register_slot(deep);
+        cfg.api_key = deep_acc.api_key.clone();
+        cfg.base_url = deep_acc.base_url.clone();
+        cfg.provider = deep_acc.provider.clone();
+        cfg.use_proxy = deep_acc.use_proxy;
+        cfg.deep_provider = deep_acc.provider.clone();
+        if !deep.model.trim().is_empty() {
+            cfg.deep_model = deep.model.trim().to_string();
+        }
+        if !deep.effort.trim().is_empty() {
+            cfg.main_effort = deep.effort.trim().to_string();
+            cfg.deep_effort = deep.effort.trim().to_string();
+        }
+        if deep_acc.provider == "deepseek-official" {
+            deepseek_key_from_slots = Some(deep_acc.api_key);
+        }
+    } else if let Some(deep) = input.deep.as_ref() {
+        if !deep.effort.trim().is_empty() {
+            cfg.main_effort = deep.effort.trim().to_string();
+            cfg.deep_effort = deep.effort.trim().to_string();
+        }
     }
-    if !input.deep.effort.trim().is_empty() {
-        cfg.main_effort = input.deep.effort.trim().to_string();
-        cfg.deep_effort = input.deep.effort.trim().to_string();
-    }
-
-    let mut deepseek_key_from_slots: Option<String> =
-        (deep_acc.provider == "deepseek-official").then(|| deep_acc.api_key.clone());
 
     if let Some(agent) = input.agent.as_ref().filter(|s| !clean_key(&s.api_key).is_empty()) {
         let acc = register_slot(agent);
@@ -765,7 +794,7 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
         if deepseek_key_from_slots.is_none() && acc.provider == "deepseek-official" {
             deepseek_key_from_slots = Some(acc.api_key);
         }
-    } else {
+    } else if deep_slot.is_some() {
         cfg.agent_provider = cfg.deep_provider.clone();
         cfg.agent_model = cfg.deep_model.clone();
     }
@@ -782,7 +811,15 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
         if deepseek_key_from_slots.is_none() && acc.provider == "deepseek-official" {
             deepseek_key_from_slots = Some(acc.api_key);
         }
-    } else {
+    } else if let Some(fast) = input.fast.as_ref() {
+        if !fast.effort.trim().is_empty() {
+            cfg.effort = fast.effort.trim().to_string();
+        }
+        if deep_slot.is_some() {
+            cfg.fast_provider = cfg.deep_provider.clone();
+            cfg.model = cfg.deep_model.clone();
+        }
+    } else if deep_slot.is_some() {
         cfg.fast_provider = cfg.deep_provider.clone();
         cfg.model = cfg.deep_model.clone();
     }
@@ -862,6 +899,7 @@ pub fn tools() -> Vec<Value> {
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
                 "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
                 "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
+                "chatgpt_codex_model": {"type": "string", "description": "用 ChatGPT 套餐时 Codex 后台任务用的模型（空字符串 = Codex 默认）"},
                 "agent_fallback_key": {"type": "boolean", "description": "ChatGPT 套餐额度用完时，后台任务是否自动改用 API Key 接着做（默认开）"},
                 "codex_proxy": {"type": "string", "description": "Codex CLI 使用的代理地址（如 http://127.0.0.1:7897）；空字符串表示自动读取系统代理"},
                 "fast_provider": {"type": "string", "description": "轻量槽位的供应商 ID，须在 configured_providers 中；空字符串使用主默认供应商"},
@@ -924,6 +962,9 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "model": c.model,
                 "deep_model": c.deep_model,
                 "agent_model": c.agent_model,
+                "chatgpt_model": app.state::<App>().chatgpt.active_deep_model(&c),
+                "chatgpt_fast_model": app.state::<App>().chatgpt.active_fast_model(&c),
+                "chatgpt_codex_model": app.state::<App>().chatgpt.active_codex_model(&c).unwrap_or_else(|| "（Codex 默认）".into()),
                 "agent_fallback_key": c.agent_fallback_key,
                 "chatgpt": chatgpt,
                 "codex_proxy": c.codex_proxy,
@@ -1019,18 +1060,31 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         c.companion_dwell_capture = v;
         changed.push(if v { "打开停留截图摘要".into() } else { "关闭停留截图摘要".into() });
     }
-    for (k, label) in [("model", "轻量模型"), ("deep_model", "主力/深度模型"), ("agent_model", "助手模型")] {
+    for (k, label) in [
+        ("model", "轻量模型"),
+        ("deep_model", "主力/深度模型"),
+        ("agent_model", "助手模型"),
+        ("chatgpt_model", "ChatGPT 主对话模型"),
+        ("chatgpt_fast_model", "ChatGPT 轻量/后台模型"),
+    ] {
         if let Some(v) = s(k).filter(|v| !v.is_empty()) {
             let slot = match k {
                 "model" => &mut c.model,
                 "deep_model" => &mut c.deep_model,
-                _ => &mut c.agent_model,
+                "agent_model" => &mut c.agent_model,
+                "chatgpt_model" => &mut c.chatgpt_model,
+                _ => &mut c.chatgpt_fast_model,
             };
             if *slot != v {
                 changed.push(format!("{label}改为 {v}"));
                 *slot = v;
             }
         }
+    }
+    // Codex tasks on the plan: a model, or empty for Codex's own default.
+    if let Some(v) = s("chatgpt_codex_model").filter(|v| *v != c.chatgpt_codex_model) {
+        changed.push(if v.is_empty() { "Codex 任务改用 Codex 默认模型".into() } else { format!("Codex 任务模型改为 {v}") });
+        c.chatgpt_codex_model = v;
     }
     for (key, label, current) in [
         ("fast_provider", "轻量槽位", &mut c.fast_provider),
@@ -1168,6 +1222,7 @@ mod tests {
             base_url: spec.base_url.into(),
             provider: spec.id.into(),
             use_proxy,
+            wire_api: String::new(),
         }
     }
 

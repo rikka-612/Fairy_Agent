@@ -1841,7 +1841,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
         let replaying_approval = confirmed_call.is_some();
         let outcome = match confirmed_call {
             Some(call) => Outcome::Tools {
-                calls: vec![call], content: String::new(), reasoning: String::new(),
+                calls: vec![call], content: String::new(), reasoning: String::new(), response_items: Vec::new(),
             },
             None => st.fairy.llm.stream(&st.cfg, st.cfg.deep_model(), &st.cfg.main_effort, msgs, tools, &channel).await,
         };
@@ -1881,7 +1881,14 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
             }
             Outcome::Failed => {
                 if input.is_user() {
-                    if st.fairy.llm.take_auth_failed() {
+                    if st.fairy.llm.take_plan_exhausted() {
+                        form = Some("chatgpt".into());
+                        break "ChatGPT 套餐额度已用完，且当前没有配置备用 API Key。你可以点下方卡片查看用量，或输入 `/key deep` 绑定一个备用 API Key。".into();
+                    } else if st.fairy.llm.take_auth_failed() {
+                        if st.chatgpt.ready() {
+                            form = Some("chatgpt".into());
+                            break "ChatGPT 账号登录可能已失效或权限不足。请在下方重新登录，或输入 `/key deep` 改用 API Key。".into();
+                        }
                         form = Some(if !st.cfg.deep_provider.trim().is_empty() {
                             "apikey:deep".into()
                         } else {
@@ -1889,12 +1896,12 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         });
                         break "当前模型的 API Key 可能已失效、被删除或余额不足（鉴权失败）。你可以直接在下方粘贴新 Key，或随时输入 `/key` 更换。".into();
                     } else if said.is_empty() {
-                        break "刚才请求模型失败了，请检查网络或代理后重试；如果是 Key 失效，可以直接输入 `/key` 更换。".into();
+                        break "刚才请求模型失败了，请检查网络或代理后重试；如果是 Key 或账号问题，可以输入 `/key` 更换。".into();
                     }
                 }
                 break String::new();
             }
-            Outcome::Tools { mut calls, mut content, mut reasoning } => {
+            Outcome::Tools { mut calls, mut content, mut reasoning, mut response_items } => {
                 let mut unsafe_adds = std::collections::HashSet::new();
                 for call in calls.iter_mut().filter(|call| call.name == "mcp_add") {
                     let mut args = call.json();
@@ -1903,6 +1910,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         call.args = args.to_string();
                         content.clear();
                         reasoning.clear();
+                        response_items.clear();
                     }
                 }
                 if !content.trim().is_empty() {
@@ -1917,7 +1925,7 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
                         continue;
                     }
                 }
-                extra.push(llm::tool_call_message(&calls, &content, &reasoning));
+                extra.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 // Pages opened by read_document this round, shown to the model after the results.
                 let mut pages_seen: Vec<String> = Vec::new();
                 for c in &calls {
@@ -2810,7 +2818,7 @@ mod tests {
     fn scout_rejects_tool_calls_and_keeps_only_a_draft_body() {
         let tool = llm::ToolCall { name: "schedule_list".into(), args: "{}".into(), ..Default::default() };
         assert_eq!(scout_draft(Outcome::Tools {
-            calls: vec![tool], content: "A notice".into(), reasoning: String::new(),
+            calls: vec![tool], content: "A notice".into(), reasoning: String::new(), response_items: Vec::new(),
         }), Err(ScoutOutcome::Failed));
         assert_eq!(scout_draft(Outcome::Failed), Err(ScoutOutcome::Failed));
         assert_eq!(scout_draft(Outcome::Answer(" [静默] ".into())), Err(ScoutOutcome::Silent));

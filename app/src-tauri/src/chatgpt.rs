@@ -36,6 +36,26 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Refresh this long before the access token expires.
 const REFRESH_MARGIN_SECS: u64 = 300;
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
+pub const API_BASE: &str = "https://api.openai.com/v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatGptModel {
+    pub slug: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatGptModelsResult {
+    pub models: Vec<ChatGptModel>,
+    pub default_deep: String,
+    pub default_fast: String,
+    pub current_deep: String,
+    pub current_fast: String,
+    /// Codex tasks: the chosen model, empty for Codex's own default.
+    pub current_codex: String,
+}
 
 /// What is kept on disk.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -88,13 +108,86 @@ pub struct ChatGpt {
     /// Held while refreshing (refresh tokens rotate: two refreshes must not race).
     refreshing: tokio::sync::Mutex<()>,
     signing_in: std::sync::atomic::AtomicBool,
+    /// Live model overrides set from the UI (deep, fast) so changes apply immediately.
+    model_overrides: std::sync::Mutex<(Option<String>, Option<String>)>,
+    /// The same for Codex tasks; `Some("")` means Codex's own default.
+    codex_override: std::sync::Mutex<Option<String>>,
 }
 
 impl ChatGpt {
     pub fn load(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("chatgpt.json");
         let stored: Stored = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { path, state: std::sync::Mutex::new(stored), refreshing: tokio::sync::Mutex::new(()), signing_in: Default::default() }
+        Self {
+            path,
+            state: std::sync::Mutex::new(stored),
+            refreshing: tokio::sync::Mutex::new(()),
+            signing_in: Default::default(),
+            model_overrides: std::sync::Mutex::new((None, None)),
+            codex_override: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn active_deep_model(&self, cfg: &crate::config::Config) -> String {
+        self.model_overrides
+            .lock()
+            .unwrap()
+            .0
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.chatgpt_model().to_string())
+    }
+
+    pub fn active_fast_model(&self, cfg: &crate::config::Config) -> String {
+        self.model_overrides
+            .lock()
+            .unwrap()
+            .1
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.chatgpt_fast_model().to_string())
+    }
+
+    /// The model Codex tasks run on with the plan; None: Codex's own default.
+    pub fn active_codex_model(&self, cfg: &crate::config::Config) -> Option<String> {
+        let chosen = self.codex_override.lock().unwrap().clone().unwrap_or_else(|| cfg.chatgpt_codex_model.clone());
+        Some(chosen.trim().to_string()).filter(|m| !m.is_empty())
+    }
+
+    pub fn set_codex_override(&self, model: &str) {
+        *self.codex_override.lock().unwrap() = Some(model.trim().to_string());
+    }
+
+    pub fn set_model_overrides(&self, deep: Option<String>, fast: Option<String>) {
+        let mut g = self.model_overrides.lock().unwrap();
+        if let Some(d) = deep.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            g.0 = Some(d);
+        }
+        if let Some(f) = fast.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            g.1 = Some(f);
+        }
+    }
+
+    /// Fetch available models for the signed-in ChatGPT plan via `GET /v1/models`.
+    pub async fn list_models(&self, cfg: &crate::config::Config) -> Result<Vec<ChatGptModel>, String> {
+        let client = http(cfg);
+        let token = self.access_token(&client).await?;
+        let resp = client
+            .get(format!("{API_BASE}/models"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| format!("拉取 ChatGPT 模型列表失败：{}", e.without_url()))?;
+        let code = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        if !code.is_success() {
+            let msg = body["error"]["message"]
+                .as_str()
+                .or_else(|| body["error"].as_str())
+                .unwrap_or_default();
+            return Err(format!("拉取 ChatGPT 模型列表失败：HTTP {code} {msg}").trim().to_string());
+        }
+        Ok(parse_models_response(&body))
     }
 
     fn save(&self, s: &Stored) {
@@ -363,6 +456,88 @@ pub fn http(cfg: &crate::config::Config) -> reqwest::Client {
     b.build().unwrap_or_default()
 }
 
+/// Long-lived streaming HTTP client for `POST https://api.openai.com/v1/responses`.
+pub fn http_stream(cfg: &crate::config::Config) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .no_proxy();
+    if let Some(p) = crate::dsh::resolve_codex_proxy(cfg).and_then(|p| reqwest::Proxy::all(p).ok()) {
+        b = b.proxy(p);
+    }
+    b.build().unwrap_or_default()
+}
+
+/// Parse `GET https://api.openai.com/v1/models` from SIWC (`.models[]` with `visibility == "list"`)
+/// or standard OpenAI (`.data[].id`) into a deduplicated model list.
+pub fn parse_models_response(body: &Value) -> Vec<ChatGptModel> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(models) = body["models"].as_array() {
+        for m in models {
+            if let Some(vis) = m["visibility"].as_str() {
+                if vis != "list" {
+                    continue;
+                }
+            }
+            let Some(slug) = m["slug"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            if !seen.insert(slug.to_string()) {
+                continue;
+            }
+            let display_name = m["display_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug)
+                .to_string();
+            out.push(ChatGptModel { slug: slug.to_string(), display_name });
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(data) = body["data"].as_array() {
+        for m in data {
+            let Some(id) = m["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            let lower = id.to_ascii_lowercase();
+            if ["embedding", "whisper", "tts", "dall-e", "moderation", "audio", "realtime", "sora", "transcribe", "image"]
+                .iter()
+                .any(|skip| lower.contains(skip))
+            {
+                continue;
+            }
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            out.push(ChatGptModel { slug: id.to_string(), display_name: id.to_string() });
+        }
+    }
+    out
+}
+
+/// Pick sensible default (deep, fast) models from the live SIWC catalog.
+pub fn pick_default_models(models: &[ChatGptModel]) -> (String, String) {
+    let is_fast = |slug: &str| {
+        let s = slug.to_ascii_lowercase();
+        s.contains("mini") || s.contains("nano") || s.contains("luna")
+    };
+    let fast = models
+        .iter()
+        .find(|m| is_fast(&m.slug))
+        .or_else(|| models.last())
+        .map(|m| m.slug.clone())
+        .unwrap_or_else(|| "gpt-5.4-mini".into());
+    let deep = models
+        .iter()
+        .find(|m| !is_fast(&m.slug) && !m.slug.to_ascii_lowercase().ends_with("-codex"))
+        .or_else(|| models.iter().find(|m| !is_fast(&m.slug)))
+        .or_else(|| models.first())
+        .map(|m| m.slug.clone())
+        .unwrap_or_else(|| "gpt-5.4".into());
+    (deep, fast)
+}
+
 fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(url).spawn();
@@ -426,6 +601,12 @@ pub async fn sign_in(app: &AppHandle) -> Result<Status, String> {
     let result = sign_in_inner(app).await;
     g.signing_in.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = app.emit("chatgpt:changed", ());
+    if result.as_ref().is_ok_and(|s| s.plan_usage) {
+        // Right away, not only when a card asks: the main chat may use the plan next.
+        if let Err(e) = models_checked(app).await {
+            crate::log!("chatgpt: checking the model catalog failed: {e}");
+        }
+    }
     match &result {
         Ok(s) => crate::log!("chatgpt: signed in (plan usage {})", s.plan_usage),
         Err(e) => crate::log!("chatgpt: sign-in failed: {e}"),
@@ -530,11 +711,84 @@ pub async fn chatgpt_sign_out(app: AppHandle) -> Status {
     st.chatgpt.status()
 }
 
+/// The account's catalog, with the configured plan models kept usable: a configured
+/// model the account does not list (the built-in default, a model since withdrawn) is
+/// replaced by the catalog's pick, and saved.
+async fn models_checked(app: &AppHandle) -> Result<ChatGptModelsResult, String> {
+    let st = app.state::<crate::App>();
+    let models = st.chatgpt.list_models(&st.cfg).await?;
+    let (default_deep, default_fast) = pick_default_models(&models);
+    let mut current_deep = st.chatgpt.active_deep_model(&st.cfg);
+    let mut current_fast = st.chatgpt.active_fast_model(&st.cfg);
+    let listed = |slug: &str| models.iter().any(|m| m.slug == slug);
+    if !models.is_empty() && (!listed(&current_deep) || !listed(&current_fast)) {
+        let deep = (!listed(&current_deep)).then(|| default_deep.clone());
+        let fast = (!listed(&current_fast)).then(|| default_fast.clone());
+        crate::log!("chatgpt: configured models not in the catalog; using {deep:?} / {fast:?}");
+        save_models(app, deep.clone(), fast.clone())?;
+        current_deep = deep.unwrap_or(current_deep);
+        current_fast = fast.unwrap_or(current_fast);
+    }
+    let mut current_codex = st.chatgpt.active_codex_model(&st.cfg).unwrap_or_default();
+    if !current_codex.is_empty() && !models.is_empty() && !listed(&current_codex) {
+        crate::log!("chatgpt: Codex model {current_codex:?} not in the catalog; back to Codex's default");
+        save_codex_model(app, "")?;
+        current_codex.clear();
+    }
+    Ok(ChatGptModelsResult { models, default_deep, default_fast, current_deep, current_fast, current_codex })
+}
+
+fn save_codex_model(app: &AppHandle, model: &str) -> Result<(), String> {
+    let st = app.state::<crate::App>();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    {
+        let _one = crate::onboard::CONFIG_UPDATE.lock().unwrap();
+        let mut cfg = crate::config::Config::load(&dir);
+        cfg.chatgpt_codex_model = model.trim().to_string();
+        cfg.save(&dir).map_err(|e| e.to_string())?;
+    }
+    st.chatgpt.set_codex_override(model);
+    let _ = app.emit("chatgpt:changed", ());
+    Ok(())
+}
+
+fn save_models(app: &AppHandle, deep_model: Option<String>, fast_model: Option<String>) -> Result<(), String> {
+    let st = app.state::<crate::App>();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    {
+        let _one = crate::onboard::CONFIG_UPDATE.lock().unwrap();
+        let mut cfg = crate::config::Config::load(&dir);
+        if let Some(d) = deep_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.chatgpt_model = d.to_string();
+        }
+        if let Some(f) = fast_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.chatgpt_fast_model = f.to_string();
+        }
+        cfg.save(&dir).map_err(|e| e.to_string())?;
+    }
+    st.chatgpt.set_model_overrides(deep_model, fast_model);
+    let _ = app.emit("chatgpt:changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn chatgpt_models(app: AppHandle) -> Result<ChatGptModelsResult, String> {
+    models_checked(&app).await
+}
+
+#[tauri::command]
+pub fn chatgpt_set_models(app: AppHandle, deep_model: Option<String>, fast_model: Option<String>, codex_model: Option<String>) -> Result<(), String> {
+    if let Some(m) = codex_model {
+        save_codex_model(&app, &m)?;
+    }
+    save_models(&app, deep_model, fast_model)
+}
+
 pub fn tools() -> Vec<Value> {
     vec![
         json!({"type": "function", "function": {
             "name": "chatgpt_setup",
-            "description": "让用户用 ChatGPT 账号（Plus / Pro）登录 Fairy，之后用 Codex 做的后台任务（backend=codex）会走官方 Codex app-server、用他的 ChatGPT 套餐额度，不再依赖本机 Codex CLI 的登录。调用后会在你这条回复下面显示一张「Continue with ChatGPT」卡片，用户点了才会打开浏览器授权；别说成已经连好。",
+            "description": "让用户用 ChatGPT 账号（Plus / Pro）登录 Fairy，之后主对话、快捷/轻量后台任务（Responses API）以及官方 Codex 后台任务都会优先用他的 ChatGPT 套餐额度，额度用完时自动回退到已配置的 API Key。调用后会在你这条回复下面显示一张「Continue with ChatGPT」卡片，用户点了才会打开浏览器授权；别说成已经连好。",
             "parameters": {"type": "object", "properties": {}}
         }}),
         json!({"type": "function", "function": {
@@ -619,5 +873,35 @@ mod tests {
         let u = uuid_v4();
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
+    }
+
+    #[test]
+    fn parses_siwc_models_and_picks_defaults() {
+        let siwc = json!({
+            "models": [
+                {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide"},
+                {"slug": "gpt-5.4-codex", "display_name": "GPT-5.4 Codex", "visibility": "list"},
+                {"slug": "gpt-5.4", "display_name": "GPT-5.4", "visibility": "list"},
+                {"slug": "gpt-5.4-mini", "display_name": "GPT-5.4 Mini", "visibility": "list"},
+                {"slug": "gpt-5.4", "display_name": "Dup", "visibility": "list"}
+            ]
+        });
+        let models = parse_models_response(&siwc);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].slug, "gpt-5.4-codex");
+        assert_eq!(models[1].slug, "gpt-5.4");
+        assert_eq!(models[2].slug, "gpt-5.4-mini");
+        assert_eq!(pick_default_models(&models), ("gpt-5.4".into(), "gpt-5.4-mini".into()));
+
+        let fallback = json!({
+            "data": [
+                {"id": "text-embedding-3-large"},
+                {"id": "gpt-6.2-astra"},
+                {"id": "gpt-6-luna"}
+            ]
+        });
+        let models2 = parse_models_response(&fallback);
+        assert_eq!(models2.len(), 2);
+        assert_eq!(pick_default_models(&models2), ("gpt-6.2-astra".into(), "gpt-6-luna".into()));
     }
 }
