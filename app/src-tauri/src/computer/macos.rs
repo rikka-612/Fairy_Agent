@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(el: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, seconds: f32) -> AXError;
     fn AXValueGetValue(value: AXValueRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+    fn AXValueCreate(the_type: i32, value_ptr: *const c_void) -> AXValueRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -147,12 +148,18 @@ impl AxEl {
         el
     }
 
-    /// The label shown to the model: title, else description, else help text.
+    /// The label shown to the model: title, else description, else the separate label
+    /// the control points to (how native forms name a text field, e.g. "存储为："),
+    /// else placeholder, else help text.
     fn label(&self) -> String {
+        let nonempty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
         clip(
-            self.string("AXTitle")
-                .or_else(|| self.string("AXDescription"))
-                .or_else(|| self.string("AXHelp"))
+            nonempty(self.string("AXTitle"))
+                .or_else(|| nonempty(self.string("AXDescription")))
+                .or_else(|| self.element("AXTitleUIElement")
+                    .and_then(|label| nonempty(label.string("AXValue")).or_else(|| nonempty(label.string("AXTitle")))))
+                .or_else(|| nonempty(self.string("AXPlaceholderValue")))
+                .or_else(|| nonempty(self.string("AXHelp")))
                 .unwrap_or_default(),
             60,
         )
@@ -273,8 +280,58 @@ pub(crate) fn check_permission() -> Result<(), String> {
     Err("未授予 macOS「辅助功能」权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中开启本应用后再试。".into())
 }
 
+/// The app that has keyboard focus right now. Accessibility answers from the window
+/// server directly; NSWorkspace's answer arrives by notification and can lag behind a
+/// switch that just happened (or never update off the main run loop).
 fn front_pid() -> i32 {
+    let system = AxEl(unsafe { AXUIElementCreateSystemWide() });
+    if !system.0.is_null() {
+        unsafe { AXUIElementSetMessagingTimeout(system.0, 0.2) };
+        if let Some(app) = system.element("AXFocusedApplication") {
+            let mut pid = 0;
+            if unsafe { AXUIElementGetPid(app.0, &mut pid) } == AX_SUCCESS && pid > 0 {
+                return pid;
+            }
+        }
+    }
     NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier()).unwrap_or(0)
+}
+
+/// Role, value and owner of the element with keyboard focus (diagnostics).
+#[cfg(test)]
+pub(crate) fn focused_description() -> Option<String> {
+    let system = AxEl(unsafe { AXUIElementCreateSystemWide() });
+    let focus = system.element("AXFocusedUIElement")?;
+    let mut pid = 0;
+    unsafe { AXUIElementGetPid(focus.0, &mut pid) };
+    Some(format!("pid={pid} role={:?} value={:?}", focus.string("AXRole"), focus.string("AXValue")))
+}
+
+/// Select all text in the focused field of `target`'s app, without a keyboard
+/// shortcut (apps without an Edit menu ignore ⌘A). Returns whether it worked.
+pub(crate) fn select_all_focused(target: WindowTarget) -> bool {
+    let system = AxEl(unsafe { AXUIElementCreateSystemWide() });
+    if system.0.is_null() {
+        return false;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(system.0, 0.3) };
+    let Some(field) = system.element("AXFocusedUIElement") else { return false };
+    let mut pid = 0;
+    if unsafe { AXUIElementGetPid(field.0, &mut pid) } != AX_SUCCESS || i64::from(pid) != target.pid {
+        return false;
+    }
+    let Some(text) = field.string("AXValue") else { return false };
+    #[repr(C)]
+    struct Range { location: isize, length: isize }
+    let range = Range { location: 0, length: text.encode_utf16().count() as isize };
+    // kAXValueCFRangeType
+    let value = unsafe { AXValueCreate(4, &range as *const Range as *const c_void) };
+    if value.is_null() {
+        return false;
+    }
+    let value = unsafe { CFType::wrap_under_create_rule(value as CFTypeRef) };
+    let key = CFString::from_static_string("AXSelectedTextRange");
+    unsafe { AXUIElementSetAttributeValue(field.0, key.as_concrete_TypeRef(), value.as_CFTypeRef()) == AX_SUCCESS }
 }
 
 /// Request app activation once. A delayed second activation could take focus
@@ -412,13 +469,53 @@ pub(crate) fn foreground_window() -> Option<WindowTarget> {
     if pid <= 0 {
         return None;
     }
-    let window = AxEl::app(pid).element("AXFocusedWindow")?;
-    let id = window_id(&window, pid)?;
+    let id = AxEl::app(pid).element("AXFocusedWindow").and_then(|window| window_id(&window, pid))
+        // While an app edits in place (Finder renaming a file) it can report no focused
+        // window at all. Its frontmost window in the window server's order is then the
+        // one in front; "raising" it again would end the edit.
+        .or_else(|| windows_for_pid(pid, true).first().map(|w| w.id))?;
     (front_pid() == pid).then_some(WindowTarget { pid: i64::from(pid), id: i64::from(id) })
 }
 
 pub(crate) fn is_foreground(target: WindowTarget) -> bool {
-    front_pid() == target.pid as i32 && foreground_window() == Some(target)
+    if front_pid() != target.pid as i32 {
+        return false;
+    }
+    match foreground_window() {
+        Some(focused) if focused == target => true,
+        Some(focused) => helper_window_of(focused, target),
+        None => false,
+    }
+}
+
+/// Focus can sit in a small helper window an app floats over its main window: Finder's
+/// in-place rename box, popovers, completion lists. Raising the main window would close
+/// it, so such a window counts as part of the window it sits on: fully inside it and
+/// directly in front of it in the window server's order.
+fn helper_window_of(focused: WindowTarget, target: WindowTarget) -> bool {
+    let windows = windows_for_pid(target.pid as i32, true);
+    let position = |id: i64| windows.iter().position(|w| i64::from(w.id) == id);
+    let (Some(f), Some(t)) = (position(focused.id), position(target.id)) else { return false };
+    let (fx, fy, fw, fh) = windows[f].bounds;
+    let (tx, ty, tw, th) = windows[t].bounds;
+    let inside = fx >= tx - 2.0 && fy >= ty - 2.0 && fx + fw <= tx + tw + 2.0 && fy + fh <= ty + th + 2.0;
+    inside && t == f + 1
+}
+
+/// Close windows of `pid` whose title is one of `titles` (test cleanup).
+#[cfg(test)]
+pub(crate) fn close_windows_titled(pid: i32, titles: &[&str]) -> usize {
+    let press = CFString::from_static_string("AXPress");
+    let mut closed = 0;
+    for window in AxEl::app(pid).children("AXWindows") {
+        if window.string("AXTitle").is_some_and(|t| titles.contains(&t.as_str())) {
+            if let Some(button) = window.element("AXCloseButton") {
+                unsafe { AXUIElementPerformAction(button.0, press.as_concrete_TypeRef()) };
+                closed += 1;
+            }
+        }
+    }
+    closed
 }
 
 pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
@@ -756,6 +853,29 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
 /// Global mouse events hit whatever is actually at the screen point, including
 /// floating windows that can cover a focused target.
 fn check_pointer(input: ForegroundInput<'_>, point: CGPoint) -> Result<(), String> {
+    match pointer_window(input, point)? {
+        PointerHit::Target => Ok(()),
+        // Another window of the same app is on top (a palette, a second document):
+        // the target may still hold focus. Raise it once and look again.
+        PointerHit::SameAppWindow => {
+            let window = resolve_window(input.target)?;
+            let raise = CFString::from_static_string("AXRaise");
+            unsafe { AXUIElementPerformAction(window.0, raise.as_concrete_TypeRef()) };
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            match pointer_window(input, point)? {
+                PointerHit::Target => Ok(()),
+                _ => Err("坐标处当前显示的是另一窗口，请重新 observe".into()),
+            }
+        }
+    }
+}
+
+enum PointerHit {
+    Target,
+    SameAppWindow,
+}
+
+fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerHit, String> {
     input.check()?;
     let system = AxEl(unsafe { AXUIElementCreateSystemWide() });
     if system.0.is_null() {
@@ -779,9 +899,9 @@ fn check_pointer(input: ForegroundInput<'_>, point: CGPoint) -> Result<(), Strin
     };
     let id = window.and_then(|window| window_id(&window, pid)).map(i64::from);
     if id != Some(input.target.id) {
-        return Err("坐标处当前显示的是另一窗口，请重新 observe".into());
+        return Ok(PointerHit::SameAppWindow);
     }
-    Ok(())
+    Ok(PointerHit::Target)
 }
 
 pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {

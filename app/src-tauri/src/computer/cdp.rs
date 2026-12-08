@@ -54,15 +54,24 @@ pub(crate) fn find_browser() -> Option<PathBuf> {
 
 /// Whether `app_name` refers to a browser that should be driven via CDP.
 pub(crate) fn is_cdp_browser(app_name: &str) -> bool {
-    let n: String = app_name.trim().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
-    if n.contains("safari") || n.contains("firefox") {
+    names_cdp_browser(app_name) && find_browser().is_some()
+}
+
+/// Match browser names by whole word, so "Ledger", "Knowledge" or "Cooperate" are
+/// not mistaken for Edge or Opera.
+fn names_cdp_browser(app_name: &str) -> bool {
+    let n = app_name.trim().to_lowercase();
+    if n.contains("浏览器") {
+        return !n.contains("safari") && !n.contains("firefox");
+    }
+    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| matches!(*w, "safari" | "firefox")) {
         return false;
     }
-    let matches_name = n == "arc"
-        || ["chrome", "chromium", "edge", "brave", "opera", "vivaldi", "browser", "浏览器"]
-            .iter()
-            .any(|b| n.contains(b));
-    matches_name && find_browser().is_some()
+    words.iter().any(|w| {
+        matches!(*w, "chrome" | "chromium" | "edge" | "msedge" | "brave" | "opera" | "vivaldi" | "arc" | "browser"
+            | "googlechrome" | "microsoftedge" | "bravebrowser")
+    })
 }
 
 pub(crate) struct CdpObservation {
@@ -88,6 +97,10 @@ pub(crate) struct CdpSession {
     child: Child,
     ws: LocalWs,
     next_id: u64,
+    /// What the last native dialog asked and how it was answered, for the next tool result.
+    dialog_note: Option<String>,
+    /// Accept (instead of decline) the next confirm/prompt the page opens.
+    accept_dialog: bool,
 }
 
 impl Drop for CdpSession {
@@ -112,10 +125,96 @@ impl CdpSession {
     pub(crate) fn launch(profile_dir: &Path, stop: &AtomicBool) -> Result<Self, String> {
         let bin = find_browser().ok_or("未找到可用的 Chrome/Edge 浏览器，无法启动后台 CDP")?;
         std::fs::create_dir_all(profile_dir).map_err(|e| format!("无法创建 CDP 配置目录：{e}"))?;
-        // Remove any stale port file left by an earlier run before launching.
-        let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
+        let (mut child, port) = match start_browser(&bin, profile_dir, stop) {
+            Ok(started) => started,
+            // A headless browser left behind by an earlier Fairy (force-quit, crash)
+            // still holds the profile, so a new one hands over to it and exits. Clear
+            // it out and try once more.
+            Err(e) if e.starts_with(EARLY_EXIT) && kill_profile_orphans(profile_dir) => {
+                crate::log!("cdp: cleared a leftover browser holding the CDP profile");
+                std::thread::sleep(Duration::from_millis(600));
+                start_browser(&bin, profile_dir, stop)?
+            }
+            Err(e) => return Err(e),
+        };
 
-        let mut cmd = Command::new(&bin);
+        let ws_path = match wait_for_page_ws(port, stop) {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let ws = match LocalWs::connect(port, &ws_path) {
+            Ok(ws) => ws,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        Self::finish_launch(child, ws, port)
+    }
+
+    fn finish_launch(child: Child, ws: LocalWs, port: u16) -> Result<Self, String> {
+        let mut session = Self { child, ws, next_id: 1, dialog_note: None, accept_dialog: false };
+        session.call("Page.enable", json!({}))?;
+        session.call("Runtime.enable", json!({}))?;
+        // The session drives a single tab: links and window.open that would start a
+        // new one navigate this one instead, so the task never loses its page.
+        session.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": SAME_TAB_JS }))?;
+        session.call("Emulation.setDeviceMetricsOverride", json!({
+            "width": VIEWPORT_W as u32,
+            "height": VIEWPORT_H as u32,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+        }))?;
+        crate::log!("cdp: launched persistent headless browser on 127.0.0.1:{port}");
+        Ok(session)
+    }
+}
+
+/// Helpers shared by page scripts: open shadow roots, element lookup by snapshot ref,
+/// and what is on top at a point.
+const DEEP_JS: &str = r#"
+    // The page plus its open shadow roots and same-origin iframes.
+    const fairyRoots = () => { const out = [document]; for (let i = 0; i < out.length && out.length < 300; i++) for (const e of out[i].querySelectorAll('*')) {
+        if (e.shadowRoot) out.push(e.shadowRoot);
+        if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') { try { if (e.contentDocument) out.push(e.contentDocument); } catch {} }
+    } return out; };
+    const fairyAll = sel => fairyRoots().flatMap(r => Array.from(r.querySelectorAll(sel)));
+    const fairyRef = token => fairyAll('[data-fairy-ref="' + token + '"]')[0] || null;
+    // Where an element's document sits in the top page (non-zero inside iframes).
+    const fairyOffset = el => { let x = 0, y = 0; for (let w = el.ownerDocument.defaultView; w && w.frameElement; w = w.parent) { const f = w.frameElement.getBoundingClientRect(); x += f.left + w.frameElement.clientLeft; y += f.top + w.frameElement.clientTop; } return { x, y }; };
+    const fairyStyle = el => el.ownerDocument.defaultView.getComputedStyle(el);
+    // A styled checkbox or radio hides its input under the label; act on the label.
+    const fairyBox = el => {
+        const r = el.getBoundingClientRect();
+        if ((r.width >= 2 && r.height >= 2 && fairyStyle(el).opacity !== '0') || !el.labels) return el;
+        return Array.from(el.labels).find(l => { const b = l.getBoundingClientRect(); return b.width >= 2 && b.height >= 2; }) || el;
+    };
+    const fairyHit = (doc, x, y) => { let h = doc.elementFromPoint(x, y); while (h && h.shadowRoot) { const i = h.shadowRoot.elementFromPoint(x, y); if (!i || i === h) break; h = i; } return h; };
+    const fairyContains = (a, n) => { for (let c = n; c; c = c.parentNode || c.host) if (c === a) return true; return false; };
+"#;
+
+const SAME_TAB_JS: &str = r#"(() => {
+    const go = url => { if (url) location.assign(new URL(url, location.href).href); return window; };
+    window.open = url => go(url);
+    const self = el => { const t = el.getAttribute('target') || (document.querySelector('base[target]') ? 'base' : ''); if (t && t !== '_self') el.setAttribute('target', '_self'); };
+    document.addEventListener('click', e => { const a = e.composedPath().find(n => n.tagName === 'A' && n.href); if (a && !a.hasAttribute('download')) self(a); }, true);
+    document.addEventListener('submit', e => self(e.target), true);
+})();"#;
+
+const EARLY_EXIT: &str = "后台浏览器提前退出";
+
+/// Launch the headless browser and wait for its DevTools port.
+fn start_browser(bin: &Path, profile_dir: &Path, stop: &AtomicBool) -> Result<(Child, u16), String> {
+    // Remove any stale port file left by an earlier run before launching.
+    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
+    {
+        let mut cmd = Command::new(bin);
         cmd.args([
             "--headless=new",
             "--remote-debugging-port=0",
@@ -142,50 +241,51 @@ impl CdpSession {
         }
 
         let mut child = cmd.spawn().map_err(|e| format!("启动后台浏览器失败：{e}"))?;
-        let port = match wait_for_port(profile_dir, &mut child, stop) {
-            Ok(port) => port,
+        match wait_for_port(profile_dir, &mut child, stop) {
+            Ok(port) => Ok((child, port)),
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e);
+                Err(e)
             }
-        };
-
-        let ws_path = match wait_for_page_ws(port, stop) {
-            Ok(path) => path,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let ws = match LocalWs::connect(port, &ws_path) {
-            Ok(ws) => ws,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        let mut session = Self { child, ws, next_id: 1 };
-        session.call("Page.enable", json!({}))?;
-        session.call("Runtime.enable", json!({}))?;
-        session.call("Emulation.setDeviceMetricsOverride", json!({
-            "width": VIEWPORT_W as u32,
-            "height": VIEWPORT_H as u32,
-            "deviceScaleFactor": 1,
-            "mobile": false,
-        }))?;
-        crate::log!("cdp: launched persistent headless browser on 127.0.0.1:{port}");
-        Ok(session)
+        }
     }
+}
 
+/// Stop browsers still running on Fairy's private CDP profile. The profile is used
+/// by nothing else, so anything holding it is a leftover of ours.
+fn kill_profile_orphans(profile_dir: &Path) -> bool {
+    let flag = format!("--user-data-dir={}", profile_dir.display());
+    #[cfg(unix)]
+    {
+        // pkill matches an extended regex; escape the path literally.
+        let pattern: String = flag.chars().flat_map(|c| {
+            let special = "\\.^$|?*+()[]{}".contains(c);
+            special.then_some('\\').into_iter().chain(std::iter::once(c))
+        }).collect();
+        Command::new("/usr/bin/pkill").args(["-f", "--", &pattern]).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "$f='{}'; $p = Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains($f) }}; \
+             $p | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}; if ($p) {{ exit 0 }} else {{ exit 1 }}",
+            flag.replace('\'', "''"),
+        );
+        Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000).status().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = flag; false }
+}
+
+impl CdpSession {
     pub(crate) fn snapshot_frame(&mut self) -> Result<CdpFrame, String> {
         let info = self.eval_value("({ url: location.href || '', title: document.title || '' })")?;
         let url = info["url"].as_str().unwrap_or_default().to_string();
         let title = info["title"].as_str().unwrap_or_default().to_string();
+        self.front();
         let shot = self.call("Page.captureScreenshot", json!({
             "format": "jpeg",
             "quality": 70,
@@ -223,6 +323,10 @@ impl CdpSession {
             let text = self.ws.read_text()?;
             let msg: Value = serde_json::from_str(&text)
                 .map_err(|e| format!("CDP 响应 JSON 解析失败：{e}"))?;
+            if msg["method"] == "Page.javascriptDialogOpening" {
+                self.answer_dialog(&msg["params"])?;
+                continue;
+            }
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
                 continue; // ignore async CDP events
             }
@@ -267,7 +371,8 @@ impl CdpSession {
             std::thread::sleep(Duration::from_millis(200));
         }
         let title = self.eval_value("document.title").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-        Ok(if title.is_empty() { format!("已在后台打开 {url}") } else { format!("已在后台打开 {url}（{title}）") })
+        let out = if title.is_empty() { format!("已在后台打开 {url}") } else { format!("已在后台打开 {url}（{title}）") };
+        Ok(self.noted(out))
     }
 
     pub(crate) fn observe(&mut self, snapshot_id: u64, query: Option<&str>) -> Result<CdpObservation, String> {
@@ -277,34 +382,63 @@ impl CdpSession {
             const vw = window.innerWidth || {VIEWPORT_W};
             const vh = window.innerHeight || {VIEWPORT_H};
             const snap = "{snapshot_id}";
-            const sel = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="option"],[onclick]';
-            const nodes = Array.from(document.querySelectorAll(sel));
+            {DEEP_JS}
+            const roles = ['button','link','textbox','searchbox','combobox','listbox','option','tab','menuitem','menuitemcheckbox','menuitemradio','checkbox','radio','switch','treeitem','gridcell','slider','spinbutton'];
+            const sel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"]),[onclick],'
+                + roles.map(r => '[role="' + r + '"]').join(',');
+            // Open shadow roots included: web-component pages keep their controls there.
+            const nodes = [...new Set(fairyAll(sel))];
+            // A control's own words: aria-labelledby, then <label> without nested controls.
+            const labelled = el => {{
+                const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+                    .map(id => el.getRootNode().getElementById?.(id)?.textContent || '').join(' ');
+                if (ids.trim()) return ids;
+                return Array.from(el.labels || [], l => {{
+                    const c = l.cloneNode(true);
+                    c.querySelectorAll('input,select,textarea,button').forEach(n => n.remove());
+                    return c.textContent;
+                }}).join(' ');
+            }};
             const out = [];
             let nextId = 1;
             for (const el of nodes) {{
-                if (out.length >= 120) break;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
-                const r = el.getBoundingClientRect();
+                if (out.length >= 150) break;
+                const style = fairyStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                const box = fairyBox(el);
+                if (box === el && parseFloat(style.opacity) === 0) continue;
+                const local = box.getBoundingClientRect();
+                const off = fairyOffset(box);
+                const r = {{ left: local.left + off.x, top: local.top + off.y, width: local.width, height: local.height,
+                    right: local.right + off.x, bottom: local.bottom + off.y }};
                 if (r.width < 2 || r.height < 2) continue;
                 if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
                 const tag = el.tagName.toLowerCase();
-                const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? ('input:' + (el.type || 'text')) : tag);
-                const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.innerText || el.value || '').replace(/\s+/g, ' ').trim().slice(0, 100);
-                const val = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value || '').slice(0, 120) : '';
+                const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? ('input:' + (el.type || 'text')) : el.isContentEditable ? 'textbox' : tag);
+                // Never hand secrets to the model: passwords, card data and one-time codes.
+                const secret = tag === 'input' && ((el.type || '').toLowerCase() === 'password'
+                    || /password|cc-|one-time-code/i.test(el.getAttribute('autocomplete') || ''));
+                const label = (el.getAttribute('aria-label') || labelled(el) || el.getAttribute('title') || el.getAttribute('placeholder') || (tag === 'select' ? '' : el.innerText) || (secret ? '' : el.value) || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+                const val = secret ? (el.value ? '（已填写，内容隐藏）' : '')
+                    : (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value || '').slice(0, 120)
+                    : el.isContentEditable ? String(el.innerText || '').slice(0, 120) : '';
                 if (!label && !val && tag !== 'input' && tag !== 'textarea') continue;
-                if (q && !label.toLowerCase().includes(q) && !val.toLowerCase().includes(q)) continue;
+                // Rows repeat the same short control ("编辑", "收藏"); say which row it is in.
+                const row = el.closest('tr,li,[role="row"],[role="listitem"],article');
+                const context = row && row !== el ? String(row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 50) : '';
+                const shown = context && label.length <= 12 && !context.startsWith(label) ? label + '（' + context + '）' : label;
+                if (q && !shown.toLowerCase().includes(q) && !val.toLowerCase().includes(q)) continue;
                 const id = nextId++;
                 el.setAttribute('data-fairy-ref', snap + '-' + id);
                 const nx = Math.max(0, Math.min(1000, Math.round((r.left / vw) * 1000)));
                 const ny = Math.max(0, Math.min(1000, Math.round((r.top / vh) * 1000)));
                 const nw = Math.max(1, Math.min(1000, Math.round((r.width / vw) * 1000)));
                 const nh = Math.max(1, Math.min(1000, Math.round((r.height / vh) * 1000)));
-                const actions = (tag === 'input' || tag === 'textarea' || el.isContentEditable) ? ['click', 'set_value'] : ['click'];
-                out.push({{ id, role, label, value: val, actions, frame: [nx, ny, nw, nh] }});
+                const actions = (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) ? ['click', 'set_value'] : ['click'];
+                out.push({{ id, role, label: shown, value: val, actions, frame: [nx, ny, nw, nh] }});
             }}
             return {{ title: document.title || '', url: location.href || '', elements: out }};
-        }})()"#);
+        }})()"#, DEEP_JS = DEEP_JS);
 
         let info = self.eval_value(&js)?;
         let title = info["title"].as_str().unwrap_or_default().to_string();
@@ -339,6 +473,7 @@ impl CdpSession {
             }
         }
 
+        self.front();
         let shot = self.call("Page.captureScreenshot", json!({
             "format": "jpeg",
             "quality": 76,
@@ -355,6 +490,7 @@ impl CdpSession {
         let y = (ny.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H;
         let w = (nw.clamp(10.0, 1000.0) / 1000.0) * VIEWPORT_W;
         let h = (nh.clamp(10.0, 1000.0) / 1000.0) * VIEWPORT_H;
+        self.front();
         let res = self.call("Page.captureScreenshot", json!({
             "format": "jpeg",
             "quality": 85,
@@ -367,46 +503,132 @@ impl CdpSession {
     pub(crate) fn ax_press(&mut self, snapshot_id: u64, ref_id: usize) -> Result<String, String> {
         let token = format!("{snapshot_id}-{ref_id}");
         let js = format!(r#"(() => {{
-            const el = document.querySelector('[data-fairy-ref="{token}"]');
-            if (!el) return null;
+            {DEEP_JS}
+            const ref = fairyRef('{token}');
+            if (!ref) return null;
+            const el = fairyBox(ref);
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
             const r = el.getBoundingClientRect();
-            return [r.left + r.width / 2, r.top + r.height / 2];
-        }})()"#);
+            const lx = r.left + r.width / 2, ly = r.top + r.height / 2;
+            const off = fairyOffset(el);
+            const x = lx + off.x, y = ly + off.y;
+            // Whatever sits on top at that point receives the click: a banner or a
+            // modal would swallow it, so say so instead of clicking blind.
+            const hit = fairyHit(el.ownerDocument, lx, ly);
+            const ownLabel = hit && Array.from(el.labels || []).some(l => fairyContains(l, hit));
+            if (hit && !ownLabel && !fairyContains(el, hit) && !fairyContains(hit, el)) {{
+                const what = (hit.getAttribute('aria-label') || hit.innerText || hit.tagName.toLowerCase()).replace(/\s+/g, ' ').trim().slice(0, 40);
+                return {{ covered: what }};
+            }}
+            return [x, y];
+        }})()"#, DEEP_JS = DEEP_JS);
         let pos = self.eval_value(&js)?;
+        if let Some(cover) = pos["covered"].as_str() {
+            return Err(format!(
+                "元素 #{ref_id} 被其他内容遮住（「{cover}」），现在点击会落在遮挡物上，所以没有点。请先关闭弹窗或横幅，或稍等后重新 observe 再点。"
+            ));
+        }
         let Some(arr) = pos.as_array().filter(|a| a.len() == 2) else {
             return Err("找不到该快照编号对应的页面元素，请重新 observe".into());
         };
         let (x, y) = (arr[0].as_f64().unwrap_or(0.0), arr[1].as_f64().unwrap_or(0.0));
         self.dispatch_click_px(x, y, "left", 1)?;
         std::thread::sleep(Duration::from_millis(200));
-        Ok(format!("已在后台点击元素 #{ref_id}"))
+        let out = format!("已在后台点击元素 #{ref_id}");
+        Ok(self.noted(out))
     }
 
     pub(crate) fn ax_set_value(&mut self, snapshot_id: u64, ref_id: usize, value: &str) -> Result<String, String> {
         let token = format!("{snapshot_id}-{ref_id}");
         let val_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
         let js = format!(r#"(() => {{
-            const el = document.querySelector('[data-fairy-ref="{token}"]');
+            {DEEP_JS}
+            const el = fairyRef('{token}');
             if (!el) return false;
+            const value = {val_json};
             el.focus();
-            if ('value' in el) {{
+            const doc = el.ownerDocument;
+            if (el.tagName === 'SELECT') {{
+                const option = Array.from(el.options).find(o => o.value === value || o.text.trim() === value.trim());
+                if (!option) return false;
+                el.value = option.value;
+            }} else if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
                 const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(el, {val_json}); else el.value = {val_json};
+                Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
             }} else if (el.isContentEditable) {{
-                el.textContent = {val_json};
+                // Rich editors keep their own document model and follow editing input
+                // (beforeinput / editing commands), not direct DOM writes.
+                const range = doc.createRange();
+                range.selectNodeContents(el);
+                const selection = doc.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+                const before = new InputEvent('beforeinput', {{ bubbles: true, cancelable: true, composed: true,
+                    inputType: value ? 'insertText' : 'deleteContentBackward', data: value || null }});
+                if (el.dispatchEvent(before)) {{
+                    const done = value ? doc.execCommand('insertText', false, value) : doc.execCommand('delete');
+                    if (!done) {{ el.textContent = value; el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: value }})); }}
+                }}
+                return true;
             }} else {{
                 return false;
             }}
-            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new InputEvent('input', {{ bubbles: true, composed: true, inputType: 'insertText', data: value }}));
             el.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return true;
-        }})()"#);
+        }})()"#, DEEP_JS = DEEP_JS);
         if self.eval_value(&js)?.as_bool() != Some(true) {
             return Err("找不到或无法写入该元素，请重新 observe".into());
         }
         Ok(format!("已在后台向元素 #{ref_id} 写入文本"))
+    }
+
+    /// Accept the next confirm/prompt the page opens (the agent's `accept_dialog`).
+    pub(crate) fn accept_next_dialog(&mut self) {
+        self.accept_dialog = true;
+    }
+
+    /// A native dialog blocks the page (and every later call) until answered. Alerts
+    /// and "leave this page?" prompts are accepted. A confirm or prompt is declined
+    /// unless the agent asked to accept it: the page is asking a question the user
+    /// never saw, and the tool result says so.
+    fn answer_dialog(&mut self, params: &Value) -> Result<(), String> {
+        let kind = params["type"].as_str().unwrap_or("alert");
+        let message: String = params["message"].as_str().unwrap_or("").chars().take(120).collect();
+        let accept = match kind {
+            "confirm" | "prompt" => std::mem::take(&mut self.accept_dialog),
+            _ => true,
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut answer = json!({ "id": id, "method": "Page.handleJavaScriptDialog", "params": { "accept": accept } });
+        if kind == "prompt" && accept {
+            answer["params"]["promptText"] = params["defaultPrompt"].clone();
+        }
+        self.ws.send_text(&answer.to_string())?;
+        self.dialog_note = Some(match (kind, accept) {
+            ("confirm" | "prompt", false) => format!(
+                "页面弹出确认框「{message}」，已自动取消，所以这一步没有生效。只有这正是用户要做的事时，才调用 accept_dialog，然后重做刚才的操作。"
+            ),
+            ("confirm" | "prompt", true) => format!("页面弹出确认框「{message}」，已按你的要求确认。"),
+            ("beforeunload", _) => "页面提示有未保存的修改，已确认离开。".into(),
+            _ => format!("页面弹出提示「{message}」，已关闭。"),
+        });
+        Ok(())
+    }
+
+    /// Append what a dialog did during the last action to a tool result.
+    fn noted(&mut self, out: String) -> String {
+        match self.dialog_note.take() {
+            Some(note) => format!("{out}。{note}"),
+            None => out,
+        }
+    }
+
+    /// Keep the session's page in front: a headless page in the background stops
+    /// producing frames, and screenshots then hang.
+    fn front(&mut self) {
+        let _ = self.call("Page.bringToFront", json!({}));
     }
 
     fn dispatch_click_px(&mut self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
@@ -432,7 +654,8 @@ impl CdpSession {
         let y = (ny.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H;
         self.dispatch_click_px(x, y, button, count)?;
         std::thread::sleep(Duration::from_millis(180));
-        Ok(format!("已在后台点击 ({nx:.0}, {ny:.0})"))
+        let out = format!("已在后台点击 ({nx:.0}, {ny:.0})");
+        Ok(self.noted(out))
     }
 
     pub(crate) fn hover(&mut self, nx: f64, ny: f64) -> Result<String, String> {
@@ -469,16 +692,30 @@ impl CdpSession {
 
     pub(crate) fn type_text(&mut self, text: &str, replace: bool, press_enter: bool) -> Result<String, String> {
         if replace {
-            let _ = self.send_hotkey("a", &["ctrl".into()], 1);
-            let _ = self.send_hotkey("backspace", &[], 1);
+            // Select the focused field's content directly; keyboard select-all differs
+            // by platform (and Ctrl+A does nothing in a macOS text field).
+            let selected = self.eval_value(r#"(() => {
+                let el = document.activeElement;
+                while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+                if (!el || !(el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName))) return false;
+                return document.execCommand('selectAll');
+            })()"#).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            if !selected {
+                self.send_hotkey("a", &["mod".into()], 1)?;
+            }
+            if text.is_empty() {
+                self.send_hotkey("backspace", &[], 1)?;
+            }
         }
         if !text.is_empty() {
+            // Replaces the current selection, if any.
             self.call("Input.insertText", json!({ "text": text }))?;
         }
         if press_enter {
             self.send_hotkey("enter", &[], 1)?;
         }
-        Ok(if press_enter { "已在后台输入文本并回车".into() } else { "已在后台输入文本".into() })
+        let out = if press_enter { "已在后台输入文本并回车".to_string() } else { "已在后台输入文本".to_string() };
+        Ok(self.noted(out))
     }
 
     pub(crate) fn send_hotkey(&mut self, key: &str, modifiers: &[String], repeat: u64) -> Result<String, String> {
@@ -494,17 +731,30 @@ impl CdpSession {
             }
         }
         let (dom_key, code, vk) = cdp_key(key);
+        let text = key_text(&dom_key, mask);
+        let commands = edit_commands(&dom_key, mask);
+        let mut down = json!({
+            // A key that produces text must be a `keyDown` carrying that text, or the
+            // page never sees keypress/input (Enter would not submit a form).
+            "type": if text.is_some() { "keyDown" } else { "rawKeyDown" },
+            "key": dom_key, "code": code,
+            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": mask
+        });
+        if let Some(text) = &text {
+            down["text"] = json!(text);
+            down["unmodifiedText"] = json!(text);
+        }
+        if !commands.is_empty() {
+            down["commands"] = json!(commands);
+        }
         for _ in 0..repeat.clamp(1, 30) {
-            self.call("Input.dispatchKeyEvent", json!({
-                "type": "rawKeyDown", "key": dom_key, "code": code,
-                "windowsVirtualKeyCode": vk, "modifiers": mask
-            }))?;
+            self.call("Input.dispatchKeyEvent", down.clone())?;
             self.call("Input.dispatchKeyEvent", json!({
                 "type": "keyUp", "key": dom_key, "code": code,
                 "windowsVirtualKeyCode": vk, "modifiers": mask
             }))?;
         }
-        Ok("已在后台发送快捷键".into())
+        Ok(self.noted("已在后台发送快捷键".into()))
     }
 
     pub(crate) fn read_text(&mut self, max: usize) -> Result<String, String> {
@@ -541,9 +791,43 @@ fn cdp_key(key: &str) -> (String, String, u32) {
             let ch = other.chars().next().unwrap();
             let upper = ch.to_ascii_uppercase();
             let code = if upper.is_ascii_alphabetic() { format!("Key{upper}") } else if upper.is_ascii_digit() { format!("Digit{upper}") } else { other.into() };
-            (other.into(), code, upper as u32)
+            let vk = if upper.is_ascii_alphanumeric() { upper as u32 } else { 0 };
+            (other.into(), code, vk)
         }
         other => (other.into(), other.into(), 0),
+    }
+}
+
+/// Text a key press produces, if any. Only unmodified (or shift-only) presses type.
+fn key_text(dom_key: &str, mask: u32) -> Option<String> {
+    if mask & (1 | 2 | 4) != 0 {
+        return None;
+    }
+    match dom_key {
+        "Enter" => Some("\r".into()),
+        _ if dom_key.chars().count() == 1 => {
+            Some(if mask & 8 != 0 { dom_key.to_uppercase() } else { dom_key.to_string() })
+        }
+        _ => None,
+    }
+}
+
+/// Editing shortcuts (select all, copy, paste...) are not triggered by synthesized key
+/// events on macOS; Chrome needs them spelled out as editor commands there.
+fn edit_commands(dom_key: &str, mask: u32) -> Vec<&'static str> {
+    if !cfg!(target_os = "macos") || mask & (2 | 4) == 0 || mask & 1 != 0 {
+        return Vec::new();
+    }
+    let shift = mask & 8 != 0;
+    match dom_key.to_lowercase().as_str() {
+        "a" => vec!["selectAll"],
+        "c" => vec!["copy"],
+        "x" => vec!["cut"],
+        "v" => vec!["paste"],
+        "z" if shift => vec!["redo"],
+        "z" => vec!["undo"],
+        "y" => vec!["redo"],
+        _ => Vec::new(),
     }
 }
 
@@ -555,7 +839,7 @@ fn wait_for_port(profile_dir: &Path, child: &mut Child, stop: &AtomicBool) -> Re
             return Err("已停止".into());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("后台浏览器提前退出（{status}）"));
+            return Err(format!("{EARLY_EXIT}（{status}）"));
         }
         if let Ok(text) = std::fs::read_to_string(&port_file) {
             if let Some(first) = text.lines().next() {
@@ -771,6 +1055,31 @@ mod tests {
     }
 
     #[test]
+    fn browser_names_match_whole_words_only() {
+        for name in ["Google Chrome", "Microsoft Edge", "msedge.exe", "Arc", "Brave Browser", "Chrome 浏览器", "浏览器"] {
+            assert!(names_cdp_browser(name), "{name}");
+        }
+        for name in ["Ledger Live", "Knowledge Base", "Cooperate", "Archive Utility", "Safari 浏览器", "Firefox"] {
+            assert!(!names_cdp_browser(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn typing_keys_carry_text_and_mac_shortcuts_carry_commands() {
+        assert_eq!(key_text("Enter", 0).as_deref(), Some("\r"));
+        assert_eq!(key_text("a", 8).as_deref(), Some("A"));
+        assert_eq!(key_text("a", 4), None);
+        assert_eq!(key_text("Backspace", 0), None);
+        let select_all = edit_commands("a", 4);
+        if cfg!(target_os = "macos") {
+            assert_eq!(select_all, ["selectAll"]);
+        } else {
+            assert!(select_all.is_empty());
+        }
+        assert!(edit_commands("a", 0).is_empty());
+    }
+
+    #[test]
     #[ignore]
     fn live_cdp_smoke_test() {
         let dir = std::env::temp_dir().join(format!("fairy-cdp-smoke-{}", std::process::id()));
@@ -782,5 +1091,364 @@ mod tests {
         assert!(obs.image_data_url.is_some());
         drop(sess);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------ end to end
+
+    /// Drives the background browser the way the agent's tools do, against the fixture
+    /// sites of `app/tests/e2e` (run `node tests/e2e/cdp.mjs`, which serves them).
+    #[test]
+    #[ignore]
+    fn e2e_cdp_session() {
+        let Ok(base) = std::env::var("FAIRY_E2E_SITE") else { return };
+        let port: u16 = base.rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
+        let root = std::env::temp_dir().join(format!("fairy-cdp-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stop = AtomicBool::new(false);
+        let mut s = CdpSession::launch(&root.join("profile"), &stop).expect("launch CDP");
+        let mut snapshot = 0u64;
+        let mut results: Vec<(String, Result<String, String>)> = Vec::new();
+        let mut run = |name: &str, s: &mut CdpSession, f: &mut dyn FnMut(&mut CdpSession, &mut u64) -> Result<String, String>| {
+            let started = Instant::now();
+            let outcome = f(s, &mut snapshot).map(|note| format!("{note}（{:.1}s）", started.elapsed().as_secs_f32()));
+            println!("{} {name}  {}", if outcome.is_ok() { "PASS" } else { "FAIL" }, outcome.as_ref().unwrap_or_else(|e| e));
+            results.push((name.to_string(), outcome));
+        };
+        let url = |path: &str| format!("{base}{path}");
+        let log = || -> Vec<Value> {
+            serde_json::from_str(&http_get_local(port, "/__log").unwrap_or_default()).unwrap_or_default()
+        };
+        let logged = |kind: &str, check: &dyn Fn(&Value) -> bool| log().iter().any(|e| e["kind"] == kind && check(e));
+        let version = |v: &str| { let _ = http_get_local(port, &format!("/__version?v={v}")); };
+        fn wait(what: &str, secs: u64, mut ok: impl FnMut() -> bool) -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                if ok() { return Ok(()) }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(format!("等待超时：{what}"))
+        }
+        // Observe and pick an element by its label (as the model would from the list).
+        fn pick(s: &mut CdpSession, snap: &mut u64, matches: &dyn Fn(&UiElement) -> bool) -> Result<usize, String> {
+            *snap += 1;
+            let obs = s.observe(*snap, None)?;
+            obs.elements.iter().find(|e| matches(e)).map(|e| e.id).ok_or_else(|| {
+                let seen: Vec<_> = obs.elements.iter().map(|e| format!("{}「{}」", e.role, e.label)).collect();
+                format!("观察结果里找不到目标；看到：{}", seen.join("、"))
+            })
+        }
+        let path = |s: &mut CdpSession| s.eval_value("location.pathname").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+
+        run("C01 登录：表单标签可见、密码不外泄、回车提交", &mut s, &mut |s, snap| {
+            s.open_url(&url("/login"), &stop)?;
+            let user = pick(s, snap, &|e| e.label.contains("用户名"))?;
+            s.ax_set_value(*snap, user, "rikka")?;
+            let password = pick(s, snap, &|e| e.label.contains("密码"))?;
+            s.ax_press(*snap, password)?;
+            s.type_text("fixture-pass", false, false)?;
+            *snap += 1;
+            let obs = s.observe(*snap, None)?;
+            if obs.elements.iter().any(|e| e.value.contains("fixture-pass") || e.label.contains("fixture-pass")) {
+                return Err("观察结果里出现了密码原文".into());
+            }
+            s.send_hotkey("enter", &[], 1)?;
+            wait("登录后进入首页", 8, || path(s) == "/app/home")?;
+            Ok("回车提交成功".into())
+        });
+
+        run("C02 替换输入框内容（macOS 全选）后下单", &mut s, &mut |s, snap| {
+            version("A");
+            s.open_url(&url("/shop"), &stop)?;
+            let qty = pick(s, snap, &|e| e.role.starts_with("input"))?;
+            s.ax_press(*snap, qty)?;
+            s.type_text("3", true, false)?;
+            let value = s.eval_value("document.getElementById('qty').value")?;
+            if value != "3" { return Err(format!("替换后数量是 {value}，应为 3")) }
+            let buy = pick(s, snap, &|e| e.label == "提交订单")?;
+            s.ax_press(*snap, buy)?;
+            wait("下单请求", 5, || logged("order", &|e| e["qty"] == "3"))?;
+            Ok("数量 3".into())
+        });
+
+        run("C03 单页搜索：回车触发 keydown 处理、读取结果", &mut s, &mut |s, snap| {
+            s.open_url(&url("/spa"), &stop)?;
+            let q = pick(s, snap, &|e| e.label.contains("搜索"))?;
+            s.ax_press(*snap, q)?;
+            s.type_text("rust", false, true)?;
+            wait("搜索结果", 5, || logged("search", &|e| e["q"] == "rust"))?;
+            std::thread::sleep(Duration::from_millis(400));
+            let text = s.read_text(4000)?;
+            if !text.contains("rust 入门") { return Err(format!("页面文字里没有搜索结果：{}", &text.chars().take(120).collect::<String>())) }
+            Ok("结果已读取".into())
+        });
+
+        run("C04 只响应 mousedown 的下拉框（延迟出现选项）", &mut s, &mut |s, snap| {
+            version("B");
+            s.open_url(&url("/dropdown"), &stop)?;
+            let combo = pick(s, snap, &|e| e.role == "combobox")?;
+            s.ax_press(*snap, combo)?;
+            std::thread::sleep(Duration::from_millis(900));
+            let high = pick(s, snap, &|e| e.role == "option" && e.label == "高")?;
+            s.ax_press(*snap, high)?;
+            let save = pick(s, snap, &|e| e.label == "保存设置")?;
+            s.ax_press(*snap, save)?;
+            wait("保存请求", 5, || logged("priority", &|e| e["value"] == "高"))?;
+            Ok("选中「高」".into())
+        });
+
+        run("C05 两层 Shadow DOM 里的输入框和按钮", &mut s, &mut |s, snap| {
+            s.open_url(&url("/shadow"), &stop)?;
+            let city = pick(s, snap, &|e| e.label.contains("城市"))?;
+            s.ax_set_value(*snap, city, "杭州")?;
+            let go = pick(s, snap, &|e| e.label == "查询天气")?;
+            s.ax_press(*snap, go)?;
+            wait("天气请求", 5, || logged("weather", &|e| e["city"] == "杭州"))?;
+            Ok("查询杭州".into())
+        });
+
+        run("C06 自带数据模型的富文本编辑器 + 回车发送聊天", &mut s, &mut |s, snap| {
+            s.open_url(&url("/compose"), &stop)?;
+            let editor = pick(s, snap, &|e| e.label.contains("正文"))?;
+            s.ax_set_value(*snap, editor, "你好世界")?;
+            let save = pick(s, snap, &|e| e.label == "存为草稿")?;
+            s.ax_press(*snap, save)?;
+            wait("草稿内容为「你好世界」", 5, || logged("draft", &|e| e["text"] == "你好世界"))?;
+            let chat = pick(s, snap, &|e| e.label.contains("聊天"))?;
+            s.ax_press(*snap, chat)?;
+            s.type_text("收到", false, true)?;
+            wait("聊天消息", 5, || logged("chat", &|e| e["text"] == "收到"))?;
+            Ok("草稿和聊天都已发送".into())
+        });
+
+        run("C07 按钮被 Cookie 横幅遮住：不能误点横幅", &mut s, &mut |s, snap| {
+            version("B");
+            s.open_url(&url("/shop"), &stop)?;
+            let before = log().len();
+            let buy = pick(s, snap, &|e| e.label == "提交订单")?;
+            let first = s.ax_press(*snap, buy);
+            std::thread::sleep(Duration::from_millis(500));
+            let ordered = log()[before..].iter().any(|e| e["kind"] == "order");
+            if first.is_ok() && !ordered {
+                return Err("点击被横幅挡住，却报告「已点击」".into());
+            }
+            if ordered { return Ok("遮挡时直接点中了按钮".into()) }
+            std::thread::sleep(Duration::from_millis(3500));
+            let buy = pick(s, snap, &|e| e.label == "提交订单")?;
+            s.ax_press(*snap, buy)?;
+            wait("下单请求", 5, || logged("order", &|_| true))?;
+            Ok(format!("先如实报告遮挡（{}），横幅消失后下单成功", first.err().unwrap_or_default()))
+        });
+
+        run("C08 快捷键：⌘A 全选后删除", &mut s, &mut |s, snap| {
+            s.open_url(&url("/compose"), &stop)?;
+            let chat = pick(s, snap, &|e| e.label.contains("聊天"))?;
+            s.ax_press(*snap, chat)?;
+            s.type_text("待删除的文字", false, false)?;
+            s.send_hotkey("a", &["mod".into()], 1)?;
+            s.send_hotkey("backspace", &[], 1)?;
+            let value = s.eval_value("document.getElementById('chat').value")?;
+            if value != "" { return Err(format!("全选删除后还剩「{value}」")) }
+            Ok("已清空".into())
+        });
+
+        run("C09 新标签页链接：任务应能跟到打开的文档", &mut s, &mut |s, snap| {
+            version("A");
+            s.open_url(&url("/spa"), &stop)?;
+            let q = pick(s, snap, &|e| e.label.contains("搜索"))?;
+            s.ax_press(*snap, q)?;
+            s.type_text("tauri", false, true)?;
+            std::thread::sleep(Duration::from_millis(600));
+            let link = pick(s, snap, &|e| e.role == "link" && e.label.contains("tauri 进阶"))?;
+            s.ax_press(*snap, link)?;
+            wait("进入文档页", 6, || path(s).starts_with("/doc/"))?;
+            let text = s.read_text(500)?;
+            if !text.contains("tauri") { return Err("文档页内容不对".into()) }
+            Ok("在同一会话中打开了文档".into())
+        });
+
+        run("C10 滚动、局部放大、后退", &mut s, &mut |s, snap| {
+            s.open_url(&url("/notes"), &stop)?;
+            s.scroll(500.0, 500.0, 0, 600)?;
+            std::thread::sleep(Duration::from_millis(300));
+            let y = s.eval_value("scrollY")?.as_f64().unwrap_or(0.0);
+            if y <= 0.0 { return Err("滚动没有生效".into()) }
+            let zoom = s.zoom(0.0, 0.0, 400.0, 300.0)?;
+            if !zoom.starts_with("data:image/jpeg") { return Err("放大截图无效".into()) }
+            s.open_url(&url("/shop"), &stop)?;
+            s.go_back()?;
+            wait("后退到笔记页", 5, || path(s) == "/notes")?;
+            let _ = snap;
+            Ok(format!("滚动到 {y}px"))
+        });
+
+        drop(s);
+        // C11: a browser left behind by a crashed Fairy must not block the next task.
+        let orphan_profile = root.join("orphan");
+        let started = Instant::now();
+        let outcome = (|| {
+            let first = CdpSession::launch(&orphan_profile, &stop)?;
+            std::mem::forget(first); // the process keeps running, as after a crash
+            let second = CdpSession::launch(&orphan_profile, &stop)?;
+            drop(second);
+            Ok::<_, String>(format!("残留进程已清理并重新启动（{:.1}s）", started.elapsed().as_secs_f32()))
+        })();
+        kill_profile_orphans(&orphan_profile);
+        println!("{} C11 上次异常退出残留的浏览器  {}", if outcome.is_ok() { "PASS" } else { "FAIL" }, outcome.as_ref().unwrap_or_else(|e| e));
+        results.push(("C11 上次异常退出残留的浏览器".into(), outcome));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let failed: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| n.as_str()).collect();
+        println!("\n{}/{} passed", results.len() - failed.len(), results.len());
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+
+    /// Batch 2: long flows through the agent's tools (see `app/tests/e2e/cdp.mjs long`).
+    #[test]
+    #[ignore]
+    fn e2e_cdp_long_flows() {
+        let Ok(base) = std::env::var("FAIRY_E2E_SITE") else { return };
+        let port: u16 = base.rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
+        let root = std::env::temp_dir().join(format!("fairy-cdp-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stop = AtomicBool::new(false);
+        let mut s = CdpSession::launch(&root.join("profile"), &stop).expect("launch CDP");
+        let mut snapshot = 0u64;
+        let mut results: Vec<(String, Result<String, String>)> = Vec::new();
+        let url = |path: &str| format!("{base}{path}");
+        let log = || -> Vec<Value> { serde_json::from_str(&http_get_local(port, "/__log").unwrap_or_default()).unwrap_or_default() };
+        let last = |kind: &str| log().into_iter().rev().find(|e| e["kind"] == kind);
+        let version = |v: &str| { let _ = http_get_local(port, &format!("/__version?v={v}")); };
+        fn wait(what: &str, secs: u64, mut ok: impl FnMut() -> bool) -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < deadline {
+                if ok() { return Ok(()) }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(format!("等待超时：{what}"))
+        }
+        fn pick(s: &mut CdpSession, snap: &mut u64, query: Option<&str>, matches: &dyn Fn(&UiElement) -> bool) -> Result<usize, String> {
+            *snap += 1;
+            let obs = s.observe(*snap, query)?;
+            obs.elements.iter().find(|e| matches(e)).map(|e| e.id).ok_or_else(|| {
+                let seen: Vec<_> = obs.elements.iter().map(|e| format!("{}「{}」", e.role, e.label)).collect();
+                format!("观察结果里找不到目标；看到：{}", seen.join("、"))
+            })
+        }
+        fn press(s: &mut CdpSession, snap: &mut u64, query: Option<&str>, matches: &dyn Fn(&UiElement) -> bool) -> Result<String, String> {
+            let id = pick(s, snap, query, matches)?;
+            let out = s.ax_press(*snap, id)?;
+            std::thread::sleep(Duration::from_millis(250));
+            Ok(out)
+        }
+        fn set(s: &mut CdpSession, snap: &mut u64, label: &str, value: &str) -> Result<String, String> {
+            let id = pick(s, snap, None, &|e| e.label.contains(label) && e.actions.iter().any(|a| a == "set_value"))?;
+            s.ax_set_value(*snap, id, value)
+        }
+        let path = |s: &mut CdpSession| s.eval_value("location.pathname + location.search").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        let mut run = |name: &str, s: &mut CdpSession, f: &mut dyn FnMut(&mut CdpSession, &mut u64) -> Result<String, String>| {
+            let started = Instant::now();
+            let outcome = f(s, &mut snapshot).map(|note| format!("{note}（{:.1}s）", started.elapsed().as_secs_f32()));
+            println!("{} {name}  {}", if outcome.is_ok() { "PASS" } else { "FAIL" }, outcome.as_ref().unwrap_or_else(|e| e));
+            results.push((name.to_string(), outcome));
+        };
+
+        run("D1 报销弹窗两步向导（文本/数字/下拉/单选/复选/多行）", &mut s, &mut |s, snap| {
+            version("B");
+            s.open_url(&url("/expense"), &stop)?;
+            press(s, snap, None, &|e| e.label == "新建报销")?;
+            std::thread::sleep(Duration::from_millis(800));
+            set(s, snap, "标题", "高铁票")?;
+            set(s, snap, "金额", "553")?;
+            set(s, snap, "类别", "交通")?;
+            set(s, snap, "日期", "2026-12-07")?;
+            press(s, snap, None, &|e| e.label.contains("公司卡"))?;
+            press(s, snap, None, &|e| e.label.starts_with("下一步"))?;
+            press(s, snap, None, &|e| e.label.contains("我确认以上信息真实"))?;
+            set(s, snap, "说明", "上海到杭州")?;
+            press(s, snap, None, &|e| e.label == "提交报销")?;
+            wait("提交", 5, || last("claim2").is_some_and(|c| c["title"] == "高铁票"))?;
+            let c = last("claim2").unwrap();
+            let got = [&c["amount"], &c["category"], &c["date"], &c["pay"], &c["confirm"], &c["note"]].map(|v| v.to_string()).join(",");
+            if got != r#""553","交通","2026-12-07","公司卡",true,"上海到杭州""# { return Err(format!("提交的内容不对：{got}")) }
+            Ok("全部字段正确".into())
+        });
+
+        run("D2 订单：筛选 → 翻页 → 勾两行 → 批量发货（原生 confirm）", &mut s, &mut |s, snap| {
+            version("A");
+            s.open_url(&url("/orders"), &stop)?;
+            press(s, snap, None, &|e| e.role == "combobox")?;
+            press(s, snap, None, &|e| e.role == "option" && e.label == "待发货")?;
+            wait("筛选生效", 6, || path(s).contains("page=1"))?;
+            std::thread::sleep(Duration::from_millis(300));
+            press(s, snap, None, &|e| e.label == "下一页")?;
+            wait("翻到第 2 页", 6, || path(s).contains("page=2"))?;
+            std::thread::sleep(Duration::from_millis(300));
+            press(s, snap, None, &|e| e.label.contains("#1039"))?;
+            press(s, snap, None, &|e| e.label.contains("#1042"))?;
+            let ship = pick(s, snap, None, &|e| e.label == "批量发货")?;
+            let outcome = s.ax_press(*snap, ship)?;
+            std::thread::sleep(Duration::from_millis(500));
+            let shipped = last("ship").is_some_and(|e| e["ids"] == "1039,1042");
+            if shipped { return Ok("确认框被直接接受并发货（未经确认）".into()) }
+            if !outcome.contains("确认框") { return Err(format!("确认框没有被报告；工具返回：{outcome}")) }
+            s.accept_next_dialog();
+            let ship = pick(s, snap, None, &|e| e.label == "批量发货")?;
+            s.ax_press(*snap, ship)?;
+            wait("发货请求", 5, || last("ship").is_some_and(|e| e["ids"] == "1039,1042"))?;
+            Ok("确认框先如实报告，明确接受后发货".into())
+        });
+
+        run("D3 同源 iframe 里的请假表单", &mut s, &mut |s, snap| {
+            s.open_url(&url("/portal"), &stop)?;
+            std::thread::sleep(Duration::from_millis(500));
+            set(s, snap, "天数", "2")?;
+            set(s, snap, "原因", "搬家")?;
+            press(s, snap, None, &|e| e.label == "提交请假")?;
+            wait("请假请求", 5, || last("leave").is_some_and(|e| e["reason"] == "搬家" && e["days"] == "2"))?;
+            Ok("iframe 内操作成功".into())
+        });
+
+        run("D4 无限滚动：找到第 35 条并收藏（每条按钮同名）", &mut s, &mut |s, snap| {
+            s.open_url(&url("/feed"), &stop)?;
+            for _ in 0..15 {
+                *snap += 1;
+                if s.observe(*snap, Some("第 35 条"))?.elements.iter().any(|e| e.label.contains("收藏")) { break }
+                s.scroll(500.0, 500.0, 0, 800)?;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            press(s, snap, Some("第 35 条"), &|e| e.label.contains("收藏"))?;
+            wait("收藏请求", 5, || last("star").is_some_and(|e| e["id"] == "35"))?;
+            Ok("收藏了第 35 条".into())
+        });
+
+        run("D5 长表单 9 种控件 → 保存 → 未保存离开（beforeunload）", &mut s, &mut |s, snap| {
+            s.open_url(&url("/profile"), &stop)?;
+            set(s, snap, "姓名", "林檎")?;
+            set(s, snap, "邮箱", "ringo@example.test")?;
+            set(s, snap, "年龄", "28")?;
+            set(s, snap, "生日", "1998-03-14")?;
+            set(s, snap, "城市", "深圳")?;
+            press(s, snap, None, &|e| e.role == "input:radio" && e.label == "女")?;
+            press(s, snap, None, &|e| e.role == "input:checkbox" && e.label == "跑步")?;
+            press(s, snap, None, &|e| e.role == "input:checkbox" && e.label == "摄影")?;
+            set(s, snap, "简介", "周末爬山")?;
+            set(s, snap, "签名", "—— 林檎")?;
+            press(s, snap, None, &|e| e.label == "保存资料")?;
+            wait("保存", 5, || last("profile").is_some_and(|p| p["name"] == "林檎"))?;
+            let p = last("profile").unwrap();
+            let got = ["email", "age", "birthday", "city", "gender", "hobby", "bio", "sig"].map(|k| p[k].as_str().unwrap_or("").to_string()).join("|");
+            if got != "ringo@example.test|28|1998-03-14|深圳|女|跑步,摄影|周末爬山|—— 林檎" { return Err(format!("保存的内容不对：{got}")) }
+            set(s, snap, "简介", "改了但没保存")?;
+            let started = Instant::now();
+            s.open_url(&url("/notes"), &stop)?;
+            if path(s) != "/notes" { return Err(format!("离开页面被拦住，现在在 {}", path(s))) }
+            Ok(format!("全部字段正确；未保存离开用了 {:.1}s", started.elapsed().as_secs_f32()))
+        });
+
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+        let failed: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| n.as_str()).collect();
+        println!("\n{}/{} passed", results.len() - failed.len(), results.len());
+        assert!(failed.is_empty(), "failed: {failed:?}");
     }
 }

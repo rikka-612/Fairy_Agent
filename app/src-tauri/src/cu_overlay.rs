@@ -15,6 +15,8 @@ struct Active {
     full_overlay: bool,
     foreground: bool,
     esc_registered: bool,
+    /// Showing "Fairy is learning" while the user demonstrates a workflow.
+    learning: bool,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -90,7 +92,7 @@ pub fn cu_overlay_state() -> serde_json::Value {
         Some(a) => json!({
             "taskId": a.task_id, "app": a.app_name, "stopping": a.stopping,
             "fullOverlay": a.full_overlay, "foreground": a.foreground,
-            "visible": a.full_overlay || a.foreground, "esc": a.esc_registered,
+            "visible": a.full_overlay || a.foreground, "esc": a.esc_registered, "learning": a.learning,
         }),
         None => json!({ "fullOverlay": false, "foreground": false, "visible": false, "esc": false }),
     }
@@ -144,6 +146,30 @@ pub fn start(app: &AppHandle, task_id: &str, app_name: &str, full_overlay: bool)
     });
     let _ = publish(app, None, full_overlay);
     crate::presence::refresh(app);
+}
+
+/// The screen glow while the user demonstrates a workflow. It takes no Esc (the
+/// demonstration may need it) and gives way to a Computer Use task.
+pub fn start_learning(app: &AppHandle) {
+    {
+        let mut active = ACTIVE.lock().unwrap();
+        if active.is_some() {
+            return;
+        }
+        *active = Some(Active { full_overlay: true, learning: true, ..Default::default() });
+    }
+    let _ = publish(app, None, true);
+}
+
+pub fn end_learning(app: &AppHandle) {
+    {
+        let mut active = ACTIVE.lock().unwrap();
+        if !active.as_ref().is_some_and(|a| a.learning) {
+            return;
+        }
+        *active = None;
+    }
+    let _ = publish(app, None, false);
 }
 
 pub fn end(app: &AppHandle) {

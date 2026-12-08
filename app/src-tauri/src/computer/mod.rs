@@ -18,6 +18,8 @@
 #[cfg(any(target_os = "macos", windows))]
 mod actions;
 mod cdp;
+#[cfg(all(test, target_os = "macos"))]
+mod desktop_e2e;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -52,6 +54,8 @@ pub(crate) const OBSERVE_BUDGET: std::time::Duration = std::time::Duration::from
 /// Hard ceilings per task, whatever the StallGuard thinks of its progress.
 const MAX_STEPS: usize = 200;
 const MAX_RUNTIME: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How long a CDP hand-off waits for the user to finish (login, CAPTCHA) and resume.
+const HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 /// Screenshots and control lists kept in the history (older ones are replaced by a line):
 /// enough that scrolling down does not make the model forget what was above.
 const KEEP_IMAGES: usize = 5;
@@ -1302,6 +1306,13 @@ fn cdp_tools() -> Value {
             }, "required": ["text"]}
         }},
         {"type": "function", "function": {
+            "name": "accept_dialog",
+            "description": "页面的原生确认框默认会被自动取消并在工具结果里告诉你。只有当确认框问的正是用户要你做的事时，才调用本工具，然后重做刚才触发确认框的操作。",
+            "parameters": {"type": "object", "properties": {
+                "reason": {"type": "string", "description": "为什么这是用户要做的事"}
+            }, "required": ["reason"]}
+        }},
+        {"type": "function", "function": {
             "name": "wait_for_user",
             "description": "遇到登录墙、验证码或人机验证时调用：弹出 Fairy 内置浏览器窗口让用户手动完成操作，用户点「继续」后再继续执行。",
             "parameters": {"type": "object", "properties": {
@@ -1406,12 +1417,14 @@ async fn execute_cdp_loop(
     let mut round: usize = 0;
     let mut steps: usize = 0;
     let started_at = std::time::Instant::now();
+    // Time spent waiting for the user in a hand-off does not count as running.
+    let mut handed_off = std::time::Duration::ZERO;
 
     loop {
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
-        if started_at.elapsed() >= MAX_RUNTIME {
+        if started_at.elapsed().saturating_sub(handed_off) >= MAX_RUNTIME {
             return Err(format!("已运行超过 {} 分钟仍未完成，已自动停止", MAX_RUNTIME.as_secs() / 60));
         }
         compact_history(&mut msgs);
@@ -1615,6 +1628,10 @@ async fn execute_cdp_loop(
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
                             if text.is_empty() { (false, "笔记为空".into()) } else { (true, format!("已记下：{text}")) }
                         }
+                        "accept_dialog" => {
+                            sess.lock().unwrap().accept_next_dialog();
+                            (true, "下一个确认框将被接受，请重做刚才触发它的操作。".into())
+                        }
                         "wait_for_user" => {
                             let reason = args["reason"].as_str().unwrap_or("请在内置浏览器中完成手动操作").trim().to_string();
                             let (tx, rx) = oneshot::channel::<()>();
@@ -1625,18 +1642,28 @@ async fn execute_cdp_loop(
                                 app,
                                 &format!("⏸️ 后台浏览器需要你协助：{reason}\n请在电脑上的 Fairy 浏览器里完成操作；完成后点「我已完成，继续」，或直接回复「继续」。"),
                             );
-                            let resumed = match futures_util::future::select(Box::pin(rx), Box::pin(until_stopped(stop))).await {
-                                futures_util::future::Either::Left((Ok(()), _)) => true,
-                                _ => false,
+                            // Bounded, so an unanswered hand-off cannot hold the Computer
+                            // Use lock (and every later task) forever. Closing the window
+                            // drops the sender and ends the wait right away.
+                            let waited = std::time::Instant::now();
+                            let answer = tokio::time::timeout(HANDOFF_TTL, rx);
+                            let outcome = match futures_util::future::select(Box::pin(answer), Box::pin(until_stopped(stop))).await {
+                                futures_util::future::Either::Left((Ok(Ok(())), _)) => Some(true),
+                                futures_util::future::Either::Left((Ok(Err(_)), _)) => Some(false),
+                                _ => None,
                             };
+                            handed_off += waited.elapsed();
                             st.computer.cdp_handoff.lock().unwrap().take();
                             if stop.load(Ordering::SeqCst) {
                                 return Err("已停止".into());
                             }
-                            if resumed {
-                                (true, "用户已完成手动操作并让你继续，请先 observe 检查当前页面状态。".into())
-                            } else {
-                                (false, "用户取消或关闭了手动协助窗口。".into())
+                            match outcome {
+                                Some(true) => (true, "用户已完成手动操作并让你继续，请先 observe 检查当前页面状态。".into()),
+                                Some(false) => (false, "用户关闭了手动协助窗口，没有完成操作。如果没有这一步就无法继续，请调用 finish 如实说明需要用户做什么。".into()),
+                                None => (false, format!(
+                                    "等了 {} 分钟用户仍未完成手动操作。如果没有这一步就无法继续，请调用 finish 如实说明需要用户做什么。",
+                                    HANDOFF_TTL.as_secs() / 60,
+                                )),
                             }
                         }
                         "wait" => {
@@ -1805,6 +1832,7 @@ fn format_step(name: &str, args: &Value) -> String {
         "clipboard_write" => "写入剪贴板".into(),
         "window_control" => format!("窗口操作 {}", args["action"].as_str().unwrap_or("")),
         "wait_for_user" => "等待用户协助".into(),
+        "accept_dialog" => "确认网页对话框".into(),
         "wait" => format!("等待 {}ms", args["ms"].as_u64().unwrap_or(500)),
         "finish" => "完成操作".into(),
         other => other.into(),
@@ -1834,6 +1862,17 @@ pub(crate) fn open_cdp_browser_window(app: &AppHandle) {
         .build()
         {
             let _ = w.set_focus();
+            // Closing the window answers a pending hand-off: the task learns the user
+            // walked away instead of waiting out the full timeout.
+            let handle = h.clone();
+            w.on_window_event(move |event| {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    let dropped = handle.state::<App>().computer.cdp_handoff.lock().unwrap().take();
+                    if dropped.is_some() {
+                        log!("computer: CDP hand-off window closed; telling the task");
+                    }
+                }
+            });
         }
     });
 }

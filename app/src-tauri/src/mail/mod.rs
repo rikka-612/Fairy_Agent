@@ -575,33 +575,6 @@ fn process_pending(app: &AppHandle, acc: &Account, revision: u64, synced: bool) 
     store::expire_bodies(&st.mail.db, &acc.address, KEEP_BODY_DAYS);
 }
 
-/// Technical email-delivery / header metadata that should never pollute the user's
-/// long-term `facts` layer.
-fn is_mail_tech_noise(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "服务器验证未通过",
-        "未通过服务器验证",
-        "发件服务器验证",
-        "验证未通过",
-        "发件人身份存疑",
-        "spf",
-        "dkim",
-        "dmarc",
-        "mx记录",
-        "mx 记录",
-        "dns异常",
-        "dns 异常",
-        "dns解析",
-        "dns 解析",
-        "外部阅读器链接",
-        "阅读器打开",
-        "附件为pdf",
-        "系统建议联系收件人检查地址",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
-}
-
 /// What a message says about the user's life goes to the facts layer (facts.rs),
 /// marked as coming from mail: shown as "邮件里的说法", never put in the profile,
 /// deleted with the message. Not from suspicious mail or newsletters.
@@ -612,7 +585,7 @@ fn remember(st: &App, p: &parse::Parsed, t: &triage::Triage) -> Result<(), Strin
     let source = format!("email:{}", p.id);
     let existing = st.mail.db.facts_from(&source);
     let day = chrono::DateTime::from_timestamp(p.date, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default();
-    for text in t.facts.iter().filter(|text| !is_mail_tech_noise(text) && !existing.iter().any(|fact| fact.text == **text)) {
+    for text in t.facts.iter().filter(|text| !existing.iter().any(|fact| fact.text == **text)) {
         let f = crate::facts::Fact {
             text: text.clone(),
             kind: "事件".into(),

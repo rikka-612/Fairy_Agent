@@ -6,6 +6,10 @@ let initialized = false;
 let localError = "";
 
 const ask = (type, args = {}) => chrome.runtime.sendMessage({ type, ...args });
+// Asked for once, at the first recording: a demonstration often crosses sites (a
+// single sign-on page, a portal's sub-sites), and each new site would pause it.
+const ALL_SITES = ["https://*/*", "http://*/*"];
+let allSites = false;
 
 async function refresh() {
   state = await ask("status");
@@ -24,6 +28,8 @@ async function refresh() {
   el("start").disabled = !origin;
   el("start").textContent = state.armed ? "授权并开始录制" : "开始示范录制";
   el("authorize").disabled = !origin;
+  allSites = await chrome.permissions.contains({ origins: ALL_SITES }).catch(() => false);
+  el("authorize").hidden = allSites;
   el("stop").hidden = !state.recording && !state.armed;
   const message = localError || state.error || (state.unavailable ? "录制已暂停。登录后会继续，也可授权当前网站。" : "");
   el("notice").textContent = message;
@@ -42,8 +48,11 @@ el("pair").addEventListener("submit", async event => {
 async function grant(type) {
   if (!origin) return;
   try {
+    // If the permission bubble closes this popup, the background finishes the job.
+    // Not awaited: the request below must run in the popup's user gesture.
+    void ask("pending_grant", { kind: type, tabId: tab.id, origin });
     // This call must run in the popup's user gesture.
-    if (!await chrome.permissions.request({ origins: [origin] })) localError = "请允许扩展访问当前网站";
+    if (!await chrome.permissions.request({ origins: ALL_SITES })) localError = "请允许扩展访问网站，录制才能进行";
     else localError = (await ask(type, { tabId: tab.id })).error || "";
   } catch {
     localError = "无法授权当前网站";

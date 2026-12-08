@@ -5,6 +5,7 @@ mod checklists;
 mod scout;
 mod computer;
 mod config;
+mod docpages;
 mod cu_overlay;
 mod context;
 mod db;
@@ -1379,6 +1380,8 @@ fn stop(state: State<App>) {
 
 pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
     let st = app.state::<App>();
+    // Esc on the overlay of a running workflow.
+    if task_id.starts_with("workflow:") { return st.workflows.stop_run() }
     // Stop Computer Use before dropping its consent receiver.
     st.computer.stop(task_id);
     let Some(updated) = st.tasks.update_active(task_id, |t| {
@@ -2430,6 +2433,7 @@ pub fn run() {
             workflows::workflow_open_extension_dir,
             workflows::workflow_list_cmd,
             workflows::workflow_run_cmd,
+            workflows::workflow_set_fields_cmd,
             workflows::workflow_answer_checkpoint,
             wechat::wechat_status,
             wechat::wechat_qr_start,

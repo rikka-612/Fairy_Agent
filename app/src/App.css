@@ -2287,6 +2287,12 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   pointer-events: none;
   overflow: hidden;
 }
+/* Learning (recording a demonstration): the same HUD in violet, watching rather than acting. */
+.cuo-learning {
+  --cuo-blue: 138, 92, 255;
+  --cuo-cyan: 196, 160, 255;
+  --cuo-navy: 24, 10, 48;
+}
 .cuo-glow {
   position: absolute;
   inset: 0;
@@ -2870,6 +2876,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .workflow-card label code { font-size: 11px; color: var(--fg-3); }
 .workflow-card textarea { font: inherit; color: inherit; background: var(--fill); border: 1px solid var(--border); border-radius: 6px; }
 .workflow-card button:disabled { opacity: .5; cursor: default; }
+.workflow-steps { margin: 0; padding-left: 20px; color: var(--fg-2, var(--fg)); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 
 /* ---- In-card /usage detail view ---- */
 .usage-back-btn {
@@ -3077,3 +3084,11 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   color: var(--fg-3);
   font-size: 12.5px;
 }
+
+/* Workflow card: how each field is filled on later runs. */
+.workflow-fields { display: grid; gap: 6px; margin-bottom: 8px; padding: 8px; border-radius: 8px; background: var(--material-strong); box-shadow: var(--edge); }
+.workflow-fields > span { font-weight: 600; color: var(--fg); }
+.workflow-field { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.workflow-field b { font-weight: 500; min-width: 6em; color: var(--fg-2); }
+.workflow-field small { color: var(--fg-3); }
+.workflow-fields button { justify-self: start; }

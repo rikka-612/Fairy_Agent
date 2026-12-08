@@ -86,9 +86,20 @@ pub fn setup(app: &AppHandle) {
             let Ok(text) = std::fs::read_to_string(&f) else { continue };
             let _ = std::fs::remove_file(&f);
             let cmd: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let out = run(&app, &cmd);
             let name = f.file_name().unwrap_or_default().to_owned();
-            let _ = std::fs::write(d.join("out").join(name), serde_json::to_string_pretty(&out).unwrap_or_default());
+            let target = d.join("out").join(name);
+            // A background op (e.g. a turn that waits on a workflow confirmation) runs on
+            // its own thread, so later ops can answer it.
+            if cmd["background"] == true {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let out = run(&app, &cmd);
+                    let _ = std::fs::write(target, serde_json::to_string_pretty(&out).unwrap_or_default());
+                });
+                continue;
+            }
+            let out = run(&app, &cmd);
+            let _ = std::fs::write(target, serde_json::to_string_pretty(&out).unwrap_or_default());
         }
     });
 }
@@ -193,6 +204,27 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
             json!({"ok": true})
         }
         "dump" => dump(app),
+        // Browser bridge: a fresh pairing code and the port, as the pairing card shows.
+        "bridge" => {
+            if cmd["renew"] == true { let _ = st.workflows.renew_code(); }
+            st.workflows.eval_state(app)
+        }
+        // Wait for a workflow confirmation card; answer it when `allow` is given.
+        "checkpoint" => {
+            let max = Duration::from_secs(cmd["max"].as_u64().unwrap_or(300));
+            let start = std::time::Instant::now();
+            let code = loop {
+                if let Some(code) = st.workflows.checkpoint_code() { break Some(code) }
+                if start.elapsed() > max { break None }
+                std::thread::sleep(Duration::from_millis(300));
+            };
+            let Some(code) = code else { return json!({"pending": false}) };
+            let text = st.fairy.all_messages().iter().rev()
+                .find(|m| m.action_approval.as_ref().is_some_and(|a| a.code == code)).map(|m| m.text.clone());
+            let answered = cmd["allow"].as_bool().map(|allow| st.workflows.answer_pending_checkpoint(app, allow));
+            json!({"pending": true, "text": text, "answered": answered})
+        }
+        "workflows" => st.workflows.eval_state(app),
         other => json!({"error": format!("unknown op {other}")}),
     }
 }
