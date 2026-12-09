@@ -322,7 +322,7 @@ html:not(.vibrant) .card.glass {
 }
 .main-row { margin-bottom: 16px; }
 .turn.live .bubble { animation: zzz-pop 0.42s var(--pop) both; }
-.main-chat > .main-row:last-child { animation: zzz-pop 0.42s var(--pop) both; transform-origin: 0 0; }
+.main-chat > .main-row.enter { animation: zzz-pop 0.42s var(--pop) both; transform-origin: 0 0; }
 .main-chat > .main-row.user:last-child { transform-origin: 100% 100%; }
 .main-eye {
   width: 34px;
@@ -562,7 +562,7 @@ html:not(.vibrant) .card.glass {
 
 @media (prefers-reduced-motion: reduce) {
   .chip, .pill-slot, .card-stage.intro, .card-stage.intro .card-inner::after, .turn.live .bubble,
-  .main-chat > .main-row:last-child, .slash-popover, .tracker-popover, .history-drawer, .welcome-pill.bad { animation: none !important; }
+  .main-chat > .main-row.enter, .slash-popover, .tracker-popover, .history-drawer, .welcome-pill.bad { animation: none !important; }
 }
 
 /* Reply capsule above the composer: a slim dark capsule with a black ring, the

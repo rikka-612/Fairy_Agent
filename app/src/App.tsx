@@ -698,6 +698,27 @@ const MainChat = memo(function MainChat({
   // What every row may show besides its own message: approvals waiting, WeChat linked.
   const shared = JSON.stringify([view?.pending, view?.pendingActionApproval, view?.pendingWorkflowCheckpoint, wechatConnected]);
   const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
+  // Rows pop in once, when a message is new: not on every re-render, not when it
+  // stops being the last row, and not when Fairy's streamed reply (which popped in
+  // as the live row) is swapped for the saved message. (A `:last-child` animation
+  // replayed on all of those and made bubbles flash whenever Fairy spoke.)
+  const seenIds = useRef<Set<string> | null>(null);
+  const latestId = useRef<string | undefined>(undefined);
+  const enterIds = useRef(new Set<string>());
+  if (seenIds.current === null) {
+    seenIds.current = new Set(messages.map(({ message }) => message.id));
+  } else {
+    const seen = seenIds.current;
+    const after = latestId.current ? messages.findIndex(({ message }) => message.id === latestId.current) : -1;
+    messages.forEach(({ message }, i) => {
+      if (seen.has(message.id)) return;
+      seen.add(message.id);
+      // Older messages loaded by scrolling up are not new; a reply that was streaming
+      // is already on screen.
+      if (i > after && !(message.role === "fairy" && live !== null)) enterIds.current.add(message.id);
+    });
+  }
+  latestId.current = messages[messages.length - 1]?.message.id;
   const triggerReply = (m: MainMsg, copyText: string, e: React.MouseEvent<HTMLButtonElement>) => {
     const row = e.currentTarget.closest<HTMLElement>(".main-row");
     const bubble = row?.querySelector<HTMLElement>(m.role === "user" ? ".bubble" : ".main-say") ?? null;
@@ -717,12 +738,13 @@ const MainChat = memo(function MainChat({
       )}
       {messages.slice(-shown).map(({ message: m, text, files, displayText }) => {
         const quote = m.replyTo ? quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0]) : "";
-        const sig = `${shared}|${highlightedId === m.id}|${m.id === lastFairyId}|${quote}|${JSON.stringify(m)}`;
+        const enter = enterIds.current.has(m.id) ? "enter" : "";
+        const sig = `${shared}|${highlightedId === m.id}|${m.id === lastFairyId}|${enter}|${quote}|${JSON.stringify(m)}`;
         return <ChatRow key={m.id} sig={sig}>{() => {
         const actions = <MessageActions text={displayText} onReply={(e) => triggerReply(m, displayText, e)} />;
         return m.role === "user" ? (
           <div
-            className={`main-row user ${m.reaction ? "has-reaction" : ""} ${highlightedId === m.id ? "flash" : ""}`}
+            className={`main-row user ${enter} ${m.reaction ? "has-reaction" : ""} ${highlightedId === m.id ? "flash" : ""}`}
             data-msg-id={m.id}
             key={m.id}
           >
@@ -753,7 +775,7 @@ const MainChat = memo(function MainChat({
             </div>
           </div>
         ) : (
-          <div className={`main-row fairy ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
+          <div className={`main-row fairy ${enter} ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
             <div className="main-eye">
               {(() => {
                 const waiting =
@@ -850,7 +872,7 @@ const MainChat = memo(function MainChat({
         }}</ChatRow>;
       })}
       {live !== null && (
-        <div className="main-row fairy">
+        <div className="main-row fairy enter">
           <div className="main-eye">
             <FairyEye size={MAIN_EYE} state="thinking" />
           </div>
