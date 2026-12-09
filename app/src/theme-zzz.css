@@ -564,3 +564,31 @@ html:not(.vibrant) .card.glass {
   .chip, .pill-slot, .card-stage.intro, .card-stage.intro .card-inner::after, .turn.live .bubble,
   .main-chat > .main-row:last-child, .slash-popover, .tracker-popover, .history-drawer, .welcome-pill.bad { animation: none !important; }
 }
+
+/* Reply capsule above the composer: a slim dark capsule with a black ring, the
+   quoted speaker as a small heavy tag, and room below so it does not touch the
+   composer's ring. */
+.reply-row { padding: 0 10px 10px; }
+.reply-pill {
+  height: 28px;
+  gap: 7px;
+  padding: 0 4px 0 10px;
+  background: var(--panel-2);
+  box-shadow: 0 0 0 2px var(--ink), inset 0 0 0 1px var(--line);
+  font-size: 12.5px;
+}
+.reply-pill.user { background: var(--panel-2); }
+.reply-pill-ico { color: var(--signal); }
+.reply-pill-who {
+  padding: 3px 7px 3px 6px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--signal);
+  font: italic 800 11px/1 var(--font-display);
+}
+.reply-pill.user .reply-pill-ico, .reply-pill.user .reply-pill-who,
+.reply-flyer.user .reply-pill-ico, .reply-flyer.user .reply-pill-who { color: var(--lime); }
+.reply-pill-text { color: var(--fg-2); }
+.reply-pill-x { width: 20px; height: 20px; color: var(--fg-3); }
+.reply-pill-x:hover { background: var(--ink); color: var(--fg); }
+.reply-flyer { box-shadow: 0 0 0 2px var(--ink); }

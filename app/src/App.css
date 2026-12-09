@@ -1699,7 +1699,8 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .reply-pill.user .reply-pill-who,
 .reply-flyer.user .reply-pill-ico,
 .reply-flyer.user .reply-pill-who { color: var(--accent); }
-.reply-pill-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
+/* Its own line height: with `overflow: hidden`, line-height 1 cut off descenders (the y in "Key"). */
+.reply-pill-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.45; color: var(--fg-2); }
 .reply-pill-x {
   flex: none;
   width: 17px;
