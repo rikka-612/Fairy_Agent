@@ -233,14 +233,29 @@ fn final_reply(raw: &str) -> Option<String> {
     (clean.is_empty() == raw.trim().is_empty()).then_some(clean)
 }
 
-/// A `prompt_cache_key` for OpenAI: requests with the same instructions (the same
-/// kind of work) share one, which steers them to where their prefix is cached.
-fn cache_key(instructions: &str, model: &str) -> String {
+/// A `prompt_cache_key` for OpenAI. With `first` (the conversation's first input
+/// item) each conversation or task gets its own; without it, requests with the same
+/// instructions (one kind of background job) share one.
+fn cache_key(instructions: &str, model: &str, first: Option<&Value>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     instructions.hash(&mut h);
     model.hash(&mut h);
+    if let Some(f) = first {
+        f.to_string().hash(&mut h);
+    }
     format!("fairy-{:016x}", h.finish())
+}
+
+/// On the ChatGPT plan the key alone rarely reaches a cached prefix: in a test on
+/// 2026-12-09 a growing 4–7k-token conversation hit the cache on 1 call of 10 with
+/// the key alone, and on 10 of 15 when the key was also sent as the session headers.
+fn with_cache_session(req: reqwest::RequestBuilder, provider: &str, key: &str) -> reqwest::RequestBuilder {
+    if provider == "chatgpt-plan" {
+        req.header("session_id", key).header("conversation_id", key)
+    } else {
+        req
+    }
 }
 
 /// Thinking effort for background (JSON) jobs on the Responses API: the one chosen
@@ -977,12 +992,12 @@ impl Llm {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
+        let key = cache_key(&instructions, model, None);
         if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
-            body["prompt_cache_key"] = json!(cache_key(&instructions, model));
+            body["prompt_cache_key"] = json!(key);
         }
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
-        let resp = http
-            .post(&url)
+        let resp = with_cache_session(http.post(&url), provider, &key)
             .bearer_auth(token)
             .json(&body)
             .timeout(std::time::Duration::from_secs(if web_search { 240 } else { 120 }))
@@ -1373,6 +1388,7 @@ impl Llm {
         is_bg_fast: bool,
     ) -> ResponsesAttempt {
         let (instructions, input) = messages_to_responses_input(messages);
+        let key = cache_key(&instructions, model, input.first());
         let mut body = json!({
             "model": model,
             "stream": true,
@@ -1383,7 +1399,7 @@ impl Llm {
             body["instructions"] = json!(instructions);
         }
         if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
-            body["prompt_cache_key"] = json!(cache_key(&instructions, model));
+            body["prompt_cache_key"] = json!(key);
         }
         let has_tools = tools.is_some();
         if let Some(t) = tools {
@@ -1396,7 +1412,7 @@ impl Llm {
             }
         }
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
-        let resp = match http.post(&url).bearer_auth(token).json(&body).send().await {
+        let resp = match with_cache_session(http.post(&url), provider, &key).bearer_auth(token).json(&body).send().await {
             Ok(r) => r,
             Err(e) => {
                 return ResponsesAttempt::PreOutputErr {

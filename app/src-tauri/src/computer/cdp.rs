@@ -101,9 +101,37 @@ pub(crate) struct CdpSession {
     dialog_note: Option<String>,
     /// Accept (instead of decline) the next confirm/prompt the page opens.
     accept_dialog: bool,
-    /// Downloads begun (guid → file name) and finished (full paths, not yet reported).
-    download_names: std::collections::HashMap<String, String>,
+    /// Downloads under way (by guid), and those finished or failed since last reported.
+    downloads: std::collections::HashMap<String, Download>,
     downloads_done: Vec<String>,
+    downloads_failed: Vec<String>,
+}
+
+/// A download under way, from the browser's progress events.
+struct Download {
+    name: String,
+    received: u64,
+    total: u64,
+    /// When `received` last grew (or the download began).
+    changed: Instant,
+}
+
+/// A download still under way, as reported to the task.
+pub(crate) struct PendingDownload {
+    pub name: String,
+    pub received: u64,
+    pub total: u64,
+    /// How long since it last received any bytes.
+    pub idle: Duration,
+}
+
+/// Downloads finished (full paths) and failed (file names) since the last report, and
+/// those still under way.
+#[derive(Default)]
+pub(crate) struct DownloadReport {
+    pub done: Vec<String>,
+    pub failed: Vec<String>,
+    pub pending: Vec<PendingDownload>,
 }
 
 /// Make the profile download PDFs instead of showing them in Chrome's viewer (the
@@ -191,7 +219,7 @@ impl CdpSession {
     fn finish_launch(child: Child, ws: LocalWs, port: u16) -> Result<Self, String> {
         let mut session = Self {
             child, ws, next_id: 1, dialog_note: None, accept_dialog: false,
-            download_names: Default::default(), downloads_done: Vec::new(),
+            downloads: Default::default(), downloads_done: Vec::new(), downloads_failed: Vec::new(),
         };
         session.call("Page.enable", json!({}))?;
         session.call("Runtime.enable", json!({}))?;
@@ -395,27 +423,56 @@ impl CdpSession {
         match msg["method"].as_str() {
             Some("Browser.downloadWillBegin" | "Page.downloadWillBegin") => {
                 let name = p["suggestedFilename"].as_str().unwrap_or("download").to_string();
-                self.download_names.insert(guid, name);
+                self.downloads.insert(guid, Download { name, received: 0, total: 0, changed: Instant::now() });
             }
-            Some("Browser.downloadProgress" | "Page.downloadProgress") if p["state"] == "completed" => {
-                if let (Some(name), Some(dir)) = (self.download_names.remove(&guid), download_dir()) {
-                    self.downloads_done.push(dir.join(name).to_string_lossy().to_string());
+            Some("Browser.downloadProgress" | "Page.downloadProgress") => {
+                let state = p["state"].as_str().unwrap_or_default();
+                if state == "inProgress" {
+                    if let Some(d) = self.downloads.get_mut(&guid) {
+                        let received = p["receivedBytes"].as_u64().unwrap_or(d.received);
+                        if received > d.received {
+                            d.changed = Instant::now();
+                        }
+                        d.received = received;
+                        d.total = p["totalBytes"].as_u64().unwrap_or(d.total);
+                    }
+                    return;
                 }
-            }
-            Some("Browser.downloadProgress" | "Page.downloadProgress") if p["state"] == "canceled" => {
-                self.download_names.remove(&guid);
+                let Some(d) = self.downloads.remove(&guid) else { return };
+                if state == "completed" {
+                    // Chrome renames a file that already exists ("x (1).pdf"); newer
+                    // versions say where it went.
+                    let path = p["filePath"].as_str().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+                        download_dir().map(|dir| dir.join(&d.name).to_string_lossy().to_string())
+                    });
+                    if let Some(path) = path {
+                        self.downloads_done.push(path);
+                    }
+                } else if state == "canceled" {
+                    self.downloads_failed.push(d.name);
+                }
             }
             _ => {}
         }
     }
 
-    /// Downloads finished since the last call (events are read while calls wait, so
-    /// this makes one cheap call first), and how many are still in progress.
-    pub(crate) fn take_downloads(&mut self) -> (Vec<String>, usize) {
-        if !self.download_names.is_empty() {
+    /// Downloads finished or failed since the last call, and those still under way
+    /// (events are read while calls wait, so this makes one cheap call first).
+    pub(crate) fn take_downloads(&mut self) -> DownloadReport {
+        if !self.downloads.is_empty() {
             let _ = self.eval_value("1");
         }
-        (std::mem::take(&mut self.downloads_done), self.download_names.len())
+        let mut pending: Vec<PendingDownload> = self
+            .downloads
+            .values()
+            .map(|d| PendingDownload { name: d.name.clone(), received: d.received, total: d.total, idle: d.changed.elapsed() })
+            .collect();
+        pending.sort_by(|a, b| a.name.cmp(&b.name));
+        DownloadReport {
+            done: std::mem::take(&mut self.downloads_done),
+            failed: std::mem::take(&mut self.downloads_failed),
+            pending,
+        }
     }
 
     fn eval_value(&mut self, expression: &str) -> Result<Value, String> {
@@ -1547,9 +1604,9 @@ mod download_live {
         println!("open_url: {r:?}");
         let mut got = Vec::new();
         for _ in 0..20 {
-            let (done, pending) = s.take_downloads();
-            got.extend(done);
-            if !got.is_empty() && pending == 0 { break; }
+            let r = s.take_downloads();
+            got.extend(r.done);
+            if !got.is_empty() && r.pending.is_empty() { break; }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         println!("downloads: {got:?}");
