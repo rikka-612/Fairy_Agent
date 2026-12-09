@@ -275,6 +275,12 @@ fn start_browser(bin: &Path, profile_dir: &Path, stop: &AtomicBool) -> Result<(C
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+        // A scripted run (evaldrive) has its own HOME, without the login keychain;
+        // Chrome then never opened its DevTools port.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("RIKKA_EVAL_DIR").is_some() || std::env::var_os("FAIRY_MOCK_KEYCHAIN").is_some() {
+            cmd.arg("--use-mock-keychain");
+        }
 
         #[cfg(windows)]
         {
