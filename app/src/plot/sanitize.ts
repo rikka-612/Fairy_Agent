@@ -85,7 +85,22 @@ const ALLOWED_ATTRS = new Set([
   "markerHeight",
   "markerUnits",
   "preserveAspectRatio",
+  "class",
+  "role",
+  "font-style",
+  "baseline-shift",
+  "alignment-baseline",
 ]);
+
+/**
+ * Classes of the diagram design system (App.css, `.md figure.chart svg`): the model
+ * names one, the app decides colour, type and dark mode. Anything else is dropped.
+ */
+const RAMPS = ["gray", "blue", "teal", "green", "amber", "coral", "pink", "purple", "red"];
+const ALLOWED_CLASSES = new Set(["t", "ts", "th", "box", "arr", "leader", ...RAMPS.map((r) => `c-${r}`)]);
+
+/** Design width diagrams are drawn for: shown 1:1 when there is room, scaled down otherwise. */
+const DESIGN_WIDTH = 480;
 
 const LOCAL_URL_RE = /^\s*url\(\s*#([A-Za-z_][\w-]*)\s*\)\s*$/i;
 const FORBIDDEN_SCHEME_RE = /\b(?:https?|data|javascript|vbscript|file)\s*:/i;
@@ -113,6 +128,30 @@ function ensureSvgXmlns(src: string): string {
   if (/\bxmlns\s*=/.test(tag)) return trimmed;
   const injected = tag.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
   return injected + trimmed.slice(tag.length);
+}
+
+/**
+ * The built-in arrowhead: a diagram that points at `url(#arrow)` without defining it
+ * gets one, drawn in the colour of the line it ends (`context-stroke`, see App.css).
+ * Returns the markup to add, or "" (a plain walk, so it runs on any DOM).
+ */
+function arrowDefs(root: Element, prefix: string): string {
+  const id = `${prefix}arrow`;
+  const ref = `url(#${id})`;
+  let used = false;
+  let defined = false;
+  const walk = (el: Element) => {
+    if (el.getAttribute("id") === id) defined = true;
+    if (["marker-end", "marker-start", "marker-mid"].some((a) => el.getAttribute(a) === ref)) used = true;
+    for (const c of Array.from(el.childNodes)) if (c.nodeType === 1) walk(c as Element);
+  };
+  walk(root);
+  if (!used || defined) return "";
+  return (
+    `<defs><marker id="${id}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">` +
+    `<path class="arrowhead" d="M2 1L8 5L2 9" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `</marker></defs>`
+  );
 }
 
 export function sanitizeSvg(src: string): string {
@@ -182,6 +221,16 @@ export function sanitizeSvg(src: string): string {
       }
 
       const val = attr.value;
+      if (name === "class") {
+        const kept = val.split(/\s+/).filter((c) => ALLOWED_CLASSES.has(c));
+        if (kept.length) el.setAttribute("class", kept.join(" "));
+        else el.removeAttribute("class");
+        continue;
+      }
+      if (name === "role" && val !== "img") {
+        el.removeAttribute(name);
+        continue;
+      }
       if (FORBIDDEN_SCHEME_RE.test(val)) {
         el.removeAttribute(name);
         continue;
@@ -236,15 +285,25 @@ export function sanitizeSvg(src: string): string {
   }
 
   if (!root.getAttribute("viewBox")) {
-    const w = origW ?? 480;
+    const w = origW ?? DESIGN_WIDTH;
     const h = origH ?? 300;
     root.setAttribute("viewBox", `0 0 ${w} ${h}`);
   }
   root.removeAttribute("width");
   root.removeAttribute("height");
+  const arrow = arrowDefs(root, prefix);
+  // Drawn in CSS pixels: 1:1 up to its own width (text stays at its design size),
+  // scaled down when the message is narrower. Never stretched up.
+  const vb = (root.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
+    root.setAttribute("width", String(vb[2]));
+    root.setAttribute("height", String(vb[3]));
+  }
+  root.setAttribute("class", "fig");
 
   try {
-    return new XMLSerializer().serializeToString(root);
+    const out = new XMLSerializer().serializeToString(root);
+    return arrow ? out.replace(/^(<svg\b[^>]*?)(\/?)>/, (_, open: string, selfClose: string) => (selfClose ? `${open}>${arrow}</svg>` : `${open}>${arrow}`)) : out;
   } catch (err) {
     return errorBox(err instanceof Error ? err.message : "SVG 序列化失败", src);
   }

@@ -1,3 +1,4 @@
+import { bakeFigureStyles } from "./plot/fit";
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { copyFromButton } from "./clipboard";
@@ -164,6 +165,7 @@ function figureImage(svg: SVGSVGElement) {
   const h = Math.max(1, Math.round(height * scale));
   const style = getComputedStyle(svg);
   const clone = svg.cloneNode(true) as SVGSVGElement;
+  bakeFigureStyles(svg, clone);
   clone.setAttribute("width", String(w));
   clone.setAttribute("height", String(h));
   clone.setAttribute("color", style.color);

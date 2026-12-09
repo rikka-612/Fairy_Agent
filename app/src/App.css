@@ -835,6 +835,8 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 .md figure.chart .chart-canvas svg {
   display: block;
+}
+.md figure.chart .chart-canvas svg:not(.fig) {
   width: 100%;
   height: auto;
   max-height: 360px;
@@ -842,6 +844,71 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .md figure.chart .chart-src {
   margin-top: 6px;
 }
+
+/* A diagram sits on paper, not on the code-block grey: pastel boxes on grey went flat. */
+.md figure.chart:has(> .chart-canvas > svg.fig) { background: rgba(255, 255, 255, 0.82); }
+@media (prefers-color-scheme: dark) {
+  .md figure.chart:has(> .chart-canvas > svg.fig) { background: rgba(255, 255, 255, 0.045); }
+}
+/* Diagram design system for ```svg figures (see figure.rs for what the model is told).
+   The model names a class; colour, type and dark mode come from here. */
+.md figure.chart .chart-canvas svg.fig {
+  /* width/height attributes = the viewBox: 1:1, shrunk to fit a narrow message. */
+  margin: 0 auto;
+  max-width: 100%;
+  height: auto;
+  color: var(--fg);
+  font-family: inherit;
+  --fig-line: rgba(60, 60, 67, 0.55);
+  --fig-box: rgba(255, 255, 255, 0.72);
+  --fig-box-line: rgba(60, 60, 67, 0.32);
+  --fig-t2: var(--fg-2);
+}
+.fig text { font-family: inherit; }
+.fig text:not([fill]):not([class]) { fill: var(--fg); }
+.fig .t { font-size: 14px; font-weight: 400; fill: var(--fg); }
+.fig .th { font-size: 14px; font-weight: 600; fill: var(--fg); }
+.fig .ts { font-size: 12px; font-weight: 400; fill: var(--fig-t2); }
+.fig .box { fill: var(--fig-box); stroke: var(--fig-box-line); stroke-width: 0.75; }
+.fig .arr { fill: none; stroke: var(--fig-line); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.fig .leader { fill: none; stroke: var(--fig-line); stroke-width: 0.75; stroke-dasharray: 3 3; }
+.fig .arrowhead { stroke: var(--fig-line); stroke: context-stroke; }
+/* A ramp class on a shape, or on a group around shapes and their text. */
+.fig :is(rect, circle, ellipse, polygon, path):is([class~="c-gray"], [class~="c-blue"], [class~="c-teal"], [class~="c-green"], [class~="c-amber"], [class~="c-coral"], [class~="c-pink"], [class~="c-purple"], [class~="c-red"]),
+.fig g[class*="c-"] > :is(rect, circle, ellipse, polygon, path:not(.arr):not(.leader)) {
+  fill: var(--f);
+  stroke: var(--s);
+  stroke-width: 0.75;
+}
+.fig g[class*="c-"] > :is(.t, .th) { fill: var(--t1); }
+.fig g[class*="c-"] > .ts { fill: var(--t2); }
+.fig g[class*="c-"] > text:not([class]):not([fill]) { fill: var(--t1); }
+.fig .c-purple { --f: #EEEDFE; --s: #534AB7; --t1: #3C3489; --t2: #534AB7; }
+.fig .c-teal { --f: #E1F5EE; --s: #0F6E56; --t1: #085041; --t2: #0F6E56; }
+.fig .c-coral { --f: #FAECE7; --s: #993C1D; --t1: #712B13; --t2: #993C1D; }
+.fig .c-pink { --f: #FBEAF0; --s: #993556; --t1: #72243E; --t2: #993556; }
+.fig .c-gray { --f: #F1EFE8; --s: #5F5E5A; --t1: #444441; --t2: #5F5E5A; }
+.fig .c-blue { --f: #E6F1FB; --s: #185FA5; --t1: #0C447C; --t2: #185FA5; }
+.fig .c-green { --f: #EAF3DE; --s: #3B6D11; --t1: #27500A; --t2: #3B6D11; }
+.fig .c-amber { --f: #FAEEDA; --s: #854F0B; --t1: #633806; --t2: #854F0B; }
+.fig .c-red { --f: #FCEBEB; --s: #A32D2D; --t1: #791F1F; --t2: #A32D2D; }
+@media (prefers-color-scheme: dark) {
+  .md figure.chart .chart-canvas svg.fig {
+    --fig-line: rgba(235, 235, 245, 0.5);
+    --fig-box: rgba(255, 255, 255, 0.05);
+    --fig-box-line: rgba(235, 235, 245, 0.28);
+  }
+  .fig .c-purple { --f: #3C3489; --s: #AFA9EC; --t1: #CECBF6; --t2: #AFA9EC; }
+  .fig .c-teal { --f: #085041; --s: #5DCAA5; --t1: #9FE1CB; --t2: #5DCAA5; }
+  .fig .c-coral { --f: #712B13; --s: #F0997B; --t1: #F5C4B3; --t2: #F0997B; }
+  .fig .c-pink { --f: #72243E; --s: #ED93B1; --t1: #F4C0D1; --t2: #ED93B1; }
+  .fig .c-gray { --f: #444441; --s: #B4B2A9; --t1: #D3D1C7; --t2: #B4B2A9; }
+  .fig .c-blue { --f: #0C447C; --s: #85B7EB; --t1: #B5D4F4; --t2: #85B7EB; }
+  .fig .c-green { --f: #27500A; --s: #97C459; --t1: #C0DD97; --t2: #97C459; }
+  .fig .c-amber { --f: #633806; --s: #EF9F27; --t1: #FAC775; --t2: #EF9F27; }
+  .fig .c-red { --f: #791F1F; --s: #F09595; --t1: #F7C1C1; --t2: #F09595; }
+}
+
 .md figure.chart .chart-src > summary {
   list-style: none;
   cursor: pointer;

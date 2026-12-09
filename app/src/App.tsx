@@ -1,3 +1,4 @@
+import { fitFigures } from "./plot/fit";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -232,6 +233,7 @@ function Markdown({ text, msgId, streaming = false }: { text: string; msgId?: st
 
   // Mount React controls inside markdown-it's block structure, including lists and quotes.
   useLayoutEffect(() => {
+    fitFigures(root.current);
     const slots = root.current?.querySelectorAll<HTMLElement>("[data-deliverable]");
     if (slots?.length) setMounted({ html: rendered.html, slots: Array.from(slots) });
     else setMounted(null);

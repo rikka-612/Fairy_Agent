@@ -1,5 +1,7 @@
 #[macro_use]
 mod log;
+#[macro_use]
+mod figure;
 mod companion;
 mod checklists;
 mod chatgpt;

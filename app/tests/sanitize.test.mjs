@@ -185,13 +185,36 @@ describe("sanitizeSvg", () => {
     assert.ok(!out.includes("<use"));
     assert.ok(!out.includes("<style"));
     assert.ok(!out.includes("style="));
-    assert.ok(!out.includes("class="));
+    assert.ok(!out.includes('class="card"'), "classes outside the design system are dropped");
+    assert.ok(/<svg[^>]*class="fig"/.test(out));
     assert.ok(!out.includes("evil.example"));
     assert.ok(!out.includes("javascript:"));
     assert.ok(out.includes("<rect"));
     assert.ok(out.includes('viewBox="0 0 200 100"'));
-    assert.ok(!/<svg[^>]*\bwidth=/.test(out));
-    assert.ok(!/<svg[^>]*\bheight=/.test(out));
+    // Sized by its viewBox (1:1), whatever width/height the model wrote.
+    assert.ok(/<svg[^>]*\bwidth="200"/.test(out));
+    assert.ok(/<svg[^>]*\bheight="100"/.test(out));
+  });
+
+  it("keeps design-system classes and filters the rest", () => {
+    const out = sanitizeSvg(
+      `<svg viewBox="0 0 480 80"><g class="c-blue evil"><rect class="box" x="16" y="16" width="80" height="40"/><text class="th x" x="56" y="36">A</text></g></svg>`,
+    );
+    assert.ok(out.includes('class="c-blue"'));
+    assert.ok(out.includes('class="box"'));
+    assert.ok(out.includes('class="th"'));
+    assert.ok(!out.includes("evil"));
+    assert.ok(!/class="[^"]*\bx\b/.test(out));
+  });
+
+  it("supplies the built-in arrowhead only when url(#arrow) is used and undefined", () => {
+    const used = sanitizeSvg(`<svg viewBox="0 0 480 80"><line class="arr" x1="0" y1="0" x2="10" y2="0" marker-end="url(#arrow)"/></svg>`);
+    const ref = used.match(/marker-end="url\(#([^)]+)\)"/)?.[1];
+    assert.ok(ref && ref.endsWith("arrow"));
+    assert.ok(used.includes(`<marker id="${ref}"`), "marker injected under the prefixed id");
+    assert.ok(used.includes('class="arrowhead"'));
+    const unused = sanitizeSvg(`<svg viewBox="0 0 480 80"><line x1="0" y1="0" x2="10" y2="0"/></svg>`);
+    assert.ok(!unused.includes("<marker"));
   });
 
   it("preserves arrow markers and prefixes ids and url(#...) references uniquely", () => {
