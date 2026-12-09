@@ -431,97 +431,9 @@ pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
         "计算器" => "calc".to_string(),
         _ => app_name.trim().to_string(),
     };
-    if let Err(direct) = shell_open(&target, None) {
-        // Most apps are not on PATH under their display name ("微信"): look in the
-        // Start menu, where every installed app has a shortcut under the name users see.
-        let entries = start_menu_entries();
-        let Some((name, path)) = pick_start_entry(&entries, app_name) else {
-            return Err(format!(
-                "打开 {app_name} 失败：{direct}；开始菜单里也没有叫这个名字的应用。{}",
-                nearby_names(&entries, app_name)
-            ));
-        };
-        shell_open(&path.to_string_lossy(), None).map_err(|e| format!("打开开始菜单里的「{name}」失败：{e}"))?;
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        return Ok(format!("已从开始菜单打开「{name}」"));
-    }
+    shell_open(&target, None).map_err(|e| format!("打开 {app_name} 失败：{e}"))?;
     std::thread::sleep(std::time::Duration::from_millis(700));
     Ok(format!("已打开 {app_name}"))
-}
-
-/// Start-menu shortcuts (all users and this user): (name as shown, .lnk path).
-fn start_menu_entries() -> Vec<(String, std::path::PathBuf)> {
-    fn walk(dir: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf)>, depth: usize) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if depth < 4 {
-                    walk(&p, out, depth + 1);
-                }
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
-                if let Some(stem) = p.file_stem() {
-                    out.push((stem.to_string_lossy().into_owned(), p));
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for var in ["ProgramData", "APPDATA"] {
-        if let Ok(base) = std::env::var(var) {
-            walk(&std::path::Path::new(&base).join(r"Microsoft\Windows\Start Menu\Programs"), &mut out, 0);
-        }
-    }
-    out
-}
-
-/// The entry named exactly so, else the shortest one whose name contains it (or that
-/// it contains, as "微信" in "打开微信"). Uninstallers never win.
-fn pick_start_entry<'a>(entries: &'a [(String, std::path::PathBuf)], app_name: &str) -> Option<&'a (String, std::path::PathBuf)> {
-    let want = app_name.trim().to_lowercase();
-    if want.is_empty() {
-        return None;
-    }
-    let usable = |n: &str| !(n.contains("卸载") || n.contains("uninstall"));
-    let named: Vec<_> = entries.iter().filter(|(n, _)| usable(&n.to_lowercase())).collect();
-    if let Some(e) = named.iter().find(|(n, _)| n.to_lowercase() == want) {
-        return Some(e);
-    }
-    named
-        .iter()
-        .filter(|(n, _)| {
-            let n = n.to_lowercase();
-            n.contains(&want) || (n.chars().count() >= 2 && want.contains(&n))
-        })
-        .min_by_key(|(n, _)| n.chars().count())
-        .copied()
-}
-
-/// Every Start-menu name, so the model can retry with the name the app really has
-/// (it knows "WeChat" is "微信"; matching letters does not).
-fn nearby_names(entries: &[(String, std::path::PathBuf)], _app_name: &str) -> String {
-    let mut names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
-    names.sort_unstable();
-    names.dedup();
-    names.truncate(400);
-    format!("开始菜单里的应用有：{}。如果要找的是其中之一，用它在这里的名字再调用 open_app。", names.join("、"))
-}
-
-#[cfg(test)]
-mod start_menu_tests {
-    use super::*;
-    fn e(names: &[&str]) -> Vec<(String, std::path::PathBuf)> {
-        names.iter().map(|n| (n.to_string(), std::path::PathBuf::from(format!("{n}.lnk")))).collect()
-    }
-    #[test]
-    fn picks_exact_then_shortest_containing_and_skips_uninstallers() {
-        let es = e(&["卸载微信", "微信", "QQ音乐", "QQ", "TIM"]);
-        assert_eq!(pick_start_entry(&es, "微信").unwrap().0, "微信");
-        assert_eq!(pick_start_entry(&es, "qq").unwrap().0, "QQ");
-        assert_eq!(pick_start_entry(&es, "打开微信").unwrap().0, "微信");
-        assert!(pick_start_entry(&es, "WeChat").is_none());
-        assert!(nearby_names(&es, "QQ Music").contains("QQ音乐"));
-    }
 }
 
 pub(crate) fn open_url(url: &str, app_name: Option<&str>) -> Result<String, String> {
