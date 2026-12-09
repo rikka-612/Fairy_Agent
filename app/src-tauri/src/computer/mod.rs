@@ -1840,45 +1840,49 @@ fn format_step(name: &str, args: &Value) -> String {
 }
 
 /// Show (or create) the built-in Fairy Browser window that streams the active CDP session.
+///
+/// Built straight from the calling thread (as the Computer Use overlay is), never from
+/// a synchronous command via `run_on_main_thread`: on Windows that left the new webview
+/// blank and the window frozen, unable even to close.
 pub(crate) fn open_cdp_browser_window(app: &AppHandle) {
-    let h = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(w) = h.get_webview_window("cdpbrowser") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-            return;
-        }
-        if let Ok(w) = tauri::WebviewWindowBuilder::new(
-            &h,
-            "cdpbrowser",
-            tauri::WebviewUrl::App("index.html".into()),
-        )
+    if let Some(w) = app.get_webview_window("cdpbrowser") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+    let built = tauri::WebviewWindowBuilder::new(app, "cdpbrowser", tauri::WebviewUrl::App("index.html".into()))
         .title("Fairy 内置浏览器")
         .inner_size(980.0, 760.0)
         .min_inner_size(640.0, 480.0)
         .resizable(true)
         .center()
-        .build()
-        {
-            let _ = w.set_focus();
-            // Closing the window answers a pending hand-off: the task learns the user
-            // walked away instead of waiting out the full timeout.
-            let handle = h.clone();
-            w.on_window_event(move |event| {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
-                    let dropped = handle.state::<App>().computer.cdp_handoff.lock().unwrap().take();
-                    if dropped.is_some() {
-                        log!("computer: CDP hand-off window closed; telling the task");
-                    }
-                }
-            });
+        .build();
+    let w = match built {
+        Ok(w) => w,
+        Err(e) => {
+            log!("computer: built-in browser window failed: {e}");
+            return;
+        }
+    };
+    crate::uiscale::apply_zoom_to(&w);
+    let _ = w.set_focus();
+    // Closing the window answers a pending hand-off: the task learns the user
+    // walked away instead of waiting out the full timeout.
+    let handle = app.clone();
+    w.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let dropped = handle.state::<App>().computer.cdp_handoff.lock().unwrap().take();
+            if dropped.is_some() {
+                log!("computer: CDP hand-off window closed; telling the task");
+            }
         }
     });
 }
 
+/// Async, so it runs off the main thread (see `open_cdp_browser_window`).
 #[tauri::command]
-pub fn cdp_browser_open(app: AppHandle) {
+pub async fn cdp_browser_open(app: AppHandle) {
     open_cdp_browser_window(&app);
 }
 
