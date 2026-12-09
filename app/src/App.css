@@ -767,9 +767,13 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   opacity: 0;
   transition: opacity 0.2s;
 }
-.turn:hover .turn-foot { opacity: 1; }
-.turn-foot button { color: var(--fg-2); }
-.turn-foot button:hover { color: var(--accent); }
+.turn:hover .turn-foot,
+.turn-foot:focus-within,
+.turn-foot:has([data-copied]) { opacity: 1; }
+/* The copy icon sits under the answer's first letter. */
+.turn-foot.msg-actions { align-self: auto; margin-left: -6px; }
+.turn:hover .turn-foot button,
+.turn-foot:focus-within button { opacity: 1; pointer-events: auto; }
 
 .md {
   font-size: 14px;

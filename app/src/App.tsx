@@ -617,17 +617,24 @@ function replySpring(t: number): number {
   return raw(t) / raw(1);
 }
 
+/** The copy icon button: shows a check (and 已复制) for a moment after copying. */
+function CopyButton({ text }: { text: string }) {
+  return (
+    <button type="button" className="msg-copy-btn" onClick={(e) => void copyFromButton(e.currentTarget, text)} data-tip="复制" aria-label="复制">
+      <svg className="msg-copy-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
+        <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M10 3H4.4A1.4 1.4 0 0 0 3 4.4V10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+      <span className="msg-copy-check" aria-hidden>✓</span>
+    </button>
+  );
+}
+
 function MessageActions({ text, onReply }: { text: string; onReply: React.MouseEventHandler<HTMLButtonElement> }) {
   if (!text) return null;
   return (
     <div className="msg-actions">
-      <button type="button" className="msg-copy-btn" onClick={(e) => void copyFromButton(e.currentTarget, text)} data-tip="复制" aria-label="复制消息">
-        <svg className="msg-copy-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-          <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
-          <path d="M10 3H4.4A1.4 1.4 0 0 0 3 4.4V10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
-        <span className="msg-copy-check" aria-hidden>✓</span>
-      </button>
+      <CopyButton text={text} />
       <button type="button" className="msg-reply-btn" onClick={onReply} data-tip="回复" aria-label="回复">
         <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
           <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -3208,10 +3215,11 @@ export default function App() {
                   </details>
                 )}
                 <TaskOutput text={t.answer} msgId={`${state?.convId}-turn-${i}`} wechatConnected={wechatConnected} />
-                <div className="turn-foot">
-                  <button onClick={() => navigator.clipboard.writeText(t.answer)}>拷贝</button>
-                  <span>{t.model}</span>
-                </div>
+                {t.answer && (
+                  <div className="turn-foot msg-actions">
+                    <CopyButton text={t.answer} />
+                  </div>
+                )}
               </section>
             ))}
             {!isMain && taskShown && <TaskView key={taskShown.id} task={taskShown} wechatConnected={wechatConnected} />}
