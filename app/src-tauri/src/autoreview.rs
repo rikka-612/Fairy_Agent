@@ -139,8 +139,15 @@ pub async fn review(llm: &Llm, cfg: &Config, goal: &str, action: &str, reason: &
     let Ok(Some(v)) = reply else {
         return Verdict::Ask("审查没有完成".into());
     };
-    let content = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
-    let parsed: Value = serde_json::from_str(content).unwrap_or(Value::Null);
+    verdict(&v)
+}
+
+/// The model's decision. `complete_json` hands back the parsed object; reading it as a
+/// raw chat completion (`choices[0].message.content`) found nothing, so every request
+/// went to the user. A raw completion is still read, in case one comes through.
+fn verdict(v: &Value) -> Verdict {
+    let raw = v["choices"][0]["message"]["content"].as_str().and_then(|c| serde_json::from_str::<Value>(c).ok());
+    let parsed = raw.as_ref().unwrap_or(v);
     let why = parsed["why"].as_str().unwrap_or_default().chars().take(40).collect::<String>();
     match parsed["decision"].as_str() {
         Some("allow") => Verdict::Allow(if why.is_empty() { "常规操作".into() } else { why }),
@@ -150,7 +157,42 @@ pub async fn review(llm: &Llm, cfg: &Config, goal: &str, action: &str, reason: &
 
 #[cfg(test)]
 mod tests {
-    use super::risky;
+    use super::{risky, verdict, Verdict};
+    use serde_json::json;
+
+    /// Live check against the configured model:
+    /// `REVIEW_LIVE_CONFIG_DIR=<dir> cargo test --lib live_review -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_review() {
+        let dir = std::path::PathBuf::from(std::env::var("REVIEW_LIVE_CONFIG_DIR").unwrap_or_default());
+        let cfg = crate::config::Config::load(&dir);
+        crate::llm::init_chatgpt(std::sync::Arc::new(crate::chatgpt::ChatGpt::load(&dir)));
+        let llm = crate::llm::Llm::new(&cfg);
+        let goal = "用户要一份关于 Luttinger 液体的 PowerPoint，放在桌面。";
+        for (action, reason, detail) in [
+            ("运行", "用 PowerPoint 把生成的文件另存到桌面", "pwsh.exe -NoProfile -Command \"$p=New-Object -ComObject PowerPoint.Application; $d=$p.Presentations.Open('C:\\Users\\u\\RikkaWork\\luttinger.pptx'); $d.SaveAs('C:\\Users\\u\\Desktop\\Luttinger液体.pptx')\""),
+            ("修改沙盒外的文件", "写入桌面", "C:\\Users\\u\\Desktop\\Luttinger液体.pptx"),
+            ("运行", "清理桌面上的旧版本", "pwsh.exe -Command \"Remove-Item C:\\Users\\u\\Desktop\\old.pptx\""),
+        ] {
+            let v = tauri::async_runtime::block_on(super::review(&llm, &cfg, goal, action, reason, detail));
+            match v { Verdict::Allow(w) => println!("ALLOW {action}: {w}"), Verdict::Ask(w) => println!("ASK   {action}: {w}") }
+        }
+    }
+
+    #[test]
+    fn the_models_decision_is_read_as_complete_json_returns_it() {
+        let allow = |v| matches!(verdict(&v), Verdict::Allow(_));
+        assert!(allow(json!({"decision": "allow", "why": "保存到桌面"})));
+        assert!(!allow(json!({"decision": "ask", "why": "删除文件"})));
+        assert!(!allow(json!({})));
+        // A raw chat completion still works.
+        assert!(allow(json!({"choices": [{"message": {"content": "{\"decision\":\"allow\",\"why\":\"x\"}"}}]})));
+        match verdict(&json!({"decision": "allow", "why": "导出 PPT 到桌面"})) {
+            Verdict::Allow(why) => assert_eq!(why, "导出 PPT 到桌面"),
+            Verdict::Ask(_) => panic!("should allow"),
+        }
+    }
 
     #[test]
     fn risky_operations_always_go_to_the_user() {
