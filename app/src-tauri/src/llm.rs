@@ -1112,13 +1112,10 @@ impl Llm {
         // with automatic fallback to the slot's API key on quota/auth/pre-output errors.
         if let Some((cg, cg_model)) = Self::chatgpt_target_for(cfg, slot) {
             let can_fallback = cfg.agent_fallback_key && !route.api_key.trim().is_empty();
-            // On the plan, efforts chosen in the ChatGPT card apply at once: the main
-            // chat's to the deep slot; short chats share the Codex tasks' effort.
-            let plan_effort = match slot {
-                Slot::Agent => cg.active_codex_effort(cfg),
-                Slot::Deep => Some(cg.active_deep_effort(cfg)).filter(|e| !e.trim().is_empty()),
-                Slot::Fast => None,
-            };
+            // Short chats on the plan share the Codex tasks' effort. (The main chat's
+            // effort is passed in by its caller: the deep slot also runs browser and
+            // Computer Use steps, which keep their own effort.)
+            let plan_effort = (slot == Slot::Agent).then(|| cg.active_codex_effort(cfg)).flatten();
             let effort = plan_effort.as_deref().unwrap_or(effort);
             let attempt = match cg.access_token(&crate::chatgpt::http(cfg)).await {
                 Ok(token) => {

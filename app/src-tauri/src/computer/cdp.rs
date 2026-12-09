@@ -101,6 +101,35 @@ pub(crate) struct CdpSession {
     dialog_note: Option<String>,
     /// Accept (instead of decline) the next confirm/prompt the page opens.
     accept_dialog: bool,
+    /// Downloads begun (guid → file name) and finished (full paths, not yet reported).
+    download_names: std::collections::HashMap<String, String>,
+    downloads_done: Vec<String>,
+}
+
+/// Make the profile download PDFs instead of showing them in Chrome's viewer (the
+/// viewer swallows a PDF link, so "Download PDF" never saved a file), and never ask
+/// where to save. Read at launch, merged into the profile's own preferences.
+fn prefer_pdf_downloads(profile_dir: &Path) {
+    let path = profile_dir.join("Default").join("Preferences");
+    let mut prefs: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if !prefs.is_object() {
+        prefs = json!({});
+    }
+    prefs["plugins"]["always_open_pdf_externally"] = json!(true);
+    prefs["download"]["prompt_for_download"] = json!(false);
+    if let Some(dir) = download_dir() {
+        prefs["download"]["default_directory"] = json!(dir.to_string_lossy());
+    }
+    let _ = std::fs::create_dir_all(profile_dir.join("Default"));
+    if let Ok(text) = serde_json::to_string(&prefs) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+/// Where the background browser saves downloads: `<home>/Downloads/Fairy`.
+pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(std::path::PathBuf::from(home).join("Downloads").join("Fairy"))
 }
 
 impl Drop for CdpSession {
@@ -125,6 +154,7 @@ impl CdpSession {
     pub(crate) fn launch(profile_dir: &Path, stop: &AtomicBool) -> Result<Self, String> {
         let bin = find_browser().ok_or("未找到可用的 Chrome/Edge 浏览器，无法启动后台 CDP")?;
         std::fs::create_dir_all(profile_dir).map_err(|e| format!("无法创建 CDP 配置目录：{e}"))?;
+        prefer_pdf_downloads(profile_dir);
         let (mut child, port) = match start_browser(&bin, profile_dir, stop) {
             Ok(started) => started,
             // A headless browser left behind by an earlier Fairy (force-quit, crash)
@@ -159,9 +189,22 @@ impl CdpSession {
     }
 
     fn finish_launch(child: Child, ws: LocalWs, port: u16) -> Result<Self, String> {
-        let mut session = Self { child, ws, next_id: 1, dialog_note: None, accept_dialog: false };
+        let mut session = Self {
+            child, ws, next_id: 1, dialog_note: None, accept_dialog: false,
+            download_names: Default::default(), downloads_done: Vec::new(),
+        };
         session.call("Page.enable", json!({}))?;
         session.call("Runtime.enable", json!({}))?;
+        // Headless Chrome refuses downloads unless told where to put them: a task that
+        // clicked "Download PDF" got nothing and kept trying.
+        if let Some(dir) = download_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.to_string_lossy().to_string();
+            let browser = session.call("Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": path, "eventsEnabled": true}));
+            if browser.is_err() {
+                let _ = session.call("Page.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": path}));
+            }
+        }
         // The session drives a single tab: links and window.open that would start a
         // new one navigate this one instead, so the task never loses its page.
         session.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": SAME_TAB_JS }))?;
@@ -327,6 +370,7 @@ impl CdpSession {
                 self.answer_dialog(&msg["params"])?;
                 continue;
             }
+            self.note_download(&msg);
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
                 continue; // ignore async CDP events
             }
@@ -336,6 +380,36 @@ impl CdpSession {
             }
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    /// Keep track of downloads from the browser's events.
+    fn note_download(&mut self, msg: &Value) {
+        let p = &msg["params"];
+        let guid = p["guid"].as_str().unwrap_or_default().to_string();
+        match msg["method"].as_str() {
+            Some("Browser.downloadWillBegin" | "Page.downloadWillBegin") => {
+                let name = p["suggestedFilename"].as_str().unwrap_or("download").to_string();
+                self.download_names.insert(guid, name);
+            }
+            Some("Browser.downloadProgress" | "Page.downloadProgress") if p["state"] == "completed" => {
+                if let (Some(name), Some(dir)) = (self.download_names.remove(&guid), download_dir()) {
+                    self.downloads_done.push(dir.join(name).to_string_lossy().to_string());
+                }
+            }
+            Some("Browser.downloadProgress" | "Page.downloadProgress") if p["state"] == "canceled" => {
+                self.download_names.remove(&guid);
+            }
+            _ => {}
+        }
+    }
+
+    /// Downloads finished since the last call (events are read while calls wait, so
+    /// this makes one cheap call first), and how many are still in progress.
+    pub(crate) fn take_downloads(&mut self) -> (Vec<String>, usize) {
+        if !self.download_names.is_empty() {
+            let _ = self.eval_value("1");
+        }
+        (std::mem::take(&mut self.downloads_done), self.download_names.len())
     }
 
     fn eval_value(&mut self, expression: &str) -> Result<Value, String> {
@@ -1450,5 +1524,29 @@ mod tests {
         let failed: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| n.as_str()).collect();
         println!("\n{}/{} passed", results.len() - failed.len(), results.len());
         assert!(failed.is_empty(), "failed: {failed:?}");
+    }
+}
+
+#[cfg(test)]
+mod download_live {
+    /// Live: a PDF link lands in Downloads/Fairy.
+    /// `cargo test --lib cdp_download_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cdp_download_live() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let profile = std::env::temp_dir().join("fairy-cdp-download-test");
+        let mut s = super::CdpSession::launch(&profile, &stop).expect("launch");
+        let r = s.open_url("https://arxiv.org/pdf/1706.03762", &stop);
+        println!("open_url: {r:?}");
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            let (done, pending) = s.take_downloads();
+            got.extend(done);
+            if !got.is_empty() && pending == 0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!("downloads: {got:?}");
+        assert!(got.iter().any(|p| std::path::Path::new(p).exists()), "no file downloaded");
     }
 }

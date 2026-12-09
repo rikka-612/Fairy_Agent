@@ -1878,7 +1878,11 @@ pub async fn turn(app: AppHandle, input: Input, channel: Option<Channel<StreamEv
             Some(call) => Outcome::Tools {
                 calls: vec![call], content: String::new(), reasoning: String::new(), response_items: Vec::new(),
             },
-            None => st.fairy.llm.stream(&st.cfg, st.cfg.deep_model(), &st.cfg.main_effort, msgs, tools, &channel).await,
+            None => {
+                // The effort chosen in the ChatGPT card applies at once.
+                let effort = st.chatgpt.active_deep_effort(&st.cfg);
+                st.fairy.llm.stream(&st.cfg, st.cfg.deep_model(), &effort, msgs, tools, &channel).await
+            }
         };
         match outcome {
             // A reply saying something is done when nothing was changed in this turn:
