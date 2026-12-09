@@ -39,7 +39,10 @@ const LIDS_MS = 15000;
 const PULSE_MS = 1440; // 0.72 s, alternating
 const SCAN_MS = 2600;
 
-export function FairyEye({ state = "idle", size = 64, glitch = null }: { state?: FairyState; size?: number; glitch?: FairyGlitch }) {
+/** `still`: no idle animation (blinking, pulsing). Many eyes animating at once (one
+ *  per Fairy message in a long chat) kept the page's styles dirty every frame, so any
+ *  change, like quoting a message, paid for a full re-layout. */
+export function FairyEye({ state = "idle", size = 64, glitch = null, still = false }: { state?: FairyState; size?: number; glitch?: FairyGlitch; still?: boolean }) {
   // Phase-lock the idle animations to the wall clock: every eye (the panel's, the
   // dock window's) is then in exactly the same pose at the same moment, so handing
   // the eye from one window to another shows no jump.
@@ -54,7 +57,7 @@ export function FairyEye({ state = "idle", size = 64, glitch = null }: { state?:
     } as React.CSSProperties;
   });
   const svg = (
-    <svg className="fairy" data-state={state} viewBox="0 0 160 160" width={size} height={size} role="presentation" style={phase}>
+    <svg className={still ? "fairy still" : "fairy"} data-state={state} viewBox="0 0 160 160" width={size} height={size} role="presentation" style={phase}>
       <defs>
         <linearGradient id="fairy-outer" x1=".2" y1="0" x2=".8" y2="1">
           <stop stopColor="#4053f0" />

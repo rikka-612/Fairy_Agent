@@ -686,6 +686,8 @@ const MainChat = memo(function MainChat({
     return { message, text, files, displayText: [text, ...fileNames].filter(Boolean).join("\n") };
   }), [view]);
   const messageTextById = useMemo(() => new Map(messages.map(({ message, displayText }) => [message.id, displayText])), [messages]);
+  // Only the latest Fairy message's eye moves; older ones hold still (see FairyEye).
+  const lastFairyId = useMemo(() => [...messages].reverse().find(({ message }) => message.role === "fairy")?.message.id, [messages]);
   // What every row may show besides its own message: approvals waiting, WeChat linked.
   const shared = JSON.stringify([view?.pending, view?.pendingActionApproval, view?.pendingWorkflowCheckpoint, wechatConnected]);
   const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
@@ -708,7 +710,7 @@ const MainChat = memo(function MainChat({
       )}
       {messages.slice(-shown).map(({ message: m, text, files, displayText }) => {
         const quote = m.replyTo ? quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0]) : "";
-        const sig = `${shared}|${highlightedId === m.id}|${quote}|${JSON.stringify(m)}`;
+        const sig = `${shared}|${highlightedId === m.id}|${m.id === lastFairyId}|${quote}|${JSON.stringify(m)}`;
         return <ChatRow key={m.id} sig={sig}>{() => {
         const actions = <MessageActions text={displayText} onReply={(e) => triggerReply(m, displayText, e)} />;
         return m.role === "user" ? (
@@ -746,15 +748,12 @@ const MainChat = memo(function MainChat({
         ) : (
           <div className={`main-row fairy ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
             <div className="main-eye">
-              <FairyEye
-                size={MAIN_EYE}
-                state={
+              {(() => {
+                const waiting =
                   (m.computerConsent && !m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId)) ||
-                  (m.approvalTask && view?.pending.includes(m.approvalTask))
-                    ? "alert"
-                    : "idle"
-                }
-              />
+                  (m.approvalTask && view?.pending.includes(m.approvalTask));
+                return <FairyEye size={MAIN_EYE} state={waiting ? "alert" : "idle"} still={!waiting && m.id !== lastFairyId} />;
+              })()}
             </div>
             <div className="main-say">
               {text && (m.taint === TRACKER_NOTICE
@@ -2492,6 +2491,10 @@ export default function App() {
       return;
     }
     const cardRect = card.getBoundingClientRect();
+    // Positions below are in the card's frame; the flyer sits in the footer.
+    const baseRect = (flyer.offsetParent ?? card).getBoundingClientRect();
+    const ox = baseRect.left - cardRect.left;
+    const oy = baseRect.top - cardRect.top;
     const dstRect = pill.getBoundingClientRect();
     const pillStyle = getComputedStyle(pill);
     const dstBg = pillStyle.backgroundColor;
@@ -2501,12 +2504,12 @@ export default function App() {
     // from the pill's colour then, not from nothing.
     const transparent = (c: string) => c === "transparent" || /rgba\([^)]*,\s*0\)$/.test(c);
     const srcBg = transparent(origin.bg) ? dstBg : origin.bg;
-    const x0 = origin.rect.left - cardRect.left;
-    const y0 = Math.max(50, Math.min(cardRect.height - 64, origin.rect.top - cardRect.top));
+    const x0 = origin.rect.left - cardRect.left - ox;
+    const y0 = Math.max(50, Math.min(cardRect.height - 64, origin.rect.top - cardRect.top)) - oy;
     const w0 = Math.min(origin.rect.width, cardRect.width - 44);
     const h0 = Math.min(origin.rect.height, 136);
-    const x2 = dstRect.left - cardRect.left;
-    const y2 = dstRect.top - cardRect.top;
+    const x2 = dstRect.left - cardRect.left - ox;
+    const y2 = dstRect.top - cardRect.top - oy;
     const w2 = dstRect.width;
     const h2 = dstRect.height;
     const dx = x2 - x0;
@@ -3273,6 +3276,19 @@ export default function App() {
           </DeliverablesContext.Provider>
 
           <footer className="card-foot">
+            {/* The flying copy lives in the footer, not in the card: adding a child to the
+                card (a flex column) re-laid-out every message, ~13 ms. */}
+            {isMain && replyFlying && replyTo && (
+              <div className={`reply-flyer from-${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
+                <div className="reply-flyer-inner">
+                  <svg className="reply-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
+                    <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
+                  <span className="reply-pill-text">{replyTo.text}</span>
+                </div>
+              </div>
+            )}
             {isMain && replyTo && (
               <div className="reply-row">
                 <div
@@ -3320,17 +3336,6 @@ export default function App() {
           )}
         </div>
         {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}
-        {isMain && replyFlying && replyTo && (
-          <div className={`reply-flyer from-${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
-            <div className="reply-flyer-inner">
-              <svg className="reply-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
-                <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              <span className="reply-pill-who">{replyTo.role === "fairy" ? "Fairy" : "我"}</span>
-              <span className="reply-pill-text">{replyTo.text}</span>
-            </div>
-          </div>
-        )}
         {!collapsing && dock !== "docked" && (
           <div
             className={`dot ${agentBusy ? "thinking" : status} ${flying ? "arriving" : ""}`}

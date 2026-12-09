@@ -592,3 +592,6 @@ html:not(.vibrant) .card.glass {
 .reply-pill-x { width: 20px; height: 20px; color: var(--fg-3); }
 .reply-pill-x:hover { background: var(--ink); color: var(--fg); }
 .reply-flyer { box-shadow: 0 0 0 2px var(--ink); }
+/* Same size as the capsule it turns into: a CJK size used nowhere else cost ~14 ms of
+   font setup on the first quote, and the text jumped at the handover. */
+.reply-flyer-inner { gap: 7px; font-size: 12.5px; }

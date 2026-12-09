@@ -192,6 +192,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 
 /* ---------- Fairy eye ---------- */
+.fairy.still, .fairy.still * { animation: none !important; }
 .fairy {
   opacity: 1;
   transition: opacity 0.65s ease, filter 0.65s ease;
@@ -1020,6 +1021,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 
 .card-foot {
+  position: relative;
   flex: none;
   padding: 8px 14px 12px;
 }
