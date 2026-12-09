@@ -1671,6 +1671,28 @@ export default function App() {
   useEffect(() => {
     // Dev-only scripted keys (see the debug thread in lib.rs), e.g. "Enter", "ArrowUp",
     // "meta+n", or "text=hi" to fill the input.
+    // Dev builds only: log what moves in the main chat (animations starting, rows
+    // mounting and unmounting), to find out why a bubble flashes.
+    let stopChatTrace = () => {};
+    if (import.meta.env.DEV) {
+      const log = (msg: string) => invoke("frontend_log", { msg: `[chat-trace] ${msg}` }).catch(() => {});
+      const rowName = (el: Element | null) => (el ? el.getAttribute("data-msg-id") ?? "live" : "-");
+      const onAnim = (e: AnimationEvent) => {
+        const el = e.target as HTMLElement;
+        if (!el.closest?.(".main-chat")) return;
+        log(`anim ${e.animationName} on .${String(el.className).trim().replace(/\s+/g, ".").slice(0, 50)} row=${rowName(el.closest(".main-row"))}`);
+      };
+      document.addEventListener("animationstart", onAnim, true);
+      const observer = new MutationObserver((records) => {
+        for (const r of records) {
+          if (!(r.target instanceof HTMLElement) || !r.target.classList.contains("main-chat")) continue;
+          r.addedNodes.forEach((n) => n instanceof HTMLElement && n.classList.contains("main-row") && log(`+row ${rowName(n)} ${n.className}`));
+          r.removedNodes.forEach((n) => n instanceof HTMLElement && n.classList.contains("main-row") && log(`-row ${rowName(n)}`));
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      stopChatTrace = () => { document.removeEventListener("animationstart", onAnim, true); observer.disconnect(); };
+    }
     const unDebug = import.meta.env.DEV
       ? listen<string>("debug:key", ({ payload }) => {
           if (payload.startsWith("text=")) return setInput(payload.slice(5));
@@ -1767,6 +1789,7 @@ export default function App() {
       unMain.then((f) => f());
       unExpired.then((f) => f());
       unDebug.then((f) => f());
+      stopChatTrace();
     };
   }, [refresh]);
 
