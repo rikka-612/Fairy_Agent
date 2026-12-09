@@ -1140,11 +1140,16 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .steps-done[open] summary::before { content: "▾ "; }
 
 /* Markdown tables (agent answers often list things in tables). */
-.md table { border-collapse: collapse; margin: 8px 0; font-size: 13px; display: block; overflow-x: auto; max-width: 100%; }
-.md th, .md td { padding: 5px 10px; border-bottom: 0.5px solid var(--hairline); text-align: left; vertical-align: top; }
-.md th { font-weight: 600; color: var(--fg-2); font-size: 12px; }
+/* Tables hug their content and scroll sideways when wider than the panel. Inside a
+   cell, words stay whole (the overflow-wrap: anywhere of .md let the browser squeeze
+   a column down to one letter a line) and inline code may wrap, so a long file name
+   or DOI no longer takes the whole width. */
+.md table { border-collapse: collapse; margin: 8px 0; font-size: 13px; display: block; width: max-content; max-width: 100%; overflow-x: auto; }
+.md th, .md td { padding: 5px 10px; border-bottom: 0.5px solid var(--hairline); text-align: left; vertical-align: top; overflow-wrap: normal; word-break: normal; }
+.md th { font-weight: 600; color: var(--fg-2); font-size: 12px; word-break: keep-all; }
+.md td { min-width: 3em; }
 .md tr:last-child td { border-bottom: none; }
-.md td code, .md th code { white-space: nowrap; word-break: normal; }
+.md td code, .md th code { white-space: normal; overflow-wrap: anywhere; }
 
 /* ---------- dock: the eye parked at the screen edge ---------- */
 .dock { position: fixed; inset: 0; }
