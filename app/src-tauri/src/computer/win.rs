@@ -90,6 +90,9 @@ struct WinInput {
 unsafe extern "system" {
     fn GetCursorPos(point: *mut POINT) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn GetDpiForSystem() -> u32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
     fn SetCursorPos(x: i32, y: i32) -> i32;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn IsIconic(hwnd: *mut c_void) -> i32;
@@ -298,10 +301,13 @@ pub(crate) fn foreground_window() -> Option<WindowTarget> {
 }
 
 pub(crate) fn is_foreground(target: WindowTarget) -> bool {
-    foreground_window() == Some(target)
+    target.is_desktop() || foreground_window() == Some(target)
 }
 
 pub(crate) fn owns_foreground(target: WindowTarget) -> bool {
+    if target.is_desktop() {
+        return true;
+    }
     let Some(front) = foreground_window() else { return false };
     if front.pid != target.pid {
         return false;
@@ -318,6 +324,9 @@ pub(crate) fn owns_foreground(target: WindowTarget) -> bool {
 }
 
 pub(crate) fn restore_window(target: WindowTarget) {
+    if target.is_desktop() {
+        return;
+    }
     let window = HWND(target.id as *mut _);
     if i64::from(window_pid(window)) == target.pid {
         crate::context::restore_focus(crate::context::PrevFocus(target.id as isize));
@@ -325,6 +334,9 @@ pub(crate) fn restore_window(target: WindowTarget) {
 }
 
 pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
+    if target.is_desktop() {
+        return Ok(());
+    }
     let window = HWND(target.id as *mut _);
     if i64::from(window_pid(window)) != target.pid {
         return Err("目标窗口已关闭或已被替换，请重新 observe".into());
@@ -352,7 +364,22 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
     Err("无法聚焦这一个目标窗口，请重新 observe 或手动切到该窗口".into())
 }
 
+/// The primary screen in physical pixels (the app is per-monitor DPI aware).
+fn desktop_geometry() -> Result<WindowGeometry, String> {
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let dpi = unsafe { GetDpiForSystem() };
+    if w <= 0 || h <= 0 || dpi == 0 {
+        return Err("读不到屏幕尺寸，请重新 observe".into());
+    }
+    Ok(WindowGeometry { rect: (0.0, 0.0, w.into(), h.into()), scale: f64::from(dpi) / 96.0 })
+}
+
 pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, String> {
+    if target.is_desktop() {
+        return desktop_geometry();
+    }
     let hwnd = HWND(target.id as *mut _);
     if i64::from(window_pid(hwnd)) != target.pid {
         return Err("目标窗口已关闭或已被替换，请重新 observe".into());
@@ -373,6 +400,10 @@ pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, St
 
 fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
     input.check()?;
+    if input.target.is_desktop() {
+        // Whatever is shown there is the target.
+        return Ok(());
+    }
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
     if (unsafe { GetAncestor(hit, GA_ROOT) }).0 as i64 != input.target.id {
@@ -472,7 +503,7 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let elements = walk_uia(w.hwnd, geometry.rect, query.as_deref());
+    let elements = walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS);
     let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
     if window_geometry(target)? != geometry {
         return Err("观察期间窗口位置或 DPI 已变化，请重新 observe".into());
@@ -489,6 +520,44 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     })
 }
 
+/// The whole primary screen: a screenshot, then the controls of the window in front
+/// and of the taskbar, framed relative to the screen.
+pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String> {
+    let geometry = desktop_geometry()?;
+    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let own = std::process::id();
+    let front = unsafe { GetForegroundWindow() };
+    let front_pid = window_pid(front);
+    let mut front_title = String::new();
+    let mut elements = Vec::new();
+    if !front.0.is_null() && front_pid != own {
+        front_title = enum_visible_windows().into_iter()
+            .find(|w| w.hwnd == front.0 as isize)
+            .map(|w| if w.exe.is_empty() { w.title } else { format!("{}（{}）", w.title, w.exe) })
+            .unwrap_or_default();
+        elements = walk_uia(front.0 as isize, geometry.rect, query.as_deref(), MAX_ELEMENTS - 25);
+    }
+    let class = wide("Shell_TrayWnd");
+    let taskbar = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    if !taskbar.0.is_null() && taskbar != front {
+        let room = MAX_ELEMENTS.saturating_sub(elements.len());
+        elements.extend(walk_uia(taskbar.0 as isize, geometry.rect, query.as_deref(), room));
+    }
+    for (i, element) in elements.iter_mut().enumerate() {
+        element.id = i + 1;
+    }
+    let image_data_url = crate::context::screen::capture_window(0, None).map(|s| s.data_url());
+    Ok(Observation {
+        target: WindowTarget::DESKTOP,
+        snapshot_id: 0,
+        app_name: "桌面".into(),
+        window_title: if front_title.is_empty() { "整个主屏幕".into() } else { format!("整个主屏幕，前台窗口：{front_title}") },
+        geometry,
+        elements,
+        image_data_url,
+    })
+}
+
 fn element_role(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentLocalizedControlType() }.map(|b| b.to_string()).unwrap_or_default(), 24)
 }
@@ -497,7 +566,7 @@ fn element_label(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default(), 60)
 }
 
-fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) -> Vec<UiElement> {
+fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize) -> Vec<UiElement> {
     let mut out = Vec::new();
     let started = std::time::Instant::now();
     // Searching looks through far more of the tree (a long web page), listing only matches.
@@ -513,7 +582,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>) ->
             let mut visits = 0usize;
 
             while let Some((el, path, depth)) = queue.pop_front() {
-                if out.len() >= MAX_ELEMENTS || visits >= max_visits || started.elapsed() >= budget {
+                if out.len() >= limit || visits >= max_visits || started.elapsed() >= budget {
                     break;
                 }
                 visits += 1;

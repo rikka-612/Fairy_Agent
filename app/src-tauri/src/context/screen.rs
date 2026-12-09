@@ -57,13 +57,15 @@ pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
     Some(shot)
 }
 
-/// Capture an already resolved CGWindowID/HWND, optionally cropping before encoding.
+/// Capture an already resolved CGWindowID/HWND (0: the whole main screen), optionally
+/// cropping before encoding.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> Option<Screenshot> {
+    // 0 is the desktop target: the whole main screen.
     #[cfg(target_os = "macos")]
-    let img = super::macos::window_image_by_id(u32::try_from(id).ok()?)?;
+    let img = if id == 0 { super::macos::screen_image()? } else { super::macos::window_image_by_id(u32::try_from(id).ok()?)? };
     #[cfg(windows)]
-    let img = super::win::window_image(id as isize)?;
+    let img = if id == 0 { super::win::screen_image()? } else { super::win::window_image(id as isize)? };
     let Some(region) = region else { return encode(img) };
     let (w, h) = (img.width() as f64, img.height() as f64);
     let (nx, ny, nw, nh) = region;

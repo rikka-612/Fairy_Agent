@@ -386,6 +386,15 @@ pub fn window_image(pid: i32) -> Option<image::DynamicImage> {
 
 /// Capture the exact window selected by the caller.
 pub(crate) fn window_image_by_id(id: u32) -> Option<image::DynamicImage> {
+    screencapture(&["-l", &id.to_string()])
+}
+
+/// The whole main display, menu bar and Dock included.
+pub(crate) fn screen_image() -> Option<image::DynamicImage> {
+    screencapture(&["-m"])
+}
+
+fn screencapture(what: &[&str]) -> Option<image::DynamicImage> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static ASKED: AtomicBool = AtomicBool::new(false);
 
@@ -402,7 +411,8 @@ pub(crate) fn window_image_by_id(id: u32) -> Option<image::DynamicImage> {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let path = std::env::temp_dir().join(format!("rikka-shot-{}-{n}.jpg", std::process::id()));
     let ok = match std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-t", "jpg", "-l", &id.to_string()])
+        .args(["-x", "-o", "-t", "jpg"])
+        .args(what)
         .arg(&path)
         .output()
     {

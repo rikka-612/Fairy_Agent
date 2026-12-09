@@ -95,6 +95,15 @@ unsafe extern "C" {
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
 }
 
 #[derive(Debug)]
@@ -455,7 +464,21 @@ fn geometry(rect: WindowRect) -> Result<WindowGeometry, String> {
     Ok(WindowGeometry { rect, scale })
 }
 
+/// The main display in points, menu bar and Dock included.
+fn desktop_geometry() -> Result<WindowGeometry, String> {
+    let display = unsafe { CGMainDisplayID() };
+    let bounds = unsafe { CGDisplayBounds(display) };
+    let scale = display_scale(display).ok_or("读不到屏幕的显示缩放")?;
+    if bounds.size.width <= 1.0 || bounds.size.height <= 1.0 {
+        return Err("读不到屏幕尺寸，请重新 observe".into());
+    }
+    Ok(WindowGeometry { rect: (bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height), scale })
+}
+
 pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, String> {
+    if target.is_desktop() {
+        return desktop_geometry();
+    }
     // A retained observation already has a WindowServer ID. Keep that exact
     // binding even if the app temporarily drops its AX window proxy in background.
     let rect = resolve_window(target).ok().and_then(|window| window.rect_f64())
@@ -478,6 +501,9 @@ pub(crate) fn foreground_window() -> Option<WindowTarget> {
 }
 
 pub(crate) fn is_foreground(target: WindowTarget) -> bool {
+    if target.is_desktop() {
+        return true;
+    }
     if front_pid() != target.pid as i32 {
         return false;
     }
@@ -519,7 +545,7 @@ pub(crate) fn close_windows_titled(pid: i32, titles: &[&str]) -> usize {
 }
 
 pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
-    if is_foreground(target) {
+    if target.is_desktop() || is_foreground(target) {
         return Ok(());
     }
     // The AX proxy may appear only after the app becomes active. Verify the
@@ -539,6 +565,9 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
 }
 
 pub(crate) fn restore_window(target: WindowTarget) {
+    if target.is_desktop() {
+        return;
+    }
     // Restore this window if it still exists. Activation is best-effort on macOS.
     if let Ok(window) = resolve_window(target) {
         crate::context::restore_focus(crate::context::PrevFocus(target.pid as isize));
@@ -708,14 +737,37 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     let window_title = window.string("AXTitle").unwrap_or_default();
     let win_rect = window.rect_f64().ok_or_else(|| format!("读不到「{resolved_name}」的窗口位置，请稍后重试 observe。"))?;
     let geometry = geometry(win_rect)?;
+    let elements = walk_ax(window, win_rect, query.as_deref(), MAX_ELEMENTS, max_visits, budget);
+
+    let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
+    if window_geometry(target)? != geometry {
+        return Err("观察期间窗口位置或缩放已变化，请重新 observe".into());
+    }
+
+    Ok(Observation {
+        target,
+        snapshot_id: 0,
+        app_name: resolved_name,
+        window_title,
+        geometry,
+        elements,
+        image_data_url,
+    })
+}
+
+/// Interesting controls under `root`, breadth first, framed relative to `base` (the
+/// window, or the screen for the desktop).
+fn walk_ax(
+    root: AxEl, base: WindowRect, query: Option<&str>, limit: usize, max_visits: usize, budget: std::time::Duration,
+) -> Vec<UiElement> {
     let started = std::time::Instant::now();
     let mut visits = 0usize;
     let mut elements = Vec::new();
     let mut queue: VecDeque<(AxEl, Vec<usize>, usize)> = VecDeque::new();
-    queue.push_back((window, Vec::new(), 0));
+    queue.push_back((root, Vec::new(), 0));
 
     while let Some((el, path, depth)) = queue.pop_front() {
-        if elements.len() >= MAX_ELEMENTS || visits >= max_visits || started.elapsed() >= budget {
+        if elements.len() >= limit || visits >= max_visits || started.elapsed() >= budget {
             break;
         }
         visits += 1;
@@ -728,14 +780,14 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
         if depth > 0
             && (is_interesting_role(&role) || clickable)
             && (!title.trim().is_empty() || !value.trim().is_empty() || clickable)
-            && query.as_ref().is_none_or(|q| title.to_lowercase().contains(q) || value.to_lowercase().contains(q))
+            && query.is_none_or(|q| title.to_lowercase().contains(q) || value.to_lowercase().contains(q))
         {
             let id = elements.len() + 1;
             let kept_actions: Vec<String> = actions
                 .into_iter()
                 .filter(|a| matches!(a.as_str(), "AXPress" | "AXShowMenu" | "AXConfirm"))
                 .collect();
-            let frame = el.rect_f64().and_then(|r| screen_rect_to_norm(win_rect, r));
+            let frame = el.rect_f64().and_then(|r| screen_rect_to_norm(base, r));
             elements.push(UiElement {
                 id,
                 role,
@@ -757,16 +809,51 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
         }
     }
 
-    let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
-    if window_geometry(target)? != geometry {
-        return Err("观察期间窗口位置或缩放已变化，请重新 observe".into());
-    }
+    elements
+}
 
+/// The whole main display: a screenshot, then the controls of the focused window, the
+/// menu bar of the app in front and the Dock, framed relative to the screen.
+pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String> {
+    let geometry = desktop_geometry()?;
+    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    let (max_visits, budget) = if query.is_some() { (MAX_VISITS * 4, OBSERVE_BUDGET * 2) } else { (MAX_VISITS, OBSERVE_BUDGET) };
+    let q = query.as_deref();
+    let own = std::process::id() as i32;
+    let pid = front_pid();
+    let mut elements = Vec::new();
+    let mut front = String::new();
+    if pid > 0 && pid != own {
+        front = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .and_then(|app| app.localizedName()).map(|name| name.to_string()).unwrap_or_default();
+        let app = AxEl::app(pid);
+        if let Some(window) = app.element("AXFocusedWindow") {
+            if let Some(title) = window.string("AXTitle").filter(|t| !t.is_empty()) {
+                front = format!("{front}「{title}」");
+            }
+            elements.extend(walk_ax(window, geometry.rect, q, MAX_ELEMENTS - 35, max_visits, budget));
+        }
+        if let Some(menu) = app.element("AXMenuBar") {
+            let room = MAX_ELEMENTS.saturating_sub(elements.len()).min(20);
+            elements.extend(walk_ax(menu, geometry.rect, q, room, 200, std::time::Duration::from_millis(800)));
+        }
+    }
+    let dock = NSWorkspace::sharedWorkspace().runningApplications().iter()
+        .find(|app| app.bundleIdentifier().is_some_and(|id| id.to_string() == "com.apple.dock"))
+        .map(|app| app.processIdentifier());
+    if let Some(dock) = dock {
+        let room = MAX_ELEMENTS.saturating_sub(elements.len());
+        elements.extend(walk_ax(AxEl::app(dock), geometry.rect, q, room, 400, std::time::Duration::from_millis(1200)));
+    }
+    for (i, element) in elements.iter_mut().enumerate() {
+        element.id = i + 1;
+    }
+    let image_data_url = crate::context::screen::capture_window(0, None).map(|s| s.data_url());
     Ok(Observation {
-        target,
+        target: WindowTarget::DESKTOP,
         snapshot_id: 0,
-        app_name: resolved_name,
-        window_title,
+        app_name: "桌面".into(),
+        window_title: if front.is_empty() { "整个主屏幕".into() } else { format!("整个主屏幕，前台：{front}") },
         geometry,
         elements,
         image_data_url,
@@ -853,6 +940,10 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
 /// Global mouse events hit whatever is actually at the screen point, including
 /// floating windows that can cover a focused target.
 fn check_pointer(input: ForegroundInput<'_>, point: CGPoint) -> Result<(), String> {
+    if input.target.is_desktop() {
+        // Whatever is shown there is the target.
+        return input.check();
+    }
     match pointer_window(input, point)? {
         PointerHit::Target => Ok(()),
         // Another window of the same app is on top (a palette, a second document):

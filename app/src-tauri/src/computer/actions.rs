@@ -237,6 +237,16 @@ async fn run_with(
         Ok(value) => value.unwrap_or_default(),
         Err(_) => return ActionResult::refused(Reason::InvalidArguments, "mode 必须是 background 或 foreground").tool_output(),
     };
+    // The desktop is not one window: nothing to post to in the background, no element
+    // tree to address (its controls belong to other windows), no window to control.
+    let desktop = obs.target.is_desktop();
+    if desktop && matches!(name, "ax_press" | "ax_set_value" | "window_control") {
+        return ActionResult::refused(
+            Reason::InvalidArguments,
+            "桌面观察里的控件只能按坐标 click / type_text / send_hotkey；要用无障碍动作或窗口操作，先 observe 具体应用",
+        ).tool_output();
+    }
+    let mode = if desktop { DeliveryMode::Foreground } else { mode };
     #[cfg(target_os = "macos")]
     let click_target = if matches!(mode, DeliveryMode::Background) && name == "click"
         && args["button"].as_str().unwrap_or("left") == "left"
@@ -320,7 +330,9 @@ async fn run_with(
             1.0
         };
         let center = Some(((x + w / 2.0) * scale, (y + h / 2.0) * scale));
-        let restore = name != "window_control" || control == "close_tab";
+        // On the desktop the point is to change what is in front (open the Start menu, a
+        // dialog): handing focus back would undo it.
+        let restore = (name != "window_control" || control == "close_tab") && !target.is_desktop();
         let mut lease = match ForegroundLease::enter(app.as_ref(), center, sends_escape) {
             Ok(lease) => lease,
             Err(error) => return error,
