@@ -995,7 +995,6 @@ const RUN_COMMAND_MAX_OUTPUT: usize = 8_000;
 async fn run_command(command: &str, timeout_s: u64, stop: &AtomicBool) -> (bool, String) {
     #[cfg(windows)]
     let mut cmd = {
-        use std::os::windows::process::CommandExt;
         let mut c = tokio::process::Command::new("powershell");
         // UTF-8 out, so Chinese names survive; the console code page would be GBK.
         let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'\n{command}");
