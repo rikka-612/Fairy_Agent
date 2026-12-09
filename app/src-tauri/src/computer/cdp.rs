@@ -534,7 +534,12 @@ impl CdpSession {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("URL 必须以 http:// 或 https:// 开头".into());
         }
-        self.call("Page.navigate", json!({ "url": url }))?;
+        let nav = self.call("Page.navigate", json!({ "url": url }))?;
+        // A file link (PDF set to download, zip): the page stays as it was, and the
+        // step's download check reports the file.
+        if nav["isDownload"].as_bool() == Some(true) {
+            return Ok(self.noted(format!("{url} 是文件，已开始下载")));
+        }
         // Wait briefly for the document to settle (up to 4s), respecting cancellation.
         let start = Instant::now();
         std::thread::sleep(Duration::from_millis(350));

@@ -1498,9 +1498,10 @@ fn cdp_tool_list() -> Value {
     json!([
         {"type": "function", "function": {
             "name": "open_url",
-            "description": "在后台浏览器中直接打开或跳转到指定 http(s) 网址。",
+            "description": "在后台浏览器中直接打开或跳转到指定 http(s) 网址，并直接带回页面全文（同 read_text，链接写作「文字 ⟨地址⟩」），不用再单独 read_text。",
             "parameters": {"type": "object", "properties": {
-                "url": {"type": "string", "description": "完整 URL，以 http:// 或 https:// 开头"}
+                "url": {"type": "string", "description": "完整 URL，以 http:// 或 https:// 开头"},
+                "read": {"type": "boolean", "description": "默认 true。只是去页面上点按钮、填表、不需要读文字时填 false，省得带回全文"}
             }, "required": ["url"]}
         }},
         {"type": "function", "function": {
@@ -1742,10 +1743,10 @@ async fn execute_cdp_loop(
 工作原则：\n\
 1. 坐标系规则：observe 返回的截图和元素坐标均为 0..1000 视口相对归一化坐标。\n\
 2. 选最直接高效的工具：\n\
-   - 先用 open_url(url) 直达目标网页，再用 read_text 读全文：链接写作「文字 ⟨地址⟩」，要去的页面直接 open_url，不用滚动去找、点开；\n\
+   - 用 open_url(url) 直达目标网页，它会直接带回页面全文（不用再 read_text）：链接写作「文字 ⟨地址⟩」，要去的页面直接 open_url，不用滚动去找、点开；只去点按钮、填表时传 read=false；read_text 只在页面内容变了（点了按钮、加载了更多）之后再读；\n\
    - 要点页面上的按钮或填表时用 observe（query 在整页搜索），再用 ax_press / ax_set_value（传最新的 snapshot_id 和 ref_id）；\n\
    - 较早的页面文字和截图会被折叠：之后要用的事实，在当步工具调用的 memo 里顺手记下，不要为记录单独花一步；\n\
-   - 互不依赖的动作在同一轮里一起调用（例如 open_url 后紧接 read_text），少等几轮；\n\
+   - 互不依赖的动作在同一轮里一起调用（例如要对照的几个网址），少等几轮；\n\
    - 已经看到的信息（例如网址里的 DOI、页面上的日期）直接用，不用为了确认再回去看一遍。\n\
 3. 下载：点下载链接或打开 PDF 地址，文件会自动存到「下载/Fairy」文件夹，工具会等下载结束再返回，结果里写「已下载完成：路径（大小，文件头检查）」，或「仍在下载」「下载停住了」及进度；文件头正常就算下载成功，不要反复点或去 chrome://downloads。汇报时写出文件路径。\n\
    - 等搜索结果、加载、提交结果时用 wait_for(text)，不要反复 wait + observe；\n\
@@ -1859,7 +1860,20 @@ async fn execute_cdp_loop(
                     let (ok, tool_out): (bool, String) = match c.name.as_str() {
                         "open_url" => {
                             let url = args["url"].as_str().unwrap_or("").trim().to_string();
-                            match tokio::task::spawn_blocking(move || sess.lock().unwrap().open_url(&url, &stop_c)).await {
+                            // The page text comes back with the open: a separate read_text was a
+                            // whole extra round (the full prompt resent) for every page read.
+                            let read = args["read"].as_bool().unwrap_or(true);
+                            match tokio::task::spawn_blocking(move || {
+                                let mut s = sess.lock().unwrap();
+                                let msg = s.open_url(&url, &stop_c)?;
+                                if !read || msg.contains("是文件，已开始下载") {
+                                    return Ok(msg);
+                                }
+                                Ok(match s.read_text(20_000) {
+                                    Ok(text) => format!("{msg}\n\n{text}"),
+                                    Err(e) => format!("{msg}\n（{e}）"),
+                                })
+                            }).await {
                                 Ok(Ok(msg)) => (true, msg),
                                 Ok(Err(e)) => (false, e),
                                 Err(e) => (false, e.to_string()),
