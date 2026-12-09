@@ -201,7 +201,7 @@ export function ChatgptCard() {
                       onChange={(e) => setDraft({ ...draft, fast: e.target.value })}>{modelOptions(draft.fast)}</select>,
                     <select value={draft.fastEffort} disabled={waiting}
                       onChange={(e) => setDraft({ ...draft, fastEffort: e.target.value })}>{effortOptions(FAST_EFFORTS)}</select>)}
-                  {row("Codex 任务", "干活助手和短对话",
+                  {row("Codex 任务", "干活助手、浏览器、短对话",
                     <select value={draft.codex} disabled={loadingModels || waiting}
                       onChange={(e) => setDraft({ ...draft, codex: e.target.value })}>
                       <option value="">Codex 默认</option>

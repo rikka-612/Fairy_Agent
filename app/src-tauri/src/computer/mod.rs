@@ -59,6 +59,27 @@ const HANDOFF_TTL: std::time::Duration = std::time::Duration::from_secs(20 * 60)
 /// Screenshots and control lists kept in the history (older ones are replaced by a line):
 /// enough that scrolling down does not make the model forget what was above.
 const KEEP_IMAGES: usize = 5;
+/// One model step of a Computer Use or browser task: it runs on the agent row (the
+/// "Codex tasks" row of the ChatGPT card, or the agent API key): that row's model and
+/// thinking effort, or this task's own effort when the row leaves it to Codex.
+fn computer_step<'a>(
+    st: &'a App, msgs: Vec<Value>, tools: Value, sink: &'a Channel<crate::StreamEvent>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>> {
+    // On the plan the Codex row's effort is applied inside (`Llm::stream_inner`).
+    let effort = if llm::Llm::chatgpt_ready() || st.cfg.agent_effort.trim().is_empty() {
+        &st.cfg.computer_effort
+    } else {
+        &st.cfg.agent_effort
+    };
+    Box::pin(st.computer.llm.stream_slot(&st.cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink))
+}
+
+/// Waits before retrying a failed model call (a dropped stream, a hiccup), in seconds.
+const RETRY_WAITS: [u64; 3] = [5, 20, 60];
+/// How far past its limit a kind of old content may grow before it is folded, all at
+/// once. Folding one item every step changed the prompt's middle every step, so its
+/// cached prefix never got past it; folding in batches keeps it the same for a while.
+const FOLD_SLACK: usize = 4;
 const KEEP_TREES: usize = 4;
 /// An unanswered consent card expires after this long.
 const CONSENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -956,10 +977,7 @@ async fn execute_loop(
         }
         compact_history(&mut msgs);
 
-        let stream = st
-            .computer
-            .llm
-            .stream(&st.cfg, st.cfg.deep_model(), &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
+        let stream = computer_step(&st, msgs.clone(), tools.clone(), &sink);
         let outcome = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((o, _)) => o,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),
@@ -974,10 +992,14 @@ async fn execute_loop(
             }
             // A dropped stream or a hiccup: try the same step again before giving up
             // (a single "error decoding response body" used to end the whole task).
-            Outcome::Failed if failures < 2 => {
+            Outcome::Failed if (failures as usize) < RETRY_WAITS.len() => {
+                let wait = RETRY_WAITS[failures as usize];
                 failures += 1;
-                crate::log!("computer: model call failed, retrying ({failures})");
-                tokio::time::sleep(std::time::Duration::from_secs(2 * failures as u64)).await;
+                crate::log!("computer: model call failed, retrying in {wait}s ({failures}/{})", RETRY_WAITS.len());
+                let sleep = tokio::time::sleep(std::time::Duration::from_secs(wait));
+                if let futures_util::future::Either::Right(_) = futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await {
+                    return Err("已停止".into());
+                }
                 continue;
             }
             Outcome::Failed => return Err("模型调用失败".into()),
@@ -1441,10 +1463,7 @@ async fn execute_cdp_loop(
         }
         compact_history(&mut msgs);
 
-        let stream = st
-            .computer
-            .llm
-            .stream(&st.cfg, st.cfg.deep_model(), &st.cfg.computer_effort, msgs.clone(), Some(tools.clone()), &sink);
+        let stream = computer_step(&st, msgs.clone(), tools.clone(), &sink);
         let outcome = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((o, _)) => o,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),
@@ -1459,10 +1478,14 @@ async fn execute_cdp_loop(
             }
             // A dropped stream or a hiccup: try the same step again before giving up
             // (a single "error decoding response body" used to end the whole task).
-            Outcome::Failed if failures < 2 => {
+            Outcome::Failed if (failures as usize) < RETRY_WAITS.len() => {
+                let wait = RETRY_WAITS[failures as usize];
                 failures += 1;
-                crate::log!("computer: model call failed, retrying ({failures})");
-                tokio::time::sleep(std::time::Duration::from_secs(2 * failures as u64)).await;
+                crate::log!("computer: model call failed, retrying in {wait}s ({failures}/{})", RETRY_WAITS.len());
+                let sleep = tokio::time::sleep(std::time::Duration::from_secs(wait));
+                if let futures_util::future::Either::Right(_) = futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await {
+                    return Err("已停止".into());
+                }
                 continue;
             }
             Outcome::Failed => return Err("模型调用失败".into()),
@@ -2057,8 +2080,10 @@ fn compact_history(msgs: &mut [Value]) {
                 .then_some(i)
         })
         .collect();
-    for &idx in image_indices.iter().take(image_indices.len().saturating_sub(KEEP_IMAGES)) {
-        msgs[idx]["content"] = json!("（较早的窗口截图已省略）");
+    if image_indices.len() > KEEP_IMAGES + FOLD_SLACK {
+        for &idx in image_indices.iter().take(image_indices.len() - KEEP_IMAGES) {
+            msgs[idx]["content"] = json!("（较早的窗口截图已省略）");
+        }
     }
     let tree_indices: Vec<usize> = msgs
         .iter()
@@ -2071,7 +2096,8 @@ fn compact_history(msgs: &mut [Value]) {
             .then_some(i)
         })
         .collect();
-    for &idx in tree_indices.iter().take(tree_indices.len().saturating_sub(KEEP_TREES)) {
+    let fold_trees = if tree_indices.len() > KEEP_TREES + FOLD_SLACK { tree_indices.len() - KEEP_TREES } else { 0 };
+    for &idx in tree_indices.iter().take(fold_trees) {
         let head = msgs[idx]["content"]
             .as_str()
             .map(|s| s.lines().take(2).collect::<Vec<_>>().join(" / "))
@@ -2080,8 +2106,8 @@ fn compact_history(msgs: &mut [Value]) {
     }
     // Page text and element lists from earlier steps: the latest few stay whole, older
     // ones keep their first lines. Each was resent on every step, so a 46-step browser
-    // task was sending ~49k tokens a step. (A trimmed one stays the same from then on,
-    // so the prompt's prefix still caches.)
+    // task was sending ~49k tokens a step. They are folded in batches (`FOLD_SLACK`),
+    // and a folded one never changes again, so the prompt's prefix can still cache.
     let long_tools: Vec<usize> = msgs
         .iter()
         .enumerate()
@@ -2090,14 +2116,17 @@ fn compact_history(msgs: &mut [Value]) {
                 .then_some(i)
         })
         .collect();
-    let keep_from = msgs.iter().enumerate().filter(|(_, m)| m["role"] == "tool").map(|(i, _)| i).rev().nth(KEEP_LONG_OUTPUTS - 1).unwrap_or(0);
-    for idx in long_tools.into_iter().filter(|&i| i < keep_from) {
+    if long_tools.len() <= KEEP_LONG_OUTPUTS + FOLD_SLACK {
+        return;
+    }
+    let fold = long_tools.len() - KEEP_LONG_OUTPUTS;
+    for idx in long_tools.into_iter().take(fold) {
         let head: String = msgs[idx]["content"].as_str().unwrap_or_default().chars().take(400).collect();
         msgs[idx]["content"] = json!(format!("{head}…{TRIMMED}"));
     }
 }
 
-/// Tool outputs longer than this are trimmed once older than the last `KEEP_LONG_OUTPUTS` tool results.
+/// Tool outputs longer than this are trimmed, all but the latest `KEEP_LONG_OUTPUTS` of them.
 const LONG_TOOL_OUTPUT: usize = 1200;
 const KEEP_LONG_OUTPUTS: usize = 3;
 const TRIMMED: &str = "（较早的页面内容已省略，需要时重新读取；要记住的请用 note）";
@@ -2143,17 +2172,24 @@ mod tests {
         use serde_json::json;
         let page = |n: usize| "页".repeat(2000) + &n.to_string();
         let mut msgs = vec![json!({"role": "system", "content": "s"}), json!({"role": "user", "content": "goal"})];
-        for n in 0..5 {
+        for n in 0..7 {
             msgs.push(json!({"role": "assistant", "content": ""}));
             msgs.push(json!({"role": "tool", "tool_call_id": n.to_string(), "content": page(n)}));
         }
         msgs.push(json!({"role": "tool", "tool_call_id": "note", "content": "记下：短内容"}));
+        // Up to KEEP + FOLD_SLACK long ones stay as they are (the prompt stays the same).
+        let untouched = msgs.clone();
+        compact_history(&mut msgs);
+        assert_eq!(msgs, untouched);
+        // One more: the old ones are folded together, the latest three kept.
+        msgs.push(json!({"role": "tool", "tool_call_id": "7", "content": page(7)}));
         compact_history(&mut msgs);
         let tools: Vec<String> = msgs.iter().filter(|m| m["role"] == "tool").map(|m| m["content"].as_str().unwrap().to_string()).collect();
-        assert!(tools[..3].iter().all(|t| t.ends_with(TRIMMED)));
-        assert_eq!(tools[3], page(3));
-        assert_eq!(tools[4], page(4));
-        assert_eq!(tools[5], "记下：短内容");
+        assert!(tools[..5].iter().all(|t| t.ends_with(TRIMMED)));
+        assert_eq!(tools[5], page(5));
+        assert_eq!(tools[6], page(6));
+        assert_eq!(tools[7], "记下：短内容");
+        assert_eq!(tools[8], page(7));
         // Trimming again changes nothing already trimmed (the prompt prefix stays cacheable).
         let before = msgs.clone();
         compact_history(&mut msgs);

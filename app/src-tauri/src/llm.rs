@@ -233,6 +233,16 @@ fn final_reply(raw: &str) -> Option<String> {
     (clean.is_empty() == raw.trim().is_empty()).then_some(clean)
 }
 
+/// A `prompt_cache_key` for OpenAI: requests with the same instructions (the same
+/// kind of work) share one, which steers them to where their prefix is cached.
+fn cache_key(instructions: &str, model: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    instructions.hash(&mut h);
+    model.hash(&mut h);
+    format!("fairy-{:016x}", h.finish())
+}
+
 /// Thinking effort for background (JSON) jobs on the Responses API: the one chosen
 /// for background work, "low" when unset; "none" is sent as "minimal".
 fn background_effort(cfg: &Config) -> String {
@@ -967,6 +977,9 @@ impl Llm {
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
+        if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
+            body["prompt_cache_key"] = json!(cache_key(&instructions, model));
+        }
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
         let resp = http
             .post(&url)
@@ -1368,6 +1381,9 @@ impl Llm {
         });
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
+        }
+        if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
+            body["prompt_cache_key"] = json!(cache_key(&instructions, model));
         }
         let has_tools = tools.is_some();
         if let Some(t) = tools {

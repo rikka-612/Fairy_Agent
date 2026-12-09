@@ -56,8 +56,8 @@ const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
   },
   {
     id: "agent",
-    placeholder: "Agent & short chats API key",
-    hint: "For agent work and short chats, a capable, affordable model is ideal.",
+    placeholder: "Agents & browsing API key",
+    hint: "For agent work, browsing and short chats, a capable, affordable model is ideal.",
   },
   {
     id: "fast",
@@ -78,7 +78,7 @@ const EFFORT_LABELS: Record<string, string> = {
 const PLAN_DEFAULTS = { deep: "gpt-6.2-sol", deepEffort: "high", codex: "gpt-6.2-sol", codexEffort: "medium", fast: "gpt-6.1-terra", fastEffort: "medium" };
 
 /** On the ChatGPT plan, the rows name the work, not the provider. */
-const PLAN_ROW_LABELS: Record<SlotId, string> = { deep: "Our chats", agent: "Agent work & short chats", fast: "Background work" };
+const PLAN_ROW_LABELS: Record<SlotId, string> = { deep: "Our chats", agent: "Agents, browsing & short chats", fast: "Background work" };
 
 function emptySlot(): SlotState {
   return {

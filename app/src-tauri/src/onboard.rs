@@ -927,8 +927,8 @@ pub fn tools() -> Vec<Value> {
                     "task_followups": {"type": "integer", "description": "后台任务汇报后，你最多自己追问几次再来问用户（0-5，默认 2）"}
                 }},
                 "model": {"type": "string", "description": "轻量/后台模型（邮件分类、记忆提炼、陪伴感知与快速提问）"},
-                "deep_model": {"type": "string", "description": "高智能主力模型（主对话、浏览器/桌面操控与深度模式）"},
-                "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）用的模型"},
+                "deep_model": {"type": "string", "description": "高智能主力模型（主对话与深度模式）"},
+                "agent_model": {"type": "string", "description": "后台干活助手（代码/文件/脚本任务）、浏览器和桌面操控任务、短对话用的模型"},
                 "chatgpt_codex_model": {"type": "string", "description": "用 ChatGPT 套餐时 Codex 后台任务用的模型（空字符串 = Codex 默认）"},
                 "agent_fallback_key": {"type": "boolean", "description": "ChatGPT 套餐额度用完时，后台任务是否自动改用 API Key 接着做（默认开）"},
                 "codex_proxy": {"type": "string", "description": "Codex CLI 使用的代理地址（如 http://127.0.0.1:7897）；空字符串表示自动读取系统代理"},
