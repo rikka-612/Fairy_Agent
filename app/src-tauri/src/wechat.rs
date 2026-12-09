@@ -224,7 +224,7 @@ fn base_url_or_default(s: &str) -> String {
     }
 }
 
-fn inbox_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn inbox_dir(app: &AppHandle) -> PathBuf {
     let dir = app
         .path()
         .app_data_dir()
@@ -407,19 +407,19 @@ fn parse_remote_control(text: &str) -> Option<RemoteControl> {
 
 /// Fast-path remote approval/handoff handling so WeChat replies like "允许"/"拒绝"/"继续"
 /// immediately unblock waiting desktop tasks without waiting for an extra LLM round-trip.
-fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
+pub(crate) fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
     let Some(cmd) = parse_remote_control(text) else {
         return false;
     };
     let st = app.state::<App>();
     if !matches!(cmd, RemoteControl::Resume) && st.workflows.checkpoint_code().is_some() {
         if st.tasks.pending_approval().is_some() {
-            push_reply(app, "有多个操作在等待确认，请在 Fairy 里选择要处理的卡片。");
+            crate::remote::push_reply(app, "有多个操作在等待确认，请在 Fairy 里选择要处理的卡片。");
             return true;
         }
         let allow = matches!(cmd, RemoteControl::Allow | RemoteControl::AllowRest);
         if st.workflows.answer_pending_checkpoint(app, allow) {
-            push_reply(app, if allow { "已批准工作流继续执行。" } else { "已取消工作流。" });
+            crate::remote::push_reply(app, if allow { "已批准工作流继续执行。" } else { "已取消工作流。" });
             return true;
         }
     }
@@ -427,7 +427,7 @@ fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
         RemoteControl::Resume => {
             if computer::resume_cdp_handoff_if_waiting(app) {
                 log!("wechat: remotely resumed CDP handoff");
-                push_reply(app, "收到，后台浏览器已继续执行。");
+                crate::remote::push_reply(app, "收到，后台浏览器已继续执行。");
                 return true;
             }
             false
@@ -446,7 +446,7 @@ fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
                     } else {
                         format!("已批准「{title}」继续执行。")
                     };
-                    push_reply(app, &msg);
+                    crate::remote::push_reply(app, &msg);
                     return true;
                 }
             }
@@ -461,13 +461,13 @@ fn try_handle_remote_control(app: &AppHandle, text: &str) -> bool {
                     if t.origin == "fairy" {
                         let _ = app.emit("main:changed", ());
                     }
-                    push_reply(app, &format!("已拒绝「{title}」的该项操作。"));
+                    crate::remote::push_reply(app, &format!("已拒绝「{title}」的该项操作。"));
                     return true;
                 }
             }
             if fairy::try_refuse_pending_action_approval(app) {
                 log!("wechat: remotely refused pending ActionApproval");
-                push_reply(app, "已取消这项待确认的操作。");
+                crate::remote::push_reply(app, "已取消这项待确认的操作。");
                 return true;
             }
             false
@@ -667,7 +667,7 @@ async fn download_and_decrypt_media(
 }
 
 /// Resize large inbound images (max 1600px) and encode as JPEG data URL for multimodal LLMs.
-fn encode_image_for_llm(bytes: &[u8]) -> Option<String> {
+pub(crate) fn encode_image_for_llm(bytes: &[u8]) -> Option<String> {
     let img = image::load_from_memory(bytes).ok()?;
     let (w, h) = (img.width(), img.height());
     let resized = if w.max(h) > 1600 {
@@ -692,7 +692,7 @@ fn sniff_image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn sanitize_filename(name: &str) -> String {
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let base = Path::new(name)
         .file_name()
         .and_then(|s| s.to_str())
@@ -716,7 +716,7 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn format_size(bytes: usize) -> String {
+pub(crate) fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -990,7 +990,7 @@ pub async fn send_file_tool(app: &AppHandle, args: &Value) -> String {
     }
 }
 
-fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars {
         return vec![text.to_string()];

@@ -23,6 +23,8 @@ mod llm;
 mod mail;
 mod mcp;
 mod wechat;
+mod qq;
+mod remote;
 mod memory;
 mod autoreview;
 mod onboard;
@@ -82,6 +84,8 @@ struct App {
     mail: mail::Mail,
     pub mcp: mcp::McpManager,
     wechat: wechat::Wechat,
+    /// The user's own QQ bot, another way to talk to Fairy (qq.rs).
+    qq: qq::Qq,
     /// Sign in with ChatGPT: Fairy's own authorization to use the user's plan (chatgpt.rs).
     chatgpt: Arc<chatgpt::ChatGpt>,
     /// Ambient desktop companion: local activity ring buffer, state machine, whispers.
@@ -2242,6 +2246,7 @@ pub fn run() {
             let workflows = Arc::new(workflows::Workflows::new(data.join("workflows"), doc("workflows_bridge")));
             let mail = mail::Mail::load(db.clone(), &cfg);
             let wechat = wechat::Wechat::new(db.clone());
+            let qq = qq::Qq::new(db.clone());
             let companion = Arc::new(companion::Companion::load(doc("desktop_journal"), &cfg));
             let scout = scout::Scout::load(doc("scout"), &cfg);
             llm::init_usage_db(db.clone());
@@ -2256,6 +2261,7 @@ pub fn run() {
                 mail,
                 mcp: mcp::McpManager::new(&config_dir),
                 wechat,
+                qq,
                 companion,
                 scout,
                 reflector,
@@ -2275,6 +2281,7 @@ pub fn run() {
             });
             context::ensure_permissions();
             wechat::start(app.handle());
+            qq::start(app.handle());
             // Conversations left open at the last quit were never archived: card them now.
             {
                 let st = app.state::<App>();
@@ -2514,6 +2521,10 @@ pub fn run() {
             wechat::wechat_qr_poll,
             wechat::wechat_disconnect_cmd,
             wechat::wechat_send_text_cmd,
+            qq::qq_status,
+            qq::qq_connect,
+            qq::qq_disconnect_cmd,
+            qq::qq_repair,
             stop,
             stop_task,
             answer_approval,

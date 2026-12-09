@@ -12,6 +12,7 @@ import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
 import { WechatForm } from "./WechatForm";
+import { QqForm } from "./QqForm";
 import { ChatgptCard } from "./ChatgptCard";
 import { BrowserBridgeCard, WorkflowCard } from "./WorkflowCard";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
@@ -808,6 +809,7 @@ const MainChat = memo(function MainChat({
               <FileCapsules files={files} wechatConnected={wechatConnected} />
               {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
               {m.form === "wechat" && <WechatForm />}
+              {m.form === "qq" && <QqForm />}
               {m.form === "chatgpt" && <ChatgptCard />}
               {m.form === "browser-bridge" && <BrowserBridgeCard />}
               {m.form?.startsWith("workflow:") && <WorkflowCard id={m.form.slice("workflow:".length)} />}

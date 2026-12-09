@@ -447,14 +447,14 @@ html:not(.vibrant) .card.glass {
   background: var(--panel-2);
   box-shadow: var(--rim), 0 0 0 2px var(--ink);
 }
-.mail-form input, .wx-card select, .chatgpt-model-row select {
+.mail-form input, .qq-input, .wx-card select, .chatgpt-model-row select {
   border-radius: 999px;
   background: var(--ink);
   border: 1.5px solid var(--line-strong);
   color: var(--fg);
   padding-left: 12px;
 }
-.mail-form input:focus, .wx-card select:focus { border-color: var(--signal); outline: none; }
+.mail-form input:focus, .qq-input:focus, .wx-card select:focus { border-color: var(--signal); outline: none; }
 .wx-title { font: italic 800 15px/1.2 var(--font-display); }
 .wx-dot.on { background: var(--lime); box-shadow: 0 0 0 1.5px var(--ink), 0 0 8px var(--lime); }
 

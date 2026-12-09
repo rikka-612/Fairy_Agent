@@ -2786,6 +2786,30 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .wx-body .wx-btn { margin-left: 0; }
 .wx-btn:hover { background: var(--fill-strong, rgba(0, 0, 0, 0.08)); }
 .wx-btn.wx-btn-subtle { background: transparent; color: var(--fg-3); }
+.qq-body { align-items: stretch; }
+.qq-body .wx-btn { align-self: center; }
+.qq-input {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  background: var(--glass-strong);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.qq-input:focus { border-color: var(--accent); }
+.qq-error { color: #ef4444; }
+.qq-code {
+  align-self: center;
+  font: 700 26px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.18em;
+  color: var(--fg);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.qq-repair { margin: 8px 0 0; display: block; }
 
 /* Allow selecting and copying any message text (full or partial) in main chat. */
 .main-say,
