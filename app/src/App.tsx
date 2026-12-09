@@ -3126,18 +3126,19 @@ export default function App() {
             {isMain ? (
               <>
                 {showCdpPill && (
-                  <button
-                    type="button"
-                    className="cdp-head-pill"
-                    data-tip="打开浏览器"
-                    data-tip-side="below"
-                    aria-label="打开浏览器"
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={() => invoke("cdp_browser_open").catch(() => {})}
-                  >
-                    <span className="cdp-head-dot" />
-                    <span>chrome</span>
-                  </button>
+                  <div className="tracker-head" onMouseDown={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="tracker-pill cdp-head-pill"
+                      data-tip="打开浏览器"
+                      data-tip-side="below"
+                      aria-label="打开浏览器"
+                      onClick={() => invoke("cdp_browser_open").catch(() => {})}
+                    >
+                      <span className="cdp-head-dot" />
+                      chrome
+                    </button>
+                  </div>
                 )}
                 <ChecklistPill messages={mainView?.messages ?? EMPTY_MAIN_MSGS} checklists={checklists} onJumpTo={jumpToMessage} />
                 <TrackerPill />

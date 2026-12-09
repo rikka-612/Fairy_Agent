@@ -2481,38 +2481,24 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .card-resize:active::after { opacity: 0.7; }
 
 /* ---- Built-in CDP Browser window, header pill & Dock action buttons ---- */
+/* The background browser's pill: a header pill like todo / schedule, with a live dot. */
 .cdp-head-pill {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(34, 197, 94, 0.35);
-  background: rgba(34, 197, 94, 0.14);
-  color: #15803d;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, transform 0.12s;
+  gap: 6px;
 }
-.cdp-head-pill:hover {
-  background: rgba(34, 197, 94, 0.24);
-  border-color: rgba(34, 197, 94, 0.55);
-}
-.cdp-head-pill:active { transform: scale(0.96); }
-.cdp-head-pill + .head-ctx { margin-left: 0; }
 .cdp-head-dot {
   width: 6px;
   height: 6px;
+  flex: none;
   border-radius: 50%;
-  background: #22c55e;
+  background: var(--signal, var(--accent));
   animation: dot-breathe 1.6s ease-in-out infinite;
 }
+.cdp-head-pill:hover .cdp-head-dot,
+.cdp-head-pill:focus-visible .cdp-head-dot { background: currentColor; }
 
 .tracker-head { margin-left: auto; flex: none; }
-.cdp-head-pill + .tracker-head,
 .tracker-head + .tracker-head,
 .tracker-head + .head-ctx { margin-left: 0; }
 .checklist-popover-head {
