@@ -30,7 +30,10 @@ tauri-plugin-global-shortcut = "2"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "native-tls"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "sync", "time"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp"] }
+ab_glyph = "0.2"
+rqrr = { version = "0.10", default-features = false }
+qrcode = { version = "0.14", default-features = false }
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls", "system-proxy"] }
 tauri-plugin-notification = "2"
@@ -62,6 +65,7 @@ strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+plist = "1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSWorkspace", "NSRunningApplication", "NSWindow", "NSResponder", "NSPanel", "NSView", "NSVisualEffectView", "NSAnimationContext", "NSAnimation", "NSGraphics", "NSScreen", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSArray"] }

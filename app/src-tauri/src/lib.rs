@@ -24,6 +24,8 @@ mod mail;
 mod mcp;
 mod wechat;
 mod qq;
+mod kit;
+mod manual;
 mod remote;
 mod memory;
 mod autoreview;
@@ -755,6 +757,15 @@ pub(crate) fn hide_window(app: &AppHandle, win: &WebviewWindow) {
 /// Start hiding: the frontend plays its exit animation (which also leaves a blank
 /// frame behind, so the next show never flashes stale content) and then calls
 /// `finish_hide`. A timer finishes the hide anyway if the frontend doesn't answer.
+/// Fold the panel away so a paste or a screenshot reaches the user's own window.
+pub(crate) fn hide_for_paste(app: &AppHandle) {
+    hide(app, true);
+}
+
+pub(crate) fn panel_visible(app: &AppHandle) -> bool {
+    panel(app).is_visible().unwrap_or(false)
+}
+
 fn hide(app: &AppHandle, restore: bool) {
     let state = app.state::<App>();
     if !panel(app).is_visible().unwrap_or(false) {
@@ -2282,6 +2293,7 @@ pub fn run() {
             context::ensure_permissions();
             wechat::start(app.handle());
             qq::start(app.handle());
+            kit::start(app.handle());
             // Conversations left open at the last quit were never archived: card them now.
             {
                 let st = app.state::<App>();
@@ -2478,6 +2490,8 @@ pub fn run() {
             voice::voice_stop,
             voice::voice_cancel,
             skills::skill_confirm,
+            kit::usertools::user_tool_preview,
+            kit::usertools::user_tool_confirm,
             dock::dock_out,
             dock::dock_shown,
             dock::dock_recall,

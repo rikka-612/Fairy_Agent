@@ -622,6 +622,28 @@ impl Workflows {
         self.runtime.lock().unwrap().peer.clone()
     }
 
+    /// The browser extension is connected right now.
+    pub fn extension_connected(&self) -> bool {
+        self.peer().is_some()
+    }
+
+    /// The paired browser's open tabs (`list`), or the active tab's text. Only when the
+    /// browser is already connected: this is about what the user has open right now.
+    pub async fn read_tab(&self, list: bool) -> Result<Value, String> {
+        let peer = match self.peer() {
+            Some(peer) => peer,
+            None if self.runtime.lock().unwrap().identity.is_none() => {
+                return Err("还没有配对 Chrome / Edge 扩展：可以用 workflow_browser_setup 配对，或请用户把网址发给你。".into())
+            }
+            None => return Err("配对的浏览器现在没有连上（可能没打开）。".into()),
+        };
+        peer.request(json!({"type": "read_tab", "list": list}), Duration::from_secs(20)).await
+            .and_then(|v| match v["error"].as_str() {
+                Some(e) => Err(e.to_owned()),
+                None => Ok(v),
+            })
+    }
+
     async fn connected_peer(&self) -> Result<Arc<Peer>, String> {
         let _wake = self.wake.lock().await;
         let browser = {

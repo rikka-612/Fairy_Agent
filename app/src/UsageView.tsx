@@ -93,6 +93,8 @@ function pricePerMillion(provider: string, model: string): [number, number, numb
     if (m.includes("flash")) return [0.02, 0.005, 0.02];
     return [0.7, 0.14, 2.0];
   }
+  // Kimi Code: a membership plan, not paid per token
+  if (p.startsWith("kimi-code")) return null;
   // Moonshot / Kimi
   if (p === "moonshot" || m.includes("kimi") || m.includes("moonshot")) {
     return [0.6, 0.15, 2.5];

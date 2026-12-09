@@ -11,6 +11,7 @@ import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
 import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
+import { ToolCard } from "./ToolCard";
 import { WechatForm } from "./WechatForm";
 import { QqForm } from "./QqForm";
 import { ChatgptCard } from "./ChatgptCard";
@@ -819,6 +820,7 @@ const MainChat = memo(function MainChat({
                 <ApiKeyForm msgId={m.id} form={m.form} />
               )}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
+              {m.form?.startsWith("tool") && <ToolCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (
                 <div className="main-approve">
                   <button onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 10 })}>10 分钟后再说</button>

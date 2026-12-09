@@ -1248,3 +1248,124 @@ pub(crate) fn window_control(target: WindowTarget, action: &str, input: Foregrou
 pub(crate) fn select_all_focused(_target: WindowTarget) -> bool {
     false
 }
+
+// ---------- windows (computer/extra.rs) ----------
+
+/// The app's visible top-level windows: (title, minimized, in front).
+pub(crate) fn app_windows(app_name: &str) -> Result<(String, Vec<(String, bool, bool)>), String> {
+    let w = find_window(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    let list = enum_visible_windows()
+        .into_iter()
+        .filter(|e| e.pid == w.pid)
+        .map(|e| (e.title, unsafe { IsIconic(e.hwnd as *mut c_void) } != 0, e.hwnd == fg))
+        .collect();
+    Ok((if w.exe.is_empty() { w.title } else { w.exe }, list))
+}
+
+/// Bring the app's window whose title contains `title` to the front.
+pub(crate) fn focus_window(app_name: &str, title: &str) -> Result<String, String> {
+    let w = find_window(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let needle = title.trim().to_lowercase();
+    let wins: Vec<EnumEntry> = enum_visible_windows().into_iter().filter(|e| e.pid == w.pid).collect();
+    let hit = wins
+        .iter()
+        .find(|e| e.title.to_lowercase() == needle)
+        .or_else(|| wins.iter().find(|e| e.title.to_lowercase().contains(&needle)))
+        .ok_or_else(|| format!("这个应用没有标题含「{title}」的窗口，先 list_windows 看看"))?;
+    raise_window(WindowTarget { pid: i64::from(hit.pid), id: hit.hwnd as i64 })?;
+    Ok(format!("已把「{}」切到最前面，请重新 observe", hit.title))
+}
+
+/// Ask every window of the app to close (as clicking ✕ would: it may ask to save first).
+pub(crate) fn quit_app(app_name: &str) -> Result<String, String> {
+    const WM_CLOSE: u32 = 0x0010;
+    let w = find_window(app_name).ok_or_else(|| format!("「{app_name}」本来就没在运行"))?;
+    let label = if w.exe.is_empty() { w.title.clone() } else { w.exe.clone() };
+    for e in enum_visible_windows().into_iter().filter(|e| e.pid == w.pid) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(e.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if !enum_visible_windows().iter().any(|e| e.pid == w.pid) {
+            return Ok(format!("「{label}」的窗口都关了"));
+        }
+    }
+    Err(format!("「{label}」还有窗口开着（可能弹了「要不要保存」），请 observe 看看"))
+}
+
+/// The exe stem of a running app ("WINWORD"), to look up its automation interface.
+pub(crate) fn app_path(app_name: &str) -> Option<String> {
+    find_window(app_name).map(|w| exe_stem(&w.exe))
+}
+
+/// Fill the common open/save dialog in front (it belongs to `app_name`): Alt+N puts the
+/// caret in its "File name" box, which takes a full path.
+pub(crate) fn file_dialog(app_name: &str, path: &str, _save: bool, confirm: bool) -> Result<String, String> {
+    let w = find_window(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let mut front = unsafe { GetForegroundWindow() };
+    if window_pid(front) != w.pid {
+        // Fairy's panel (where the user just answered) or another app took the front:
+        // bring the app's open dialog back, if it has one.
+        let dialog = enum_visible_windows().into_iter().filter(|e| e.pid == w.pid).find(|e| {
+            let mut class = [0u16; 64];
+            let n = unsafe { GetClassNameW(HWND(e.hwnd as *mut _), &mut class) }.max(0) as usize;
+            String::from_utf16_lossy(&class[..n]) == "#32770"
+        });
+        let Some(dialog) = dialog else {
+            return Err("这个应用没有打开的文件对话框：先 observe 确认对话框已弹出".into());
+        };
+        raise_window(WindowTarget { pid: i64::from(dialog.pid), id: dialog.hwnd as i64 })?;
+        front = unsafe { GetForegroundWindow() };
+    }
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(front, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n]);
+    if class != "#32770" {
+        crate::log!("computer: file_dialog front window class {class}");
+    }
+    let in_front = || -> Result<(), String> {
+        if unsafe { GetForegroundWindow() } == front { Ok(()) } else { Err("对话框不在前台了（可能被用户切走），已停下".into()) }
+    };
+    let tap = |vk: u16, mods: &[u16]| -> Result<(), String> {
+        let mut seq: Vec<WinInput> = mods.iter().map(|m| key_event(*m, 0, 0)).collect();
+        seq.push(key_event(vk, 0, 0));
+        seq.push(key_event(vk, 0, KEYEVENTF_KEYUP));
+        seq.extend(mods.iter().rev().map(|m| key_event(*m, 0, KEYEVENTF_KEYUP)));
+        send_inputs(&seq)
+    };
+    in_front()?;
+    tap(0x4E, &[VK_MENU])?; // Alt+N
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    in_front()?;
+    tap(0x41, &[0x11])?; // Ctrl+A
+    let mut seq = Vec::new();
+    for u in path.encode_utf16() {
+        seq.push(key_event(0, u, KEYEVENTF_UNICODE));
+        seq.push(key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    send_inputs(&seq)?;
+    if confirm {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        in_front()?;
+        tap(0x0D, &[])?;
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    Ok(format!("已在对话框里填好 {path}{}", if confirm { "并确认" } else { "" }))
+}
+
+/// Before input meant for whatever is on screen (a desktop observation): if one of
+/// Fairy's own windows is in front (the panel where the user just answered or
+/// approved), hand the front back to the window under it, so keys don't land in Fairy.
+pub(crate) fn yield_foreground() -> Result<(), String> {
+    let front = unsafe { GetForegroundWindow() };
+    if window_pid(front) != std::process::id() {
+        return Ok(());
+    }
+    // EnumWindows goes front to back and skips Fairy's own windows.
+    let Some(next) = enum_visible_windows().into_iter().find(|w| unsafe { IsIconic(w.hwnd as *mut c_void) } == 0) else { return Ok(()) };
+    crate::log!("computer: Fairy is in front, handing the front to {}", next.title);
+    raise_window(WindowTarget { pid: i64::from(next.pid), id: next.hwnd as i64 })
+}

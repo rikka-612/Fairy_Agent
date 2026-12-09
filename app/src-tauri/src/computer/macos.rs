@@ -1498,3 +1498,241 @@ mod tests {
         assert_eq!(String::from_utf16(&chunks[1]).unwrap(), "😀中文");
     }
 }
+
+// ---------- windows, menus (computer/extra.rs) ----------
+
+/// The app's windows: (title, minimized, main).
+pub(crate) fn app_windows(app_name: &str) -> Result<(String, Vec<(String, bool, bool)>), String> {
+    let app = find_app(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let el = AxEl::app(app.pid);
+    let main = el.element("AXMainWindow").and_then(|w| w.string("AXTitle")).unwrap_or_default();
+    let list = el
+        .children("AXWindows")
+        .into_iter()
+        .map(|w| {
+            let title = w.string("AXTitle").unwrap_or_default();
+            let minimized = w.attr("AXMinimized").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from).unwrap_or(false);
+            let is_main = !title.is_empty() && title == main;
+            (title, minimized, is_main)
+        })
+        .collect();
+    Ok((app.name, list))
+}
+
+/// Bring the app's window whose title contains `title` to the front.
+pub(crate) fn focus_window(app_name: &str, title: &str) -> Result<String, String> {
+    let app = find_app(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let el = AxEl::app(app.pid);
+    let needle = title.trim().to_lowercase();
+    let windows = el.children("AXWindows");
+    let window = windows
+        .iter()
+        .find(|w| w.string("AXTitle").is_some_and(|t| t.to_lowercase() == needle))
+        .or_else(|| windows.iter().find(|w| w.string("AXTitle").is_some_and(|t| t.to_lowercase().contains(&needle))))
+        .ok_or_else(|| format!("「{}」没有标题含「{title}」的窗口，先 list_windows 看看", app.name))?;
+    let name = window.string("AXTitle").unwrap_or_default();
+    let _ = window.set_bool("AXMinimized", false);
+    let raise = CFString::from_static_string("AXRaise");
+    unsafe { AXUIElementPerformAction(window.0, raise.as_concrete_TypeRef()) };
+    let _ = window.set_bool("AXMain", true);
+    activate_pid(app.pid)?;
+    Ok(format!("已把「{name}」切到最前面，请重新 observe"))
+}
+
+/// Click a menu-bar item by its path, e.g. ["文件", "导出为", "PDF…"]. Titles match
+/// exactly first, then by containment (ignoring "…" and case).
+pub(crate) fn menu_select(app_name: &str, path: &[String]) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("path 至少要有一级菜单".into());
+    }
+    let app = find_app(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    // Menus answer AXPress from behind too; in front is only nicer for what follows.
+    let _ = activate_pid(app.pid);
+    let el = AxEl::app(app.pid);
+    let bar = el.element("AXMenuBar").ok_or("读不到这个应用的菜单栏")?;
+    let norm = |s: &str| s.trim().trim_end_matches('…').trim_end_matches("...").trim().to_lowercase();
+    let pick = |items: Vec<AxEl>, want: &str| -> Result<AxEl, String> {
+        let w = norm(want);
+        let titled: Vec<(String, AxEl)> = items.into_iter().map(|i| (i.string("AXTitle").unwrap_or_default(), i)).filter(|(t, _)| !t.is_empty()).collect();
+        let names: Vec<String> = titled.iter().map(|(t, _)| t.clone()).collect();
+        let pos = titled.iter().position(|(t, _)| norm(t) == w).or_else(|| titled.iter().position(|(t, _)| norm(t).contains(&w)));
+        match pos {
+            Some(i) => Ok(titled.into_iter().nth(i).map(|(_, e)| e).unwrap()),
+            None => Err(format!("没有「{want}」，这一级有：{}", names.join("、"))),
+        }
+    };
+    let mut item = pick(bar.children("AXChildren"), &path[0])?;
+    for want in &path[1..] {
+        // A menu item's submenu is its only child (AXMenu), whose children are the items.
+        let menu = item.children("AXChildren").into_iter().next().ok_or_else(|| format!("「{want}」的上一级没有子菜单"))?;
+        item = pick(menu.children("AXChildren"), want)?;
+    }
+    if item.attr("AXEnabled").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from) == Some(false) {
+        return Err(format!("菜单项「{}」现在是灰的（不可用）", path.join(" › ")));
+    }
+    item.press()?;
+    Ok(format!("已点菜单 {}，请 observe 看结果", path.join(" › ")))
+}
+
+/// Ask the app to quit (as Cmd+Q would: it may ask to save first).
+pub(crate) fn quit_app(app_name: &str) -> Result<String, String> {
+    let app = find_app(app_name).ok_or_else(|| format!("「{app_name}」本来就没在运行"))?;
+    let running = NSRunningApplication::runningApplicationWithProcessIdentifier(app.pid).ok_or("它已经退出了")?;
+    running.terminate();
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if running.isTerminated() {
+            return Ok(format!("「{}」已退出", app.name));
+        }
+    }
+    Err(format!("「{}」还没退出（可能弹了「要不要保存」），请 observe 看看", app.name))
+}
+
+/// The bundle of an app, running or installed.
+pub(crate) fn app_path(app_name: &str) -> Option<String> {
+    if let Some(app) = find_app(app_name) {
+        let running = NSRunningApplication::runningApplicationWithProcessIdentifier(app.pid)?;
+        if let Some(path) = running.bundleURL().and_then(|u| u.path()) {
+            return Some(path.to_string());
+        }
+    }
+    let name = app_name.trim().trim_end_matches(".app");
+    let home = std::env::var("HOME").unwrap_or_default();
+    ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", &format!("{home}/Applications")]
+        .iter()
+        .map(|d| format!("{d}/{name}.app"))
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+/// A key (with modifier flags) to whatever has keyboard focus.
+fn post_key(code: u16, flags: u64) {
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), code, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), code, false);
+        if !down.is_null() && !up.is_null() {
+            CGEventSetFlags(down, flags);
+            CGEventSetFlags(up, flags);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, down);
+            CGEventPost(K_CG_SESSION_EVENT_TAP, up);
+        }
+        if !down.is_null() { CFRelease(down); }
+        if !up.is_null() { CFRelease(up); }
+    }
+}
+
+/// Text to whatever has keyboard focus.
+fn post_text(text: &str) {
+    for chunk in utf16_chunks(text) {
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+            let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+            if !down.is_null() && !up.is_null() {
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
+                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                CGEventPost(K_CG_SESSION_EVENT_TAP, down);
+                CGEventPost(K_CG_SESSION_EVENT_TAP, up);
+            }
+            if !down.is_null() { CFRelease(down); }
+            if !up.is_null() { CFRelease(up); }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+}
+
+fn is_text_field(el: &AxEl) -> bool {
+    matches!(el.string("AXRole").as_deref(), Some("AXTextField" | "AXComboBox" | "AXSearchField"))
+}
+
+/// Fill an open/save panel that is up in `app_name`: the name (save), then the folder
+/// through "Go to Folder" (⌘⇧G), which on recent macOS is a window of its own, so
+/// the keys go to whatever field has focus, checked through accessibility each step.
+pub(crate) fn file_dialog(app_name: &str, path: &str, save: bool, confirm: bool) -> Result<String, String> {
+    let app = find_app(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
+    let pid = app.pid;
+    activate_pid(pid)?;
+    let el = AxEl::app(pid);
+    let focused = || el.element("AXFocusedUIElement");
+    // Fairy's own panel (where the user just answered a question) or the dock can be
+    // frontmost a moment after activation: bring the app back once before each step.
+    let in_front = || -> Result<(), String> {
+        if front_pid() == pid {
+            return Ok(());
+        }
+        let front = front_pid();
+        let who = if front as u32 == std::process::id() {
+            "Fairy".to_string()
+        } else {
+            list_apps().into_iter().find(|a| a.pid == front).map(|a| a.name).unwrap_or_else(|| format!("pid {front}"))
+        };
+        crate::log!("computer: file_dialog: {who} is in front, bringing {} back", app.name);
+        activate_pid(pid).map_err(|_| format!("对话框所在的应用不在前台了（现在在前面的是「{who}」），已停下"))
+    };
+    let p = std::path::Path::new(path);
+    let (folder, name) = if save {
+        let name = p.file_name().map(|f| f.to_string_lossy().to_string()).filter(|n| !n.is_empty()).ok_or("save 的 path 要包含文件名")?;
+        (p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(), Some(name))
+    } else {
+        (path.to_string(), None)
+    };
+    let field_before = focused();
+    if let Some(name) = &name {
+        let field = field_before.as_ref().filter(|f| is_text_field(f)).ok_or("保存对话框的文件名框没有焦点：先点一下文件名框（或 observe 确认对话框已弹出）再调用")?;
+        in_front()?;
+        post_key(0, K_CG_FLAG_CMD); // ⌘A
+        post_text(name);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let got = field.string("AXValue").unwrap_or_default();
+        if got != *name {
+            return Err(format!("文件名框里是「{got}」，没填成「{name}」"));
+        }
+    }
+    if !folder.is_empty() {
+        in_front()?;
+        post_key(5, K_CG_FLAG_CMD | K_CG_FLAG_SHIFT); // ⌘⇧G
+        // Wait for the Go to Folder field to take focus.
+        let mut go = None;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(f) = focused().filter(is_text_field) {
+                let same = field_before.as_ref().is_some_and(|b| unsafe { CFEqual(b.0, f.0) } != 0);
+                if !same || name.is_none() {
+                    go = Some(f);
+                    break;
+                }
+            }
+        }
+        let go = go.ok_or("按 ⌘⇧G 后没出现「前往文件夹」输入框，可能焦点不在对话框上；observe 看看")?;
+        in_front()?;
+        post_key(0, K_CG_FLAG_CMD);
+        post_text(&folder);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let got = go.string("AXValue").unwrap_or_default();
+        if got.trim_end_matches('/') != folder.trim_end_matches('/') {
+            post_key(53, 0); // Escape: leave the panel as it was
+            return Err(format!("「前往文件夹」里是「{got}」，没填成「{folder}」，已取消这一步"));
+        }
+        post_key(36, 0); // Return: go there
+        std::thread::sleep(std::time::Duration::from_millis(900));
+    }
+    if confirm {
+        in_front()?;
+        post_key(36, 0); // Return: Save / Open
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    Ok(format!("已在对话框里填好 {path}{}", if confirm { "并确认" } else { "" }))
+}
+
+/// Before input meant for whatever is on screen (a desktop observation): if one of
+/// Fairy's own windows is in front (the panel where the user just answered or
+/// approved), hand the front back to the app under it, so keys don't land in Fairy.
+pub(crate) fn yield_foreground() -> Result<(), String> {
+    let own = std::process::id() as i32;
+    if front_pid() != own {
+        return Ok(());
+    }
+    let Some(pid) = crate::context::macos::topmost_other_pid(own) else { return Ok(()) };
+    crate::log!("computer: Fairy is in front, handing the front to pid {pid}");
+    activate_pid(pid)
+}

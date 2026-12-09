@@ -76,6 +76,33 @@ pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> O
     encode(img.crop_imm(x, y, cw, ch))
 }
 
+/// A window (0: the whole main screen) at full size, for reading text off it.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn raw_window(id: i64) -> Option<DynamicImage> {
+    #[cfg(target_os = "macos")]
+    return if id == 0 { super::macos::screen_image() } else { super::macos::window_image_by_id(u32::try_from(id).ok()?) };
+    #[cfg(windows)]
+    return if id == 0 { super::win::screen_image() } else { super::win::window_image(id as isize) };
+}
+
+/// The whole main screen at full size.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn raw_screen() -> Option<DynamicImage> {
+    #[cfg(target_os = "macos")]
+    return super::macos::screen_image();
+    #[cfg(windows)]
+    return super::win::screen_image();
+}
+
+/// The window the user was in (`front` as `capture` recorded it), full size.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn raw_front(front: super::PrevFocus) -> Option<DynamicImage> {
+    #[cfg(target_os = "macos")]
+    return super::macos::window_image(front.0 as i32);
+    #[cfg(windows)]
+    return super::win::window_image(front.0);
+}
+
 fn encode(img: DynamicImage) -> Option<Screenshot> {
     let full = shrink(&img, MAX_EDGE);
     let thumb = shrink(&full, THUMB_EDGE);

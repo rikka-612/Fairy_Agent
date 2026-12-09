@@ -229,7 +229,10 @@ enum Probe {
 }
 
 async fn probe(base: &str, key: &str, proxy: bool) -> (Probe, Option<reqwest::Client>) {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(12)).connect_timeout(Duration::from_secs(6));
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(6))
+        .user_agent(crate::llm::USER_AGENT);
     if !proxy {
         b = b.no_proxy();
     }
@@ -248,7 +251,7 @@ async fn probe(base: &str, key: &str, proxy: bool) -> (Probe, Option<reqwest::Cl
     let p = match res {
         Err(e) => Probe::Network(e.to_string()),
         Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => Probe::BadKey,
-        Ok(r) if !r.status().is_success() => Probe::Other(format!("DeepSeek 返回了 {}", r.status())),
+        Ok(r) if !r.status().is_success() => Probe::Other(format!("服务返回了 {}", r.status())),
         Ok(r) => {
             let v: Value = r.json().await.unwrap_or_default();
             let ids = v["data"]
@@ -293,6 +296,10 @@ const PROVIDERS: &[ProviderSpec] = &[
     ProviderSpec { id: "openrouter", base_url: "https://openrouter.ai/api/v1", fast: &["deepseek/deepseek-flash", "google/gemini-4-hydrogen", "google/gemini-4-neon", "anthropic/claude-haiku-5.5", "openai/gpt-luna", "flash", "mini"], deep: &["google/gemini-4-neon", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "deepseek/deepseek-flash", "pro"], has_search: false },
     ProviderSpec { id: "dashscope", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", fast: &["qwen3.8-flash", "qwen3.6-plus", "qwen-plus", "qwen-turbo", "qwen"], deep: &["qwen3.8-max", "qwen-max", "qwen3.8-flash", "qwen"], has_search: false },
     ProviderSpec { id: "zhipu", base_url: "https://open.bigmodel.cn/api/paas/v4", fast: &["glm-5.3-flash", "glm-5.4", "glm-5", "glm-4-flash", "glm"], deep: &["glm-5.4", "glm-5.3", "glm-5", "glm-4-plus", "glm"], has_search: false },
+    // Kimi Code (the Kimi membership's coding plan): its own keys and gateway, apart from
+    // the Moonshot open platform. Thinking can not be turned off on k3.1-pro.
+    ProviderSpec { id: "kimi-code", base_url: "https://api.kimi.com/coding/v1", fast: &["kimi-for-coding", "k3.1-pro"], deep: &["k3.1-pro", "kimi-for-coding"], has_search: false },
+    ProviderSpec { id: "kimi-code-intl", base_url: "https://api.kimi.ai/coding/v1", fast: &["kimi-for-coding", "k3.1-pro"], deep: &["k3.1-pro", "kimi-for-coding"], has_search: false },
     ProviderSpec { id: "moonshot", base_url: "https://api.moonshot.cn/v1", fast: &["kimi-k3", "kimi-k2.5", "kimi-k2", "moonshot"], deep: &["kimi-k3.1-pro", "kimi-k3", "kimi-k2.5", "moonshot"], has_search: false },
     ProviderSpec { id: "siliconflow", base_url: "https://api.siliconflow.cn/v1", fast: &["DeepSeek-V4", "DeepSeek-V3", "Qwen", "deepseek", "chat"], deep: &["DeepSeek-V4", "DeepSeek-R1", "DeepSeek-V3", "deepseek"], has_search: false },
     ProviderSpec { id: "groq", base_url: "https://api.groq.com/openai/v1", fast: &["llama-3.3-70b", "llama-3.1-8b", "llama"], deep: &["deepseek-r1", "llama-3.3-70b", "llama"], has_search: false },
@@ -312,6 +319,9 @@ fn hinted_provider(key: &str) -> Option<&'static ProviderSpec> {
     let find = |id: &str| PROVIDERS.iter().find(|p| p.id == id);
     if key.starts_with("sk-or-v1-") {
         return find("openrouter");
+    }
+    if key.starts_with("sk-kimi-") {
+        return find("kimi-code");
     }
     if key.starts_with("AIza") || key.starts_with("AQ.") {
         return find("google");
@@ -428,7 +438,9 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
     };
     let mut matched_spec = PROVIDERS.iter().find(|p| base == p.base_url || base.strip_prefix(p.base_url).is_some_and(|suffix| suffix.starts_with('/')));
 
-    let (mut result, mut http, mut use_proxy) = if let Some(hint) = hint.filter(|_| primary && first_run) {
+    // A key that looks like a known provider's goes there first, even when replacing
+    // the main key (a Kimi Code key after a DeepSeek one).
+    let (mut result, mut http, mut use_proxy) = if let Some(hint) = hint.filter(|_| primary) {
         let (r, h, p) = probe_auto(hint.base_url, &key).await;
         if matches!(r, Probe::Ok(_)) {
             base = hint.base_url.to_string();
@@ -442,9 +454,11 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
     };
 
     // Try the known endpoints when an unrecognized key fails on the default endpoint.
-    let auto_detect = if primary { first_run } else { hint.is_none() };
+    // Re-detect from the default endpoint; never for a custom endpoint the user set.
+    let known = |b: &str| b.trim().is_empty() || PROVIDERS.iter().any(|p| b.trim_end_matches('/').starts_with(p.base_url));
+    let auto_detect = !primary || first_run || known(&cfg.base_url);
     let usable = |p: &Probe| matches!(p, Probe::Ok(ids) if primary || !ids.is_empty());
-    if auto_detect && !usable(&result) && base.starts_with(DEEPSEEK_BASE) {
+    if auto_detect && !usable(&result) && known(&base) {
         let futs = PROVIDERS
             .iter()
             .filter(|spec| Some(spec.id) != matched_spec.map(|s| s.id))
@@ -569,6 +583,10 @@ fn supported_efforts(provider: &str, model: &str) -> Vec<String> {
     if provider == "zhipu" {
         return vec!["none".into(), "high".into()];
     }
+    if provider.starts_with("kimi-code") {
+        // Kimi Code: low / high / max; "none" would be refused by k3.1-pro.
+        return vec!["low".into(), "high".into(), "max".into()];
+    }
     let lower = model.to_ascii_lowercase();
     if provider == "deepseek-official" && (lower.contains("reasoner") || lower.contains("r1")) {
         return vec!["low".into(), "medium".into(), "high".into()];
@@ -588,6 +606,9 @@ fn default_effort_for_slot(slot: &str, efforts: &[String]) -> String {
     };
     if efforts.iter().any(|e| e == want) {
         return want.to_string();
+    }
+    if want == "medium" && efforts.iter().any(|e| e == "high") {
+        return "high".to_string();
     }
     if slot == "fast" && efforts.iter().any(|e| e == "none") {
         return "none".to_string();
@@ -627,7 +648,9 @@ pub async fn probe_welcome_key(key: String, slot: String) -> WelcomeKeyProbe {
     let (mut result, mut http, mut use_proxy) = probe_auto(&base, &key).await;
 
     let usable = |p: &Probe| matches!(p, Probe::Ok(ids) if !ids.is_empty());
-    if hint.is_none() && !usable(&result) {
+    // A key whose look suggested a provider may still belong to another (Kimi Code's
+    // overseas gateway, a reseller): try the rest too.
+    if !usable(&result) {
         let futs = PROVIDERS
             .iter()
             .filter(|spec| Some(spec.id) != matched_spec.map(|s| s.id))
@@ -1322,6 +1345,9 @@ mod tests {
     #[test]
     fn hints_distinctive_provider_keys() {
         assert_eq!(hinted_provider("sk-or-v1-abc").map(|p| p.id), Some("openrouter"));
+        assert_eq!(hinted_provider("sk-kimi-dummy").map(|p| p.id), Some("kimi-code"));
+        assert_eq!(supported_efforts("kimi-code-intl", "k3.1-pro"), vec!["low", "high", "max"]);
+        assert_eq!(default_effort_for_slot("agent", &supported_efforts("kimi-code", "k3.1-pro")), "high");
         assert_eq!(hinted_provider("AIzaSyDummyKey").map(|p| p.id), Some("google"));
         assert_eq!(hinted_provider("gsk_dummy").map(|p| p.id), Some("groq"));
         assert_eq!(hinted_provider("xai-dummy").map(|p| p.id), Some("xai"));

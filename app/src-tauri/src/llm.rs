@@ -482,6 +482,10 @@ pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
     }
 }
 
+/// Fairy's own, honest client name on model requests (some gateways, such as Kimi
+/// Code's, want a real client identity).
+pub const USER_AGENT: &str = concat!("Fairy/", env!("CARGO_PKG_VERSION"));
+
 static USAGE_DB: OnceLock<Arc<crate::db::Db>> = OnceLock::new();
 static CHATGPT: OnceLock<Arc<crate::chatgpt::ChatGpt>> = OnceLock::new();
 
@@ -735,6 +739,7 @@ impl Llm {
         let http1_only = std::env::var("RIKKA_HTTP1").is_ok();
         let builder = || {
             let b = reqwest::Client::builder()
+                .user_agent(USER_AGENT)
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
                 .tcp_keepalive(std::time::Duration::from_secs(30));
             if http1_only { b.http1_only() } else { b }

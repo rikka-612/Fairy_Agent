@@ -96,6 +96,9 @@ pub(crate) struct CdpFrame {
 pub(crate) struct CdpSession {
     child: Child,
     ws: LocalWs,
+    /// DevTools port, and the page (tab) this session drives.
+    port: u16,
+    target: String,
     next_id: u64,
     /// What the last native dialog asked and how it was answered, for the next tool result.
     dialog_note: Option<String>,
@@ -237,14 +240,22 @@ impl CdpSession {
                 return Err(e);
             }
         };
-        Self::finish_launch(child, ws, port)
+        Self::finish_launch(child, ws, port, page_id(&ws_path))
     }
 
-    fn finish_launch(child: Child, ws: LocalWs, port: u16) -> Result<Self, String> {
+    fn finish_launch(child: Child, ws: LocalWs, port: u16, target: String) -> Result<Self, String> {
         let mut session = Self {
-            child, ws, next_id: 1, dialog_note: None, accept_dialog: false,
+            child, ws, port, target, next_id: 1, dialog_note: None, accept_dialog: false,
             downloads: Default::default(), downloads_done: Vec::new(), downloads_failed: Vec::new(),
         };
+        session.setup_page()?;
+        crate::log!("cdp: launched persistent headless browser on 127.0.0.1:{port}");
+        Ok(session)
+    }
+
+    /// Ready the page this session is attached to.
+    fn setup_page(&mut self) -> Result<(), String> {
+        let session = self;
         session.call("Page.enable", json!({}))?;
         session.call("Runtime.enable", json!({}))?;
         // Headless Chrome refuses downloads unless told where to put them: a task that
@@ -266,9 +277,13 @@ impl CdpSession {
             "deviceScaleFactor": 1,
             "mobile": false,
         }))?;
-        crate::log!("cdp: launched persistent headless browser on 127.0.0.1:{port}");
-        Ok(session)
+        Ok(())
     }
+}
+
+/// "/devtools/page/ABC" → "ABC".
+fn page_id(ws_path: &str) -> String {
+    ws_path.rsplit('/').next().unwrap_or_default().to_string()
 }
 
 /// Helpers shared by page scripts: open shadow roots, element lookup by snapshot ref,
@@ -1046,8 +1061,19 @@ fn wait_for_port(profile_dir: &Path, child: &mut Child, stop: &AtomicBool) -> Re
 }
 
 fn wait_for_page_ws(port: u16, stop: &AtomicBool) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
+    let mut asked_for_tab = false;
     while Instant::now() < deadline {
+        // A browser restoring a profile (or slow to open its first tab) can come up with
+        // no page at all: ask it for a blank one instead of failing the task.
+        if !asked_for_tab && started.elapsed() > Duration::from_secs(3) {
+            asked_for_tab = true;
+            match http_local(port, "PUT", "/json/new?about:blank") {
+                Ok(_) => crate::log!("cdp: no page target after 3s, opened a blank tab"),
+                Err(e) => crate::log!("cdp: no page target after 3s, could not open one: {e}"),
+            }
+        }
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
@@ -1066,14 +1092,19 @@ fn wait_for_page_ws(port: u16, stop: &AtomicBool) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err("未找到后台浏览器的页面调试目标".into())
+    crate::log!("cdp: still no page target after 15s");
+    Err("后台浏览器启动后一直没有可用的页面（等了 15 秒）".into())
 }
 
 fn http_get_local(port: u16, path: &str) -> Result<String, String> {
+    http_local(port, "GET", path)
+}
+
+fn http_local(port: u16, method: &str, path: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut content_length: Option<usize> = None;
@@ -1685,5 +1716,382 @@ mod download_live {
         println!("search found {} elements, {off} off screen", obs.elements.len());
         for e in obs.elements.iter().take(5) { println!("  #{} {} {:?}", e.id, e.label, e.frame); }
         assert!(off > 0, "search did not reach below the fold");
+    }
+}
+
+// ---------- tabs, file upload, extraction ----------
+
+impl CdpSession {
+    /// Open page tabs (id, title, url), in a stable order.
+    fn page_targets(&self) -> Result<Vec<(String, String, String)>, String> {
+        let body = http_local(self.port, "GET", "/json/list")?;
+        let list: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let mut out: Vec<(String, String, String)> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"].as_str() == Some("page"))
+            .map(|t| (t["id"].as_str().unwrap_or_default().to_string(), t["title"].as_str().unwrap_or_default().to_string(), t["url"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Drive another tab from now on.
+    fn attach(&mut self, id: &str) -> Result<(), String> {
+        let ws = LocalWs::connect(self.port, &format!("/devtools/page/{id}"))?;
+        let mut old = std::mem::replace(&mut self.ws, ws);
+        let _ = old.close();
+        self.target = id.to_string();
+        self.setup_page()?;
+        let _ = http_local(self.port, "GET", &format!("/json/activate/{id}"));
+        Ok(())
+    }
+
+    fn describe_tabs(&self) -> Result<String, String> {
+        let tabs = self.page_targets()?;
+        let mut out = format!("标签页（{} 个）：", tabs.len());
+        for (i, (id, title, url)) in tabs.iter().enumerate() {
+            let title = if title.is_empty() { "（无标题）" } else { title.as_str() };
+            let url: String = url.chars().take(120).collect();
+            out += &format!("\n[{i}] {title} — {url}{}", if *id == self.target { "（当前）" } else { "" });
+        }
+        Ok(out)
+    }
+
+    /// list / new / switch / close / back / forward / reload.
+    pub(crate) fn tabs(&mut self, action: &str, index: Option<usize>, url: Option<&str>, stop: &AtomicBool) -> Result<String, String> {
+        let pick = |tabs: &[(String, String, String)], index: Option<usize>| -> Result<String, String> {
+            let i = index.ok_or("要给 index（list 里的编号）")?;
+            tabs.get(i).map(|t| t.0.clone()).ok_or_else(|| format!("没有编号 {i} 的标签页，先 list 看看"))
+        };
+        match action {
+            "list" => self.describe_tabs(),
+            "new" => {
+                let body = http_local(self.port, "PUT", "/json/new?about:blank")?;
+                let id = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["id"].as_str().map(str::to_string)).ok_or("开新标签页失败")?;
+                self.attach(&id)?;
+                let opened = match url.map(str::trim).filter(|u| !u.is_empty()) {
+                    Some(u) => self.open_url(u, stop)?,
+                    None => "开了一个空白标签页".into(),
+                };
+                Ok(format!("{opened}\n（原来的页面还在别的标签页里，tabs(switch) 可以切回去）\n{}", self.describe_tabs()?))
+            }
+            "switch" => {
+                let id = pick(&self.page_targets()?, index)?;
+                self.attach(&id)?;
+                Ok(format!("已切到这个标签页，请 observe\n{}", self.describe_tabs()?))
+            }
+            "close" => {
+                let tabs = self.page_targets()?;
+                if tabs.len() <= 1 {
+                    return Err("只剩这一个标签页，不能关".into());
+                }
+                let id = match index {
+                    Some(_) => pick(&tabs, index)?,
+                    None => self.target.clone(),
+                };
+                let _ = http_local(self.port, "GET", &format!("/json/close/{id}"));
+                if id == self.target {
+                    let next = tabs.iter().find(|t| t.0 != id).map(|t| t.0.clone()).unwrap_or_default();
+                    std::thread::sleep(Duration::from_millis(200));
+                    self.attach(&next)?;
+                    return Ok(format!("已关闭当前标签页，切到了剩下的那个，请 observe\n{}", self.describe_tabs()?));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(format!("已关闭\n{}", self.describe_tabs()?))
+            }
+            "back" | "forward" => {
+                let _ = self.eval_value(if action == "back" { "history.back()" } else { "history.forward()" });
+                std::thread::sleep(Duration::from_millis(900));
+                let here = self.eval_value("document.title + ' — ' + location.href").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                Ok(format!("已{}：{here}。请 observe", if action == "back" { "后退" } else { "前进" }))
+            }
+            "reload" => {
+                self.reload()?;
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok("已刷新，请 observe".into())
+            }
+            other => Err(format!("不认识的 action「{other}」")),
+        }
+    }
+
+    /// Put files into a file input: the element `ref_id` of the snapshot (or the file
+    /// input inside / next to it), else the page's only file input.
+    pub(crate) fn upload_file(&mut self, snapshot_id: u64, ref_id: Option<usize>, paths: &[String]) -> Result<String, String> {
+        let token = ref_id.map(|r| format!("{snapshot_id}-{r}")).unwrap_or_default();
+        let js = format!(r#"(() => {{
+            {DEEP_JS}
+            const isFile = e => e && e.tagName === 'INPUT' && (e.type || '').toLowerCase() === 'file';
+            const ref = '{token}' ? fairyRef('{token}') : null;
+            let el = null;
+            if (ref) {{
+                if (isFile(ref)) el = ref;
+                if (!el && ref.querySelector) el = ref.querySelector('input[type=file]');
+                if (!el && isFile(ref.control)) el = ref.control;
+                for (let c = ref.parentElement, i = 0; !el && c && i < 6; c = c.parentElement, i++) el = c.querySelector('input[type=file]');
+            }}
+            if (!el) {{ const all = fairyAll('input[type=file]'); if (all.length === 1 || (!ref && all.length)) el = all[0]; }}
+            return el;
+        }})()"#, DEEP_JS = DEEP_JS);
+        let res = self.call("Runtime.evaluate", json!({"expression": js, "returnByValue": false}))?;
+        let object_id = res["result"]["objectId"].as_str().map(str::to_string).ok_or(
+            "页面上找不到上传文件的输入框。有些网站要先点「上传」按钮才会出现，点了再 observe 后重试；拖拽上传区一般旁边也有隐藏的输入框，用那个区域的编号",
+        )?;
+        self.call("DOM.setFileInputFiles", json!({"files": paths, "objectId": object_id}))?;
+        let check = self.call("Runtime.callFunctionOn", json!({
+            "functionDeclaration": "function() { return Array.from(this.files || []).map(f => f.name).join('、'); }",
+            "objectId": object_id,
+            "returnByValue": true,
+        }))?;
+        let names = check["result"]["value"].as_str().unwrap_or_default().to_string();
+        if names.is_empty() {
+            return Err("文件没放进去（输入框没有收到文件），请 observe 看看".into());
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(self.noted(format!("已把 {names} 放进上传框。网站一般还要点「上传/提交」才会真正上传，请 observe 确认")))
+    }
+
+    /// Tables (as rows), links or lists of the page, straight from the DOM.
+    pub(crate) fn extract(&mut self, kind: &str, query: Option<&str>) -> Result<Value, String> {
+        let q = serde_json::to_string(&query.unwrap_or("").trim().to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+        let kind_json = serde_json::to_string(kind).unwrap_or_default();
+        let js = format!(r#"(() => {{
+            {DEEP_JS}
+            const q = {q}, kind = {kind_json};
+            const txt = e => (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim();
+            const want = s => !q || s.toLowerCase().includes(q);
+            if (kind === 'tables') {{
+                const out = [];
+                for (const t of fairyAll('table, [role=table], [role=grid], [role=treegrid]')) {{
+                    if (out.length >= 20) break;
+                    if (t.tagName !== 'TABLE' && t.closest('table')) continue;
+                    const rows = [];
+                    const trs = t.tagName === 'TABLE' ? Array.from(t.rows) : Array.from(t.querySelectorAll('[role=row]'));
+                    for (const tr of trs.slice(0, 3000)) {{
+                        if (t.tagName === 'TABLE' && tr.closest('table') !== t) continue;
+                        const cells = tr.tagName === 'TR' ? Array.from(tr.cells) : Array.from(tr.querySelectorAll('[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]'));
+                        const row = [];
+                        for (const c of cells) {{ row.push(txt(c)); for (let k = 1; k < (c.colSpan || 1) && k < 50; k++) row.push(''); }}
+                        if (row.some(x => x)) rows.push(row);
+                    }}
+                    if (rows.length < 2) continue;
+                    const cap = t.caption ? txt(t.caption) : (t.getAttribute('aria-label') || '');
+                    if (!want(cap + ' ' + rows.slice(0, 50).flat().join(' '))) continue;
+                    out.push({{ caption: cap.slice(0, 80), rows }});
+                }}
+                return out;
+            }}
+            if (kind === 'links') {{
+                const seen = new Set(), out = [];
+                for (const a of fairyAll('a[href]')) {{
+                    const href = a.href; if (!href || /^javascript:/i.test(href) || seen.has(href)) continue;
+                    const t = txt(a) || a.getAttribute('aria-label') || a.title || '';
+                    if (!want(t + ' ' + href)) continue;
+                    seen.add(href); out.push([t.slice(0, 120), href]);
+                    if (out.length >= 500) break;
+                }}
+                return out;
+            }}
+            const out = [];
+            for (const l of fairyAll('ul, ol, dl')) {{
+                const items = Array.from(l.children).filter(c => c.tagName === 'LI' || c.tagName === 'DT' || c.tagName === 'DD').map(txt).filter(Boolean);
+                if (items.length < 3 || l.closest('nav, header, footer')) continue;
+                if (!want(items.join(' '))) continue;
+                out.push(items.slice(0, 300).map(s => s.slice(0, 300)));
+                if (out.length >= 30) break;
+            }}
+            return out;
+        }})()"#, DEEP_JS = DEEP_JS);
+        self.eval_value(&js)
+    }
+}
+
+impl CdpSession {
+    /// Whether the page (with its frames and shadow roots) shows `text` now.
+    pub(crate) fn has_text(&mut self, text: &str) -> Result<bool, String> {
+        let needle = serde_json::to_string(&text.split_whitespace().collect::<String>().to_lowercase()).unwrap_or_default();
+        let js = format!(r#"(() => {{
+            {DEEP_JS}
+            const n = {needle};
+            return fairyRoots().some(r => ((r.body || r).innerText || r.textContent || '').replace(/\s+/g, '').toLowerCase().includes(n));
+        }})()"#, DEEP_JS = DEEP_JS);
+        Ok(self.eval_value(&js)?.as_bool().unwrap_or(false))
+    }
+}
+
+/// The result of `extract` for the model, and the tables as CSV files when asked.
+pub(crate) fn format_extract(kind: &str, value: &Value, save: bool) -> (bool, String) {
+    let items = value.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        let what = match kind { "tables" => "表格", "links" => "链接", _ => "列表" };
+        return (false, format!("页面上没找到符合的{what}。数据可能是图片或画布，或还没加载出来（wait_for 后再试），也可以 read_text 读全文"));
+    }
+    const BUDGET: usize = 16_000;
+    let mut out = String::new();
+    match kind {
+        "tables" => {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            out += &format!("找到 {} 个表格：", items.len());
+            for (i, t) in items.iter().enumerate() {
+                let rows: Vec<Vec<String>> = t["rows"].as_array().into_iter().flatten()
+                    .map(|r| r.as_array().into_iter().flatten().map(|c| c.as_str().unwrap_or_default().to_string()).collect())
+                    .collect();
+                let csv: String = rows.iter().map(|r| r.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join("\n");
+                let caption = t["caption"].as_str().filter(|c| !c.is_empty()).map(|c| format!("「{c}」")).unwrap_or_default();
+                out += &format!("\n\n[表 {}]{caption} {} 行 × {} 列", i + 1, rows.len(), rows.iter().map(Vec::len).max().unwrap_or(0));
+                if save {
+                    if let Some(dir) = download_dir() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let path = dir.join(format!("表格-{stamp}-{}.csv", i + 1));
+                        // A BOM so Excel reads the Chinese right.
+                        match std::fs::write(&path, format!("\u{feff}{csv}\n")) {
+                            Ok(()) => out += &format!("，已存为 {}", path.display()),
+                            Err(e) => out += &format!("，保存失败：{e}"),
+                        }
+                    }
+                }
+                if out.len() < BUDGET {
+                    let room = BUDGET - out.len();
+                    let shown: String = csv.chars().take(room).collect();
+                    out += &format!("\n{shown}");
+                    if shown.len() < csv.len() {
+                        out += "\n……（太长已截断；save=true 存成 CSV 文件拿完整数据）";
+                    }
+                }
+            }
+        }
+        "links" => {
+            out += &format!("找到 {} 个链接：", items.len());
+            for l in &items {
+                let line = format!("\n{} ⟨{}⟩", l[0].as_str().unwrap_or_default(), l[1].as_str().unwrap_or_default());
+                if out.len() + line.len() > BUDGET {
+                    out += "\n……（太多已截断，用 query 缩小范围）";
+                    break;
+                }
+                out += &line;
+            }
+        }
+        _ => {
+            out += &format!("找到 {} 个列表：", items.len());
+            for (i, l) in items.iter().enumerate() {
+                let body: Vec<&str> = l.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let block = format!("\n\n[列表 {}]\n- {}", i + 1, body.join("\n- "));
+                if out.len() + block.len() > BUDGET {
+                    out += "\n……（太长已截断，用 query 缩小范围）";
+                    break;
+                }
+                out += &block;
+            }
+        }
+    }
+    (true, out)
+}
+
+fn csv_cell(c: &str) -> String {
+    if c.contains([',', '"', '\n', '\r']) { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.to_string() }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    #[test]
+    fn tables_become_csv() {
+        let v = serde_json::json!([{"caption": "成绩", "rows": [["姓名", "分数"], ["张三, 李四", "9\"5"]]}]);
+        let (ok, s) = super::format_extract("tables", &v, false);
+        assert!(ok);
+        assert!(s.contains("「成绩」 2 行 × 2 列"), "{s}");
+        assert!(s.contains("姓名,分数\n\"张三, 李四\",\"9\"\"5\""), "{s}");
+        assert!(!super::format_extract("links", &serde_json::json!([]), false).0);
+    }
+}
+
+#[cfg(test)]
+mod new_tools_live {
+    use super::*;
+
+    /// Serves one page (with a table, a file input and a delayed message) on a free port.
+    fn serve() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = if req.starts_with("GET /two") {
+                    "<html><head><title>第二页</title></head><body><p>second page</p></body></html>".to_string()
+                } else {
+                    r#"<html><head><title>测试页</title></head><body>
+<table><caption>成绩</caption><tr><th>姓名</th><th>分数</th></tr><tr><td>张三</td><td>95</td></tr><tr><td>李四, Jr</td><td>88</td></tr></table>
+<ul><li>甲</li><li>乙</li><li>丙</li></ul>
+<a href="/two">第二页</a>
+<label>附件 <input type="file" id="f" multiple></label>
+<div id="msg"></div>
+<script>setTimeout(() => document.getElementById('msg').textContent = '加载完成', 1500)</script>
+</body></html>"#.to_string()
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    /// `cargo test --lib cdp_new_tools_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cdp_new_tools_live() {
+        let port = serve();
+        let root = std::env::temp_dir().join(format!("fairy-cdp-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stop = AtomicBool::new(false);
+        let mut s = CdpSession::launch(&root.join("profile"), &stop).expect("launch");
+        let base = format!("http://127.0.0.1:{port}");
+        s.open_url(&format!("{base}/"), &stop).unwrap();
+
+        // wait_for: the message shows up after 1.5 s.
+        assert!(!s.has_text("加载完成").unwrap());
+        let t = Instant::now();
+        while !s.has_text("加载 完成").unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(5), "text never appeared");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        println!("wait_for ok after {:?}", t.elapsed());
+
+        let tables = s.extract("tables", None).unwrap();
+        let (ok, text) = format_extract("tables", &tables, true);
+        println!("{text}");
+        assert!(ok && text.contains("姓名,分数") && text.contains("\"李四, Jr\",88") && text.contains(".csv"));
+        let saved = text.split("已存为 ").nth(1).and_then(|r| r.lines().next()).unwrap().trim().to_string();
+        std::fs::remove_file(&saved).expect("the CSV was written");
+        let links = format_extract("links", &s.extract("links", Some("第二")).unwrap(), false).1;
+        println!("{links}");
+        assert!(links.contains("/two"));
+        let lists = format_extract("lists", &s.extract("lists", None).unwrap(), false).1;
+        assert!(lists.contains("- 乙"), "{lists}");
+
+        let file = root.join("附件.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let out = s.upload_file(0, None, &[file.to_string_lossy().to_string()]).unwrap();
+        println!("{out}");
+        assert!(out.contains("附件.txt"));
+
+        let out = s.tabs("new", None, Some(&format!("{base}/two")), &stop).unwrap();
+        println!("{out}");
+        assert!(out.contains("（当前）") && s.has_text("second page").unwrap());
+        let list = s.page_targets().unwrap();
+        assert_eq!(list.len(), 2);
+        let first = list.iter().position(|t| t.2.ends_with(':') || !t.2.ends_with("/two")).unwrap();
+        s.tabs("switch", Some(first), None, &stop).unwrap();
+        assert!(s.has_text("加载完成").unwrap(), "switched back to the first page");
+        let out = s.tabs("close", None, None, &stop).unwrap();
+        println!("{out}");
+        assert!(s.has_text("second page").unwrap(), "closing the current tab moves to the other");
+        assert!(s.tabs("close", None, None, &stop).is_err(), "the last tab stays");
+        s.open_url(&format!("{base}/"), &stop).unwrap();
+        println!("{}", s.tabs("back", None, None, &stop).unwrap());
+        assert!(s.has_text("second page").unwrap());
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

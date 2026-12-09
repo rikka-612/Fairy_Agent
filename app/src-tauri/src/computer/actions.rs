@@ -148,6 +148,11 @@ impl<'a> ForegroundLease<'a> {
     }
 
     fn raise(&mut self, target: WindowTarget, restore: bool) -> Result<(), ActionResult> {
+        // The desktop has no window to raise, but the input must not go to Fairy's own
+        // panel when that is in front.
+        if target.is_desktop() {
+            return platform::yield_foreground().map_err(|error| ActionResult::refused(Reason::ForegroundUnavailable, error));
+        }
         if restore {
             self.restore = platform::foreground_window()
                 .filter(|previous| *previous != target)

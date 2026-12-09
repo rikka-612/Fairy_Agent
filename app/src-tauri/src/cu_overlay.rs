@@ -17,6 +17,8 @@ struct Active {
     esc_registered: bool,
     /// Showing "Fairy is learning" while the user demonstrates a workflow.
     learning: bool,
+    /// The task stopped to ask the user this (`ask_user`), waiting for the answer.
+    asking: Option<String>,
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
@@ -93,6 +95,7 @@ pub fn cu_overlay_state() -> serde_json::Value {
             "taskId": a.task_id, "app": a.app_name, "stopping": a.stopping,
             "fullOverlay": a.full_overlay, "foreground": a.foreground,
             "visible": a.full_overlay || a.foreground, "esc": a.esc_registered, "learning": a.learning,
+            "asking": a.asking,
         }),
         None => json!({ "fullOverlay": false, "foreground": false, "visible": false, "esc": false }),
     }
@@ -133,6 +136,16 @@ fn publish(app: &AppHandle, center: Option<(f64, f64)>, prewarm: bool) -> std::s
         let _ = ready.send(shown);
     });
     done
+}
+
+/// The running task is waiting for the user's answer to `question` (None: not any more).
+pub fn set_asking(app: &AppHandle, question: Option<&str>) {
+    if let Some(a) = ACTIVE.lock().unwrap().as_mut() {
+        a.asking = question.map(str::to_string);
+    } else {
+        return;
+    }
+    let _ = publish(app, None, false);
 }
 
 pub fn start(app: &AppHandle, task_id: &str, app_name: &str, full_overlay: bool) {

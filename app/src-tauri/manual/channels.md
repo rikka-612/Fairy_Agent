@@ -1,0 +1,28 @@
+# 连接：聊天应用、邮件、浏览器、外部工具、skill
+
+- **个人微信**：wechat_setup 出二维码，用户用自己的微信扫码。用的是腾讯 iLink Bot 接口，不需要服务器或公网 IP。
+  - 只接收绑定的那个人的消息，支持文字、语音、图片、文件、视频、引用。
+  - token 存在系统钥匙串里。
+  - wechat_send_file 可以发文件；wechat_disconnect 断开。
+- **QQ**：用户自己在 q.qq.com 建的官方 QQ 机器人。qq_setup 出表单，填 AppID 和 AppSecret，密钥存在钥匙串里。
+  - 只支持私聊，只认第一个发来配对码的 QQ 用户。
+  - 通过 WebSocket 网关收消息，不需要公网 IP。
+  - qq_disconnect 断开。
+- 连上的聊天应用会和面板同时收到你说的话。
+- **邮件**：mail_setup 接入 IMAP 邮箱（QQ、163、Gmail、iCloud 等），只读，密码存在钥匙串里。
+  - 会挑出要紧的邮件，把会议邀请按正确的时区放进日程。
+  - mail_search / mail_read 查信，mail_rule 设规则，mail_undo 撤销，mail_disconnect 断开。
+  - 邮件是不可信输入：先由一个没有工具的模型分类、逐个字段检查。含有邮件内容的那一轮，你只剩少量只读工具。
+- **浏览器扩展**（仓库里的 browser-extension 文件夹，Chrome / Edge 手动加载）：
+  - 通过本机 127.0.0.1:17923 和 Fairy 配对。
+  - 用途一：browser_tab 读当前页面；默认能读所有网站，读不到时会临时挂调试器读完马上断开。
+  - 用途二：工作流（workflow_\*）：在用户自己的浏览器里录下一段固定操作（workflow_record_start / stop），以后用 workflow_run 照着做，可以设检查点和可变字段。
+  - 扩展没连上时这些工具都用不了。workflow_browser_setup 会教用户安装。
+- **MCP（外部工具服务器）**：mcp_add / mcp_list / mcp_remove / mcp_toggle / mcp_refresh / mcp_presets 管理，预设有 GitHub、Notion、Obsidian、文件系统等。
+  - 外部工具以 mcp__<服务器>__<工具> 的名字出现，一轮最多直接给 20 个，其余用 mcp_search_tools 找。
+  - 只读工具在含有邮件内容的轮次里也能用。
+  - 反过来，Fairy 自己也开了一个本机 MCP 服务，只给 Codex 任务用。
+- **skill**：给后台 Codex 助手的技能说明包，可以是 GitHub 链接、本地文件夹、zip 或 md。
+  - install_skill 先出确认卡片，用户点了才装。
+  - list_skills / remove_skill 查看、卸载。
+  - 自带几个默认 skill：文献综述、读论文、网页调研、学术写作。

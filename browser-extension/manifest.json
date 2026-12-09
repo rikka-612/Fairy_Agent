@@ -1,11 +1,28 @@
 {
   "manifest_version": 3,
   "name": "Fairy 工作流",
-  "version": "0.1.0",
-  "description": "在已授权的网站上示范并重放 Fairy 工作流。",
+  "version": "0.2.0",
+  "description": "Fairy 的浏览器助手：示范并重放工作流，读取你正在看的网页。",
   "minimum_chrome_version": "120",
-  "permissions": ["tabs", "scripting", "activeTab", "storage", "downloads", "alarms", "webNavigation", "debugger"],
-  "optional_host_permissions": ["https://*/*", "http://*/*"],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "Fairy 工作流" }
+  "permissions": [
+    "tabs",
+    "scripting",
+    "activeTab",
+    "storage",
+    "downloads",
+    "alarms",
+    "webNavigation",
+    "debugger"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Fairy 工作流"
+  },
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
 }

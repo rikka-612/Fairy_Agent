@@ -265,17 +265,20 @@ export default function Dock() {
         {showComputerUse && cu.taskId && (
           <div
             ref={(node) => { bubbleRef.current = node; }}
-            className="dock-bubble n-running shown dock-cu-stop"
-            data-tip={cu.app}
+            className={`dock-bubble ${cu.asking && !cu.stopping ? "n-asking" : "n-running"} shown dock-cu-stop`}
+            data-tip={cu.asking ? "打开对话回答" : cu.app}
+            onClick={cu.asking ? () => open("") : undefined}
           >
             <span className="dock-bubble-line">
               <span className="dock-mark" />
               <span className="dock-text">
                 {cu.stopping || stopRequested === cu.taskId
                   ? "正在停止…"
-                  : cu.fullOverlay || cu.foreground ? "操作中" : "后台浏览器"}
+                  : cu.asking
+                    ? `等你回答：${cu.asking}`
+                    : cu.fullOverlay || cu.foreground ? "操作中" : "后台浏览器"}
               </span>
-              {!cu.fullOverlay && !cu.stopping && (
+              {!cu.fullOverlay && !cu.stopping && !cu.asking && (
                 <button
                   type="button"
                   className={`dock-cu-act ${hoverAct === "view" ? "hovered" : ""}`}
@@ -297,6 +300,7 @@ export default function Dock() {
                 onPointerEnter={() => setHoverAct("stop")}
                 onPointerLeave={() => setHoverAct((v) => (v === "stop" ? null : v))}
                 onClick={(e) => {
+                  e.stopPropagation();
                   e.currentTarget.blur();
                   setHoverAct(null);
                   const taskId = cu.taskId;

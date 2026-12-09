@@ -884,8 +884,41 @@ async function recoverLogin(run, url, ws) {
   return { ok: true };
 }
 
+// What the user is looking at, for Fairy's `browser_tab` tool: the open tabs, or the
+// text of the active one. Sites the user granted are read with a content script;
+// others through a short debugger attach (the browser shows its debugging bar briefly).
+async function readTab(message) {
+  if (message.list) {
+    const tabs = await chrome.tabs.query({});
+    return { tabs: tabs.filter(t => webUrl(t.url)).slice(0, 80).map(t => ({ title: t.title, url: t.url, active: t.active })) };
+  }
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const url = webUrl(tab?.url);
+  if (!url) throw new Error("当前标签页不是网页");
+  const read = () => ({
+    text: (document.body?.innerText || "").slice(0, 60000),
+    selection: String(getSelection() || "").slice(0, 20000),
+  });
+  if (await hasAccess(url)) {
+    const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: read });
+    return { title: tab.title, url: tab.url, via: "content", ...result.result };
+  }
+  if ([...runs.values()].some(run => run.tabId === tab.id)) throw new Error("这个标签页正在运行工作流");
+  const target = { tabId: tab.id };
+  await chrome.debugger.attach(target, "1.3");
+  try {
+    const expression = `(${read.toString()})()`;
+    const { result } = await chrome.debugger.sendCommand(target, "Runtime.evaluate", { expression, returnByValue: true });
+    return { title: tab.title, url: tab.url, via: "debugger", ...(result?.value || {}) };
+  } finally {
+    await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
 async function command(message, ws) {
   switch (message.type) {
+    case "read_tab":
+      return readTab(message);
     case "start_record":
       return startRecording(message.recordingId);
     case "stop_record": {

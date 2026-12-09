@@ -496,6 +496,7 @@ mod copy {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        crate::kit::clip::quiet_for(Duration::from_secs(2));
         let saved = save()?;
         let before = unsafe { GetClipboardSequenceNumber() };
         let seq = [key(VK_CONTROL, false), key(VK_C, false), key(VK_C, true), key(VK_CONTROL, true)];

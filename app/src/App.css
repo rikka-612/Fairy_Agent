@@ -1225,6 +1225,9 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .dock-bubble.n-failed .dock-mark { background: var(--err); }
 .dock-bubble.n-approval .dock-mark { background: #ff9f0a; animation: dot-breathe 1.2s ease-in-out infinite; }
 .dock-bubble.n-approval .dock-text { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; }
+/* A running task waiting for the user's answer: the approval's amber dot, normal text. */
+.dock-bubble.n-asking .dock-mark { background: #ff9f0a; animation: dot-breathe 1.2s ease-in-out infinite; }
+.dock-bubble.n-asking { cursor: pointer; }
 .dock-bubble.n-whisper {
   background: rgba(255, 255, 255, 0.88);
   backdrop-filter: blur(12px);
@@ -2366,18 +2369,12 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
     inset 0 0 16px 3px rgba(var(--cuo-blue), 0.75),
     inset 0 0 60px 10px rgba(var(--cuo-blue), 0.3),
     inset 0 0 90px 18px rgba(var(--cuo-navy), 0.28);
-  animation: cuo-pulse 2.6s ease-in-out infinite, cuo-flicker 7s steps(1, end) infinite;
+  /* A slow breath only: flickers distract from the work on screen. */
+  animation: cuo-pulse 2.6s ease-in-out infinite;
 }
 @keyframes cuo-pulse {
   0%, 100% { opacity: 0.78; }
   50% { opacity: 1; }
-}
-/* Rare electric flickers, like a hologram catching interference. */
-@keyframes cuo-flicker {
-  0%, 61%, 63%, 64.5%, 88%, 89.5%, 100% { filter: none; }
-  62% { filter: brightness(1.8) hue-rotate(-12deg); }
-  64% { filter: brightness(0.6); }
-  89% { filter: brightness(1.6) saturate(1.4); }
 }
 .cuo-head {
   position: absolute;
@@ -2586,6 +2583,8 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 
 .dock-cu-stop { cursor: default; }
 .dock-cu-act {
+  flex: none;
+  white-space: nowrap;
   margin-left: 4px;
   padding: 1px 8px;
   border-radius: 999px;

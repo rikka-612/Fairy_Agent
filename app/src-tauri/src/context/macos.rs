@@ -144,6 +144,7 @@ unsafe extern "C" {
 
 /// Read the frontmost app's selection by posting Cmd+C, then restore the pasteboard.
 fn copy_selection() -> Option<String> {
+    crate::kit::clip::quiet_for(std::time::Duration::from_secs(2));
     const VK_C: u16 = 8; // kVK_ANSI_C
     const FLAG_COMMAND: u64 = 0x0010_0000; // kCGEventFlagMaskCommand
     const HID_EVENT_TAP: u32 = 0; // kCGHIDEventTap
@@ -249,14 +250,14 @@ fn copy_selection() -> Option<String> {
     }
 }
 
-unsafe fn ns_string(s: &str) -> *mut AnyObject {
+pub(crate) unsafe fn ns_string(s: &str) -> *mut AnyObject {
     let Some(cls) = AnyClass::get(c"NSString") else { return std::ptr::null_mut() };
     let Ok(cs) = std::ffi::CString::new(s) else { return std::ptr::null_mut() };
     unsafe { msg_send![cls, stringWithUTF8String: cs.as_ptr()] }
 }
 
 /// "file:///Users/me/My%20Project/" → /Users/me/My Project/
-fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -377,6 +378,23 @@ pub(crate) fn windows_for_pid(pid: i32, on_screen: bool) -> Vec<WindowInfo> {
             bounds: (coordinate("X")?, coordinate("Y")?, coordinate("Width")?, coordinate("Height")?),
         })
     }).collect()
+}
+
+/// The app owning the frontmost normal on-screen window other than `exclude`'s.
+pub(crate) fn topmost_other_pid(exclude: i32) -> Option<i32> {
+    use core_foundation::{array::CFArray, number::CFNumber};
+    let list = unsafe { CGWindowListCopyWindowInfo(16 | 1, 0) };
+    if list.is_null() {
+        return None;
+    }
+    let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(list) };
+    let number = |d: &CFDictionary<CFString, CFType>, key: &'static str| {
+        d.find(CFString::from_static_string(key)).and_then(|v| (*v).clone().downcast::<CFNumber>()).and_then(|n| n.to_i64())
+    };
+    windows.iter().find_map(|w| {
+        let pid = number(&w, "kCGWindowOwnerPID")?;
+        (pid != i64::from(exclude) && number(&w, "kCGWindowLayer")? == 0).then_some(pid as i32)
+    })
 }
 
 /// The main window of app `pid` (frontmost on-screen, normal layer), as an image.

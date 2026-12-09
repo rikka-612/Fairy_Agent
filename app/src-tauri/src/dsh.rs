@@ -212,6 +212,13 @@ impl Dsh {
             }
             CodexAuth::Local => {}
         }
+        // Fairy's shared tools (files, converting, printing…) as an MCP server.
+        if let Some((overrides, token)) = crate::kit::serve::codex_overrides() {
+            for c in &overrides {
+                cmd.args(["-c", c]);
+            }
+            cmd.env(crate::kit::serve::TOKEN_ENV, token);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("启动 codex app-server 失败：{e}"))?;
         let mut stdin = child.stdin.take().ok_or("codex stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
@@ -994,6 +1001,35 @@ mod queue_tests {
         assert!(o.contains(&"model_providers.fairy_api.base_url=\"https://api.deepseek.com\"".to_string()));
         assert!(o.contains(&"model=\"deepseek-v4-pro\"".to_string()));
         assert_eq!(toml_str("a\"b"), "\"a\\\"b\"");
+    }
+
+    /// Codex app-server finds Fairy's shared tools (kit/serve.rs) and calls one without
+    /// asking: `cargo test --lib codex_uses_fairy_tools -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn codex_uses_fairy_tools() {
+        let dir = std::env::temp_dir().join(format!("fairy-codex-kit-{}", std::process::id()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let dsh = Dsh::new(dir.join("dsh-home"), ws.clone());
+        let mut cfg = Config::default();
+        cfg.approvals = "ask".into();
+        let sink = RecordingSink { events: Mutex::default(), approvals: Mutex::default() };
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        tauri::async_runtime::block_on(async {
+            crate::kit::serve::listen(crate::kit::serve::Backend::Fake(calls.clone()));
+            let control = TurnControl::default();
+            let prompt = "Use the x_shout tool from the fairy MCP server on the text \"hello fairy\", then reply with exactly what it returned.";
+            let r = dsh.codex_app_turn(&cfg, "s1", &ws, prompt.to_string(), &[], &sink, &control, live_auth()).await;
+            println!("turn: {:?}", r.as_ref().map(|t| t.answer.clone()));
+            assert!(r.is_ok(), "{:?}", r.err());
+            assert!(r.unwrap().answer.contains("HELLO FAIRY"));
+        });
+        println!("calls: {:?}", calls.lock().unwrap());
+        println!("approvals: {:?}", sink.approvals.lock().unwrap());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(sink.approvals.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Drives the real `codex app-server` (JSON-RPC over stdio) through a turn and a
