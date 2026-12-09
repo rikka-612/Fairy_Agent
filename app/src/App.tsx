@@ -705,11 +705,17 @@ const MainChat = memo(function MainChat({
   const seenIds = useRef<Set<string> | null>(null);
   const latestId = useRef<string | undefined>(undefined);
   const enterIds = useRef(new Set<string>());
-  // When the live row last showed: a saved reply arriving just after it is the same
-  // words, already on screen.
-  const liveSeenAt = useRef(0);
-  if (live !== null) liveSeenAt.current = Date.now();
-  const justStreamed = Date.now() - liveSeenAt.current < 3000;
+  // A saved reply arriving with or just after the end of the live row is the same
+  // words, already on screen. Timed from when the live row went away (Fairy can take
+  // seconds after its last streamed word before the reply is saved).
+  const wasLive = useRef(false);
+  const liveEndedAt = useRef(0);
+  if (live !== null) wasLive.current = true;
+  else if (wasLive.current) {
+    wasLive.current = false;
+    liveEndedAt.current = Date.now();
+  }
+  const justStreamed = live !== null || Date.now() - liveEndedAt.current < 3000;
   if (seenIds.current === null) {
     seenIds.current = new Set(messages.map(({ message }) => message.id));
   } else {
@@ -1680,7 +1686,7 @@ export default function App() {
       const onAnim = (e: AnimationEvent) => {
         const el = e.target as HTMLElement;
         if (!el.closest?.(".main-chat")) return;
-        log(`anim ${e.animationName} on .${String(el.className).trim().replace(/\s+/g, ".").slice(0, 50)} row=${rowName(el.closest(".main-row"))}`);
+        log(`anim ${e.animationName} on .${(el.getAttribute("class") ?? el.tagName).trim().replace(/\s+/g, ".").slice(0, 50)} row=${rowName(el.closest(".main-row"))}`);
       };
       document.addEventListener("animationstart", onAnim, true);
       const observer = new MutationObserver((records) => {
