@@ -227,8 +227,27 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "macos", windows))]
     fn renders_a_pdf_page_to_a_jpeg() {
-        // A minimal one-page PDF with a line of text.
-        let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 150]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length 44>>stream\nBT /F1 24 Tf 20 60 Td (Total 128.50) Tj ET\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+        // A minimal one-page PDF with a line of text, with the cross-reference table
+        // real PDFs have (Windows' reader refuses a file without one; PDFKit does not).
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 150]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            "<</Length 44>>\nstream\nBT /F1 24 Tf 20 60 Td (Total 128.50) Tj ET\nendstream",
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+        }
+        let xref = pdf.len();
+        pdf += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            pdf += &format!("{offset:010} 00000 n \n");
+        }
+        pdf += &format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1);
         let path = std::env::temp_dir().join(format!("fairy-docpages-{}.pdf", std::process::id()));
         std::fs::write(&path, pdf).unwrap();
         let pages = read(&path).unwrap();
@@ -247,6 +266,7 @@ mod tests {
     #[test]
     fn rejects_relative_and_missing_paths() {
         assert!(resolve("发票.pdf").unwrap_err().contains("完整路径"));
-        assert!(resolve("/no/such/发票.pdf").unwrap_err().contains("找不到"));
+        let missing = std::env::temp_dir().join("fairy-no-such-dir").join("发票.pdf");
+        assert!(resolve(&missing.to_string_lossy()).unwrap_err().contains("找不到"));
     }
 }

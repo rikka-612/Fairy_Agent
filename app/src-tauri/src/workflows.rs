@@ -2882,7 +2882,8 @@ mod tests {
         fs::write(&file, b"%PDF-1.4 test").unwrap();
         let steps = render_steps(&workflow, &json!({ &param.name: file.to_string_lossy() }), date).unwrap();
         assert_eq!(upload_names(&steps[3]), file.file_name().unwrap().to_string_lossy());
-        assert!(render_steps(&workflow, &json!({ &param.name: "/no/such/发票.pdf" }), date).unwrap_err().contains("找不到"));
+        let missing = std::env::temp_dir().join("fairy-no-such-dir").join("发票.pdf");
+        assert!(render_steps(&workflow, &json!({ &param.name: missing.to_string_lossy() }), date).unwrap_err().contains("找不到"));
         assert!(render_steps(&workflow, &json!({ &param.name: "发票.pdf" }), date).unwrap_err().contains("完整路径"));
         fs::remove_file(file).unwrap();
     }
