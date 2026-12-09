@@ -705,6 +705,11 @@ const MainChat = memo(function MainChat({
   const seenIds = useRef<Set<string> | null>(null);
   const latestId = useRef<string | undefined>(undefined);
   const enterIds = useRef(new Set<string>());
+  // When the live row last showed: a saved reply arriving just after it is the same
+  // words, already on screen.
+  const liveSeenAt = useRef(0);
+  if (live !== null) liveSeenAt.current = Date.now();
+  const justStreamed = Date.now() - liveSeenAt.current < 3000;
   if (seenIds.current === null) {
     seenIds.current = new Set(messages.map(({ message }) => message.id));
   } else {
@@ -715,7 +720,7 @@ const MainChat = memo(function MainChat({
       seen.add(message.id);
       // Older messages loaded by scrolling up are not new; a reply that was streaming
       // is already on screen.
-      if (i > after && !(message.role === "fairy" && live !== null)) enterIds.current.add(message.id);
+      if (i > after && !(message.role === "fairy" && justStreamed)) enterIds.current.add(message.id);
     });
   }
   latestId.current = messages[messages.length - 1]?.message.id;
@@ -1564,14 +1569,21 @@ export default function App() {
   // and how many of those to render.
   const mainLimit = useRef(120);
   const [mainShown, setMainShown] = useState(MAIN_PAGE);
-  const refreshMain = useCallback(async () => {
+  // The newest refresh in flight: an older one's result is dropped, so whoever needs
+  // the fresh view waits for this one.
+  const mainPending = useRef<Promise<void>>(Promise.resolve());
+  const refreshMain = useCallback(() => {
     const request = ++mainRequest.current;
-    try {
-      const next = await invoke<MainView>("main_state", { limit: mainLimit.current });
-      if (request === mainRequest.current) setMainView(next);
-    } catch (error) {
-      invoke("frontend_log", { msg: `main_state failed: ${error}` });
-    }
+    const done = (async () => {
+      try {
+        const next = await invoke<MainView>("main_state", { limit: mainLimit.current });
+        if (request === mainRequest.current) setMainView(next);
+      } catch (error) {
+        invoke("frontend_log", { msg: `main_state failed: ${error}` });
+      }
+    })();
+    mainPending.current = done;
+    return done;
   }, []);
   // Main-chat reply target (pill resting above the top-left of the composer) and its FLIP flight.
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
@@ -2667,7 +2679,16 @@ export default function App() {
     }
     clearTimeout(frame);
     if (mainStream.current === stream) setMainLiveActivity(null);
+    // The reply is saved and announced (main:changed), which starts a refresh of its
+    // own; ours may be dropped for it. Take the streamed text away only once the view
+    // that holds the saved reply is in, or the reply blinks out and back.
     await refreshMain();
+    let pending = mainPending.current;
+    while (true) {
+      await pending;
+      if (pending === mainPending.current) break;
+      pending = mainPending.current;
+    }
     if (mainStream.current === stream) setMainLive(null);
   };
 
