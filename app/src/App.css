@@ -1688,17 +1688,17 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   color: var(--fg-2);
   font-size: 11.5px;
   line-height: 1;
-  transition: opacity 0.06s linear;
+  /* No fade: it takes over from the flyer in the same frame the flyer goes. */
 }
-.reply-pill.user {
+.reply-pill.from-user {
   background: color-mix(in srgb, var(--accent) 13%, var(--material-strong));
 }
 .reply-pill-ico { flex: none; color: var(--fg-3); }
 .reply-pill-who { flex: none; font-weight: 500; color: var(--fg); }
-.reply-pill.user .reply-pill-ico,
-.reply-pill.user .reply-pill-who,
-.reply-flyer.user .reply-pill-ico,
-.reply-flyer.user .reply-pill-who { color: var(--accent); }
+.reply-pill.from-user .reply-pill-ico,
+.reply-pill.from-user .reply-pill-who,
+.reply-flyer.from-user .reply-pill-ico,
+.reply-flyer.from-user .reply-pill-who { color: var(--accent); }
 /* Its own line height: with `overflow: hidden`, line-height 1 cut off descenders (the y in "Key"). */
 .reply-pill-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.45; color: var(--fg-2); }
 .reply-pill-x {

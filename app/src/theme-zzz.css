@@ -577,7 +577,7 @@ html:not(.vibrant) .card.glass {
   box-shadow: 0 0 0 2px var(--ink), inset 0 0 0 1px var(--line);
   font-size: 12.5px;
 }
-.reply-pill.user { background: var(--panel-2); }
+.reply-pill.from-user { background: var(--panel-2); }
 .reply-pill-ico { color: var(--signal); }
 .reply-pill-who {
   padding: 3px 7px 3px 6px;
@@ -586,8 +586,8 @@ html:not(.vibrant) .card.glass {
   color: var(--signal);
   font: italic 800 11px/1 var(--font-display);
 }
-.reply-pill.user .reply-pill-ico, .reply-pill.user .reply-pill-who,
-.reply-flyer.user .reply-pill-ico, .reply-flyer.user .reply-pill-who { color: var(--lime); }
+.reply-pill.from-user .reply-pill-ico, .reply-pill.from-user .reply-pill-who,
+.reply-flyer.from-user .reply-pill-ico, .reply-flyer.from-user .reply-pill-who { color: var(--lime); }
 .reply-pill-text { color: var(--fg-2); }
 .reply-pill-x { width: 20px; height: 20px; color: var(--fg-3); }
 .reply-pill-x:hover { background: var(--ink); color: var(--fg); }

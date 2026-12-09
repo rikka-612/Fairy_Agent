@@ -2493,7 +2493,14 @@ export default function App() {
     }
     const cardRect = card.getBoundingClientRect();
     const dstRect = pill.getBoundingClientRect();
-    const dstBg = getComputedStyle(pill).backgroundColor;
+    const pillStyle = getComputedStyle(pill);
+    const dstBg = pillStyle.backgroundColor;
+    // The flyer lands as the pill looks (ring included), so swapping them shows nothing.
+    const dstShadow = pillStyle.boxShadow;
+    // A bubble painted with a gradient has a transparent background colour: start
+    // from the pill's colour then, not from nothing.
+    const transparent = (c: string) => c === "transparent" || /rgba\([^)]*,\s*0\)$/.test(c);
+    const srcBg = transparent(origin.bg) ? dstBg : origin.bg;
     const x0 = origin.rect.left - cardRect.left;
     const y0 = Math.max(50, Math.min(cardRect.height - 64, origin.rect.top - cardRect.top));
     const w0 = Math.min(origin.rect.width, cardRect.width - 44);
@@ -2527,8 +2534,11 @@ export default function App() {
         boxShadow: `0 ${(2 + lift * 10).toFixed(1)}px ${(6 + lift * 18).toFixed(1)}px -4px rgba(15, 20, 60, ${(0.06 + lift * 0.18).toFixed(3)})`,
         offset: t,
       };
-      if (i === 0) kf.backgroundColor = origin.bg;
-      if (i === steps) kf.backgroundColor = dstBg;
+      if (i === 0) kf.backgroundColor = srcBg;
+      if (i === steps) {
+        kf.backgroundColor = dstBg;
+        kf.boxShadow = dstShadow;
+      }
       frames.push(kf);
     }
 
@@ -3266,7 +3276,7 @@ export default function App() {
             {isMain && replyTo && (
               <div className="reply-row">
                 <div
-                  className={`reply-pill ${replyTo.role}`}
+                  className={`reply-pill from-${replyTo.role}`}
                   ref={replyPillRef}
                   style={{ opacity: replyFlying ? 0 : 1 }}
                 >
@@ -3311,7 +3321,7 @@ export default function App() {
         </div>
         {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}
         {isMain && replyFlying && replyTo && (
-          <div className={`reply-flyer ${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
+          <div className={`reply-flyer from-${replyTo.role}`} ref={replyFlyerRef} aria-hidden>
             <div className="reply-flyer-inner">
               <svg className="reply-pill-ico" viewBox="0 0 16 16" width="11" height="11" aria-hidden>
                 <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
