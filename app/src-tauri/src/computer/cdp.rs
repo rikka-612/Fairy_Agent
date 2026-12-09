@@ -154,6 +154,30 @@ fn prefer_pdf_downloads(profile_dir: &Path) {
     }
 }
 
+/// A finished download for the task: its path, size, and whether it is what its
+/// name says (a PDF that is really an error page is caught here, not by another task).
+fn describe_file(path: &str) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return format!("{path}（找不到这个文件）");
+    };
+    let mut head = [0u8; 512];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    let head = &head[..n];
+    let size = meta.len();
+    let size_text = if size >= 1_048_576 { format!("{:.1} MB", size as f64 / 1_048_576.0) } else { format!("{:.0} KB", size as f64 / 1024.0) };
+    let lower = String::from_utf8_lossy(head).to_lowercase();
+    let kind = if head.starts_with(b"%PDF") {
+        "PDF 文件头正常".to_string()
+    } else if lower.trim_start().starts_with("<!doctype html") || lower.trim_start().starts_with("<html") {
+        "注意：内容是网页（HTML），不是真正的文件，多半是错误页或登录页".to_string()
+    } else if path.to_lowercase().ends_with(".pdf") {
+        "注意：扩展名是 .pdf，但文件头不是 PDF".to_string()
+    } else {
+        String::new()
+    };
+    if kind.is_empty() { format!("{path}（{size_text}）") } else { format!("{path}（{size_text}，{kind}）") }
+}
+
 /// Where the background browser saves downloads: `<home>/Downloads/Fairy`.
 pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
@@ -268,6 +292,9 @@ const DEEP_JS: &str = r#"
     };
     const fairyHit = (doc, x, y) => { let h = doc.elementFromPoint(x, y); while (h && h.shadowRoot) { const i = h.shadowRoot.elementFromPoint(x, y); if (!i || i === h) break; h = i; } return h; };
     const fairyContains = (a, n) => { for (let c = n; c; c = c.parentNode || c.host) if (c === a) return true; return false; };
+    // A link's address, short: same-site ones as a path.
+    const fairyHref = a => { const h = a.getAttribute('href') || ''; if (!h || h.startsWith('#') || /^javascript:/i.test(h)) return '';
+        try { const u = new URL(h, location.href); return (u.origin === location.origin ? u.pathname + u.search : u.href).slice(0, 160); } catch { return ''; } };
 "#;
 
 const SAME_TAB_JS: &str = r#"(() => {
@@ -446,7 +473,7 @@ impl CdpSession {
                         download_dir().map(|dir| dir.join(&d.name).to_string_lossy().to_string())
                     });
                     if let Some(path) = path {
-                        self.downloads_done.push(path);
+                        self.downloads_done.push(describe_file(&path));
                     }
                 } else if state == "canceled" {
                     self.downloads_failed.push(d.name);
@@ -549,7 +576,10 @@ impl CdpSession {
                 const r = {{ left: local.left + off.x, top: local.top + off.y, width: local.width, height: local.height,
                     right: local.right + off.x, bottom: local.bottom + off.y }};
                 if (r.width < 2 || r.height < 2) continue;
-                if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
+                // A search looks over the whole page (pressing scrolls the element into
+                // view); a plain observe lists what is on screen.
+                const onScreen = !(r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw);
+                if (!onScreen && !q) continue;
                 const tag = el.tagName.toLowerCase();
                 const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? ('input:' + (el.type || 'text')) : el.isContentEditable ? 'textbox' : tag);
                 // Never hand secrets to the model: passwords, card data and one-time codes.
@@ -563,8 +593,11 @@ impl CdpSession {
                 // Rows repeat the same short control ("编辑", "收藏"); say which row it is in.
                 const row = el.closest('tr,li,[role="row"],[role="listitem"],article');
                 const context = row && row !== el ? String(row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 50) : '';
-                const shown = context && label.length <= 12 && !context.startsWith(label) ? label + '（' + context + '）' : label;
+                let shown = context && label.length <= 12 && !context.startsWith(label) ? label + '（' + context + '）' : label;
                 if (q && !shown.toLowerCase().includes(q) && !val.toLowerCase().includes(q)) continue;
+                // Where a link goes, so the task can open it directly.
+                const link = tag === 'a' ? fairyHref(el) : '';
+                if (link) shown += ' ⟨' + link + '⟩';
                 const id = nextId++;
                 el.setAttribute('data-fairy-ref', snap + '-' + id);
                 const nx = Math.max(0, Math.min(1000, Math.round((r.left / vw) * 1000)));
@@ -572,7 +605,7 @@ impl CdpSession {
                 const nw = Math.max(1, Math.min(1000, Math.round((r.width / vw) * 1000)));
                 const nh = Math.max(1, Math.min(1000, Math.round((r.height / vh) * 1000)));
                 const actions = (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) ? ['click', 'set_value'] : ['click'];
-                out.push({{ id, role, label: shown, value: val, actions, frame: [nx, ny, nw, nh] }});
+                out.push({{ id, role, label: shown, value: val, actions, frame: onScreen ? [nx, ny, nw, nh] : null }});
             }}
             return {{ title: document.title || '', url: location.href || '', elements: out }};
         }})()"#, DEEP_JS = DEEP_JS);
@@ -895,16 +928,36 @@ impl CdpSession {
     }
 
     pub(crate) fn read_text(&mut self, max: usize) -> Result<String, String> {
-        let text = self.eval_value("document.body ? document.body.innerText : ''")?
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        // Links are written inline as 「文字 ⟨地址⟩」, so the task can open one directly
+        // instead of scrolling and searching for it (marks added for the read only).
+        let js = format!(r#"(() => {{
+            {DEEP_JS}
+            if (!document.body) return {{ url: location.href, text: '' }};
+            const added = [];
+            for (const a of document.querySelectorAll('a[href]')) {{
+                const link = fairyHref(a);
+                if (!link || (a.innerText || '').trim().length < 2) continue;
+                const mark = document.createElement('span');
+                mark.textContent = ' ⟨' + link + '⟩';
+                a.appendChild(mark);
+                added.push(mark);
+            }}
+            const text = document.body.innerText;
+            for (const m of added) m.remove();
+            return {{ url: location.href, text }};
+        }})()"#, DEEP_JS = DEEP_JS);
+        let res = self.eval_value(&js)?;
+        let text = res["text"].as_str().unwrap_or_default().to_string();
+        let url = res["url"].as_str().unwrap_or_default();
         if text.trim().is_empty() {
             return Err("这个页面暂时读不到文字，可尝试截图或滚动".into());
         }
         let clipped: String = text.chars().take(max).collect();
         let count = clipped.chars().count();
-        Ok(format!("页面文字（{count} 字{}）：\n{clipped}", if count >= max { "，已截断" } else { "" }))
+        Ok(format!(
+            "网址：{url}\n页面文字（{count} 字{}；链接写作「文字 ⟨地址⟩」，可直接 open_url）：\n{clipped}",
+            if count >= max { "，已截断" } else { "" }
+        ))
     }
 }
 
@@ -1610,6 +1663,27 @@ mod download_live {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         println!("downloads: {got:?}");
-        assert!(got.iter().any(|p| std::path::Path::new(p).exists()), "no file downloaded");
+        assert!(got.iter().any(|p| p.contains("PDF 文件头正常")), "no PDF downloaded");
+    }
+
+    /// Live: page text carries link addresses, and a search finds off-screen elements.
+    /// `cargo test --lib cdp_links_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cdp_links_live() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let profile = std::env::temp_dir().join("fairy-cdp-links-test");
+        let mut s = super::CdpSession::launch(&profile, &stop).expect("launch");
+        s.open_url("https://www.nature.com/nature/research-articles", &stop).expect("open");
+        let text = s.read_text(20_000).expect("read");
+        let links = text.matches("⟨/articles/").count();
+        println!("{}", text.chars().take(1500).collect::<String>());
+        println!("article links in text: {links}, chars {}", text.chars().count());
+        assert!(links >= 5, "page text has no article links");
+        let obs = s.observe(1, Some("article")).expect("observe");
+        let off = obs.elements.iter().filter(|e| e.frame.is_none()).count();
+        println!("search found {} elements, {off} off screen", obs.elements.len());
+        for e in obs.elements.iter().take(5) { println!("  #{} {} {:?}", e.id, e.label, e.frame); }
+        assert!(off > 0, "search did not reach below the fold");
     }
 }

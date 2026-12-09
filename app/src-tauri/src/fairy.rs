@@ -1327,7 +1327,7 @@ fn tools_for(
             "parameters": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "简短任务标题，不超过 15 字，如“Chrome 查本周论文”或“在备忘录新建笔记”"},
                 "app_name": {"type": "string", "description": "要操作的应用名：网页任务填 Google Chrome，其他如 Notes、Safari、System Settings、Finder"},
-                "goal": {"type": "string", "description": "具体要完成的操作目标，写完整"},
+                "goal": {"type": "string", "description": "要完成什么、交付什么，写清楚但简短：用户的原意加上必要的范围（网站、日期、数量）和要汇报的内容；知道起始网址就写上。不要堆核验步骤或流程要求，执行器会自己决定怎么做，下载结果会自带文件检查"},
                 "reason": {"type": "string", "description": "给用户看的一句话说明，解释为什么要使用 Computer Use"}
             }, "required": ["title", "app_name", "goal"]}
         }}),
