@@ -1996,6 +1996,27 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 }
 .welcome-alt:hover:not(:disabled) { color: var(--fg); background: var(--fill); }
 .welcome-alt:disabled { opacity: 0.5; cursor: default; }
+.welcome-plan-summary {
+  max-width: 520px;
+  margin: 0 0 6px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg-2);
+  animation: welcome-pill-in 0.3s var(--spring) both;
+}
+.welcome-caption { margin: -4px 0 0; font-size: 12px; color: var(--fg-3); text-align: center; }
+.welcome-links { display: flex; justify-content: center; gap: 18px; margin-top: 2px; }
+.welcome-link {
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  font-size: 12.5px;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.welcome-link:hover:not(:disabled) { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+.welcome-link:disabled { opacity: 0.5; cursor: default; }
 .welcome-caret {
   display: inline-block;
   width: 2px;
@@ -3130,6 +3151,15 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .chatgpt-continue { font-weight: 600; }
 .chatgpt-error { color: var(--err); margin-top: 6px; }
 .chatgpt-models { display: grid; gap: 6px; margin-top: 8px; }
-.chatgpt-model-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--fg-2); }
-.chatgpt-model-row select { flex: 1; max-width: 210px; font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--edge-strong, rgba(0,0,0,0.12)); background: var(--bg, #fff); color: var(--fg); }
+/* One kind of work: what it covers, then its model and thinking effort. */
+.chatgpt-model-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 0.8fr); align-items: center; gap: 8px; font-size: 12px; color: var(--fg-2); }
+.chatgpt-model-title { display: flex; flex-direction: column; gap: 1px; color: var(--fg); font-weight: 600; }
+.chatgpt-model-title small { color: var(--fg-3); font-size: 10.5px; font-weight: 400; }
+.chatgpt-model-row select { min-width: 0; font-size: 12px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--edge-strong, rgba(0,0,0,0.12)); background: var(--bg, #fff); color: var(--fg); }
+.chatgpt-models .chatgpt-actions { justify-content: flex-end; }
+.chatgpt-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--fg-2); }
+.chatgpt-summary dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0; }
+.chatgpt-summary dt { color: var(--fg-3); }
+.chatgpt-summary dd { margin: 0; color: var(--fg); }
+.chatgpt-summary .wx-btn, .chatgpt-models .chatgpt-actions .wx-btn { margin-left: 0; white-space: nowrap; flex: none; }
 .mail-form-note { color: var(--fg-2); font-size: 12px; }

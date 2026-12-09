@@ -68,10 +68,17 @@ const SLOTS: Array<{ id: SlotId; placeholder: string; hint: string }> = [
 
 const EFFORT_LABELS: Record<string, string> = {
   none: "Off",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
+  Auto: "Default",
+  low: "Light",
+  medium: "Balanced",
+  high: "Deep",
 };
+
+/** What a ChatGPT sign-in starts with (chatgpt.rs keeps the same defaults). */
+const PLAN_DEFAULTS = { deep: "gpt-6.2-sol", deepEffort: "high", codex: "gpt-6.2-sol", codexEffort: "medium", fast: "gpt-6.1-terra", fastEffort: "medium" };
+
+/** On the ChatGPT plan, the rows name the work, not the provider. */
+const PLAN_ROW_LABELS: Record<SlotId, string> = { deep: "Our chats", agent: "Agent work & short chats", fast: "Background work" };
 
 function emptySlot(): SlotState {
   return {
@@ -215,12 +222,16 @@ export default function Welcome() {
   const [useCodex, setUseCodex] = useState(false);
   const [chatgptEmail, setChatgptEmail] = useState("");
   const [chatgptModels, setChatgptModels] = useState<string[]>([]);
-  const [chatgptDeepModel, setChatgptDeepModel] = useState("gpt-5.4");
-  const [chatgptFastModel, setChatgptFastModel] = useState("gpt-5.4-mini");
+  const [chatgptDeepModel, setChatgptDeepModel] = useState(PLAN_DEFAULTS.deep);
+  const [chatgptFastModel, setChatgptFastModel] = useState(PLAN_DEFAULTS.fast);
+  const [chatgptModelNames, setChatgptModelNames] = useState<Record<string, string>>({});
+  // Signed in: the model rows stay folded unless the user wants to pick.
+  const [customize, setCustomize] = useState(false);
   // Codex tasks and short chats on the plan ("Codex default": Codex's own pick).
   const [chatgptCodexModel, setChatgptCodexModel] = useState(CODEX_DEFAULT);
-  const [chatgptDeepEffort, setChatgptDeepEffort] = useState("high");
-  const [chatgptFastEffort, setChatgptFastEffort] = useState("low");
+  const [chatgptCodexEffort, setChatgptCodexEffort] = useState(PLAN_DEFAULTS.codexEffort);
+  const [chatgptDeepEffort, setChatgptDeepEffort] = useState(PLAN_DEFAULTS.deepEffort);
+  const [chatgptFastEffort, setChatgptFastEffort] = useState(PLAN_DEFAULTS.fastEffort);
   const [signingIn, setSigningIn] = useState(false);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -313,9 +324,10 @@ export default function Welcome() {
       .then((res) => {
         const slugs = res.models.map((m) => m.slug);
         if (slugs.length > 0) setChatgptModels(slugs);
-        setChatgptDeepModel(res.defaultDeep || res.currentDeep || "gpt-5.4");
-        setChatgptFastModel(res.defaultFast || res.currentFast || "gpt-5.4-mini");
-        setChatgptCodexModel(res.currentCodex || CODEX_DEFAULT);
+        setChatgptModelNames(Object.fromEntries(res.models.map((m) => [m.slug, m.displayName || m.slug])));
+        setChatgptDeepModel(res.defaultDeep || res.currentDeep || PLAN_DEFAULTS.deep);
+        setChatgptFastModel(res.defaultFast || res.currentFast || PLAN_DEFAULTS.fast);
+        setChatgptCodexModel(res.currentCodex || (slugs.includes(PLAN_DEFAULTS.codex) ? PLAN_DEFAULTS.codex : CODEX_DEFAULT));
       })
       .catch(() => {});
   }, []);
@@ -525,6 +537,7 @@ export default function Welcome() {
           chatgptModel: useCodex ? chatgptDeepModel : null,
           chatgptFastModel: useCodex ? chatgptFastModel : null,
           chatgptCodexModel: useCodex ? (chatgptCodexModel === CODEX_DEFAULT ? "" : chatgptCodexModel) : null,
+          chatgptCodexEffort: useCodex ? (chatgptCodexEffort === "Auto" ? "" : chatgptCodexEffort) : null,
           searchKey: !skipSearch && searchStatus === "ok" ? searchKey.trim() : null,
         },
       });
@@ -538,6 +551,8 @@ export default function Welcome() {
       flashError(String(e));
     }
   };
+
+  const modelName = (slug: string) => (slug === CODEX_DEFAULT ? "Codex's choice" : chatgptModelNames[slug] ?? slug);
 
   const anyChecking =
     slots.deep.status === "checking" ||
@@ -582,8 +597,16 @@ export default function Welcome() {
 
       {stage === "keys" && visibleRows > 0 && (
         <div className="welcome-rows">
+          {useCodex && !customize && visibleRows > 0 && (
+            <p className="welcome-plan-summary">
+              Signed in{chatgptEmail ? ` as ${chatgptEmail}` : ""}. I'll chat with {modelName(chatgptDeepModel)}
+              {chatgptDeepEffort === "high" ? ", thinking deeply," : chatgptDeepEffort === "low" ? ", thinking lightly," : ","} and
+              keep background work on {modelName(chatgptFastModel)}.
+            </p>
+          )}
           {SLOTS.map((meta, idx) => {
             if (idx >= visibleRows) return null;
+            if (useCodex && !customize) return null;
             const s = slots[meta.id];
             const isChatgptRow = useCodex;
             const isAgentCodex = meta.id === "agent" && useCodex;
@@ -602,10 +625,10 @@ export default function Welcome() {
               ? (isAgentCodex ? chatgptCodexModel : meta.id === "deep" ? chatgptDeepModel : chatgptFastModel)
               : s.model;
             const effortOptions = isChatgptRow
-              ? (isAgentCodex ? ["Auto"] : meta.id === "deep" ? ["low", "medium", "high"] : ["none", "low", "medium"])
+              ? (isAgentCodex ? ["Auto", "low", "medium", "high"] : meta.id === "deep" ? ["low", "medium", "high"] : ["none", "low", "medium"])
               : s.efforts;
             const effortValue = isChatgptRow
-              ? (isAgentCodex ? "Auto" : meta.id === "deep" ? chatgptDeepEffort : chatgptFastEffort)
+              ? (isAgentCodex ? chatgptCodexEffort : meta.id === "deep" ? chatgptDeepEffort : chatgptFastEffort)
               : s.effort;
             return (
               <div className={`welcome-row${rowOpen ? " open-row" : ""}`} key={meta.id}>
@@ -621,32 +644,7 @@ export default function Welcome() {
                       className="welcome-codex-active"
                       onClick={() => switchHint(CODEX_HINT)}
                     >
-                      <span className="welcome-codex-label">
-                        {meta.id === "deep"
-                          ? `ChatGPT${chatgptEmail ? ` · ${chatgptEmail}` : ""}`
-                          : meta.id === "agent"
-                          ? "ChatGPT · Codex"
-                          : "ChatGPT · Fast"}
-                      </span>
-                      {meta.id === "deep" && (
-                        <button
-                          type="button"
-                          className="welcome-codex-toggle"
-                          disabled={saving}
-                          title="Sign out and use API keys instead"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setUseCodex(false);
-                            setChatgptEmail("");
-                            setChatgptModels([]);
-                            invoke("chatgpt_sign_out").catch(() => {});
-                            switchHint(meta.hint);
-                            window.setTimeout(() => inputRefs.current.deep?.focus(), 40);
-                          }}
-                        >
-                          Use API keys
-                        </button>
-                      )}
+                      <span className="welcome-codex-label">{PLAN_ROW_LABELS[meta.id]}</span>
                       <span className="welcome-enter done"><CheckIcon /></span>
                     </div>
                   ) : (
@@ -697,7 +695,8 @@ export default function Welcome() {
                   value={modelValue}
                   options={modelOptions}
                   placeholder="Model"
-                  disabled={isAgentCodex || !ok || saving}
+                  disabled={!ok || saving}
+                  formatLabel={isChatgptRow ? modelName : undefined}
                   open={openMenu === modelMenuKey}
                   onToggle={() => setOpenMenu((cur) => (cur === modelMenuKey ? null : modelMenuKey))}
                   onSelect={(model) => {
@@ -717,7 +716,7 @@ export default function Welcome() {
                   value={effortValue}
                   options={effortOptions}
                   placeholder="Effort"
-                  disabled={isAgentCodex || !ok || saving}
+                  disabled={!ok || saving}
                   open={openMenu === effortMenuKey}
                   onToggle={() => setOpenMenu((cur) => (cur === effortMenuKey ? null : effortMenuKey))}
                   formatLabel={(v) => EFFORT_LABELS[v] ?? v}
@@ -725,6 +724,7 @@ export default function Welcome() {
                     if (isChatgptRow) {
                       if (meta.id === "deep") setChatgptDeepEffort(effort);
                       if (meta.id === "fast") setChatgptFastEffort(effort);
+                      if (meta.id === "agent") setChatgptCodexEffort(effort);
                     } else {
                       setSlots((prev) => ({ ...prev, [meta.id]: { ...prev[meta.id], effort } }));
                     }
@@ -746,7 +746,7 @@ export default function Welcome() {
               >
                 <input
                   type="password"
-                  placeholder="Backup API key (optional; DeepSeek works great)"
+                  placeholder="Backup API key (optional)"
                   value={slots.deep.key}
                   disabled={slots.deep.status === "checking" || saving}
                   onFocus={() => switchHint(BACKUP_HINT)}
@@ -780,6 +780,9 @@ export default function Welcome() {
                 </button>
               </form>
             </div>
+          )}
+          {useCodex && allThreeDone && (
+            <p className="welcome-caption">If your ChatGPT plan runs out, I'll switch to this key.</p>
           )}
 
           {needSearch && (
@@ -834,6 +837,28 @@ export default function Welcome() {
                   : needSearch && searchStatus !== "ok"
                   ? "Skip and start"
                   : "Start Fairy"}
+              </button>
+            </div>
+          )}
+          {useCodex && allThreeDone && (
+            <div className="welcome-links">
+              <button type="button" className="welcome-link" disabled={saving} onClick={() => setCustomize((c) => !c)}>
+                {customize ? "Hide model settings" : "Customize models ›"}
+              </button>
+              <button
+                type="button"
+                className="welcome-link"
+                disabled={saving}
+                onClick={() => {
+                  setUseCodex(false);
+                  setCustomize(false);
+                  setChatgptEmail("");
+                  setChatgptModels([]);
+                  invoke("chatgpt_sign_out").catch(() => {});
+                  showKeys(KEYS_LINE);
+                }}
+              >
+                Use API keys instead
               </button>
             </div>
           )}

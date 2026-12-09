@@ -62,6 +62,8 @@ pub struct Config {
     pub chatgpt_fast_model: String,
     /// Model for Codex agent tasks on the ChatGPT plan; empty: Codex's own default.
     pub chatgpt_codex_model: String,
+    /// Thinking effort for Codex tasks (and short chats) on the plan; empty: Codex's default.
+    pub chatgpt_codex_effort: String,
     /// When the ChatGPT plan's usage runs out, fall back to the configured API key.
     pub agent_fallback_key: bool,
     /// Optional explicit proxy URL for Codex CLI (e.g. "http://127.0.0.1:7897").
@@ -125,9 +127,10 @@ impl Default for Config {
             main_hotkey: "Alt+Shift+Space".into(),
             resume_minutes: 5,
             agent_model: "deepseek-flash".into(),
-            chatgpt_model: "gpt-5.4".into(),
-            chatgpt_fast_model: "gpt-5.4-mini".into(),
+            chatgpt_model: crate::chatgpt::DEFAULT_DEEP_MODEL.into(),
+            chatgpt_fast_model: crate::chatgpt::DEFAULT_FAST_MODEL.into(),
             chatgpt_codex_model: String::new(),
+            chatgpt_codex_effort: String::new(),
             agent_fallback_key: true,
             codex_proxy: String::new(),
             approvals: "smart".into(),
@@ -210,13 +213,13 @@ impl Config {
     /// Model for deep / main chat when using the ChatGPT plan.
     pub fn chatgpt_model(&self) -> &str {
         let m = self.chatgpt_model.trim();
-        if m.is_empty() { "gpt-5.4" } else { m }
+        if m.is_empty() { crate::chatgpt::DEFAULT_DEEP_MODEL } else { m }
     }
 
     /// Model for quick / lightweight background tasks when using the ChatGPT plan.
     pub fn chatgpt_fast_model(&self) -> &str {
         let m = self.chatgpt_fast_model.trim();
-        if m.is_empty() { "gpt-5.4-mini" } else { m }
+        if m.is_empty() { crate::chatgpt::DEFAULT_FAST_MODEL } else { m }
     }
 
     fn primary_route(&self) -> ProviderAccount {

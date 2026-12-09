@@ -193,9 +193,11 @@ impl Dsh {
         }
         cmd.args(["app-server", "--listen", "stdio://"]);
         let mut model: Option<String> = None;
+        let mut effort: Option<String> = None;
         match &auth {
-            CodexAuth::ChatGpt { token, model: m } => {
+            CodexAuth::ChatGpt { token, model: m, effort: e } => {
                 model = m.clone();
+                effort = e.clone();
                 for c in APP_SERVER_PLAN_PROVIDER {
                     cmd.args(["-c", c]);
                 }
@@ -340,11 +342,15 @@ impl Dsh {
                         self.codex_app_threads.lock().unwrap().insert(session.to_string(), thread_id.clone());
                         let mut input = vec![json!({"type": "text", "text": text})];
                         input.extend(temp_images.iter().map(|p| json!({"type": "localImage", "path": p.to_string_lossy()})));
-                        request("turn/start", json!({
+                        let mut params = json!({
                             "threadId": thread_id,
                             "input": input,
                             "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": true},
-                        }), &mut waiting, &mut send)
+                        });
+                        if let Some(e) = &effort {
+                            params["effort"] = json!(e);
+                        }
+                        request("turn/start", params, &mut waiting, &mut send)
                     }
                     ("turn/start", None) => {
                         turn_id = msg["result"]["turn"]["id"].as_str().unwrap_or_default().to_string();
@@ -561,7 +567,7 @@ fn short_path(text: &str, workspace: &Path) -> String {
 pub enum CodexAuth {
     /// The user's ChatGPT plan: a SIWC access token (chatgpt.rs), and the model chosen
     /// for Codex tasks (None: Codex's own default).
-    ChatGpt { token: String, model: Option<String> },
+    ChatGpt { token: String, model: Option<String>, effort: Option<String> },
     /// Any provider that speaks the Responses API, with an API key (DeepSeek, OpenAI…).
     Provider { base_url: String, api_key: String, model: String, use_proxy: bool },
     /// The machine's own Codex login and home (`~/.codex`): tests.

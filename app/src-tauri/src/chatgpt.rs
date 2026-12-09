@@ -55,6 +55,11 @@ pub struct ChatGptModelsResult {
     pub current_fast: String,
     /// Codex tasks: the chosen model, empty for Codex's own default.
     pub current_codex: String,
+    /// Codex tasks: the chosen thinking effort, empty for Codex's own default.
+    pub current_codex_effort: String,
+    /// Thinking effort of the main chat and of background jobs.
+    pub current_deep_effort: String,
+    pub current_fast_effort: String,
 }
 
 /// What is kept on disk.
@@ -112,6 +117,10 @@ pub struct ChatGpt {
     model_overrides: std::sync::Mutex<(Option<String>, Option<String>)>,
     /// The same for Codex tasks; `Some("")` means Codex's own default.
     codex_override: std::sync::Mutex<Option<String>>,
+    /// And their thinking effort; `Some("")` means Codex's own default.
+    codex_effort_override: std::sync::Mutex<Option<String>>,
+    /// Main chat and background thinking effort set from the UI, applied at once.
+    effort_overrides: std::sync::Mutex<(Option<String>, Option<String>)>,
 }
 
 impl ChatGpt {
@@ -125,6 +134,8 @@ impl ChatGpt {
             signing_in: Default::default(),
             model_overrides: std::sync::Mutex::new((None, None)),
             codex_override: std::sync::Mutex::new(None),
+            codex_effort_override: std::sync::Mutex::new(None),
+            effort_overrides: std::sync::Mutex::new((None, None)),
         }
     }
 
@@ -156,6 +167,37 @@ impl ChatGpt {
 
     pub fn set_codex_override(&self, model: &str) {
         *self.codex_override.lock().unwrap() = Some(model.trim().to_string());
+    }
+
+    /// The thinking effort Codex tasks run with on the plan; None: Codex's own default.
+    pub fn active_codex_effort(&self, cfg: &crate::config::Config) -> Option<String> {
+        let chosen = self.codex_effort_override.lock().unwrap().clone().unwrap_or_else(|| cfg.chatgpt_codex_effort.clone());
+        Some(chosen.trim().to_string()).filter(|e| !e.is_empty())
+    }
+
+    /// Main chat thinking effort (as saved in `main_effort`).
+    pub fn active_deep_effort(&self, cfg: &crate::config::Config) -> String {
+        self.effort_overrides.lock().unwrap().0.clone().unwrap_or_else(|| cfg.main_effort.clone())
+    }
+
+    /// Background thinking effort (as saved in `effort`); "low" when unset.
+    pub fn active_fast_effort(&self, cfg: &crate::config::Config) -> String {
+        let e = self.effort_overrides.lock().unwrap().1.clone().unwrap_or_else(|| cfg.effort.clone());
+        if e.trim().is_empty() { "low".into() } else { e }
+    }
+
+    pub fn set_effort_overrides(&self, deep: Option<String>, fast: Option<String>) {
+        let mut g = self.effort_overrides.lock().unwrap();
+        if deep.is_some() {
+            g.0 = deep;
+        }
+        if fast.is_some() {
+            g.1 = fast;
+        }
+    }
+
+    pub fn set_codex_effort_override(&self, effort: &str) {
+        *self.codex_effort_override.lock().unwrap() = Some(effort.trim().to_string());
     }
 
     pub fn set_model_overrides(&self, deep: Option<String>, fast: Option<String>) {
@@ -517,7 +559,23 @@ pub fn parse_models_response(body: &Value) -> Vec<ChatGptModel> {
 }
 
 /// Pick sensible default (deep, fast) models from the live SIWC catalog.
+/// What a new sign-in starts with: the smartest model thinking hard for the main
+/// chat, the same model at medium effort for Codex tasks and short chats, and a
+/// mid-size one at medium effort for background work.
+pub const DEFAULT_DEEP_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_DEEP_EFFORT: &str = "high";
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_CODEX_EFFORT: &str = "medium";
+pub const DEFAULT_FAST_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_FAST_EFFORT: &str = "medium";
+
+/// The default main and background models, when the plan's catalog has them; else a
+/// guess from the catalog (no "mini/nano/luna" for the main chat).
 pub fn pick_default_models(models: &[ChatGptModel]) -> (String, String) {
+    let listed = |slug: &str| models.iter().any(|m| m.slug == slug);
+    if listed(DEFAULT_DEEP_MODEL) && listed(DEFAULT_FAST_MODEL) {
+        return (DEFAULT_DEEP_MODEL.into(), DEFAULT_FAST_MODEL.into());
+    }
     let is_fast = |slug: &str| {
         let s = slug.to_ascii_lowercase();
         s.contains("mini") || s.contains("nano") || s.contains("luna")
@@ -527,14 +585,14 @@ pub fn pick_default_models(models: &[ChatGptModel]) -> (String, String) {
         .find(|m| is_fast(&m.slug))
         .or_else(|| models.last())
         .map(|m| m.slug.clone())
-        .unwrap_or_else(|| "gpt-5.4-mini".into());
+        .unwrap_or_else(|| DEFAULT_FAST_MODEL.into());
     let deep = models
         .iter()
         .find(|m| !is_fast(&m.slug) && !m.slug.to_ascii_lowercase().ends_with("-codex"))
         .or_else(|| models.iter().find(|m| !is_fast(&m.slug)))
         .or_else(|| models.first())
         .map(|m| m.slug.clone())
-        .unwrap_or_else(|| "gpt-5.4".into());
+        .unwrap_or_else(|| DEFAULT_DEEP_MODEL.into());
     (deep, fast)
 }
 
@@ -735,7 +793,12 @@ async fn models_checked(app: &AppHandle) -> Result<ChatGptModelsResult, String> 
         save_codex_model(app, "")?;
         current_codex.clear();
     }
-    Ok(ChatGptModelsResult { models, default_deep, default_fast, current_deep, current_fast, current_codex })
+    let current_codex_effort = st.chatgpt.active_codex_effort(&st.cfg).unwrap_or_default();
+    let current_deep_effort = st.chatgpt.active_deep_effort(&st.cfg);
+    let current_fast_effort = st.chatgpt.active_fast_effort(&st.cfg);
+    Ok(ChatGptModelsResult {
+        models, default_deep, default_fast, current_deep, current_fast, current_codex, current_codex_effort, current_deep_effort, current_fast_effort,
+    })
 }
 
 fn save_codex_model(app: &AppHandle, model: &str) -> Result<(), String> {
@@ -749,6 +812,50 @@ fn save_codex_model(app: &AppHandle, model: &str) -> Result<(), String> {
     }
     st.chatgpt.set_codex_override(model);
     let _ = app.emit("chatgpt:changed", ());
+    Ok(())
+}
+
+fn save_codex_effort(app: &AppHandle, effort: &str) -> Result<(), String> {
+    let effort = match effort.trim() {
+        e @ ("low" | "medium" | "high" | "xhigh") => e,
+        _ => "",
+    };
+    let st = app.state::<crate::App>();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    {
+        let _one = crate::onboard::CONFIG_UPDATE.lock().unwrap();
+        let mut cfg = crate::config::Config::load(&dir);
+        cfg.chatgpt_codex_effort = effort.to_string();
+        cfg.save(&dir).map_err(|e| e.to_string())?;
+    }
+    st.chatgpt.set_codex_effort_override(effort);
+    let _ = app.emit("chatgpt:changed", ());
+    Ok(())
+}
+
+/// Main chat and background thinking effort; unknown values are ignored.
+fn save_efforts(app: &AppHandle, deep: Option<String>, fast: Option<String>) -> Result<(), String> {
+    let valid = |e: Option<String>, allowed: &[&str]| e.map(|e| e.trim().to_string()).filter(|e| allowed.contains(&e.as_str()));
+    let deep = valid(deep, &["low", "medium", "high", "xhigh"]);
+    let fast = valid(fast, &["none", "low", "medium"]);
+    if deep.is_none() && fast.is_none() {
+        return Ok(());
+    }
+    let st = app.state::<crate::App>();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    {
+        let _one = crate::onboard::CONFIG_UPDATE.lock().unwrap();
+        let mut cfg = crate::config::Config::load(&dir);
+        if let Some(d) = &deep {
+            cfg.main_effort = d.clone();
+            cfg.deep_effort = d.clone();
+        }
+        if let Some(f) = &fast {
+            cfg.effort = f.clone();
+        }
+        cfg.save(&dir).map_err(|e| e.to_string())?;
+    }
+    st.chatgpt.set_effort_overrides(deep, fast);
     Ok(())
 }
 
@@ -777,9 +884,17 @@ pub async fn chatgpt_models(app: AppHandle) -> Result<ChatGptModelsResult, Strin
 }
 
 #[tauri::command]
-pub fn chatgpt_set_models(app: AppHandle, deep_model: Option<String>, fast_model: Option<String>, codex_model: Option<String>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+pub fn chatgpt_set_models(
+    app: AppHandle, deep_model: Option<String>, fast_model: Option<String>, codex_model: Option<String>, codex_effort: Option<String>,
+    deep_effort: Option<String>, fast_effort: Option<String>,
+) -> Result<(), String> {
+    save_efforts(&app, deep_effort, fast_effort)?;
     if let Some(m) = codex_model {
         save_codex_model(&app, &m)?;
+    }
+    if let Some(e) = codex_effort {
+        save_codex_effort(&app, &e)?;
     }
     save_models(&app, deep_model, fast_model)
 }
@@ -903,5 +1018,11 @@ mod tests {
         let models2 = parse_models_response(&fallback);
         assert_eq!(models2.len(), 2);
         assert_eq!(pick_default_models(&models2), ("gpt-6.2-astra".into(), "gpt-6-luna".into()));
+
+        // The plan's catalog has the chosen defaults: they win over the guess.
+        let catalog = parse_models_response(&json!({"data": [
+            {"id": "gpt-6.2-astra"}, {"id": "gpt-6.2-sol"}, {"id": "gpt-6.1-terra"}, {"id": "gpt-6-luna"}
+        ]}));
+        assert_eq!(pick_default_models(&catalog), (DEFAULT_DEEP_MODEL.into(), DEFAULT_FAST_MODEL.into()));
     }
 }

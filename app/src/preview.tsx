@@ -80,8 +80,9 @@ const handlers: Record<string, (args: any) => unknown> = {
   chatgpt_status: () => ({ signedIn: params.get("signedin") !== "0", email: "rikka@example.com", planUsage: true, signingIn: false, usageUrl: "https://chatgpt.com/settings/usage" }),
   chatgpt_sign_in: () => new Promise((r) => setTimeout(() => r({ signedIn: true, email: "rikka@example.com", planUsage: true }), 600)),
   chatgpt_models: () => ({
-    models: [{ slug: "gpt-6.2-sol", displayName: "GPT-6.2 Sol" }, { slug: "gpt-6-luna", displayName: "GPT-6 Luna" }],
-    defaultDeep: "gpt-6.2-sol", defaultFast: "gpt-6-luna", currentDeep: "gpt-6.2-sol", currentFast: "gpt-6-luna", currentCodex: "",
+    models: [{ slug: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }, { slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra" }, { slug: "gpt-6-luna", displayName: "GPT-6-Luna" }],
+    defaultDeep: "gpt-6.2-sol", defaultFast: "gpt-6.1-terra", currentDeep: "gpt-6.2-sol", currentFast: "gpt-6.1-terra", currentCodex: "",
+    currentCodexEffort: "", currentDeepEffort: "high", currentFastEffort: "low",
   }),
   workflow_list_cmd: () => [{
     id: "rent", fieldsConfirmed: false,

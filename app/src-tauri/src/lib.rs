@@ -1703,7 +1703,7 @@ async fn run_task(
                 None => return Err(format!("ChatGPT 登录：{e}")),
             },
         };
-        let result = run(dsh::CodexAuth::ChatGpt { token, model: st.chatgpt.active_codex_model(cfg) }, codex_text.clone()).await;
+        let result = run(dsh::CodexAuth::ChatGpt { token, model: st.chatgpt.active_codex_model(cfg), effort: st.chatgpt.active_codex_effort(cfg) }, codex_text.clone()).await;
         match (result, key_auth()) {
             // The plan's usage ran out: the same thread goes on with the API key.
             (Err(e), Some(auth)) if cfg.agent_fallback_key && dsh::plan_exhausted(&e) => {

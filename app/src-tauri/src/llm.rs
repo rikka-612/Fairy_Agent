@@ -233,6 +233,17 @@ fn final_reply(raw: &str) -> Option<String> {
     (clean.is_empty() == raw.trim().is_empty()).then_some(clean)
 }
 
+/// Thinking effort for background (JSON) jobs on the Responses API: the one chosen
+/// for background work, "low" when unset; "none" is sent as "minimal".
+fn background_effort(cfg: &Config) -> String {
+    let chosen = CHATGPT.get().map(|cg| cg.active_fast_effort(cfg)).unwrap_or_else(|| cfg.effort.clone());
+    match chosen.trim() {
+        "none" | "minimal" => "minimal".into(),
+        e @ ("low" | "medium" | "high") => e.into(),
+        _ => "low".into(),
+    }
+}
+
 /// Strip internal Fairy metadata fields (like `_response_items`) before posting to `/chat/completions`.
 fn strip_internal_fields(mut messages: Vec<Value>) -> Vec<Value> {
     for msg in &mut messages {
@@ -939,12 +950,16 @@ impl Llm {
             "store": false,
             "input": input,
             "text": {"format": {"type": "json_object"}},
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": background_effort(cfg)},
         });
         if web_search {
             // OpenAI's hosted search; the JSON comes from the instructions, as JSON
             // mode and the search tool do not go together.
             body["tools"] = json!([{"type": "web_search"}]);
+            // Hosted search does not run with minimal reasoning.
+            if body["reasoning"]["effort"] == "minimal" {
+                body["reasoning"]["effort"] = json!("low");
+            }
             if let Some(o) = body.as_object_mut() {
                 o.remove("text");
             }
@@ -1097,6 +1112,14 @@ impl Llm {
         // with automatic fallback to the slot's API key on quota/auth/pre-output errors.
         if let Some((cg, cg_model)) = Self::chatgpt_target_for(cfg, slot) {
             let can_fallback = cfg.agent_fallback_key && !route.api_key.trim().is_empty();
+            // On the plan, efforts chosen in the ChatGPT card apply at once: the main
+            // chat's to the deep slot; short chats share the Codex tasks' effort.
+            let plan_effort = match slot {
+                Slot::Agent => cg.active_codex_effort(cfg),
+                Slot::Deep => Some(cg.active_deep_effort(cfg)).filter(|e| !e.trim().is_empty()),
+                Slot::Fast => None,
+            };
+            let effort = plan_effort.as_deref().unwrap_or(effort);
             let attempt = match cg.access_token(&crate::chatgpt::http(cfg)).await {
                 Ok(token) => {
                     self.stream_responses_raw(

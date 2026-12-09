@@ -217,6 +217,8 @@ pub struct WelcomeConfigInput {
     pub chatgpt_fast_model: Option<String>,
     /// Codex tasks and short chats on the plan; empty: Codex's own default.
     pub chatgpt_codex_model: Option<String>,
+    /// Codex tasks' thinking effort on the plan ("" = Codex's default).
+    pub chatgpt_codex_effort: Option<String>,
 }
 
 enum Probe {
@@ -732,6 +734,11 @@ pub async fn save_welcome_config(app: AppHandle, input: WelcomeConfigInput) -> R
         cfg.chatgpt_codex_model = m.to_string();
         app.state::<crate::App>().chatgpt.set_codex_override(m);
     }
+    if let Some(e) = input.chatgpt_codex_effort.as_deref().map(str::trim) {
+        let e = if ["low", "medium", "high", "xhigh"].contains(&e) { e } else { "" };
+        cfg.chatgpt_codex_effort = e.to_string();
+        app.state::<crate::App>().chatgpt.set_codex_effort_override(e);
+    }
 
     let mut register_slot = |slot_cfg: &WelcomeSlotConfig| -> ProviderAccount {
         let key = clean_key(&slot_cfg.api_key);
@@ -871,6 +878,21 @@ pub async fn setup_search_key(app: AppHandle, key: String) -> SearchKeyCheck {
 #[tauri::command]
 pub fn setup_finish(app: AppHandle) {
     crate::log!("onboard: restarting with the new settings");
+    restart(&app);
+}
+
+/// Restart the app. A dev build run by a loop script (`FAIRY_DEV_LOOP` set, as by
+/// misaka's FairyDev task) leaves a `dev-restart` marker and exits instead: a
+/// restarted process would lose `tauri dev`'s front-end server and its console, so
+/// the script starts `tauri dev` again when it sees the marker.
+pub fn restart(app: &AppHandle) {
+    if cfg!(debug_assertions) && std::env::var_os("FAIRY_DEV_LOOP").is_some() {
+        if let Ok(dir) = app.path().app_config_dir() {
+            let _ = std::fs::write(dir.join("dev-restart"), b"");
+        }
+        app.exit(0);
+        return;
+    }
     app.restart();
 }
 
@@ -1163,7 +1185,7 @@ pub fn restart_when_idle(app: &AppHandle) -> bool {
             std::thread::sleep(Duration::from_secs(3));
         }
         crate::log!("onboard: restarting to apply settings");
-        h.restart();
+        restart(&h);
     });
     busy
 }
