@@ -13,7 +13,7 @@ macro_rules! figure_guide {
 色板：c-gray c-blue c-teal c-green c-amber c-coral c-pink c-purple c-red。颜色表示类别，不表示先后：同类同色，起止和普通步骤用 c-gray，一张图 2 到 3 种颜色；容器里套的区域换一个相近但不同的颜色。\
 尺寸：中文字和全角标点（，。「」：）每个 14px 宽，英文和数字约 8px，先数清楚再定框宽；框宽 = 最长一行文字的宽度 + 32；单行框高 40，标题加一行说明的框高 52；框与框之间至少 24px；一行最多 4 个框，放不下就分两行或拆成两张图。\
 连线：<line class=\"arr\" x1 y1 x2 y2 marker-end=\"url(#arrow)\"/>，箭头已经内置，不要自己写 defs 和 marker；要拐弯用 <path class=\"arr\" d=\"M… L… L…\" marker-end=\"url(#arrow)\"/>。连线从框的边上出发，停在目标框边外 4px，不能穿过别的框或文字。指向某处的虚线引线用 class=\"leader\"。\
-讲某个东西怎么运作时，可以画成形象的示意（剖面、粒子、连线粗细表示强弱），形状可用 circle、ellipse、polygon、path，c-* 也能直接写在这些形状上；表示冷热、压力这类物理量时可以直接用十六进制颜色。\
+讲某个东西怎么运作时，可以画成形象的示意（剖面、粒子、连线粗细表示强弱），形状可用 circle、ellipse、polygon、path；带文字的形状也要用 <g class=\"c-*\"> 把形状和文字包在一起（文字才会自动配高对比色），纯装饰形状才把 c-* 直接写在形状上；表示冷热、压力这类物理量时可以直接用十六进制颜色。\
 图里不写大标题，说明尽量放进框里（框内说明不超过 8 个字），详细解释写在正文里；不用渐变、阴影、emoji，不引用外部资源，不写脚本和 style。\
 例：<g class=\"c-purple\"><rect x=\"16\" y=\"16\" width=\"140\" height=\"52\" rx=\"6\"/><text class=\"th\" x=\"86\" y=\"34\" text-anchor=\"middle\" dominant-baseline=\"central\">编码器</text><text class=\"ts\" x=\"86\" y=\"52\" text-anchor=\"middle\" dominant-baseline=\"central\">把句子变成向量</text></g>"
     };

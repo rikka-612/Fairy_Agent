@@ -595,3 +595,23 @@ html:not(.vibrant) .card.glass {
 /* Same size as the capsule it turns into: a CJK size used nowhere else cost ~14 ms of
    font setup on the first quote, and the text jumped at the handover. */
 .reply-flyer-inner { gap: 7px; font-size: 12.5px; }
+
+/* Inline ```svg diagrams: ZZZ is always dark even on a light-mode OS, so force the
+   dark card surface and dark colour ramps instead of waiting for prefers-color-scheme. */
+html:not(.zzz-off) .md figure.chart:has(> .chart-canvas > svg.fig) {
+  background: rgba(255, 255, 255, 0.045);
+}
+html:not(.zzz-off) .md figure.chart .chart-canvas svg.fig {
+  --fig-line: rgba(235, 235, 245, 0.5);
+  --fig-box: rgba(255, 255, 255, 0.05);
+  --fig-box-line: rgba(235, 235, 245, 0.28);
+}
+html:not(.zzz-off) .fig .c-purple { --f: #3C3489; --s: #AFA9EC; --t1: #CECBF6; --t2: #AFA9EC; }
+html:not(.zzz-off) .fig .c-teal   { --f: #085041; --s: #5DCAA5; --t1: #9FE1CB; --t2: #5DCAA5; }
+html:not(.zzz-off) .fig .c-coral  { --f: #712B13; --s: #F0997B; --t1: #F5C4B3; --t2: #F0997B; }
+html:not(.zzz-off) .fig .c-pink   { --f: #72243E; --s: #ED93B1; --t1: #F4C0D1; --t2: #ED93B1; }
+html:not(.zzz-off) .fig .c-gray   { --f: #444441; --s: #B4B2A9; --t1: #D3D1C7; --t2: #B4B2A9; }
+html:not(.zzz-off) .fig .c-blue   { --f: #0C447C; --s: #85B7EB; --t1: #B5D4F4; --t2: #85B7EB; }
+html:not(.zzz-off) .fig .c-green  { --f: #27500A; --s: #97C459; --t1: #C0DD97; --t2: #97C459; }
+html:not(.zzz-off) .fig .c-amber  { --f: #633806; --s: #EF9F27; --t1: #FAC775; --t2: #EF9F27; }
+html:not(.zzz-off) .fig .c-red    { --f: #791F1F; --s: #F09595; --t1: #F7C1C1; --t2: #F09595; }
