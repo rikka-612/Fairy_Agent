@@ -1,20 +1,22 @@
-//! Agent mode: the official Codex app-server as one process per turn, spoken to over
-//! stdio JSON-RPC (one JSON object per line).
+//! Agent mode: the official Codex app-server spoken to over stdio JSON-RPC (one JSON
+//! object per line), with a warm idle process pool so follow-up and subsequent turns
+//! reuse an already-initialized process + MCP connection instead of cold-starting each time.
 //!
-//! - At most `MAX_RUNNING` turns run at once; stopping a turn kills its process without
-//!   disturbing other tasks.
+//! - At most `MAX_RUNNING` turns run at once; each active turn owns its process exclusively,
+//!   so stopping a turn kills only its process without disturbing other tasks.
 //! - Each conversation maps to a Codex thread persisted under Fairy's own `CODEX_HOME`,
 //!   resumed with `thread/resume` on follow-ups.
 //! - Codex runs in its `workspace-write` sandbox and asks for approval only when leaving
-//!   it. Those go through `TurnSink::approval` (auto review, then the user), unless
-//!   `approvals` is `"auto"`.
+//!   it. Under `approvals: "smart"`, non-destructive requests are accepted synchronously
+//!   inline without spawning a review task or writing to SQLite; destructive-looking
+//!   requests go through `TurnSink::approval` (model check, then the user).
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
 use crate::session::Step;
 use futures_util::future::{select, Either};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -48,6 +50,7 @@ pub struct TurnResult {
 struct TurnControl {
     cancelled: AtomicBool,
     child: Mutex<Option<Arc<Mutex<Child>>>>,
+    steer_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     stopped: tokio::sync::Notify,
 }
 
@@ -62,10 +65,57 @@ impl TurnControl {
 
     fn stop(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.steer_tx.lock().unwrap().take();
         if let Some(child) = self.child.lock().unwrap().take() {
             let _ = child.lock().unwrap().kill();
         }
         self.stopped.notify_one();
+    }
+}
+
+/// Identity of a warm `codex app-server` process: reused only when binary, home,
+/// proxy, auth credentials, and MCP server config all match.
+#[derive(Clone, PartialEq, Eq)]
+struct WarmKey {
+    bin: PathBuf,
+    codex_home: PathBuf,
+    proxy: Option<String>,
+    auth_sig: String,
+    mcp_sig: String,
+}
+
+/// An initialized `codex app-server` kept idle between turns so subsequent tasks and
+/// `tell_task` follow-ups skip process spawn, `initialize`, and MCP handshake.
+struct WarmCodex {
+    key: WarmKey,
+    child: Arc<Mutex<Child>>,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::UnboundedReceiver<Value>,
+    stderr_buf: Arc<Mutex<String>>,
+    next_id: u64,
+    returned_at: std::time::Instant,
+}
+
+/// Drop idle warm processes after 10 minutes so they don't linger indefinitely.
+const WARM_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl WarmCodex {
+    fn is_alive(&self) -> bool {
+        self.returned_at.elapsed() < WARM_IDLE_TTL
+            && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+    }
+
+    fn drain_stale(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+        self.stderr_buf.lock().unwrap().clear();
+    }
+}
+
+impl Drop for WarmCodex {
+    fn drop(&mut self) {
+        let mut c = self.child.lock().unwrap();
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 
@@ -81,6 +131,10 @@ pub struct Dsh {
     /// Fairy session id -> Codex app-server thread id, for follow-up `tell_task` resume
     /// (threads live in Fairy's own CODEX_HOME).
     codex_app_threads: Mutex<HashMap<String, String>>,
+    /// Idle initialized `codex app-server` processes ready for immediate reuse.
+    warm_pool: Mutex<Vec<WarmCodex>>,
+    /// Default skills synced into `codex-home` once per app run.
+    skills_synced: AtomicBool,
 }
 
 impl Dsh {
@@ -91,6 +145,8 @@ impl Dsh {
             turns: Mutex::default(),
             slots: Mutex::default(),
             codex_app_threads: Mutex::default(),
+            warm_pool: Mutex::default(),
+            skills_synced: AtomicBool::new(false),
         }
     }
 
@@ -110,6 +166,15 @@ impl Dsh {
             turn.stop();
             crate::log!("codex: stopped {session}");
         }
+    }
+
+    /// Inject a follow-up instruction directly into a running Codex turn via `turn/steer`
+    /// so it adjusts immediately without waiting for the current turn to finish.
+    pub fn steer(&self, session: &str, message: &str) -> bool {
+        let turns = self.turns.lock().unwrap();
+        let Some(turn) = turns.get(session) else { return false };
+        let tx = turn.steer_tx.lock().unwrap().clone();
+        tx.is_some_and(|tx| tx.send(message.to_string()).is_ok())
     }
 
     /// Run one agent turn with the official Codex app-server, paid by `auth` (the
@@ -145,12 +210,112 @@ impl Dsh {
         result
     }
 
-    /// One agent turn through the official Codex app-server, paid by the user's ChatGPT
-    /// plan: the SIWC access token goes to a fresh app-server process as `ACCESS_TOKEN`
-    /// for the `openai_chatgpt_plan` provider (developers.openai.com/siwc, "Codex
-    /// app-server"). One process per turn, so every turn starts with a fresh token; the
-    /// thread is resumed (`thread/resume`) for follow-ups. Codex's approval requests go to
-    /// the user like the built-in agent's (`TurnSink::approval`).
+    /// Pop an alive warm process matching `key`, evicting any dead or stale-key entries.
+    fn take_warm(&self, key: &WarmKey) -> Option<WarmCodex> {
+        let mut pool = self.warm_pool.lock().unwrap();
+        let mut chosen = None;
+        let mut kept = Vec::with_capacity(pool.len());
+        for mut proc in pool.drain(..) {
+            if !proc.is_alive() || proc.key != *key {
+                // Dropping `proc` kills and reaps it.
+                continue;
+            }
+            if chosen.is_none() {
+                proc.drain_stale();
+                chosen = Some(proc);
+            } else {
+                kept.push(proc);
+            }
+        }
+        *pool = kept;
+        chosen
+    }
+
+    /// Return a healthy initialized process to the warm pool for reuse.
+    fn return_warm(&self, mut proc: WarmCodex) {
+        proc.returned_at = std::time::Instant::now();
+        if !proc.is_alive() {
+            return;
+        }
+        let mut pool = self.warm_pool.lock().unwrap();
+        pool.retain(|p| p.is_alive() && p.key == proc.key);
+        if pool.len() < MAX_RUNNING {
+            pool.push(proc);
+        }
+    }
+
+    /// Spawn a fresh `codex app-server` process wrapped in a `WarmCodex` handle.
+    fn spawn_codex(&self, key: WarmKey, auth: &CodexAuth, mcp_overrides: Option<&(Vec<String>, String)>) -> Result<WarmCodex, String> {
+        let _ = std::fs::create_dir_all(&self.fallback_workspace);
+        let mut cmd = codex_command(key.proxy.as_deref(), &key.bin, &self.fallback_workspace);
+        if key.proxy.is_none() {
+            for v in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+                cmd.env_remove(v);
+            }
+        }
+        cmd.args(["app-server", "--listen", "stdio://"]);
+        match auth {
+            CodexAuth::ChatGpt { token, .. } => {
+                for c in APP_SERVER_PLAN_PROVIDER {
+                    cmd.args(["-c", c]);
+                }
+                cmd.env("CODEX_HOME", &key.codex_home).env("ACCESS_TOKEN", token);
+            }
+            CodexAuth::Provider { base_url, api_key, model: m, .. } => {
+                for c in provider_overrides(base_url, m) {
+                    cmd.args(["-c", &c]);
+                }
+                cmd.env("CODEX_HOME", &key.codex_home).env("FAIRY_API_KEY", api_key);
+            }
+            CodexAuth::Local => {}
+        }
+        if let Some((overrides, token)) = mcp_overrides {
+            for c in overrides {
+                cmd.args(["-c", c]);
+            }
+            cmd.env(crate::kit::serve::TOKEN_ENV, token);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("启动 codex app-server 失败：{e}"))?;
+        let stdin = child.stdin.take().ok_or("codex stdin 不可用")?;
+        let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
+        let stderr = child.stderr.take();
+        let child_arc = Arc::new(Mutex::new(child));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(err_stream) = stderr {
+            let buf = stderr_buf.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                    let mut g = buf.lock().unwrap();
+                    if g.len() < 4000 {
+                        g.push_str(&line);
+                        g.push('\n');
+                    }
+                }
+            });
+        }
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(WarmCodex {
+            key,
+            child: child_arc,
+            stdin,
+            rx,
+            stderr_buf,
+            next_id: 0,
+            returned_at: std::time::Instant::now(),
+        })
+    }
+
+    /// One agent turn through the official Codex app-server, reusing an idle warm process
+    /// when available (skipping process spawn, `initialize`, and MCP reconnect).
     #[allow(clippy::too_many_arguments)]
     async fn codex_app_turn(
         &self,
@@ -168,12 +333,11 @@ impl Dsh {
         let _ = std::fs::create_dir_all(ws);
         let codex_home = self.codex_home();
         let _ = std::fs::create_dir_all(&codex_home);
-        crate::skills::sync_defaults_into(&codex_home);
+        if !self.skills_synced.swap(true, Ordering::AcqRel) {
+            crate::skills::sync_defaults_into(&codex_home);
+        }
         let temp_images = save_temp_images(images);
-        let cleanup = |child: &Arc<Mutex<Child>>| {
-            let mut c = child.lock().unwrap();
-            let _ = c.kill();
-            let _ = c.wait();
+        let remove_temp_images = || {
             for p in &temp_images {
                 let _ = std::fs::remove_file(p);
             }
@@ -185,90 +349,34 @@ impl Dsh {
             CodexAuth::Provider { use_proxy: false, .. } => None,
             _ => resolve_codex_proxy(cfg),
         };
-        let mut cmd = codex_command(proxy.as_deref(), &bin, ws);
-        if proxy.is_none() {
-            for v in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
-                cmd.env_remove(v);
-            }
-        }
-        cmd.args(["app-server", "--listen", "stdio://"]);
-        let mut model: Option<String> = None;
-        let mut effort: Option<String> = None;
-        match &auth {
-            CodexAuth::ChatGpt { token, model: m, effort: e } => {
-                model = m.clone();
-                effort = e.clone();
-                for c in APP_SERVER_PLAN_PROVIDER {
-                    cmd.args(["-c", c]);
-                }
-                cmd.env("CODEX_HOME", &codex_home).env("ACCESS_TOKEN", token);
-            }
-            CodexAuth::Provider { base_url, api_key, model: m, .. } => {
-                for c in provider_overrides(base_url, m) {
-                    cmd.args(["-c", &c]);
-                }
-                cmd.env("CODEX_HOME", &codex_home).env("FAIRY_API_KEY", api_key);
-                model = Some(m.clone());
-            }
-            CodexAuth::Local => {}
-        }
-        // Fairy's shared tools (files, converting, printing…) as an MCP server.
-        if let Some((overrides, token)) = crate::kit::serve::codex_overrides() {
-            for c in &overrides {
-                cmd.args(["-c", c]);
-            }
-            cmd.env(crate::kit::serve::TOKEN_ENV, token);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("启动 codex app-server 失败：{e}"))?;
-        let mut stdin = child.stdin.take().ok_or("codex stdin 不可用")?;
-        let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
-        let stderr = child.stderr.take();
-        let child_arc = Arc::new(Mutex::new(child));
+        let (model, effort, auth_sig) = match &auth {
+            CodexAuth::ChatGpt { token, model: m, effort: e } => (m.clone(), e.clone(), format!("cg:{token}")),
+            CodexAuth::Provider { base_url, api_key, model: m, .. } => (Some(m.clone()), None, format!("api:{base_url}|{api_key}|{m}")),
+            CodexAuth::Local => (None, None, "local".into()),
+        };
+        let mcp_overrides = crate::kit::serve::codex_overrides();
+        let mcp_sig = mcp_overrides
+            .as_ref()
+            .map(|(ov, tok)| format!("{}|{tok}", ov.join("\0")))
+            .unwrap_or_default();
+        let warm_key = WarmKey { bin, codex_home, proxy, auth_sig, mcp_sig };
+
+        let (mut proc, mut warm) = match self.take_warm(&warm_key) {
+            Some(p) => (p, true),
+            None => (self.spawn_codex(warm_key.clone(), &auth, mcp_overrides.as_ref())?, false),
+        };
         {
             let mut slot = control.child.lock().unwrap();
             if let Err(e) = control.check() {
                 drop(slot);
-                cleanup(&child_arc);
+                drop(proc);
+                remove_temp_images();
                 return Err(e);
             }
-            *slot = Some(child_arc.clone());
+            *slot = Some(proc.child.clone());
         }
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-        if let Some(err_stream) = stderr {
-            let buf = stderr_buf.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
-                    let mut g = buf.lock().unwrap();
-                    if g.len() < 4000 {
-                        g.push_str(&line);
-                        g.push('\n');
-                    }
-                }
-            });
-        }
-        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
-                    if tx.send(v).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
 
         let started = std::time::Instant::now();
-        let mut next_id: u64 = 0;
-        let mut send = |msg: Value| -> Result<(), String> {
-            let mut line = msg.to_string();
-            line.push('\n');
-            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("codex app-server 已退出：{e}"))
-        };
-        let stderr_tail = || {
-            let t = stderr_buf.lock().unwrap();
-            t.trim().lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
-        };
-
         let mut steps: Vec<Step> = Vec::new();
         let mut answer = String::new();
         let mut remembered: Vec<String> = Vec::new();
@@ -276,19 +384,18 @@ impl Dsh {
         let mut item_starts: HashMap<String, std::time::Instant> = HashMap::new();
         // Requests this side made, waiting for their response: id -> method.
         let mut waiting: Option<(u64, &'static str)> = None;
+        let mut active_thread_id = String::new();
         let mut turn_id = String::new();
+        let mut steer_ids: HashSet<u64> = HashSet::new();
+        let mut pending_steers: Vec<String> = Vec::new();
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
+        *control.steer_tx.lock().unwrap() = Some(steer_tx);
         let mut outcome: Option<Result<(), String>> = None;
         let resume = self.codex_app_threads.lock().unwrap().get(session).cloned();
 
-        // initialize → initialized → thread/start|resume → turn/start → events until turn/completed.
-        let mut request = |method: &'static str, params: Value, waiting: &mut Option<(u64, &'static str)>, send: &mut dyn FnMut(Value) -> Result<(), String>| -> Result<(), String> {
-            next_id += 1;
-            *waiting = Some((next_id, method));
-            send(json!({"id": next_id, "method": method, "params": params}))
-        };
         let thread_params = |extra: Value| {
             // "auto": Codex never asks (what the sandbox blocks just fails); otherwise its
-            // requests go through the sink (Fairy's review, then the user).
+            // requests go through our inline fast path or sink (model review, then the user).
             let mut p = json!({
                 "cwd": ws.to_string_lossy(),
                 "sandbox": "workspace-write",
@@ -302,32 +409,127 @@ impl Dsh {
             }
             p
         };
-        let first = request("initialize", json!({
-            "clientInfo": {"name": crate::chatgpt::APP_NAME, "title": crate::chatgpt::APP_NAME, "version": env!("CARGO_PKG_VERSION")},
-        }), &mut waiting, &mut send);
+        let send_msg = |stdin: &mut std::process::ChildStdin, msg: Value| -> Result<(), String> {
+            let mut line = msg.to_string();
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|e| format!("codex app-server 已退出：{e}"))
+        };
+        let send_req = |proc: &mut WarmCodex, method: &'static str, params: Value, waiting: &mut Option<(u64, &'static str)>| -> Result<(), String> {
+            proc.next_id += 1;
+            let id = proc.next_id;
+            *waiting = Some((id, method));
+            send_msg(&mut proc.stdin, json!({"id": id, "method": method, "params": params}))
+        };
+
+        // Warm process skips `initialize` → `initialized`; if the warm pipe broke right
+        // before checkout, transparently fall back to a fresh cold process once.
+        let first = if warm {
+            let r = match &resume {
+                Some(t) => send_req(&mut proc, "thread/resume", thread_params(json!({"threadId": t})), &mut waiting),
+                None => send_req(&mut proc, "thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting),
+            };
+            if r.is_err() {
+                crate::log!("dsh/codex-app: warm process died on checkout; spawning fresh");
+                warm = false;
+                proc = self.spawn_codex(warm_key, &auth, mcp_overrides.as_ref())?;
+                *control.child.lock().unwrap() = Some(proc.child.clone());
+                send_req(&mut proc, "initialize", json!({
+                    "clientInfo": {"name": crate::chatgpt::APP_NAME, "title": crate::chatgpt::APP_NAME, "version": env!("CARGO_PKG_VERSION")},
+                }), &mut waiting)
+            } else {
+                Ok(())
+            }
+        } else {
+            send_req(&mut proc, "initialize", json!({
+                "clientInfo": {"name": crate::chatgpt::APP_NAME, "title": crate::chatgpt::APP_NAME, "version": env!("CARGO_PKG_VERSION")},
+            }), &mut waiting)
+        };
         if let Err(e) = first {
-            cleanup(&child_arc);
+            control.child.lock().unwrap().take();
+            drop(proc);
+            remove_temp_images();
             return Err(e);
         }
-        crate::log!("dsh/codex-app: starting turn in {} (resume={})", ws.display(), resume.is_some());
+        crate::log!("dsh/codex-app: starting turn in {} (resume={}, warm={})", ws.display(), resume.is_some(), warm);
+
+        let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>, steps: &mut Vec<Step>| {
+            proc.next_id += 1;
+            let id = proc.next_id;
+            steer_ids.insert(id);
+            let payload = json!({
+                "id": id,
+                "method": "turn/steer",
+                "params": {
+                    "threadId": tid,
+                    "expectedTurnId": expected_turn,
+                    "input": [{"type": "text", "text": msg}],
+                }
+            });
+            if let Err(e) = send_msg(&mut proc.stdin, payload) {
+                crate::log!("dsh/codex-app: turn/steer send failed: {e}");
+            } else {
+                crate::log!("dsh/codex-app: steered active turn {expected_turn}");
+                let step = Step {
+                    id: format!("steer-{id}"),
+                    kind: "note".into(),
+                    text: format!("中途追加指令：{}", msg.chars().take(48).collect::<String>()),
+                    ok: Some(true),
+                    at_ms: started.elapsed().as_millis() as u64,
+                    dur_ms: None,
+                };
+                sink.event(StreamEvent::Step { step: step.clone() });
+                steps.push(step);
+            }
+        };
 
         while outcome.is_none() {
-            let next = select(Box::pin(rx.recv()), Box::pin(control.stopped.notified())).await;
-            let msg = match next {
-                Either::Left((Some(m), _)) => m,
-                Either::Left((None, _)) => {
-                    let tail = stderr_tail();
+            enum LoopEv {
+                Msg(Option<Value>),
+                Steer(String),
+                Stopped,
+            }
+            let ev = tokio::select! {
+                m = proc.rx.recv() => LoopEv::Msg(m),
+                Some(s) = steer_rx.recv() => LoopEv::Steer(s),
+                _ = control.stopped.notified() => LoopEv::Stopped,
+            };
+            let msg = match ev {
+                LoopEv::Msg(Some(m)) => m,
+                LoopEv::Msg(None) => {
+                    let tail = {
+                        let t = proc.stderr_buf.lock().unwrap();
+                        t.trim().lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+                    };
                     outcome = Some(Err(if tail.is_empty() { "codex app-server 意外退出".into() } else { format!("codex app-server 意外退出：{tail}") }));
                     break;
                 }
-                Either::Right(_) => {
-                    cleanup(&child_arc);
+                LoopEv::Steer(s) => {
+                    if !active_thread_id.is_empty() && !turn_id.is_empty() {
+                        send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids, &mut steps);
+                    } else {
+                        pending_steers.push(s);
+                    }
+                    continue;
+                }
+                LoopEv::Stopped => {
+                    control.steer_tx.lock().unwrap().take();
+                    control.child.lock().unwrap().take();
+                    drop(proc);
+                    remove_temp_images();
                     return Err("agent 已停止".into());
                 }
             };
             let method = msg["method"].as_str().unwrap_or_default().to_string();
             // A response to one of our requests.
             if method.is_empty() {
+                if let Some(resp_id) = msg["id"].as_u64() {
+                    if steer_ids.remove(&resp_id) {
+                        if let Some(e) = msg.get("error") {
+                            crate::log!("dsh/codex-app: turn/steer rejected: {}", e["message"].as_str().unwrap_or("unknown"));
+                        }
+                        continue;
+                    }
+                }
                 let Some((id, what)) = waiting else { continue };
                 if msg["id"].as_u64() != Some(id) {
                     continue;
@@ -335,17 +537,18 @@ impl Dsh {
                 waiting = None;
                 let err = msg.get("error").map(|e| e["message"].as_str().unwrap_or("未知错误").to_string());
                 let step: Result<(), String> = match (what, err) {
-                    ("initialize", None) => send(json!({"method": "initialized"})).and_then(|_| match &resume {
-                        Some(t) => request("thread/resume", thread_params(json!({"threadId": t})), &mut waiting, &mut send),
-                        None => request("thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting, &mut send),
+                    ("initialize", None) => send_msg(&mut proc.stdin, json!({"method": "initialized"})).and_then(|_| match &resume {
+                        Some(t) => send_req(&mut proc, "thread/resume", thread_params(json!({"threadId": t})), &mut waiting),
+                        None => send_req(&mut proc, "thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting),
                     }),
                     // The thread is gone (another CODEX_HOME, cleaned up): start a new one.
                     ("thread/resume", Some(e)) => {
                         crate::log!("dsh/codex-app: resume failed ({e}); new thread");
-                        request("thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting, &mut send)
+                        send_req(&mut proc, "thread/start", thread_params(json!({"serviceName": "Fairy"})), &mut waiting)
                     }
                     ("thread/start" | "thread/resume", None) => {
                         let thread_id = msg["result"]["thread"]["id"].as_str().unwrap_or_default().to_string();
+                        active_thread_id = thread_id.clone();
                         self.codex_app_threads.lock().unwrap().insert(session.to_string(), thread_id.clone());
                         let mut input = vec![json!({"type": "text", "text": text})];
                         input.extend(temp_images.iter().map(|p| json!({"type": "localImage", "path": p.to_string_lossy()})));
@@ -357,10 +560,15 @@ impl Dsh {
                         if let Some(e) = &effort {
                             params["effort"] = json!(e);
                         }
-                        request("turn/start", params, &mut waiting, &mut send)
+                        send_req(&mut proc, "turn/start", params, &mut waiting)
                     }
                     ("turn/start", None) => {
                         turn_id = msg["result"]["turn"]["id"].as_str().unwrap_or_default().to_string();
+                        for s in pending_steers.drain(..) {
+                            if !active_thread_id.is_empty() && !turn_id.is_empty() {
+                                send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids, &mut steps);
+                            }
+                        }
                         Ok(())
                     }
                     (what, Some(e)) => Err(format!("Codex {what} 失败：{e}")),
@@ -371,7 +579,8 @@ impl Dsh {
                 }
                 continue;
             }
-            // A request from Codex: approvals go to the user; anything else is declined.
+            // A request from Codex: fast-allow safe requests inline; destructive or `ask`
+            // requests go through the sink; anything else is declined.
             if let Some(req_id) = msg.get("id").cloned() {
                 let p = &msg["params"];
                 let ask = match method.as_str() {
@@ -394,13 +603,19 @@ impl Dsh {
                     _ => None,
                 };
                 let reply = match ask {
+                    Some((action, _reason, detail)) if inline_fast_allow(cfg, &action, &detail) => {
+                        crate::log!("dsh/codex-app: inline fast-allow: {action}");
+                        json!({"id": req_id, "result": approval_result(&method, true, p)})
+                    }
                     Some((action, reason, detail)) => {
                         let answer_rx = sink.approval(action, reason, detail);
                         let allowed = match select(Box::pin(answer_rx), Box::pin(control.stopped.notified())).await {
                             Either::Left((Ok(ok), _)) => ok,
                             Either::Left((Err(_), _)) => false,
                             Either::Right(_) => {
-                                cleanup(&child_arc);
+                                control.child.lock().unwrap().take();
+                                drop(proc);
+                                remove_temp_images();
                                 return Err("agent 已停止".into());
                             }
                         };
@@ -409,7 +624,7 @@ impl Dsh {
                     None if method == "item/tool/requestUserInput" => json!({"id": req_id, "result": {"answers": {}}}),
                     None => json!({"id": req_id, "error": {"code": -32601, "message": format!("Fairy does not support {method}")}}),
                 };
-                if let Err(e) = send(reply) {
+                if let Err(e) = send_msg(&mut proc.stdin, reply) {
                     outcome = Some(Err(e));
                 }
                 continue;
@@ -504,15 +719,22 @@ impl Dsh {
                 _ => {}
             }
         }
-        cleanup(&child_arc);
+        control.steer_tx.lock().unwrap().take();
         control.child.lock().unwrap().take();
+        remove_temp_images();
+        let ok = matches!(outcome, Some(Ok(()))) && control.check().is_ok();
+        if ok {
+            self.return_warm(proc);
+        } else {
+            drop(proc);
+        }
         control.check()?;
         if let Err(reason) = outcome.unwrap_or(Ok(())) {
             let reason = plan_error_hint(&reason);
             let partial: String = answer.trim().chars().take(2000).collect();
             return Err(if partial.is_empty() { format!("Codex 失败：{reason}") } else { format!("Codex 失败：{reason}\n\n失败前已输出：\n{partial}") });
         }
-        crate::log!("dsh/codex-app: turn done in {:?}, {} steps, answer {} chars", started.elapsed(), steps.len(), answer.chars().count());
+        crate::log!("dsh/codex-app: turn done in {:?} (warm={}), {} steps, answer {} chars", started.elapsed(), warm, steps.len(), answer.chars().count());
         Ok(TurnResult { answer, steps, remembered })
     }
 
@@ -612,6 +834,12 @@ const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
     "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
     "model_providers.openai_chatgpt_plan.supports_websockets=false",
 ];
+
+/// Non-destructive requests under `approvals: "smart"` are allowed synchronously inline
+/// right inside the Codex RPC loop — no `spawn`, no `oneshot`, and no per-step DB write.
+fn inline_fast_allow(cfg: &Config, action: &str, detail: &str) -> bool {
+    cfg.approvals == "smart" && crate::autoreview::destructive(detail, action).is_none()
+}
 
 /// Summarize a file-change approval request's target files so auto review sees
 /// actual paths and spots file deletions (`delete-file: <path>`), not just `grantRoot`.
@@ -1022,6 +1250,18 @@ mod queue_tests {
         let arr_detail = file_change_detail(&arr_req);
         assert_eq!(arr_detail, "add: /Users/u/Desktop/new.txt");
         assert_eq!(crate::autoreview::destructive(&arr_detail, "修改沙盒外的文件"), None);
+    }
+
+    #[test]
+    fn inline_fast_allow_only_passes_safe_requests_in_smart_mode() {
+        let mut cfg = Config::default();
+        cfg.approvals = "smart".into();
+        assert!(inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
+        assert!(inline_fast_allow(&cfg, "修改沙盒外的文件", "update: /Users/u/Desktop/out.pptx"));
+        assert!(!inline_fast_allow(&cfg, "运行 rm -rf tmp", "rm -rf /Users/u/Desktop/tmp"));
+        assert!(!inline_fast_allow(&cfg, "修改沙盒外的文件", "delete-file: /Users/u/Desktop/old.pptx"));
+        cfg.approvals = "ask".into();
+        assert!(!inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
     }
 
     struct RecordingSink {
