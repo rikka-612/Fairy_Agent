@@ -383,8 +383,8 @@ impl Dsh {
                         Some((format!("运行 {short}"), p["reason"].as_str().unwrap_or("Codex 想在沙盒外运行这条命令").to_string(), command))
                     }
                     "item/fileChange/requestApproval" | "applyPatchApproval" => {
-                        let root = p["grantRoot"].as_str().unwrap_or_default();
-                        Some(("修改沙盒外的文件".to_string(), p["reason"].as_str().unwrap_or("Codex 想修改工作目录以外的文件").to_string(), root.to_string()))
+                        let detail = file_change_detail(p);
+                        Some(("修改沙盒外的文件".to_string(), p["reason"].as_str().unwrap_or("Codex 想修改工作目录以外的文件").to_string(), detail))
                     }
                     "item/permissions/requestApproval" => Some((
                         "给 Codex 额外的权限".to_string(),
@@ -612,6 +612,48 @@ const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
     "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
     "model_providers.openai_chatgpt_plan.supports_websockets=false",
 ];
+
+/// Summarize a file-change approval request's target files so auto review sees
+/// actual paths and spots file deletions (`delete-file: <path>`), not just `grantRoot`.
+fn file_change_detail(p: &Value) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let push_entry = |lines: &mut Vec<String>, path: &str, kind: &str| {
+        if path.is_empty() {
+            return;
+        }
+        if kind.eq_ignore_ascii_case("delete") {
+            lines.push(format!("delete-file: {path}"));
+        } else if !kind.is_empty() {
+            lines.push(format!("{kind}: {path}"));
+        } else {
+            lines.push(path.to_string());
+        }
+    };
+    for key in ["fileChanges", "changes"] {
+        if let Some(obj) = p[key].as_object() {
+            for (path, info) in obj {
+                let kind = info["type"].as_str()
+                    .or_else(|| info["kind"].as_str())
+                    .or_else(|| info["kind"]["type"].as_str())
+                    .unwrap_or_default();
+                push_entry(&mut lines, path, kind);
+            }
+        } else if let Some(arr) = p[key].as_array() {
+            for info in arr {
+                let path = info["path"].as_str().unwrap_or_default();
+                let kind = info["kind"].as_str()
+                    .or_else(|| info["kind"]["type"].as_str())
+                    .or_else(|| info["type"].as_str())
+                    .unwrap_or_default();
+                push_entry(&mut lines, path, kind);
+            }
+        }
+    }
+    if let Some(root) = p["grantRoot"].as_str().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("grantRoot: {root}"));
+    }
+    lines.join("\n")
+}
 
 /// What to answer an approval request with, in the shape its method expects.
 fn approval_result(method: &str, allowed: bool, params: &Value) -> Value {
@@ -955,6 +997,31 @@ mod queue_tests {
         assert!(plan_error_hint("stream failed: subscription_sharing_usage_limit_exceeded").contains("chatgpt.com/settings/usage"));
         assert_eq!(plan_error_hint("something else"), "something else");
         assert_eq!(APP_SERVER_PLAN_PROVIDER[0], "model_provider=\"openai_chatgpt_plan\"");
+    }
+
+    #[test]
+    fn file_change_detail_extracts_paths_and_marks_deletions() {
+        let map_req = json!({
+            "grantRoot": "/Users/u/Desktop",
+            "fileChanges": {
+                "/Users/u/Desktop/out.pptx": {"type": "update"},
+                "/Users/u/Desktop/old.pptx": {"type": "delete"}
+            }
+        });
+        let detail = file_change_detail(&map_req);
+        assert!(detail.contains("update: /Users/u/Desktop/out.pptx"));
+        assert!(detail.contains("delete-file: /Users/u/Desktop/old.pptx"));
+        assert!(detail.contains("grantRoot: /Users/u/Desktop"));
+        assert_eq!(crate::autoreview::destructive(&detail, "修改沙盒外的文件"), Some("删除文件"));
+
+        let arr_req = json!({
+            "changes": [
+                {"path": "/Users/u/Desktop/new.txt", "kind": "add"}
+            ]
+        });
+        let arr_detail = file_change_detail(&arr_req);
+        assert_eq!(arr_detail, "add: /Users/u/Desktop/new.txt");
+        assert_eq!(crate::autoreview::destructive(&arr_detail, "修改沙盒外的文件"), None);
     }
 
     struct RecordingSink {

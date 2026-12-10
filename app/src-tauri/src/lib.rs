@@ -1525,7 +1525,7 @@ impl dsh::TurnSink for TaskSink {
                 Some("你已授权这件事后面都允许".to_string())
             } else if st.cfg.approvals == "smart" {
                 match autoreview::review(&st.llm, &st.cfg, &task.question, &task.workspace, &action, &reason, &detail).await {
-                    autoreview::Verdict::Allow(why) => Some(format!("Fairy 审查后放行（{why}）")),
+                    autoreview::Verdict::Allow(why) => Some(format!("自动审批放行（{why}）")),
                     autoreview::Verdict::Ask(why) => {
                         log!("task {task_id}: auto review asks the user: {why}");
                         None
