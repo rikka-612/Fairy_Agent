@@ -17,18 +17,21 @@
 ## 能做什么
 
 - **结合屏幕回答问题**：会读当前窗口、选中文字和路径。只有问题需要看画面，或者你自己贴了图，才会截图。
-- **后台任务**：整理文件、跑命令、翻代码仓库之类的事放到后台做，不影响你继续聊天。超出工作区的操作会先问你；常规操作由它自己审一遍后直接放行。
-- **操作电脑（Computer Use）**：可以在别的软件里点击和输入。每次都要你先点同意，按 `Esc` 随时停止。
+- **回复内画示意图与图表**：问原理、流程、架构或对比时，直接在对话里绘制内置设计系统的矢量示意图（`svg`）和数据图（`plot`），自动适配深浅色主题。
+- **后台任务（Codex）**：整理文件、跑命令、读网页查资料、翻代码仓库之类的事放到后台做，不影响你继续聊天。内置本地规则快路径，不涉及删除等高危操作直接自动放行，只有删除、格式化、强推等危险操作才复核或问你。机器睡眠或重启打断的任务会自动续做。
+- **独立后台浏览器与扩展**：需要在网页上点击、填表、下载时，在 Fairy 自己隔离的 Chrome/Edge 后台浏览器（CDP）里静默完成，不碰你日常浏览器；下载的文件自动存到「下载/Fairy」并做文件头校验，遇到登录或验证码时再弹出让你亲自完成。配合浏览器扩展（`browser-extension/`）也能读你当前标签页或在你的浏览器里跑工作流。
+- **桌面操控（Computer Use）**：可以在其他桌面软件里甚至整个桌面上观察、点击和输入，并支持本地命令行（Windows PowerShell / macOS zsh）。每次启动都必须由你亲自点同意，按 `Esc` 随时停止。
+- **手边工具箱（Fairy Kit）与自制工具**：内置找文件、可撤销批量整理、压缩、格式转换（含 Office/PDF）、打印、二维码、截图/录屏/标注、OCR、剪贴板历史、文件夹监控、学术论文查询等工具，并通过本机 MCP 服务共享给后台 Codex 任务；Fairy 还能给自己编写并安装 `x_*` 脚本工具（安装前自动安全审查）。
+- **微信、QQ、邮件与日程**：支持绑定个人微信（可手机对话派活、把电脑文件发回微信）和自己的官方 QQ 机器人；接入 IMAP 邮箱（QQ、163、Gmail、iCloud 等）后会自动挑出要紧邮件，并把会议邀请按正确时区加进日程。
 - **语音输入**：在输入框里按住空格说话，松开结束。用 `whisper-small` 在本机转写，音频不离开你的电脑。
 - **记忆**：聊过的内容和它了解到的你的情况存在本地 SQLite，用全文加向量检索。它会定期整理，删掉过时的内容。
-- **邮件和日程**：接入 IMAP 邮箱（QQ、163、Gmail、iCloud 等）后，会挑出要紧的邮件，把会议邀请按正确的时区放进日程。
 - **关注你感兴趣的事**：提过某个乐队的巡演、某个游戏的兑换码，它会每隔 12 到 72 小时查一次，有新消息再带着来源链接告诉你。
 - **不打扰**：你全屏或专注的时候，不急的提醒会等你空下来再说。
 - **改设置靠说**：没有设置页面。快捷键、模型、审批方式都直接跟 Fairy 说就行，装 skill 也一样。
 
 ## 下载
 
-Windows：到 [Releases](https://github.com/rikka-612/Fairy_Agent/releases/latest) 下载 `Fairy_x.y.z_x64-setup.exe`，双击安装。只装在当前用户下，不需要管理员权限。安装包约 500 MB，因为语音模型已经打包在里面，装好后不用再下载别的东西。
+Windows：到 [Releases](https://github.com/rikka-612/Fairy_Agent/releases/latest) 下载 `Fairy_x.y.z_x64-setup.exe`（安装程序）或独立的 `Fairy.exe`。安装程序只装在当前用户下，不需要管理员权限。
 
 安装包没有代码签名，第一次运行时 Windows 可能会提示「Windows 已保护你的电脑」，点**更多信息**，再点**仍要运行**就行。
 
@@ -36,9 +39,9 @@ Mac 暂时没有安装包，需要按下面的步骤自己编译。
 
 ## 开始使用
 
-第一次打开只需要填一个 API Key。下面这些厂商都能自动识别，并配好默认模型：DeepSeek、OpenAI、Gemini、OpenRouter、通义千问、Kimi、硅基流动、智谱 GLM、Groq、xAI、Mistral、Together、Fireworks、Cerebras、MiniMax、阶跃星辰、零一万物、火山方舟。
+第一次打开可以直接**登录 ChatGPT 账号**（Plus/Pro 套餐可直接驱动主对话和后台 Codex 任务），也可以填一个 **API Key**。下面这些厂商都能自动识别，并配好默认模型：DeepSeek、OpenAI、Gemini、OpenRouter、通义千问、Kimi、硅基流动、智谱 GLM、Groq、xAI、Mistral、Together、Fireworks、Cerebras、MiniMax、阶跃星辰、零一万物、火山方舟。两者可以同时配，套餐额度用完会自动回退到 API Key。
 
-关注功能的联网搜索走 DeepSeek。如果你填的是别家的 Key，它会问你要不要再补一个 DeepSeek Key；跳过也没关系，其他功能照常可用。
+关注功能的联网搜索支持 DeepSeek 或 ChatGPT 登录后的托管搜索。
 
 Intel/AMD 的电脑上，语音输入要求 CPU 支持 AVX2（近十年的 CPU 基本都支持）。
 
@@ -50,38 +53,47 @@ Intel/AMD 的电脑上，语音输入要求 CPU 支持 AVX2（近十年的 CPU �
 git clone https://github.com/rikka-612/Fairy_Agent.git
 cd Fairy_Agent/app
 pnpm install
-sh scripts/fetch-voice-model.sh   # 下载语音模型，约 485 MB；Windows 用同名 .ps1
+sh scripts/fetch-voice-model.sh   # 可选：打包语音模型，约 485 MB；Windows 用同名 .ps1
 pnpm tauri dev                    # 开发模式运行
 pnpm run release                  # 打包安装程序
 ```
 
-打 Windows 安装包前，还要运行 `scripts/fetch-runtime.ps1`，下载后台任务用的运行时。
+打 Windows 安装包前，还要运行 `scripts/fetch-runtime.ps1`，下载后台任务用的 Codex 运行时。
 
 ## 代码结构
 
 ```text
-app/src/              React 前端：输入框、对话、小眼睛、语音输入
-app/src-tauri/src/
-  fairy.rs            主对话和工具权限
-  dsh.rs              后台任务
-  computer/           Computer Use（macOS AX / Windows UIA）
-  onboard.rs          首次启动、厂商识别、设置
-  scout.rs            兴趣关注
-  mail/               IMAP 同步、会议邀请、规则
-  memory.rs           记忆和检索
-  companion.rs        全屏和专注状态识别
-  voice.rs            本地语音转写
+app/src/              React 前端：输入框、对话、小眼睛、示意图渲染、语音输入
+browser-extension/    Chrome/Edge 扩展：读当前标签页、执行浏览器工作流
+app/src-tauri/
+  manual/             内置自查手册（Fairy 按需读取）
+  src/
+    fairy.rs          主对话、人格设定（soul.md）与工具权限
+    dsh.rs            Codex app-server 后台任务
+    autoreview.rs     后台审批本地快路径 + 高危模型复核
+    chatgpt.rs        ChatGPT 套餐登录（SIWC）与 Responses API 路由
+    computer/         桌面 Computer Use（macOS AX / Windows UIA）与独立 CDP 浏览器
+    kit/              内置本地工具箱、本机 MCP 服务与自制 x_* 工具
+    figure.rs         对话内示意图设计系统提示词
+    qq.rs / wechat.rs QQ 机器人与个人微信渠道
+    mail/             IMAP 同步、会议邀请、规则
+    workflows.rs      浏览器录制工作流与检查点
+    onboard.rs        首次启动、厂商识别、设置
+    scout.rs          兴趣关注
+    memory.rs         记忆和检索
+    companion.rs      全屏和专注状态识别
+    voice.rs          本地语音转写
 ```
 
 ## 隐私和安全
 
-聊天记录、记忆和邮件缓存都存在本地，邮箱密码放在系统钥匙串里。邮件和网页内容一律当作不可信输入：兴趣关注不带任何工具，也不能在正文里插入链接；要根据外部内容做事，必须由你点确认。
+聊天记录、记忆和邮件缓存都存在本地，邮箱密码和凭据放在系统钥匙串里。邮件和网页内容一律当作不可信输入：兴趣关注不带任何工具，也不能在正文里插入链接；要根据外部内容做事，必须由你点确认。桌面 Computer Use 每次启动都必须经过你明确点击同意。
 
 ## 致谢
 
 - 名字和形象来自《绝区零》里的 AI 助手 Fairy。本项目是个人非官方作品，与米哈游无关。
 - 眼睛的图形和动画移植自 [Fairy-DSH](https://github.com/Chengzhibense/Fairy-DSH) 的 `dsh-fairy-visual`。
-- 后台任务基于 DeepSeek Harness（`dsh`）运行时。
+- 后台任务基于官方 OpenAI Codex `app-server`。
 - 本地模型：语音用 [`openai/whisper-small`](https://huggingface.co/openai/whisper-small)，记忆用 [`BAAI/bge-small-zh-v1.5`](https://huggingface.co/BAAI/bge-small-zh-v1.5)，都是 MIT 许可，都通过 [candle](https://github.com/huggingface/candle) 在 CPU 上运行。
 
 ## 许可证
