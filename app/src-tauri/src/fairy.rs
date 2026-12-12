@@ -3107,6 +3107,48 @@ mod tests {
         v.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap().to_string()).collect()
     }
 
+    /// Synthetic conversation, real configured model. Never publish or execute a proposed action.
+    #[tokio::test]
+    #[ignore = "requires configured ChatGPT or API key"]
+    async fn live_share_and_followup() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SCOUT_LIVE_CONFIG_DIR").unwrap());
+        let cfg = crate::config::Config::load(&dir);
+        let cg = std::sync::Arc::new(crate::chatgpt::ChatGpt::load(&dir));
+        let effort = cg.active_deep_effort(&cfg);
+        llm::init_chatgpt(cg);
+        let client = Llm::new(&cfg);
+        let channel = Channel::new(|_| Ok(()));
+        let notice = ScoutNotice {
+            id:"scout-demo".into(), watch_id:"demo".into(), urgent:false,
+            topic:"星布谷地".into(), context:"喜欢布置小屋，等冬季活动".into(),
+            summary:"星布谷地沐雪季开始，可堆雪人，扫雪制作冬季家具。".into(), sources:vec![],
+        };
+        let mut data = Data::default();
+        let add = |role: &str, text: &str, taint: Option<&str>| -> MainMsg {
+            serde_json::from_value(json!({"id":role,"role":role,"text":text,"taint":taint,
+                "atMs":tasks::now_ms()-3_600_000})).unwrap()
+        };
+        data.messages.push(add("user", "星布谷地冬季活动开了记得告诉我，我想布置新家", None));
+        let persona = format!("{RULES}\n{DEFAULT_SOUL}\n现在是 {}", schedule::fmt(schedule::now()));
+        let input = sharing_messages(persona.clone(), sharing_history(&data,""), &notice,"");
+        let result = client.stream(&cfg,cfg.deep_model(),&effort,input,None,&channel).await;
+        let body = scout_draft(result).expect("expected a new, explicitly requested update");
+        println!("draft: {body}");
+        assert!(body.contains("雪") || body.contains("家具"));
+        data.messages.push(add("fairy",&body,Some(SCOUT_NOTICE)));
+        data.messages.push(add("user","我已经买了季卡了",None));
+        data.messages.push(add("fairy","你最期待哪个奖励？",Some(SCOUT_REPLY)));
+        data.messages.push(add("user","季卡奖励应该都能拿吧？帮我查一下官网。",None));
+        let mut input = vec![json!({"role":"system","content":persona})];
+        input.extend(model_history(&data,"",None));
+        let outcome = client.stream(&cfg,cfg.deep_model(),&effort,input,Some(tools(false,false,true)),&channel).await;
+        let Outcome::Tools {calls,..} = outcome else {panic!("expected lookup")};
+        let lookup = calls.iter().find(|c| c.name=="web_search").expect("expected direct web_search");
+        println!("public query: {}",lookup.args);
+        assert!(lookup.args.contains("星布谷地") || lookup.args.to_lowercase().contains("petit planet"));
+        assert!(!calls.iter().any(|c| matches!(c.name.as_str(),"start_task"|"start_computer_use")));
+    }
+
     #[test]
     fn sharing_uses_conversation_and_defers_during_chat() {
         let m: MainMsg = serde_json::from_value(json!({"id":"m","role":"user","text":"季卡我买了","atMs":10})).unwrap();
