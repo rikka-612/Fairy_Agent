@@ -353,14 +353,14 @@ export default function Dock() {
                   拒绝
                 </button>
                 <button
-                  data-tip="全部允许"
+                  data-tip="允许本次及后续常规操作，高风险操作仍需单独确认"
                   data-tip-side="below"
                   onClick={(e) => {
                     e.stopPropagation();
                     invoke("answer_approval", { taskId: top.taskId, allow: true, rest: true });
                   }}
                 >
-                  都允许
+                  常规免问
                 </button>
                 <button
                   className="primary"

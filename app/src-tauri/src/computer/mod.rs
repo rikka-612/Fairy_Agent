@@ -1,9 +1,8 @@
 //! Cross-platform, consent-gated Computer Use engine (macOS + Windows).
 //!
 //! Architecture:
-//! - Mandatory consent gate: `request()` creates a `Task` in `TaskState::NeedsApproval`
-//!   and attaches an in-chat `ComputerConsent` card to Fairy's reply. No OS API is touched
-//!   until the user clicks "允许 Computer Use".
+//! - The caller checks the concrete task. A task requiring confirmation stays
+//!   in NeedsApproval until the user accepts its app-specific card.
 //! - Resolution / DPI / multi-monitor independent coordinates:
 //!   Every `observe` captures the target window's OS screen rect `(x, y, w, h)` and maps
 //!   both Accessibility/UIA element frames and visual screenshot actions into a single
@@ -297,17 +296,14 @@ impl ComputerUse {
     }
 }
 
-/// Outcome of requesting a Computer Use task: CDP browser tasks start immediately
-/// (auto-approved in an isolated background browser), while desktop app tasks require
-/// explicit user confirmation and display the full-screen "Fairy is using" overlay.
+/// Both desktop and isolated browser tasks use the same decision.
 pub enum RequestResult {
     AutoStarted(Task),
     NeedsConsent(Task, ComputerConsent),
 }
 
-/// Create a Computer Use task. Browser tasks routed through CDP auto-approve and run
-/// silently in the background; all other desktop tasks wait for explicit user consent.
-pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str) -> RequestResult {
+/// The caller has already verified scope. Never infer authority from the app name.
+pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool) -> RequestResult {
     let st = app.state::<App>();
     let mut conv = Conversation::new(target_app);
     conv.by_fairy = true;
@@ -334,15 +330,11 @@ pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reaso
         })
         .unwrap_or(t);
 
-    if use_cdp {
-        log!("computer: auto-approved CDP browser task {} for '{}'", t.id, target_app);
+    if !confirm {
+        let stop = st.computer.register_stop(&t.id);
         task_changed(app, &t);
-        tauri::async_runtime::spawn(run_cdp_task(
-            app.clone(),
-            t.id.clone(),
-            conv.id.clone(),
-            target_app.to_string(),
-            goal.to_string(),
+        tauri::async_runtime::spawn(run_authorized(
+            app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop,
         ));
         return RequestResult::AutoStarted(t);
     }
@@ -381,9 +373,9 @@ async fn run_cdp_task(
     conv_id: String,
     target_app: String,
     goal: String,
+    stop_flag: Arc<AtomicBool>,
 ) {
     let st = app.state::<App>();
-    let stop_flag = st.computer.register_stop(&task_id);
     let _guard = st.computer.run_lock.lock().await;
     if stop_flag.load(Ordering::SeqCst) {
         st.computer.unregister_stop(&task_id);
@@ -459,6 +451,17 @@ async fn run_after_consent(
         return;
     }
 
+    run_authorized(app, task_id, conv_id, target_app, goal, stop_flag).await;
+}
+
+async fn run_authorized(
+    app: AppHandle, task_id: String, conv_id: String, target_app: String,
+    goal: String, stop_flag: Arc<AtomicBool>,
+) {
+    if cdp::is_cdp_browser(&target_app) {
+        return run_cdp_task(app, task_id, conv_id, target_app, goal, stop_flag).await;
+    }
+    let st = app.state::<App>();
     let _guard = st.computer.run_lock.lock().await;
     if stop_flag.load(Ordering::SeqCst) {
         st.computer.unregister_stop(&task_id);

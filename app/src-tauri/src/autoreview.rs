@@ -64,6 +64,7 @@ const DESTRUCTIVE: &[(&str, &str)] = &[
     ("reset --hard", "丢弃未提交的改动"),
     ("git push --force", "强制推送覆盖远端历史"),
     ("git push -f", "强制推送覆盖远端历史"),
+    ("delete from", "删除数据库记录"),
     ("drop table", "删除数据表"),
     ("drop database", "删除数据库"),
     ("truncate table", "清空数据表"),
@@ -81,6 +82,15 @@ pub fn destructive(detail: &str, action: &str) -> Option<&'static str> {
             !needle.starts_with(|c: char| c.is_alphanumeric()) || !hay[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_')
         })
     };
+    if let Some((_, tail)) = hay.split_once("git push ") {
+        if tail.split_whitespace().any(|v| {
+            let flag = v.trim_matches(['\'', '"', '}', ',', ']']);
+            flag == "-f" || flag.starts_with("--force") || flag == "--mirror"
+                || flag.starts_with('+') || flag == "--delete"
+        }) {
+            return Some("强制推送覆盖远端历史");
+        }
+    }
     DESTRUCTIVE.iter().find(|(needle, _)| at_word(needle)).map(|(_, what)| *what)
 }
 

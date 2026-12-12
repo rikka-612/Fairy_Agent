@@ -469,7 +469,7 @@ function ApprovalBox({ task }: { task: Task }) {
       <div className="approval-reason">{task.approval.reason}</div>
       <div className="approval-buttons">
         <button onClick={() => answer(false)}>拒绝</button>
-        <button onClick={() => answer(true, true)} title="全部允许">这件事都允许</button>
+        <button onClick={() => answer(true, true)} title="允许本次及后续常规操作，高风险操作仍需单独确认">后续常规操作免确认</button>
         <button className="primary" onClick={() => answer(true)}>允许</button>
       </div>
     </div>
@@ -858,7 +858,7 @@ const MainChat = memo(function MainChat({
               {!m.computerConsent && m.approvalTask && view?.pending.includes(m.approvalTask) && (
                 <div className="main-approve">
                   <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
-                  <button onClick={() => answer(m.approvalTask!, true, true)} title="全部允许">后面都可以</button>
+                  <button onClick={() => answer(m.approvalTask!, true, true)} title="允许本次及后续常规操作，高风险操作仍需单独确认">后续常规操作免确认</button>
                   <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
                 </div>
               )}
@@ -927,7 +927,7 @@ function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void
       {n.kind === "approval" ? (
         <>
           <button className="notice-btn" onClick={() => answer(false)}>拒绝</button>
-          <button className="notice-btn" onClick={() => answer(true, true)} title="全部允许">都允许</button>
+          <button className="notice-btn" onClick={() => answer(true, true)} title="允许本次及后续常规操作，高风险操作仍需单独确认">常规免问</button>
           <button className="notice-btn primary" onClick={() => answer(true)}>允许</button>
         </>
       ) : n.kind !== "running" ? (

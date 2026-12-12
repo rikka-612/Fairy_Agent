@@ -7,6 +7,7 @@ mod checklists;
 mod chatgpt;
 mod scout;
 mod web;
+mod policy;
 mod computer;
 mod config;
 mod docpages;
@@ -1521,8 +1522,11 @@ impl dsh::TurnSink for TaskSink {
                 let _ = tx.send(false);
                 return;
             }
-            // The user already said "allow the rest of this".
-            let granted = if st.tasks.allowed_rest(&task.conv_id) {
+            // Blanket permission never overrides a destructive command.
+            let risk = autoreview::destructive(&detail, &action);
+            let granted = if risk.is_some() {
+                None
+            } else if st.tasks.allowed_rest(&task.conv_id) {
                 Some("你已授权这件事后面都允许".to_string())
             } else if st.cfg.approvals == "smart" {
                 match autoreview::review(&st.llm, &st.cfg, &task.question, &task.workspace, &action, &reason, &detail).await {
@@ -1552,6 +1556,7 @@ impl dsh::TurnSink for TaskSink {
                 }
                 return;
             }
+            let reason = risk.map_or(reason.clone(), |kind| format!("{kind}，需要单独确认。{reason}"));
             let (t, user) = st.tasks.ask(&task_id, tasks::Approval { action: action.clone(), reason });
             if let Some(t) = t {
                 task_changed(&app, &t);
