@@ -906,13 +906,15 @@ pub fn codex_available() -> bool {
 
 /// The turn failed because the ChatGPT plan's usage ran out.
 pub fn plan_exhausted(error: &str) -> bool {
-    error.contains("subscription_sharing_usage_limit_exceeded") || error.contains("套餐额度用完")
+    error.contains("subscription_sharing_usage_limit_exceeded")
+        || error.to_ascii_lowercase().contains("reached their subscription sharing usage limit")
+        || error.contains("套餐额度用完")
 }
 
 /// Plan-usage errors in words the user can act on (developers.openai.com/siwc, "Errors
 /// and recovery").
 fn plan_error_hint(reason: &str) -> String {
-    let hint = if reason.contains("subscription_sharing_usage_limit_exceeded") {
+    let hint = if plan_exhausted(reason) {
         "ChatGPT 套餐额度用完了，可以在 https://chatgpt.com/settings/usage 查看或调整"
     } else if reason.contains("subscription_sharing_user_not_eligible") {
         "这个 ChatGPT 账号不能用套餐额度跑第三方应用（需要 Plus 或 Pro）"
@@ -1225,6 +1227,18 @@ mod queue_tests {
         assert!(plan_error_hint("stream failed: subscription_sharing_usage_limit_exceeded").contains("chatgpt.com/settings/usage"));
         assert_eq!(plan_error_hint("something else"), "something else");
         assert_eq!(APP_SERVER_PLAN_PROVIDER[0], "model_provider=\"openai_chatgpt_plan\"");
+    }
+
+    #[test]
+    fn subscription_limit_from_codex_stream_triggers_fallback() {
+        let raw = "stream disconnected before completion: The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.";
+        assert!(plan_exhausted(raw));
+        let hint = plan_error_hint(raw);
+        assert!(hint.contains("chatgpt.com/settings/usage"));
+        assert!(plan_exhausted(&format!("Codex 失败：{hint}")));
+        assert!(plan_exhausted("subscription_sharing_usage_limit_exceeded"));
+        assert!(!plan_exhausted("subscription_sharing_usage_unavailable"));
+        assert!(!plan_exhausted("stream disconnected before completion: rate limit exceeded"));
     }
 
     #[test]
