@@ -206,6 +206,7 @@ struct DismissedEvent {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct State {
+    pending: Vec<PendingShare>,
     items: Vec<WatchItem>,
     seen: Vec<SeenEvent>,
     dismissed: Vec<DismissedEvent>,
@@ -217,6 +218,14 @@ struct State {
     told_day: String,
     told_count: u32,
     prefs: ScoutPrefs,
+}
+
+// Retry facts, never a prewritten message: the conversation can change in between.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingShare {
+    fingerprint: String,
+    notice: fairy::ScoutNotice,
+    expires: u64,
 }
 
 pub struct Scout {
@@ -328,6 +337,8 @@ impl Scout {
         let idx = s.items.iter().position(|w| !w.muted && (w.id == q || norm(&w.topic) == ql || norm(&w.topic).contains(&ql)))?;
         let topic = s.items[idx].topic.clone();
         s.items[idx].muted = true;
+        let id = s.items[idx].id.clone();
+        s.pending.retain(|p| p.notice.watch_id != id);
         self.save(&s);
         Some(topic)
     }
@@ -417,6 +428,7 @@ impl Scout {
             w.paused = p;
         }
         let out = w.clone();
+        s.pending.retain(|p| p.notice.watch_id != out.id);
         self.save(&s);
         Ok(out)
     }
@@ -446,7 +458,7 @@ impl Scout {
     }
 
     /// Whether scouting should stay quiet now (local time).
-    fn quiet_now(&self) -> bool {
+    pub(crate) fn quiet_now(&self) -> bool {
         use chrono::Timelike;
         self.prefs().quiet_at(chrono::Local::now().hour())
     }
@@ -478,7 +490,7 @@ impl Scout {
     pub(crate) fn may_tell(&self) -> bool {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let s = self.state.lock().unwrap();
-        s.told_day != today || s.told_count < s.prefs.clamped().per_day
+        s.prefs.clamped().per_day > 0 && (s.told_day != today || s.told_count < s.prefs.clamped().per_day)
     }
 
     fn due_items(&self, now: u64) -> Vec<WatchItem> {
@@ -489,7 +501,8 @@ impl Scout {
         let mut due: Vec<WatchItem> = s
             .items
             .iter()
-            .filter(|w| !w.muted && !w.paused && now.saturating_sub(w.last_checked) >= w.effective_cadence_hours() * 3600)
+            .filter(|w| !w.muted && !w.paused && (now.saturating_sub(w.last_checked) >= w.effective_cadence_hours() * 3600
+                || s.pending.iter().any(|p| p.notice.watch_id == w.id && p.expires > now)))
             .cloned()
             .collect();
         due.sort_by_key(|w| w.last_checked);
@@ -500,10 +513,26 @@ impl Scout {
     fn mark_run(&self, now: u64) {
         let mut s = self.state.lock().unwrap();
         s.last_run = now;
+        s.pending.retain(|p| p.expires > now);
         let cutoff = now.saturating_sub(SEEN_KEEP_DAYS * 86400);
         s.seen.retain(|e| e.reported_at >= cutoff);
         s.dismissed.retain(|e| e.until > now);
         self.save(&s);
+    }
+
+    fn defer_share(&self, fingerprint: String, notice: fairy::ScoutNotice, now: u64) {
+        // Urgent facts must be freshly searched next run, not cached past a deadline.
+        if notice.urgent { return; }
+        let mut s = self.state.lock().unwrap();
+        if !s.items.iter().any(|w| w.id == notice.watch_id && !w.paused && !w.muted) { return; }
+        s.pending.retain(|p| p.notice.watch_id != notice.watch_id);
+        s.pending.push(PendingShare { fingerprint, notice, expires: now + 6 * 3600 });
+        self.save(&s);
+    }
+
+    fn pending_share(&self, id: &str, now: u64) -> Option<PendingShare> {
+        let s = self.state.lock().unwrap();
+        s.pending.iter().find(|p| p.notice.watch_id == id && p.expires > now).cloned()
     }
 
     fn mark_checked(&self, id: &str, now: u64) {
@@ -525,6 +554,7 @@ impl Scout {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        s.pending.retain(|p| p.fingerprint != fingerprint);
         if let Some(watch) = s.items.iter_mut().find(|w| w.id == watch_id) {
             watch.last_checked = now;
         }
@@ -989,6 +1019,19 @@ fn pick(item: &WatchItem, findings: Vec<(Finding, String, Vec<ScoutSource>)>) ->
 /// run tells the next one.
 async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u64) -> Option<bool> {
     let st = app.state::<App>();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if let Some(pending) = st.scout.pending_share(&item.id, now) {
+        if !st.scout.already_handled(&pending.fingerprint, now) {
+            if item.is_research() && !st.scout.research_left(&today) { return Some(false); }
+            let summary = pending.notice.summary.clone();
+            let outcome = fairy::scout_turn(app, pending.notice).await;
+            if outcome == ScoutOutcome::Published && item.is_research() {
+                st.scout.count_research(&today);
+            }
+            st.scout.finish(&item.id, pending.fingerprint, summary, session::now_secs(), outcome);
+            return Some(outcome == ScoutOutcome::Published);
+        }
+    }
     let since = item.since(now);
     let history = st.scout.history_lines(&item.id);
     let queries = plan_queries(&st, item, since, &history).await;
@@ -1025,7 +1068,6 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
     let found = findings.len();
     let chosen = pick(item, findings);
     log!("scout: {:?}: {found} findings, {} to tell", item.topic, chosen.len());
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let mut stay_due = false;
     let mut told = false;
     let count = chosen.len();
@@ -1038,24 +1080,25 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
         let summary: String = finding.summary.trim().chars().take(600).collect();
         let why = finding.why.trim();
         let context = if why.is_empty() { item.context.clone() } else { format!("{}（这次想到告诉他：{why}）", item.context) };
-        let outcome = fairy::scout_turn(app, fairy::ScoutNotice {
+        let notice = fairy::ScoutNotice {
+            urgent: finding.urgent(item),
             id: format!("scout-{digest:x}"),
             watch_id: item.id.clone(),
             topic: item.topic.clone(),
             context,
             summary: summary.clone(),
             sources,
-        }).await;
+        };
+        let outcome = fairy::scout_turn(app, notice.clone()).await;
+        if matches!(outcome, ScoutOutcome::Deferred | ScoutOutcome::Failed) {
+            st.scout.defer_share(fingerprint, notice, now);
+            stay_due = true;
+            break;
+        }
         if outcome == ScoutOutcome::Published && item.is_research() {
             st.scout.count_research(&today);
         }
         st.scout.finish(&item.id, fingerprint, summary, session::now_secs(), outcome);
-        if outcome == ScoutOutcome::Deferred {
-            // Out of today's budget (or the user is mid-conversation): check again on
-            // the next run rather than waiting a whole cadence.
-            stay_due = true;
-            break;
-        }
         if outcome == ScoutOutcome::Published {
             told = true;
             // One notice at a time: what is left comes on the next run.
@@ -1468,6 +1511,25 @@ mod tests {
         assert!(scout.research_left("2026-12-09"));
         // Re-adding without a kind keeps it research.
         assert!(scout.add_with_options("镍酸盐超导", "", "", "", 24, "reflect", "").unwrap().is_research());
+    }
+
+    #[test]
+    fn deferred_share_survives_reload_and_expires_without_spending_quota() {
+        let db = crate::db::temp("pending-share");
+        let load = || Scout::load(crate::db::DocStore::new(db.clone(), "scout"), &config::Config::default());
+        let scout = load();
+        let watch = scout.add("星布谷地", "", "", 1, "user").unwrap();
+        let notice = fairy::ScoutNotice {id:"a".into(), watch_id:watch.id.clone(), topic:watch.topic.clone(),
+            summary:"堆雪人".into(), context:String::new(), sources:vec![], urgent:false};
+        scout.defer_share("snow".into(), notice.clone(), 10);
+        let scout = load();
+        assert!(scout.pending_share(&watch.id, 11).is_some());
+        assert!(scout.pending_share(&watch.id, 10 + 6*3600).is_none());
+        assert!(scout.may_tell());
+        scout.finish(&watch.id, "snow".into(), notice.summary.clone(), 12, ScoutOutcome::Silent);
+        assert!(scout.pending_share(&watch.id, 13).is_none());
+        scout.defer_share("deadline".into(), fairy::ScoutNotice { urgent:true, ..notice }, 14);
+        assert!(scout.pending_share(&watch.id, 15).is_none());
     }
 
     #[test]
