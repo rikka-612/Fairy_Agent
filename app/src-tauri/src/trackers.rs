@@ -405,14 +405,22 @@ fn page_text(body: &str, html: bool, target: &Value) -> Result<String, String> {
 
 async fn fetch_page(trackers: &Trackers, target: &Value) -> Result<String, String> {
     let web = trackers.web.as_ref().map_err(|_| "无法初始化网页请求。")?;
-    let mut response = web.get(web_url(target)?).send().await.map_err(|error| {
+    let response = web.get(web_url(target)?).send().await.map_err(|error| {
         if error.is_timeout() { "网页请求超时。" } else { "无法读取网页。" }
     })?;
+    read_page(response, target, false).await
+}
+
+pub(crate) async fn read_page(mut response: reqwest::Response, target: &Value, text_only: bool) -> Result<String, String> {
     if !response.status().is_success() {
         return Err(format!("网页返回 HTTP {}。", response.status().as_u16()));
     }
     let content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    if text_only && !content_type.starts_with("text/") && !content_type.contains("application/xhtml+xml")
+        && !content_type.contains("application/json") && !content_type.contains("application/xml") {
+        return Err("该链接不是可读取的文本网页。".into());
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "网页读取中断。")? {
         if body.len() + chunk.len() > MAX_PAGE_BYTES {
