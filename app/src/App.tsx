@@ -63,7 +63,6 @@ function ModelControls({ short }: { short: boolean }) {
     version.current++;
     setSaving(true);
     setError("");
-    setMenu(false);
     try {
       setOptions(await invoke<ModelState>("set_model", {
         short, model, effort,
