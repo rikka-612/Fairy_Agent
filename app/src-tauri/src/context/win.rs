@@ -352,46 +352,58 @@ fn resolve_open_file_win(window_title: &str) -> Option<std::path::PathBuf> {
 
 unsafe fn rot_doc_for_title(window_title: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CoTaskMemFree, CreateBindCtx, GetRunningObjectTable, IMoniker};
-    let rot = GetRunningObjectTable(0).ok()?;
-    let bind_ctx = CreateBindCtx(0).ok()?;
-    let enum_m = rot.EnumRunning().ok()?;
-    let mut best: Option<(std::path::PathBuf, usize)> = None;
-    let mut batch: [Option<IMoniker>; 16] = Default::default();
-    let mut fetched = 0u32;
-    loop {
-        let hr = enum_m.Next(&mut batch, Some(&mut fetched));
-        if fetched == 0 {
-            break;
-        }
-        for slot in &mut batch[..fetched as usize] {
-            if let Some(moniker) = slot.take() {
-                if let Ok(pw) = moniker.GetDisplayName(&bind_ctx, None) {
-                    if !pw.is_null() {
-                        let s = pw.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(pw.0.cast()));
-                        let p = std::path::PathBuf::from(&s);
-                        if p.is_absolute() && p.is_file() {
-                            let score = super::title_match_score(&p, window_title);
-                            if score > 0 && best.as_ref().is_none_or(|(_, b)| score > *b) {
-                                best = Some((p, score));
+    unsafe {
+        let rot = GetRunningObjectTable(0).ok()?;
+        let bind_ctx = CreateBindCtx(0).ok()?;
+        let enum_m = rot.EnumRunning().ok()?;
+        let mut best: Option<(std::path::PathBuf, usize)> = None;
+        let mut batch: [Option<IMoniker>; 16] = Default::default();
+        let mut fetched = 0u32;
+        loop {
+            let hr = enum_m.Next(&mut batch, Some(&mut fetched));
+            if fetched == 0 {
+                break;
+            }
+            for slot in &mut batch[..fetched as usize] {
+                if let Some(moniker) = slot.take() {
+                    if let Ok(pw) = moniker.GetDisplayName(&bind_ctx, None) {
+                        if !pw.is_null() {
+                            let s = pw.to_string().unwrap_or_default();
+                            CoTaskMemFree(Some(pw.0.cast()));
+                            let p = std::path::PathBuf::from(&s);
+                            if p.is_absolute() && p.is_file() {
+                                let score = super::title_match_score(&p, window_title);
+                                if score > 0 && best.as_ref().is_none_or(|(_, b)| score > *b) {
+                                    best = Some((p, score));
+                                }
                             }
                         }
                     }
                 }
             }
+            if hr.is_err() || fetched < 16 {
+                break;
+            }
         }
-        if hr.is_err() || fetched < 16 {
-            break;
-        }
+        best.map(|(p, _)| p)
     }
-    best.map(|(p, _)| p)
 }
 
 unsafe fn recent_lnk_for_title(window_title: &str) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
+    use windows::core::{HRESULT, PCWSTR};
     use windows::Win32::System::Com::{IPersistFile, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    // Call IShellLinkW::GetPath (vtable slot 3 after IUnknown's 3 methods) directly so we
+    // don't need the extra Win32_Storage_FileSystem Cargo feature for WIN32_FIND_DATAW.
+    type GetPathFn = unsafe extern "system" fn(
+        this: *mut std::ffi::c_void,
+        psz_file: *mut u16,
+        cch: i32,
+        pfd: *mut std::ffi::c_void,
+        flags: u32,
+    ) -> HRESULT;
 
     let appdata = std::env::var_os("APPDATA")?;
     let recent_dir = std::path::PathBuf::from(appdata)
@@ -415,19 +427,25 @@ unsafe fn recent_lnk_for_title(window_title: &str) -> Option<std::path::PathBuf>
         matched.push((p, score, mtime));
     }
     matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-    let persist: IPersistFile = link.cast().ok()?;
-    for (lnk_path, _, _) in matched.into_iter().take(5) {
-        let wide: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
-        if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
-            continue;
-        }
-        let mut target_buf = [0u16; 1024];
-        if link.GetPath(&mut target_buf, std::ptr::null_mut(), 0).is_ok() {
-            let end = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
-            let target = std::path::PathBuf::from(String::from_utf16_lossy(&target_buf[..end]));
-            if target.is_file() {
-                return Some(target);
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let raw = link.as_raw();
+        let vtable = *(raw as *const *const *const std::ffi::c_void);
+        let get_path: GetPathFn = std::mem::transmute(*vtable.add(3));
+        for (lnk_path, _, _) in matched.into_iter().take(5) {
+            let wide: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+                continue;
+            }
+            let mut target_buf = [0u16; 1024];
+            let hr = get_path(raw, target_buf.as_mut_ptr(), target_buf.len() as i32, std::ptr::null_mut(), 0);
+            if hr.is_ok() {
+                let end = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
+                let target = std::path::PathBuf::from(String::from_utf16_lossy(&target_buf[..end]));
+                if target.is_file() {
+                    return Some(target);
+                }
             }
         }
     }

@@ -1,0 +1,17 @@
+---
+trigger: always_on
+---
+
+# Syncing & Building RikkaAgent on `misaka` (Windows)
+
+`app/src-tauri/Cargo.toml` sets `[profile.dev.package."*"] opt-level = 3`. Any action that invalidates Cargo's dependency fingerprint on `misaka` (`D:\RikkaAgent`) triggers a 15+ minute full `-O3` rebuild of all ~400 crates (`candle`, `windows`, `rusqlite`, `tauri`, etc.). Always preserve Cargo's incremental cache:
+
+1. **Never rewind `git` back and forth on `misaka`**:
+   - Before running `git reset` or `git pull`, verify that `origin/main` on `misaka` is actually up to date (GitHub access on `misaka` may need `-c http.proxy=http://127.0.0.1:7897`).
+   - Prefer **forward-only** updates: `git fetch` (with proxy or via a git bundle transferred over SFTP) followed by `git merge --ff-only` / single forward `git reset --hard <target>`. Never reset backward to an older commit and then forward again, because touching `Cargo.toml` / `Cargo.lock` / `build.rs` invalidates the dependency cache.
+2. **Match `misaka`'s interactive build environment**:
+   - Always keep `CARGO_HOME=D:\Rust\cargo` and `RUSTUP_HOME=D:\Rust\rustup` (with `D:\Rust\cargo\bin` on `PATH`), matching Console Session 1.
+   - Use `cargo build --manifest-path D:\RikkaAgent\app\src-tauri\Cargo.toml` directly for incremental rebuilds of `target\debug\Fairy.exe`. Avoid running `cargo check` in the same `target` dir right before/after `cargo build` (separate check metadata can force long dependency re-checks).
+3. **Frontend updates & restarting `Fairy.exe`**:
+   - When `app/src/` or `app/src/assets/` changes, run `pnpm exec vite build` in `D:\RikkaAgent\app` first so `dist/` is updated before `cargo build` embeds it into `Fairy.exe`.
+   - Stop the old `Fairy.exe` before linking the new one, then launch `D:\RikkaAgent\app\src-tauri\target\debug\Fairy.exe` in **Console Session 1** (via an interactive scheduled task `/IT`, never directly in SSH Session 0).
