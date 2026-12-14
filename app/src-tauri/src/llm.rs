@@ -968,12 +968,7 @@ impl Llm {
         is_bg_fast: bool,
         web_search: bool,
     ) -> Option<Value> {
-        let (instructions, mut input) = messages_to_responses_input(messages);
-        // JSON mode on the Responses API wants the word in the input messages; the
-        // instructions do not count (our prompts say it there, so every call failed).
-        if !Value::Array(input.clone()).to_string().to_lowercase().contains("json") {
-            input.push(json!({"role": "user", "content": [{"type": "input_text", "text": "Reply with a single JSON object."}]}));
-        }
+        let (instructions, input) = json_responses_input(messages);
         let mut body = json!({
             "model": model,
             "stream": true,
@@ -1685,9 +1680,35 @@ pub fn usage_summary(db: &crate::db::Db) -> UsageSummary {
     summary
 }
 
+// JSON mode requires an explicit instruction in message text. Searching serialized
+// input also matches arbitrary base64 image bytes, tool arguments and metadata.
+fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
+    let (instructions, mut input) = messages_to_responses_input(messages);
+    input.push(json!({"role": "user", "content": [{"type": "input_text", "text": "Reply with a single JSON object."}]}));
+    (instructions, input)
+}
+
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn json_mode_requires_visible_instruction_even_when_image_contains_json() {
+        let image = "data:image/jpeg;base64,/9j/JsOn";
+        let msgs = [
+            json!({"role":"system","content":"Output JSON"}),
+            json!({"role":"user","content":[
+                {"type":"text","text":"概括当前活动"},
+                {"type":"image_url","image_url":{"url":image}}
+            ]}),
+        ];
+        let (instructions, input) = json_responses_input(&msgs);
+        assert_eq!(instructions, "Output JSON");
+        assert_eq!(input[0]["content"][1]["image_url"], image);
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+        assert!(input[1]["content"][0]["text"].as_str().unwrap().contains("JSON"));
+        assert_eq!(messages_to_responses_input(&msgs).1.len(), 1);
+    }
 
     #[test]
     fn leaked_markup_and_thinking_are_taken_out() {
