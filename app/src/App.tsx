@@ -25,10 +25,16 @@ type ModelState = {
   efforts: string[];
 };
 
+function effortLabel(value: string) {
+  if (!value) return "Auto";
+  if (value.toLowerCase() === "xhigh") return "XHigh";
+  return value[0].toUpperCase() + value.slice(1).toLowerCase();
+}
+
 function ModelControls({ short }: { short: boolean }) {
   const root = useRef<HTMLDivElement>(null);
   const [options, setOptions] = useState<ModelState>();
-  const [menu, setMenu] = useState<"model" | "effort" | null>(null);
+  const [menu, setMenu] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const version = useRef(0);
@@ -46,22 +52,21 @@ function ModelControls({ short }: { short: boolean }) {
   useEffect(() => {
     if (!menu) return;
     const outside = (e: PointerEvent) => {
-      if (!root.current?.contains(e.target as Node)) setMenu(null);
+      if (!root.current?.contains(e.target as Node)) setMenu(false);
     };
     document.addEventListener("pointerdown", outside, true);
     return () => document.removeEventListener("pointerdown", outside, true);
   }, [menu]);
 
-  const select = async (value: string) => {
+  const select = async (model: string, effort: string | null) => {
     if (!options || saving) return;
     version.current++;
     setSaving(true);
     setError("");
-    setMenu(null);
+    setMenu(false);
     try {
       setOptions(await invoke<ModelState>("set_model", {
-        short, model: menu === "model" ? value : options.model,
-        effort: menu === "effort" ? value : null,
+        short, model, effort,
       }));
     } catch (e) {
       setError(String(e));
@@ -70,25 +75,43 @@ function ModelControls({ short }: { short: boolean }) {
     }
   };
 
-  const items = menu === "model"
-    ? options?.models.map(m => [m.slug, m.displayName])
-    : options?.efforts.map(e => [e, e || "自动"]);
+  if (!options) return error ? <span role="alert">{error}</span> : null;
+  const modelName = options.models.find(m => m.slug === options.model)?.displayName || options.model || "Model";
   return (
     <div className="model-controls" ref={root} onMouseDown={e => e.preventDefault()}>
-      {options && (["model", "effort"] as const).map(key => (
-        <button key={key} type="button" disabled={saving} aria-expanded={menu === key}
-          title={key === "model" ? "模型" : "思考强度"}
-          onClick={() => setMenu(menu === key ? null : key)}>
-          {key === "model" ? options.model || "模型" : "思考 · " + (options.effort || "自动")} ▾
-        </button>
-      ))}
-      {menu && options && <div className="model-menu">
-        {items?.map(([value, label]) => (
-          <button key={value} type="button" aria-pressed={options[menu] === value}
-            title={value} onClick={() => void select(value)}>{label}</button>
-        ))}
-      </div>}
       {error && <span role="alert">{error}</span>}
+      <button className="model-trigger" type="button" disabled={saving} aria-expanded={menu}
+        onClick={() => setMenu(open => !open)}>
+        <span>{modelName}</span>
+        <span>{effortLabel(options.effort)}</span>
+      </button>
+      {menu && <div className="model-menu">
+        <div className="model-list">
+          {options.models.map(m => (
+            <button key={m.slug} type="button" aria-pressed={m.slug === options.model}
+              onClick={() => void select(m.slug, null)}>
+              <span>{m.displayName}</span>
+              {m.slug === options.model && (
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16">
+                  <path d="M3 8l3 3 7-7" fill="none" stroke="currentColor" strokeWidth="2"
+                    strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              )}
+            </button>
+          ))}
+        </div>
+        {options.efforts.length > 0 && (
+          <div className="model-effort">
+            思考强度
+            <div role="group" aria-label="思考强度">
+              {options.efforts.map(value => (
+                <button key={value} type="button" aria-pressed={value === options.effort}
+                  onClick={() => void select(options.model, value)}>{effortLabel(value)}</button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>}
     </div>
   );
 }
@@ -2201,7 +2224,6 @@ export default function App() {
           ))}
         </div>
       )}
-      {mode === "card" && windowVisible && <ModelControls key={String(isMain)} short={!isMain} />}
       <div className="composer-row">
         <div className="input-wrap">
           {ghost && <ComposerGhost input={input} suggestion={ghost} />}
@@ -2616,6 +2638,7 @@ export default function App() {
               </div>
             )}
             {composer}
+            {mode === "card" && windowVisible && <ModelControls key={String(isMain)} short={!isMain} />}
           </footer>
           </>
           )}

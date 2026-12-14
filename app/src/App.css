@@ -1169,7 +1169,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .card-foot {
   position: relative;
   flex: none;
-  padding: 8px 14px 12px;
+  padding: 8px 14px 8px;
 }
 
 /* ---------- status dot (Fairy, minimized) ---------- */
@@ -3374,36 +3374,65 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .model-controls {
   position: relative;
   display: flex;
+  justify-content: flex-end;
   align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  margin: 4px 0 0 auto;
   gap: 6px;
-  color: var(--fg-2);
+  color: var(--fg);
   font-size: 12px;
 }
-.model-controls button {
-  padding: 3px 8px;
-  max-width: 55%;
+.model-controls button { border-radius: 7px; }
+.model-trigger, .model-list button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  min-width: 0;
+}
+.model-trigger span:first-child, .model-list span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  border-radius: 7px;
-  background: var(--panel-2);
-  color: inherit;
-  font: inherit;
 }
-.model-controls button:is(:hover, [aria-expanded="true"], [aria-pressed="true"]) {
-  color: var(--amber);
-  background: var(--ink);
-}
+.model-trigger span:last-child { color: var(--fg-2); }
+.model-controls button:hover, .model-trigger[aria-expanded="true"] { background: var(--fill); }
 .model-menu {
   position: absolute;
   z-index: 10;
-  bottom: calc(100% + 6px);
-  width: min(300px, 100%);
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: max-content;
+  min-width: 220px;
+  max-width: 280px;
   padding: 5px;
-  max-height: 180px;
-  overflow-y: auto;
   background: var(--panel);
-  box-shadow: var(--shadow);
+  border: 1px solid var(--hairline);
   border-radius: 12px;
+  box-shadow: var(--shadow);
 }
-.model-menu button { display: block; text-align: left; width: 100%; max-width: none; padding: 7px; }
+.model-list { max-height: min(35vh, 240px); overflow-y: auto; }
+.model-list button { justify-content: space-between; width: 100%; padding: 7px 8px; }
+.model-list svg { flex: none; }
+.model-effort {
+  margin-top: 4px;
+  border-top: 1px solid var(--hairline);
+  padding: 8px 3px 3px;
+  color: var(--fg-2);
+  font-size: 11px;
+}
+.model-effort [role="group"] {
+  display: flex;
+  overflow-x: auto;
+  margin-top: 5px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--fill);
+}
+.model-effort button { flex: 1 0 auto; padding: 5px; white-space: nowrap; }
+.model-effort button[aria-pressed="true"] {
+  background: var(--amber);
+  color: var(--ink);
+  font-weight: 600;
+}
