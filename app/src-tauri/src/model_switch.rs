@@ -79,7 +79,7 @@ fn efforts(key: &CatalogKey, models: &[ChatGptModel], model: &str, slot: &str) -
         CatalogKey::Api(route) => onboard::supported_efforts(&route.provider, model),
     };
     if choices.is_empty() {
-        choices = ["low", "medium", "high"].map(str::to_string).into();
+        choices = ["low", "medium", "high", "xhigh", "max"].map(str::to_string).into();
     }
     if slot == "agent" && matches!(key, CatalogKey::Plan(_)) {
         choices.insert(0, String::new());

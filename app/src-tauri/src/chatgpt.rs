@@ -537,7 +537,7 @@ pub fn parse_models_response(body: &Value) -> Vec<ChatGptModel> {
                 .to_string();
             let efforts = m["supported_reasoning_efforts"].as_array().into_iter().flatten()
                 .filter_map(|item| item.as_str().or_else(|| item["effort"].as_str()))
-                .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh"))
+                .filter(|effort| matches!(*effort, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"))
                 .map(str::to_string)
                 .collect();
             out.push(ChatGptModel { slug: slug.to_string(), display_name, efforts });

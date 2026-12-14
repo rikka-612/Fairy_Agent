@@ -31,6 +31,82 @@ function effortLabel(value: string) {
   return value[0].toUpperCase() + value.slice(1).toLowerCase();
 }
 
+function EffortSlider({ options: { efforts, effort }, saving, onSelect }: {
+  options: ModelState;
+  saving: boolean;
+  onSelect: (value: string) => Promise<void>;
+}) {
+  const [drag, setDrag] = useState<number | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const last = efforts.length - 1;
+  const active = Math.max(0, efforts.indexOf(pending ?? effort));
+  const position = Math.min(last, drag ?? active);
+  const index = Math.round(position);
+  const label = effortLabel(efforts[index]);
+  const offset = (step: number) => last ? `${step / last * 100}%` : "50%";
+
+  const commit = async (step: number) => {
+    const value = efforts[step];
+    if (saving || value === effort) return;
+    setPending(value);
+    try {
+      await onSelect(value);
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const pointerStep = (event: React.PointerEvent<HTMLDivElement>) => {
+    const { left, width } = event.currentTarget.getBoundingClientRect();
+    // The end stops sit one track radius inside each edge.
+    return Math.max(0, Math.min(last, (event.clientX - left - 13) * last / (width - 26)));
+  };
+
+  return (
+    <div className="model-effort">
+      {label}
+      <div className="effort-slider" role="slider" tabIndex={0} aria-label="Thinking effort"
+        aria-valuemin={0} aria-valuemax={last} aria-valuenow={index} aria-valuetext={label}
+        aria-disabled={saving} data-dragging={drag !== null}
+        onKeyDown={e => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (drag === null) void commit(Math.max(0, Math.min(last, active + (e.key === "ArrowRight" ? 1 : -1))));
+        }}
+        onPointerDown={e => {
+          if (saving || !e.isPrimary || e.button !== 0) return;
+          e.currentTarget.focus();
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={e => {
+          if (!e.currentTarget.hasPointerCapture(e.pointerId) || !e.isPrimary || saving) return;
+          const raw = pointerStep(e);
+          const nearest = Math.round(raw);
+          const delta = raw - nearest;
+          const damped = nearest + Math.sign(delta) * Math.pow(Math.abs(delta) * 2, 1.65) * 0.5;
+          setDrag(damped);
+        }}
+        onPointerUp={e => {
+          if (!e.currentTarget.hasPointerCapture(e.pointerId) || !e.isPrimary) return;
+          setDrag(null);
+          void commit(Math.round(pointerStep(e)));
+        }}
+        onLostPointerCapture={() => setDrag(null)}
+      >
+        <div className="effort-rail">
+          <span className="effort-fill" style={{ width: offset(position) }} />
+          {efforts.map((value, step) => (
+            <span key={value} className="effort-dot" data-filled={step <= position}
+              style={{ left: offset(step) }} />
+          ))}
+          <span className="effort-thumb" style={{ left: offset(position) }} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ModelControls({ short }: { short: boolean }) {
   const root = useRef<HTMLDivElement>(null);
   const [options, setOptions] = useState<ModelState>();
@@ -100,15 +176,8 @@ function ModelControls({ short }: { short: boolean }) {
           ))}
         </div>
         {options.efforts.length > 0 && (
-          <div className="model-effort">
-            思考强度
-            <div role="group" aria-label="思考强度">
-              {options.efforts.map(value => (
-                <button key={value} type="button" aria-pressed={value === options.effort}
-                  onClick={() => void select(options.model, value)}>{effortLabel(value)}</button>
-              ))}
-            </div>
-          </div>
+          <EffortSlider options={options} saving={saving}
+            onSelect={value => select(options.model, value)} />
         )}
       </div>}
     </div>
