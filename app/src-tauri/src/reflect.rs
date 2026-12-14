@@ -461,6 +461,7 @@ fn check_in(st: &App) -> usize {
     };
     let short: String = plain(&line).chars().take(16).collect();
     let args = json!({
+        "mode": "personal",
         "title": format!("问问「{short}」还在做吗"),
         "about": format!(
             "用户档案“在做的事”里写着「{line}」，但已经 {days} 天没提到了。像朋友一样顺口问一句现在怎么样了（一两句话，别像问卷）。\
@@ -472,7 +473,7 @@ fn check_in(st: &App) -> usize {
     });
     let r = fairy::run_schedule_tool(st, "plan_followup", &args, "reflect");
     log!("reflect: check-in on {line:?} -> {r}");
-    if r.starts_with("跟进已安排") {
+    if r.starts_with("个人话题已记录") {
         st.memory.mark_asked(&line);
         1
     } else {

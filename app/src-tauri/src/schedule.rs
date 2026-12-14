@@ -481,6 +481,9 @@ fn tick(app: &AppHandle, t: i64) {
             continue;
         }
         let late = t - at;
+        // Keep the original due time while busy. The normal stale window still applies.
+        if it.kind == "followup" && it.mail.is_none() && late <= followup_stale_secs()
+            && !st.proactive.ready(&st, crate::proactive::Signal::Practical) { continue; }
         let next = if it.rule.is_once() { None } else { it.rule.next_after(t) };
         st.schedule.update(&it.id, |x| {
             x.last_run = Some(t);
@@ -590,9 +593,11 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
 值得就主动、简短地说，像朋友一样关心或给出有用的信息；不值得就只回复 [静默]。",
                 it.title, it.text
             );
-            st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
-                spawn_event(app, text, None);
-                true
+            st.proactive.local(&st, crate::proactive::Signal::Practical, || {
+                st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
+                    spawn_event(app, text, None);
+                    true
+                })
             });
         }
     }

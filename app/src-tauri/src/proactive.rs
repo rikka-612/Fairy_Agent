@@ -19,6 +19,8 @@ struct State {
     topics: Vec<Topic>,
     last_personal: String,
     #[serde(default)]
+    sent: (String, u32, i64),
+    #[serde(default)]
     exploration: (String, u32),
     #[serde(default)]
     rejected: std::collections::BTreeSet<String>,
@@ -45,7 +47,47 @@ impl Topic {
         self.id.starts_with("explore-")
     }
 }
+// An urgent finding can bypass the social cooldown; explicit reminders never use this pool.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
+pub enum Signal {
+    Whisper,
+    Explore,
+    Watch,
+    Personal,
+    Practical,
+    Urgent,
+}
+impl Signal {
+    pub fn notice(id: &str, urgent: bool) -> Self {
+        if urgent {
+            Self::Urgent
+        } else if id.starts_with("personal-") {
+            Self::Personal
+        } else if id.starts_with("explore-") {
+            Self::Explore
+        } else {
+            Self::Watch
+        }
+    }
+}
 impl State {
+    fn available(&self, now: i64, limit: u32) -> bool {
+        limit > 0
+            && (self.sent.0 != today() || self.sent.1 < limit.min(3))
+            && (self.sent.2 == 0 || now - self.sent.2 >= 7200)
+    }
+    fn record(&mut self, now: i64) {
+        self.sent = (
+            today(),
+            if self.sent.0 == today() {
+                self.sent.1 + 1
+            } else {
+                1
+            },
+            now,
+        );
+    }
+
     fn room(&self, x: &Topic) -> bool {
         if x.temporary() {
             !x.explored && (self.exploration.0 != today() || self.exploration.1 < 2)
@@ -236,19 +278,57 @@ impl Pool {
             .min_by_key(|x| (x.temporary(), x.due))
             .cloned()
     }
-    pub fn publish(&self, id: &str, send: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
+    // Compare ready candidates from independent producers without moving private mail
+    // or desktop data into the model. Final wording/abstention uses current chat.
+    pub fn ready(&self, st: &App, signal: Signal) -> bool {
+        if st.cfg.proactive_per_day == 0 || st.scout.quiet_now() {
+            return false;
+        }
+        if signal == Signal::Urgent {
+            return true;
+        }
+        let now = schedule::now();
+        if st.companion.should_defer_whisper()
+            || st.fairy.in_conversation()
+            || !self
+                .state
+                .lock()
+                .unwrap()
+                .available(now, st.cfg.proactive_per_day)
+        {
+            return false;
+        }
+        if signal < Signal::Watch && st.scout.pending_ready(now as u64) {
+            return false;
+        }
+        let interest = st.scout.may_tell();
+        !self
+            .next(now)
+            .is_some_and(|t| (!t.temporary() || interest) && Signal::notice(&t.id, false) > signal)
+    }
+    // Serialize admission and the local delivery, never model/network calls.
+    pub fn publish(
+        &self,
+        id: &str,
+        limit: u32,
+        send: impl FnOnce() -> ScoutOutcome,
+    ) -> ScoutOutcome {
         let mut s = self.state.lock().unwrap();
         let now = schedule::now();
-        if !s
-            .topics
-            .iter()
-            .any(|x| x.id == id && now < x.expires && s.room(x))
+        let kind = Signal::notice(id, false);
+        if !s.available(now, limit)
+            || (matches!(kind, Signal::Personal | Signal::Explore)
+                && !s
+                    .topics
+                    .iter()
+                    .any(|x| x.id == id && now < x.expires && s.room(x)))
         {
             return ScoutOutcome::Deferred;
         }
         let outcome = send();
         if outcome == ScoutOutcome::Published {
-            if id.starts_with("explore-") {
+            s.record(now);
+            if kind == Signal::Explore {
                 if s.exploration.0 != today() {
                     s.exploration = (today(), 0)
                 }
@@ -256,13 +336,23 @@ impl Pool {
                 if let Some(x) = s.topics.iter_mut().find(|x| x.id == id) {
                     x.explored = true
                 }
-            } else {
+            } else if kind == Signal::Personal {
                 s.last_personal = today();
                 s.topics.retain(|x| x.id != id);
             }
             self.doc.save(&*s);
         }
         outcome
+    }
+    pub fn local(&self, st: &App, signal: Signal, send: impl FnOnce() -> bool) -> bool {
+        self.ready(st, signal)
+            && self.publish("local", st.cfg.proactive_per_day, || {
+                if send() {
+                    ScoutOutcome::Published
+                } else {
+                    ScoutOutcome::Deferred
+                }
+            }) == ScoutOutcome::Published
     }
     fn finish(&self, x: &Topic, result: ScoutOutcome, now: i64) {
         if let Err(e) = self.edit(|s| {
@@ -294,6 +384,11 @@ pub fn tick(app: &AppHandle, now: i64) {
     let Some(x) = st.proactive.next(now) else {
         return;
     };
+    if !st.proactive.ready(&st, Signal::notice(&x.id, false))
+        || (x.temporary() && !st.scout.may_tell())
+    {
+        return;
+    }
     // Lease before spawning so overlapping timer ticks cannot draft twice.
     if !matches!(
         st.proactive.edit(|s| {
@@ -360,7 +455,7 @@ mod tests {
             .unwrap();
         let t = p.next(now).unwrap();
         assert_eq!(
-            p.publish(&id, || ScoutOutcome::Published),
+            p.publish(&id, 3, || ScoutOutcome::Published),
             ScoutOutcome::Published
         );
         p.finish(&t, ScoutOutcome::Published, now);
@@ -393,5 +488,31 @@ mod tests {
         assert!(open()
             .explore("Game".into(), "more".into(), now + 8 * DAY)
             .is_err());
+    }
+    #[test]
+    fn shared_budget_only_counts_delivery_and_survives_restart() {
+        let db = db::temp("pool-budget");
+        let open = || Pool::load(db::DocStore::new(db.clone(), "pool"));
+        let p = open();
+        assert_eq!(
+            p.publish("local", 3, || ScoutOutcome::Silent),
+            ScoutOutcome::Silent
+        );
+        assert_eq!(
+            p.publish("local", 3, || ScoutOutcome::Published),
+            ScoutOutcome::Published
+        );
+        assert_eq!(
+            open().publish("scout-1", 3, || panic!()),
+            ScoutOutcome::Deferred
+        );
+        let mut s = State::default();
+        s.record(100);
+        assert!(!s.available(7299, 3));
+        assert!(s.available(7300, 3));
+        assert!(!s.available(7300, 1));
+        s.record(7300);
+        s.record(14500);
+        assert!(!s.available(21700, 5));
     }
 }

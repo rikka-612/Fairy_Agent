@@ -487,9 +487,17 @@ impl Scout {
     /// Publish a notice of `watch_id` if the topic is still on and today's budget
     /// allows; the budget is charged only for a newly published one.
     pub(crate) fn publish_counted(&self, watch_id: &str, publish: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
+        self.publish_interest(Some(watch_id), publish)
+    }
+
+    pub(crate) fn publish_exploration(&self, publish: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
+        self.publish_interest(None, publish)
+    }
+
+    fn publish_interest(&self, id: Option<&str>, publish: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let mut s = self.state.lock().unwrap();
-        if !s.items.iter().any(|w| w.id == watch_id && !w.muted && !w.paused) {
+        if id.is_some_and(|watch_id| !s.items.iter().any(|w| w.id == watch_id && !w.muted && !w.paused)) {
             return ScoutOutcome::Deferred;
         }
         if s.told_day != today {
@@ -549,6 +557,10 @@ impl Scout {
         s.pending.retain(|p| p.notice.watch_id != notice.watch_id);
         s.pending.push(PendingShare { fingerprint, notice, expires: now + 6 * 3600 });
         self.save(&s);
+    }
+
+    pub fn pending_ready(&self, now: u64) -> bool {
+        self.may_tell() && self.state.lock().unwrap().pending.iter().any(|p| p.expires > now)
     }
 
     fn pending_share(&self, id: &str, now: u64) -> Option<PendingShare> {

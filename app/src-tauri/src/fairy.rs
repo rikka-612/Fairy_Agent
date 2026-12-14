@@ -562,6 +562,12 @@ pub struct MainView {
 }
 
 impl Fairy {
+    pub(crate) fn in_conversation(&self) -> bool {
+        if self.turn.try_lock().is_err() { return true; }
+        let data = self.data.lock().unwrap();
+        wait_for_chat(data.messages.iter().rev().find(|m| m.chat_message()), tasks::now_ms(), false)
+    }
+
     pub fn load(db: Arc<crate::db::Db>, data_dir: &std::path::Path, memory_dir: &std::path::Path, cfg: &Config) -> Self {
         let meta_store = crate::db::DocStore::new(db.clone(), "main_meta");
         let mut messages: Vec<MainMsg> = db.main_messages().iter().filter_map(|j| serde_json::from_str(j).ok()).collect();
@@ -1019,7 +1025,8 @@ pub(crate) async fn scout_turn(app: &AppHandle, notice: ScoutNotice) -> ScoutOut
             return ScoutOutcome::Failed;
         }
     }
-    if (!notice.id.starts_with("personal-") && !st.scout.may_tell()) || st.scout.quiet_now() {
+    let signal = proactive::Signal::notice(&notice.id, notice.urgent);
+    if (!notice.id.starts_with("personal-") && !st.scout.may_tell()) || !st.proactive.ready(&st, signal) {
         return ScoutOutcome::Deferred;
     }
 
@@ -1047,6 +1054,7 @@ pub(crate) async fn scout_turn(app: &AppHandle, notice: ScoutNotice) -> ScoutOut
     let _one = st.fairy.turn.lock().await;
     if last_message.as_deref() != st.fairy.data.lock().unwrap().messages.last().map(|m| m.id.as_str())
         || mailbox != st.mail.mailbox() || st.scout.quiet_now()
+        || (!notice.urgent && st.companion.should_defer_whisper())
     {
         return ScoutOutcome::Deferred;
     }
@@ -1058,9 +1066,12 @@ pub(crate) async fn scout_turn(app: &AppHandle, notice: ScoutNotice) -> ScoutOut
     let publish = || {
         commit_scout_notice(|| publish_scout_notice(app, notice.id.clone(), body, notice.sources))
     };
-    let outcome = if pooled {
-        st.proactive.publish(&notice.watch_id, publish)
+    let deliver = || if pooled {
+        if signal == proactive::Signal::Explore { st.scout.publish_exploration(publish) } else { publish() }
     } else { st.scout.publish_counted(&notice.watch_id, publish) };
+    let outcome = if notice.urgent { deliver() } else {
+        st.proactive.publish(&notice.watch_id, st.cfg.proactive_per_day, deliver)
+    };
     drop(_one);
     if outcome == ScoutOutcome::Published {
         main_changed(app);

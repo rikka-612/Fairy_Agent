@@ -938,6 +938,13 @@ fn short_title(s: &str, max: usize) -> String {
     }
 }
 
+// Only authenticated, actionable unread mail can interrupt the user.
+fn whisper_mail(m: &crate::mail::store::Stored) -> bool {
+    m.status == "new" && m.mail.verified && !m.mail.bulk && !m.suspicious
+        && m.triage.as_ref().is_some_and(|t| !t.injection && t.importance >= 2
+            && matches!(t.category.as_str(), "action" | "schedule" | "personal" | "bill"))
+}
+
 /// Evaluate the pure-local proactive triggers (wake return, cross-signal)
 /// and emit at most one L2 whisper if appropriate. Never calls an LLM or takes a screenshot.
 fn evaluate_triggers(app: &AppHandle, now_ms: u64) {
@@ -965,7 +972,7 @@ fn evaluate_triggers(app: &AppHandle, now_ms: u64) {
         if !already && sleep_dur >= MIN_WAKE_SLEEP_MS && since_wake <= MAX_WAKE_AGE_MS && idle < 20 {
             st.companion.state.lock().unwrap().last_greeted_wake_ms = woke_ms;
             if let Some(w) = build_wake_whisper(&st, now_ms) {
-                if st.companion.try_emit_whisper(w, Some(&format!("wake:{woke_ms}")), st.cfg.companion_whispers_per_day, now_ms) {
+                if st.proactive.local(&st, crate::proactive::Signal::Whisper, || st.companion.try_emit_whisper(w, Some(&format!("wake:{woke_ms}")), st.cfg.companion_whispers_per_day, now_ms)) {
                     log!("companion: emitted wake whisper");
                     presence::refresh(app);
                     return;
@@ -984,7 +991,7 @@ fn evaluate_triggers(app: &AppHandle, now_ms: u64) {
         let kws = extract_context_keywords(&sample);
         if !kws.is_empty() {
             if let Some((w, key)) = build_cross_signal_whisper(&st, &kws, now_ms) {
-                if st.companion.try_emit_whisper(w, Some(&key), st.cfg.companion_whispers_per_day, now_ms) {
+                if st.proactive.local(&st, crate::proactive::Signal::Whisper, || st.companion.try_emit_whisper(w, Some(&key), st.cfg.companion_whispers_per_day, now_ms)) {
                     log!("companion: emitted cross-signal whisper ({key})");
                     presence::refresh(app);
                     return;
@@ -1024,7 +1031,7 @@ fn build_wake_whisper(st: &App, now_ms: u64) -> Option<Whisper> {
     // Recent important unread mail from the last 12 hours.
     let new_mail = st.mail.recent(now_s - 12 * 3600, 10)
         .into_iter()
-        .find(|m| m.status == "new" && !m.mail.bulk && !m.suspicious && m.triage.as_ref().is_some_and(|t| t.importance >= 2));
+        .find(|m| whisper_mail(m));
     if let Some(m) = new_mail {
         return Some(Whisper {
             id: new_whisper_id(),
@@ -1069,7 +1076,7 @@ fn build_cross_signal_whisper(st: &App, kws: &[String], now_ms: u64) -> Option<(
     }
     // 2. Check recent 48h unread non-bulk mail.
     for m in st.mail.recent(now_s - 48 * 3600, 15) {
-        if m.status != "new" || m.mail.bulk || m.suspicious {
+        if !whisper_mail(&m) {
             continue;
         }
         let hay = format!("{} {}", m.mail.subject, m.mail.from_name).to_lowercase();
