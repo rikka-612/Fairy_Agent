@@ -9,6 +9,7 @@ use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomat
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow};
 
 pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
+    let allow_copy = super::take_copy_fallback();
     let hwnd = unsafe { GetForegroundWindow() };
     let mut snap = Snapshot::default();
     if hwnd.0.is_null() {
@@ -21,11 +22,12 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
     snap.selected_text = std::thread::spawn(selected_text).join().ok().flatten().unwrap_or_default();
     // Many apps expose no UIA text selection (WeChat's custom-drawn UI, Electron apps such
     // as Claude, most Qt apps): copy the selection instead, then put the clipboard back.
-    if snap.selected_text.trim().is_empty() && super::take_copy_fallback() {
+    if snap.selected_text.trim().is_empty() && allow_copy {
         let app = snap.app.to_lowercase();
         let pid = window_pid(hwnd);
         if pid != std::process::id() && !NO_COPY_APPS.contains(&app.as_str()) {
-            if let Some(text) = copy::selection() {
+            let pdf = matches!(app.as_str(), "acrobat.exe" | "acrord32.exe");
+            if let Some(text) = copy::selection(hwnd, pdf) {
                 snap.selected_text = text;
             }
         }
@@ -431,12 +433,17 @@ mod copy {
         ok.then_some(out)
     }
 
-    fn restore(saved: &[(u32, Vec<u8>)]) {
+    fn restore(saved: &[(u32, Vec<u8>)], expected: u32) {
         if !open() {
             crate::log!("selection: could not reopen the clipboard to restore it");
             return;
         }
         unsafe {
+            if GetClipboardSequenceNumber() != expected {
+                CloseClipboard();
+                crate::log!("selection: newer clipboard, skipping restore");
+                return;
+            }
             EmptyClipboard();
             for (f, data) in saved {
                 let h = GlobalAlloc(GMEM_MOVEABLE, data.len().max(1));
@@ -485,42 +492,87 @@ mod copy {
         (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0
     }
 
-    pub fn selection() -> Option<String> {
-        let started = Instant::now();
-        // The hotkey's keys are usually still down: Ctrl+C with Alt held would be Ctrl+Alt+C.
-        // VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_SPACE.
-        while [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x20].iter().any(|&vk| held(vk)) {
-            if started.elapsed() > Duration::from_millis(700) {
-                crate::log!("selection: hotkey keys still held, not copying");
-                return None;
+    use super::{GetForegroundWindow, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
+    };
+
+    fn ready(target: HWND, pdf: bool) -> bool {
+        if unsafe { GetForegroundWindow() } != target
+            || [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x20].iter().any(|&vk| held(vk)) {
+            return false;
+        }
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() {
+            return !pdf;
+        }
+        gui.hwndActive == target && (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 == 0
+    }
+
+    // Acrobat can enter menu mode briefly *after* Alt is released. Require a
+    // continuous quiet interval. Never dismiss menus or pull focus back.
+    fn settle(target: HWND, pdf: bool) -> bool {
+        let start = Instant::now();
+        let mut since = None;
+        while start.elapsed() < Duration::from_millis(750) {
+            if unsafe { GetForegroundWindow() } != target {
+                crate::log!("selection: foreground changed, cancelled");
+                return false;
+            }
+            if ready(target, pdf) {
+                if !pdf || since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(70) {
+                    return true;
+                }
+            } else {
+                since = None;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        crate::log!("selection: modifiers or menu still active, skipped copy");
+        false
+    }
+
+    pub fn selection(target: HWND, pdf: bool) -> Option<String> {
+        let started = Instant::now();
+        if !settle(target, pdf) { return None; }
         crate::kit::clip::quiet_for(Duration::from_secs(2));
-        let saved = save()?;
+        let Some(saved) = save() else {
+            crate::log!("selection: clipboard unavailable or too large");
+            return None;
+        };
         let before = unsafe { GetClipboardSequenceNumber() };
         let seq = [key(VK_CONTROL, false), key(VK_C, false), key(VK_C, true), key(VK_CONTROL, true)];
-        if unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<Input>() as i32) } != seq.len() as u32 {
-            return None;
-        }
-        // Most apps answer within tens of ms; nothing selected means no change at all.
-        let deadline = Instant::now() + Duration::from_millis(280);
-        let mut changed = false;
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(12));
-            if unsafe { GetClipboardSequenceNumber() } != before {
-                changed = true;
-                // Let the app finish putting all its formats on.
-                std::thread::sleep(Duration::from_millis(25));
-                break;
+        let attempts = if pdf { 2 } else { 1 };
+        for attempt in 1..=attempts {
+            if attempt > 1 && !settle(target, pdf) { return None; }
+            if !ready(target, pdf) {
+                crate::log!("selection: focus or menu changed before copy");
+                return None;
             }
+            // A late response during the retry delay still belongs to the first copy.
+            if unsafe { GetClipboardSequenceNumber() } == before
+                && unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<Input>() as i32) } != seq.len() as u32 {
+                crate::log!("selection: Ctrl+C delivery failed");
+                return None;
+            }
+            let deadline = Instant::now() + Duration::from_millis(if pdf { 360 } else { 280 });
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(12));
+                if unsafe { GetForegroundWindow() } != target {
+                    crate::log!("selection: foreground changed during copy");
+                    return None;
+                }
+                if unsafe { GetClipboardSequenceNumber() } == before { continue; }
+                std::thread::sleep(Duration::from_millis(25));
+                let expected = unsafe { GetClipboardSequenceNumber() };
+                let got = text().filter(|t| !t.trim().is_empty());
+                restore(&saved, expected);
+                crate::log!("selection: copied {} chars in {:?}, attempt={attempt}",
+                    got.as_ref().map_or(0, |t| t.chars().count()), started.elapsed());
+                return got;
+            }
+            crate::log!("selection: clipboard unchanged, attempt={attempt}/{attempts}");
         }
-        if !changed {
-            return None;
-        }
-        let got = text().filter(|t| !t.trim().is_empty());
-        restore(&saved);
-        crate::log!("selection: copied {} chars in {:?}", got.as_ref().map_or(0, |t| t.chars().count()), started.elapsed());
-        got
+        None
     }
 }

@@ -43,6 +43,8 @@ mod panel_macos;
 mod presence;
 mod reflect;
 mod schedule;
+#[cfg(any(windows, test))]
+mod win_shortcuts;
 mod proactive;
 mod session;
 mod tasks;
@@ -2335,6 +2337,10 @@ pub fn run() {
             // own it: PowerToys Run takes Alt+Space, for one). A fallback that had to be
             // used is remembered, so the hotkey Fairy tells the user about stays put.
             let configured = app.state::<App>().cfg.hotkey.clone();
+            #[cfg(windows)]
+            let exclusive = win_shortcuts::install(app.handle().clone(), configured.parse().ok(), main_hotkey);
+            #[cfg(not(windows))]
+            let exclusive = (false, false);
             let mut active = String::new();
             for cand in std::iter::once(configured.as_str()).chain(onboard::FALLBACK_HOTKEYS.iter().copied()) {
                 let Ok(h) = cand.parse::<Shortcut>() else {
@@ -2350,6 +2356,11 @@ pub fn run() {
                         active = cand.to_string();
                         break;
                     }
+                    Err(e) if exclusive.0 && cand == configured => {
+                        log!("hotkey: exclusive quick only, registration unavailable: {e}");
+                        active = configured.clone();
+                        break;
+                    }
                     Err(e) => log!("hotkey {h} registration FAILED: {e}"),
                 }
             }
@@ -2361,6 +2372,10 @@ pub fn run() {
                 match app.global_shortcut().register(h) {
                     Ok(()) => {
                         log!("main hotkey registered: {h}");
+                        main_active = app.state::<App>().cfg.main_hotkey.trim().to_string();
+                    }
+                    Err(e) if exclusive.1 => {
+                        log!("hotkey: exclusive main only, registration unavailable: {e}");
                         main_active = app.state::<App>().cfg.main_hotkey.trim().to_string();
                     }
                     Err(e) => log!("main hotkey {h} registration FAILED: {e}"),
