@@ -37,6 +37,14 @@ const LAUNCHER_EYE_CY: f64 = 8.0 + 32.0;
 
 static RECALLING: AtomicBool = AtomicBool::new(false);
 
+struct RecallGuard;
+
+impl Drop for RecallGuard {
+    fn drop(&mut self) {
+        RECALLING.store(false, Ordering::SeqCst);
+    }
+}
+
 fn dock_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("dock")
 }
@@ -63,7 +71,6 @@ pub fn try_dock(app: &AppHandle, restore: bool) -> bool {
         g.dock_home = Some(home);
         (g.mode, home, g.show_gen)
     };
-    RECALLING.store(false, Ordering::SeqCst);
     let end = edge_spot(&main, home, k);
     *LAUNCH.lock().unwrap() = Some(Launch { end, show_gen });
     // Let the panel glitch-out / fold first, then materialize the eye at the screen edge.
@@ -150,12 +157,12 @@ fn launch(app: &AppHandle) {
 pub fn dock_recall(app: AppHandle) {
     let state = app.state::<App>();
     let Some(dock) = dock_window(&app) else { return };
-    let (home, mode) = {
+    let (home, mode, view, generation) = {
         let g = state.inner.lock().unwrap();
         if !g.docked {
             return;
         }
-        (g.dock_home, g.mode)
+        (g.dock_home, g.mode, g.view, g.show_gen)
     };
     // The eye came up on its own: there is no panel to recall; open one.
     if home.is_none() {
@@ -165,37 +172,50 @@ pub fn dock_recall(app: AppHandle) {
     if RECALLING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let recall = RecallGuard;
     let _ = dock.emit("dock:flyback", serde_json::json!({ "to": mode.name(), "ms": 220 }));
     log!("dock: glitch-recall (mode={})", mode.name());
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(225));
-        hide_window(&app, &dock);
-        // Re-capture the frontmost app & selection so switching selected text while
-        // the eye was docked always refreshes `g.snapshot` instead of reusing stale text.
-        let (snap, captured_prev) = context::capture();
-        let prev = if cfg!(target_os = "macos") {
-            context::PrevFocus(0)
-        } else {
-            captured_prev
-        };
-        let state = app.state::<App>();
         {
-            let mut g = state.inner.lock().unwrap();
-            g.docked = false;
-            g.prev_focus = prev;
-            if !snap.is_empty() {
-                g.snapshot = snap;
+            let state = app.state::<App>();
+            let g = state.inner.lock().unwrap();
+            if !g.docked || g.show_gen != generation || g.dock_home != home {
+                return;
             }
+        }
+        // Quick Chat needs the current selection. Main Chat can reopen without it.
+        let captured = (view == View::Short).then(context::capture);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _recall = recall;
+            let state = handle.state::<App>();
+            let mut g = state.inner.lock().unwrap();
+            if !g.docked || g.show_gen != generation || g.dock_home != home {
+                return;
+            }
+            g.docked = false;
+            g.dock_home = None;
+            let front = captured.map(|(snap, prev)| {
+                g.prev_focus = if cfg!(target_os = "macos") { PrevFocus(0) } else { prev };
+                if !snap.is_empty() {
+                    g.snapshot = snap;
+                }
+                prev
+            });
             g.show_gen += 1;
             g.hide_pending = None;
-            g.shown_at = Some(std::time::Instant::now());
-        }
-        RECALLING.store(false, Ordering::SeqCst);
-        let front = context::front();
-        let main = panel(&app);
-        show_window(&app, &main);
-        let _ = main.emit("panel:restore", ());
-        capture_screen(&app, front);
+            g.shown_at = Some(Instant::now());
+            drop(g);
+
+            hide_window(&handle, &dock);
+            let main = panel(&handle);
+            show_window(&handle, &main);
+            let _ = main.emit("panel:restore", ());
+            if let Some(front) = front {
+                capture_screen(&handle, front);
+            }
+        });
     });
 }
 
@@ -331,7 +351,6 @@ pub fn show_standalone(app: &AppHandle) {
         g.docked = true;
         g.dock_home = None;
     }
-    RECALLING.store(false, Ordering::SeqCst);
     *LAUNCH.lock().unwrap() = None;
     move_window(&dock, spot.0, spot.1);
     let _ = dock.emit("dock:show", serde_json::json!({ "agent": true, "from": "standalone", "ms": 0 }));
@@ -350,9 +369,15 @@ pub fn show_standalone(app: &AppHandle) {
 
 /// While docked the hotkey recalls the panel (the dock plays its part first).
 pub fn recall_from_hotkey(app: &AppHandle) -> bool {
-    let docked = app.state::<App>().inner.lock().unwrap().docked;
+    let state = app.state::<App>();
+    let (docked, quick) = {
+        let g = state.inner.lock().unwrap();
+        (g.docked, g.dock_home.is_some() && g.view == View::Short)
+    };
     if docked {
-        context::allow_copy_fallback();
+        if quick {
+            context::allow_copy_fallback();
+        }
         if let Some(dock) = dock_window(app) {
             let _ = dock.emit("dock:recall", ());
         }

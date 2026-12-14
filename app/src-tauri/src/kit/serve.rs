@@ -1,19 +1,77 @@
 //! The shared tools for Codex tasks: a small MCP server (streamable HTTP, plain JSON
 //! replies) on loopback, which each Codex app-server process is pointed at with `-c`
-//! overrides. A random token, made at start and handed over in an environment variable,
-//! keeps other local programs out.
+//! overrides. Each process receives a random bearer token in an environment variable.
 
+use crate::computer::mcp::{BrowserAction, DesktopRequest, Preview};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 
 /// Where Codex finds the token.
 pub const TOKEN_ENV: &str = "FAIRY_KIT_TOKEN";
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
-static ENDPOINT: OnceLock<(u16, String)> = OnceLock::new();
+static ENDPOINT: OnceLock<u16> = OnceLock::new();
+static CLIENTS: OnceLock<Mutex<HashMap<String, Weak<Client>>>> = OnceLock::new();
+
+/// A Codex process has its own bearer token, even when it reuses the same MCP endpoint.
+/// A warm process receives a fresh tool scope each time it is checked out for a turn.
+pub(crate) struct Client {
+    token: String,
+    turn: Mutex<Option<Arc<Turn>>>,
+}
+
+struct Turn {
+    preview: Arc<Preview>,
+    cancelled: watch::Sender<bool>,
+}
+
+pub(crate) struct TurnGuard(Arc<Client>);
+
+impl Client {
+    pub(crate) fn register() -> Arc<Self> {
+        let client = Arc::new(Self { token: token(), turn: Mutex::new(None) });
+        CLIENTS.get_or_init(Mutex::default).lock().unwrap().insert(client.token.clone(), Arc::downgrade(&client));
+        client
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub(crate) fn start_turn(self: &Arc<Self>, workspace: &Path) -> TurnGuard {
+        let turn = Turn { preview: Preview::new(workspace, token()), cancelled: watch::Sender::new(false) };
+        *self.turn.lock().unwrap() = Some(Arc::new(turn));
+        TurnGuard(self.clone())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(clients) = CLIENTS.get() {
+            clients.lock().unwrap().remove(&self.token);
+        }
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if let Some(turn) = self.0.turn.lock().unwrap().take() {
+            turn.cancelled.send_replace(true);
+            turn.preview.stop();
+        }
+    }
+}
+
+fn authenticate(header: &str) -> Option<Arc<Client>> {
+    let token = header.strip_prefix("Bearer ")?;
+    CLIENTS.get()?.lock().unwrap().get(token)?.upgrade()
+}
 
 /// What answers the calls: the app, or a stand-in in tests.
 #[derive(Clone)]
@@ -48,7 +106,7 @@ pub(crate) fn listen(backend: Backend) {
         }
     };
     let Ok(addr) = listener.local_addr() else { return };
-    if ENDPOINT.set((addr.port(), token())).is_err() {
+    if ENDPOINT.set(addr.port()).is_err() {
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -69,20 +127,20 @@ pub(crate) fn listen(backend: Backend) {
     });
 }
 
-/// `-c` overrides that give a Codex app-server these tools, and the token to put in
-/// `TOKEN_ENV`. None when the server did not start.
-pub fn codex_overrides() -> Option<(Vec<String>, String)> {
-    let (port, token) = ENDPOINT.get()?;
-    Some((
-        vec![
-            format!("mcp_servers.fairy.url=\"http://127.0.0.1:{port}/mcp\""),
-            format!("mcp_servers.fairy.bearer_token_env_var=\"{TOKEN_ENV}\""),
-            "mcp_servers.fairy.startup_timeout_sec=20".into(),
-            "mcp_servers.fairy.tool_timeout_sec=900".into(),
-            "mcp_servers.fairy.default_tools_approval_mode=\"approve\"".into(),
-        ],
-        token.clone(),
-    ))
+pub(crate) fn port() -> Option<u16> {
+    ENDPOINT.get().copied()
+}
+
+/// `-c` overrides that give a Codex app-server these tools. Desktop tasks may wait
+/// 15 minutes for consent and then run for up to 30 minutes.
+pub(crate) fn codex_overrides(port: u16) -> [String; 5] {
+    [
+        format!("mcp_servers.fairy.url=\"http://127.0.0.1:{port}/mcp\""),
+        format!("mcp_servers.fairy.bearer_token_env_var=\"{TOKEN_ENV}\""),
+        "mcp_servers.fairy.startup_timeout_sec=20".into(),
+        "mcp_servers.fairy.tool_timeout_sec=3600".into(),
+        "mcp_servers.fairy.default_tools_approval_mode=\"approve\"".into(),
+    ]
 }
 
 async fn connection(app: &Backend, stream: tokio::net::TcpStream) -> std::io::Result<()> {
@@ -121,33 +179,36 @@ async fn connection(app: &Backend, stream: tokio::net::TcpStream) -> std::io::Re
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await?;
-        let expected = ENDPOINT.get().map(|(_, t)| format!("Bearer {t}")).unwrap_or_default();
         let (status, reply) = if path.split('?').next() != Some("/mcp") {
             ("404 Not Found", String::new())
-        } else if expected.is_empty() || auth != expected {
-            ("401 Unauthorized", String::new())
-        } else if method == "POST" {
-            match serde_json::from_slice::<Value>(&body) {
-                Ok(Value::Array(batch)) => {
-                    let mut out = Vec::new();
-                    for m in batch {
-                        if let Some(r) = handle(app, m).await {
-                            out.push(r);
+        } else if let Some(client) = authenticate(&auth) {
+            let turn = client.turn.lock().unwrap().clone();
+            drop(client);
+            if method == "POST" {
+                match serde_json::from_slice::<Value>(&body) {
+                    Ok(Value::Array(batch)) => {
+                        let mut out = Vec::new();
+                        for m in batch {
+                            if let Some(r) = handle(app, turn.as_deref(), m).await {
+                                out.push(r);
+                            }
                         }
+                        if out.is_empty() { ("202 Accepted", String::new()) } else { ("200 OK", Value::Array(out).to_string()) }
                     }
-                    if out.is_empty() { ("202 Accepted", String::new()) } else { ("200 OK", Value::Array(out).to_string()) }
+                    Ok(m) => match handle(app, turn.as_deref(), m).await {
+                        Some(r) => ("200 OK", r.to_string()),
+                        None => ("202 Accepted", String::new()),
+                    },
+                    Err(_) => ("400 Bad Request", String::new()),
                 }
-                Ok(m) => match handle(app, m).await {
-                    Some(r) => ("200 OK", r.to_string()),
-                    None => ("202 Accepted", String::new()),
-                },
-                Err(_) => ("400 Bad Request", String::new()),
+            } else if method == "DELETE" {
+                ("200 OK", String::new())
+            } else {
+                // No server-to-client stream.
+                ("405 Method Not Allowed", String::new())
             }
-        } else if method == "DELETE" {
-            ("200 OK", String::new())
         } else {
-            // No server-to-client stream.
-            ("405 Method Not Allowed", String::new())
+            ("401 Unauthorized", String::new())
         };
         respond(stream.get_mut(), status, &reply, close).await?;
         if close {
@@ -164,7 +225,7 @@ async fn respond(s: &mut tokio::net::TcpStream, status: &str, body: &str, close:
 }
 
 fn tool_list(backend: &Backend) -> Vec<Value> {
-    let defs = match backend {
+    let mut defs = match backend {
         Backend::App(app) => {
             let mut defs = super::shared_tools(app);
             defs.push(super::gaps::report_tool_def());
@@ -177,6 +238,7 @@ fn tool_list(backend: &Backend) -> Vec<Value> {
             "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
         }})],
     };
+    defs.extend(super::mcp_computer_tools());
     defs.into_iter()
         .map(|t| {
             let f = &t["function"];
@@ -185,7 +247,36 @@ fn tool_list(backend: &Backend) -> Vec<Value> {
         .collect()
 }
 
-async fn call(backend: &Backend, name: &str, args: &Value) -> Result<Value, String> {
+fn tool_result(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+async fn call_computer(backend: &Backend, turn: Option<&Turn>, name: &str, args: &Value) -> Result<Value, String> {
+    let browser = (name == super::CDP_BROWSER).then(|| BrowserAction::parse(args)).transpose()?;
+    let desktop = (name == super::COMPUTER_USE).then(|| DesktopRequest::parse(args)).transpose()?;
+    let turn = turn.ok_or("This tool requires an active Codex turn")?;
+    let app = match backend {
+        Backend::App(app) => app,
+        #[cfg(test)]
+        Backend::Fake(_) => return Err("Computer tools require the Fairy app".into()),
+    };
+    if let Some(action) = browser {
+        let out = turn.preview.clone().run(app, action).await?;
+        let mut result = tool_result(out.value.to_string(), false);
+        if let Some(png) = out.png {
+            result["content"].as_array_mut().unwrap().push(json!({"type": "image", "mimeType": "image/png", "data": png}));
+        }
+        return Ok(result);
+    }
+    let out = desktop.expect("desktop tool name").run(app, turn.cancelled.subscribe()).await?;
+    Ok(tool_result(out.to_string(), out["state"] != "done"))
+}
+
+async fn call(backend: &Backend, turn: Option<&Turn>, name: &str, args: &Value) -> Result<Value, String> {
+    if matches!(name, super::CDP_BROWSER | super::COMPUTER_USE) {
+        let result = call_computer(backend, turn, name, args).await;
+        return Ok(result.unwrap_or_else(|error| tool_result(error, true)));
+    }
     let app = match backend {
         Backend::App(app) => app,
         #[cfg(test)]
@@ -218,7 +309,7 @@ async fn call(backend: &Backend, name: &str, args: &Value) -> Result<Value, Stri
 }
 
 /// One JSON-RPC message; None for notifications.
-async fn handle(app: &Backend, m: Value) -> Option<Value> {
+async fn handle(app: &Backend, turn: Option<&Turn>, m: Value) -> Option<Value> {
     let id = m.get("id").cloned()?;
     let method = m["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -226,7 +317,7 @@ async fn handle(app: &Backend, m: Value) -> Option<Value> {
             "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fairy", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Fairy 在这台电脑上的现成工具：找文件、批量整理（可撤销）、压缩解压、格式转换（含 Office 文档）、打印、二维码、图片标注，以及 Fairy 自制的 x_ 工具。做这些事时优先用它们，比自己写命令稳；做不到的事用 report_missing_tool 记下来。",
+            "instructions": "用 cdp_browser 在 Fairy 的独立后台浏览器预览网页和本地 HTML、截图。用 computer_use 请求操作桌面应用，等待用户授权。Fairy 也提供找文件、整理、格式转换和 x_ 工具。",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_list(app)})),
@@ -234,7 +325,7 @@ async fn handle(app: &Backend, m: Value) -> Option<Value> {
             let name = m["params"]["name"].as_str().unwrap_or_default().to_string();
             let args = m["params"]["arguments"].clone();
             let args = if args.is_object() { args } else { json!({}) };
-            call(app, &name, &args).await.map_err(|e| (-32602, e))
+            call(app, turn, &name, &args).await.map_err(|e| (-32602, e))
         }
         _ => Err((-32601, format!("不支持 {method}"))),
     };
@@ -242,4 +333,61 @@ async fn handle(app: &Backend, m: Value) -> Option<Value> {
         Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
         Err((code, msg)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_computer_tools_are_listed_and_dispatched() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = Backend::Fake(calls.clone());
+        let request = |method: &str, params: Value| {
+            tauri::async_runtime::block_on(handle(&backend, None, json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+            }))).unwrap()["result"].clone()
+        };
+        let listed = request("tools/list", json!({}));
+        let tools = listed["tools"].as_array().unwrap();
+        let browser = tools.iter().find(|t| t["name"] == "cdp_browser").unwrap();
+        assert_eq!(browser["inputSchema"]["properties"]["action"]["enum"],
+            json!(["open", "navigate", "screenshot", "eval", "read_text", "click", "type", "close"]));
+        let desktop = tools.iter().find(|t| t["name"] == "computer_use").unwrap();
+        assert_eq!(desktop["inputSchema"]["required"], json!(["target_app", "goal"]));
+        for (name, arguments, message) in [
+            ("cdp_browser", json!({"action": "click", "x": 50}), "both x and y"),
+            ("cdp_browser", json!({"action": "open", "url": "chrome://settings"}), "local file:///"),
+            ("computer_use", json!({"target_app": "Notes", "goal": " "}), "nonempty"),
+            ("cdp_browser", json!({"action": "close"}), "active Codex turn"),
+            ("cdp_browser", json!({"action": "navigate", "url": "https://example.test/"}), "active Codex turn"),
+            ("cdp_browser", json!({"action": "open", "url": "file:///C:/preview.html"}), "active Codex turn"),
+            ("computer_use", json!({"target_app": "Notes", "goal": "Read the open note"}), "active Codex turn"),
+        ] {
+            let result = request("tools/call", json!({"name": name, "arguments": arguments}));
+            assert_eq!(result["isError"], true);
+            assert!(result["content"][0]["text"].as_str().unwrap().contains(message), "{result}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_computer_tools_scope_is_replaced_on_warm_reuse() {
+        let first = Client::register();
+        let second = Client::register();
+        let header = format!("Bearer {}", first.token());
+        assert!(Arc::ptr_eq(&authenticate(&header).unwrap(), &first));
+        let guard = first.start_turn(Path::new("first-workspace"));
+        let old_turn = first.turn.lock().unwrap().clone().unwrap();
+        assert!(second.turn.lock().unwrap().is_none());
+        drop(guard);
+        assert!(*old_turn.cancelled.borrow());
+        let guard = first.start_turn(Path::new("next-workspace"));
+        let new_turn = first.turn.lock().unwrap().clone().unwrap();
+        assert!(!Arc::ptr_eq(&old_turn.preview, &new_turn.preview));
+        assert!(!*new_turn.cancelled.borrow());
+        drop(guard);
+        drop(first);
+        assert!(authenticate(&header).is_none());
+    }
 }

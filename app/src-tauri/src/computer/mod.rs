@@ -18,6 +18,7 @@
 mod actions;
 mod ask;
 mod cdp;
+pub(crate) mod mcp;
 #[cfg(any(target_os = "macos", windows))]
 mod extra;
 #[cfg(all(test, target_os = "macos"))]
@@ -35,8 +36,8 @@ use win as platform;
 
 use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};
-use crate::session::{self, Conversation, Step, Turn};
-use crate::tasks::{self, Approval, Task, TaskState};
+use crate::session::{self, Conversation, Turn};
+use crate::tasks::{self, Approval, Step, Task, TaskState};
 use crate::{fairy, task_changed, App};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -68,12 +69,15 @@ fn computer_step<'a>(
     st: &'a App, msgs: Vec<Value>, tools: Value, sink: &'a Channel<crate::StreamEvent>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>> {
     // On the plan the Codex row's effort is applied inside (`Llm::stream_inner`).
-    let effort = if llm::Llm::chatgpt_ready() || st.cfg.agent_effort.trim().is_empty() {
-        &st.cfg.computer_effort
-    } else {
-        &st.cfg.agent_effort
-    };
-    Box::pin(st.computer.llm.stream_slot(&st.cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink))
+    let cfg = st.turn_cfg.lock().unwrap().clone();
+    Box::pin(async move {
+        let effort = if llm::Llm::chatgpt_ready() || cfg.agent_effort.trim().is_empty() {
+            &cfg.computer_effort
+        } else {
+            &cfg.agent_effort
+        };
+        st.computer.llm.stream_slot(&cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink).await
+    })
 }
 
 /// Waits before retrying a failed model call (a dropped stream, a hiccup), in seconds.
@@ -304,6 +308,13 @@ pub enum RequestResult {
 
 /// The caller has already verified scope. Never infer authority from the app name.
 pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool) -> RequestResult {
+    request_task(app, title, target_app, goal, reason, confirm).0
+}
+
+fn request_task(
+    app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool,
+) -> (RequestResult, tauri::async_runtime::JoinHandle<()>) {
+    let use_cdp = cdp::is_cdp_browser(target_app);
     let st = app.state::<App>();
     let mut conv = Conversation::new(target_app);
     conv.by_fairy = true;
@@ -315,7 +326,6 @@ pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reaso
     }
     st.timeline.start_topic(&conv, title);
 
-    let use_cdp = cdp::is_cdp_browser(target_app);
     let question = if use_cdp {
         format!("[后台浏览器 CDP · {target_app}] {goal}")
     } else {
@@ -333,16 +343,17 @@ pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reaso
     if !confirm {
         let stop = st.computer.register_stop(&t.id);
         task_changed(app, &t);
-        tauri::async_runtime::spawn(run_authorized(
+        let worker = tauri::async_runtime::spawn(run_authorized(
             app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop,
         ));
-        return RequestResult::AutoStarted(t);
+        return (RequestResult::AutoStarted(t), worker);
     }
 
     let approval = Approval {
         action: format!("使用 Computer Use 操作「{target_app}」"),
         reason: if reason.trim().is_empty() { goal.to_string() } else { reason.to_string() },
     };
+    let stop_flag = st.computer.register_stop(&t.id);
     st.computer.consents.lock().unwrap().insert(t.id.clone());
     let (maybe_t, rx) = st.tasks.ask(&t.id, approval);
     let t = maybe_t.unwrap_or(t);
@@ -355,16 +366,17 @@ pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reaso
         decision: None,
     };
 
-    tauri::async_runtime::spawn(run_after_consent(
+    let worker = tauri::async_runtime::spawn(run_after_consent(
         app.clone(),
         t.id.clone(),
         conv.id.clone(),
         target_app.to_string(),
         goal.to_string(),
         rx,
+        stop_flag,
     ));
 
-    RequestResult::NeedsConsent(t, consent)
+    (RequestResult::NeedsConsent(t, consent), worker)
 }
 
 async fn run_cdp_task(
@@ -404,9 +416,9 @@ async fn run_after_consent(
     target_app: String,
     goal: String,
     consent_rx: oneshot::Receiver<bool>,
+    stop_flag: Arc<AtomicBool>,
 ) {
     let st = app.state::<App>();
-    let stop_flag = st.computer.register_stop(&task_id);
 
     // Mandatory consent gate: nothing touches the OS until the user says yes. A card left
     // unanswered expires, so the eye does not stay amber (and the task pending) forever.
@@ -543,6 +555,8 @@ fn append_turn(app: &AppHandle, conv_id: &str, t: &Task, answer: String) {
         model: t.model.clone(),
         context: None,
         steps: t.steps.clone(),
+        started_ms: Some(t.started_ms),
+        dur_ms: t.ended_ms.map(|ended_ms| ended_ms.saturating_sub(t.started_ms)),
         screen: false,
         memory: Vec::new(),
     });
@@ -1834,6 +1848,8 @@ async fn execute_cdp_loop(
                             id: step_id.clone(),
                             kind: "tool".into(),
                             text: label.clone(),
+                            step_type: None,
+                            detail: None,
                             ok: None,
                             at_ms: tasks::now_ms(),
                             dur_ms: None,
@@ -2598,6 +2614,8 @@ fn push_step(app: &AppHandle, task_id: &str, step_id: &str, text: &str) {
             id: step_id.into(),
             kind: "tool".into(),
             text: text.into(),
+            step_type: None,
+            detail: None,
             ok: None,
             dur_ms: None,
             at_ms: tasks::now_ms(),

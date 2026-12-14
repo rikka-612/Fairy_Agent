@@ -14,8 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const VIEWPORT_W: f64 = 1280.0;
-const VIEWPORT_H: f64 = 900.0;
+pub(super) const VIEWPORT_W: f64 = 1280.0;
+pub(super) const VIEWPORT_H: f64 = 900.0;
 
 /// Locate an installed Chromium-based browser binary (Chrome, Edge, Brave, Chromium).
 pub(crate) fn find_browser() -> Option<PathBuf> {
@@ -100,6 +100,7 @@ pub(crate) struct CdpSession {
     port: u16,
     target: String,
     next_id: u64,
+    allow_downloads: bool,
     /// What the last native dialog asked and how it was answered, for the next tool result.
     dialog_note: Option<String>,
     /// Accept (instead of decline) the next confirm/prompt the page opens.
@@ -189,8 +190,9 @@ pub(crate) fn download_dir() -> Option<std::path::PathBuf> {
 
 impl Drop for CdpSession {
     fn drop(&mut self) {
-        let _ = self.call("Browser.close", json!({}));
-        let _ = self.ws.close();
+        // Browser.close is the last request. Wait for the owned process instead of
+        // waiting for a reply on a page socket that Chrome is about to close.
+        let _ = self.ws.send_text(&json!({"id": self.next_id, "method": "Browser.close"}).to_string());
         let deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -207,9 +209,19 @@ impl CdpSession {
     /// Launch a headless Chromium instance using a persistent isolated profile directory
     /// (cookies & logins survive across tasks without touching the user's main browser).
     pub(crate) fn launch(profile_dir: &Path, stop: &AtomicBool) -> Result<Self, String> {
+        Self::launch_in_profile(profile_dir, stop, true)
+    }
+
+    pub(super) fn launch_preview(profile_dir: &Path, stop: &AtomicBool) -> Result<Self, String> {
+        Self::launch_in_profile(profile_dir, stop, false)
+    }
+
+    fn launch_in_profile(profile_dir: &Path, stop: &AtomicBool, allow_downloads: bool) -> Result<Self, String> {
         let bin = find_browser().ok_or("未找到可用的 Chrome/Edge 浏览器，无法启动后台 CDP")?;
         std::fs::create_dir_all(profile_dir).map_err(|e| format!("无法创建 CDP 配置目录：{e}"))?;
-        prefer_pdf_downloads(profile_dir);
+        if allow_downloads {
+            prefer_pdf_downloads(profile_dir);
+        }
         let (mut child, port) = match start_browser(&bin, profile_dir, stop) {
             Ok(started) => started,
             // A headless browser left behind by an earlier Fairy (force-quit, crash)
@@ -240,12 +252,12 @@ impl CdpSession {
                 return Err(e);
             }
         };
-        Self::finish_launch(child, ws, port, page_id(&ws_path))
+        Self::finish_launch(child, ws, port, page_id(&ws_path), allow_downloads)
     }
 
-    fn finish_launch(child: Child, ws: LocalWs, port: u16, target: String) -> Result<Self, String> {
+    fn finish_launch(child: Child, ws: LocalWs, port: u16, target: String, allow_downloads: bool) -> Result<Self, String> {
         let mut session = Self {
-            child, ws, port, target, next_id: 1, dialog_note: None, accept_dialog: false,
+            child, ws, port, target, next_id: 1, allow_downloads, dialog_note: None, accept_dialog: false,
             downloads: Default::default(), downloads_done: Vec::new(), downloads_failed: Vec::new(),
         };
         session.setup_page()?;
@@ -260,7 +272,12 @@ impl CdpSession {
         session.call("Runtime.enable", json!({}))?;
         // Headless Chrome refuses downloads unless told where to put them: a task that
         // clicked "Download PDF" got nothing and kept trying.
-        if let Some(dir) = download_dir() {
+        if !session.allow_downloads {
+            let deny = json!({"behavior": "deny"});
+            if session.call("Browser.setDownloadBehavior", deny.clone()).is_err() {
+                session.call("Page.setDownloadBehavior", deny)?;
+            }
+        } else if let Some(dir) = download_dir() {
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.to_string_lossy().to_string();
             let browser = session.call("Browser.setDownloadBehavior", json!({"behavior": "allow", "downloadPath": path, "eventsEnabled": true}));
@@ -271,9 +288,13 @@ impl CdpSession {
         // The session drives a single tab: links and window.open that would start a
         // new one navigate this one instead, so the task never loses its page.
         session.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": SAME_TAB_JS }))?;
-        session.call("Emulation.setDeviceMetricsOverride", json!({
-            "width": VIEWPORT_W as u32,
-            "height": VIEWPORT_H as u32,
+        session.set_viewport(VIEWPORT_W as u32, VIEWPORT_H as u32)
+    }
+
+    pub(super) fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.call("Emulation.setDeviceMetricsOverride", json!({
+            "width": width,
+            "height": height,
             "deviceScaleFactor": 1,
             "mobile": false,
         }))?;
@@ -400,6 +421,12 @@ fn kill_profile_orphans(profile_dir: &Path) -> bool {
 }
 
 impl CdpSession {
+    pub(super) fn capture_png(&mut self) -> Result<String, String> {
+        self.front();
+        let shot = self.call("Page.captureScreenshot", json!({"format": "png"}))?;
+        shot["data"].as_str().map(str::to_owned).ok_or_else(|| "CDP returned no screenshot data".into())
+    }
+
     pub(crate) fn snapshot_frame(&mut self) -> Result<CdpFrame, String> {
         let info = self.eval_value("({ url: location.href || '', title: document.title || '' })")?;
         let url = info["url"].as_str().unwrap_or_default().to_string();
@@ -517,14 +544,18 @@ impl CdpSession {
         }
     }
 
-    fn eval_value(&mut self, expression: &str) -> Result<Value, String> {
+    pub(super) fn eval_value(&mut self, expression: &str) -> Result<Value, String> {
+        self.evaluate(expression, false)
+    }
+
+    pub(super) fn evaluate(&mut self, expression: &str, await_promise: bool) -> Result<Value, String> {
         let res = self.call("Runtime.evaluate", json!({
             "expression": expression,
             "returnByValue": true,
-            "awaitPromise": false,
+            "awaitPromise": await_promise,
         }))?;
         if let Some(exc) = res.get("exceptionDetails") {
-            let text = exc["text"].as_str().unwrap_or("JS exception");
+            let text = exc["exception"]["description"].as_str().or_else(|| exc["text"].as_str()).unwrap_or("JS exception");
             return Err(format!("页面脚本执行失败：{text}"));
         }
         Ok(res["result"]["value"].clone())
@@ -534,7 +565,15 @@ impl CdpSession {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("URL 必须以 http:// 或 https:// 开头".into());
         }
+        self.navigate(url, stop)
+    }
+
+    /// The caller validates allowed URL schemes before navigating.
+    pub(super) fn navigate(&mut self, url: &str, stop: &AtomicBool) -> Result<String, String> {
         let nav = self.call("Page.navigate", json!({ "url": url }))?;
+        if let Some(err) = nav["errorText"].as_str().filter(|_| nav["isDownload"] != true) {
+            return Err(format!("无法打开 {url}：{err}"));
+        }
         // A file link (PDF set to download, zip): the page stays as it was, and the
         // step's download check reports the file.
         if nav["isDownload"].as_bool() == Some(true) {
@@ -821,7 +860,7 @@ impl CdpSession {
         let _ = self.call("Page.bringToFront", json!({}));
     }
 
-    fn dispatch_click_px(&mut self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
+    pub(super) fn dispatch_click_px(&mut self, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
         let btn = match button {
             "right" => "right",
             "middle" => "middle",

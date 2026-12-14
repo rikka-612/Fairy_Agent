@@ -13,7 +13,7 @@
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
-use crate::session::Step;
+use crate::tasks::Step;
 use futures_util::future::{select, Either};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -22,14 +22,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 /// Turns running at once (each holds a Codex app-server process).
 pub const MAX_RUNNING: usize = 3;
 
+const PLAN_UNSUPPORTED_CAPABILITY: &str = "subscription_sharing_unsupported_capability";
+
+const DEVELOPER_INSTRUCTIONS: &str = "You have Fairy's `cdp_browser` MCP tool on the `fairy` server. \
+    Use it for isolated webpage and local file:/// HTML previews, JavaScript inspection, and PNG screenshots. \
+    Close the preview when finished. If the tool is unavailable, verify statically. \
+    You also have Fairy's `computer_use` MCP tool for desktop GUI tasks in a named app. \
+    The user must approve desktop requests in Fairy and can stop them with Esc. \
+    Never invoke /Applications/Google Chrome.app, Google Chrome, or any system desktop browser binary \
+    from shell, Python, or Node scripts, even in headless mode or with --user-data-dir. \
+    Never kill or quit a user browser from these scripts. \
+    For multi-step or longer tasks, share a brief, natural, one-sentence progress update in first-person Chinese at meaningful milestones. \
+    For example, update the user when starting the main implementation, finishing a first draft, finding something to fix in a preview or screenshot, or beginning final verification. \
+    Describe what you accomplished, what you found, or the next concrete step. Never report counts of tools or commands, such as 已完成 3 项操作, 1 项仍在进行, or 执行了 2 条命令. \
+    For quick one- or two-step tasks, skip mid-turn narration and answer directly.";
+
 /// Where a turn reports to (the task that owns it).
 pub trait TurnSink: Send + Sync {
-    /// Progress: `Step`, `StepDone` and `Delta` events.
+    /// Progress, answer text, and usage events.
     fn event(&self, ev: StreamEvent);
     fn is_active(&self) -> bool;
     /// The runtime wants to do something outside its sandbox: ask the user. The
@@ -81,13 +97,14 @@ struct WarmKey {
     codex_home: PathBuf,
     proxy: Option<String>,
     auth_sig: String,
-    mcp_sig: String,
+    mcp_port: Option<u16>,
 }
 
 /// An initialized `codex app-server` kept idle between turns so subsequent tasks and
 /// `tell_task` follow-ups skip process spawn, `initialize`, and MCP handshake.
 struct WarmCodex {
     key: WarmKey,
+    kit_client: Option<Arc<crate::kit::serve::Client>>,
     child: Arc<Mutex<Child>>,
     stdin: std::process::ChildStdin,
     rx: mpsc::UnboundedReceiver<Value>,
@@ -153,6 +170,10 @@ impl Dsh {
     /// Turns holding a place now (at most `MAX_RUNNING`; more wait for one).
     pub fn running_count(&self) -> usize {
         self.slots.lock().unwrap().len()
+    }
+
+    pub(crate) fn has_thread(&self, session: &str) -> bool {
+        self.codex_app_threads.lock().unwrap().contains_key(session)
     }
 
     pub fn fallback_workspace(&self) -> &Path {
@@ -245,7 +266,7 @@ impl Dsh {
     }
 
     /// Spawn a fresh `codex app-server` process wrapped in a `WarmCodex` handle.
-    fn spawn_codex(&self, key: WarmKey, auth: &CodexAuth, mcp_overrides: Option<&(Vec<String>, String)>) -> Result<WarmCodex, String> {
+    fn spawn_codex(&self, key: WarmKey, auth: &CodexAuth) -> Result<WarmCodex, String> {
         let _ = std::fs::create_dir_all(&self.fallback_workspace);
         let mut cmd = codex_command(key.proxy.as_deref(), &key.bin, &self.fallback_workspace);
         if key.proxy.is_none() {
@@ -269,12 +290,14 @@ impl Dsh {
             }
             CodexAuth::Local => {}
         }
-        if let Some((overrides, token)) = mcp_overrides {
-            for c in overrides {
-                cmd.args(["-c", c]);
+        let kit_client = key.mcp_port.map(|port| {
+            let client = crate::kit::serve::Client::register();
+            for c in crate::kit::serve::codex_overrides(port) {
+                cmd.args(["-c", &c]);
             }
-            cmd.env(crate::kit::serve::TOKEN_ENV, token);
-        }
+            cmd.env(crate::kit::serve::TOKEN_ENV, client.token());
+            client
+        });
         let mut child = cmd.spawn().map_err(|e| format!("启动 codex app-server 失败：{e}"))?;
         let stdin = child.stdin.take().ok_or("codex stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("codex stdout 不可用")?;
@@ -305,6 +328,7 @@ impl Dsh {
         });
         Ok(WarmCodex {
             key,
+            kit_client,
             child: child_arc,
             stdin,
             rx,
@@ -351,19 +375,22 @@ impl Dsh {
         };
         let (model, effort, auth_sig) = match &auth {
             CodexAuth::ChatGpt { token, model: m, effort: e } => (m.clone(), e.clone(), format!("cg:{token}")),
-            CodexAuth::Provider { base_url, api_key, model: m, .. } => (Some(m.clone()), None, format!("api:{base_url}|{api_key}|{m}")),
+            CodexAuth::Provider { base_url, api_key, model: m, .. } => {
+                let effort = match cfg.agent_effort.as_str() {
+                    e @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh") => Some(e.to_string()),
+                    "max" => Some("xhigh".into()),
+                    _ => None,
+                };
+                (Some(m.clone()), effort, format!("api:{base_url}|{api_key}|{m}"))
+            }
             CodexAuth::Local => (None, None, "local".into()),
         };
-        let mcp_overrides = crate::kit::serve::codex_overrides();
-        let mcp_sig = mcp_overrides
-            .as_ref()
-            .map(|(ov, tok)| format!("{}|{tok}", ov.join("\0")))
-            .unwrap_or_default();
-        let warm_key = WarmKey { bin, codex_home, proxy, auth_sig, mcp_sig };
+        let mcp_port = crate::kit::serve::port();
+        let warm_key = WarmKey { bin, codex_home, proxy, auth_sig, mcp_port };
 
         let (mut proc, mut warm) = match self.take_warm(&warm_key) {
             Some(p) => (p, true),
-            None => (self.spawn_codex(warm_key.clone(), &auth, mcp_overrides.as_ref())?, false),
+            None => (self.spawn_codex(warm_key.clone(), &auth)?, false),
         };
         {
             let mut slot = control.child.lock().unwrap();
@@ -381,7 +408,8 @@ impl Dsh {
         let mut answer = String::new();
         let mut remembered: Vec<String> = Vec::new();
         let mut last_error: Option<String> = None;
-        let mut item_starts: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut item_starts: HashMap<String, (usize, Instant)> = HashMap::new();
+        let mut unphased_message: Option<(String, String)> = None;
         // Requests this side made, waiting for their response: id -> method.
         let mut waiting: Option<(u64, &'static str)> = None;
         let mut active_thread_id = String::new();
@@ -400,6 +428,7 @@ impl Dsh {
                 "cwd": ws.to_string_lossy(),
                 "sandbox": "workspace-write",
                 "approvalPolicy": if cfg.approvals == "auto" { "never" } else { "on-request" },
+                "developerInstructions": DEVELOPER_INSTRUCTIONS,
             });
             if let Some(m) = &model {
                 p["model"] = json!(m);
@@ -431,7 +460,7 @@ impl Dsh {
             if r.is_err() {
                 crate::log!("dsh/codex-app: warm process died on checkout; spawning fresh");
                 warm = false;
-                proc = self.spawn_codex(warm_key, &auth, mcp_overrides.as_ref())?;
+                proc = self.spawn_codex(warm_key, &auth)?;
                 *control.child.lock().unwrap() = Some(proc.child.clone());
                 send_req(&mut proc, "initialize", json!({
                     "clientInfo": {"name": crate::chatgpt::APP_NAME, "title": crate::chatgpt::APP_NAME, "version": env!("CARGO_PKG_VERSION")},
@@ -450,6 +479,7 @@ impl Dsh {
             remove_temp_images();
             return Err(e);
         }
+        let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws));
         crate::log!("dsh/codex-app: starting turn in {} (resume={}, warm={})", ws.display(), resume.is_some(), warm);
 
         let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>, steps: &mut Vec<Step>| {
@@ -472,7 +502,9 @@ impl Dsh {
                 let step = Step {
                     id: format!("steer-{id}"),
                     kind: "note".into(),
-                    text: format!("中途追加指令：{}", msg.chars().take(48).collect::<String>()),
+                    text: format!("中途追加指令：{msg}"),
+                    step_type: None,
+                    detail: None,
                     ok: Some(true),
                     at_ms: started.elapsed().as_millis() as u64,
                     dur_ms: None,
@@ -557,6 +589,9 @@ impl Dsh {
                             "input": input,
                             "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": true},
                         });
+                        if let Some(model) = &model {
+                            params["model"] = json!(model);
+                        }
                         if let Some(e) = &effort {
                             params["effort"] = json!(e);
                         }
@@ -585,9 +620,7 @@ impl Dsh {
                 let p = &msg["params"];
                 let ask = match method.as_str() {
                     "item/commandExecution/requestApproval" | "execCommandApproval" => {
-                        let command = p["command"].as_str().map(str::to_string)
-                            .or_else(|| p["command"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")))
-                            .unwrap_or_default();
+                        let command = approval_command(&p["command"]);
                         let short: String = command.lines().next().unwrap_or_default().chars().take(72).collect();
                         Some((format!("运行 {short}"), p["reason"].as_str().unwrap_or("Codex 想在沙盒外运行这条命令").to_string(), command))
                     }
@@ -602,7 +635,16 @@ impl Dsh {
                     )),
                     _ => None,
                 };
+                let browser_risk = if matches!(method.as_str(), "item/commandExecution/requestApproval" | "execCommandApproval") {
+                    ask.as_ref().and_then(|(_, _, detail)| crate::autoreview::browser_risk(detail))
+                } else {
+                    None
+                };
                 let reply = match ask {
+                    _ if browser_risk.is_some() => {
+                        crate::log!("dsh/codex-app: declined desktop browser command");
+                        json!({"id": req_id, "result": approval_result(&method, false, p)})
+                    }
                     Some((action, _reason, detail)) if inline_fast_allow(cfg, &action, &detail) => {
                         crate::log!("dsh/codex-app: inline fast-allow: {action}");
                         json!({"id": req_id, "result": approval_result(&method, true, p)})
@@ -631,66 +673,95 @@ impl Dsh {
             }
             // Notifications.
             match method.as_str() {
-                "item/started" => {
-                    let item = &msg["params"]["item"];
-                    let id = item["id"].as_str().unwrap_or_default().to_string();
-                    let label = match item["type"].as_str().unwrap_or_default() {
-                        "commandExecution" => {
-                            let c = item["command"].as_str().unwrap_or_default();
-                            Some(format!("运行 {}", c.lines().next().unwrap_or(c).chars().take(72).collect::<String>()))
-                        }
-                        "webSearch" => Some(format!("搜索 {}", item["query"].as_str().unwrap_or_default().chars().take(60).collect::<String>())),
-                        _ => None,
-                    };
-                    if let Some(text) = label {
-                        let step = Step { id: id.clone(), kind: "tool".into(), text, ok: None, at_ms: started.elapsed().as_millis() as u64, dur_ms: None };
-                        item_starts.insert(id, std::time::Instant::now());
-                        sink.event(StreamEvent::Step { step: step.clone() });
-                        steps.push(step);
+                "item/started" | "item/completed" => {
+                    let params = &msg["params"];
+                    if params["threadId"].as_str().is_some_and(|thread| thread != active_thread_id)
+                        || (!turn_id.is_empty() && params["turnId"].as_str().is_some_and(|turn| turn != turn_id))
+                    {
+                        continue;
                     }
-                }
-                "item/completed" => {
-                    let item = &msg["params"]["item"];
-                    let id = item["id"].as_str().unwrap_or_default().to_string();
-                    match item["type"].as_str().unwrap_or_default() {
-                        kind @ ("commandExecution" | "webSearch") => {
-                            let ok = kind == "webSearch" || (item["status"] == "completed" && item["exitCode"].as_i64().unwrap_or(0) == 0);
-                            let dur_ms = item_starts.remove(&id).map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
-                            if let Some(s) = steps.iter_mut().find(|s| s.id == id) {
-                                s.ok = Some(ok);
-                                s.dur_ms = Some(dur_ms);
-                            }
-                            sink.event(StreamEvent::StepDone { id, ok, dur_ms });
+                    let item = &params["item"];
+                    let completed = method == "item/completed";
+                    let id = match item["id"].as_str().filter(|id| !id.is_empty()) {
+                        Some(id) => id.to_string(),
+                        None if completed => format!("item-{}", steps.len()),
+                        None => continue,
+                    };
+                    if let Some(mut step) = item_step(item, id.clone(), started) {
+                        if let Some((id, text)) = unphased_message.take() {
+                            push_summary(&mut steps, sink, started, id, &text);
                         }
-                        "fileChange" => {
-                            let files = item["changes"].as_array()
-                                .map(|arr| arr.iter().filter_map(|c| c["path"].as_str().map(|p| short_path(p, ws))).take(3).collect::<Vec<_>>().join("、"))
-                                .unwrap_or_default();
-                            if !files.is_empty() {
-                                let ok = item["status"] != "failed" && item["status"] != "declined";
-                                let step = Step {
-                                    id: if id.is_empty() { format!("edit-{}", steps.len()) } else { id },
-                                    kind: "tool".into(), text: format!("修改 {files}"), ok: Some(ok),
-                                    at_ms: started.elapsed().as_millis() as u64, dur_ms: Some(0),
-                                };
-                                sink.event(StreamEvent::Step { step: step.clone() });
-                                steps.push(step);
+                        if completed {
+                            let beginning = item_starts.remove(&id);
+                            let dur_ms = item["durationMs"].as_u64()
+                                .or_else(|| beginning.map(|(_, at)| at.elapsed().as_millis() as u64))
+                                .unwrap_or(0);
+                            let ok = item_succeeded(item);
+                            if let Some((i, _)) = beginning {
+                                let live = &mut steps[i];
+                                live.ok = Some(ok);
+                                live.dur_ms = Some(dur_ms);
+                                if step.detail.is_some() {
+                                    live.detail = step.detail.clone();
+                                }
+                                sink.event(StreamEvent::StepDone { id, ok, dur_ms, detail: step.detail });
+                                continue;
                             }
+                            step.ok = Some(ok);
+                            step.dur_ms = Some(dur_ms);
+                        } else {
+                            if item_starts.contains_key(&id) {
+                                continue;
+                            }
+                            item_starts.insert(id, (steps.len(), Instant::now()));
+                        }
+                        push_step(&mut steps, sink, step);
+                        continue;
+                    }
+                    if !completed {
+                        continue;
+                    }
+                    match item["type"].as_str().unwrap_or_default() {
+                        "contextCompaction" | "context_compaction" => {
+                            crate::log!("codex: context compacted");
+                            push_step(&mut steps, sink, Step {
+                                id,
+                                kind: "note".into(),
+                                text: "已压缩上下文".into(),
+                                step_type: None,
+                                detail: None,
+                                ok: Some(true),
+                                at_ms: started.elapsed().as_millis() as u64,
+                                dur_ms: None,
+                            });
                         }
                         "agentMessage" => {
                             // Codex calls the model itself, so its replies skip Llm's cleanup.
                             let raw = item["text"].as_str().map(crate::llm::clean_reply).unwrap_or_default();
-                            if !raw.is_empty() {
-                                let (m, facts) = crate::memory::take_remember_tags(&raw);
-                                remembered.extend(facts);
-                                let m = m.trim();
-                                if !m.is_empty() {
-                                    if !answer.is_empty() {
-                                        answer.push_str("\n\n");
-                                        sink.event(StreamEvent::Delta { text: "\n\n".into() });
+                            let (text, facts) = crate::memory::take_remember_tags(&raw);
+                            remembered.extend(facts);
+                            let text = text.trim();
+                            if text.is_empty() {
+                                continue;
+                            }
+                            match item["phase"].as_str() {
+                                Some("commentary") => {
+                                    if let Some((id, text)) = unphased_message.take() {
+                                        push_summary(&mut steps, sink, started, id, &text);
                                     }
-                                    answer.push_str(m);
-                                    sink.event(StreamEvent::Delta { text: m.to_string() });
+                                    push_summary(&mut steps, sink, started, id, text);
+                                }
+                                Some("partial_answer" | "final_answer") => {
+                                    if let Some((id, text)) = unphased_message.take() {
+                                        push_summary(&mut steps, sink, started, id, &text);
+                                    }
+                                    push_answer(&mut answer, sink, text);
+                                }
+                                _ => {
+                                    // Older servers can omit the phase. Further tool work means this was narration.
+                                    if let Some((id, text)) = unphased_message.replace((id, text.to_string())) {
+                                        push_summary(&mut steps, sink, started, id, &text);
+                                    }
                                 }
                             }
                         }
@@ -719,9 +790,13 @@ impl Dsh {
                 _ => {}
             }
         }
+        if let Some((_, text)) = unphased_message {
+            push_answer(&mut answer, sink, &text);
+        }
         control.steer_tx.lock().unwrap().take();
         control.child.lock().unwrap().take();
         remove_temp_images();
+        drop(kit_turn);
         let ok = matches!(outcome, Some(Ok(()))) && control.check().is_ok();
         if ok {
             self.return_warm(proc);
@@ -730,7 +805,17 @@ impl Dsh {
         }
         control.check()?;
         if let Err(reason) = outcome.unwrap_or(Ok(())) {
-            let reason = plan_error_hint(&reason);
+            let reason = if matches!(auth, CodexAuth::ChatGpt { .. })
+                && (reason.contains(PLAN_UNSUPPORTED_CAPABILITY)
+                    || last_error.as_deref().is_some_and(|error| error.contains(PLAN_UNSUPPORTED_CAPABILITY)))
+            {
+                // A rejected item can already be in the persisted thread. Keep the
+                // history on disk and start a fresh Codex thread on the next message.
+                self.codex_app_threads.lock().unwrap().remove(session);
+                "ChatGPT 套餐拒绝了本次 Codex 请求中的不兼容内容。下一条消息会开启新的 Codex 上下文，请重发要继续的指令。".into()
+            } else {
+                plan_error_hint(&reason)
+            };
             let partial: String = answer.trim().chars().take(2000).collect();
             return Err(if partial.is_empty() { format!("Codex 失败：{reason}") } else { format!("Codex 失败：{reason}\n\n失败前已输出：\n{partial}") });
         }
@@ -774,22 +859,93 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// Paths read better short: relative to the workspace, else the last three components.
-fn short_path(text: &str, workspace: &Path) -> String {
-    let p = Path::new(text);
-    if !p.is_absolute() {
-        return text.to_string();
+fn item_step(item: &Value, id: String, started: Instant) -> Option<Step> {
+    let (step_type, text, detail) = match item["type"].as_str()? {
+        "commandExecution" => ("command", "Running a command", item["command"].as_str().map(str::to_string)),
+        "fileChange" => (
+            "file", "Editing files",
+            item["changes"].as_array().map(|changes| {
+                changes.iter().filter_map(|change| change["path"].as_str()).collect::<Vec<_>>().join("\n")
+            }),
+        ),
+        "imageView" => ("file", "Reading files", item["path"].as_str().map(str::to_string)),
+        "mcpToolCall" | "dynamicToolCall" | "collabToolCall" | "collabAgentToolCall" => {
+            let name = item["tool"].as_str().unwrap_or_default();
+            let name = match item["server"].as_str() {
+                Some(server) => format!("{server}/{name}"),
+                None => name.to_string(),
+            };
+            let args = item.get("arguments").filter(|args| !args.is_null())
+                .and_then(|args| serde_json::to_string_pretty(args).ok())
+                .or_else(|| item["prompt"].as_str().map(str::to_string));
+            ("tool", "Using a tool", Some(match args {
+                Some(args) if !name.is_empty() => format!("{name}\n{args}"),
+                Some(args) => args,
+                None => name,
+            }))
+        }
+        "webSearch" => (
+            "tool", "Using a tool",
+            item.get("action").filter(|action| !action.is_null())
+                .and_then(|action| serde_json::to_string_pretty(action).ok())
+                .or_else(|| item["query"].as_str().map(str::to_string)),
+        ),
+        _ => return None,
+    };
+    Some(Step {
+        id,
+        kind: "tool".into(),
+        text: text.into(),
+        step_type: Some(step_type.into()),
+        detail: detail.filter(|value| !value.trim().is_empty()),
+        ok: None,
+        at_ms: started.elapsed().as_millis() as u64,
+        dur_ms: None,
+    })
+}
+
+fn item_succeeded(item: &Value) -> bool {
+    item["status"].as_str().is_none_or(|status| status == "completed")
+        && item["exitCode"].as_i64().unwrap_or(0) == 0
+        && item["success"].as_bool().unwrap_or(true)
+}
+
+fn push_step(steps: &mut Vec<Step>, sink: &dyn TurnSink, step: Step) {
+    sink.event(StreamEvent::Step { step: step.clone() });
+    steps.push(step);
+}
+
+fn push_answer(answer: &mut String, sink: &dyn TurnSink, text: &str) {
+    let text = if answer.is_empty() { text.to_string() } else { format!("\n\n{text}") };
+    answer.push_str(&text);
+    sink.event(StreamEvent::Delta { text });
+}
+
+fn concise_summary(text: &str) -> String {
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let excerpt = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
+    let mut chars = excerpt.chars();
+    let mut summary: String = chars.by_ref().take(140).collect();
+    if chars.next().is_some() || lines.next().is_some() {
+        summary.push('…');
     }
-    if let Ok(rel) = p.strip_prefix(workspace) {
-        let rel = rel.to_string_lossy();
-        return if rel.is_empty() { ".".into() } else { rel.into_owned() };
+    summary
+}
+
+fn push_summary(steps: &mut Vec<Step>, sink: &dyn TurnSink, started: Instant, id: String, text: &str) {
+    let text = concise_summary(text);
+    if !text.is_empty() {
+        push_step(steps, sink, Step {
+            id,
+            kind: "note".into(),
+            text,
+            step_type: Some("summary".into()),
+            detail: None,
+            ok: None,
+            at_ms: started.elapsed().as_millis() as u64,
+            dur_ms: None,
+        });
     }
-    let parts: Vec<_> = p.components().collect();
-    if parts.len() <= 4 {
-        return text.to_string();
-    }
-    let tail: PathBuf = parts[parts.len() - 3..].iter().collect();
-    format!("…/{}", tail.to_string_lossy())
 }
 
 /// Who pays for a turn run by Codex app-server.
@@ -833,12 +989,32 @@ const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
     "model_providers.openai_chatgpt_plan.wire_api=\"responses\"",
     "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
     "model_providers.openai_chatgpt_plan.supports_websockets=false",
+    // SIWC rejects subagent messages. Current Codex uses agents.enabled for
+    // the legacy backend, while older versions use features.multi_agent.
+    "agents.enabled=false",
+    "features.multi_agent=false",
+    "features.multi_agent_v2=false",
 ];
 
 /// Non-destructive requests under `approvals: "smart"` are allowed synchronously inline
 /// right inside the Codex RPC loop — no `spawn`, no `oneshot`, and no per-step DB write.
 fn inline_fast_allow(cfg: &Config, action: &str, detail: &str) -> bool {
     cfg.approvals == "smart" && crate::autoreview::destructive(detail, action).is_none()
+}
+
+fn approval_command(command: &Value) -> String {
+    if let Some(text) = command.as_str() {
+        return text.to_owned();
+    }
+    // Older Codex servers send argv. Preserve argument boundaries for executables
+    // with spaces in the path and for scripts passed to a shell.
+    command.as_array().into_iter().flatten().filter_map(Value::as_str).map(|arg| {
+        if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || "'\";&|()<>".contains(c)) {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        } else {
+            arg.to_owned()
+        }
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// Summarize a file-change approval request's target files so auto review sees
@@ -1213,8 +1389,34 @@ pub fn resolve_codex_proxy(cfg: &Config) -> Option<String> {
 }
 
 #[cfg(test)]
-mod queue_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_steps_keep_full_details() {
+        let started = Instant::now();
+        let command = "  printf '%s\\n' 'a b'\nls -la";
+        let item = json!({"type": "commandExecution", "command": command, "status": "completed", "exitCode": 1});
+        let step = item_step(&item, "c".into(), started).unwrap();
+        assert_eq!(step.step_type.as_deref(), Some("command"));
+        assert_eq!(step.text, "Running a command");
+        assert_eq!(step.detail.as_deref(), Some(command));
+        assert!(!item_succeeded(&item));
+
+        let reasoning = json!({"type": "reasoning", "summary": ["One", "Two"], "content": ["internal"]});
+        assert!(item_step(&reasoning, "r".into(), started).is_none());
+
+        let paths = ["/work/a", "/work/b", "/work/c", "/work/d"];
+        let changes: Vec<_> = paths.iter().map(|path| json!({"path": path})).collect();
+        let files = item_step(&json!({"type": "fileChange", "changes": changes}), "f".into(), started).unwrap();
+        assert_eq!(files.step_type.as_deref(), Some("file"));
+        assert_eq!(files.detail.unwrap(), paths.join("\n"));
+
+        let mcp = json!({"type": "mcpToolCall", "server": "docs", "tool": "read", "arguments": {"path": "a b.md"}});
+        let tool = item_step(&mcp, "t".into(), started).unwrap();
+        assert_eq!(tool.step_type.as_deref(), Some("tool"));
+        assert_eq!(tool.detail.as_deref(), Some("docs/read\n{\n  \"path\": \"a b.md\"\n}"));
+    }
 
     #[test]
     fn approvals_are_answered_in_each_methods_shape() {
@@ -1272,6 +1474,11 @@ mod queue_tests {
         cfg.approvals = "smart".into();
         assert!(inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
         assert!(inline_fast_allow(&cfg, "修改沙盒外的文件", "update: /Users/u/Desktop/out.pptx"));
+        let browser = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        let naked = approval_command(&json!([browser, "--headless"]));
+        assert!(!inline_fast_allow(&cfg, "运行 Chrome", &naked));
+        let isolated = approval_command(&json!([browser, "--headless", "--user-data-dir=/tmp/my profile"]));
+        assert!(!inline_fast_allow(&cfg, "运行 Chrome", &isolated));
         assert!(!inline_fast_allow(&cfg, "运行 rm -rf tmp", "rm -rf /Users/u/Desktop/tmp"));
         assert!(!inline_fast_allow(&cfg, "修改沙盒外的文件", "delete-file: /Users/u/Desktop/old.pptx"));
         cfg.approvals = "ask".into();

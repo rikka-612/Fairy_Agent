@@ -57,6 +57,19 @@ fn f(name: &str, description: &str, parameters: Value) -> Value {
     json!({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}})
 }
 
+pub(super) const CDP_BROWSER: &str = "cdp_browser";
+pub(super) const COMPUTER_USE: &str = "computer_use";
+
+fn mcp_computer_tools() -> [Value; 2] {
+    [
+        f(CDP_BROWSER, "Drive Fairy's isolated headless browser for webpages and local HTML previews. Open a page, inspect or interact with it, capture a PNG screenshot, and close the browser. Each Codex turn has its own preview session.", crate::computer::mcp::browser_schema()),
+        f(COMPUTER_USE, "Ask Fairy to complete a desktop GUI task in the named app. The user must approve the request in Fairy. Waits for the result and supports Fairy's Esc emergency stop. For webpage previews and screenshots, use cdp_browser.", json!({"type": "object", "properties": {
+            "target_app": {"type": "string", "description": "Name of the desktop application to operate."},
+            "goal": {"type": "string", "description": "What Fairy should do in the app. This is shown in the consent card."}
+        }, "required": ["target_app", "goal"], "additionalProperties": false})),
+    ]
+}
+
 /// Plain tools every executor can use: the main chat, desktop and browser tasks, and Codex
 /// tasks (through `serve`). They act only on what their arguments name.
 pub const SHARED: &[&str] = &[

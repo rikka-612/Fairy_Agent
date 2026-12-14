@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280" width="280" height="280" role="img" aria-label="两团纯2D粘滞合上又分开并慢速旋转的循环动画">
+  <defs>
+    <filter id="clay-goo" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="26" result="blur" />
+      <feColorMatrix in="blur" mode="matrix"
+        values="1 0 0 0 0
+                0 1 0 0 0
+                0 0 1 0 0
+                0 0 0 56 -22" result="goo" />
+    </filter>
+  </defs>
+
+  <g filter="url(#clay-goo)">
+    <g>
+      <animateTransform
+        attributeName="transform"
+        type="rotate"
+        from="0 140 140"
+        to="360 140 140"
+        dur="6s"
+        repeatCount="indefinite" />
+
+      <ellipse cx="140" cy="140" rx="36" ry="36" fill="#6ABCE2">
+        <animate
+          attributeName="cx"
+          values="128; 125; 81; 79; 83; 128"
+          keyTimes="0; 0.14; 0.46; 0.56; 0.68; 1"
+          calcMode="spline"
+          keySplines="0.45 0.05 0.55 0.95; 0.55 0.02 0.25 1; 0.35 0 0.65 1; 0.45 0.05 0.55 0.95; 0.42 0 0.22 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+        <animate
+          attributeName="rx"
+          values="37; 38; 40; 34; 36; 37"
+          keyTimes="0; 0.14; 0.40; 0.54; 0.70; 1"
+          calcMode="spline"
+          keySplines="0.4 0 0.6 1; 0.5 0 0.3 1; 0.2 0.8 0.4 1; 0.4 0 0.6 1; 0.4 0 0.2 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+        <animate
+          attributeName="ry"
+          values="36; 35; 32; 38; 36; 36"
+          keyTimes="0; 0.14; 0.40; 0.54; 0.70; 1"
+          calcMode="spline"
+          keySplines="0.4 0 0.6 1; 0.5 0 0.3 1; 0.2 0.8 0.4 1; 0.4 0 0.6 1; 0.4 0 0.2 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+      </ellipse>
+
+      <ellipse cx="140" cy="140" rx="36" ry="36" fill="#6ABCE2">
+        <animate
+          attributeName="cx"
+          values="152; 155; 199; 201; 197; 152"
+          keyTimes="0; 0.14; 0.46; 0.56; 0.68; 1"
+          calcMode="spline"
+          keySplines="0.45 0.05 0.55 0.95; 0.55 0.02 0.25 1; 0.35 0 0.65 1; 0.45 0.05 0.55 0.95; 0.42 0 0.22 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+        <animate
+          attributeName="rx"
+          values="37; 38; 40; 34; 36; 37"
+          keyTimes="0; 0.14; 0.40; 0.54; 0.70; 1"
+          calcMode="spline"
+          keySplines="0.4 0 0.6 1; 0.5 0 0.3 1; 0.2 0.8 0.4 1; 0.4 0 0.6 1; 0.4 0 0.2 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+        <animate
+          attributeName="ry"
+          values="36; 35; 32; 38; 36; 36"
+          keyTimes="0; 0.14; 0.40; 0.54; 0.70; 1"
+          calcMode="spline"
+          keySplines="0.4 0 0.6 1; 0.5 0 0.3 1; 0.2 0.8 0.4 1; 0.4 0 0.6 1; 0.4 0 0.2 1"
+          dur="1.4s"
+          repeatCount="indefinite" />
+      </ellipse>
+    </g>
+  </g>
+</svg>

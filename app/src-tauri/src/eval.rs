@@ -114,7 +114,7 @@ pub fn main() {
                 let n: usize = flag("sessions").and_then(|v| v.parse().ok()).unwrap_or(1);
                 c.turns = (0..n)
                     .flat_map(|i| pair_turns(&all[0]["haystack_sessions"][i]))
-                    .map(|(q, a)| Turn { question: q, answer: a, model: String::new(), context: None, steps: Vec::new(), screen: false, memory: Vec::new() })
+                    .map(|(q, a)| Turn { question: q, answer: a, model: String::new(), context: None, steps: Vec::new(), started_ms: None, dur_ms: None, screen: false, memory: Vec::new() })
                     .collect();
                 let text = memory::card_text(&c, "");
                 println!("card prompt: {} chars", text.chars().count());
@@ -461,6 +461,8 @@ async fn ingest(ctx: &Ctx, name: &str, sessions: &[Session]) -> Option<Ingested>
                     model: String::new(),
                     context: None,
                     steps: Vec::new(),
+                    started_ms: None,
+                    dur_ms: None,
                     screen: false,
                     memory: Vec::new(),
                 })

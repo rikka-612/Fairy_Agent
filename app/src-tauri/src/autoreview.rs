@@ -5,9 +5,8 @@
 //! Codex's sandbox often can't start, it asks before every command. The user wants
 //! only destructive / extremely dangerous requests to need a second look:
 //!
-//! 1. Local fast path: `destructive()` checks the request first. Anything that doesn't
-//!    look like deleting, wiping, or destroying data is allowed immediately without
-//!    waiting for a model call.
+//! 1. Local fast path: `destructive()` checks for risky requests first. Commands that
+//!    could disrupt a desktop browser are blocked by the Codex approval handler.
 //! 2. Model check (only when the local rule flags a destructive-looking request): the
 //!    light background model checks whether it only touches the agent's own workspace,
 //!    temp/scratch files, or is explicitly what the user asked for; otherwise the user
@@ -72,8 +71,15 @@ const DESTRUCTIVE: &[(&str, &str)] = &[
     ("uninstall", "卸载软件"),
 ];
 
+const BROWSER_QUIT: &str = "退出用户浏览器";
+const BROWSER_LAUNCH: &str = "启动桌面浏览器";
+
 /// The first destructive-looking thing in a request, if any.
 pub fn destructive(detail: &str, action: &str) -> Option<&'static str> {
+    // Use the full command so browser launches inside scripts are visible.
+    if let Some(risk) = browser_risk(detail) {
+        return Some(risk);
+    }
     let hay = format!(" {} {}", detail.to_lowercase(), action.to_lowercase());
     // A needle that starts with a letter must start a word ("rm " in "rm -r", not in
     // "perform ").
@@ -94,6 +100,157 @@ pub fn destructive(detail: &str, action: &str) -> Option<&'static str> {
     DESTRUCTIVE.iter().find(|(needle, _)| at_word(needle)).map(|(_, what)| *what)
 }
 
+fn executable_name(word: &str) -> String {
+    let mut name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+    if name.ends_with(".exe") {
+        name.truncate(name.len() - ".exe".len());
+    }
+    name
+}
+
+// Split command groups and arguments while keeping quoted paths, scripts and
+// process patterns together. This is a command-text heuristic, not a shell evaluator.
+fn shell_commands(detail: &str) -> Vec<(Vec<String>, char)> {
+    let mut commands = Vec::new();
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = detail.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') && chars.peek().is_some_and(|next| {
+                matches!(next, '\\' | '"' | '\n')
+                    || (quote.is_none() && matches!(next, '\'' | ' ' | '\t' | ';' | '|' | '&' | '(' | ')'))
+            }) => {
+                let next = chars.next().unwrap();
+                if next != '\n' {
+                    word.push(next);
+                }
+            }
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            c if quote.is_some() => word.push(c),
+            c if c.is_whitespace() || ";&|()<>".contains(c) => {
+                if !word.is_empty() {
+                    args.push(std::mem::take(&mut word));
+                }
+                match c {
+                    '\n' | ';' | '&' | '|' | '(' | ')' => {
+                        commands.push((std::mem::take(&mut args), c));
+                    }
+                    '<' | '>' => args.push(c.to_string()),
+                    _ => {}
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        args.push(word);
+    }
+    commands.push((args, '\0'));
+    commands
+}
+
+fn browser_target(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "chrome" | "google-chrome" | "google-chrome-stable" | "chromium" | "chromium-browser"
+                | "safari" | "arc" | "brave" | "brave-browser" | "msedge" | "edge"
+                | "microsoft-edge" | "microsoft-edge-stable" | "firefox"
+        )
+    })
+}
+
+fn browser_executable(word: &str) -> bool {
+    let name = executable_name(word);
+    let name = name.strip_suffix(".app").unwrap_or(&name);
+    matches!(name, "google chrome" | "microsoft edge" | "brave browser")
+        || (browser_target(name) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+}
+
+fn browser_script_risk(script: &str) -> Option<&'static str> {
+    if !browser_target(script) {
+        return None;
+    }
+    let quits = script.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| {
+        matches!(word.to_ascii_lowercase().as_str(),
+            "quit" | "kill" | "pkill" | "killall" | "taskkill" | "stop-process" | "spps")
+    });
+    Some(if quits { BROWSER_QUIT } else { BROWSER_LAUNCH })
+}
+
+fn browser_command_risk(words: &[String], piped_browser: bool, source: &str) -> Option<&'static str> {
+    let is_prefix = |word: &String| {
+        matches!(word.as_str(), "env" | "exec" | "command" | "nohup" | "sudo" | "time" | "if" | "then" | "else" | "elif" | "do" | "!")
+            || word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
+    };
+    let first = words.iter().position(|word| !is_prefix(word))?;
+    let (program, args) = words[first..].split_first()?;
+    let name = executable_name(program);
+    let targets_browser = || args.iter().any(|arg| browser_target(arg));
+    let heredoc = args.windows(2).any(|pair| pair[0] == "<" && pair[1] == "<");
+    if browser_executable(program) {
+        return Some(BROWSER_LAUNCH);
+    }
+    match name.as_str() {
+        "pkill" | "killall" | "taskkill" if targets_browser() => Some(BROWSER_QUIT),
+        "stop-process" | "spps" if piped_browser || targets_browser() => Some(BROWSER_QUIT),
+        "kill" if piped_browser || targets_browser()
+            || args.iter().any(|arg| browser_target(&arg.replace('_', " ")))
+            || (args.last().is_some_and(|arg| arg == "$") && browser_target(source)) => Some(BROWSER_QUIT),
+        "open" | "xdg-open" | "start" | "start-process" | "saps"
+            if args.iter().any(|arg| browser_executable(arg))
+                || (name == "open" && args.windows(2).any(|pair| {
+                    matches!(pair[0].as_str(), "-a" | "-b") && browser_target(&pair[1])
+                })) => Some(BROWSER_LAUNCH),
+        // Approval text can also display a multiword executable name without quotes.
+        "google" | "brave" if targets_browser() => Some(BROWSER_LAUNCH),
+        "sh" | "bash" | "zsh" | "fish" | "cmd" | "powershell" | "pwsh" => {
+            if heredoc {
+                return browser_script_risk(source);
+            }
+            let script_flag = args.iter().position(|arg| {
+                let arg = arg.to_ascii_lowercase();
+                matches!(arg.as_str(), "/c" | "/k" | "-command" | "-c")
+                    || (matches!(name.as_str(), "sh" | "bash" | "zsh") && matches!(arg.as_str(), "-lc" | "-cl"))
+            })?;
+            match &args[script_flag + 1..] {
+                [script] => browser_risk(script),
+                [script, ..] if matches!(name.as_str(), "sh" | "bash" | "zsh" | "fish") => browser_risk(script),
+                tail => browser_command_risk(tail, false, source),
+            }
+        }
+        // Inspect inline script arguments and the original heredoc body, where executable
+        // paths can be quoted strings passed to subprocess or child_process.
+        "node" | "nodejs" | "bun" | "deno" | "osascript" => {
+            if heredoc { browser_script_risk(source) } else { browser_script_risk(&args.join(" ")) }
+        }
+        name if name.strip_prefix("python").is_some_and(|suffix| {
+            suffix.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        }) => {
+            if heredoc { browser_script_risk(source) } else { browser_script_risk(&args.join(" ")) }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn browser_risk(detail: &str) -> Option<&'static str> {
+    let mut piped_browser = false;
+    for (words, separator) in shell_commands(detail) {
+        if let Some(risk) = browser_command_risk(&words, piped_browser, detail) {
+            return Some(risk);
+        }
+        piped_browser = separator == '|'
+            && words.first().is_some_and(|word| word.eq_ignore_ascii_case("get-process"))
+            && words[1..].iter().any(|arg| browser_target(arg));
+    }
+    None
+}
+
 const PROMPT: &str = "你在替用户复核一个被本地规则拦下的高风险权限请求（涉及删除、清空、格式化、强制覆盖等可能丢数据的操作）。\n\
 放行（allow）：仅当它只动助手工作目录里的东西（那是它自己的地方）、临时目录、这次任务自己生成的中间文件，\
 或者正是用户在任务目标里明确要求删除、清理、重置或修改/导出的目标文件。\n\
@@ -108,6 +265,9 @@ pub async fn review(llm: &Llm, cfg: &Config, goal: &str, workspace: &str, action
     let Some(what) = destructive(detail, action) else {
         return Verdict::Allow("不涉及删除等危险操作".into());
     };
+    if matches!(what, BROWSER_QUIT | BROWSER_LAUNCH) {
+        return Verdict::Ask(format!("涉及{what}，需要确认"));
+    }
     let goal_text: String = goal.chars().take(1500).collect();
     let detail_text: String = detail.chars().take(3000).collect();
     let msgs = vec![
@@ -139,7 +299,7 @@ fn verdict(v: &Value, flagged: &str) -> Verdict {
 
 #[cfg(test)]
 mod tests {
-    use super::{destructive, verdict, Verdict};
+    use super::{destructive, verdict, Verdict, BROWSER_LAUNCH, BROWSER_QUIT};
     use serde_json::json;
 
     /// Live check against the configured model:
@@ -209,6 +369,91 @@ mod tests {
         assert_eq!(destructive("git push --force origin main", ""), Some("强制推送覆盖远端历史"));
         assert_eq!(destructive("winget uninstall vlc", ""), Some("卸载软件"));
         assert_eq!(destructive("sqlite3 a.db \"DROP TABLE users;\"", ""), Some("删除数据表"));
+    }
+
+    #[test]
+    fn desktop_browser_launches_are_flagged_regardless_of_profile() {
+        for command in [
+            "Google Chrome --headless --screenshot",
+            "'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --headless --screenshot",
+            r#"& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless"#,
+            "'Brave Browser' --headless",
+            "chromium --headless --user-data-dir=/tmp/test --user-data-dir=''",
+            "chrome --user-data-dir /tmp/test",
+            "chrome -- --user-data-dir=/tmp/test",
+            "chrome > --user-data-dir=/tmp/test",
+            "google-chrome --headless; echo --user-data-dir=/tmp/test",
+            r#"/bin/zsh -lc 'chromium --headless; echo "--user-data-dir=/tmp/test"'"#,
+            "Google Chrome --headless=new --user-data-dir=/tmp/test --screenshot=out.png",
+            "'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' --headless=new --user-data-dir=/tmp/test --screenshot=out.png",
+            r#"profile=$(mktemp -d); chromium --headless --user-data-dir="$profile""#,
+            r#"& "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless "--user-data-dir=$env:TEMP\fairy""#,
+            r#"open -na "/Applications/Google Chrome.app" --args --user-data-dir=/tmp/test"#,
+            r#"open -a Arc"#,
+            "msedge --user-data-dir=/tmp/test",
+            r#"cmd.exe /c start "" chrome.exe --user-data-dir=test"#,
+            r#"Start-Process -FilePath "Brave Browser" -ArgumentList "--user-data-dir=test""#,
+            r#"osascript -e 'tell application "Google Chrome" to activate'"#,
+        ] {
+            assert_eq!(destructive(command, ""), Some(BROWSER_LAUNCH), "{command}");
+        }
+    }
+
+    #[test]
+    fn browser_invocations_inside_scripts_are_flagged() {
+        for command in [
+            r#"python3 - <<'PY'
+import subprocess
+subprocess.run(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--user-data-dir=/tmp/test"])
+PY"#,
+            r#"node <<'JS'
+const { execFile } = require("node:child_process");
+execFile("C:/Program Files/Google/Chrome/Application/chrome.exe", ["--user-data-dir=/tmp/test"]);
+JS"#,
+            r#"python3.12 -c 'import subprocess; subprocess.run(["msedge", "--user-data-dir=test"])'"#,
+            r#"node -e 'require("node:child_process").execFile("Arc", ["--user-data-dir=/tmp/test"])'"#,
+        ] {
+            assert_eq!(destructive(command, ""), Some(BROWSER_LAUNCH), "{command}");
+        }
+    }
+
+    #[test]
+    fn browser_termination_is_flagged_regardless_of_profile() {
+        for command in [
+            r#"killall "Google Chrome""#,
+            r#"pkill -f "Google Chrome""#,
+            "pkill -f 'Chrome|.*--user-data-dir=/tmp/test'",
+            "pkill -vf 'Chrome.*--user-data-dir=/tmp/test'",
+            "pkill -f 'Chrome.*--user-data-dir=/tmp/../Users/me'",
+            "killall Safari; echo --user-data-dir=/tmp/test",
+            "taskkill.exe /F /IM msedge.exe",
+            r#"taskkill /F /FI "IMAGENAME eq firefox.exe""#,
+            "Stop-Process -Name 'Brave Browser', Arc",
+            r#"pwsh -NoProfile -Command "Get-Process firefox | Stop-Process -Force""#,
+            r#"osascript -e 'tell application "Safari" to quit'"#,
+            "pkill -f 'Google Chrome.*--user-data-dir=/tmp/test'",
+            r#"kill -TERM "$chrome_pid""#,
+            "kill $(pgrep -x chrome)",
+            r#"node -e 'require("node:child_process").exec("killall Google\\ Chrome")'"#,
+            r#"python - <<'PY'
+import subprocess
+subprocess.run(["pkill", "-f", "Brave Browser"])
+PY"#,
+        ] {
+            assert_eq!(destructive(command, ""), Some(BROWSER_QUIT), "{command}");
+        }
+    }
+
+    #[test]
+    fn browser_mentions_outside_invocations_can_use_fast_allow() {
+        for command in [
+            r#"rg 'killall "Google Chrome"' notes.md"#,
+            "python3 -c 'print(123)'",
+            "node --version",
+        ] {
+            let action = format!("运行 {}", command.chars().take(72).collect::<String>());
+            assert_eq!(destructive(command, &action), None, "{command}");
+        }
     }
 
     #[test]

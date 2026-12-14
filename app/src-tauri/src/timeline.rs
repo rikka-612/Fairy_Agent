@@ -193,7 +193,7 @@ mod tests {
 
     fn conv(q: &str) -> Conversation {
         let mut c = Conversation::new("Code");
-        c.push(Turn { question: q.into(), answer: "a".into(), model: "m".into(), context: None, steps: vec![], screen: false, memory: vec![] });
+        c.push(Turn { question: q.into(), answer: "a".into(), model: "m".into(), context: None, steps: vec![], started_ms: None, dur_ms: None, screen: false, memory: vec![] });
         c
     }
 

@@ -33,6 +33,7 @@ export default function Dock() {
   const [landed, setLanded] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [fading, setFading] = useState(false);
+  const [visible, setVisible] = useState(false);
   const [dragging, setDragging] = useState(false);
   const eyeRef = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLElement | null>(null);
@@ -72,6 +73,7 @@ export default function Dock() {
         eyeAnimRef.current?.cancel();
         eyeAnimRef.current = null;
         invoke<PresenceState>("presence_state").then(setPres).catch(() => {});
+        setVisible(true);
         setShown((n) => n + 1);
         setLanded(false);
         setLeaving(false);
@@ -106,6 +108,7 @@ export default function Dock() {
         setEyeGlitch(null);
         setLanded(true);
       }),
+      listen("window:hidden", () => setVisible(false), { target: "dock" }),
       listen("dock:recall", () => recall()),
     ];
     return () => subs.forEach((s) => s.then((f) => f()));
@@ -115,19 +118,19 @@ export default function Dock() {
   // Nothing to say: fade out 5 s after landing (paused only while actively dragging;
   // pointer hover is unreliable when a floating window flies past or hides under a stationary cursor).
   useEffect(() => {
-    if (!landed || pres.stay || showComputerUse || leaving || dragging || fading) return;
+    if (!visible || !landed || pres.stay || showComputerUse || leaving || dragging || fading) return;
     const t = window.setTimeout(() => setFading(true), IDLE_TTL_MS);
     return () => clearTimeout(t);
-  }, [landed, pres.stay, showComputerUse, leaving, dragging, fading]);
+  }, [visible, landed, pres.stay, showComputerUse, leaving, dragging, fading]);
 
   // Once the fade-out finishes, let Rust hide the dock window.
   useEffect(() => {
-    if (!fading) return;
+    if (!visible || !fading) return;
     const t = window.setTimeout(() => {
       if (!busy.current) invoke("dock_expired");
     }, FADE_MS);
     return () => clearTimeout(t);
-  }, [fading]);
+  }, [visible, fading]);
 
   // A little hop when a task is done, so the result gets noticed.
   useEffect(() => {
@@ -420,7 +423,7 @@ export default function Dock() {
         onPointerUp={onEyePointerUp}
         onPointerCancel={onEyePointerUp}
       >
-        <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={eyeGlitch} />
+        <FairyEye key={shown} size={EYE.size} state={eyeState} glitch={visible ? eyeGlitch : null} still={!visible} />
         {landed && pres.active > 1 && <span className="dock-badge">{pres.active}</span>}
         {landed && pres.active <= 1 && (pres.deferredCount ?? 0) > 0 && <span className="dock-badge quiet">{pres.deferredCount}</span>}
       </div>

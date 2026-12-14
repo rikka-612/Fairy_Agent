@@ -261,13 +261,13 @@ html:not(.vibrant) .card.glass {
 }
 .card-stage.intro:not(.leaving) { animation: zzz-card-in 0.46s var(--pop) 0.04s both; }
 .card-stage.morph { filter: drop-shadow(0 0 0 #000) drop-shadow(0 6px 10px rgba(0, 0, 0, 0.6)); }
+.card-stage.intro:not(.leaving, .docking) { filter: none; }
 /* A light band sweeps across once when the card opens. */
 .card-stage.intro .card-inner::after {
   content: "";
   position: absolute;
   inset: 0;
   background: linear-gradient(105deg, transparent 38%, rgba(255, 164, 27, 0.10) 46%, rgba(255, 255, 255, 0.12) 50%, transparent 58%);
-  background-size: 260% 100%;
   pointer-events: none;
   animation: zzz-sweep 0.75s var(--cut) 0.12s both;
 }
@@ -333,6 +333,8 @@ html:not(.vibrant) .card.glass {
 .main-row.fairy { gap: 10px; }
 .main-say { max-width: calc(100% - 76px); }
 .turn + .turn { border-top: 2px dotted var(--line-strong); }
+
+html:not(.zzz-off) .thinking-indicator { background-color: var(--amber); }
 
 .shimmer {
   font: italic 700 13px/1.4 var(--font-display);
@@ -439,7 +441,7 @@ html:not(.vibrant) .card.glass {
   background: repeating-linear-gradient(-60deg, rgba(255, 225, 26, 0.12) 0 6px, transparent 6px 14px), var(--ink);
   color: var(--signal);
 }
-:is(.agent-tag, .dock-badge, .history-badge, .screen-badge) { color: var(--on-accent); }
+:is(.dock-badge, .history-badge, .screen-badge) { color: var(--on-accent); }
 
 /* In-chat forms and setup cards. */
 .mail-form, .wx-card {
@@ -542,16 +544,16 @@ html:not(.vibrant) .card.glass {
   0% { opacity: 0; transform: translateY(-8px) scale(0.94); }
   100% { opacity: 1; transform: none; }
 }
-/* Opening: a quick overshoot with a chromatic flicker, like a screen switching on. */
+/* Opening: a quick overshoot and settle. */
 @keyframes zzz-card-in {
-  0% { opacity: 0; transform: translateY(12px) scale(0.95); filter: drop-shadow(-4px 0 0 rgba(46, 224, 255, 0.6)) drop-shadow(4px 0 0 rgba(255, 59, 92, 0.6)) brightness(1.6); }
-  35% { opacity: 1; filter: drop-shadow(-2px 0 0 rgba(46, 224, 255, 0.4)) drop-shadow(2px 0 0 rgba(255, 59, 92, 0.4)) brightness(1.15); }
-  55% { transform: translateY(-2px) scale(1.01); }
-  100% { opacity: 1; transform: none; filter: none; }
+  0% { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.95); }
+  35% { opacity: 1; }
+  55% { transform: translate3d(0, -2px, 0) scale(1.01); }
+  100% { opacity: 1; transform: none; }
 }
 @keyframes zzz-sweep {
-  from { background-position: 100% 0; opacity: 1; }
-  to { background-position: 0% 0; opacity: 0; }
+  from { transform: translate3d(-120%, 0, 0); }
+  to { transform: translate3d(120%, 0, 0); }
 }
 @keyframes zzz-shake {
   0%, 100% { transform: none; }

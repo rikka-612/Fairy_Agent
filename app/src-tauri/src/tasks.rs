@@ -10,13 +10,36 @@
 //! the app quit comes back as failed.
 
 use crate::memory::MemoryOp;
-use crate::session::Step;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 const MAX_TASKS: usize = 50;
+
+/// A timeline entry shared by running tasks and saved conversation turns.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub id: String,
+    /// "tool" or "note".
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Whether the step succeeded, if it has an outcome.
+    pub ok: Option<bool>,
+    pub at_ms: u64,
+    pub dur_ms: Option<u64>,
+}
+
+impl Step {
+    pub fn is_tool(&self) -> bool {
+        self.kind == "tool" && self.step_type.as_deref() != Some("think")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -155,7 +178,8 @@ impl Task {
             ),
             TaskState::Running => (
                 "running",
-                self.steps.iter().rev().find(|s| s.kind == "tool").map(|s| s.text.clone()).unwrap_or_else(|| "agent 启动中".into()),
+                self.steps.iter().rev().find(|s| s.is_tool())
+                    .map(|s| s.text.clone()).unwrap_or_else(|| "Thinking".into()),
             ),
             TaskState::Done => ("done", one_line(&self.answer, 80)),
             TaskState::Failed | TaskState::Stopped => (
@@ -428,6 +452,21 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_steps_accept_legacy_rows_and_omit_empty_metadata() {
+        let legacy = serde_json::json!({
+            "id": "s1", "kind": "tool", "text": "运行 git status",
+            "ok": true, "atMs": 2, "durMs": 400,
+        });
+        let mut step: Step = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&step).unwrap(), legacy);
+        step.step_type = Some("command".into());
+        step.detail = Some("git status".into());
+        let value = serde_json::to_value(&step).unwrap();
+        assert_eq!(value["stepType"], "command");
+        assert_eq!(value["detail"], "git status");
+    }
 
     fn store(db: &std::sync::Arc<crate::db::Db>) -> crate::db::DocStore {
         crate::db::DocStore::new(db.clone(), "tasks")

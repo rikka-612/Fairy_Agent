@@ -22,9 +22,15 @@ pub enum StreamEvent {
     /// A memory operation: a fact saved, or past conversations searched.
     Memory { op: crate::memory::MemoryOp },
     /// A tool call started or the agent narrated a step.
-    Step { step: crate::session::Step },
+    Step { step: crate::tasks::Step },
     /// A tool call finished.
-    StepDone { id: String, ok: bool, dur_ms: u64 },
+    StepDone {
+        id: String,
+        ok: bool,
+        dur_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     Done { content: String, ttft_ms: Option<u64>, total_ms: u64 },
     Error { message: String },
 }

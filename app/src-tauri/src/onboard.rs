@@ -579,7 +579,14 @@ fn filter_chat_models(ids: &[String], prefer: &[&str]) -> Vec<String> {
     ordered
 }
 
-fn supported_efforts(provider: &str, model: &str) -> Vec<String> {
+pub(crate) fn provider_model_defaults(route: &crate::config::ProviderAccount) -> impl Iterator<Item = &'static str> {
+    PROVIDERS.iter()
+        .filter(move |p| p.id == route.provider || p.base_url == route.base_url.trim_end_matches('/'))
+        .flat_map(|p| p.deep.iter().chain(p.fast).copied())
+        .filter(|model| model.contains('-'))
+}
+
+pub(crate) fn supported_efforts(provider: &str, model: &str) -> Vec<String> {
     if provider == "zhipu" {
         return vec!["none".into(), "high".into()];
     }
@@ -597,7 +604,7 @@ fn supported_efforts(provider: &str, model: &str) -> Vec<String> {
     vec!["none".into(), "low".into(), "medium".into(), "high".into()]
 }
 
-fn default_effort_for_slot(slot: &str, efforts: &[String]) -> String {
+pub(crate) fn default_effort_for_slot(slot: &str, efforts: &[String]) -> String {
     let want = match slot {
         "deep" => "high",
         "agent" => "medium",

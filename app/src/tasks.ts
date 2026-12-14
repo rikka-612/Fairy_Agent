@@ -1,6 +1,32 @@
 // Background agent tasks and the notices they raise (mirrors tasks.rs / presence.rs).
 
-export type Step = { id: string; kind: "tool" | "note"; text: string; ok: boolean | null; atMs: number; durMs: number | null };
+export type Step = {
+  id: string;
+  kind: "tool" | "note";
+  text: string;
+  stepType?: "think" | "command" | "read" | "edit" | "file" | "tool" | "summary";
+  detail?: string;
+  ok: boolean | null;
+  atMs: number;
+  durMs: number | null;
+};
+
+const shellPrograms = new Set([
+  "bash", "zsh", "sh", "fish", "pwsh", "cmd", "cmd.exe", "git", "gh", "rg", "grep", "sed", "awk", "cat", "head", "tail",
+  "ls", "pwd", "cd", "find", "stat", "file", "echo", "printf", "mkdir", "cp", "mv", "rm", "chmod", "touch", "curl", "wget",
+  "docker", "make", "node", "deno", "bun", "npx", "npm", "pnpm", "yarn", "cargo", "rustc", "uv", "pip", "pip3", "python",
+  "python2", "python3", "go", "ruby", "perl", "swift", "xcodebuild", "apply_patch",
+]);
+
+/** Older Codex turns stored the command in the label, sometimes after a localized prefix. */
+export function legacyCommand(step: Step): string | undefined {
+  if (step.stepType || step.kind !== "tool") return;
+  const labeled = /^(?:运行|执行|(?:Running|Ran)(?: command)?\s*:)\s+([\s\S]+)$/iu.exec(step.text.trimStart());
+  if (labeled) return labeled[1];
+  const text = step.text.trimStart();
+  const program = text.replace(/^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*/i, "").split(/\s+/, 1)[0];
+  if (/^\$\s/.test(text) || /^(?:\.{0,2}|~)\/[^/]/.test(program) || shellPrograms.has(program)) return step.text;
+}
 export type MemoryOp = { kind: "remember" | "recall"; text: string };
 export type TaskState = "running" | "needsApproval" | "done" | "failed" | "stopped";
 export type Task = {

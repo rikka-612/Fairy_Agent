@@ -1,91 +1,100 @@
-import { fitFigures } from "./plot/fit";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { compressPastedImage, readFileBase64 } from "./chatFiles";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import "katex/dist/katex.min.css";
-import { extractChecklists, parseChatMessage, renderChatMarkdown, type ChatFile } from "./markdown";
-import { copyFromButton } from "./clipboard";
-import { ChecklistCard, DeliverablesContext, DraftCard, FigureActions, useChecklistStates } from "./InteractiveCards";
+import { ComposerGhost, useComposerSuggestion } from "./ComposerSuggestion";
+import { extractChecklists } from "./markdown";
+import { DeliverablesContext, useChecklistStates } from "./InteractiveCards";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
-import { ApiKeyForm } from "./Welcome";
-import { SkillCard } from "./SkillCard";
-import { ToolCard } from "./ToolCard";
-import { WechatForm } from "./WechatForm";
-import { QqForm } from "./QqForm";
-import { ChatgptCard } from "./ChatgptCard";
-import { BrowserBridgeCard, WorkflowCard } from "./WorkflowCard";
-import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
 import { UsageView } from "./UsageView";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
+import {
+  FileIcon, MainChat, ShortTurns,
+  cleanMainStream, folderName, useWechatConnection, MAIN_PAGE,
+  type ConversationSummary, type MainMsg, type MainView, type ReplyRef, type Snapshot, type StreamEvent, type Turn,
+} from "./ChatTimeline";
 import "./App.css";
 
-function onMarkdownClick(e: React.MouseEvent) {
-  const target = e.target as Element;
-  const copy = target.closest<HTMLButtonElement>(".code-copy-btn");
-  if (copy) {
-    const code = copy.parentElement?.querySelector(":scope > code");
-    if (code) void copyFromButton(copy, code.textContent ?? "");
-    return;
-  }
-  // Open links in the system browser and keep the panel on the conversation.
-  const a = target.closest("a");
-  if (!a) return;
-  e.preventDefault();
-  const href = a.getAttribute("href") ?? "";
-  if (a.hasAttribute("data-blocked") || href === "#") return;
-  invoke("open_link", { url: href }).catch(() => {});
+type ModelState = {
+  models: { slug: string; displayName: string }[];
+  model: string;
+  effort: string;
+  efforts: string[];
+};
+
+function ModelControls({ short }: { short: boolean }) {
+  const root = useRef<HTMLDivElement>(null);
+  const [options, setOptions] = useState<ModelState>();
+  const [menu, setMenu] = useState<"model" | "effort" | null>(null);
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const version = useRef(0);
+
+  useEffect(() => {
+    const request = ++version.current;
+    const load = async (fetch: boolean) => {
+      const result = await invoke<ModelState>("model_state", { short, fetch });
+      if (request === version.current) setOptions(result);
+    };
+    void load(false).then(() => load(true)).catch(e => setError(String(e)));
+    return () => { version.current++; };
+  }, [short]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setMenu(null);
+    };
+    document.addEventListener("pointerdown", outside, true);
+    return () => document.removeEventListener("pointerdown", outside, true);
+  }, [menu]);
+
+  const select = async (value: string) => {
+    if (!options || saving) return;
+    version.current++;
+    setSaving(true);
+    setError("");
+    setMenu(null);
+    try {
+      setOptions(await invoke<ModelState>("set_model", {
+        short, model: menu === "model" ? value : options.model,
+        effort: menu === "effort" ? value : null,
+      }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const items = menu === "model"
+    ? options?.models.map(m => [m.slug, m.displayName])
+    : options?.efforts.map(e => [e, e || "自动"]);
+  return (
+    <div className="model-controls" ref={root} onMouseDown={e => e.preventDefault()}>
+      {options && (["model", "effort"] as const).map(key => (
+        <button key={key} type="button" disabled={saving} aria-expanded={menu === key}
+          title={key === "model" ? "模型" : "思考强度"}
+          onClick={() => setMenu(menu === key ? null : key)}>
+          {key === "model" ? options.model || "模型" : "思考 · " + (options.effort || "自动")} ▾
+        </button>
+      ))}
+      {menu && options && <div className="model-menu">
+        {items?.map(([value, label]) => (
+          <button key={value} type="button" aria-pressed={options[menu] === value}
+            title={value} onClick={() => void select(value)}>{label}</button>
+        ))}
+      </div>}
+      {error && <span role="alert">{error}</span>}
+    </div>
+  );
 }
 
 type Mode = "compact" | "card";
-type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string; filePath?: string; url?: string };
-type Turn = {
-  question: string;
-  answer: string;
-  model: string;
-  context: Snapshot | null;
-  steps: Step[];
-  screen?: boolean;
-  memory?: MemoryOp[];
-};
-/** A past short conversation in the ← list. */
-type ConversationSummary = { id: string; title: string; app: string; turnCount: number; isAgent: boolean; byFairy: boolean; updatedAt: number };
-/** A snapshot of the message a main-chat message is replying to. */
-type ReplyRef = { id: string; role: "user" | "fairy"; text: string };
-/** In-chat consent prompt before running a Computer Use task. */
-type ComputerConsent = { taskId: string; app: string; goal: string; decision?: "allowed" | "refused" | "expired" | string };
-type ActionApprovalCard = {
-  code: string;
-  action: string;
-  args: string;
-  preview?: string;
-  retry?: boolean;
-  decision?: "allowed" | "refused";
-};
-/** The main conversation with Fairy (fairy.rs). */
-type MainMsg = {
-  id: string;
-  role: "user" | "fairy";
-  text: string;
-  atMs: number;
-  approvalTask: string | null;
-  reminder: string | null;
-  acked: boolean;
-  form?: string;
-  replyTo?: ReplyRef;
-  reaction?: string;
-  computerConsent?: ComputerConsent;
-  taint?: string;
-  scoutSources?: ScoutSource[];
-  actionApproval?: ActionApprovalCard;
-};
 type ReplyOrigin = { left: number; top: number; width: number; height: number };
-type TaskLine = { id: string; convId: string; title: string; state: string; step: string };
-type MainView = { messages: MainMsg[]; tasks: TaskLine[]; pending: string[]; pendingActionApproval?: string | null; pendingWorkflowCheckpoint?: string | null };
-const TRACKER_NOTICE = "tracker:notice";
 type PanelState = {
   mode: Mode;
   snapshot: Snapshot;
@@ -113,26 +122,13 @@ type PanelState = {
   /** What the card shows: a short conversation, or the main conversation with Fairy. */
   view: "short" | "main";
 };
-type StreamEvent =
-  | { kind: "reasoning"; text: string }
-  | { kind: "delta"; text: string }
-  | { kind: "look" }
-  | { kind: "memory"; op: MemoryOp }
-  | { kind: "delegate"; task: string; workspace: string; taskId: string }
-  | { kind: "step"; step: Step }
-  | { kind: "stepDone"; id: string; ok: boolean; durMs: number }
-  | { kind: "done"; content: string; ttftMs: number | null; totalMs: number }
-  | { kind: "error"; message: string };
 type Live = {
   question: string;
   answer: string;
-  reasoning: string;
+  startedMs: number;
   error?: string;
-  /** Set once the request was handed to the agent: the folder it works in. */
-  workspace?: string;
+  delegated?: boolean;
   steps: Step[];
-  /** When the agent took over (ms epoch), for the elapsed-time readout. */
-  agentSince?: number;
   /** The screenshot went with this question (attached by hand, or the model looked). */
   looked?: boolean;
   /** Memory saved or searched while answering. */
@@ -148,6 +144,7 @@ type Status = "idle" | "thinking" | "done" | "error";
 // What a pick puts in the box: the command itself (the backend tells the model what
 // it means, fairy.rs `expand_slash`). /wechat and /watch still work when typed.
 const slashCommands = [
+  { name: "/compact", hint: "立即压缩当前对话上下文", input: "/compact" },
   { name: "/usage", hint: "查看模型用量详情", input: "/usage" },
   { name: "/record", hint: "开始示范录制浏览器工作流", input: "/record" },
   { name: "/workflow", hint: "查看和运行已保存的工作流", input: "/workflow" },
@@ -191,7 +188,7 @@ const dockClip = () => {
   return `inset(${t}px ${CARD.w - l - DOCK_EYE}px ${CARD.h - t - DOCK_EYE}px ${l}px round ${DOCK_EYE / 2}px)`;
 };
 /** Native macOS blur under these rects; the web surfaces above them are translucent. */
-// Opaque surfaces only (theme-zzz.css): always clear the native blur.
+// The themed surfaces are opaque, so clear any native blur.
 const blur = (_regions: Region[], fadeMs: number) => invoke("set_vibrancy", { regions: [], fadeMs }).catch(() => {});
 
 /** Keyframes for the eye's flight from its launcher spot (card coordinates) to the
@@ -225,132 +222,6 @@ const pillClip = (dx: number) => {
 const FULL_CLIP = `inset(0px 0px 0px 0px round ${CARD.r}px)`;
 const pillRegion = (dx: number, h = PILL.h) => ({ x: PILL.x + dx, y: PILL.y, w: PILL.w, h, r: PILL.h / 2 });
 
-function Markdown({ text, msgId, streaming = false }: { text: string; msgId?: string; streaming?: boolean }) {
-  const rendered = useMemo(() => renderChatMarkdown(text, streaming), [text, streaming]);
-  const html = useMemo(() => ({ __html: rendered.html }), [rendered.html]);
-  const root = useRef<HTMLDivElement>(null);
-  const [mounted, setMounted] = useState<{ html: string; slots: HTMLElement[] } | null>(null);
-
-  // Mount React controls inside markdown-it's block structure, including lists and quotes.
-  useLayoutEffect(() => {
-    fitFigures(root.current);
-    const slots = root.current?.querySelectorAll<HTMLElement>("[data-deliverable]");
-    if (slots?.length) setMounted({ html: rendered.html, slots: Array.from(slots) });
-    else setMounted(null);
-  }, [rendered.html]);
-
-  return (
-    <>
-      <div className="md" ref={root} onClick={onMarkdownClick} dangerouslySetInnerHTML={html} />
-      {mounted?.html === rendered.html && rendered.deliverables.map((card, i) => {
-        const slot = mounted.slots[i];
-        if (!slot) return null;
-        if (card.kind === "checklist") {
-          const checklistId = msgId && !streaming ? (card.index ? `${msgId}-checklist-${card.index}` : msgId) : undefined;
-          return createPortal(<ChecklistCard data={card.data} msgId={checklistId} />, slot, i);
-        }
-        if (card.kind === "draft") return createPortal(<DraftCard data={card.data} streaming={streaming} />, slot, i);
-        const svg = slot.parentElement?.querySelector<SVGSVGElement>(":scope > .chart-canvas > svg");
-        return svg && !streaming ? createPortal(<FigureActions svg={svg} />, slot, i) : null;
-      })}
-    </>
-  );
-}
-
-function FileIcon() {
-  return (
-    <svg className="attach-pill-ico" viewBox="0 0 16 16" width="12" height="12" aria-hidden>
-      <path d="M4.5 2.5h4.7L12 5.3v8.2H4.5zM9 2.5v3h3" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function FileCapsule({ file, wechatConnected }: { file: ChatFile; wechatConnected: boolean }) {
-  const [sending, setSending] = useState(false);
-  const [sent, setSent] = useState(false);
-  const [error, setError] = useState("");
-  const open = async () => {
-    setError("");
-    try {
-      await invoke("open_local_file", { path: file.path });
-    } catch (reason) {
-      setError(String(reason));
-    }
-  };
-  const send = async () => {
-    setSending(true);
-    setSent(false);
-    setError("");
-    try {
-      await invoke("wechat_send_file_cmd", { path: file.path });
-      setSent(true);
-    } catch (reason) {
-      setError(String(reason));
-    } finally {
-      setSending(false);
-    }
-  };
-  return (
-    <div className="chat-file">
-      <div className="chat-file-row">
-        <button
-          type="button"
-          className="chat-file-name"
-          data-tip={[file.name, file.size].filter(Boolean).join(" · ")}
-          aria-label={`打开 ${file.name}`}
-          onClick={open}
-        >
-          <FileIcon />
-          <span className="attach-pill-name">{file.name}</span>
-        </button>
-        <div className="chat-file-actions">
-          <button type="button" onClick={open} aria-label={`打开 ${file.name}`}>打开</button>
-          {wechatConnected && (
-            <button type="button" onClick={send} disabled={sending} aria-label={`发微信 · ${file.name}`}>
-              {sending ? "发送中…" : "发微信"}
-            </button>
-          )}
-          {wechatConnected && sent && <span role="status">已发送</span>}
-        </div>
-      </div>
-      {error && <div className="chat-file-error" role="alert">{error}</div>}
-    </div>
-  );
-}
-
-function FileCapsules({ files, wechatConnected }: { files: ChatFile[]; wechatConnected: boolean }) {
-  if (!files.length) return null;
-  return (
-    <div className="chat-files">
-      {files.map((file) => <FileCapsule file={file} wechatConnected={wechatConnected} key={file.path} />)}
-    </div>
-  );
-}
-
-function TaskOutput({ text, msgId, wechatConnected }: { text: string; msgId: string; wechatConnected: boolean }) {
-  const parsed = useMemo(() => parseChatMessage(text, true), [text]);
-  return (
-    <>
-      {parsed.text && <Markdown text={parsed.text} msgId={msgId} />}
-      <FileCapsules files={parsed.files} wechatConnected={wechatConnected} />
-    </>
-  );
-}
-
-/** Last path component with a trailing slash ("RikkaAgent/"), for a folder chip. */
-const folderName = (p: string) => (p ? `${p.replace(/[\\/]+$/, "").split(/[\\/]/).pop()}/` : "");
-
-/** Elapsed time since the agent took over, ticking while it runs. */
-function AgentClock({ since, until, running }: { since: number; until?: number | null; running: boolean }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!running) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [running]);
-  return <span className="agent-clock">{clock(Math.max(0, (until ?? now) - since))}</span>;
-}
-
 /**
  * The screenshot taken at summon, as a small thumbnail. By default the model looks at
  * it only when it decides it needs to; clicking pins it to the next question.
@@ -382,8 +253,6 @@ function contextLabel(s: Snapshot | undefined) {
   return parts.join(" · ");
 }
 
-const secs = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`);
-const clock = (ms: number) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 const relTime = (epochSec: number) => {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
   if (diff < 60) return "刚刚";
@@ -391,224 +260,6 @@ const relTime = (epochSec: number) => {
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
   return `${Math.floor(diff / 86400)} 天前`;
 };
-
-/**
- * What memory did for this answer: "记住了 …" (click opens profile.md to review or
- * edit) and "想起了 …" (past conversations recall found).
- */
-function MemoryChips({ ops }: { ops?: MemoryOp[] }) {
-  if (!ops?.length) return null;
-  return (
-    <div className="memory-chips">
-      {ops.map((op, i) =>
-        op.kind === "remember" ? (
-          <button key={i} className="memory-chip remember" onClick={() => invoke("open_profile")} title="查看记忆">
-            <MemoryIcon kind="remember" />
-            <span>记住了：{op.text}</span>
-          </button>
-        ) : (
-          <span key={i} className="memory-chip recall">
-            <MemoryIcon kind="recall" />
-            <span>{op.text}</span>
-          </span>
-        ),
-      )}
-    </div>
-  );
-}
-
-function MemoryIcon({ kind }: { kind: MemoryOp["kind"] }) {
-  return kind === "remember" ? (
-    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden>
-      <path d="M4.5 2.5h7v11L8 11l-3.5 2.5z" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
-    </svg>
-  ) : (
-    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden>
-      <path d="M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.5 2.5v2.2h2.2M8 5.2V8l2 1.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-/** How many recent steps stay visible; older ones fold into a "前面 N 步" row. */
-const RECENT_STEPS = 5;
-
-/** The agent's timeline: tool calls with a state mark and duration, narration in between. */
-function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
-  const [showAll, setShowAll] = useState(false);
-  if (!steps.length) return null;
-  const hidden = showAll ? 0 : Math.max(0, steps.length - RECENT_STEPS);
-  return (
-    <ol className="steps">
-      {hidden > 0 && (
-        <li className="more" onClick={() => setShowAll(true)}>
-          前面还有 {hidden} 步
-        </li>
-      )}
-      {steps.slice(hidden).map((st) => {
-        const state = st.kind === "note" ? "note" : st.ok === null ? (running ? "running" : "unknown") : st.ok ? "ok" : "failed";
-        return (
-          <li key={st.id} className={state}>
-            <span className="mark" />
-            <span className="text">{st.text}</span>
-            {st.durMs !== null && st.durMs >= 300 && <span className="dur">{secs(st.durMs)}</span>}
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
-
-/** What the agent wants to do outside its workspace, with allow / refuse. */
-function ApprovalBox({ task }: { task: Task }) {
-  if (!task.approval) return null;
-  const answer = (allow: boolean, rest = false) => invoke("answer_approval", { taskId: task.id, allow, rest });
-  return (
-    <div className="approval">
-      <div className="approval-head">需要你确认</div>
-      <div className="approval-action">{task.approval.action}</div>
-      <div className="approval-reason">{task.approval.reason}</div>
-      <div className="approval-buttons">
-        <button onClick={() => answer(false)}>拒绝</button>
-        <button onClick={() => answer(true, true)} title="允许本次及后续常规操作，高风险操作仍需单独确认">后续常规操作免确认</button>
-        <button className="primary" onClick={() => answer(true)}>允许</button>
-      </div>
-    </div>
-  );
-}
-
-/** The conversation's agent task as it runs (or how it ended, if it never became a turn). */
-function TaskView({ task, wechatConnected }: { task: Task; wechatConnected: boolean }) {
-  const running = isActive(task);
-  return (
-    <section className="turn live">
-      <div className="bubble">{task.question}</div>
-      <MemoryChips ops={task.memory} />
-      <div className="agent-line">
-        <span className="agent-tag">agent</span>
-        <span title={task.workspace}>{folderName(task.workspace)}</span>
-        <AgentClock since={task.startedMs} until={task.endedMs} running={running} />
-      </div>
-      <Steps steps={task.steps} running={running} />
-      <ApprovalBox task={task} />
-      {task.answer ? (
-        running ? <Markdown text={task.answer} streaming /> : <TaskOutput text={task.answer} msgId={task.id} wechatConnected={wechatConnected} />
-      ) : (
-        running &&
-        task.state !== "needsApproval" && (
-          <div className="thinking-line">
-            <span className="shimmer">{task.steps.length ? "执行中" : "agent 启动中"}</span>
-          </div>
-        )
-      )}
-      {task.state === "stopped" && <div className="stopped">已停止</div>}
-      {task.state === "failed" && <div className="error">{task.error}</div>}
-    </section>
-  );
-}
-
-/** Where to get the app password a provider wants instead of the login password. */
-function passwordHint(address: string): string {
-  const d = address.split("@")[1]?.trim().toLowerCase() ?? "";
-  if (["qq.com", "foxmail.com", "vip.qq.com"].includes(d)) return "QQ 邮箱：网页版 设置 → 账号 → 开启 IMAP/SMTP 服务，按提示生成授权码。";
-  if (["163.com", "126.com", "yeah.net", "188.com"].includes(d)) return "网易邮箱：网页版 设置 → POP3/SMTP/IMAP → 开启 IMAP 服务，按提示获取授权码。";
-  if (["gmail.com", "googlemail.com"].includes(d)) return "Gmail：Google 账号 → 安全性 → 开启两步验证后，在“应用专用密码”里生成一个。";
-  if (["icloud.com", "me.com", "mac.com"].includes(d)) return "iCloud：Apple 账户 → 登录与安全 → App 专用密码，生成一个。";
-  if (["outlook.com", "hotmail.com", "live.com", "msn.com"].includes(d)) return "微软个人邮箱可能已不支持用密码收信，可能接不上。";
-  return "用邮箱的授权码或应用专用密码（在邮箱网页版的设置里，开启 IMAP 时生成）；没有的话填登录密码试试。";
-}
-
-/** Connect a mailbox: only the address and the app password. The password goes from
- *  here straight to the system keychain, never through Fairy or the model. */
-function MailForm({ msgId, done }: { msgId: string; done: boolean }) {
-  const [address, setAddress] = useState("");
-  const [password, setPassword] = useState("");
-  const [server, setServer] = useState("");
-  const [needServer, setNeedServer] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [ok, setOk] = useState(done);
-  if (ok) return <div className="mail-form done">邮箱已接好</div>;
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    const r = await invoke<{ ok: boolean; error: string | null; needServer: boolean }>("mail_connect", {
-      address,
-      password,
-      server: needServer ? server : null,
-      msgId,
-    }).catch((err) => ({ ok: false, error: String(err), needServer: false }));
-    setBusy(false);
-    if (r.ok) {
-      setPassword("");
-      setOk(true);
-    } else {
-      setError(r.error);
-      if (r.needServer) setNeedServer(true);
-    }
-  };
-  return (
-    <form className="mail-form" onSubmit={submit}>
-      <input type="email" placeholder="邮箱地址" value={address} onChange={(e) => setAddress(e.target.value)} autoComplete="off" spellCheck={false} />
-      <input type="password" placeholder="授权码" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="off" />
-      {needServer && <input placeholder="IMAP 服务器，如 imap.example.com" value={server} onChange={(e) => setServer(e.target.value)} spellCheck={false} />}
-      {address.includes("@") && <div className="mail-hint">{passwordHint(address)}</div>}
-      {error && <div className="mail-error">{error}</div>}
-      <div className="main-approve">
-        <button className="primary" type="submit" disabled={busy || !address.includes("@") || !password}>
-          {busy ? "正在连接…" : "接入"}
-        </button>
-      </div>
-      <div className="mail-hint">只读：不会发信、删信或标记已读。授权码存在系统钥匙串里。</div>
-    </form>
-  );
-}
-
-function McpSecretForm({ msgId, name }: { msgId: string; name: string }) {
-  const [secret, setSecret] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (busy || !secret.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await invoke("mcp_save_secret", { msgId, secretName: name, secretValue: secret });
-      setSecret("");
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <form className="mail-form" onSubmit={submit}>
-      <input
-        type="password"
-        aria-label={`MCP 凭据 ${name}`}
-        placeholder={`钥匙串凭据 · ${name}`}
-        value={secret}
-        onChange={(event) => setSecret(event.target.value)}
-        autoComplete="off"
-        spellCheck={false}
-      />
-      <div className="main-approve">
-        <button className="primary" type="submit" disabled={busy || !secret.trim()}>
-          {busy ? "正在保存…" : "保存到钥匙串"}
-        </button>
-      </div>
-      {error && <div className="mail-error">{error}</div>}
-    </form>
-  );
-}
-
-/** Collapse whitespace and trim a message down to a short single-line quote preview. */
-function quoteSnippet(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > 90 ? `${flat.slice(0, 90)}…` : flat;
-}
 
 /** Damped spring curve (Apple-style tactile settle: ζ = 0.88, ω = 16.5), normalized to [0, 1]. */
 function replySpring(t: number): number {
@@ -620,297 +271,6 @@ function replySpring(t: number): number {
   const raw = (x: number) => 1 - Math.exp(-zeta * w * x) * (Math.cos(wd * x) + ((zeta * w) / wd) * Math.sin(wd * x));
   return raw(t) / raw(1);
 }
-
-/** The copy icon button: shows a check (and 已复制) for a moment after copying. */
-function CopyButton({ text }: { text: string }) {
-  return (
-    <button type="button" className="msg-copy-btn" onClick={(e) => void copyFromButton(e.currentTarget, text)} data-tip="复制" aria-label="复制">
-      <svg className="msg-copy-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-        <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
-        <path d="M10 3H4.4A1.4 1.4 0 0 0 3 4.4V10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-      </svg>
-      <span className="msg-copy-check" aria-hidden>✓</span>
-    </button>
-  );
-}
-
-function MessageActions({ text, onReply }: { text: string; onReply: React.MouseEventHandler<HTMLButtonElement> }) {
-  if (!text) return null;
-  return (
-    <div className="msg-actions">
-      <CopyButton text={text} />
-      <button type="button" className="msg-reply-btn" onClick={onReply} data-tip="回复" aria-label="回复">
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-          <path d="M6.5 4.5 3 8l3.5 3.5M3.5 8h6a3.5 3.5 0 0 1 3.5 3.5V12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      </button>
-    </div>
-  );
-}
-
-/** How many main-chat messages show at first, and how many more each time the user
- *  scrolls up to the top. */
-const MAIN_PAGE = 40;
-
-/** One main-chat row, rendered again only when what it shows changes (`sig`). Typing
- *  in the composer or a streaming reply re-renders the chat many times a second, and
- *  redoing every row (Markdown, eyes, cards) each time made long chats lag. The row's
- *  handlers only call stable callbacks or `invoke`, so an older render's are still right. */
-const ChatRow = memo(
-  function ChatRow({ children }: { sig: string; children: () => ReactNode }) {
-    return <>{children()}</>;
-  },
-  (a, b) => a.sig === b.sig,
-);
-
-/** The main conversation: only what the user and Fairy said, like a chat with a person.
- *  Fairy's tasks at work show as faint lines that open their short conversation. Only
- *  the latest `shown` messages render; scrolling to the top shows more (`onOlder`). */
-const MainChat = memo(function MainChat({
-  view,
-  live,
-  activity,
-  wechatConnected,
-  onOpenConv,
-  onReply,
-  onJumpTo,
-  highlightedId,
-  shown,
-  hasOlder,
-  onOlder,
-}: {
-  view: MainView | null;
-  live: string | null;
-  activity: string | null;
-  wechatConnected: boolean;
-  onOpenConv: (convId: string) => void;
-  onReply: (ref: ReplyRef, el: HTMLElement | null) => void;
-  onJumpTo: (msgId: string) => void;
-  highlightedId: string | null;
-  shown: number;
-  hasOlder: boolean;
-  onOlder: () => void;
-}) {
-  const messages = useMemo(() => (view?.messages ?? []).map((message) => {
-    const { text, files } = parseChatMessage(message.text, message.role === "fairy");
-    const fileNames = files.filter((file) => !text.includes(file.name)).map((file) => file.name);
-    return { message, text, files, displayText: [text, ...fileNames].filter(Boolean).join("\n") };
-  }), [view]);
-  const messageTextById = useMemo(() => new Map(messages.map(({ message, displayText }) => [message.id, displayText])), [messages]);
-  // Only the latest Fairy message's eye moves; older ones hold still (see FairyEye).
-  const lastFairyId = useMemo(() => [...messages].reverse().find(({ message }) => message.role === "fairy")?.message.id, [messages]);
-  // What every row may show besides its own message: approvals waiting, WeChat linked.
-  const shared = JSON.stringify([view?.pending, view?.pendingActionApproval, view?.pendingWorkflowCheckpoint, wechatConnected]);
-  const answer = (taskId: string, allow: boolean, rest = false) => invoke("answer_approval", { taskId, allow, rest });
-  // Rows pop in once, when a message is new: not on every re-render, not when it
-  // stops being the last row, and not when Fairy's streamed reply (which popped in
-  // as the live row) is swapped for the saved message. (A `:last-child` animation
-  // replayed on all of those and made bubbles flash whenever Fairy spoke.)
-  const seenIds = useRef<Set<string> | null>(null);
-  const latestId = useRef<string | undefined>(undefined);
-  const enterIds = useRef(new Set<string>());
-  // A saved reply arriving with or just after the end of the live row is the same
-  // words, already on screen. Timed from when the live row went away (Fairy can take
-  // seconds after its last streamed word before the reply is saved).
-  const wasLive = useRef(false);
-  const liveEndedAt = useRef(0);
-  if (live !== null) wasLive.current = true;
-  else if (wasLive.current) {
-    wasLive.current = false;
-    liveEndedAt.current = Date.now();
-  }
-  const justStreamed = live !== null || Date.now() - liveEndedAt.current < 3000;
-  if (seenIds.current === null) {
-    seenIds.current = new Set(messages.map(({ message }) => message.id));
-  } else {
-    const seen = seenIds.current;
-    const after = latestId.current ? messages.findIndex(({ message }) => message.id === latestId.current) : -1;
-    messages.forEach(({ message }, i) => {
-      if (seen.has(message.id)) return;
-      seen.add(message.id);
-      // Older messages loaded by scrolling up are not new; a reply that was streaming
-      // is already on screen.
-      if (i > after && !(message.role === "fairy" && justStreamed)) enterIds.current.add(message.id);
-    });
-  }
-  latestId.current = messages[messages.length - 1]?.message.id;
-  const triggerReply = (m: MainMsg, copyText: string, e: React.MouseEvent<HTMLButtonElement>) => {
-    const row = e.currentTarget.closest<HTMLElement>(".main-row");
-    const bubble = row?.querySelector<HTMLElement>(m.role === "user" ? ".bubble" : ".main-say") ?? null;
-    if (bubble) {
-      bubble.animate([{ transform: "scale(1)" }, { transform: "scale(0.972)" }, { transform: "scale(1)" }], {
-        duration: 240,
-        easing: SPRING,
-      });
-    }
-    onReply({ id: m.id, role: m.role, text: quoteSnippet(copyText) }, bubble);
-  };
-  return (
-    <div className="main-chat">
-      {messages.length === 0 && live === null && <div className="main-empty">跟 Fairy 说点什么吧。要动手的事交给它，它会派人去做、盯着进度，做完告诉你。</div>}
-      {(hasOlder || messages.length > shown) && (
-        <button type="button" className="main-older" onClick={onOlder}>更早的消息</button>
-      )}
-      {messages.slice(-shown).map(({ message: m, text, files, displayText }) => {
-        const quote = m.replyTo ? quoteSnippet(messageTextById.get(m.replyTo.id) ?? m.replyTo.text.split("[附件：", 1)[0]) : "";
-        const enter = enterIds.current.has(m.id) ? "enter" : "";
-        const sig = `${shared}|${highlightedId === m.id}|${m.id === lastFairyId}|${enter}|${quote}|${JSON.stringify(m)}`;
-        return <ChatRow key={m.id} sig={sig}>{() => {
-        const actions = <MessageActions text={displayText} onReply={(e) => triggerReply(m, displayText, e)} />;
-        return m.role === "user" ? (
-          <div
-            className={`main-row user ${enter} ${m.reaction ? "has-reaction" : ""} ${highlightedId === m.id ? "flash" : ""}`}
-            data-msg-id={m.id}
-            key={m.id}
-          >
-            {actions}
-            <div className="main-user-col">
-              {m.replyTo && (
-                <button
-                  className="main-quote"
-                  onClick={() => onJumpTo(m.replyTo!.id)}
-                  title="查看原消息"
-                >
-                  <span className={`main-quote-bar ${m.replyTo.role}`} />
-                  <span className="main-quote-who">{m.replyTo.role === "fairy" ? "Fairy" : "我"}</span>
-                  <span className="main-quote-text">{quote}</span>
-                </button>
-              )}
-              <div className="main-bubble-wrap">
-                <div className="bubble">
-                  {text}
-                  <FileCapsules files={files} wechatConnected={wechatConnected} />
-                </div>
-                {m.reaction && (
-                  <span className="main-reaction" aria-label={`Fairy 回应了 ${m.reaction}`}>
-                    {m.reaction}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className={`main-row fairy ${enter} ${highlightedId === m.id ? "flash" : ""}`} data-msg-id={m.id} key={m.id}>
-            <div className="main-eye">
-              {(() => {
-                const waiting =
-                  (m.computerConsent && !m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId)) ||
-                  (m.approvalTask && view?.pending.includes(m.approvalTask));
-                return <FairyEye size={MAIN_EYE} state={waiting ? "alert" : "idle"} still={!waiting && m.id !== lastFairyId} />;
-              })()}
-            </div>
-            <div className="main-say">
-              {text && (m.taint === TRACKER_NOTICE
-                ? <p className="tracker-notice-text">{text}</p>
-                : m.scoutSources || m.taint === "web:scout-reply"
-                ? <ScoutNotice
-                    text={text}
-                    sources={m.scoutSources}
-                    onOpen={(url) => { invoke("open_link", { url }).catch(() => {}); }}
-                  />
-                : <Markdown text={text} msgId={m.id} />)}
-              <FileCapsules files={files} wechatConnected={wechatConnected} />
-              {(m.form === "mail" || m.form === "mail_done") && <MailForm msgId={m.id} done={m.form === "mail_done"} />}
-              {m.form === "wechat" && <WechatForm />}
-              {m.form === "qq" && <QqForm />}
-              {m.form === "chatgpt" && <ChatgptCard />}
-              {m.form === "browser-bridge" && <BrowserBridgeCard />}
-              {m.form?.startsWith("workflow:") && <WorkflowCard id={m.form.slice("workflow:".length)} />}
-              {m.form?.startsWith("mcp-secret:") && <McpSecretForm msgId={m.id} name={m.form.slice("mcp-secret:".length)} />}
-              {m.form === "mcp-secret-done" && <div className="mail-form done">MCP 凭据已保存</div>}
-              {(m.form === "apikey" || m.form === "apikey_done" || m.form?.startsWith("apikey:")) && (
-                <ApiKeyForm msgId={m.id} form={m.form} />
-              )}
-              {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
-              {m.form?.startsWith("tool") && <ToolCard msgId={m.id} form={m.form} />}
-              {m.reminder && !m.acked && (
-                <div className="main-approve">
-                  <button onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 10 })}>10 分钟后再说</button>
-                  <button className="primary" onClick={() => invoke("reminder_answer", { msgId: m.id, minutes: 0 })}>知道了</button>
-                </div>
-              )}
-              {m.computerConsent && (
-                <div className={`cu-consent ${m.computerConsent.decision ?? "pending"}`}>
-                  <div className="cu-consent-head">
-                    <svg className="cu-consent-ico" viewBox="0 0 16 16" width="13" height="13" aria-hidden>
-                      <rect x="2" y="2.8" width="12" height="8.4" rx="1.8" fill="none" stroke="currentColor" strokeWidth="1.4" />
-                      <path d="M5.5 13.5h5M8 11.2v2.3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                    </svg>
-                    <span className="cu-consent-title">Computer Use</span>
-                    <span className="cu-consent-app">{m.computerConsent.app}</span>
-                    {m.computerConsent.decision ? (
-                      <span className={`cu-consent-state ${m.computerConsent.decision}`}>
-                        {m.computerConsent.decision === "allowed" ? "已允许" : m.computerConsent.decision === "expired" ? "已过期" : "已拒绝"}
-                      </span>
-                    ) : (
-                      !view?.pending.includes(m.computerConsent.taskId) && <span className="cu-consent-state refused">已失效</span>
-                    )}
-                  </div>
-                  <div className="cu-consent-goal">{m.computerConsent.goal}</div>
-                  {!m.computerConsent.decision && view?.pending.includes(m.computerConsent.taskId) && (
-                    <div className="main-approve">
-                      <button onClick={() => answer(m.computerConsent!.taskId, false)}>拒绝</button>
-                      <button className="primary" onClick={() => answer(m.computerConsent!.taskId, true)}>允许 Computer Use</button>
-                    </div>
-                  )}
-                </div>
-              )}
-              {!m.computerConsent && m.approvalTask && view?.pending.includes(m.approvalTask) && (
-                <div className="main-approve">
-                  <button onClick={() => answer(m.approvalTask!, false)}>不行</button>
-                  <button onClick={() => answer(m.approvalTask!, true, true)} title="允许本次及后续常规操作，高风险操作仍需单独确认">后续常规操作免确认</button>
-                  <button className="primary" onClick={() => answer(m.approvalTask!, true)}>可以</button>
-                </div>
-              )}
-              {m.actionApproval?.preview && <pre className="action-preview">{m.actionApproval.preview}</pre>}
-              {m.actionApproval && (() => {
-                const card = m.actionApproval;
-                const workflow = card.action === "workflow_checkpoint";
-                const pending = workflow ? view?.pendingWorkflowCheckpoint : view?.pendingActionApproval;
-                const answerAction = (allow: boolean) => invoke(
-                  workflow ? "workflow_answer_checkpoint" : "action_approval_answer",
-                  { msgId: m.id, code: card.code, allow },
-                );
-                return !card.decision && pending === card.code ? (
-                  <div className="main-approve">
-                    <button onClick={() => void answerAction(false)}>取消</button>
-                    <button className="primary" onClick={() => void answerAction(true)}>{workflow ? "允许继续" : card.retry ? "重试" : "确认执行"}</button>
-                  </div>
-                ) : (
-                  <div className={`cu-consent-state ${card.decision === "allowed" ? "allowed" : "refused"}`} style={{ marginTop: 6, display: "inline-block" }}>
-                    {card.decision === "allowed" ? "已确认" : card.decision === "refused" ? "已取消" : "已失效"}
-                  </div>
-                )
-              })()}
-            </div>
-            {actions}
-          </div>
-        );
-        }}</ChatRow>;
-      })}
-      {live !== null && (
-        <div className="main-row fairy enter">
-          <div className="main-eye">
-            <FairyEye size={MAIN_EYE} state="thinking" />
-          </div>
-          <div className="main-say">
-            {activity && <span className="live-activity-pill" role="status"><i />{activity}</span>}
-            {live ? <Markdown text={live} streaming /> : !activity && <span className="main-typing"><i /><i /><i /></span>}
-          </div>
-        </div>
-      )}
-      {(view?.tasks ?? []).map((t) => (
-        <button className="main-task" key={t.id} onClick={() => onOpenConv(t.convId)} title="打开对话">
-          <span className={`notice-mark ${t.state === "needsApproval" ? "wait" : ""}`} />
-          <span className="main-task-text">
-            {t.title}
-            {t.step ? ` · ${t.step}` : ""}
-          </span>
-        </button>
-      ))}
-    </div>
-  );
-});
 
 const NOTICE_LABEL: Record<Notice["kind"], string> = { approval: "要你确认", done: "做完了", failed: "没做成", running: "在做", fairy: "Fairy" };
 
@@ -940,111 +300,6 @@ function NoticeRow({ n, onOpen, more }: { n: Notice; onOpen: (n: Notice) => void
   );
 }
 
-/** Show minimal vertical scrollbars only while scrolling or when the pointer is near the right edge. */
-function useAutoScrollbars() {
-  useEffect(() => {
-    const NEAR_PX = 28;
-    const HIDE_MS = 900;
-    const timers = new WeakMap<HTMLElement, number>();
-    const nearEls = new Set<HTMLElement>();
-
-    const isVertScrollable = (el: HTMLElement): boolean => {
-      if (el.scrollHeight <= el.clientHeight + 1) return false;
-      const oy = getComputedStyle(el).overflowY;
-      return oy === "auto" || oy === "scroll";
-    };
-
-    const flash = (el: HTMLElement) => {
-      el.dataset.sbActive = "1";
-      const prev = timers.get(el);
-      if (prev !== undefined) window.clearTimeout(prev);
-      timers.set(
-        el,
-        window.setTimeout(() => {
-          delete el.dataset.sbActive;
-          timers.delete(el);
-        }, HIDE_MS),
-      );
-    };
-
-    const onScroll = (e: Event) => {
-      const target = e.target;
-      if (target instanceof HTMLElement && target.scrollHeight > target.clientHeight + 1) {
-        flash(target);
-      }
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      let cur = e.target instanceof HTMLElement ? e.target : null;
-      while (cur && cur !== document.documentElement) {
-        if (isVertScrollable(cur)) {
-          flash(cur);
-          break;
-        }
-        cur = cur.parentElement;
-      }
-    };
-
-    const clearNear = () => {
-      for (const el of nearEls) delete el.dataset.sbNear;
-      nearEls.clear();
-    };
-
-    const updateNear = (clientX: number, clientY: number, target: EventTarget | null) => {
-      const next = new Set<HTMLElement>();
-      let cur = target instanceof HTMLElement ? target : null;
-      while (cur && cur !== document.documentElement) {
-        if (isVertScrollable(cur)) {
-          const rect = cur.getBoundingClientRect();
-          const distRight = rect.right - clientX;
-          if (distRight >= -4 && distRight <= NEAR_PX && clientY >= rect.top && clientY <= rect.bottom) {
-            next.add(cur);
-          }
-        }
-        cur = cur.parentElement;
-      }
-      for (const el of nearEls) {
-        if (!next.has(el)) {
-          delete el.dataset.sbNear;
-          nearEls.delete(el);
-        }
-      }
-      for (const el of next) {
-        if (!nearEls.has(el)) {
-          el.dataset.sbNear = "1";
-          nearEls.add(el);
-        }
-      }
-    };
-
-    const onPointerMove = (e: PointerEvent) => {
-      // Keep the scrollbar visible while dragging its thumb even if the pointer drifts slightly.
-      if (e.buttons & 1 && nearEls.size > 0) return;
-      updateNear(e.clientX, e.clientY, e.target);
-    };
-
-    const onPointerUp = (e: PointerEvent) => {
-      updateNear(e.clientX, e.clientY, e.target);
-    };
-
-    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    document.addEventListener("wheel", onWheel, { passive: true });
-    document.addEventListener("pointermove", onPointerMove, { passive: true });
-    document.addEventListener("pointerup", onPointerUp, { passive: true });
-    document.documentElement.addEventListener("mouseleave", clearNear);
-    window.addEventListener("blur", clearNear);
-    return () => {
-      document.removeEventListener("scroll", onScroll, true);
-      document.removeEventListener("wheel", onWheel);
-      document.removeEventListener("pointermove", onPointerMove);
-      document.removeEventListener("pointerup", onPointerUp);
-      document.documentElement.removeEventListener("mouseleave", clearNear);
-      window.removeEventListener("blur", clearNear);
-      clearNear();
-    };
-  }, []);
-}
-
 const trackerKinds = { mail_reply: "邮件", web_watch: "网页", mcp_watch: "MCP", goal: "目标" };
 type Tracker = {
   id: string;
@@ -1065,7 +320,6 @@ function lastTrackerCheck(checked: number) {
 }
 
 /** Fairy's eye beside her messages in the main chat (px; App.css .main-eye matches). */
-const MAIN_EYE = 34;
 const EMPTY_MAIN_MSGS: MainMsg[] = [];
 function ChecklistPill({
   messages,
@@ -1519,7 +773,6 @@ function SchedulePill() {
 }
 
 export default function App() {
-  useAutoScrollbars();
   const [state, setState] = useState<PanelState | null>(null);
   const dx = state?.dx ?? 0;
   /** Resize for a mode in Rust; keeps the launcher offset it reports. */
@@ -1550,30 +803,16 @@ export default function App() {
   const [mainLive, setMainLive] = useState<string | null>(null);
   const [mainLiveActivity, setMainLiveActivity] = useState<string | null>(null);
   const mainStream = useRef(0);
-  const [wechatConnected, setWechatConnected] = useState(false);
+  const wechatConnected = useWechatConnection();
   const checklists = useChecklistStates();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [compactStatus, setCompactStatus] = useState<{ target: string | null; text: string } | null>(null);
   const [showUsage, setShowUsage] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const usageReturnScrollRef = useRef<{ atBottom: boolean; top: number } | null>(null);
-  useEffect(() => {
-    let active = true;
-    let updated = false;
-    const subscription = listen<boolean>("wechat:connection", ({ payload }) => {
-      updated = true;
-      if (active) setWechatConnected(payload);
-    });
-    subscription.then(() => invoke<{ connected: boolean }>("wechat_status")).then(({ connected }) => {
-      if (active && !updated) setWechatConnected(connected);
-    }).catch(() => {});
-    return () => {
-      active = false;
-      subscription.then((unlisten) => unlisten()).catch(() => {});
-    };
-  }, []);
   const cuStatus = useComputerUseStatus();
   const showCdpPill = !!cuStatus.taskId && !cuStatus.fullOverlay;
   const mainRequest = useRef(0);
@@ -1606,9 +845,6 @@ export default function App() {
   const replyPillRef = useRef<HTMLDivElement>(null);
   const replyFlyerRef = useRef<HTMLDivElement>(null);
   const highlightTimerRef = useRef(0);
-  // A guess at what the user will say next, shown grey in the input (Tab takes it).
-  const [suggestion, setSuggestion] = useState("");
-  const suggestSeq = useRef(0);
   // ← list of past short conversations (launcher only).
   const drawerRef = useRef<HTMLDivElement>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1619,6 +855,8 @@ export default function App() {
   const [metrics, setMetrics] = useState("");
   const [flying, setFlying] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const [windowVisible, setWindowVisible] = useState(false);
+  const [pendingPaint, setPendingPaint] = useState<{ generation: number; request: number } | null>(null);
   const [glass, setGlass] = useState(false);
   // The card's own fade-in is for opening straight into a card; when the launcher
   // expands into it, the morph is the entrance.
@@ -1641,6 +879,7 @@ export default function App() {
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
   const eyeSlotRef = useRef<HTMLDivElement>(null);
+  const panelOpenRequest = useRef(0);
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1673,10 +912,14 @@ export default function App() {
     setNotices(s.notices);
     if (s.view === "main" && fetchMain) refreshMain();
   }, [refreshMain]);
-  const refresh = useCallback(async (prepareMain = false) => {
+  const refresh = useCallback(async (openRequest?: number) => {
     const s = await invoke<PanelState>("panel_state");
-    if (prepareMain && s.view === "main") await refreshMain();
-    takeState(s, !prepareMain);
+    if (openRequest !== undefined) {
+      if (openRequest !== panelOpenRequest.current) return;
+      if (s.view === "main") await refreshMain();
+      if (openRequest !== panelOpenRequest.current) return;
+    }
+    takeState(s, openRequest === undefined);
     setMode(s.mode);
   }, [takeState, refreshMain]);
 
@@ -1734,15 +977,13 @@ export default function App() {
     );
     const unRestore = listen("panel:restore", () => {
       // Back from the eye: what the task did meanwhile (and it now counts as seen).
+      panelOpenRequest.current += 1;
       invoke<PanelState>("panel_state").then(takeState);
+      setWindowVisible(true);
+      setLeaving(false);
       setRestored(true);
       setEyeSeq((n) => n + 1);
       setDock("unfolding");
-    });
-    const unExpired = listen("panel:dock_expired", () => {
-      // Keep the hidden panel blank (`leaving = true`) so the next fresh Alt+Space summon
-      // never flashes the previous session's frame before `panel:open` finishes `refresh()`.
-      setLeaving(true);
     });
     const unHide = listen("panel:hide", () => {
       // Exit animation, then let Rust order the window out. Ending fully transparent
@@ -1752,16 +993,23 @@ export default function App() {
       blur([], 150);
       setTimeout(() => invoke("finish_hide"), 170);
     });
-    const un = listen("panel:open", async () => {
-      // Fetch first, then reset everything in one batch: clearing `leaving` before the
-      // await would paint the previous session's content for a frame (a visible flash)
-      // until the remount below starts the entrance animation from transparent.
-      await refresh(true);
+    const unHidden = listen("window:hidden", () => {
+      panelOpenRequest.current += 1;
+      setWindowVisible(false);
+      setLeaving(true);
+    }, { target: "main" });
+    const un = listen<number>("panel:open", async ({ payload: generation }) => {
+      // Keep the stage blank until the fresh mode and content can render together.
+      const request = ++panelOpenRequest.current;
+      setWindowVisible(false);
+      await refresh(request);
+      if (request !== panelOpenRequest.current) return;
       foldAnims.current.forEach((a) => a.cancel());
       foldAnims.current = [];
       setRestored(false);
       setDock("none");
       setLeaving(false);
+      setWindowVisible(true);
       setCardIntro(true);
       setCollapsing(false);
       setShift(false);
@@ -1783,15 +1031,13 @@ export default function App() {
       setFlying(false);
       setStatus("idle");
       setOpenSeq((n) => n + 1); // remount → replay the entrance animation
-      // The window came in transparent (its leftover frame must not flash); reveal it
-      // once this new frame is painted.
-      requestAnimationFrame(() => requestAnimationFrame(() => invoke("panel_painted")));
-      requestAnimationFrame(() => inputRef.current?.focus());
-    });
+      setPendingPaint({ generation, request });
+    }, { target: "main" });
     refresh();
     return () => {
       un.then((f) => f());
       unHide.then((f) => f());
+      unHidden.then((f) => f());
       unDock.then((f) => f());
       unRestore.then((f) => f());
       unScreen.then((f) => f());
@@ -1799,11 +1045,30 @@ export default function App() {
       unConv.then((f) => f());
       unPresence.then((f) => f());
       unMain.then((f) => f());
-      unExpired.then((f) => f());
       unDebug.then((f) => f());
       stopChatTrace();
     };
   }, [refresh]);
+
+  // Wait for the fresh stage to commit and paint before asking macOS to reveal it.
+  useLayoutEffect(() => {
+    if (!pendingPaint) return;
+    const { generation, request } = pendingPaint;
+    let revealFrame = 0;
+    const frame = requestAnimationFrame(() => {
+      if (request !== panelOpenRequest.current) return;
+      inputRef.current?.focus();
+      revealFrame = requestAnimationFrame(() => {
+        if (request === panelOpenRequest.current) {
+          void invoke("panel_painted", { generation }).catch(() => {});
+        }
+      });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelAnimationFrame(revealFrame);
+    };
+  }, [pendingPaint]);
 
   // Pill → card morph and eye → dot flight, run once right after the window grew.
   useLayoutEffect(() => {
@@ -2107,9 +1372,13 @@ export default function App() {
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
   const canAskSelection = includeContext && !!state?.snapshot.selectedText;
   /** The conversation's agent task is still at work (it runs on when the panel goes). */
+  const steering = useRef(false);
+  const [steerError, setSteerError] = useState("");
   const agentBusy = isActive(agentTask);
   /** The card shows the main conversation with Fairy. */
   const isMain = mode === "card" && state?.view === "main";
+  const compactTarget = isMain ? null : state?.convId ?? "";
+  const localCommand = input.trim().toLowerCase() === "/compact";
   const slashMatches = isMain && inputFocused && input !== slashDismissed && /^\/[a-z]*$/i.test(input)
     ? slashCommands.filter(({ name }) => name.startsWith(input.toLowerCase()))
     : [];
@@ -2170,7 +1439,21 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [showUsage]);
 
+  const runCompactCommand = (value: string) => {
+    if (value.trim().toLowerCase() !== "/compact") return false;
+    dictatedRef.current = false;
+    setInput("");
+    setSlashDismissed(null);
+    setSlashIndex(0);
+    const pending = { target: compactTarget, text: "正在压缩上下文" };
+    setCompactStatus(pending);
+    const finish = (text: string) => setCompactStatus((status) => status === pending ? { ...pending, text } : status);
+    void invoke<string>("compact_context", { convId: compactTarget }).then(finish, (error) => finish(String(error)));
+    return true;
+  };
+
   const fillSlashCommand = (command: (typeof slashCommands)[number]) => {
+    if (runCompactCommand(command.input)) return;
     if (command.name === "/usage") {
       openUsage();
       return;
@@ -2191,45 +1474,6 @@ export default function App() {
       setMode("card");
     })();
   };
-
-  const compressPastedImage = (blob: Blob): Promise<string | null> =>
-    new Promise((resolve) => {
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        const MAX_EDGE = 1568;
-        const scale = Math.min(1, MAX_EDGE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-        const w = Math.max(1, Math.round(img.naturalWidth * scale));
-        const h = Math.max(1, Math.round(img.naturalHeight * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return resolve(null);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", 0.85));
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(null);
-      };
-      img.src = url;
-    });
-
-  const readFileBase64 = (file: Blob): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const res = typeof reader.result === "string" ? reader.result : "";
-        const idx = res.indexOf(",");
-        resolve(idx >= 0 ? res.slice(idx + 1) : res);
-      };
-      reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
-      reader.readAsDataURL(file);
-    });
 
   const addFileObjects = async (files: File[]) => {
     const imgFiles: File[] = [];
@@ -2309,6 +1553,7 @@ export default function App() {
   };
 
   const send = async (deep: boolean) => {
+    if (runCompactCommand(input)) return;
     if (input.trim().toLowerCase() === "/usage") {
       openUsage();
       return;
@@ -2323,6 +1568,24 @@ export default function App() {
         : imgs.length > 0
           ? (imgs.length > 1 ? "看看这些图" : "看看这张图")
           : canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
+    if (agentBusy && agentTask && input.trim()) {
+      if (attachedFiles.length || pastedImages.length) {
+        setSteerError("追加指令仅支持文字，请先移除附件");
+        return;
+      }
+      if (steering.current) return;
+      steering.current = true;
+      try {
+        await invoke("steer_task", { taskId: agentTask.id, message: input.trim() });
+        setInput(current => current === input ? "" : current);
+        setSteerError("");
+      } catch (error) {
+        setSteerError(String(error));
+      } finally {
+        steering.current = false;
+      }
+      return;
+    }
     if (!question || busy) return;
     const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
@@ -2332,21 +1595,20 @@ export default function App() {
     setMetrics("");
     setStatus("thinking");
     const pinnedScreen = (attachScreen && !!state?.screenThumb) || imgs.length > 0;
-    setLive({ question, answer: "", reasoning: "", steps: [], looked: pinnedScreen, memory: [] });
+    const startedMs = Date.now();
+    setLive({ question, answer: "", startedMs, steps: [], looked: pinnedScreen, memory: [] });
     if (mode === "compact") expandToCard();
 
     let answer = "";
-    let reasoning = "";
     let steps: Step[] = [];
-    let workspace: string | undefined;
-    let agentSince: number | undefined;
+    let delegated = false;
     let looked = pinnedScreen;
     let memory: MemoryOp[] = [];
     let frame = 0;
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, reasoning, steps, workspace, agentSince, looked, memory } : l));
+      setLive((l) => (l ? { ...l, answer, steps, delegated, looked, memory } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
@@ -2356,27 +1618,24 @@ export default function App() {
       else if (ev.kind === "delegate") {
         // Anything streamed before the hand-off was the router's preamble, not the answer.
         answer = "";
-        reasoning = "";
-        workspace = ev.workspace;
-        agentSince = Date.now();
+        delegated = true;
         pendingTaskRef.current = ev.taskId;
       } else if (ev.kind === "step") steps = [...steps, ev.step];
       else if (ev.kind === "stepDone")
-        steps = steps.map((st) => (st.id === ev.id ? { ...st, ok: ev.ok, durMs: ev.durMs } : st));
-      else if (ev.kind === "reasoning") reasoning += ev.text;
+        steps = steps.map((st) => (st.id === ev.id ? { ...st, ok: ev.ok, durMs: ev.durMs, detail: ev.detail ?? st.detail } : st));
       else if (ev.kind === "error") {
         failed = ev.message !== STOPPED; // stopping is the user's choice, not a failure
         setLive((l) => (l ? { ...l, error: ev.message } : l));
       } else if (ev.kind === "done") {
         const total = `共 ${(ev.totalMs / 1000).toFixed(1)} s`;
-        setMetrics(ev.ttftMs == null ? `agent · ${total}` : `首字 ${ev.ttftMs} ms · ${total}`);
+        setMetrics(ev.ttftMs == null ? total : `首字 ${ev.ttftMs} ms · ${total}`);
       }
       // A timer, not requestAnimationFrame: a hidden (docked) window gets no frames,
       // and the dock still needs the live steps.
       if (!frame) frame = window.setTimeout(flush, 16);
     };
     try {
-      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, files, onEvent: channel });
+      await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, files, startedMs, onEvent: channel });
     } catch (e) {
       failed = true;
       setLive((l) => (l ? { ...l, error: String(e) } : l));
@@ -2647,6 +1906,7 @@ export default function App() {
 
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
+    if (runCompactCommand(input)) return;
     if (input.trim().toLowerCase() === "/usage") {
       openUsage();
       return;
@@ -2693,18 +1953,7 @@ export default function App() {
       if (!frame) frame = window.setTimeout(() => {
         frame = 0;
         if (mainStream.current !== stream) return;
-        const cleaned = reply.trim();
-        // Suppress the internal `[静默]` marker while streaming (e.g. when Fairy only reacts with an emoji).
-        const silentPrefix =
-          cleaned === "[" ||
-          cleaned === "[静" ||
-          cleaned === "[静默" ||
-          cleaned === "[静默]" ||
-          cleaned === "【" ||
-          cleaned === "【静" ||
-          cleaned === "【静默" ||
-          cleaned === "【静默】";
-        setMainLive(silentPrefix ? "" : cleaned);
+        setMainLive(cleanMainStream(reply));
       }, 16);
     };
     try {
@@ -2780,7 +2029,7 @@ export default function App() {
       }
       // A running agent keeps working: Esc parks the card at the screen edge (docks);
       // a streaming quick answer just stops.
-      if (!isMain && status === "thinking" && live?.workspace === undefined && !agentBusy) invoke("stop");
+      if (!isMain && status === "thinking" && !live?.delegated && !agentBusy) invoke("stop");
       else invoke("hide_panel");
     } else if (mode === "compact" && !input && historyOpen && !historyClosing && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       // Inside the ← list: move the selection (↑ past the top closes it).
@@ -2839,25 +2088,18 @@ export default function App() {
     e.preventDefault();
     getCurrentWindow().startDragging();
   };
-
   const label = contextLabel(state?.snapshot);
   const turns = state?.turns ?? [];
-  const taskShown = agentTask && !agentTask.settled && (isActive(agentTask) || !live) ? agentTask : null;
+  const taskShown = agentTask && (isActive(agentTask) || !live || live.delegated) ? agentTask : null;
   const liveShown = live && !isActive(agentTask) ? live : null;
   // Guess the next line whenever the conversation on screen settles on a new state.
-  const settled = mode === "card" && status !== "thinking" && mainLive === null && !agentBusy && !collapsing;
-  const suggestionMessage = mainView?.messages.filter((message) => message.taint !== TRACKER_NOTICE).slice(-1)[0]?.id;
-  useEffect(() => {
-    const id = ++suggestSeq.current;
-    setSuggestion("");
-    if (!settled) return;
-    const t = window.setTimeout(async () => {
-      const next = await invoke<string>("suggest_next").catch(() => "");
-      if (id === suggestSeq.current) setSuggestion(next);
-    }, 250);
-    return () => clearTimeout(t);
-  }, [settled, state?.convId, state?.view, state?.turns.length, suggestionMessage]);
-  const ghost = settled && !(isMain && input.startsWith("/")) && suggestion && suggestion !== input && suggestion.startsWith(input) ? suggestion : "";
+  const ghost = useComposerSuggestion(input, {
+    settled: mode === "card" && status !== "thinking" && mainLive === null && !agentBusy && !collapsing,
+    view: state?.view,
+    conversationId: state?.convId,
+    turnCount: state?.turns.length,
+    mainMessages: mainView?.messages,
+  });
 
   // Drag the card's bottom-left corner: it grows left and down, its top-right corner stays.
   const resizeRef = useRef<{ sx: number; sy: number; w: number; h: number; raf: number; last: [number, number] } | null>(null);
@@ -2919,6 +2161,10 @@ export default function App() {
 
   const composer = (
     <div className={`composer in-${mode} ${pastedImages.length > 0 ? "has-paste" : ""}`}>
+      {steerError && agentBusy && <div role="alert">{steerError}</div>}
+      {!input && compactStatus?.target === compactTarget && (
+        <div className="slash-popover compaction-status" role="status">{compactStatus.text}</div>
+      )}
       {slashMatches.length > 0 && (
         <div className="slash-popover" id="slash-commands" role="listbox" aria-label="快捷命令">
           {slashMatches.map((command, index) => (
@@ -2955,14 +2201,10 @@ export default function App() {
           ))}
         </div>
       )}
+      {mode === "card" && windowVisible && <ModelControls key={String(isMain)} short={!isMain} />}
       <div className="composer-row">
         <div className="input-wrap">
-          {ghost && (
-            <div className="ghost" aria-hidden>
-              <span className="ghost-typed">{input}</span>
-              {ghost.slice(input.length)}
-            </div>
-          )}
+          {ghost && <ComposerGhost input={input} suggestion={ghost} />}
           <textarea
             ref={inputRef}
             rows={1}
@@ -2986,6 +2228,8 @@ export default function App() {
             }
             onChange={(e) => {
               setInput(e.target.value);
+              setCompactStatus(null);
+              setSteerError("");
               setSlashDismissed(null);
               setSlashIndex(0);
               if (e.target.value && historyOpen) closeHistory();
@@ -3035,12 +2279,12 @@ export default function App() {
         </button>
         <MicButton v={voice} />
         {isMain ? (
-          <button className={`send ${input.trim() || pastedImages.length > 0 || attachedFiles.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null}>
+          <button className={`send ${input.trim() || pastedImages.length > 0 || attachedFiles.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null && !localCommand}>
             <svg viewBox="0 0 16 16" width="14" height="14">
               <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </button>
-        ) : busy ? (
+        ) : busy && !localCommand && !(agentBusy && input.trim()) ? (
           <button
             className="send stop"
             onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
@@ -3062,6 +2306,7 @@ export default function App() {
     </div>
   );
 
+  const stageVisibility = windowVisible ? undefined : "hidden";
   if (mode === "compact") {
     const launcherState: FairyState = notices.some((n) => n.kind === "approval")
       ? "alert"
@@ -3073,10 +2318,10 @@ export default function App() {
       <div
         className={`stage compact ${leaving ? "leaving" : ""} ${quiet ? "quiet" : ""} ${restored ? "restored" : ""} ${dock !== "none" ? "docking" : ""}`}
         key={`c${openSeq}`}
-        style={{ position: "absolute", top: 0, left: dx, width: 460 }}
+        style={{ position: "absolute", top: 0, left: dx, width: 460, visibility: stageVisibility }}
       >
-        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y, }} onMouseDown={startDrag} title="拖动">
-          <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={launcherGlitch} />
+        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y }} onMouseDown={startDrag} title="拖动">
+          <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={windowVisible ? launcherGlitch : null} still={!windowVisible} />
         </div>
         {notices.length > 0 && (
           <div className="eye-bubble" ref={bubbleRef} style={{ left: EYE.x + EYE.size + 10, top: 18, maxWidth: PILL.x + PILL.w - (EYE.x + EYE.size + 10) }}>
@@ -3130,7 +2375,7 @@ export default function App() {
                     <div className="history-main">
                       <div className="history-title">{h.title}</div>
                       <div className="history-meta">
-                        {h.byFairy ? <span className="history-badge fairy">Fairy</span> : h.isAgent && <span className="history-badge">agent</span>}
+                        {h.byFairy && <span className="history-badge fairy">Fairy</span>}
                         {h.app && !h.byFairy && <span>{h.app}</span>}
                         <span>{h.turnCount > 0 ? `${h.turnCount} 轮` : "进行中"}</span>
                         <span className="history-time">{relTime(h.updatedAt)}</span>
@@ -3164,6 +2409,7 @@ export default function App() {
     <div
       className={`stage card-stage ${cardIntro ? "intro" : ""} ${glass ? "" : "morph"} ${leaving ? "leaving" : ""} ${dock !== "none" ? "docking" : ""}`}
       key={`k${openSeq}`}
+      style={{ visibility: stageVisibility }}
     >
       <div
         className={`card ${glass ? "glass" : ""}`}
@@ -3279,65 +2525,17 @@ export default function App() {
                 shown={mainShown}
                 hasOlder={mainHasOlder}
                 onOlder={showOlder}
+                animateEyes={windowVisible}
               />
             )}
-            {!isMain && turns.map((t, i) => (
-              <section className="turn" key={`${state?.convId}-${i}`}>
-                <div className="bubble">{t.question}</div>
-                {t.screen && <div className="screen-note">附了屏幕截图</div>}
-                <MemoryChips ops={t.memory} />
-                {t.steps.length > 0 && (
-                  <details className="steps-done">
-                    <summary>agent 执行了 {t.steps.filter((x) => x.kind === "tool").length} 步</summary>
-                    <Steps steps={t.steps} running={false} />
-                  </details>
-                )}
-                <TaskOutput text={t.answer} msgId={`${state?.convId}-turn-${i}`} wechatConnected={wechatConnected} />
-                {t.answer && (
-                  <div className="turn-foot msg-actions">
-                    <CopyButton text={t.answer} />
-                  </div>
-                )}
-              </section>
-            ))}
-            {!isMain && taskShown && <TaskView key={taskShown.id} task={taskShown} wechatConnected={wechatConnected} />}
-            {!isMain && liveShown && (
-              <section className="turn live">
-                <div className="bubble">{liveShown.question}</div>
-                {liveShown.looked && state?.screenThumb && (
+            {!isMain && (
+              <ShortTurns turns={turns} id={state?.convId ?? null} task={taskShown} stream={liveShown} wechatConnected={wechatConnected}
+                screen={liveShown?.looked && state?.screenThumb && (
                   <div className="screen-look">
                     <img src={state.screenThumb} alt="" />
                     <span>{attachScreen ? "附带了屏幕截图" : "看了一眼屏幕"}</span>
                   </div>
-                )}
-                <MemoryChips ops={liveShown.memory} />
-                {liveShown.workspace !== undefined && (
-                  <div className="agent-line">
-                    <span className="agent-tag">agent</span>
-                    <span title={liveShown.workspace}>{folderName(liveShown.workspace)}</span>
-                    {liveShown.agentSince !== undefined && <AgentClock since={liveShown.agentSince} running={status === "thinking"} />}
-                  </div>
-                )}
-                <Steps steps={liveShown.steps} running={!liveShown.answer && !liveShown.error} />
-                {liveShown.answer ? (
-                  <Markdown text={liveShown.answer} streaming={status === "thinking"} />
-                ) : (
-                  !liveShown.error && (
-                    <div className="thinking-line">
-                      <span className="shimmer">
-                        {liveShown.workspace !== undefined
-                          ? liveShown.steps.length
-                            ? "执行中"
-                            : "agent 启动中"
-                          : liveShown.reasoning
-                            ? `思考中 · ${liveShown.reasoning.length} 字`
-                            : "思考中"}
-                      </span>
-                    </div>
-                  )
-                )}
-                {liveShown.error && <div className={liveShown.error === STOPPED ? "stopped" : "error"}>{liveShown.error === STOPPED ? "已停止" : liveShown.error}</div>}
-              </section>
+                )} />
             )}
           </div>
           {showScrollBottom && (
@@ -3426,14 +2624,14 @@ export default function App() {
         {!collapsing && dock !== "docked" && (
           <div
             className={`dot ${agentBusy ? "thinking" : status} ${flying ? "arriving" : ""}`}
-            style={{ right: 26 - DOT.size / 2, top: 26 - DOT.size / 2 }}
             title={metrics}
+            style={{ right: 26 - DOT.size / 2, top: 26 - DOT.size / 2 }}
           />
         )}
       </div>
       {(flying || collapsing) && (
         <div className="flyer" ref={flyerRef} style={{ left: EYE.x + dx, top: EYE.y }}>
-          <FairyEye size={EYE.size} state={status === "thinking" ? "thinking" : "idle"} />
+          <FairyEye size={EYE.size} state={status === "thinking" ? "thinking" : "idle"} still={!windowVisible} />
         </div>
       )}
     </div>

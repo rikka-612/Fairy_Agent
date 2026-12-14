@@ -43,6 +43,8 @@ pub const API_BASE: &str = "https://api.openai.com/v1";
 pub struct ChatGptModel {
     pub slug: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -533,7 +535,12 @@ pub fn parse_models_response(body: &Value) -> Vec<ChatGptModel> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(slug)
                 .to_string();
-            out.push(ChatGptModel { slug: slug.to_string(), display_name });
+            let efforts = m["supported_reasoning_efforts"].as_array().into_iter().flatten()
+                .filter_map(|item| item.as_str().or_else(|| item["effort"].as_str()))
+                .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh"))
+                .map(str::to_string)
+                .collect();
+            out.push(ChatGptModel { slug: slug.to_string(), display_name, efforts });
         }
         if !out.is_empty() {
             return out;
@@ -552,7 +559,7 @@ pub fn parse_models_response(body: &Value) -> Vec<ChatGptModel> {
             if !seen.insert(id.to_string()) {
                 continue;
             }
-            out.push(ChatGptModel { slug: id.to_string(), display_name: id.to_string() });
+            out.push(ChatGptModel { slug: id.to_string(), display_name: id.to_string(), efforts: Vec::new() });
         }
     }
     out
