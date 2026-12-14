@@ -343,6 +343,10 @@ impl Scout {
         Some(topic)
     }
 
+    pub fn known_topic(&self, topic: &str) -> bool {
+        self.state.lock().unwrap().items.iter().any(|w| norm(&w.topic) == norm(topic))
+    }
+
     pub fn active_items(&self) -> Vec<WatchItem> {
         self.state.lock().unwrap().items.iter().filter(|w| !w.muted).cloned().collect()
     }

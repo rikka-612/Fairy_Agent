@@ -11,11 +11,15 @@ struct Topic {
     about: String,
     due: i64,
     expires: i64,
+    #[serde(default)]
+    explored: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct State {
     topics: Vec<Topic>,
     last_personal: String,
+    #[serde(default)]
+    exploration: (String, u32),
 }
 pub struct Pool {
     doc: db::DocStore,
@@ -29,6 +33,20 @@ fn key(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .collect::<String>()
         .to_lowercase()
+}
+impl Topic {
+    fn temporary(&self) -> bool {
+        self.id.starts_with("explore-")
+    }
+}
+impl State {
+    fn room(&self, x: &Topic) -> bool {
+        if x.temporary() {
+            !x.explored && (self.exploration.0 != today() || self.exploration.1 < 2)
+        } else {
+            self.last_personal != today()
+        }
+    }
 }
 impl Pool {
     pub fn load(doc: db::DocStore) -> Self {
@@ -46,6 +64,19 @@ impl Pool {
         Ok(result)
     }
     pub fn plan(&self, title: String, about: String, due: i64, now: i64) -> Result<String, String> {
+        self.insert(title, about, due, now, false)
+    }
+    pub fn explore(&self, title: String, about: String, now: i64) -> Result<String, String> {
+        self.insert(title, about, now + 3600, now, true)
+    }
+    fn insert(
+        &self,
+        title: String,
+        about: String,
+        due: i64,
+        now: i64,
+        temporary: bool,
+    ) -> Result<String, String> {
         if key(&title).is_empty()
             || title.chars().count() > 80
             || about.chars().count() > 400
@@ -60,12 +91,22 @@ impl Pool {
             if s.topics.iter().any(|x| key(&x.title) == key(&title)) {
                 return Err("已记录这个话题".into());
             }
-            if s.topics.len() >= 10 {
+            if s.topics
+                .iter()
+                .filter(|x| x.temporary() == temporary)
+                .count()
+                >= if temporary { 15 } else { 10 }
+            {
                 return Err("待聊话题已满".into());
             }
-            let id = format!("personal-{}", schedule::new_id());
+            let id = format!(
+                "{}-{}",
+                if temporary { "explore" } else { "personal" },
+                schedule::new_id()
+            );
             s.topics.push(Topic {
                 id: id.clone(),
+                explored: false,
                 title,
                 about,
                 due,
@@ -88,40 +129,56 @@ impl Pool {
             .unwrap()
             .topics
             .iter()
-            .filter(|x| x.expires > now && (!due_only || x.due <= now))
-            .take(if due_only { 3 } else { 10 })
+            .filter(|x| x.expires > now && (!due_only || (!x.temporary() && x.due <= now)))
+            .take(if due_only { 3 } else { 25 })
             .map(|x| {
                 format!(
                     "{} {} {} {}\n",
                     x.id,
                     schedule::fmt(x.due),
                     x.title,
-                    x.about
+                    if x.explored {
+                        format!("已探索，不再提起 {}", x.about)
+                    } else {
+                        x.about.clone()
+                    }
                 )
             })
             .collect()
     }
     fn next(&self, now: i64) -> Option<Topic> {
         let s = self.state.lock().unwrap();
-        if s.last_personal == today() {
-            return None;
-        }
+
         s.topics
             .iter()
-            .filter(|x| x.due <= now && now < x.expires)
-            .min_by_key(|x| x.due)
+            .filter(|x| x.due <= now && now < x.expires && s.room(x))
+            .min_by_key(|x| (x.temporary(), x.due))
             .cloned()
     }
     pub fn publish(&self, id: &str, send: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
         let mut s = self.state.lock().unwrap();
         let now = schedule::now();
-        if s.last_personal == today() || !s.topics.iter().any(|x| x.id == id && now < x.expires) {
+        if !s
+            .topics
+            .iter()
+            .any(|x| x.id == id && now < x.expires && s.room(x))
+        {
             return ScoutOutcome::Deferred;
         }
         let outcome = send();
         if outcome == ScoutOutcome::Published {
-            s.last_personal = today();
-            s.topics.retain(|x| x.id != id);
+            if id.starts_with("explore-") {
+                if s.exploration.0 != today() {
+                    s.exploration = (today(), 0)
+                }
+                s.exploration.1 += 1;
+                if let Some(x) = s.topics.iter_mut().find(|x| x.id == id) {
+                    x.explored = true
+                }
+            } else {
+                s.last_personal = today();
+                s.topics.retain(|x| x.id != id);
+            }
             self.doc.save(&*s);
         }
         outcome
@@ -132,7 +189,13 @@ impl Pool {
                 result,
                 ScoutOutcome::Silent | ScoutOutcome::AlreadyPublished | ScoutOutcome::Published
             ) {
-                s.topics.retain(|t| t.id != x.id)
+                if x.temporary() {
+                    if let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id) {
+                        t.explored = true
+                    }
+                } else {
+                    s.topics.retain(|t| t.id != x.id)
+                }
             } else if let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id) {
                 t.due = now + 3600
             }
@@ -174,7 +237,12 @@ pub fn tick(app: &AppHandle, now: i64) {
                 urgent: false,
                 topic: x.title.clone(),
                 context: x.about.clone(),
-                summary: "关心结果".into(),
+                summary: if x.temporary() {
+                    "一次性探索"
+                } else {
+                    "关心结果"
+                }
+                .into(),
                 sources: vec![],
             },
         )
@@ -201,5 +269,25 @@ mod tests {
         assert!(p.next(201).is_none());
         assert!(p.cancel(&id));
         assert!(open().next(4000).is_none());
+    }
+    #[test]
+    fn exploration_is_bounded_and_once_only() {
+        let p = Pool::load(db::DocStore::new(db::temp("explore-once"), "pool"));
+        let now = schedule::now();
+        let id = p
+            .explore("游戏".into(), "昨晚试过".into(), now - 4000)
+            .unwrap();
+        let t = p.next(now).unwrap();
+        assert_eq!(
+            p.publish(&id, || ScoutOutcome::Published),
+            ScoutOutcome::Published
+        );
+        p.finish(&t, ScoutOutcome::Published, now);
+        assert!(p.next(now).is_none());
+        assert!(p.context(now, true).is_empty());
+        assert!(p.explore("游戏".into(), "相同".into(), now).is_err());
+        assert!(p
+            .explore("游戏".into(), "新的观察".into(), now + 8 * DAY)
+            .is_ok());
     }
 }
