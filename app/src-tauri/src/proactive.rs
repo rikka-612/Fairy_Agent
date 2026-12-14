@@ -1,0 +1,205 @@
+//! Short-lived conversation threads. These never dispatch tasks or run tools.
+use super::*;
+use fairy::ScoutOutcome;
+use serde::Deserialize;
+
+const DAY: i64 = 86400;
+#[derive(Clone, Serialize, Deserialize)]
+struct Topic {
+    id: String,
+    title: String,
+    about: String,
+    due: i64,
+    expires: i64,
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct State {
+    topics: Vec<Topic>,
+    last_personal: String,
+}
+pub struct Pool {
+    doc: db::DocStore,
+    state: Mutex<State>,
+}
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+fn key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_lowercase()
+}
+impl Pool {
+    pub fn load(doc: db::DocStore) -> Self {
+        Self {
+            state: Mutex::new(doc.load(None).unwrap_or_default()),
+            doc,
+        }
+    }
+    fn edit<T>(&self, f: impl FnOnce(&mut State) -> T) -> Result<T, String> {
+        let mut guard = self.state.lock().unwrap();
+        let mut next = guard.clone();
+        let result = f(&mut next);
+        self.doc.try_save(&next)?;
+        *guard = next;
+        Ok(result)
+    }
+    pub fn plan(&self, title: String, about: String, due: i64, now: i64) -> Result<String, String> {
+        if key(&title).is_empty()
+            || title.chars().count() > 80
+            || about.chars().count() > 400
+            || about.trim().is_empty()
+            || due <= now
+            || due > now + 366 * DAY
+        {
+            return Err("检查标题、背景或跟进时间".into());
+        }
+        self.edit(|s| {
+            s.topics.retain(|x| x.expires > now);
+            if s.topics.iter().any(|x| key(&x.title) == key(&title)) {
+                return Err("已记录这个话题".into());
+            }
+            if s.topics.len() >= 10 {
+                return Err("待聊话题已满".into());
+            }
+            let id = format!("personal-{}", schedule::new_id());
+            s.topics.push(Topic {
+                id: id.clone(),
+                title,
+                about,
+                due,
+                expires: (now + 7 * DAY).max(due + 2 * DAY),
+            });
+            Ok(id)
+        })?
+    }
+    pub fn cancel(&self, id: &str) -> bool {
+        self.edit(|s| {
+            let n = s.topics.len();
+            s.topics.retain(|x| x.id != id);
+            n != s.topics.len()
+        })
+        .unwrap_or(false)
+    }
+    pub fn context(&self, now: i64, due_only: bool) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .topics
+            .iter()
+            .filter(|x| x.expires > now && (!due_only || x.due <= now))
+            .take(if due_only { 3 } else { 10 })
+            .map(|x| {
+                format!(
+                    "{} {} {} {}\n",
+                    x.id,
+                    schedule::fmt(x.due),
+                    x.title,
+                    x.about
+                )
+            })
+            .collect()
+    }
+    fn next(&self, now: i64) -> Option<Topic> {
+        let s = self.state.lock().unwrap();
+        if s.last_personal == today() {
+            return None;
+        }
+        s.topics
+            .iter()
+            .filter(|x| x.due <= now && now < x.expires)
+            .min_by_key(|x| x.due)
+            .cloned()
+    }
+    pub fn publish(&self, id: &str, send: impl FnOnce() -> ScoutOutcome) -> ScoutOutcome {
+        let mut s = self.state.lock().unwrap();
+        let now = schedule::now();
+        if s.last_personal == today() || !s.topics.iter().any(|x| x.id == id && now < x.expires) {
+            return ScoutOutcome::Deferred;
+        }
+        let outcome = send();
+        if outcome == ScoutOutcome::Published {
+            s.last_personal = today();
+            s.topics.retain(|x| x.id != id);
+            self.doc.save(&*s);
+        }
+        outcome
+    }
+    fn finish(&self, x: &Topic, result: ScoutOutcome, now: i64) {
+        if let Err(e) = self.edit(|s| {
+            if matches!(
+                result,
+                ScoutOutcome::Silent | ScoutOutcome::AlreadyPublished | ScoutOutcome::Published
+            ) {
+                s.topics.retain(|t| t.id != x.id)
+            } else if let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id) {
+                t.due = now + 3600
+            }
+        }) {
+            log!("proactive: saving decision failed: {e}")
+        }
+    }
+}
+pub fn tick(app: &AppHandle, now: i64) {
+    let st = app.state::<App>();
+    if st.cfg.proactive_per_day == 0 || st.scout.quiet_now() || st.companion.should_defer_whisper()
+    {
+        return;
+    }
+    let Some(x) = st.proactive.next(now) else {
+        return;
+    };
+    // Lease before spawning so overlapping timer ticks cannot draft twice.
+    if !matches!(
+        st.proactive.edit(|s| {
+            let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id && t.due <= now) else {
+                return false;
+            };
+            t.due = now + 120;
+            true
+        }),
+        Ok(true)
+    ) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app.state::<App>();
+        let result = fairy::scout_turn(
+            &app,
+            fairy::ScoutNotice {
+                id: x.id.clone(),
+                watch_id: x.id.clone(),
+                urgent: false,
+                topic: x.title.clone(),
+                context: x.about.clone(),
+                summary: "关心结果".into(),
+                sources: vec![],
+            },
+        )
+        .await;
+        st.proactive.finish(&x, result, schedule::now());
+    });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn personal_window_persists_and_cancels() {
+        let db = db::temp("personal-window");
+        let open = || Pool::load(db::DocStore::new(db.clone(), "topics"));
+        let p = open();
+        let id = p.plan("面试".into(), "英文交流".into(), 200, 100).unwrap();
+        assert!(p.plan(" 面试！".into(), "结果".into(), 201, 100).is_err());
+        assert!(p.next(199).is_none());
+        assert!(p.next(200).is_some());
+        assert!(p.next(200 + 7 * DAY).is_none());
+        let p = open();
+        let t = p.next(200).unwrap();
+        p.finish(&t, ScoutOutcome::Deferred, 200);
+        assert!(p.next(201).is_none());
+        assert!(p.cancel(&id));
+        assert!(open().next(4000).is_none());
+    }
+}

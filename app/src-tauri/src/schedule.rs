@@ -95,7 +95,7 @@ pub fn now() -> i64 {
     Local::now().timestamp()
 }
 
-fn parse_at(s: &str) -> Option<DateTime<Local>> {
+pub(crate) fn parse_at(s: &str) -> Option<DateTime<Local>> {
     if let Ok(instant) = DateTime::parse_from_rfc3339(s.trim()) {
         return Some(instant.with_timezone(&Local));
     }
@@ -461,6 +461,7 @@ pub fn setup(app: &AppHandle) {
             }
             last = t;
             tick(&app, t);
+            crate::proactive::tick(&app, t);
         }
     });
 }

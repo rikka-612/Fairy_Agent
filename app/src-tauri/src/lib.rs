@@ -43,6 +43,7 @@ mod panel_macos;
 mod presence;
 mod reflect;
 mod schedule;
+mod proactive;
 mod session;
 mod tasks;
 mod timeline;
@@ -84,6 +85,7 @@ struct App {
     reflector: reflect::Reflector,
     /// Reminders, routines and Fairy's follow-ups (schedule.rs).
     schedule: schedule::Schedule,
+    proactive: proactive::Pool,
     pub trackers: Arc<trackers::Trackers>,
     pub workflows: Arc<workflows::Workflows>,
     /// The user's mailbox, read only (mail/).
@@ -2275,6 +2277,7 @@ pub fn run() {
             app.manage(App {
                 chatgpt,
                 schedule,
+                proactive: proactive::Pool::load(doc("proactive")),
                 trackers,
                 workflows,
                 mail,
