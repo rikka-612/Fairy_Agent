@@ -1169,7 +1169,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .card-foot {
   position: relative;
   flex: none;
-  padding: 8px 14px 8px;
+  padding: 8px 14px 6px;
 }
 
 /* ---------- status dot (Fairy, minimized) ---------- */
@@ -3378,7 +3378,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   align-items: center;
   width: fit-content;
   max-width: 100%;
-  margin: 4px 0 0 auto;
+  margin: 6px 0 0 auto;
   gap: 6px;
   color: var(--fg);
   font-size: 12px;
@@ -3390,6 +3390,10 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   gap: 6px;
   padding: 4px 8px;
   min-width: 0;
+}
+.model-trigger {
+  padding: 3px 8px;
+  line-height: 1.2;
 }
 .model-trigger span:first-child, .model-list span {
   overflow: hidden;
