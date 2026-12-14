@@ -10,6 +10,115 @@ export const md = new MarkdownIt({ linkify: true, breaks: true }).use(texmath, {
   delimiters: "dollars",
   katexOptions: { throwOnError: false },
 });
+
+// Markdown-it splits GFM table cells on `|` before texmath parses `$...$`, so
+// absolute values like `$|E|^{-1/4}$` or `$\ln(1/|E|)$` inside a table cell get
+// chopped in half. Escape unescaped `|` inside `$...$` on table rows so the table
+// parser keeps the cell intact and unescapes `\|` back to `|` for KaTeX.
+const TABLE_DELIM_RE = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*$/;
+
+function escapePipesInTableRow(line: string): string {
+  if (!line.includes("$") || !line.includes("|")) return line;
+  let out = "";
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    // Skip inline code spans untouched.
+    if (line[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < n && line[i + ticks] === "`") ticks++;
+      const close = line.indexOf("`".repeat(ticks), i + ticks);
+      if (close !== -1) {
+        out += line.slice(i, close + ticks);
+        i = close + ticks;
+        continue;
+      }
+    }
+    // Check for unescaped `$` or `$$` math delimiter.
+    if (line[i] === "$" && (i === 0 || line[i - 1] !== "\\")) {
+      const dbl = i + 1 < n && line[i + 1] === "$";
+      const delimLen = dbl ? 2 : 1;
+      let j = i + delimLen;
+      let found = -1;
+      while (j < n) {
+        if (line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line[j] === "$") {
+          if (dbl) {
+            if (j + 1 < n && line[j + 1] === "$") {
+              found = j;
+              break;
+            }
+          } else {
+            found = j;
+            break;
+          }
+        }
+        j++;
+      }
+      if (found !== -1) {
+        const inner = line.slice(i + delimLen, found);
+        // Replace `|` with `\|` (and `\|` for LaTeX norm with `\Vert ` so
+        // markdown-it's `\\|` -> `|` unescaping doesn't collapse `\|` into `|`).
+        let fixed = "";
+        for (let k = 0; k < inner.length; k++) {
+          if (inner[k] === "\\" && k + 1 < inner.length && inner[k + 1] === "|") {
+            fixed += "\\Vert ";
+            k++;
+          } else if (inner[k] === "|") {
+            fixed += "\\|";
+          } else {
+            fixed += inner[k];
+          }
+        }
+        const delim = dbl ? "$$" : "$";
+        out += delim + fixed + delim;
+        i = found + delimLen;
+        continue;
+      }
+    }
+    out += line[i++];
+  }
+  return out;
+}
+
+export function escapeTableMathPipes(src: string): string {
+  if (!src.includes("$") || !src.includes("|")) return src;
+  const lines = src.split("\n");
+  let inFence: { ch: string; len: number } | null = null;
+  let inTable = false;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trimStart();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const m = fenceMatch[1];
+      if (!inFence) inFence = { ch: m[0], len: m.length };
+      else if (m[0] === inFence.ch && m.length >= inFence.len && trimmed.slice(m.length).trim() === "") inFence = null;
+      inTable = false;
+      continue;
+    }
+    if (inFence) continue;
+    if (!inTable) {
+      if (raw.includes("|") && i + 1 < lines.length && TABLE_DELIM_RE.test(lines[i + 1])) {
+        lines[i] = escapePipesInTableRow(raw);
+        inTable = true;
+        i++; // skip delimiter line
+      }
+    } else if (raw.trim() === "" || !raw.includes("|")) {
+      inTable = false;
+    } else {
+      lines[i] = escapePipesInTableRow(raw);
+    }
+  }
+  return lines.join("\n");
+}
+
+md.core.ruler.before("block", "escape_table_math_pipes", (state) => {
+  state.src = escapeTableMathPipes(state.src);
+});
 // Model output can be steered by what it read (web pages, files, later email), so it
 // must not make the panel load anything by itself: an image `![](https://x/?d=…)`
 // would send data out the moment it renders. Images stay as plain text.
