@@ -178,9 +178,6 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
     if snap.file_path.is_empty() && snap.url.is_empty() && !is_finder && !browser {
         if let Some(p) = open_doc_for_pid(pid, &snap.window_title) {
             snap.file_path = p.to_string_lossy().into_owned();
-            if workspace.is_none() {
-                workspace = Some(p);
-            }
         }
     }
     // SwiftUI (e.g. ChatGPT desktop), Electron, and custom-drawn views often omit

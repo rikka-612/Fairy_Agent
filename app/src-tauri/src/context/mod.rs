@@ -113,7 +113,6 @@ pub fn capture() -> (Snapshot, PrevFocus) {
             }
         }
         snap.workspace = raw_workspace
-            .or_else(|| (!snap.file_path.is_empty()).then(|| std::path::PathBuf::from(&snap.file_path)))
             .or(title_path)
             .and_then(|p| workspace_from(&p))
             .map(|p| p.to_string_lossy().into_owned())

@@ -41,7 +41,7 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
             }
         }
     }
-    let mut workspace = if snap.app.eq_ignore_ascii_case("explorer.exe") {
+    let workspace = if snap.app.eq_ignore_ascii_case("explorer.exe") {
         std::thread::spawn(move || explorer_folder(h_raw)).join().ok().flatten()
     } else {
         None
@@ -61,9 +61,6 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
             .flatten()
         {
             snap.file_path = p.to_string_lossy().into_owned();
-            if workspace.is_none() {
-                workspace = Some(p);
-            }
         }
     }
     (snap, PrevFocus(hwnd.0 as isize), workspace)
