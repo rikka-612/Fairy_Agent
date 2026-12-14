@@ -28,6 +28,7 @@ struct State {
 pub struct Pool {
     doc: db::DocStore,
     state: Mutex<State>,
+    drafting: tokio::sync::Mutex<()>,
 }
 fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
@@ -100,6 +101,7 @@ impl Pool {
     pub fn load(doc: db::DocStore) -> Self {
         Self {
             state: Mutex::new(doc.load(None).unwrap_or_default()),
+            drafting: tokio::sync::Mutex::new(()),
             doc,
         }
     }
@@ -236,6 +238,12 @@ impl Pool {
             }
         })
         .ok()?;
+        if user || promote.is_some() {
+            log!(
+                "proactive: feedback applied, promotion={}",
+                promote.is_some()
+            );
+        }
         promote
     }
     pub fn cancel(&self, id: &str) -> bool {
@@ -267,6 +275,15 @@ impl Pool {
                     }
                 )
             })
+            .collect()
+    }
+    pub fn alternatives(&self, id: &str, now: i64) -> Vec<String> {
+        let s = self.state.lock().unwrap();
+        s.topics
+            .iter()
+            .filter(|t| t.id != id && t.due <= now && now < t.expires && s.room(t))
+            .take(4)
+            .map(|t| t.title.clone())
             .collect()
     }
     fn next(&self, now: i64) -> Option<Topic> {
@@ -321,7 +338,7 @@ impl Pool {
                 && !s
                     .topics
                     .iter()
-                    .any(|x| x.id == id && now < x.expires && s.room(x)))
+                    .any(|x| x.id == id && x.due <= now && now < x.expires && s.room(x)))
         {
             return ScoutOutcome::Deferred;
         }
@@ -354,11 +371,35 @@ impl Pool {
                 }
             }) == ScoutOutcome::Published
     }
+    fn prune(&self, now: i64) {
+        let mut s = self.state.lock().unwrap();
+        let before = s.topics.len();
+        s.topics.retain(|x| x.expires > now);
+        if before != s.topics.len() {
+            self.doc.save(&*s);
+            log!("proactive: expired {} candidates", before - s.topics.len());
+        }
+    }
     fn finish(&self, x: &Topic, result: ScoutOutcome, now: i64) {
+        log!(
+            "proactive: {:?} decision={result:?}",
+            Signal::notice(&x.id, false)
+        );
+        if result == ScoutOutcome::Published {
+            return;
+        }
+
         if let Err(e) = self.edit(|s| {
+            if !s
+                .topics
+                .iter()
+                .any(|t| t.id == x.id && t.due == x.due && t.about == x.about)
+            {
+                return;
+            }
             if matches!(
                 result,
-                ScoutOutcome::Silent | ScoutOutcome::AlreadyPublished | ScoutOutcome::Published
+                ScoutOutcome::Silent | ScoutOutcome::AlreadyPublished
             ) {
                 if x.temporary() {
                     if let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id) {
@@ -377,6 +418,7 @@ impl Pool {
 }
 pub fn tick(app: &AppHandle, now: i64) {
     let st = app.state::<App>();
+    st.proactive.prune(now);
     if st.cfg.proactive_per_day == 0 || st.scout.quiet_now() || st.companion.should_defer_whisper()
     {
         return;
@@ -389,22 +431,13 @@ pub fn tick(app: &AppHandle, now: i64) {
     {
         return;
     }
-    // Lease before spawning so overlapping timer ticks cannot draft twice.
-    if !matches!(
-        st.proactive.edit(|s| {
-            let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id && t.due <= now) else {
-                return false;
-            };
-            t.due = now + 120;
-            true
-        }),
-        Ok(true)
-    ) {
-        return;
-    }
+    // Do not change the due time during drafting: chat can still take precedence.
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let st = app.state::<App>();
+        let Ok(_guard) = st.proactive.drafting.try_lock() else {
+            return;
+        };
         let result = fairy::scout_turn(
             &app,
             fairy::ScoutNotice {
@@ -514,5 +547,52 @@ mod tests {
         s.record(7300);
         s.record(14500);
         assert!(!s.available(21700, 5));
+    }
+
+    #[test]
+    fn updated_window_wins_over_old_draft() {
+        let p = Pool::load(db::DocStore::new(db::temp("window-update"), "pool"));
+        let now = schedule::now();
+        let id = p
+            .plan("面试".into(), "结果".into(), now - 20, now - 100)
+            .unwrap();
+        let draft = p.next(now).unwrap();
+        let u = json!({"id":id,"action":"later","evidence":"改期","at":chrono::DateTime::from_timestamp(now+DAY,0).unwrap().to_rfc3339()});
+        p.feedback(&u, &["面试改期了".into()], "", now);
+        assert_eq!(p.publish(&id, 3, || panic!()), ScoutOutcome::Deferred);
+        p.finish(&draft, ScoutOutcome::Silent, now);
+        assert!(p.next(now).is_none());
+        assert!(p.next(now + DAY).is_some());
+        p.prune(now + 4 * DAY);
+        assert!(p.state.lock().unwrap().topics.is_empty());
+    }
+    #[test]
+    fn racing_sources_get_one_slot() {
+        let p = Pool::load(db::DocStore::new(db::temp("pool-race"), "pool"));
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| p.publish("local", 3, || ScoutOutcome::Published)))
+                .collect();
+            assert_eq!(
+                jobs.into_iter()
+                    .map(|j| j.join().unwrap())
+                    .filter(|r| *r == ScoutOutcome::Published)
+                    .count(),
+                1
+            );
+        });
+    }
+    #[test]
+    fn capacity_and_priority_are_independent() {
+        let p = Pool::load(db::DocStore::new(db::temp("pool-cap"), "pool"));
+        for i in 0..15 {
+            p.explore(format!("Game{i}"), "abc".into(), 1).unwrap();
+        }
+        for i in 0..10 {
+            p.plan(format!("Meet{i}"), "abc".into(), 3700, 1).unwrap();
+        }
+        assert!(p.explore("too many".into(), "abc".into(), 1).is_err());
+        assert!(p.plan("too many".into(), "abc".into(), 3700, 1).is_err());
+        assert!(!p.next(3800).unwrap().temporary());
     }
 }

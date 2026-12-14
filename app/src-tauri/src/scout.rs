@@ -1318,6 +1318,23 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interpreted_feedback_only_changes_auto_watches_and_shares_quota() {
+        let scout = Scout::load(crate::db::DocStore::new(crate::db::temp("feedback-quota"), "scout"), &config::Config::default());
+        let auto = scout.add("test auto", "", "", 1, "reflect").unwrap();
+        let user = scout.add("test manual", "", "", 1, "user").unwrap();
+        scout.reflect_feedback(&auto.id, "slow");
+        assert_eq!(scout.active_items()[0].effective_cadence_hours(), 48);
+        scout.reflect_feedback(&user.id, "reject");
+        scout.reflect_feedback(&auto.id, "reject");
+        assert_eq!(scout.active_items().len(), 1);
+        assert_eq!(scout.active_items()[0].id, user.id);
+        assert!(scout.add("test auto", "", "", 1, "reflect").is_err());
+        scout.set_prefs(Some(1), None, Some((0,0)));
+        assert_eq!(scout.publish_exploration(|| ScoutOutcome::Published), ScoutOutcome::Published);
+        assert_eq!(scout.publish_counted(&user.id, || panic!()), ScoutOutcome::Deferred);
+    }
+
     use super::*;
 
     #[test]

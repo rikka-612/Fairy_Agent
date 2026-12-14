@@ -1251,6 +1251,27 @@ pub fn whisper_dismiss(app: AppHandle, id: String, explicit: bool) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn whispers_ignore_promotions_and_unverified_or_low_priority_mail() {
+        let mut m = crate::mail::store::Stored {
+            mail: crate::mail::parse::Parsed { verified: true, ..Default::default() },
+            triage: Some(crate::mail::triage::Triage { category: "action".into(), importance: 2, ..Default::default() }),
+            status: "new".into(), suspicious: false,
+        };
+        assert!(whisper_mail(&m));
+        m.mail.verified = false;
+        assert!(!whisper_mail(&m));
+        m.mail.verified = true;
+        m.triage.as_mut().unwrap().category = "bulk".into();
+        assert!(!whisper_mail(&m));
+        m.triage.as_mut().unwrap().category = "personal".into();
+        m.triage.as_mut().unwrap().importance = 1;
+        assert!(!whisper_mail(&m));
+        m.triage.as_mut().unwrap().importance = 3;
+        m.triage.as_mut().unwrap().injection = true;
+        assert!(!whisper_mail(&m));
+    }
+
     fn sample(app: &str, title: &str, ws: &str, fullscreen: bool, idle_secs: u64) -> AmbientSample {
         AmbientSample {
             app: app.into(),

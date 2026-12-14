@@ -937,7 +937,7 @@ pub fn tools() -> Vec<Value> {
                 "autostart": {"type": "boolean", "description": "开机自动启动"},
                 "presence": {"type": "string", "enum": ["always", "when_busy", "summon"], "description": "屏幕边缘的眼睛：always 一直在；when_busy 有任务或有结果没看时在（默认）；summon 只在需要你确认时出现"},
                 "approvals": {"type": "string", "enum": ["smart", "ask", "auto"], "description": "后台助手要越出工作目录操作时：smart 本地规则快路径对非删除/高危操作直接放行，只有删除、清空、格式化、强推等危险操作才由轻量模型复核，涉及任务外已有数据时才问用户（默认）；ask 每次都问；auto 全部直接允许。Computer Use 始终要用户点确认，不受影响"},
-                "proactive_per_day": {"type": "integer", "description": "Fairy 每天最多主动跟进几件事（提醒的跟进、项目进展等；兴趣推送另有自己的额度，用 watch_settings 调）。0 = 完全不主动，兴趣推送也停"},
+                "proactive_per_day": {"type": "integer", "description": "非紧急主动消息每日共享上限（最多3，间隔2小时；兴趣还受 watch_settings 限制）。0 关闭主动跟进及兴趣推送，不影响用户设置的提醒"},
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
                 "companion_dwell_capture": {"type": "boolean", "description": "在一个界面停留 3 分钟以上时截一张图让模型总结一句（图不保存）"},

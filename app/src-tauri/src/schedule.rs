@@ -593,11 +593,13 @@ fn fire(app: &AppHandle, it: &Item, at: i64, late: i64) {
 值得就主动、简短地说，像朋友一样关心或给出有用的信息；不值得就只回复 [静默]。",
                 it.title, it.text
             );
-            st.proactive.local(&st, crate::proactive::Signal::Practical, || {
-                st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
-                    spawn_event(app, text, None);
-                    true
-                })
+            // Reserve the schedule-specific slot here. Shared quota is charged only
+            // if the model actually produces a message, not if it stays silent.
+            st.schedule.publish_proactively(st.cfg.proactive_per_day, || {
+                fairy::deliver_event(app, fairy::Input::Event {
+                    text, approval: None, reminder: None, delivery: fairy::EventDelivery::Followup,
+                });
+                true
             });
         }
     }
