@@ -343,6 +343,23 @@ impl Scout {
         Some(topic)
     }
 
+    // Only automatic watches can be changed by interpretation of a conversation.
+    pub fn reflect_feedback(&self, id: &str, action: &str) {
+        let mut s = self.state.lock().unwrap();
+        let Some(w) = s.items.iter_mut().find(|w| w.id == id && w.by == "reflect" && !w.muted && !w.paused) else { return };
+        match action {
+            "reject" => w.muted = true,
+            "slow" => {
+                w.cadence_hours = (w.effective_cadence_hours() * 2).min(MAX_CADENCE_HOURS);
+                w.cadence_days = w.cadence_hours.div_ceil(24);
+                w.bar = "high".into();
+            }
+            _ => return,
+        }
+        s.pending.retain(|p| p.notice.watch_id != id);
+        self.save(&s);
+    }
+
     pub fn known_topic(&self, topic: &str) -> bool {
         self.state.lock().unwrap().items.iter().any(|w| norm(&w.topic) == norm(topic))
     }
@@ -1245,7 +1262,9 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
                 .as_u64()
                 .unwrap_or_else(|| args["cadence_days"].as_u64().unwrap_or(DEFAULT_CADENCE_DAYS) * 24);
             let kind = args["kind"].as_str().unwrap_or_default();
-            match st.scout.add_with_options(topic, context, region, keywords, hours, "fairy", kind) {
+            let result = st.scout.add_with_options(topic, context, region, keywords, hours, "fairy", kind);
+            if let (Ok(_), Some(id)) = (&result, st.proactive.temporary_id(topic)) { st.proactive.cancel(&id); }
+            match result {
                 Ok(w) if !can_search(&st.cfg) =>
                     format!("已加入关注清单：「{}」。用 ChatGPT 登录或配置搜索 API Key 后会开始巡检。", w.topic),
                 Ok(w) => format!("已加入关注清单：「{}」（{}静默留意一次）。", w.topic, format_cadence(w.effective_cadence_hours())),

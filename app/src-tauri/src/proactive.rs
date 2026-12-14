@@ -20,6 +20,8 @@ struct State {
     last_personal: String,
     #[serde(default)]
     exploration: (String, u32),
+    #[serde(default)]
+    rejected: std::collections::BTreeSet<String>,
 }
 pub struct Pool {
     doc: db::DocStore,
@@ -33,6 +35,10 @@ fn key(s: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .collect::<String>()
         .to_lowercase()
+}
+fn fingerprint(title: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(key(title)))
 }
 impl Topic {
     fn temporary(&self) -> bool {
@@ -88,6 +94,9 @@ impl Pool {
         }
         self.edit(|s| {
             s.topics.retain(|x| x.expires > now);
+            if s.rejected.contains(&fingerprint(&title)) {
+                return Err("此话题已被拒绝".into());
+            }
             if s.topics.iter().any(|x| key(&x.title) == key(&title)) {
                 return Err("已记录这个话题".into());
             }
@@ -114,6 +123,78 @@ impl Pool {
             });
             Ok(id)
         })?
+    }
+    pub fn blocked(&self, title: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .rejected
+            .contains(&fingerprint(title))
+    }
+    pub fn temporary_id(&self, title: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .topics
+            .iter()
+            .find(|x| x.temporary() && x.expires > schedule::now() && key(&x.title) == key(title))
+            .map(|x| x.id.clone())
+    }
+    pub fn feedback(
+        &self,
+        update: &Value,
+        said: &[String],
+        activity: &str,
+        now: i64,
+    ) -> Option<String> {
+        let id = update["id"].as_str()?;
+        let quote = update["evidence"].as_str()?.trim();
+        let action = update["action"].as_str()?;
+        if quote.chars().count() < 2 {
+            return None;
+        }
+        let user = said.iter().any(|m| m.contains(quote));
+        let mut promote = None;
+        self.edit(|s| {
+            let Some(x) = s.topics.iter_mut().find(|x| x.id == id && x.expires > now) else {
+                return;
+            };
+            match action {
+                "reject" if user => {
+                    s.rejected.insert(fingerprint(&x.title));
+                    s.topics.retain(|t| t.id != id);
+                }
+                "close" if user => s.topics.retain(|t| t.id != id),
+                "later" if user && !x.temporary() => {
+                    if let Some(at) = update["at"]
+                        .as_str()
+                        .and_then(schedule::parse_at)
+                        .map(|t| t.timestamp())
+                        .filter(|t| *t > now && *t <= now + 366 * DAY)
+                    {
+                        x.due = at;
+                        x.expires = at + 2 * DAY;
+                    }
+                }
+                "refine" if user && x.temporary() => {
+                    if let Some(about) = update["about"].as_str().filter(|a| !a.trim().is_empty()) {
+                        x.about = about.chars().take(200).collect();
+                    }
+                }
+                "promote"
+                    if x.temporary()
+                        && (user
+                            || (activity.contains(quote)
+                                && key(quote).contains(&key(&x.title))
+                                && now >= x.expires - 6 * DAY)) =>
+                {
+                    promote = Some(x.title.clone());
+                }
+                _ => {}
+            }
+        })
+        .ok()?;
+        promote
     }
     pub fn cancel(&self, id: &str) -> bool {
         self.edit(|s| {
@@ -289,5 +370,28 @@ mod tests {
         assert!(p
             .explore("游戏".into(), "新的观察".into(), now + 8 * DAY)
             .is_ok());
+    }
+    #[test]
+    fn feedback_needs_fresh_evidence_and_respects_rejection() {
+        let db = db::temp("feedback");
+        let open = || Pool::load(db::DocStore::new(db.clone(), "topics"));
+        let p = open();
+        let now = schedule::now();
+        let id = p.explore("Game".into(), "test".into(), now).unwrap();
+        let mut u = json!({"id":id,"action":"promote","evidence":"Game"});
+        assert!(p.feedback(&u, &[], "", now + DAY).is_none());
+        assert!(p.feedback(&u, &[], "Game", now).is_none());
+        assert_eq!(
+            p.feedback(&u, &[], "Game", now + DAY).as_deref(),
+            Some("Game")
+        );
+        u["action"] = json!("reject");
+        p.feedback(&u, &[], "Game", now);
+        assert!(!p.blocked("Game"));
+        p.feedback(&u, &["Game 不要再提".into()], "", now);
+        assert!(open().blocked("game!"));
+        assert!(open()
+            .explore("Game".into(), "more".into(), now + 8 * DAY)
+            .is_err());
     }
 }
