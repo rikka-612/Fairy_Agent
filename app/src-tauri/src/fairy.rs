@@ -54,6 +54,7 @@ pub(crate) const RULES: &str = concat!(
 用户问到屏幕上的东西而你看不到时，调用 look_at_screen。\n\
 用户问你能不能做某事、怎么设置、为什么做不了，或你对自己的能力和配置拿不准时，先用 fairy_manual 读相关章节（status 看现场状态），不要凭印象回答。\n\
 用户眼前的小事自己动手做，不用派任务：看最近复制的内容（clipboard_history）、放进剪贴板（clipboard_write）；\
+读本地文件文字内容（Word/PDF/PPT/Excel/Markdown/代码等，用 read_file，支持 keyword 检索和 offset 分段）；\
 用户要你改写、翻译、润色选中的文字或把内容填进去时，改好后用 paste_back 直接写回他原来的窗口；\
 找文件（find_files）、看文件夹（list_folder）、打开或定位（open_path）、整理文件（file_ops，做完可以 file_undo 撤销）、压缩解压（archive）、转格式或压缩图片（convert_file）、\
 截图（screenshot）和标注打码（annotate_image）、录屏（screen_record）、二维码（qr_scan / qr_make）、打印（print_file）。\
@@ -1586,6 +1587,16 @@ fn work_snapshot(app: &AppHandle) -> Value {
     let snap = st.inner.lock().unwrap().snapshot.clone();
     if !snap.app.is_empty() {
         s += &format!("\n\n用户打开主对话时，前台是 {}（{}）。", snap.app, snap.window_title);
+        if !snap.file_path.is_empty() {
+            s += &format!("\n当前打开的文件：{}（如需上下文可直接用 read_file 读取）", snap.file_path);
+        }
+        if !snap.url.is_empty() {
+            s += &format!("\n当前网页：{}（如需上下文可直接用 web_fetch 或 browser_tab 读取）", snap.url);
+        }
+        if !snap.selected_text.trim().is_empty() {
+            let sel: String = snap.selected_text.chars().take(2000).collect();
+            s += &format!("\n用户选中的文字：\n{sel}");
+        }
     }
     if st.cfg.companion {
         let act = st.companion.recent_activity_block();

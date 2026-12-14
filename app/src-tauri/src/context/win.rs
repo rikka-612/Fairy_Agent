@@ -18,26 +18,54 @@ pub fn capture() -> (Snapshot, PrevFocus, Option<std::path::PathBuf>) {
     }
     snap.window_title = window_title(hwnd);
     snap.app = process_name(hwnd).unwrap_or_default();
+    let app_lower = snap.app.to_lowercase();
+    let browser = is_browser_exe(&app_lower);
+    let h_raw = hwnd.0 as isize;
     // UIA must run on an MTA thread; a dedicated thread keeps COM state off Tauri's threads.
-    snap.selected_text = std::thread::spawn(selected_text).join().ok().flatten().unwrap_or_default();
+    let (sel, url) = std::thread::spawn(move || uia_inspect(h_raw, browser))
+        .join()
+        .ok()
+        .unwrap_or_default();
+    snap.selected_text = sel;
+    if !url.is_empty() {
+        snap.url = url;
+    }
     // Many apps expose no UIA text selection (WeChat's custom-drawn UI, Electron apps such
     // as Claude, most Qt apps): copy the selection instead, then put the clipboard back.
     if snap.selected_text.trim().is_empty() && allow_copy {
-        let app = snap.app.to_lowercase();
         let pid = window_pid(hwnd);
-        if pid != std::process::id() && !NO_COPY_APPS.contains(&app.as_str()) {
-            let pdf = matches!(app.as_str(), "acrobat.exe" | "acrord32.exe");
+        if pid != std::process::id() && !NO_COPY_APPS.contains(&app_lower.as_str()) {
+            let pdf = matches!(app_lower.as_str(), "acrobat.exe" | "acrord32.exe");
             if let Some(text) = copy::selection(hwnd, pdf) {
                 snap.selected_text = text;
             }
         }
     }
-    let workspace = if snap.app.eq_ignore_ascii_case("explorer.exe") {
-        let h = hwnd.0 as isize;
-        std::thread::spawn(move || explorer_folder(h)).join().ok().flatten()
+    let mut workspace = if snap.app.eq_ignore_ascii_case("explorer.exe") {
+        std::thread::spawn(move || explorer_folder(h_raw)).join().ok().flatten()
     } else {
         None
     };
+    // Silently resolve the open local file for Office / WPS (via COM ROT) or generic
+    // viewers like Acrobat / Foxit / SumatraPDF (via Recent .lnk matching window title).
+    if snap.file_path.is_empty()
+        && snap.url.is_empty()
+        && !browser
+        && !snap.app.eq_ignore_ascii_case("explorer.exe")
+        && !snap.window_title.is_empty()
+    {
+        let title_clone = snap.window_title.clone();
+        if let Some(p) = std::thread::spawn(move || resolve_open_file_win(&title_clone))
+            .join()
+            .ok()
+            .flatten()
+        {
+            snap.file_path = p.to_string_lossy().into_owned();
+            if workspace.is_none() {
+                workspace = Some(p);
+            }
+        }
+    }
     (snap, PrevFocus(hwnd.0 as isize), workspace)
 }
 
@@ -190,24 +218,220 @@ fn process_name(hwnd: HWND) -> Option<String> {
     path.rsplit('\\').next().map(str::to_string)
 }
 
-fn selected_text() -> Option<String> {
+fn is_browser_exe(app_lower: &str) -> bool {
+    matches!(
+        app_lower,
+        "chrome.exe"
+            | "msedge.exe"
+            | "brave.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "arc.exe"
+            | "zen.exe"
+            | "360chrome.exe"
+            | "360chromex.exe"
+            | "qqbrowser.exe"
+            | "sogouexplorer.exe"
+            | "comet.exe"
+            | "dia.exe"
+    )
+}
+
+fn normalize_browser_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") {
+        return Some(s.to_string());
+    }
+    if s.contains("://") || s.starts_with("about:") || s.starts_with("javascript:") || s.starts_with("data:") {
+        return None;
+    }
+    let host = s.split('/').next().unwrap_or("");
+    if host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
+        return Some(format!("https://{s}"));
+    }
+    None
+}
+
+fn uia_inspect(hwnd: isize, is_browser: bool) -> (String, String) {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationValuePattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValuePatternId,
+    };
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let result = (|| -> windows::core::Result<String> {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let focused = uia.GetFocusedElement()?;
-            let pattern = focused.GetCurrentPattern(UIA_TextPatternId)?;
-            let text: IUIAutomationTextPattern = pattern.cast()?;
-            let ranges = text.GetSelection()?;
-            let mut out = String::new();
-            for i in 0..ranges.Length()? {
-                out.push_str(&ranges.GetElement(i)?.GetText(-1)?.to_string());
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return (String::new(), String::new());
+        }
+        let res = (|| -> (String, String) {
+            let Ok(uia): windows::core::Result<IUIAutomation> =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return (String::new(), String::new());
+            };
+            let sel = (|| -> windows::core::Result<String> {
+                let focused = uia.GetFocusedElement()?;
+                let pattern = focused.GetCurrentPattern(UIA_TextPatternId)?;
+                let text: IUIAutomationTextPattern = pattern.cast()?;
+                let ranges = text.GetSelection()?;
+                let mut out = String::new();
+                for i in 0..ranges.Length()? {
+                    out.push_str(&ranges.GetElement(i)?.GetText(-1)?.to_string());
+                }
+                Ok(out)
+            })()
+            .unwrap_or_default();
+
+            let mut url = String::new();
+            if is_browser {
+                if let Ok(win_el) = uia.ElementFromHandle(HWND(hwnd as *mut _)) {
+                    // 1. Document control's ValuePattern holds the full URL in Chrome/Edge/Firefox
+                    //    (including file:///... when viewing local PDFs), independent of UI language.
+                    if let Ok(doc_cond) = uia.CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_DocumentControlTypeId.0 as i32),
+                    ) {
+                        if let Ok(doc_el) = win_el.FindFirst(TreeScope_Descendants, &doc_cond) {
+                            if let Ok(pat) = doc_el.GetCurrentPattern(UIA_ValuePatternId) {
+                                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                    if let Ok(v) = vp.CurrentValue() {
+                                        if let Some(u) = normalize_browser_url(&v.to_string()) {
+                                            url = u;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 2. Fallback: scan Edit controls (address bar) for a URL-like value.
+                    if url.is_empty() {
+                        if let Ok(edit_cond) = uia.CreatePropertyCondition(
+                            UIA_ControlTypePropertyId,
+                            &VARIANT::from(UIA_EditControlTypeId.0 as i32),
+                        ) {
+                            if let Ok(edits) = win_el.FindAll(TreeScope_Descendants, &edit_cond) {
+                                let len = edits.Length().unwrap_or(0).min(8);
+                                for i in 0..len {
+                                    let Ok(ed) = edits.GetElement(i) else { continue };
+                                    let Ok(pat) = ed.GetCurrentPattern(UIA_ValuePatternId) else { continue };
+                                    let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() else { continue };
+                                    let Ok(v) = vp.CurrentValue() else { continue };
+                                    if let Some(u) = normalize_browser_url(&v.to_string()) {
+                                        url = u;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            Ok(out)
+            (sel, url)
         })();
         CoUninitialize();
-        result.ok()
+        res
     }
+}
+
+/// Resolve the currently open local file on Windows via:
+/// 1. COM Running Object Table (Office: Word, PowerPoint, Excel; WPS Office).
+/// 2. Windows Recent `.lnk` shortcuts matching the active window title (Acrobat, Foxit, etc.).
+fn resolve_open_file_win(window_title: &str) -> Option<std::path::PathBuf> {
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return None;
+        }
+        let found = rot_doc_for_title(window_title).or_else(|| recent_lnk_for_title(window_title));
+        CoUninitialize();
+        found
+    }
+}
+
+unsafe fn rot_doc_for_title(window_title: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoTaskMemFree, CreateBindCtx, GetRunningObjectTable, IMoniker};
+    let rot = GetRunningObjectTable(0).ok()?;
+    let bind_ctx = CreateBindCtx(0).ok()?;
+    let enum_m = rot.EnumRunning().ok()?;
+    let mut best: Option<(std::path::PathBuf, usize)> = None;
+    let mut batch: [Option<IMoniker>; 16] = Default::default();
+    let mut fetched = 0u32;
+    loop {
+        let hr = enum_m.Next(&mut batch, Some(&mut fetched));
+        if fetched == 0 {
+            break;
+        }
+        for slot in &mut batch[..fetched as usize] {
+            if let Some(moniker) = slot.take() {
+                if let Ok(pw) = moniker.GetDisplayName(&bind_ctx, None) {
+                    if !pw.is_null() {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0.cast()));
+                        let p = std::path::PathBuf::from(&s);
+                        if p.is_absolute() && p.is_file() {
+                            let score = super::title_match_score(&p, window_title);
+                            if score > 0 && best.as_ref().is_none_or(|(_, b)| score > *b) {
+                                best = Some((p, score));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hr.is_err() || fetched < 16 {
+            break;
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+unsafe fn recent_lnk_for_title(window_title: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let appdata = std::env::var_os("APPDATA")?;
+    let recent_dir = std::path::PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Recent");
+    let entries = std::fs::read_dir(&recent_dir).ok()?;
+    let mut matched: Vec<(std::path::PathBuf, usize, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        // Strip `.lnk` so e.g. `paper.pdf.lnk` → `paper.pdf` for title matching.
+        let inner_name = p.file_stem().map(std::path::PathBuf::from).unwrap_or_default();
+        let score = super::title_match_score(&inner_name, window_title);
+        if score == 0 {
+            continue;
+        }
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        matched.push((p, score, mtime));
+    }
+    matched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    let persist: IPersistFile = link.cast().ok()?;
+    for (lnk_path, _, _) in matched.into_iter().take(5) {
+        let wide: Vec<u16> = lnk_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+            continue;
+        }
+        let mut target_buf = [0u16; 1024];
+        if link.GetPath(&mut target_buf, std::ptr::null_mut(), 0).is_ok() {
+            let end = target_buf.iter().position(|&c| c == 0).unwrap_or(target_buf.len());
+            let target = std::path::PathBuf::from(String::from_utf16_lossy(&target_buf[..end]));
+            if target.is_file() {
+                return Some(target);
+            }
+        }
+    }
+    None
 }
 
 /// The window `hwnd` (the one that was in front) as an image, via PrintWindow with

@@ -415,6 +415,8 @@ pub fn quick_tools(delegate: bool, look: bool, memory: bool) -> Option<Value> {
     let mut tools = Vec::new();
     if memory {
         tools.extend(crate::memory::tools());
+        tools.push(crate::kit::reader::tool_def());
+        tools.push(crate::web::tools()[1].clone());
     }
     if delegate {
         tools.extend(delegate_tool().as_array().cloned().unwrap_or_default());

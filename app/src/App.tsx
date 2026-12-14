@@ -41,7 +41,7 @@ function onMarkdownClick(e: React.MouseEvent) {
 }
 
 type Mode = "compact" | "card";
-type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string };
+type Snapshot = { app: string; windowTitle: string; selectedText: string; note: string | null; workspace: string; filePath?: string; url?: string };
 type Turn = {
   question: string;
   answer: string;

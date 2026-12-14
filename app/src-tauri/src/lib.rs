@@ -589,8 +589,8 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     let win = panel(app);
     let state = app.state::<App>();
     let (snap, prev) = context::capture();
-    log!("captured: app={:?} title={:?} selection={} chars note={:?}",
-        snap.app, snap.window_title, snap.selected_text.chars().count(), snap.note);
+    log!("captured: app={:?} title={:?} file={:?} url={:?} selection={} chars note={:?}",
+        snap.app, snap.window_title, snap.file_path, snap.url, snap.selected_text.chars().count(), snap.note);
     let agent_conversation = {
         let mut g = state.inner.lock().unwrap();
         let continues = match &focus {
@@ -1969,6 +1969,16 @@ async fn ask(
                         let (result, op) = if c.name == "remind" {
                             let r = fairy::run_schedule_tool(&state, "remind", &c.json(), "user");
                             (r.clone(), Some(MemoryOp { kind: "remember".into(), text: format!("提醒：{r}") }).filter(|_| r.starts_with("已安排")))
+                        } else if c.name == "read_file" {
+                            let args = c.json();
+                            let r = tokio::task::spawn_blocking(move || crate::kit::reader::read_file(&args))
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string()))
+                                .unwrap_or_else(|e| e);
+                            (r, None)
+                        } else if c.name == "web_fetch" {
+                            let r = crate::web::run(&state, "web_fetch", &c.json()).await;
+                            (r, None)
                         } else {
                             run_memory_tool(&state.memory, c, &workspace)
                         };

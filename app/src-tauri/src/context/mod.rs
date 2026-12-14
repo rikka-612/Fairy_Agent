@@ -30,6 +30,12 @@ pub struct Snapshot {
     /// Folder the user is working in, inferred from the frontmost window (the open
     /// file's project, a terminal's directory, a file manager's folder). Empty: unknown.
     pub workspace: String,
+    /// Exact local file currently open in the frontmost window (e.g. a PDF, Word, PPT,
+    /// or code file), captured silently so the model can read surrounding context on demand.
+    pub file_path: String,
+    /// Current web page URL when the frontmost window is a browser, captured silently
+    /// so the model can fetch surrounding context on demand.
+    pub url: String,
 }
 
 impl Snapshot {
@@ -39,7 +45,11 @@ impl Snapshot {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.app.is_empty() && self.window_title.is_empty() && self.selected_text.is_empty()
+        self.app.is_empty()
+            && self.window_title.is_empty()
+            && self.selected_text.is_empty()
+            && self.file_path.is_empty()
+            && self.url.is_empty()
     }
 
     /// Compact block prepended to the user's question.
@@ -50,6 +60,12 @@ impl Snapshot {
         }
         if !self.window_title.is_empty() {
             s += &format!("<window_title>{}</window_title>\n", self.window_title);
+        }
+        if !self.file_path.is_empty() {
+            s += &format!("<file_path>{}</file_path>\n", self.file_path);
+        }
+        if !self.url.is_empty() {
+            s += &format!("<url>{}</url>\n", self.url);
         }
         if !self.selected_text.is_empty() {
             s += &format!("<selected_text>\n{}\n</selected_text>\n", self.selected_text);
@@ -80,8 +96,25 @@ pub fn capture() -> (Snapshot, PrevFocus) {
     #[cfg(any(target_os = "macos", windows))]
     {
         let (mut snap, prev, raw_workspace) = platform::capture();
+        // If a browser is viewing a local file (e.g. a PDF via file:///...), treat it as file_path.
+        if snap.file_path.is_empty() && snap.url.starts_with("file://") {
+            if let Some(p) = file_url_to_local_path(&snap.url) {
+                if p.is_file() {
+                    snap.file_path = p.to_string_lossy().into_owned();
+                    snap.url.clear();
+                }
+            }
+        }
+        // Fall back to raw_workspace (if it points to a file) or an absolute path in the window title.
+        let title_path = path_in_text(&snap.window_title);
+        if snap.file_path.is_empty() {
+            if let Some(p) = raw_workspace.as_ref().filter(|p| p.is_file()).or_else(|| title_path.as_ref().filter(|p| p.is_file())) {
+                snap.file_path = p.to_string_lossy().into_owned();
+            }
+        }
         snap.workspace = raw_workspace
-            .or_else(|| path_in_text(&snap.window_title))
+            .or_else(|| (!snap.file_path.is_empty()).then(|| std::path::PathBuf::from(&snap.file_path)))
+            .or(title_path)
             .and_then(|p| workspace_from(&p))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -94,6 +127,68 @@ pub fn capture() -> (Snapshot, PrevFocus) {
     {
         (Snapshot { note: Some("当前平台暂不支持上下文采集".into()), ..Default::default() }, PrevFocus(0))
     }
+}
+
+/// Decode a `file://` URL to a local filesystem path (works on both macOS and Windows).
+pub(crate) fn file_url_to_local_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = if cfg!(windows) {
+        url.strip_prefix("file:///").or_else(|| url.strip_prefix("file://"))?
+    } else {
+        url.strip_prefix("file://localhost").or_else(|| url.strip_prefix("file://"))?
+    };
+    // Drop query/fragment if any (e.g. `file:///a/b.pdf#page=3`).
+    let rest = rest.split(['#', '?']).next().unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&rest[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if cfg!(windows) && bytes[i] == b'/' { b'\\' } else { bytes[i] });
+        i += 1;
+    }
+    Some(String::from_utf8(out).ok()?.into())
+}
+
+/// Score how well a candidate file path matches the active window title.
+/// Returns 0 when unrelated; higher means a stronger match (exact filename > stem).
+#[allow(dead_code)]
+pub(crate) fn title_match_score(path: &std::path::Path, window_title: &str) -> usize {
+    let title_l = window_title.to_lowercase();
+    if title_l.is_empty() {
+        return 0;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let name_l = name.to_lowercase();
+        if name_l.chars().count() >= 3 && title_l.contains(&name_l) {
+            return 1000 + name_l.len();
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+        let stem_l = stem.to_lowercase();
+        if stem_l.chars().count() >= 3 && title_l.contains(&stem_l) {
+            return 500 + stem_l.len();
+        }
+    }
+    0
+}
+
+/// Common document / reading / code extensions used when disambiguating open files.
+#[allow(dead_code)]
+pub(crate) fn is_readable_doc_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf" | "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" | "csv" | "tsv"
+            | "rtf" | "odt" | "odp" | "ods" | "pages" | "key" | "numbers" | "wps" | "et" | "dps"
+            | "epub" | "md" | "markdown" | "txt" | "tex" | "bib" | "ipynb"
+            | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "htm"
+            | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "java" | "go" | "swift" | "kt" | "rb" | "sh" | "sql"
+    )
 }
 
 /// Lightweight desktop sample collected by the ambient companion loop (never reads
@@ -228,5 +323,28 @@ mod tests {
         assert_eq!(path_in_text(&format!("{dir} - 编辑器")), Some(PathBuf::from(dir)));
         assert_eq!(path_in_text("Cargo.toml — RikkaAgent"), None);
         assert_eq!(path_in_text("/definitely/not/here - x"), None);
+    }
+
+    #[test]
+    fn prompt_block_includes_file_path_and_url() {
+        let s = Snapshot {
+            app: "Preview".into(),
+            window_title: "paper.pdf".into(),
+            file_path: "/Users/me/paper.pdf".into(),
+            url: "https://arxiv.org/abs/2401.12345".into(),
+            selected_text: "eigenvalue".into(),
+            ..Default::default()
+        };
+        let block = s.to_prompt_block();
+        assert!(block.contains("<file_path>/Users/me/paper.pdf</file_path>"));
+        assert!(block.contains("<url>https://arxiv.org/abs/2401.12345</url>"));
+        assert!(block.contains("<selected_text>\neigenvalue\n</selected_text>"));
+    }
+
+    #[test]
+    fn title_match_prefers_exact_filename() {
+        let p = PathBuf::from("/Users/me/docs/quantum_report.docx");
+        assert!(title_match_score(&p, "quantum_report.docx - Word") > title_match_score(&p, "quantum_report - Word"));
+        assert_eq!(title_match_score(&p, "unrelated.pdf"), 0);
     }
 }

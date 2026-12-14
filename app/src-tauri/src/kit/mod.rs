@@ -10,6 +10,7 @@ pub mod gaps;
 pub mod notify;
 pub mod ocr;
 pub mod papers;
+pub mod reader;
 pub mod serve;
 pub mod shots;
 pub mod system;
@@ -38,7 +39,7 @@ pub struct Outcome {
 pub const USER_ONLY: &[&str] = &[
     "paste_back", "clipboard_write", "open_path", "file_ops", "file_undo", "archive", "convert_file",
     "screenshot", "annotate_image", "screen_record", "print_file", "qr_make", "user_tools",
-    "browser_tab", "notifications", "watch_folder",
+    "browser_tab", "notifications", "watch_folder", "read_file",
 ];
 
 pub fn is_user_only(name: &str) -> bool {
@@ -59,7 +60,7 @@ fn f(name: &str, description: &str, parameters: Value) -> Value {
 /// Plain tools every executor can use: the main chat, desktop and browser tasks, and Codex
 /// tasks (through `serve`). They act only on what their arguments name.
 pub const SHARED: &[&str] = &[
-    "find_files", "list_folder", "recent_files", "file_ops", "file_undo", "archive", "convert_file",
+    "find_files", "list_folder", "recent_files", "read_file", "file_ops", "file_undo", "archive", "convert_file",
     "print_file", "qr_make", "qr_scan", "annotate_image", "paper_search",
 ];
 
@@ -68,7 +69,7 @@ pub const SHARED: &[&str] = &[
 /// `more_tools` call away.
 const CORE: &[&str] = &[
     "report_missing_tool", "install_tool", "clipboard_history", "clipboard_write", "paste_back",
-    "browser_tab", "screenshot", "find_files", "list_folder", "recent_files", "open_path",
+    "browser_tab", "screenshot", "find_files", "list_folder", "recent_files", "read_file", "open_path",
     "file_ops", "file_undo",
 ];
 
@@ -232,6 +233,7 @@ fn all(app: &AppHandle) -> Vec<Value> {
             "action": {"type": "string", "enum": ["list", "remove"]}, "name": {"type": "string"}
         }})),
         papers::tool_def(),
+        reader::tool_def(),
     ];
     t
 }
@@ -302,6 +304,7 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
         }
         "find_files" => Outcome { text: text(blocking(files::find_files, args.clone()).await), ..Default::default() },
         "list_folder" => Outcome { text: text(blocking(files::list_folder, args.clone()).await), ..Default::default() },
+        "read_file" => Outcome { text: text(blocking(reader::read_file, args.clone()).await), ..Default::default() },
         "open_path" => {
             let r = files::open_path(args);
             Outcome { changed: r.is_ok(), text: text(r), ..Default::default() }
