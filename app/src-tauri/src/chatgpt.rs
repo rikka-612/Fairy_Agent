@@ -107,6 +107,10 @@ pub struct Status {
     pub plan_usage: bool,
     pub signing_in: bool,
     pub usage_url: &'static str,
+    /// When true, prefer the configured API key over the ChatGPT plan.
+    pub prefer_api_key: bool,
+    /// Whether an API key is configured in config.json.
+    pub has_api_key: bool,
 }
 
 pub struct ChatGpt {
@@ -115,6 +119,7 @@ pub struct ChatGpt {
     /// Held while refreshing (refresh tokens rotate: two refreshes must not race).
     refreshing: tokio::sync::Mutex<()>,
     signing_in: std::sync::atomic::AtomicBool,
+    prefer_api_key: std::sync::atomic::AtomicBool,
     /// Live model overrides set from the UI (deep, fast) so changes apply immediately.
     model_overrides: std::sync::Mutex<(Option<String>, Option<String>)>,
     /// The same for Codex tasks; `Some("")` means Codex's own default.
@@ -134,6 +139,7 @@ impl ChatGpt {
             state: std::sync::Mutex::new(stored),
             refreshing: tokio::sync::Mutex::new(()),
             signing_in: Default::default(),
+            prefer_api_key: Default::default(),
             model_overrides: std::sync::Mutex::new((None, None)),
             codex_override: std::sync::Mutex::new(None),
             codex_effort_override: std::sync::Mutex::new(None),
@@ -241,6 +247,10 @@ impl ChatGpt {
     }
 
     pub fn status(&self) -> Status {
+        self.status_with_key(false)
+    }
+
+    pub fn status_with_key(&self, has_api_key: bool) -> Status {
         let s = self.state.lock().unwrap();
         Status {
             signed_in: s.signed_in(),
@@ -248,13 +258,27 @@ impl ChatGpt {
             plan_usage: s.plan_usage(),
             signing_in: self.signing_in.load(std::sync::atomic::Ordering::SeqCst),
             usage_url: USAGE_URL,
+            prefer_api_key: self.prefer_api_key.load(std::sync::atomic::Ordering::SeqCst),
+            has_api_key,
         }
     }
 
-    /// Signed in with plan usage allowed: agent tasks can run on the user's plan.
-    pub fn ready(&self) -> bool {
+    pub fn set_prefer_api_key(&self, prefer: bool) {
+        self.prefer_api_key.store(prefer, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Signed in with plan usage allowed (ignoring user priority preference).
+    pub fn signed_in_with_plan(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.signed_in() && s.plan_usage()
+    }
+
+    /// Signed in with plan usage allowed AND ChatGPT plan is preferred over API key.
+    pub fn ready(&self) -> bool {
+        if self.prefer_api_key.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        self.signed_in_with_plan()
     }
 
     fn host_id(&self) -> String {
@@ -493,9 +517,9 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// HTTP for auth.openai.com and api.openai.com: through the user's proxy when there is
 /// one (Codex's own detection: setting, environment, system proxy).
 pub fn http(cfg: &crate::config::Config) -> reqwest::Client {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30)).no_proxy();
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30));
     if let Some(p) = crate::dsh::resolve_codex_proxy(cfg).and_then(|p| reqwest::Proxy::all(p).ok()) {
-        b = b.proxy(p);
+        b = b.no_proxy().proxy(p);
     }
     b.build().unwrap_or_default()
 }
@@ -505,10 +529,9 @@ pub fn http_stream(cfg: &crate::config::Config) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .no_proxy();
+        .pool_idle_timeout(Duration::from_secs(90));
     if let Some(p) = crate::dsh::resolve_codex_proxy(cfg).and_then(|p| reqwest::Proxy::all(p).ok()) {
-        b = b.proxy(p);
+        b = b.no_proxy().proxy(p);
     }
     b.build().unwrap_or_default()
 }
@@ -758,9 +781,42 @@ async fn sign_in_inner(app: &AppHandle) -> Result<Status, String> {
     Ok(g.status())
 }
 
+fn has_any_api_key(cfg: &crate::config::Config) -> bool {
+    !cfg.api_key.trim().is_empty()
+        || cfg.providers.values().any(|p| !p.api_key.trim().is_empty())
+}
+
 #[tauri::command]
 pub fn chatgpt_status(app: AppHandle) -> Status {
-    app.state::<crate::App>().chatgpt.status()
+    let st = app.state::<crate::App>();
+    let has_key = has_any_api_key(&st.turn_cfg.lock().unwrap());
+    st.chatgpt.status_with_key(has_key)
+}
+
+#[tauri::command]
+pub fn chatgpt_set_priority(app: AppHandle, prefer_api_key: bool) -> Result<Status, String> {
+    let st = app.state::<crate::App>();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let _guard = crate::onboard::CONFIG_UPDATE.lock().unwrap();
+    let mut runtime = st.turn_cfg.lock().unwrap();
+    let has_key = has_any_api_key(&runtime);
+    if prefer_api_key && !has_key {
+        return Err("请先配置一个 API Key，再切换到 API Key 优先".into());
+    }
+    let path = crate::config::Config::path(&dir);
+    let mut saved: crate::config::Config = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| runtime.clone());
+    saved.prefer_api_key = prefer_api_key;
+    saved.save(&dir).map_err(|e| e.to_string())?;
+    runtime.prefer_api_key = prefer_api_key;
+    st.chatgpt.set_prefer_api_key(prefer_api_key);
+    drop(runtime);
+    crate::log!("chatgpt: priority set to {}", if prefer_api_key { "api_key" } else { "chatgpt" });
+    let _ = app.emit("chatgpt:changed", ());
+    let _ = app.emit("model:changed", ());
+    Ok(st.chatgpt.status_with_key(has_key))
 }
 
 #[tauri::command]

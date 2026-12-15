@@ -13,13 +13,17 @@
    - 用户装的 skill 会被 Codex 按需加载。
    - 机器睡眠打断的任务，醒来后会自动接着做。
 2. **桌面操控（start_computer_use，app_name 是桌面应用）**：在别的软件里点击、输入。每次都要用户在确认卡上点「允许」，执行时屏幕四周亮灯，用户按 Esc 随时停止。
-   - 用系统无障碍接口（Mac AX / Windows UIA）加截图来看和操作，坐标统一是窗口相对的 0..1000。
+   - macOS 与 Windows 统一接入 Cua Driver 0.73.7（Mac AX / Windows UIA）加截图来看和操作，优先后台执行、尽量不抢焦点和鼠标，坐标统一是窗口相对的 0..1000。
    - 也能操作整个桌面（app_name 填「桌面」）。
-   - 可以用 run_command（Windows 上是 PowerShell，Mac 上是 zsh），也有共享工具。
-   - 还有这些：
+   - 核心高阶能力：
+     - `observe` 支持 `since: "latest"` 增量观察（只回传相对上次变化的控件）；
+     - `run_steps` 批量执行确定性动作序列，遇错即停并返回最新界面变化；
+     - `run_script` 在受限 JS 沙箱中执行循环、判断和重试类批量桌面流程；
+     - `verify_state` 做结构化确定性状态核验（`satisfied` / `unsatisfied` / `unknown`）；
+     - `menu_select` 按路径调用菜单栏（macOS 与 Windows 均支持）。
+   - 可以使用 run_command（Windows 上是 PowerShell，Mac 上是 zsh），也有共享工具，以及：
      - wait_for：等文字或窗口出现/消失；
      - find_text：截图识字拿坐标（Mac 用 Vision，Windows 用系统 OCR），用于微信这类无障碍接口看不到的界面；
-     - menu_select：按路径点菜单栏，只有 Mac；
      - list_windows / focus_window：多窗口；
      - file_dialog：在打开/保存对话框里直接填路径；
      - quit_app；

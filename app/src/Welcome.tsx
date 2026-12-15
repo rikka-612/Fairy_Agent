@@ -905,34 +905,27 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
     setOk(r);
     window.setTimeout(() => invoke("setup_finish").catch(() => {}), 1400);
   };
-  const showChatgpt = slot === "deep" || slot === "fast" || slot === "agent";
   const keyForm = (
     <form className="mail-form" onSubmit={submit}>
-      {showChatgpt && (
-        <div className="mail-form-note">
-          {slot === "agent"
-            ? "或者用 API Key（DeepSeek 等支持 Responses API 的模型）；用 ChatGPT 时，套餐额度用完也会改用它。"
-            : "或者配置备用 API Key；登录 ChatGPT 时优先用套餐额度，额度用完自动回退到这个 Key。"}
-        </div>
-      )}
+      <div className="mail-form-note">
+        {slot === "agent"
+          ? "配置 API Key（国内模型优先直连，国外模型默认走代理）；可在上方切换优先用 ChatGPT 还是 API Key。"
+          : "配置 API Key（国内模型优先直连，国外模型默认走代理）；可在上方切换优先用 ChatGPT 还是 API Key。"}
+      </div>
       <input
         type="password"
         placeholder={(slot && API_KEY_PLACEHOLDERS[slot]) || "粘贴主默认供应商 API Key"}
         value={key}
         onChange={(e) => setKey(e.target.value)}
-        autoFocus={!showChatgpt}
       />
       <button type="submit" disabled={busy || !key.trim()}>{busy ? "检查中…" : "确认"}</button>
       {error && <div className="mail-err">{error}</div>}
     </form>
   );
-  if (showChatgpt) {
-    return (
-      <>
-        <ChatgptCard />
-        {keyForm}
-      </>
-    );
-  }
-  return keyForm;
+  return (
+    <>
+      <ChatgptCard />
+      {keyForm}
+    </>
+  );
 }

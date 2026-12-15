@@ -66,6 +66,9 @@ pub struct Config {
     pub chatgpt_codex_effort: String,
     /// When the ChatGPT plan's usage runs out, fall back to the configured API key.
     pub agent_fallback_key: bool,
+    /// When true, prefer the configured API key over the signed-in ChatGPT plan.
+    #[serde(default)]
+    pub prefer_api_key: bool,
     /// Optional explicit proxy URL for Codex CLI (e.g. "http://127.0.0.1:7897").
     /// Empty means auto-detect from env / system proxy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -132,6 +135,7 @@ impl Default for Config {
             chatgpt_codex_model: String::new(),
             chatgpt_codex_effort: String::new(),
             agent_fallback_key: true,
+            prefer_api_key: false,
             codex_proxy: String::new(),
             approvals: "smart".into(),
             approvals_v: 2,
@@ -296,6 +300,43 @@ impl Config {
         }
         cfg
     }
+}
+
+/// Domestic China endpoints default to direct connection; overseas endpoints default to proxy.
+pub fn is_domestic_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    let host = lower
+        .split("://")
+        .nth(1)
+        .unwrap_or(&lower)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if host.is_empty() {
+        return true;
+    }
+    if host == "localhost" || host == "127.0.0.1" || host.ends_with(".cn") {
+        return true;
+    }
+    const DOMESTIC_SUFFIXES: &[&str] = &[
+        "deepseek.com",
+        "kimi.com",
+        "aliyuncs.com",
+        "volces.com",
+        "baichuan-ai.com",
+        "minimax.chat",
+        "minimaxi.com",
+        "baidubce.com",
+        "xf-yun.com",
+        "stepfun.com",
+        "01.ai",
+        "lingyiwanwu.com",
+        "tencent.com",
+    ];
+    DOMESTIC_SUFFIXES.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 #[cfg(test)]

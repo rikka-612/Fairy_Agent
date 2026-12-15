@@ -359,13 +359,20 @@ fn hinted_provider(key: &str) -> Option<&'static ProviderSpec> {
 }
 
 async fn probe_auto(base: &str, key: &str) -> (Probe, Option<reqwest::Client>, bool) {
-    let (mut result, mut http) = probe(base, key, false).await;
-    let mut use_proxy = false;
-    if let Probe::Network(direct_err) = &result {
-        crate::log!("onboard: direct check failed for {base} ({direct_err}), trying the system proxy");
-        let (r2, h2) = probe(base, key, true).await;
+    // Domestic models prefer direct connection; overseas models default to system proxy.
+    let first_proxy = !crate::config::is_domestic_base_url(base);
+    let (mut result, mut http) = probe(base, key, first_proxy).await;
+    let mut use_proxy = first_proxy;
+    if let Probe::Network(first_err) = &result {
+        let next_proxy = !first_proxy;
+        crate::log!(
+            "onboard: {} check failed for {base} ({first_err}), trying {}",
+            if first_proxy { "proxy" } else { "direct" },
+            if next_proxy { "system proxy" } else { "direct connection" },
+        );
+        let (r2, h2) = probe(base, key, next_proxy).await;
         if !matches!(r2, Probe::Network(_)) {
-            use_proxy = true;
+            use_proxy = next_proxy;
             result = r2;
             http = h2;
         }

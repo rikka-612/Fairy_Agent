@@ -193,7 +193,7 @@ struct PanelState {
 
 impl App {
     fn is_configured(&self) -> bool {
-        !self.cfg.api_key.trim().is_empty() || self.chatgpt.ready()
+        !self.cfg.api_key.trim().is_empty() || self.chatgpt.signed_in_with_plan()
     }
 
     fn panel_state(&self) -> PanelState {
@@ -2543,6 +2543,7 @@ pub fn run() {
             let scout = scout::Scout::load(doc("scout"), &cfg);
             llm::init_usage_db(db.clone());
             let chatgpt = Arc::new(chatgpt::ChatGpt::load(&data));
+            chatgpt.set_prefer_api_key(cfg.prefer_api_key);
             llm::init_chatgpt(chatgpt.clone());
             let llm = Llm::new(&cfg);
             app.manage(App {
@@ -2816,6 +2817,7 @@ pub fn run() {
             trackers::trackers_list,
             schedule::schedule_list,
             chatgpt::chatgpt_status,
+            chatgpt::chatgpt_set_priority,
             chatgpt::chatgpt_sign_in,
             chatgpt::chatgpt_sign_out,
             chatgpt::chatgpt_models,

@@ -116,13 +116,22 @@ function ModelControls({ short }: { short: boolean }) {
   const version = useRef(0);
 
   useEffect(() => {
-    const request = ++version.current;
-    const load = async (fetch: boolean) => {
-      const result = await invoke<ModelState>("model_state", { short, fetch });
-      if (request === version.current) setOptions(result);
+    const refresh = () => {
+      const request = ++version.current;
+      const load = async (fetch: boolean) => {
+        const result = await invoke<ModelState>("model_state", { short, fetch });
+        if (request === version.current) setOptions(result);
+      };
+      void load(false).then(() => load(true)).catch(e => setError(String(e)));
     };
-    void load(false).then(() => load(true)).catch(e => setError(String(e)));
-    return () => { version.current++; };
+    refresh();
+    const unModel = listen("model:changed", refresh);
+    const unCg = listen("chatgpt:changed", refresh);
+    return () => {
+      version.current++;
+      unModel.then(f => f()).catch(() => {});
+      unCg.then(f => f()).catch(() => {});
+    };
   }, [short]);
 
   useEffect(() => {

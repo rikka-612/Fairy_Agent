@@ -20,7 +20,6 @@
 - `agent_fallback_key`、`codex_proxy`（空字符串表示自动读系统代理）。
 
 ## 不在 update_settings 里的
-- **API Key**：用 api_key_setup 在聊天里出一个填写框，可以按槽位（primary / deep / fast / agent）单独绑定。不要让用户把 Key 发在聊天里。支持自动识别 DeepSeek、OpenAI、Gemini、OpenRouter、通义千问、Kimi（开放平台）、Kimi Code（会员编程套餐，国内和海外地址都认）、硅基流动、智谱、Groq、xAI、Mistral 等。Kimi Code 是会员订阅额度，官方说明它面向编程工具，最适合绑在 agent 槽位给后台任务用。
-- **ChatGPT 登录**：用户在应用里用 ChatGPT 账号登录（Sign in with ChatGPT），登录状态见 get_settings 的 chatgpt 字段。
+- **API Key 与 ChatGPT 优先级（`/key`）**：输入 `/key`（或用 `api_key_setup`，可按 `deep` / `fast` / `agent` 槽位绑定）打开配置卡片，可在同一卡片内登录/断开 ChatGPT、一键切换「优先 ChatGPT 套餐」或「优先 API Key」，以及粘贴 API Key（不要让用户把 Key 发在聊天里）。自动探测网络时遵循「国内模型优先直连，国外模型默认走系统代理」。模型和思考强度可在输入框旁随时热切换（ChatGPT 与 API Key 均支持）。支持自动识别 DeepSeek、OpenAI、Gemini、OpenRouter、通义千问、Kimi（开放平台）、Kimi Code（会员编程套餐，国内和海外地址都认）、硅基流动、智谱、Groq、xAI、Mistral 等。
 - **兴趣推送的额度和安静时段**：用 watch_settings。
 - 少数项只能手改配置文件（`config.json`，在 app 配置目录里），改完要重启：`resume_minutes`（快问接续的分钟数）、各槽位的 effort、`embeddings`（关掉向量检索）、scout 自定义搜索 Key。一般不建议让用户去改。
