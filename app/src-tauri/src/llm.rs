@@ -1268,9 +1268,34 @@ impl Llm {
         if let Some(tools) = tools {
             body["tools"] = tools;
         }
-        let resp = match self.http(&route).post(url).bearer_auth(&route.api_key).json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => return fail(format!("请求失败：{e}")),
+        let primary = self.http(&route);
+        let alternate = if route.use_proxy { &self.http_direct } else { &self.http_proxy };
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for (attempt, client) in [(0u8, primary), (1u8, primary), (2u8, alternate)] {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return Outcome::Failed;
+            }
+            match client.post(&url).bearer_auth(&route.api_key).json(&body).send().await {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    crate::log!("llm: send attempt {attempt} failed for {url}: {e:?}");
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 500 })).await;
+                    }
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                let e = last_err.unwrap();
+                return fail(format!("请求失败：{e}"));
+            }
         };
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1441,9 +1466,30 @@ impl Llm {
             }
         }
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
-        let resp = match with_cache_session(http.post(&url), provider, &key).bearer_auth(token).json(&body).send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let mut resp_opt = None;
+        let mut last_err = None;
+        for attempt in 0..2u8 {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return ResponsesAttempt::Ok(Outcome::Failed);
+            }
+            match with_cache_session(http.post(&url), provider, &key).bearer_auth(token).json(&body).send().await {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    crate::log!("llm responses: send attempt {attempt} failed for {url}: {e:?}");
+                    last_err = Some(e);
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                let e = last_err.unwrap();
                 return ResponsesAttempt::PreOutputErr {
                     message: format!("请求失败：{}", e.without_url()),
                     auth_failed: false,
