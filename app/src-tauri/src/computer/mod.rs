@@ -1182,6 +1182,44 @@ async fn until_stopped(stop: &AtomicBool) {
     }
 }
 
+/// Single mutating actions that benefit from an automatic post-action observation
+/// (excluding `run_steps` which already returns its own observe, and pure reads).
+pub(crate) fn is_auto_observe_action(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "send_hotkey"
+            | "ax_press"
+            | "ax_set_value"
+            | "menu_select"
+            | "file_dialog"
+            | "focus_window"
+            | "browser_click"
+            | "browser_set_value"
+    )
+}
+
+/// Only auto-observe once per model turn: after the last mutating action in `calls`,
+/// and only when no explicit `observe` / `run_steps` follows in the same turn.
+pub(crate) fn should_auto_observe(calls: &[crate::llm::ToolCall], idx: usize, ok: bool) -> bool {
+    if !ok {
+        return false;
+    }
+    let Some(call) = calls.get(idx) else {
+        return false;
+    };
+    if !is_auto_observe_action(&call.name) {
+        return false;
+    }
+    !calls[idx + 1..].iter().any(|c| {
+        is_auto_observe_action(&c.name)
+            || matches!(c.name.as_str(), "observe" | "browser_observe" | "run_steps")
+    })
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn ui_fingerprint(obs: &Observation) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -2001,7 +2039,7 @@ async fn execute_cdp_loop(
                 failures = 0;
                 msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 let mut nudge: Option<&'static str> = None;
-                for c in &calls {
+                for (call_idx, c) in calls.iter().enumerate() {
                     if stop.load(Ordering::SeqCst) {
                         return Err("已停止".into());
                     }
@@ -2347,6 +2385,24 @@ async fn execute_cdp_loop(
 
                     let mut tool_out = tool_out;
                     tool_out += &await_downloads(&session, stop).await?;
+                    // Post-action lightweight text observe (DOM already settled by wait_settled):
+                    // avoids burning a full extra LLM round just to see what changed.
+                    if should_auto_observe(&calls, call_idx, ok) {
+                        snapshot_id += 1;
+                        let sid = snapshot_id;
+                        let sess_auto = session.clone();
+                        if let Ok(Ok(obs)) = tokio::task::spawn_blocking(move || sess_auto.lock().unwrap().observe_text(sid, None)).await {
+                            obs_hash = Some(cdp_fingerprint(&obs));
+                            let mut obs_text = format_cdp_observation(&obs);
+                            if !obs.text_digest.is_empty() {
+                                let excerpt: String = obs.text_digest.chars().take(600).collect();
+                                obs_text.push_str("\n页面文本摘要：");
+                                obs_text.push_str(&excerpt);
+                            }
+                            tool_out.push_str("\n\n[自动观察]\n");
+                            tool_out.push_str(&obs_text);
+                        }
+                    }
                     msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": tool_out}));
                     if let Some(url) = next_image {
                         msgs.push(json!({
@@ -2942,6 +2998,60 @@ mod tests {
         assert_eq!(g.record_observe(42).unwrap(), None); // 6th
         assert_eq!(g.record_observe(42).unwrap(), None); // 7th
         assert!(g.record_observe(42).is_err()); // 8th -> stop
+    }
+
+    #[test]
+    fn auto_observe_helpers_behave_as_expected() {
+        use super::{is_auto_observe_action, should_auto_observe};
+        for name in [
+            "click", "drag", "scroll", "type_text", "send_hotkey",
+            "ax_press", "ax_set_value", "menu_select", "file_dialog",
+            "focus_window", "browser_click", "browser_set_value",
+        ] {
+            assert!(is_auto_observe_action(name), "{name} should be auto-observe");
+        }
+        for name in ["observe", "browser_observe", "run_steps", "wait", "read_text", "finish"] {
+            assert!(!is_auto_observe_action(name), "{name} should not be auto-observe");
+        }
+        let mk = |name: &str| crate::llm::ToolCall {
+            id: format!("call_{name}"),
+            name: name.to_string(),
+            args: "{}".to_string(),
+            extra_content: None,
+        };
+        assert!(should_auto_observe(&[mk("click")], 0, true));
+        assert!(!should_auto_observe(&[mk("click")], 0, false));
+        let pair = [mk("click"), mk("type_text")];
+        assert!(!should_auto_observe(&pair, 0, true));
+        assert!(should_auto_observe(&pair, 1, true));
+        let with_obs = [mk("click"), mk("observe")];
+        assert!(!should_auto_observe(&with_obs, 0, true));
+    }
+
+    #[test]
+    fn cdp_fingerprint_changes_when_text_digest_changes() {
+        use super::{cdp, cdp_fingerprint};
+        let mut a = cdp::CdpObservation {
+            snapshot_id: 1,
+            url: "https://play2048.co/".into(),
+            title: "2048".into(),
+            text_digest: "SCORE 16 2 4 8".into(),
+            elements: Vec::new(),
+            image_data_url: None,
+        };
+        let mut b = cdp::CdpObservation {
+            snapshot_id: 2,
+            url: a.url.clone(),
+            title: a.title.clone(),
+            text_digest: "SCORE 32 4 8 16".into(),
+            elements: Vec::new(),
+            image_data_url: None,
+        };
+        assert_ne!(cdp_fingerprint(&a), cdp_fingerprint(&b));
+        b.text_digest = a.text_digest.clone();
+        assert_eq!(cdp_fingerprint(&a), cdp_fingerprint(&b));
+        a.text_digest.clear();
+        assert_ne!(cdp_fingerprint(&a), cdp_fingerprint(&b));
     }
 }
 

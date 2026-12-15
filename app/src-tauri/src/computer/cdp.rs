@@ -580,9 +580,8 @@ impl CdpSession {
         if nav["isDownload"].as_bool() == Some(true) {
             return Ok(self.noted(format!("{url} 是文件，已开始下载")));
         }
-        // Wait briefly for the document to settle (up to 4s), respecting cancellation.
+        // Wait for the document to become ready and settle (up to 4s), respecting cancellation.
         let start = Instant::now();
-        std::thread::sleep(Duration::from_millis(350));
         while start.elapsed() < Duration::from_secs(4) {
             if stop.load(Ordering::SeqCst) {
                 return Err("已停止".into());
@@ -592,14 +591,79 @@ impl CdpSession {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(80));
         }
+        self.wait_settled(450, 80);
         let title = self.eval_value("document.title").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
         let out = if title.is_empty() { format!("已在后台打开 {url}") } else { format!("已在后台打开 {url}（{title}）") };
         Ok(self.noted(out))
     }
 
+    /// Condition-based wait: resolves after two animation frames and `quiet_ms` of DOM
+    /// stillness (capped at `max_ms`), avoiding rigid fixed sleeps on fast pages while
+    /// still letting slow SPA updates finish before observing.
+    pub(crate) fn wait_settled(&mut self, max_ms: u64, quiet_ms: u64) {
+        let js = format!(
+            r#"(async () => {{
+                const maxMs = {max_ms};
+                const quietMs = {quiet_ms};
+                const raf = () => new Promise(r => requestAnimationFrame(() => r()));
+                await raf();
+                await raf();
+                await new Promise(resolve => {{
+                    let done = false;
+                    let quietTimer = null;
+                    let capTimer = null;
+                    const finish = () => {{
+                        if (done) return;
+                        done = true;
+                        if (quietTimer !== null) clearTimeout(quietTimer);
+                        if (capTimer !== null) clearTimeout(capTimer);
+                        try {{ observer.disconnect(); }} catch (_) {{}}
+                        resolve(true);
+                    }};
+                    const observer = new MutationObserver(() => {{
+                        if (done) return;
+                        if (quietTimer !== null) clearTimeout(quietTimer);
+                        quietTimer = setTimeout(finish, quietMs);
+                    }});
+                    try {{
+                        if (document.documentElement) {{
+                            observer.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+                        }} else {{
+                            finish();
+                            return;
+                        }}
+                    }} catch (_) {{
+                        finish();
+                        return;
+                    }}
+                    quietTimer = setTimeout(finish, quietMs);
+                    capTimer = setTimeout(finish, maxMs);
+                }});
+                return true;
+            }})()"#
+        );
+        if self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": js, "awaitPromise": true, "returnByValue": true }),
+            )
+            .is_err()
+        {
+            std::thread::sleep(Duration::from_millis(max_ms.min(80)));
+        }
+    }
+
     pub(crate) fn observe(&mut self, snapshot_id: u64, query: Option<&str>) -> Result<CdpObservation, String> {
+        self.observe_inner(snapshot_id, query, true)
+    }
+
+    pub(crate) fn observe_text(&mut self, snapshot_id: u64, query: Option<&str>) -> Result<CdpObservation, String> {
+        self.observe_inner(snapshot_id, query, false)
+    }
+
+    fn observe_inner(&mut self, snapshot_id: u64, query: Option<&str>, include_screenshot: bool) -> Result<CdpObservation, String> {
         let query_json = serde_json::to_string(&query.unwrap_or("").trim().to_lowercase()).unwrap_or_else(|_| "\"\"".into());
         let js = format!(r#"(() => {{
             const q = {query_json};
@@ -710,14 +774,17 @@ impl CdpSession {
             }
         }
 
-        self.front();
-        let shot = self.call("Page.captureScreenshot", json!({
-            "format": "jpeg",
-            "quality": 76,
-        }));
-        let image_data_url = shot
-            .ok()
-            .and_then(|v| v["data"].as_str().map(|b64| format!("data:image/jpeg;base64,{b64}")));
+        let image_data_url = if include_screenshot {
+            self.front();
+            let shot = self.call("Page.captureScreenshot", json!({
+                "format": "jpeg",
+                "quality": 76,
+            }));
+            shot.ok()
+                .and_then(|v| v["data"].as_str().map(|b64| format!("data:image/jpeg;base64,{b64}")))
+        } else {
+            None
+        };
 
         Ok(CdpObservation { snapshot_id, url, title, text_digest, elements, image_data_url })
     }
@@ -770,7 +837,7 @@ impl CdpSession {
         };
         let (x, y) = (arr[0].as_f64().unwrap_or(0.0), arr[1].as_f64().unwrap_or(0.0));
         self.dispatch_click_px(x, y, "left", 1)?;
-        std::thread::sleep(Duration::from_millis(200));
+        self.wait_settled(280, 50);
         let out = format!("已在后台点击元素 #{ref_id}");
         Ok(self.noted(out))
     }
@@ -899,7 +966,7 @@ impl CdpSession {
         let x = (nx.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_W;
         let y = (ny.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H;
         self.dispatch_click_px(x, y, button, count)?;
-        std::thread::sleep(Duration::from_millis(180));
+        self.wait_settled(260, 50);
         let out = format!("已在后台点击 ({nx:.0}, {ny:.0})");
         Ok(self.noted(out))
     }
@@ -932,7 +999,7 @@ impl CdpSession {
         self.call("Input.dispatchMouseEvent", json!({
             "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy
         }))?;
-        std::thread::sleep(Duration::from_millis(120));
+        self.wait_settled(200, 45);
         Ok(format!("已在后台滚动 (dy={dy}, dx={dx})"))
     }
 

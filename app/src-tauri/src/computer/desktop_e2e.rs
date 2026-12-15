@@ -972,7 +972,7 @@ fn run_fairy_deepseek_loop(
                 msgs.push(tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 let mut done = false;
                 let mut interrupted = false;
-                for c in &calls {
+                for (call_idx, c) in calls.iter().enumerate() {
                     if interrupted || !tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == c.name) {
                         interrupted = true;
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"未执行，请根据当前状态和可用工具继续。"}));
@@ -1594,7 +1594,7 @@ fn cua_v2_mac11_one() -> Result<(), String> {
                 msgs.push(tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 let mut done = false;
                 let mut interrupted = false;
-                for c in &calls {
+                for (call_idx, c) in calls.iter().enumerate() {
                     if interrupted || !round_tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == c.name) {
                         interrupted = true;
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"未执行，请根据当前状态和可用工具继续。"}));
@@ -1959,10 +1959,29 @@ fn cua_v2_mac11_one() -> Result<(), String> {
                     if !ok && !is_finish {
                         failures += 1;
                     }
+                    let mut out = out;
                     let mut nudge_opt: Option<&'static str> = None;
                     interrupted = !ok;
                     if !progress_recorded && !is_finish {
                         nudge_opt = progress.record(&c.name, ok, &out);
+                    }
+                    // Mirror production CDP post-action lightweight text observe (DOM already
+                    // settled by wait_settled). Desktop Cua Driver uses native run_steps instead.
+                    if c.name.starts_with("browser_") && super::should_auto_observe(&calls, call_idx, ok) {
+                        if let Some(cdp) = cdp_session.as_mut() {
+                            cdp_snapshot_id += 1;
+                            if let Ok(obs) = cdp.observe_text(cdp_snapshot_id, None) {
+                                let mut obs_text = super::format_cdp_observation(&obs);
+                                if !obs.text_digest.is_empty() {
+                                    let excerpt: String = obs.text_digest.chars().take(600).collect();
+                                    obs_text.push_str("\n页面文本摘要：");
+                                    obs_text.push_str(&excerpt);
+                                }
+                                let _ = progress.record("browser_observe", true, &obs_text);
+                                out.push_str("\n\n[自动观察]\n");
+                                out.push_str(&obs_text);
+                            }
+                        }
                     }
 
                     let cur_front = front_app();
