@@ -285,6 +285,27 @@ fn strip_internal_fields(mut messages: Vec<Value>) -> Vec<Value> {
     messages
 }
 
+/// Prepare messages for `/chat/completions`: strip internal metadata and, when routing to
+/// DeepSeek (e.g. mid-turn fallback from ChatGPT Plan), ensure every assistant message with
+/// `tool_calls` carries `reasoning_content` (empty string if absent) so DeepSeek's thinking
+/// mode does not reject the request with 400 Bad Request.
+fn prepare_chat_messages(messages: Vec<Value>, base_url: &str, model: &str) -> Vec<Value> {
+    let mut messages = strip_internal_fields(messages);
+    let is_deepseek = base_url.to_ascii_lowercase().contains("deepseek.com")
+        || model.to_ascii_lowercase().contains("deepseek");
+    if is_deepseek {
+        for msg in &mut messages {
+            let Some(obj) = msg.as_object_mut() else { continue };
+            let is_asst = obj.get("role").and_then(Value::as_str) == Some("assistant");
+            let has_calls = obj.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if is_asst && has_calls && !obj.contains_key("reasoning_content") {
+                obj.insert("reasoning_content".into(), json!(""));
+            }
+        }
+    }
+    messages
+}
+
 /// Convert Chat Completions-shaped messages into Responses API `(instructions, input)`.
 pub(crate) fn messages_to_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
     let mut instructions: Vec<String> = Vec::new();
@@ -878,7 +899,7 @@ impl Llm {
                 .await;
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
-        let body = Self::json_body(&route.base_url, model, strip_internal_fields(messages));
+        let body = Self::json_body(&route.base_url, model, prepare_chat_messages(messages, &route.base_url, model));
         // Rate limits, overload, timeouts and dropped connections are retried with
         // backoff, each attempt with a deadline. The request runs as a task of its own
         // on the runtime, so it is read as soon as its connection has data, however
@@ -957,7 +978,7 @@ impl Llm {
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
         let response = self.http(&route).post(url).bearer_auth(&route.api_key)
-            .json(&Self::json_body(&route.base_url, model, strip_internal_fields(messages))).send().await.ok()?;
+            .json(&Self::json_body(&route.base_url, model, prepare_chat_messages(messages, &route.base_url, model))).send().await.ok()?;
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
         self.record_usage(cfg, &route.provider, model, &value["usage"], true);
         Self::json_completion(&value)
@@ -1240,7 +1261,7 @@ impl Llm {
             "model": model,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "messages": strip_internal_fields(messages),
+            "messages": prepare_chat_messages(messages, &route.base_url, model),
         });
         set_effort(&mut body, &route.base_url, effort);
         let has_tools = tools.is_some();
@@ -1806,8 +1827,15 @@ mod json_mode_tests {
         assert_eq!(input[2], fc);
         assert_eq!(input[3], json!({"type": "function_call_output", "call_id": "call_1", "output": "found"}));
 
-        let stripped = strip_internal_fields(vec![assistant_turn]);
+        let stripped = strip_internal_fields(vec![assistant_turn.clone()]);
         assert!(stripped[0].get("_response_items").is_none());
+
+        let for_ds = prepare_chat_messages(vec![assistant_turn.clone()], "https://api.deepseek.com", "deepseek-flash");
+        assert!(for_ds[0].get("_response_items").is_none());
+        assert_eq!(for_ds[0]["reasoning_content"], json!(""));
+
+        let for_other = prepare_chat_messages(vec![assistant_turn], "https://api.openai.com/v1", "gpt-5");
+        assert!(for_other[0].get("reasoning_content").is_none());
     }
 
     #[test]
