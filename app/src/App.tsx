@@ -986,8 +986,10 @@ export default function App() {
   const [inputH, setInputH] = useState(INPUT_LINE_H);
   const compactHRef = useRef(204);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const mainScrollEntry = useRef<HTMLDivElement | null>(null);
+  const mainScrollEntry = useRef<string>("");
   const mainAtBottom = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const progScrollUntilRef = useRef(0);
   const cardRef = useRef<HTMLDivElement>(null);
   const cardInnerRef = useRef<HTMLDivElement>(null);
   const flyerRef = useRef<HTMLDivElement>(null);
@@ -1441,23 +1443,29 @@ export default function App() {
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (mode === "card" && state?.view === "main" && el) {
-      const entering = mainScrollEntry.current !== el;
-      mainScrollEntry.current = el;
-      if (entering) {
+    if (!el) {
+      mainScrollEntry.current = "";
+      return;
+    }
+    const key = `${mode}:${state?.view ?? ""}:${state?.convId ?? ""}:${openSeq}`;
+    const entering = mainScrollEntry.current !== key;
+    mainScrollEntry.current = key;
+    if (entering) {
+      mainAtBottom.current = true;
+      setShowScrollBottom(false);
+      if (mode === "card" && state?.view === "main") {
         // Back in the main chat: start again from the latest page.
         mainLimit.current = 120;
         setMainShown(MAIN_PAGE);
       }
-      if (entering || mainAtBottom.current) {
-        el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-        mainAtBottom.current = true;
-      }
-    } else {
-      mainScrollEntry.current = null;
-      el?.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
-  }, [mode, openSeq, state?.turns.length, state?.view, mainView, mainLive, mainLiveActivity, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
+    if (entering || mainAtBottom.current) {
+      progScrollUntilRef.current = performance.now() + 120;
+      el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+      lastScrollTopRef.current = el.scrollTop;
+      mainAtBottom.current = true;
+    }
+  }, [mode, openSeq, state?.convId, state?.turns.length, state?.view, mainView, mainLive, mainLiveActivity, live?.answer, live?.question, agentTask?.steps.length, agentTask?.answer, agentTask?.state]);
 
   /** Compact → card with the full transition: pill grows into the card, the eye
    *  flies to the corner dot, content rises in. Used by Enter and by ↑ (resume). */
@@ -1509,11 +1517,13 @@ export default function App() {
     const el = scrollRef.current;
     if (!el) return;
     el.style.scrollBehavior = "auto";
+    progScrollUntilRef.current = performance.now() + 120;
     el.scrollTop = saved.atBottom ? el.scrollHeight : saved.top;
     el.style.scrollBehavior = "";
+    lastScrollTopRef.current = el.scrollTop;
     const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
-    if (isMain) mainAtBottom.current = dist <= 24;
-    setShowScrollBottom(dist > 140);
+    mainAtBottom.current = dist <= 24;
+    setShowScrollBottom(false);
   }, [showUsage, isMain]);
 
   useEffect(() => {
@@ -1896,8 +1906,10 @@ export default function App() {
     const el = scrollRef.current;
     if (!anchor || !el) return;
     el.style.scrollBehavior = "auto"; // the scroller is smooth; this must not glide
+    progScrollUntilRef.current = performance.now() + 120;
     el.scrollTop = el.scrollHeight - anchor.gap;
     el.style.scrollBehavior = "";
+    lastScrollTopRef.current = el.scrollTop;
     if (!anchor.fetching || mainView !== anchor.view) olderAnchor.current = null;
   }, [mainShown, mainView]);
   const openConvRef = useRef(openConversation);
@@ -2591,15 +2603,34 @@ export default function App() {
 
           <DeliverablesContext.Provider value={{ wechatConnected, fillComposer, checklists }}>
           <div className="scroll-wrap">
-          <div className="scroll" ref={scrollRef} onScroll={(event) => {
-            const el = event.currentTarget;
-            const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
-            if (isMain) {
-              mainAtBottom.current = dist <= 24;
-              const more = mainHasOlder || mainShown < (mainView?.messages.length ?? 0);
-              if (el.scrollTop < 120 && more && !olderAnchor.current) showOlder();
+          <div className="scroll" ref={scrollRef} onWheel={(event) => {
+            if (event.deltaY < 0) {
+              mainAtBottom.current = false;
+              progScrollUntilRef.current = 0;
             }
-            setShowScrollBottom(dist > 140);
+          }} onScroll={(event) => {
+            const el = event.currentTarget;
+            const top = el.scrollTop;
+            const prev = lastScrollTopRef.current;
+            lastScrollTopRef.current = top;
+            const dist = el.scrollHeight - el.clientHeight - top;
+            if (isMain) {
+              const more = mainHasOlder || mainShown < (mainView?.messages.length ?? 0);
+              if (top < 120 && more && !olderAnchor.current) showOlder();
+            }
+            if (olderAnchor.current || performance.now() < progScrollUntilRef.current) {
+              if (dist <= 24) setShowScrollBottom(false);
+              return;
+            }
+            if (dist <= 24) {
+              mainAtBottom.current = true;
+              setShowScrollBottom(false);
+            } else if (top < prev - 2) {
+              mainAtBottom.current = false;
+              setShowScrollBottom(true);
+            } else if (top > prev + 2) {
+              setShowScrollBottom(false);
+            }
           }}>
             {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
             {isMain && (
@@ -2637,9 +2668,10 @@ export default function App() {
               onClick={() => {
                 const el = scrollRef.current;
                 if (!el) return;
-                el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
                 mainAtBottom.current = true;
+                progScrollUntilRef.current = performance.now() + 600;
                 setShowScrollBottom(false);
+                el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
               }}
             >
               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
