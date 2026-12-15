@@ -971,6 +971,194 @@ impl CdpSession {
         Ok(self.noted(out))
     }
 
+    /// Wait until a text/URL condition holds (used by `run_steps` preconditions & postconditions).
+    fn wait_condition(&mut self, cond: &Value, default_timeout_ms: u64, stop: &AtomicBool) -> Result<(), String> {
+        let Some(obj) = cond.as_object() else {
+            return Ok(());
+        };
+        let present = obj.get("text_present").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let absent = obj.get("text_absent").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let url_contains = obj.get("url_contains").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if present.is_none() && absent.is_none() && url_contains.is_none() {
+            return Ok(());
+        }
+        let timeout_ms = obj.get("timeout_ms").and_then(Value::as_u64).unwrap_or(default_timeout_ms).min(8000);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err("已停止".into());
+            }
+            let mut ok = true;
+            if let Some(needle) = present {
+                if !self.has_text(needle).unwrap_or(false) {
+                    ok = false;
+                }
+            }
+            if ok {
+                if let Some(needle) = absent {
+                    if self.has_text(needle).unwrap_or(false) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                if let Some(sub) = url_contains {
+                    let cur = self.eval_value("location.href || ''").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                    if !cur.to_lowercase().contains(&sub.to_lowercase()) {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let mut parts = Vec::new();
+                if let Some(s) = present { parts.push(format!("未出现「{s}」")); }
+                if let Some(s) = absent { parts.push(format!("仍包含「{s}」")); }
+                if let Some(s) = url_contains { parts.push(format!("URL 不含「{s}」")); }
+                return Err(format!("条件未满足（超时 {timeout_ms}ms）：{}", parts.join("；")));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    /// Execute a conditional batch of browser steps (`wait_for` precondition, action,
+    /// optional `read_text`, and `expect` postcondition). Stops immediately on the first
+    /// failed step or unsatisfied assertion, and finishes with a lightweight `observe_text`.
+    pub(crate) fn run_steps(
+        &mut self,
+        snapshot_id: &mut u64,
+        steps: &[Value],
+        stop: &AtomicBool,
+    ) -> Result<(bool, String, Option<CdpObservation>), String> {
+        if steps.is_empty() {
+            return Err("steps 不能为空".into());
+        }
+        if steps.len() > 12 {
+            return Err("单次 browser run_steps 最多 12 步".into());
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut all_ok = true;
+        let mut executed = 0usize;
+
+        for (idx, step) in steps.iter().enumerate() {
+            if stop.load(Ordering::SeqCst) {
+                return Err("已停止".into());
+            }
+            let num = idx + 1;
+            if let Some(wf) = step.get("wait_for") {
+                if let Err(e) = self.wait_condition(wf, 3000, stop) {
+                    all_ok = false;
+                    lines.push(format!("{num}. [前置条件失败，已熔断] {e}"));
+                    break;
+                }
+            }
+
+            let step_res: Result<String, String> = if let Some(u) = step.get("open_url") {
+                let url = u.as_str().or_else(|| u["url"].as_str()).unwrap_or("").trim();
+                if url.is_empty() { Err("open_url 缺少 url".into()) } else { self.open_url(url, stop) }
+            } else if let Some(c) = step.get("click") {
+                if let Some(ref_id) = c["ref_id"].as_u64() {
+                    if *snapshot_id == 0 {
+                        Err("请先 observe 获取快照".into())
+                    } else {
+                        self.ax_press(*snapshot_id, ref_id as usize)
+                    }
+                } else if let (Some(x), Some(y)) = (c["x"].as_f64(), c["y"].as_f64()) {
+                    self.click(x, y, c["button"].as_str().unwrap_or("left"), c["count"].as_u64().unwrap_or(1) as u32)
+                } else {
+                    Err("click 需要 ref_id 或 (x, y)".into())
+                }
+            } else if let Some(sv) = step.get("set_value") {
+                let ref_id = sv["ref_id"].as_u64().unwrap_or(0) as usize;
+                let value = sv["value"].as_str().unwrap_or("");
+                if *snapshot_id == 0 || ref_id == 0 {
+                    Err("set_value 需要有效 ref_id 且先 observe".into())
+                } else {
+                    self.ax_set_value(*snapshot_id, ref_id, value)
+                }
+            } else if let Some(tt) = step.get("type_text") {
+                let text = tt.as_str().or_else(|| tt["text"].as_str()).unwrap_or("");
+                let replace = tt["replace"].as_bool().unwrap_or(false);
+                let enter = tt["press_enter"].as_bool().unwrap_or(false);
+                self.type_text(text, replace, enter)
+            } else if let Some(hk) = step.get("press_key").or_else(|| step.get("send_hotkey")) {
+                let key = hk.as_str().or_else(|| hk["key"].as_str()).unwrap_or("");
+                let mods: Vec<String> = hk["modifiers"].as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let repeat = hk["repeat"].as_u64().unwrap_or(1);
+                self.send_hotkey(key, &mods, repeat)
+            } else if let Some(sc) = step.get("scroll") {
+                let x = sc["x"].as_f64().unwrap_or(500.0);
+                let y = sc["y"].as_f64().unwrap_or(500.0);
+                let dx = sc["delta_x"].as_i64().unwrap_or(0) as i32;
+                let dy = sc["delta_y"].as_i64().unwrap_or(600) as i32;
+                self.scroll(x, y, dx, dy)
+            } else if step.get("read_text").is_some() {
+                let max_chars = step["read_text"].as_u64().unwrap_or(4000).clamp(500, 12000) as usize;
+                self.read_text(max_chars)
+            } else {
+                Err("不支持的步骤类型（支持 open_url / click / set_value / type_text / press_key / scroll / read_text）".into())
+            };
+
+            match step_res {
+                Ok(msg) => {
+                    executed += 1;
+                    let mut entry = format!("{num}. ok: {msg}");
+                    if let Some(exp) = step.get("expect") {
+                        if let Err(e) = self.wait_condition(exp, 1500, stop) {
+                            all_ok = false;
+                            lines.push(format!("{entry}\n   [后置断言失败，已熔断] {e}"));
+                            break;
+                        }
+                        entry.push_str(" [expect ok]");
+                    }
+                    // Optional per-step page text capture (great for multi-page research batches).
+                    if step.get("open_url").is_some() || step.get("click").is_some() {
+                        if let Some(rt) = step.get("read_text") {
+                            let max_chars = rt.as_u64()
+                                .or_else(|| rt.as_bool().filter(|b| *b).map(|_| 3500))
+                                .unwrap_or(0)
+                                .min(8000) as usize;
+                            if max_chars > 0 {
+                                if let Ok(txt) = self.read_text(max_chars) {
+                                    entry.push_str("\n   ");
+                                    entry.push_str(&txt);
+                                }
+                            }
+                        }
+                    }
+                    lines.push(entry);
+                }
+                Err(e) => {
+                    all_ok = false;
+                    lines.push(format!("{num}. 失败（已熔断）：{e}"));
+                    break;
+                }
+            }
+        }
+
+        *snapshot_id += 1;
+        let obs = self.observe_text(*snapshot_id, None).ok();
+        let header = format!(
+            "browser_run_steps: {executed}/{} 步完成（{}）",
+            steps.len(),
+            if all_ok { "全部通过" } else { "中途熔断" }
+        );
+        let mut out = format!("{header}\n{}", lines.join("\n"));
+        if let Some(ref o) = obs {
+            out.push_str(&format!("\n\n[最终页面] snapshot_id={} url={} title={}", o.snapshot_id, o.url, o.title));
+            if !o.text_digest.is_empty() {
+                let excerpt: String = o.text_digest.chars().take(500).collect();
+                out.push_str("\n页面文本摘要：");
+                out.push_str(&excerpt);
+            }
+        }
+        Ok((all_ok, out, obs))
+    }
+
     pub(crate) fn hover(&mut self, nx: f64, ny: f64) -> Result<String, String> {
         let x = (nx.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_W;
         let y = (ny.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H;

@@ -1336,6 +1336,7 @@ fn cua_v2_mac11_one() -> Result<(), String> {
         .as_str()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let enable_cdp_run_steps = spec["enable_cdp_run_steps"].as_bool().unwrap_or(false);
 
     let api_key = std::env::var("DEEPSEEK_API_KEY").map_err(|_| "需要 DEEPSEEK_API_KEY")?;
     let use_proxy = std::env::var("HTTPS_PROXY").is_ok() || std::env::var("HTTP_PROXY").is_ok();
@@ -1468,15 +1469,36 @@ fn cua_v2_mac11_one() -> Result<(), String> {
                 "parameters": {"type": "object", "properties": {}}
             }
         }));
+        if enable_cdp_run_steps {
+            tool_list.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_run_steps",
+                    "description": "有条件的批量 CDP 浏览器动作（最多 12 步）：一次批量执行 open_url / click / set_value / type_text / press_key / scroll / read_text，每步可配前置 wait_for 与后置 expect（如 text_absent: \"Access Denied\" 或 text_present），遇错或断言失败立即熔断！在 open_url 步附带 \"read_text\": 3500 可在单次调用里依次打开并读回多个网页的正文，大幅减少轮次。",
+                    "parameters": {"type": "object", "properties": {
+                        "steps": {
+                            "type": "array",
+                            "description": "步骤数组，如 [{\"open_url\":{\"url\":\"https://...\"},\"expect\":{\"text_absent\":\"Access Denied\"},\"read_text\":3500}]",
+                            "items": {"type": "object"}
+                        }
+                    }, "required": ["steps"]}
+                }
+            }));
+        }
     }
     let all_tools = Value::Array(tool_list);
 
     let apps_label = allowed_apps.join("、");
     let cdp_hint = if let Some(ref url) = cdp_url {
+        let batch_tip = if enable_cdp_run_steps {
+            "需要依次查看多个网页或连续填表点击时，优先使用单次 browser_run_steps（在每个 open_url 步附带 \"read_text\": 3500 及 \"expect\": {\"text_absent\": \"Access Denied\"}），一次调用即可批量读回多页并在遇受限页时自动熔断。\n             "
+        } else {
+            ""
+        };
         format!(
             "\n【重要】网页已在 Fairy 内置后台 CDP 浏览器通道中打开：{url}。\n\
              所有网页读取、导航、填表与点击请直接使用 browser_read_text / browser_open_url / browser_observe / browser_set_value / browser_click（100% 后台零干扰），不要对 Chrome 调用桌面 observe 或 run_steps。\n\
-             桌面工具（observe / run_steps / menu_select / verify_state）仅用于 TextEdit 等桌面应用。\n"
+             {batch_tip}桌面工具（observe / run_steps / menu_select / verify_state）仅用于 TextEdit 等桌面应用。\n"
         )
     } else {
         String::new()
@@ -1931,6 +1953,21 @@ fn cua_v2_mac11_one() -> Result<(), String> {
                                         Ok(t) => (true, t),
                                         Err(e) => (false, e),
                                     }
+                                }
+                            }
+                        },
+                        "browser_run_steps" => match cdp_session.as_mut() {
+                            None => (false, "CDP 浏览器通道未启用".into()),
+                            Some(cdp) => {
+                                let steps = args["steps"].as_array().cloned().unwrap_or_default();
+                                match cdp.run_steps(&mut cdp_snapshot_id, &steps, &stop) {
+                                    Ok((step_ok, msg, _obs)) => {
+                                        if step_ok {
+                                            let _ = progress.record("browser_observe", true, &msg);
+                                        }
+                                        (step_ok, msg)
+                                    }
+                                    Err(e) => (false, e),
                                 }
                             }
                         },

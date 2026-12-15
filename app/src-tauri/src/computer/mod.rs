@@ -1832,6 +1832,17 @@ fn cdp_tool_list() -> Value {
             }, "required": ["text"]}
         }},
         {"type": "function", "function": {
+            "name": "run_steps",
+            "description": "有条件的批量浏览器动作（最多 12 步）：按顺序执行 open_url / click / set_value / type_text / press_key / scroll / read_text，每步可配前置 wait_for（text_present / text_absent / url_contains）与后置 expect 断言，遇错或断言不满足立即熔断，并自动带回最新 snapshot_id 与文本摘要。适合多字段填表、多页依次打开读取（open_url 步可附带 read_text: 3500 一次读回多页正文）或带终止条件的连续按键。",
+            "parameters": {"type": "object", "properties": {
+                "steps": {
+                    "type": "array",
+                    "description": "步骤数组，每步如 {\"open_url\":{\"url\":\"...\"}, \"expect\":{\"text_absent\":\"Access Denied\"}, \"read_text\":3500} 或 {\"set_value\":{\"ref_id\":1,\"value\":\"...\"}, \"wait_for\":{\"text_present\":\"...\"}}",
+                    "items": {"type": "object"}
+                }
+            }, "required": ["steps"]}
+        }},
+        {"type": "function", "function": {
             "name": "extract",
             "description": "直接从网页结构里取数据，比 read_text 规整：tables 把表格按行列取出（CSV），links 取所有链接（文字和完整地址），lists 取列表项。要整理表格、导出到 Excel、批量拿链接（论文列表、下载地址）时用。",
             "parameters": {"type": "object", "properties": {
@@ -2085,6 +2096,24 @@ async fn execute_cdp_loop(
                     let stop_c = stop.clone();
 
                     let (ok, tool_out): (bool, String) = match c.name.as_str() {
+                        "run_steps" => {
+                            let steps = args["steps"].as_array().cloned().unwrap_or_default();
+                            let mut sid = snapshot_id;
+                            match tokio::task::spawn_blocking(move || {
+                                let res = sess.lock().unwrap().run_steps(&mut sid, &steps, &stop_c);
+                                (sid, res)
+                            }).await {
+                                Ok((new_sid, Ok((step_ok, msg, obs)))) => {
+                                    snapshot_id = new_sid;
+                                    if let Some(o) = obs {
+                                        obs_hash = Some(cdp_fingerprint(&o));
+                                    }
+                                    (step_ok, msg)
+                                }
+                                Ok((_, Err(e))) => (false, e),
+                                Err(e) => (false, e.to_string()),
+                            }
+                        }
                         "open_url" => {
                             let url = args["url"].as_str().unwrap_or("").trim().to_string();
                             // The page text comes back with the open: a separate read_text was a
