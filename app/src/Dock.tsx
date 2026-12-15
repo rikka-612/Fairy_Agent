@@ -49,6 +49,8 @@ export default function Dock() {
   const [eyeGlitch, setEyeGlitch] = useState<FairyGlitch>(null);
   const cu = useComputerUseStatus();
   const showComputerUse = !!cu.taskId && !leaving;
+  // Hide the edge dock eye while the centered "Fairy is using your computer" banner eye is shown.
+  const hideForOverlay = showComputerUse && cu.fullOverlay;
 
   const top = pres.notices.find((n) => n.kind !== "running");
   const whisper = !top ? (pres.whisper ?? null) : null;
@@ -157,11 +159,13 @@ export default function Dock() {
   useLayoutEffect(() => {
     const send = () => {
       const regions = [];
-      if (!fading && !leaving) regions.push({ x: EYE.cx - EYE.size / 2, y: EYE.cy - EYE.size / 2, w: EYE.size, h: EYE.size });
-      const b = bubbleRef.current;
-      if (showBubble && b) {
-        const r = b.getBoundingClientRect();
-        regions.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+      if (!fading && !leaving && !hideForOverlay) {
+        regions.push({ x: EYE.cx - EYE.size / 2, y: EYE.cy - EYE.size / 2, w: EYE.size, h: EYE.size });
+        const b = bubbleRef.current;
+        if (showBubble && b) {
+          const r = b.getBoundingClientRect();
+          regions.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+        }
       }
       invoke("dock_regions", { regions }).catch(() => {});
     };
@@ -169,7 +173,7 @@ export default function Dock() {
     // Again once the bubble has slid into place.
     const t = window.setTimeout(send, 460);
     return () => clearTimeout(t);
-  }, [shown, showBubble, fading, leaving, top?.taskId, top?.kind, top?.text, whisper?.id, whisper?.text, pres.active]);
+  }, [shown, showBubble, hideForOverlay, fading, leaving, top?.taskId, top?.kind, top?.text, whisper?.id, whisper?.text, pres.active]);
 
   const recall = () => {
     if (busy.current) return;
@@ -258,6 +262,10 @@ export default function Dock() {
       ? top.text
       : `${top.title}：${top.text}`
     : "";
+
+  if (hideForOverlay) {
+    return null;
+  }
 
   return (
     <div className={`dock ${fading && !showComputerUse ? "fading" : ""}`}>

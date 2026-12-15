@@ -78,6 +78,7 @@ pub(crate) struct CdpObservation {
     pub snapshot_id: u64,
     pub url: String,
     pub title: String,
+    pub text_digest: String,
     pub elements: Vec<UiElement>,
     pub image_data_url: Option<String>,
 }
@@ -670,12 +671,14 @@ impl CdpSession {
                 const actions = (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) ? ['click', 'set_value'] : ['click'];
                 out.push({{ id, role, label: shown, value: val, actions, frame: onScreen ? [nx, ny, nw, nh] : null }});
             }}
-            return {{ title: document.title || '', url: location.href || '', elements: out }};
+            const text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 4000);
+            return {{ title: document.title || '', url: location.href || '', text, elements: out }};
         }})()"#, DEEP_JS = DEEP_JS);
 
         let info = self.eval_value(&js)?;
         let title = info["title"].as_str().unwrap_or_default().to_string();
         let url = info["url"].as_str().unwrap_or_default().to_string();
+        let text_digest = info["text"].as_str().unwrap_or_default().to_string();
         let mut elements = Vec::new();
         if let Some(arr) = info["elements"].as_array() {
             for item in arr {
@@ -716,7 +719,7 @@ impl CdpSession {
             .ok()
             .and_then(|v| v["data"].as_str().map(|b64| format!("data:image/jpeg;base64,{b64}")));
 
-        Ok(CdpObservation { snapshot_id, url, title, elements, image_data_url })
+        Ok(CdpObservation { snapshot_id, url, title, text_digest, elements, image_data_url })
     }
 
     pub(crate) fn zoom(&mut self, nx: f64, ny: f64, nw: f64, nh: f64) -> Result<String, String> {

@@ -1188,7 +1188,7 @@ fn ui_fingerprint(obs: &Observation) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     obs.app_name.hash(&mut h);
     obs.window_title.hash(&mut h);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     obs.visible_text.hash(&mut h);
     obs.elements.len().hash(&mut h);
     for e in &obs.elements {
@@ -1887,6 +1887,7 @@ fn cdp_fingerprint(obs: &cdp::CdpObservation) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     obs.url.hash(&mut h);
     obs.title.hash(&mut h);
+    obs.text_digest.hash(&mut h);
     for e in &obs.elements {
         e.role.hash(&mut h);
         e.label.hash(&mut h);
