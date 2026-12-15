@@ -4,6 +4,7 @@ use fairy::ScoutOutcome;
 use serde::Deserialize;
 
 const DAY: i64 = 86400;
+const HISTORY_MAX: usize = 30;
 #[derive(Clone, Serialize, Deserialize)]
 struct Topic {
     id: String,
@@ -13,6 +14,15 @@ struct Topic {
     expires: i64,
     #[serde(default)]
     explored: bool,
+    #[serde(default)]
+    silenced: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Decision {
+    at: i64,
+    kind: String,
+    topic: String,
+    outcome: String,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct State {
@@ -24,6 +34,8 @@ struct State {
     exploration: (String, u32),
     #[serde(default)]
     rejected: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    history: Vec<Decision>,
 }
 pub struct Pool {
     doc: db::DocStore,
@@ -87,6 +99,19 @@ impl State {
             },
             now,
         );
+    }
+
+    fn log_decision(&mut self, at: i64, kind: &str, topic: &str, outcome: &str) {
+        self.history.push(Decision {
+            at,
+            kind: kind.to_string(),
+            topic: topic.chars().take(60).collect(),
+            outcome: outcome.to_string(),
+        });
+        if self.history.len() > HISTORY_MAX {
+            let drop = self.history.len() - HISTORY_MAX;
+            self.history.drain(..drop);
+        }
     }
 
     fn room(&self, x: &Topic) -> bool {
@@ -157,9 +182,16 @@ impl Pool {
                 if temporary { "explore" } else { "personal" },
                 schedule::new_id()
             );
+            s.log_decision(
+                now,
+                if temporary { "explore" } else { "personal" },
+                &title,
+                "Added",
+            );
             s.topics.push(Topic {
                 id: id.clone(),
                 explored: false,
+                silenced: false,
                 title,
                 about,
                 due,
@@ -268,8 +300,10 @@ impl Pool {
                     x.id,
                     schedule::fmt(x.due),
                     x.title,
-                    if x.explored {
-                        format!("已探索，不再提起 {}", x.about)
+                    if x.silenced {
+                        format!("上次起草已静默（未发出），不再提起 {}", x.about)
+                    } else if x.explored {
+                        format!("已聊过，不再提起 {}", x.about)
                     } else {
                         x.about.clone()
                     }
@@ -345,6 +379,13 @@ impl Pool {
         let outcome = send();
         if outcome == ScoutOutcome::Published {
             s.record(now);
+            let title = s
+                .topics
+                .iter()
+                .find(|x| x.id == id)
+                .map(|x| x.title.clone())
+                .unwrap_or_else(|| id.to_string());
+            s.log_decision(now, &format!("{kind:?}"), &title, "Published");
             if kind == Signal::Explore {
                 if s.exploration.0 != today() {
                     s.exploration = (today(), 0)
@@ -390,6 +431,12 @@ impl Pool {
         }
 
         if let Err(e) = self.edit(|s| {
+            s.log_decision(
+                now,
+                &format!("{:?}", Signal::notice(&x.id, false)),
+                &x.title,
+                &format!("{result:?}"),
+            );
             if !s
                 .topics
                 .iter()
@@ -403,7 +450,10 @@ impl Pool {
             ) {
                 if x.temporary() {
                     if let Some(t) = s.topics.iter_mut().find(|t| t.id == x.id) {
-                        t.explored = true
+                        t.explored = true;
+                        if result == ScoutOutcome::Silent {
+                            t.silenced = true;
+                        }
                     }
                 } else {
                     s.topics.retain(|t| t.id != x.id)
@@ -582,6 +632,23 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn silenced_exploration_differs_from_published_and_logs_history() {
+        let p = Pool::load(db::DocStore::new(db::temp("silenced-history"), "pool"));
+        let now = schedule::now();
+        p.explore("代理配置".into(), "正在折腾网络质量".into(), now - 4000)
+            .unwrap();
+        let t = p.next(now).unwrap();
+        p.finish(&t, ScoutOutcome::Silent, now);
+        assert!(p.next(now).is_none());
+        let ctx = p.context(now, false);
+        assert!(ctx.contains("上次起草已静默（未发出）"), "got: {ctx}");
+        let hist = p.state.lock().unwrap().history.clone();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].outcome, "Added");
+        assert_eq!(hist[1].outcome, "Silent");
+    }
+
     #[test]
     fn capacity_and_priority_are_independent() {
         let p = Pool::load(db::DocStore::new(db::temp("pool-cap"), "pool"));

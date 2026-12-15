@@ -62,7 +62,7 @@ pub struct LineMeta {
 
 /// A line without the guess mark: the key it is known by.
 pub fn plain(line: &str) -> &str {
-    line.trim_start_matches(TENTATIVE)
+    line.trim_start_matches(TENTATIVE).trim_end_matches(TENTATIVE)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]

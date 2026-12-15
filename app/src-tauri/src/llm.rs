@@ -504,6 +504,8 @@ pub fn delegate_tool() -> Value {
 pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
     if base_url.contains("bigmodel.cn") {
         body["thinking"] = json!({"type": if effort == "none" { "disabled" } else { "enabled" }});
+    } else if base_url.to_ascii_lowercase().contains("deepseek.com") && effort == "none" {
+        body["thinking"] = json!({"type": "disabled"});
     } else if effort != "none" {
         body["reasoning_effort"] = json!(effort);
     } else {
@@ -1090,8 +1092,9 @@ impl Llm {
             "messages": messages,
             "response_format": {"type": "json_object"},
         });
-        // Background extraction: little thinking (none on providers that switch it).
-        set_effort(&mut body, base_url, if base_url.contains("bigmodel.cn") { "none" } else { "low" });
+        // Background extraction: disable thinking on providers that support switching it off.
+        let no_think = base_url.contains("bigmodel.cn") || base_url.to_ascii_lowercase().contains("deepseek.com");
+        set_effort(&mut body, base_url, if no_think { "none" } else { "low" });
         body
     }
 
@@ -1840,6 +1843,7 @@ mod json_mode_tests {
     #[test]
     fn json_mode_requests_always_mention_json() {
         let body = Llm::json_body_for_test(vec![json!({"role": "user", "content": "Return {index: n}"})]);
+        assert_eq!(body["thinking"]["type"], json!("disabled"));
         assert!(body["messages"].to_string().to_lowercase().contains("json"));
         let body = Llm::json_body_for_test(vec![json!({"role": "user", "content": "Return a JSON object"})]);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);

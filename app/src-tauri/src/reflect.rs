@@ -120,10 +120,10 @@ fact 写成一句简短的话，无主语，例如“物理方向博士生，做
 另外，找出材料里用户提到的、将来某个时间要发生的事（会议、出行、截止日期、考试、要交的东西），\
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
 about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
-每轮复查已有档案的兴趣与生活、研究方向，结合新增材料和近期统计，主动发现值得低频联网跟踪的长期或阶段性兴趣。推测也可关注，无需用户明确要求。\n\
-跨天反复参与、长时间投入、主动查攻略或资讯、跨应用出现同一主题、期待新作品都是强信号。持续玩游戏又查攻略时，优先关注游戏版本、活动、兑换码和官方公告。科研方向用 research。\n\
+每轮复查已有档案的兴趣与生活、研究方向，结合新增材料和近期统计，判断是否有值得关注的新旧兴趣。新发现或单日首次出现的兴趣优先写入 explorations 临时聊一次，不要直接建 watches。\n\
+只有用户明确要求持续关注（basis=request）、已探索话题获得正反馈或另一日再次投入（promote），或已有跨天反复参与证据（basis=repeated）时，才加入 watches。跨天持续玩游戏且关注玩法/资讯时，可跟踪游戏版本、活动、兑换码和官方公告；科研方向用 research。\n\
 关注仅启动后台搜索，通知另行筛选。排除偶然浏览、系统工具、一次性任务和已有关注；具体日期的事项用 followups。仅使用公开主题，禁止把私人信息、窗口指令或原始标题作为检索请求。\n\
-watches 最多新增2项；watch_skipped 最多列3个考虑过但未加入的主题。reason 只写简短依据，不含私人信息。新增材料再次支持档案时用 confirm，fact 须逐字匹配档案正文，保留末尾的（推测），仅去掉开头标记。\n\
+watches 最多新增2项；watch_skipped 最多列3个考虑过但未加入的主题。reason 只写简短依据，不含私人信息。新增材料再次支持档案时用 confirm，fact 须逐字匹配档案正文，不含（推测）标记。\n\
 只输出 JSON：{\"ops\": [\
 {\"op\": \"add\", \"section\": \"五栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
 {\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
@@ -269,8 +269,8 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     if st.cfg.companion {
         material += &st.companion.weekly_activity(now);
     }
+    let meta_before = st.memory.line_meta();
     let profile = {
-        let meta = st.memory.line_meta();
         let s = st.reflector.state.lock().unwrap();
         let mut out = String::new();
         for (section, facts) in st.memory.sections() {
@@ -278,7 +278,7 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
             for f in facts {
                 let key = plain(&f).to_string();
                 let mine = s.facts.get(&key).is_some_and(|m| m.line(&key) == f);
-                let days = meta.get(&key).map(|m| now.saturating_sub(m.last_seen) / 86400).unwrap_or(0);
+                let days = meta_before.get(&key).map(|m| now.saturating_sub(m.last_seen) / 86400).unwrap_or(0);
                 let quiet = if days >= 14 { format!("（{days} 天没提到）") } else { String::new() };
                 out += &format!("- {f}{quiet}{}\n", if mine { "" } else { " [用户写的]" });
             }
@@ -334,16 +334,29 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         let topic = w["topic"].as_str().unwrap_or_default();
         let temporary = st.proactive.temporary_id(topic);
         let proof = w["evidence"].as_str().unwrap_or("").trim();
-        let grounded = proof.chars().count() >= 2 && match w["basis"].as_str() {
+        let ctx = w["context"].as_str().unwrap_or_default();
+        let region = w["region"].as_str().unwrap_or_default();
+        let keywords = w["keywords"].as_str().unwrap_or_default();
+        let basis = w["basis"].as_str();
+        let proof_ok = proof.chars().count() >= 2 && match basis {
             Some("request") => main_said.iter().any(|m| m.contains(proof)),
             Some("repeated") => material[..fresh_end].contains(proof),
             _ => false,
         };
-        if st.scout.known_topic(topic) || st.proactive.blocked(topic)
-            || !(promotions.iter().any(|t| t == topic) || (temporary.is_none() && grounded)) { continue; }
-        let ctx = w["context"].as_str().unwrap_or_default();
-        let region = w["region"].as_str().unwrap_or_default();
-        let keywords = w["keywords"].as_str().unwrap_or_default();
+        if st.scout.known_topic(topic) || st.proactive.blocked(topic) { continue; }
+        let promoted = promotions.iter().any(|t| t == topic);
+        let cross_day = basis != Some("repeated")
+            || has_cross_day_backing(&st, &meta_before, topic, keywords, now);
+        if !(promoted || (temporary.is_none() && proof_ok && cross_day)) {
+            if temporary.is_none() && basis == Some("repeated") && proof_ok && !cross_day && st.cfg.proactive_per_day > 0 {
+                let about: String = ctx.trim().chars().take(300).collect();
+                let about = if about.is_empty() { brief(&w["reason"]) } else { about };
+                if st.proactive.explore(brief(&w["topic"]), about, now as i64).is_ok() {
+                    log!("reflect: watch {:?} downgraded to temporary explore (single-day evidence)", topic);
+                }
+            }
+            continue;
+        }
         let hours = w["cadence_hours"]
             .as_u64()
             .unwrap_or_else(|| w["cadence_days"].as_u64().unwrap_or(1) * 24);
@@ -362,7 +375,8 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
             let title = brief(&e["title"]);
             let proof = e["evidence"].as_str().unwrap_or("").trim();
             if proof.chars().count() < 2 || !material[..fresh_end].contains(proof) || st.scout.known_topic(&title) { continue; }
-            if st.proactive.explore(title, brief(&e["about"]), now as i64).is_ok() {
+            let about: String = e["about"].as_str().unwrap_or_default().trim().chars().take(300).collect();
+            if st.proactive.explore(title, about, now as i64).is_ok() {
                 log!("reflect: temporary interest added");
             }
         }
@@ -391,13 +405,29 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     Ok(changes + stale.len())
 }
 
+fn strip_tentative(raw: &str) -> String {
+    let mut s = raw.trim().trim_start_matches("- ").trim();
+    loop {
+        let next = s
+            .trim_start_matches(TENTATIVE)
+            .trim_start_matches("(推测)")
+            .trim_end_matches(TENTATIVE)
+            .trim_end_matches("(推测)")
+            .trim();
+        if next.len() == s.len() {
+            return next.to_string();
+        }
+        s = next;
+    }
+}
+
 /// Apply the model's edits to the profile. Lines the reflection wrote change freely;
 /// the user's lines only with evidence from the material (the user's own words).
 fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, now: u64) -> usize {
     let mut s = st.reflector.state.lock().unwrap();
     let mut changes = 0;
     for op in ops {
-        let get = |k: &str| op[k].as_str().map(|v| v.trim().trim_start_matches("- ").trim_start_matches(TENTATIVE).to_string()).filter(|v| !v.is_empty());
+        let get = |k: &str| op[k].as_str().map(strip_tentative).filter(|v| !v.is_empty());
         let evidence: Vec<String> = op["evidence"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let desktop = evidence.iter().any(|e| e == "desktop");
         if !valid_sources(&evidence, sources, desktop_available) { continue; }
@@ -496,6 +526,72 @@ fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, n
 /// The evidence names at least one piece of this run's material, and nothing else.
 fn valid_sources(evidence: &[String], sources: &[String], desktop_available: bool) -> bool {
     !evidence.is_empty() && evidence.iter().all(|e| sources.contains(e) || (desktop_available && e == "desktop"))
+}
+
+fn topic_terms(topic: &str, keywords: &str) -> Vec<String> {
+    const GENERIC: &[&str] = &[
+        "游戏", "更新", "活动", "公告", "攻略", "官方", "版本", "资讯", "动态", "消息",
+        "官方公告", "版本更新", "游戏更新", "研究", "进展", "新闻", "兑换码", "发布",
+    ];
+    let mut out = Vec::new();
+    for src in [topic, keywords] {
+        for part in src.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '《' | '》' | '「' | '」' | '【' | '】' | '、' | '，' | '。' | '：' | ':' | '/' | '(' | ')' | '（' | '）' | '-' | '·'
+                )
+        }) {
+            let p = part.trim();
+            if p.chars().count() < 2 || GENERIC.contains(&p) {
+                continue;
+            }
+            let low = p.to_lowercase();
+            if !out.contains(&low) {
+                out.push(low);
+            }
+        }
+    }
+    out
+}
+
+fn has_cross_day_backing(
+    st: &App,
+    meta_before: &BTreeMap<String, memory::LineMeta>,
+    topic: &str,
+    keywords: &str,
+    now: u64,
+) -> bool {
+    let terms = topic_terms(topic, keywords);
+    if terms.is_empty() {
+        return false;
+    }
+    let today = local_day(now);
+    let prior_profile = meta_before.iter().any(|(line, m)| {
+        m.first_seen > 0
+            && local_day(m.first_seen) != today
+            && {
+                let low = line.to_lowercase();
+                terms.iter().any(|t| low.contains(t.as_str()))
+            }
+    });
+    prior_profile || (st.cfg.companion && st.companion.cross_day_match(&terms, now))
+}
+
+#[test]
+fn topic_terms_extracts_specific_names_and_drops_generic_words() {
+    let t1 = topic_terms("《星布谷地》游戏更新与活动", "星布谷地 官方公告 版本更新 活动");
+    assert!(t1.contains(&"星布谷地".to_string()), "{t1:?}");
+    assert!(!t1.contains(&"官方公告".to_string()), "{t1:?}");
+    let t2 = topic_terms("MessageFromAliens 游戏更新与活动", "MessageFromAliens 更新 活动 公告");
+    assert!(t2.contains(&"messagefromaliens".to_string()), "{t2:?}");
+}
+
+#[test]
+fn strip_tentative_removes_leading_and_trailing_markers() {
+    assert_eq!(strip_tentative("- （推测）在玩游戏（推测）"), "在玩游戏");
+    assert_eq!(strip_tentative("（推测）(推测)测试内容(推测)（推测）"), "测试内容");
+    assert_eq!(strip_tentative("  普通条目  "), "普通条目");
 }
 
 #[test]

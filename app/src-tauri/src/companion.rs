@@ -617,6 +617,12 @@ impl Companion {
         weekly_activity(&self.state.lock().unwrap().journal, now)
     }
 
+    /// Whether any term appears in desktop journal entries on at least two distinct
+    /// local calendar days within the retention window.
+    pub fn cross_day_match(&self, terms: &[String], now: u64) -> bool {
+        cross_day_match(&self.state.lock().unwrap().journal, terms, now)
+    }
+
     /// Formatted desktop trajectory since `since_secs` for `reflect.rs`, plus the newest
     /// entry's `end_secs` cursor. Includes the currently open span if it is already ≥ 1 min.
     pub fn journal_material(&self, since_secs: u64) -> (String, u64) {
@@ -720,6 +726,40 @@ fn weekly_activity(journal: &[JournalEntry], now: u64) -> String {
         }
     }
     out
+}
+
+fn cross_day_match(journal: &[JournalEntry], terms: &[String], now: u64) -> bool {
+    use std::collections::BTreeSet;
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    if terms.is_empty() {
+        return false;
+    }
+    let cutoff = now.saturating_sub(JOURNAL_KEEP_DAYS * 86400);
+    let mut days = BTreeSet::new();
+    for e in journal {
+        if e.end_secs <= cutoff || e.end_secs > now {
+            continue;
+        }
+        let hay = format!(
+            "{} {} {}",
+            e.app.to_lowercase(),
+            e.label.to_lowercase(),
+            e.summary.as_deref().unwrap_or_default().to_lowercase()
+        );
+        if terms.iter().any(|t| hay.contains(t.as_str())) {
+            if let Some(start) = Local.timestamp_opt(e.start_secs as i64, 0).single() {
+                days.insert(start.date_naive());
+                if days.len() >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn format_journal_material(journal: &[JournalEntry], since_secs: u64) -> (String, u64) {
@@ -1403,6 +1443,9 @@ mod tests {
         assert!(summary.contains("星布谷地攻略\"：1天，10分钟"), "{summary}");
         assert!(!summary.contains("expired"));
         assert_eq!(format_journal_material(&rows, now), (String::new(), now));
+        assert!(cross_day_match(&rows, &["星布谷地".into()], now));
+        assert!(!cross_day_match(&rows, &["星布谷地攻略".into()], now));
+        assert!(!cross_day_match(&rows, &["expired".into()], now));
     }
 
     #[test]

@@ -1112,7 +1112,7 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         });
         c.approvals = v;
     }
-    if let Some(v) = n("proactive_per_day").map(|v| v.min(20) as u32).filter(|v| *v != c.proactive_per_day) {
+    if let Some(v) = n("proactive_per_day").map(|v| v.min(3) as u32).filter(|v| *v != c.proactive_per_day) {
         c.proactive_per_day = v;
         changed.push(format!("每天主动提起最多 {v} 件"));
     }
