@@ -923,6 +923,7 @@ pub fn view(app: &AppHandle, limit: usize) -> MainView {
 
 pub fn main_changed(app: &AppHandle) {
     let _ = app.emit("main:changed", ());
+    crate::mobile::notify_fairy_changed(app);
     presence::refresh(app);
 }
 

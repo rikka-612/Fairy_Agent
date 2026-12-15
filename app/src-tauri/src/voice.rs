@@ -573,6 +573,77 @@ pub fn voice_cancel(app: AppHandle) {
     let _ = take_recording(&app);
 }
 
+/// Decode a 16-bit PCM WAV buffer (mono or stereo) into f32 samples and its sample rate.
+fn decode_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("无效的 WAV 音频格式".into());
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 16000u32;
+    let mut channels = 1u16;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let start = pos + 8;
+        let end = start.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && end - start >= 16 {
+            let fmt = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            if fmt != 1 {
+                return Err(format!("仅支持 PCM WAV (got format {fmt})"));
+            }
+            channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]).max(1);
+            sample_rate = u32::from_le_bytes([bytes[start + 4], bytes[start + 5], bytes[start + 6], bytes[start + 7]]).max(8000);
+            bits_per_sample = u16::from_le_bytes([bytes[start + 14], bytes[start + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&bytes[start..end]);
+            break;
+        }
+        pos = start.saturating_add(size + (size & 1));
+    }
+    let data = data_slice.ok_or("WAV 缺少音频数据")?;
+    if bits_per_sample != 16 {
+        return Err(format!("仅支持 16-bit PCM WAV (got {bits_per_sample}-bit)"));
+    }
+    let frame_bytes = (channels as usize) * 2;
+    let max_frames = (sample_rate as usize) * MAX_SECONDS;
+    let mut samples = Vec::with_capacity((data.len() / frame_bytes).min(max_frames));
+    for frame in data.chunks_exact(frame_bytes).take(max_frames) {
+        let mut acc = 0.0f32;
+        for ch in 0..(channels as usize) {
+            let s = i16::from_le_bytes([frame[ch * 2], frame[ch * 2 + 1]]) as f32 / 32768.0;
+            acc += s;
+        }
+        samples.push(acc / channels as f32);
+    }
+    if samples.is_empty() {
+        return Err("录音为空".into());
+    }
+    Ok((samples, sample_rate))
+}
+
+/// Transcribe a 16-bit PCM WAV buffer sent from the mobile client using local Whisper.
+pub async fn transcribe_wav(app: AppHandle, wav_bytes: Vec<u8>) -> Result<String, String> {
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (samples, rate) = decode_wav_pcm16(&wav_bytes)?;
+        let pcm = resample(&samples, rate);
+        let started = std::time::Instant::now();
+        let loaded = h.state::<crate::App>().voice.load()?;
+        let text = transcribe(&mut loaded.lock().unwrap(), &pcm)?;
+        crate::log!(
+            "voice(mobile): {:.1}s of audio -> {} chars in {:?}",
+            pcm.len() as f32 / 16000.0,
+            text.chars().count(),
+            started.elapsed()
+        );
+        Ok(text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

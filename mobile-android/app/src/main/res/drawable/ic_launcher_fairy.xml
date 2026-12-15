@@ -1,0 +1,37 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="160"
+    android:viewportHeight="160">
+    <!-- Transparent background: only the circular Fairy Big Blue Eye -->
+    <!-- Outer blue disc -->
+    <path
+        android:fillColor="#3045DC"
+        android:strokeColor="#F2FBFF"
+        android:strokeWidth="1.6"
+        android:pathData="M80,14 A66,66 0 1,0 80,146 A66,66 0 1,0 80,14 Z" />
+    <!-- Deep blue lids -->
+    <path
+        android:fillColor="#2B3388"
+        android:pathData="M80,30 A50,50 0 1,0 80,130 A50,50 0 1,0 80,30 Z" />
+    <!-- Sclera -->
+    <path
+        android:fillColor="#EEF0F5"
+        android:pathData="M80,34 A46,46 0 1,0 80,126 A46,46 0 1,0 80,34 Z" />
+    <!-- Outer iris -->
+    <path
+        android:fillColor="#9DAEE0"
+        android:pathData="M80,48 A32,32 0 1,0 80,112 A32,32 0 1,0 80,48 Z" />
+    <!-- Inner iris ring -->
+    <path
+        android:fillColor="#317BCF"
+        android:pathData="M80,57 A23,23 0 1,0 80,103 A23,23 0 1,0 80,57 Z" />
+    <!-- Pupil -->
+    <path
+        android:fillColor="#3B3D8A"
+        android:pathData="M80,64.5 A15.5,15.5 0 1,0 80,95.5 A15.5,15.5 0 1,0 80,64.5 Z" />
+    <!-- Specular highlight -->
+    <path
+        android:fillColor="#F5F8FD"
+        android:pathData="M97,89 A10.5,10.5 0 1,0 97,110 A10.5,10.5 0 1,0 97,89 Z" />
+</vector>

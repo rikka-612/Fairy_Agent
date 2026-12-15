@@ -28,6 +28,7 @@ mod mail;
 mod mcp;
 mod wechat;
 mod qq;
+mod mobile;
 mod kit;
 mod manual;
 mod remote;
@@ -1071,7 +1072,7 @@ fn is_inline_text_ext(path: &std::path::Path) -> bool {
     )
 }
 
-fn format_chat_files(files: &[ChatFileAttachment]) -> String {
+pub(crate) fn format_chat_files(files: &[ChatFileAttachment]) -> String {
     let mut parts = Vec::new();
     for f in files.iter().take(5) {
         let p = std::path::Path::new(f.path.trim());
@@ -1461,6 +1462,53 @@ fn new_conversation(app: AppHandle, state: State<App>) -> PanelState {
     state.panel_state()
 }
 
+pub(crate) fn mobile_new_short(app: &AppHandle) -> String {
+    let state = app.state::<App>();
+    let mut g = state.inner.lock().unwrap();
+    if let Some(cur) = g.current.take() {
+        if !cur.turns.is_empty() || cur.agent.is_some() {
+            card_later(app, &state, &cur);
+            g.archive_short(cur);
+        }
+    }
+    let conv = Conversation::new("mobile");
+    let id = conv.id.clone();
+    g.current = Some(conv);
+    g.continued = false;
+    session::save_history(&state.db, g.current.as_ref(), &g.history);
+    id
+}
+
+pub(crate) fn mobile_delete_short(app: &AppHandle, id: &str) {
+    let state = app.state::<App>();
+    let attachment_input = {
+        let mut g = state.inner.lock().unwrap();
+        let input = g.history.iter().chain(g.current.iter()).find(|c| c.id == id)
+            .and_then(|c| c.agent.as_ref())
+            .and_then(|a| a.mail_source.as_ref().map(|source| (a.workspace.clone(), source.attachment_filename.clone())));
+        if g.current.as_ref().is_some_and(|c| c.id == id) {
+            g.current = None;
+        }
+        g.history.retain(|c| c.id != id);
+        session::save_history(&state.db, g.current.as_ref(), &g.history);
+        input
+    };
+    for task in state.tasks.in_conv(id) {
+        if task.state.active() {
+            stop_task_now(app, &task.id);
+        }
+    }
+    if let (Some((workspace, filename)), Ok(root)) = (attachment_input, mail::attachment_workspaces(app)) {
+        if workspace.parent() == Some(root.as_path()) && root.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
+            mail::remove_task_attachment(&workspace, filename.as_deref());
+        }
+    }
+    state.tasks.delete_conv(id);
+    state.timeline.remove_conv(id);
+    state.memory.forget(id);
+    presence::refresh(app);
+}
+
 /// Stop a streaming quick answer (agent tasks are stopped with `stop_task`).
 #[tauri::command]
 fn stop(state: State<App>) {
@@ -1548,6 +1596,7 @@ fn dismiss_notice(app: AppHandle, state: State<App>, task_id: String) {
 /// Broadcast a task's new state (panel and eye) and let the eye react.
 fn task_changed(app: &AppHandle, task: &Task) {
     let _ = app.emit("task:update", task);
+    mobile::notify_task_changed(app, task);
     presence::refresh(app);
 }
 
@@ -2070,7 +2119,7 @@ fn continue_queued_task(app: &AppHandle, task: &Task, session: &AgentSession) {
 #[tauri::command]
 async fn ask(
     app: AppHandle,
-    state: State<'_, App>,
+    _state: State<'_, App>,
     question: String,
     deep: bool,
     include_context: bool,
@@ -2081,6 +2130,23 @@ async fn ask(
     started_ms: Option<u64>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
+    ask_short(app, None, question, deep, include_context, attach_screen, voice, images, files, started_ms, on_event).await
+}
+
+pub(crate) async fn ask_short(
+    app: AppHandle,
+    target_conv_id: Option<String>,
+    question: String,
+    deep: bool,
+    include_context: bool,
+    attach_screen: bool,
+    voice: Option<bool>,
+    images: Option<Vec<String>>,
+    files: Option<Vec<ChatFileAttachment>>,
+    started_ms: Option<u64>,
+    on_event: Channel<StreamEvent>,
+) -> Result<(), String> {
+    let state = app.state::<App>();
     let cfg = state.turn_cfg.lock().unwrap().clone();
     let started_ms = started_ms.unwrap_or_else(tasks::now_ms);
     let pasted_images: Vec<String> = images
@@ -2115,6 +2181,28 @@ async fn ask(
         }
         let snap = g.snapshot.clone();
         let screen = g.screen.clone();
+        if let Some(target_id) = target_conv_id.as_deref() {
+            let is_cur = g.current.as_ref().is_some_and(|c| c.id == target_id);
+            if !is_cur {
+                if let Some(pos) = g.history.iter().position(|c| c.id == target_id) {
+                    let chosen = g.history.remove(pos);
+                    if let Some(prev) = g.current.replace(chosen) {
+                        if !prev.turns.is_empty() || prev.agent.is_some() {
+                            g.archive_short(prev);
+                        }
+                    }
+                } else {
+                    if let Some(prev) = g.current.take() {
+                        if !prev.turns.is_empty() || prev.agent.is_some() {
+                            g.archive_short(prev);
+                        }
+                    }
+                    let mut created = Conversation::new("mobile");
+                    created.id = target_id.to_string();
+                    g.current = Some(created);
+                }
+            }
+        }
         let conv = g.current.get_or_insert_with(|| Conversation::new(snap.app_key()));
         if conv.turns.is_empty() && conv.recent.is_none() {
             let mut recent = state.timeline.recent_block(&conv.id, 5);
@@ -2267,6 +2355,7 @@ async fn ask(
                     drop(g);
                     tauri::async_runtime::spawn(compact_conversation_later(app.clone(), conv_id.clone(), false));
                     let _ = app.emit("conv:changed", &conv_id);
+                    mobile::notify_short_changed(&app, &conv_id);
                 }
                 return Ok(());
             }
@@ -2582,6 +2671,7 @@ pub fn run() {
             wechat::start(app.handle());
             qq::start(app.handle());
             kit::start(app.handle());
+            mobile::start(app.handle());
             // Conversations left open at the last quit were never archived: card them now.
             {
                 let st = app.state::<App>();

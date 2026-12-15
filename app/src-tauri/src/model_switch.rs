@@ -152,6 +152,17 @@ pub async fn model_state(state: State<'_, App>, short: Option<bool>, fetch: Opti
     Ok(current_state(&state, &cfg, slot))
 }
 
+pub(crate) async fn model_state_for_app(app: &AppHandle, short: Option<bool>, fetch: Option<bool>) -> Result<ModelState, String> {
+    let state = app.state::<App>();
+    let slot = slot(short);
+    if fetch.unwrap_or(true) {
+        let cfg = state.turn_cfg.lock().unwrap().clone();
+        discover(&state, &cfg, &catalog_key(&state, &cfg, slot)).await;
+    }
+    let cfg = state.turn_cfg.lock().unwrap();
+    Ok(current_state(&state, &cfg, slot))
+}
+
 #[tauri::command]
 pub fn set_model(app: AppHandle, model: String, effort: Option<String>, short: Option<bool>) -> Result<ModelState, String> {
     let model = model.trim();

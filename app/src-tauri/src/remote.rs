@@ -6,4 +6,5 @@ use tauri::AppHandle;
 pub fn push_reply(app: &AppHandle, text: &str) {
     crate::wechat::push_reply(app, text);
     crate::qq::push_reply(app, text);
+    crate::mobile::push_reply(app, text);
 }
