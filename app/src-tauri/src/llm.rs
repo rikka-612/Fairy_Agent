@@ -1830,11 +1830,25 @@ mod json_mode_tests {
         let stripped = strip_internal_fields(vec![assistant_turn.clone()]);
         assert!(stripped[0].get("_response_items").is_none());
 
-        let for_ds = prepare_chat_messages(vec![assistant_turn.clone()], "https://api.deepseek.com", "deepseek-flash");
+        // Existing reasoning_content is preserved for DeepSeek.
+        let preserved = prepare_chat_messages(vec![assistant_turn], "https://api.deepseek.com", "deepseek-flash");
+        assert!(preserved[0].get("_response_items").is_none());
+        assert_eq!(preserved[0]["reasoning_content"], json!("thinking"));
+
+        // ChatGPT-originated tool-call turn (empty reasoning, only _response_items) gets
+        // reasoning_content="" when falling back to DeepSeek, but not for other providers.
+        let chatgpt_turn = tool_call_message_with_items(
+            &[ToolCall { id: "call_1".into(), name: "search".into(), args: "{\"q\":\"hi\"}".into(), extra_content: None }],
+            "",
+            "",
+            &[encrypted, fc],
+        );
+        assert!(chatgpt_turn.get("reasoning_content").is_none());
+        let for_ds = prepare_chat_messages(vec![chatgpt_turn.clone()], "https://api.deepseek.com", "deepseek-flash");
         assert!(for_ds[0].get("_response_items").is_none());
         assert_eq!(for_ds[0]["reasoning_content"], json!(""));
 
-        let for_other = prepare_chat_messages(vec![assistant_turn], "https://api.openai.com/v1", "gpt-5");
+        let for_other = prepare_chat_messages(vec![chatgpt_turn], "https://api.openai.com/v1", "gpt-5");
         assert!(for_other[0].get("reasoning_content").is_none());
     }
 
