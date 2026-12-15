@@ -1,23 +1,19 @@
-//! macOS Computer Use backend: Accessibility (`AXUIElement`), window-only screenshots,
-//! CoreGraphics input (`CGEvent` with logical screen coordinates), clipboard, and URL/app launch.
-
-use super::actions::{background_unsupported, verify_value, ActionResult, BackgroundAction, BackgroundInput, Effect, Reason};
-use super::{screen_rect_to_norm, Observation, RunningApp, ForegroundInput, WindowGeometry, WindowRect, WindowTarget, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH, MAX_VISITS, OBSERVE_BUDGET};
-use core_foundation::array::{CFArray, CFArrayRef};
+//! macOS host services: permission and window identity checks, application
+//! lifecycle, foreground hover, menus and native file dialogs.
+use super::{RunningApp, ForegroundInput, WindowGeometry, WindowRect, WindowTarget};
+use core_foundation::array::{CFArray};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
-use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+
 use crate::context::macos::{windows_for_pid, WindowInfo};
 use std::ffi::c_void;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 type AXUIElementRef = *const c_void;
-type AXValueRef = *const c_void;
 type AXError = i32;
 const AX_SUCCESS: AXError = 0;
 const K_AX_VALUE_CGPOINT: i32 = 1;
@@ -37,26 +33,11 @@ struct CGSize {
     height: f64,
 }
 
-type CGEventRef = *const c_void;
+type CGEventRef = *mut c_void;
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
-const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
-const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
-const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
-const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
-const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
-const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
-const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
-const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
-const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
-const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
-const K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER: u32 = 91;
-const K_CG_MOUSE_EVENT_WINDOW_CAN_HANDLE: u32 = 92;
-const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_FLAG_SHIFT: u64 = 1 << 17;
-const K_CG_FLAG_CTRL: u64 = 1 << 18;
-const K_CG_FLAG_ALT: u64 = 1 << 19;
 const K_CG_FLAG_CMD: u64 = 1 << 20;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -70,11 +51,10 @@ unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
-    fn AXUIElementCopyActionNames(el: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
     fn AXUIElementPerformAction(el: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, seconds: f32) -> AXError;
-    fn AXValueGetValue(value: AXValueRef, the_type: i32, value_ptr: *mut c_void) -> bool;
-    fn AXValueCreate(the_type: i32, value_ptr: *const c_void) -> AXValueRef;
+    fn AXValueCreate(the_type: i32, value_ptr: *const c_void) -> *const c_void;
+    fn AXValueGetValue(value: *const c_void, the_type: i32, value_ptr: *mut c_void) -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -82,15 +62,8 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: *const c_void, virtual_key: u16, key_down: bool) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, string_length: usize, unicode_string: *const u16);
     fn CGEventCreateMouseEvent(source: *const c_void, mouse_type: u32, pos: CGPoint, button: u32) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(source: *const c_void, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32) -> CGEventRef;
-    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
-    fn CGEventCreate(source: *const c_void) -> CGEventRef;
-    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
-    fn CGEventSetLocation(event: CGEventRef, point: CGPoint);
     fn CGEventPost(tap: u32, event: CGEventRef);
-    fn CGEventPostToPid(pid: i32, event: CGEventRef);
-    fn CGPreflightPostEventAccess() -> bool;
     fn CGGetDisplaysWithPoint(point: CGPoint, max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
     fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
@@ -109,37 +82,13 @@ struct CGRect {
 #[derive(Debug)]
 struct AxEl(AXUIElementRef);
 
-/// An immutable, retained AX proxy. Sharing the reference does not share the
-/// underlying application's mutable state. The CF reference count and CFEqual
-/// are thread-safe, and the proxy is only used here for snapshot identity checks.
-#[derive(Debug)]
-struct RetainedIdentity(AXUIElementRef);
-
-unsafe impl Send for RetainedIdentity {}
-unsafe impl Sync for RetainedIdentity {}
-
-impl Drop for RetainedIdentity {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ElementIdentity(Option<Arc<RetainedIdentity>>);
-
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ElementIdentity(pub String);
 impl ElementIdentity {
-    pub(crate) fn default_empty() -> Self {
-        Self(None)
-    }
-
-    fn from_element(element: &AxEl) -> Self {
-        unsafe { CFRetain(element.0) };
-        Self(Some(Arc::new(RetainedIdentity(element.0))))
-    }
-
-    fn matches(&self, element: &AxEl) -> bool {
-        self.0.as_ref().is_some_and(|r| unsafe { CFEqual(r.0, element.0) != 0 })
-    }
+    pub(crate) fn default_empty() -> Self { Self::default() }
+    pub(crate) fn from_token(token: String) -> Self { Self(token) }
+    pub(crate) fn token(&self) -> &str { &self.0 }
+    pub(crate) fn set_token(&mut self, token: String) { self.0 = token; }
 }
 
 impl Drop for AxEl {
@@ -155,23 +104,6 @@ impl AxEl {
         let el = Self(unsafe { AXUIElementCreateApplication(pid) });
         unsafe { AXUIElementSetMessagingTimeout(el.0, 0.35) };
         el
-    }
-
-    /// The label shown to the model: title, else description, else the separate label
-    /// the control points to (how native forms name a text field, e.g. "存储为："),
-    /// else placeholder, else help text.
-    fn label(&self) -> String {
-        let nonempty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
-        clip(
-            nonempty(self.string("AXTitle"))
-                .or_else(|| nonempty(self.string("AXDescription")))
-                .or_else(|| self.element("AXTitleUIElement")
-                    .and_then(|label| nonempty(label.string("AXValue")).or_else(|| nonempty(label.string("AXTitle")))))
-                .or_else(|| nonempty(self.string("AXPlaceholderValue")))
-                .or_else(|| nonempty(self.string("AXHelp")))
-                .unwrap_or_default(),
-            60,
-        )
     }
 
     fn attr(&self, name: &'static str) -> Option<CFType> {
@@ -191,12 +123,6 @@ impl AxEl {
     fn set_bool(&self, name: &'static str, value: bool) -> AXError {
         let key = CFString::from_static_string(name);
         let v = if value { CFBoolean::true_value() } else { CFBoolean::false_value() };
-        unsafe { AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v.as_CFTypeRef()) }
-    }
-
-    fn set_string(&self, name: &'static str, value: &str) -> AXError {
-        let key = CFString::from_static_string(name);
-        let v = CFString::new(value);
         unsafe { AXUIElementSetAttributeValue(self.0, key.as_concrete_TypeRef(), v.as_CFTypeRef()) }
     }
 
@@ -224,16 +150,6 @@ impl AxEl {
         out
     }
 
-    fn actions(&self) -> Vec<String> {
-        let mut arr_ref: CFArrayRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyActionNames(self.0, &mut arr_ref) };
-        if err != AX_SUCCESS || arr_ref.is_null() {
-            return Vec::new();
-        }
-        let arr: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(arr_ref) };
-        arr.iter().map(|s| s.to_string()).collect()
-    }
-
     fn rect_f64(&self) -> Option<(f64, f64, f64, f64)> {
         let pos_v = self.attr("AXPosition")?;
         let size_v = self.attr("AXSize")?;
@@ -244,39 +160,7 @@ impl AxEl {
         (ok1 && ok2 && sz.width > 0.0 && sz.height > 0.0).then_some((pt.x, pt.y, sz.width, sz.height))
     }
 
-    fn press(&self) -> Result<(), String> {
-        let act = CFString::from_static_string("AXPress");
-        let err = unsafe { AXUIElementPerformAction(self.0, act.as_concrete_TypeRef()) };
-        if err == AX_SUCCESS {
-            Ok(())
-        } else {
-            Err(format!("AXPress 失败 (AXError {err})"))
-        }
-    }
-}
 
-/// Apps whose full accessibility tree we switched on (Chrome / Electron only expose web
-/// content with these flags). They make some apps slower and disturb window animations,
-/// so they are switched back off when the task ends (`release`).
-static ENHANCED: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-
-fn enable_full_tree(pid: i32) {
-    let mut g = ENHANCED.lock().unwrap();
-    if g.get_or_insert_with(HashSet::new).insert(pid) {
-        let el = AxEl::app(pid);
-        el.set_bool("AXManualAccessibility", true);
-        el.set_bool("AXEnhancedUserInterface", true);
-    }
-}
-
-/// Undo `enable_full_tree` for every app this task touched.
-pub(crate) fn release() {
-    let pids: Vec<i32> = ENHANCED.lock().unwrap().take().map(|s| s.into_iter().collect()).unwrap_or_default();
-    for pid in pids {
-        let el = AxEl::app(pid);
-        el.set_bool("AXEnhancedUserInterface", false);
-        el.set_bool("AXManualAccessibility", false);
-    }
 }
 
 pub(crate) fn check_permission() -> Result<(), String> {
@@ -329,6 +213,9 @@ pub(crate) fn select_all_focused(target: WindowTarget) -> bool {
     if unsafe { AXUIElementGetPid(field.0, &mut pid) } != AX_SUCCESS || i64::from(pid) != target.pid {
         return false;
     }
+    if field.element("AXWindow").and_then(|w| window_id(&w,pid)).map(i64::from) != Some(target.id) {
+        return false;
+    }
     let Some(text) = field.string("AXValue") else { return false };
     #[repr(C)]
     struct Range { location: isize, length: isize }
@@ -340,7 +227,14 @@ pub(crate) fn select_all_focused(target: WindowTarget) -> bool {
     }
     let value = unsafe { CFType::wrap_under_create_rule(value as CFTypeRef) };
     let key = CFString::from_static_string("AXSelectedTextRange");
-    unsafe { AXUIElementSetAttributeValue(field.0, key.as_concrete_TypeRef(), value.as_CFTypeRef()) == AX_SUCCESS }
+    if unsafe { AXUIElementSetAttributeValue(field.0, key.as_concrete_TypeRef(), value.as_CFTypeRef()) } != AX_SUCCESS {
+        return false;
+    }
+    let Some(selected) = field.attr("AXSelectedTextRange") else { return false };
+    let mut actual = Range { location: -1, length: -1 };
+    let ok = unsafe { AXValueGetValue(selected.as_CFTypeRef(), 4, &mut actual as *mut Range as *mut c_void) };
+    ok && actual.location == 0 && actual.length == range.length
+        && system.element("AXFocusedUIElement").is_some_and(|now| unsafe { CFEqual(now.0, field.0) != 0 })
 }
 
 /// Request app activation once. A delayed second activation could take focus
@@ -685,256 +579,26 @@ pub(crate) fn open_url(url: &str, app_name: Option<&str>) -> Result<String, Stri
     }
 }
 
-fn is_interesting_role(role: &str) -> bool {
-    matches!(
-        role,
-        "AXButton"
-            | "AXTextField"
-            | "AXTextArea"
-            | "AXSearchField"
-            | "AXCheckBox"
-            | "AXRadioButton"
-            | "AXPopUpButton"
-            | "AXComboBox"
-            | "AXMenuButton"
-            | "AXMenuItem"
-            | "AXTab"
-            | "AXLink"
-            | "AXSlider"
-            | "AXIncrementor"
-            | "AXStaticText"
-            | "AXRow"
-            | "AXCell"
-    )
-}
-
-fn clip(s: String, max: usize) -> String {
-    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > max {
-        format!("{}…", flat.chars().take(max).collect::<String>())
-    } else {
-        flat
-    }
-}
-
-pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observation, String> {
-    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    // Searching looks through far more of the tree (a long web page), listing only matches.
-    let (max_visits, budget) = if query.is_some() { (MAX_VISITS * 4, OBSERVE_BUDGET * 2) } else { (MAX_VISITS, OBSERVE_BUDGET) };
+pub(super) fn app_target(app_name: &str) -> Result<WindowTarget, String> {
     let Some(app_info) = find_app(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
     let pid = app_info.pid;
-    let resolved_name = app_info.name;
-    enable_full_tree(pid);
+    // A newly launched background application may not expose AXWindows yet.
+    if let [only] = windows_for_pid(pid, true).as_slice() {
+        return Ok(WindowTarget { pid: i64::from(pid), id: i64::from(only.id) });
+    }
     let app_el = AxEl::app(pid);
     let identify = |window: AxEl| window_id(&window, pid).map(|id| (window, id));
-    let (window, id) = app_el.element("AXFocusedWindow").and_then(&identify)
+    let (_, id) = app_el.element("AXFocusedWindow").and_then(&identify)
         .or_else(|| app_el.element("AXMainWindow").and_then(&identify))
         .or_else(|| app_el.children("AXWindows").into_iter().find_map(identify))
         .ok_or("无法唯一匹配无障碍窗口与截图窗口，请重新 observe")?;
-    let target = WindowTarget { pid: i64::from(pid), id: i64::from(id) };
-    let window_title = window.string("AXTitle").unwrap_or_default();
-    let win_rect = window.rect_f64().ok_or_else(|| format!("读不到「{resolved_name}」的窗口位置，请稍后重试 observe。"))?;
-    let geometry = geometry(win_rect)?;
-    let elements = walk_ax(window, win_rect, query.as_deref(), MAX_ELEMENTS, max_visits, budget);
-
-    let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
-    if window_geometry(target)? != geometry {
-        return Err("观察期间窗口位置或缩放已变化，请重新 observe".into());
-    }
-
-    Ok(Observation {
-        target,
-        snapshot_id: 0,
-        app_name: resolved_name,
-        window_title,
-        geometry,
-        elements,
-        image_data_url,
-    })
+    Ok(WindowTarget { pid: i64::from(pid), id: i64::from(id) })
 }
 
-/// Interesting controls under `root`, breadth first, framed relative to `base` (the
-/// window, or the screen for the desktop).
-fn walk_ax(
-    root: AxEl, base: WindowRect, query: Option<&str>, limit: usize, max_visits: usize, budget: std::time::Duration,
-) -> Vec<UiElement> {
-    let started = std::time::Instant::now();
-    let mut visits = 0usize;
-    let mut elements = Vec::new();
-    let mut queue: VecDeque<(AxEl, Vec<usize>, usize)> = VecDeque::new();
-    queue.push_back((root, Vec::new(), 0));
-
-    while let Some((el, path, depth)) = queue.pop_front() {
-        if elements.len() >= limit || visits >= max_visits || started.elapsed() >= budget {
-            break;
-        }
-        visits += 1;
-        let role = el.string("AXRole").unwrap_or_default();
-        let title = el.label();
-        let value = el.string("AXValue").unwrap_or_default();
-        let actions = el.actions();
-        let clickable = actions.iter().any(|a| a == "AXPress" || a == "AXShowMenu");
-
-        if depth > 0
-            && (is_interesting_role(&role) || clickable)
-            && (!title.trim().is_empty() || !value.trim().is_empty() || clickable)
-            && query.is_none_or(|q| title.to_lowercase().contains(q) || value.to_lowercase().contains(q))
-        {
-            let id = elements.len() + 1;
-            let kept_actions: Vec<String> = actions
-                .into_iter()
-                .filter(|a| matches!(a.as_str(), "AXPress" | "AXShowMenu" | "AXConfirm"))
-                .collect();
-            let frame = el.rect_f64().and_then(|r| screen_rect_to_norm(base, r));
-            elements.push(UiElement {
-                id,
-                role,
-                label: title,
-                value: clip(value, 60),
-                actions: kept_actions,
-                frame,
-                path: path.clone(),
-                identity: ElementIdentity::from_element(&el),
-            });
-        }
-
-        if depth < MAX_TREE_DEPTH {
-            for (ci, child) in el.children("AXChildren").into_iter().take(40).enumerate() {
-                let mut next_path = path.clone();
-                next_path.push(ci);
-                queue.push_back((child, next_path, depth + 1));
-            }
-        }
-    }
-
-    elements
-}
-
-/// The whole main display: a screenshot, then the controls of the focused window, the
-/// menu bar of the app in front and the Dock, framed relative to the screen.
-pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String> {
-    let geometry = desktop_geometry()?;
-    let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let (max_visits, budget) = if query.is_some() { (MAX_VISITS * 4, OBSERVE_BUDGET * 2) } else { (MAX_VISITS, OBSERVE_BUDGET) };
-    let q = query.as_deref();
-    let own = std::process::id() as i32;
-    let pid = front_pid();
-    let mut elements = Vec::new();
-    let mut front = String::new();
-    if pid > 0 && pid != own {
-        front = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            .and_then(|app| app.localizedName()).map(|name| name.to_string()).unwrap_or_default();
-        let app = AxEl::app(pid);
-        if let Some(window) = app.element("AXFocusedWindow") {
-            if let Some(title) = window.string("AXTitle").filter(|t| !t.is_empty()) {
-                front = format!("{front}「{title}」");
-            }
-            elements.extend(walk_ax(window, geometry.rect, q, MAX_ELEMENTS - 35, max_visits, budget));
-        }
-        if let Some(menu) = app.element("AXMenuBar") {
-            let room = MAX_ELEMENTS.saturating_sub(elements.len()).min(20);
-            elements.extend(walk_ax(menu, geometry.rect, q, room, 200, std::time::Duration::from_millis(800)));
-        }
-    }
-    let dock = NSWorkspace::sharedWorkspace().runningApplications().iter()
-        .find(|app| app.bundleIdentifier().is_some_and(|id| id.to_string() == "com.apple.dock"))
-        .map(|app| app.processIdentifier());
-    if let Some(dock) = dock {
-        let room = MAX_ELEMENTS.saturating_sub(elements.len());
-        elements.extend(walk_ax(AxEl::app(dock), geometry.rect, q, room, 400, std::time::Duration::from_millis(1200)));
-    }
-    for (i, element) in elements.iter_mut().enumerate() {
-        element.id = i + 1;
-    }
-    let image_data_url = crate::context::screen::capture_window(0, None).map(|s| s.data_url());
-    Ok(Observation {
-        target: WindowTarget::DESKTOP,
-        snapshot_id: 0,
-        app_name: "桌面".into(),
-        window_title: if front.is_empty() { "整个主屏幕".into() } else { format!("整个主屏幕，前台：{front}") },
-        geometry,
-        elements,
-        image_data_url,
-    })
-}
-
-fn stale_element(message: impl Into<String>) -> ActionResult {
-    ActionResult::refused(Reason::StaleSnapshot, message)
-}
-
-fn resolve_checked(target: WindowTarget, snapshot: &UiElement) -> Result<AxEl, ActionResult> {
-    let mut current = resolve_window(target).map_err(stale_element)?;
-    for &index in &snapshot.path {
-        current = current.children("AXChildren").into_iter().nth(index)
-            .ok_or_else(|| stale_element("控件路径已变化，请重新 observe"))?;
-    }
-    if !snapshot.identity.matches(&current)
-        || current.string("AXRole").as_deref() != Some(snapshot.role.as_str())
-        || current.label() != snapshot.label
-    {
-        return Err(stale_element("该编号已指向不同控件，请重新 observe"));
-    }
-    Ok(current)
-}
-
-pub(crate) fn ax_press(target: WindowTarget, snapshot: &UiElement) -> Result<(), ActionResult> {
-    resolve_checked(target, snapshot)?.press().map_err(ActionResult::uncertain)
-}
-
-pub(crate) fn ax_set_value(target: WindowTarget, snapshot: &UiElement, value: &str) -> Result<Effect, ActionResult> {
-    let el = resolve_checked(target, snapshot)?;
-    let secure = el.string("AXSubrole").as_deref() == Some("AXSecureTextField");
-    let previous = if secure { None } else { el.string("AXValue") };
-    let err = el.set_string("AXValue", value);
-    if err != AX_SUCCESS {
-        return Err(ActionResult::uncertain(format!("写入 AXValue 失败 (AXError {err})")));
-    }
-    if secure {
-        return Ok(Effect::Unverifiable);
-    }
-    Ok(verify_value(previous, value.to_owned(), || el.string("AXValue")))
-}
-
-/// All the text of the front window (a web page, a document) without scrolling: the
-/// static text, headings and links of its accessibility tree, in reading order. Cut at
-/// `max` chars.
-pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, String> {
-    enable_full_tree(target.pid as i32);
-    let window = resolve_window(target)?;
-    let started = std::time::Instant::now();
-    let mut out = String::new();
-    let mut visits = 0usize;
-    // Depth-first keeps reading order (a paragraph's pieces stay together).
-    let mut stack = vec![(window, 0usize)];
-    while let Some((el, depth)) = stack.pop() {
-        visits += 1;
-        if visits > MAX_VISITS * 4 || started.elapsed() > OBSERVE_BUDGET * 2 || out.chars().count() >= max {
-            break;
-        }
-        let role = el.string("AXRole").unwrap_or_default();
-        let text = match role.as_str() {
-            "AXStaticText" => el.string("AXValue"),
-            "AXHeading" | "AXLink" | "AXButton" => el.string("AXTitle").or_else(|| el.string("AXDescription")),
-            "AXTextArea" | "AXTextField" => el.string("AXValue"),
-            _ => None,
-        };
-        if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            out.push_str(t.trim());
-            out.push('\n');
-            if role == "AXStaticText" || role == "AXTextArea" {
-                continue; // its children repeat it
-            }
-        }
-        if depth < 40 {
-            let kids = el.children("AXChildren");
-            for k in kids.into_iter().rev() {
-                stack.push((k, depth + 1));
-            }
-        }
-    }
-    Ok(out)
+pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    check_pointer(input, CGPoint { x, y })
 }
 
 /// Global mouse events hit whatever is actually at the screen point, including
@@ -995,45 +659,6 @@ fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerH
     Ok(PointerHit::Target)
 }
 
-pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
-    let pt = CGPoint { x, y };
-    check_pointer(input, pt)?;
-    let (down_ty, up_ty, btn) = match button {
-        "right" => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
-        "middle" => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
-        _ => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
-    };
-    unsafe {
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT);
-        if !mv.is_null() {
-            CGEventPost(K_CG_SESSION_EVENT_TAP, mv);
-            CFRelease(mv);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        for n in 1..=count.max(1) {
-            check_pointer(input, pt)?;
-            let down = CGEventCreateMouseEvent(std::ptr::null(), down_ty, pt, btn);
-            let up = CGEventCreateMouseEvent(std::ptr::null(), up_ty, pt, btn);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() { CFRelease(down); }
-                if !up.is_null() { CFRelease(up); }
-                return Err("创建鼠标事件失败".into());
-            }
-            CGEventSetIntegerValueField(down, K_CG_MOUSE_EVENT_CLICK_STATE, n as i64);
-            CGEventSetIntegerValueField(up, K_CG_MOUSE_EVENT_CLICK_STATE, n as i64);
-            CGEventPost(K_CG_SESSION_EVENT_TAP, down);
-            std::thread::sleep(std::time::Duration::from_millis(18));
-            CGEventPost(K_CG_SESSION_EVENT_TAP, up);
-            CFRelease(down);
-            CFRelease(up);
-            if n < count {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
     let point = CGPoint { x, y };
     check_pointer(input, point)?;
@@ -1059,112 +684,6 @@ pub(crate) fn open_file(path: &str) -> Result<String, String> {
     }
 }
 
-pub(crate) fn drag(input: ForegroundInput<'_>, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
-    let start = CGPoint { x: fx, y: fy };
-    let end = CGPoint { x: tx, y: ty };
-    check_pointer(input, start)?;
-    check_pointer(input, end)?;
-    unsafe {
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, start, K_CG_MOUSE_BUTTON_LEFT);
-        if !mv.is_null() {
-            CGEventPost(K_CG_SESSION_EVENT_TAP, mv);
-            CFRelease(mv);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        check_pointer(input, start)?;
-        let up = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_UP, end, K_CG_MOUSE_BUTTON_LEFT);
-        if up.is_null() {
-            return Err("创建拖拽结束事件失败".into());
-        }
-        let down = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_DOWN, start, K_CG_MOUSE_BUTTON_LEFT);
-        if down.is_null() {
-            CFRelease(up);
-            return Err("创建拖拽事件失败".into());
-        }
-        CGEventPost(K_CG_SESSION_EVENT_TAP, down);
-        CFRelease(down);
-
-        let steps = 12;
-        let mut result = Ok(());
-        for i in 1..=steps {
-            if let Err(error) = input.check() {
-                result = Err(error);
-                break;
-            }
-            let t = i as f64 / steps as f64;
-            let pt = CGPoint { x: fx + (tx - fx) * t, y: fy + (ty - fy) * t };
-            let ev = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_DRAGGED, pt, K_CG_MOUSE_BUTTON_LEFT);
-            if !ev.is_null() {
-                CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(14));
-        }
-
-        let result = result.and_then(|()| input.check());
-        if result.is_err() {
-            // Release the button at the live pointer after an interrupted drag.
-            let current = CGEventCreate(std::ptr::null());
-            if !current.is_null() {
-                CGEventSetLocation(up, CGEventGetLocation(current));
-                CFRelease(current);
-            }
-        }
-        CGEventPost(K_CG_SESSION_EVENT_TAP, up);
-        CFRelease(up);
-        result
-    }
-}
-
-pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
-    let pt = CGPoint { x, y };
-    check_pointer(input, pt)?;
-    unsafe {
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT);
-        if !mv.is_null() {
-            CGEventPost(K_CG_SESSION_EVENT_TAP, mv);
-            CFRelease(mv);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // Positive `dy` means "scroll down the page", which is negative wheel1 on macOS CGEvent.
-        let chunks = 6;
-        let step_y = -dy / chunks;
-        let rem_y = -dy % chunks;
-        let step_x = -dx / chunks;
-        let rem_x = -dx % chunks;
-        for i in 0..chunks {
-            check_pointer(input, pt)?;
-            let wy = step_y + if i == 0 { rem_y } else { 0 };
-            let wx = step_x + if i == 0 { rem_x } else { 0 };
-            let ev = CGEventCreateScrollWheelEvent(std::ptr::null(), K_CG_SCROLL_UNIT_PIXEL, 2, wy, wx);
-            if ev.is_null() {
-                return Err("创建滚动事件失败".into());
-            }
-            CGEventSetLocation(ev, pt);
-            CGEventPost(K_CG_SESSION_EVENT_TAP, ev);
-            CFRelease(ev);
-            std::thread::sleep(std::time::Duration::from_millis(18));
-        }
-    }
-    Ok(())
-}
-
-fn keycode(key: &str) -> Option<u16> {
-    Some(match key.to_lowercase().as_str() {
-        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7,
-        "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15,
-        "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22,
-        "5" => 23, "9" => 25, "7" => 26, "8" => 28, "0" => 29, "o" => 31, "u" => 32,
-        "i" => 34, "p" => 35, "return" | "enter" => 36, "l" => 37, "j" => 38, "k" => 40,
-        "n" => 45, "m" => 46, "tab" => 48, "space" => 49, "delete" | "backspace" => 51,
-        "escape" | "esc" => 53, "home" => 115, "pageup" => 116, "forwarddelete" => 117,
-        "end" => 119, "pagedown" => 121, "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118,
-        "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109,
-        "f11" => 103, "f12" => 111, "left" => 123, "right" => 124, "down" => 125, "up" => 126,
-        _ => return None,
-    })
-}
-
 fn utf16_chunks(text: &str) -> Vec<Vec<u16>> {
     let mut chunks = Vec::new();
     let mut buffer = Vec::with_capacity(16);
@@ -1178,249 +697,6 @@ fn utf16_chunks(text: &str) -> Vec<Vec<u16>> {
         chunks.push(buffer);
     }
     chunks
-}
-
-pub(crate) fn type_text(input: ForegroundInput<'_>, text: &str, press_enter: bool) -> Result<(), String> {
-    input.check()?;
-    for chunk in utf16_chunks(text) {
-        input.check()?;
-        unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() { CFRelease(down); }
-                if !up.is_null() { CFRelease(up); }
-                return Err("创建文本输入事件失败".into());
-            }
-            CGEventSetFlags(down, 0);
-            CGEventSetFlags(up, 0);
-            CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
-            CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
-            CGEventPost(K_CG_SESSION_EVENT_TAP, down);
-            CGEventPost(K_CG_SESSION_EVENT_TAP, up);
-            CFRelease(down);
-            CFRelease(up);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(12));
-    }
-    if press_enter {
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        send_hotkey(input, "return", &[])?;
-    }
-    Ok(())
-}
-
-pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[String]) -> Result<(), String> {
-    let Some(code) = keycode(key) else {
-        return Err(format!("不支持的按键：{key}"));
-    };
-    input.check()?;
-    let flags = modifier_flags(modifiers);
-    unsafe {
-        let down = CGEventCreateKeyboardEvent(std::ptr::null(), code, true);
-        let up = CGEventCreateKeyboardEvent(std::ptr::null(), code, false);
-        if down.is_null() || up.is_null() {
-            if !down.is_null() { CFRelease(down); }
-            if !up.is_null() { CFRelease(up); }
-            return Err("创建键盘事件失败".into());
-        }
-        // Always set (even to 0): otherwise modifiers the user is physically holding leak in.
-        CGEventSetFlags(down, flags);
-        CGEventSetFlags(up, flags);
-        CGEventPost(K_CG_SESSION_EVENT_TAP, down);
-        CGEventPost(K_CG_SESSION_EVENT_TAP, up);
-        CFRelease(down);
-        CFRelease(up);
-    }
-    Ok(())
-}
-
-fn modifier_flags(modifiers: &[String]) -> u64 {
-    let mut flags = 0u64;
-    for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "mod" | "cmd" | "command" | "meta" => flags |= K_CG_FLAG_CMD,
-            "shift" => flags |= K_CG_FLAG_SHIFT,
-            "alt" | "option" => flags |= K_CG_FLAG_ALT,
-            "ctrl" | "control" => flags |= K_CG_FLAG_CTRL,
-            _ => {}
-        }
-    }
-    flags
-}
-
-struct OwnedEvent(CGEventRef);
-
-impl OwnedEvent {
-    fn new(event: CGEventRef) -> Result<Self, ActionResult> {
-        if event.is_null() {
-            return Err(ActionResult::refused(Reason::ActionFailed, "创建后台输入事件失败"));
-        }
-        Ok(Self(event))
-    }
-
-    fn post(&self, input: &BackgroundInput<'_>) {
-        unsafe { CGEventPostToPid(input.target.pid as i32, self.0) };
-        input.mark_posted();
-    }
-}
-
-impl Drop for OwnedEvent {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
-    }
-}
-
-/// Core Graphics routes to a process. Only use it when we can tie that process's
-/// event routing to one visible window, and recheck between discrete gestures.
-fn check_background(input: &BackgroundInput<'_>, keyboard: bool) -> Result<(), ActionResult> {
-    input.check()?;
-    let pid = input.target.pid as i32;
-    let window = AxEl::app(pid);
-    let windows = window.children("AXWindows");
-    let [only] = windows.as_slice() else {
-        return Err(background_unsupported("应用有多个窗口，后台事件无法唯一指定窗口"));
-    };
-    let visible = crate::context::macos::windows_for_pid(pid, true);
-    if window_id(only, pid).map(i64::from) != Some(input.target.id)
-        || !matches!(visible.as_slice(), [window] if i64::from(window.id) == input.target.id)
-    {
-        return Err(background_unsupported("后台事件要求目标窗口可见且可唯一确认"));
-    }
-    if keyboard {
-        let focused = window.element("AXFocusedWindow").and_then(|w| window_id(&w, pid));
-        if focused.map(i64::from) != Some(input.target.id) {
-            return Err(background_unsupported("应用没有可确认的后台键盘焦点"));
-        }
-    }
-    Ok(())
-}
-
-fn background_keyboard_pair(
-    input: &BackgroundInput<'_>, key: u16, flags: u64, text: &[u16], text_focus: Option<&AxEl>,
-) -> Result<(), ActionResult> {
-    check_background(input, true)?;
-    if let Some(expected) = text_focus {
-        let focused = AxEl::app(input.target.pid as i32).element("AXFocusedUIElement");
-        if !focused.is_some_and(|actual| unsafe { CFEqual(actual.0, expected.0) } != 0) {
-            return Err(background_unsupported("应用的输入控件焦点已变化"));
-        }
-    }
-    let down = OwnedEvent::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), key, true) })?;
-    let up = OwnedEvent::new(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), key, false) })?;
-    for event in [&down, &up] {
-        unsafe {
-            CGEventSetFlags(event.0, flags);
-            if !text.is_empty() {
-                CGEventKeyboardSetUnicodeString(event.0, text.len(), text.as_ptr());
-            }
-        }
-        event.post(input);
-    }
-    Ok(())
-}
-
-fn prepare_background_pointer(event: &OwnedEvent, input: &BackgroundInput<'_>, point: CGPoint) {
-    unsafe {
-        CGEventSetFlags(event.0, 0);
-        CGEventSetLocation(event.0, point);
-        CGEventSetIntegerValueField(event.0, K_CG_MOUSE_EVENT_WINDOW_UNDER_POINTER, input.target.id);
-        CGEventSetIntegerValueField(event.0, K_CG_MOUSE_EVENT_WINDOW_CAN_HANDLE, input.target.id);
-    }
-}
-
-/// A coordinate click can use the semantic route only when both the snapshot
-/// and the app's own hit test agree on the same live AX element.
-pub(crate) fn background_press(
-    input: &BackgroundInput<'_>, snapshot: &UiElement, x: f64, y: f64,
-) -> Result<(), ActionResult> {
-    input.check()?;
-    let target = resolve_checked(input.target, snapshot)?;
-    let app = AxEl::app(input.target.pid as i32);
-    let mut result = std::ptr::null();
-    let status = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut result) };
-    if status != AX_SUCCESS || result.is_null() {
-        return Err(stale_element("无法复核坐标对应的控件，请重新 observe"));
-    }
-    let mut hit = AxEl(result);
-    for _ in 0..MAX_TREE_DEPTH {
-        if snapshot.identity.matches(&hit) {
-            input.check()?;
-            return target.press().map_err(ActionResult::uncertain);
-        }
-        let Some(parent) = hit.element("AXParent") else { break };
-        hit = parent;
-    }
-    Err(stale_element("坐标处的控件已变化，请重新 observe"))
-}
-
-pub(crate) fn background_action(input: &BackgroundInput<'_>, action: BackgroundAction<'_>) -> Result<(), ActionResult> {
-    if !unsafe { CGPreflightPostEventAccess() } {
-        return Err(ActionResult::refused(Reason::PermissionDenied, "macOS 未授予事件投递权限"));
-    }
-    match action {
-        BackgroundAction::Click { x, y, button: "left", count } => {
-            let point = CGPoint { x, y };
-            for n in 1..=count {
-                check_background(input, false)?;
-                let down = OwnedEvent::new(unsafe {
-                    CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_DOWN, point, K_CG_MOUSE_BUTTON_LEFT)
-                })?;
-                let up = OwnedEvent::new(unsafe {
-                    CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_LEFT_MOUSE_UP, point, K_CG_MOUSE_BUTTON_LEFT)
-                })?;
-                for event in [&down, &up] {
-                    prepare_background_pointer(event, input, point);
-                    unsafe { CGEventSetIntegerValueField(event.0, K_CG_MOUSE_EVENT_CLICK_STATE, i64::from(n)) };
-                    event.post(input);
-                }
-                if n < count {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-            }
-        }
-        BackgroundAction::Click { .. } => return Err(background_unsupported("macOS 实验通道目前只开放左键")),
-        BackgroundAction::Scroll { x, y, dx, dy } => {
-            check_background(input, false)?;
-            let point = CGPoint { x, y };
-            let event = OwnedEvent::new(unsafe {
-                CGEventCreateScrollWheelEvent(std::ptr::null(), K_CG_SCROLL_UNIT_PIXEL, 2, -dy, -dx)
-            })?;
-            prepare_background_pointer(&event, input, point);
-            event.post(input);
-        }
-        BackgroundAction::Type { replace: true, .. } | BackgroundAction::Type { press_enter: true, .. } => {
-            return Err(background_unsupported("后台文本原型只投递纯文本，可用 ax_set_value 替换字段"));
-        }
-        BackgroundAction::Type { text, .. } => {
-            let pid = input.target.pid as i32;
-            let focus = AxEl::app(pid).element("AXFocusedUIElement")
-                .filter(|element| {
-                    let role = element.string("AXRole");
-                    let window = element.element("AXWindow").and_then(|w| window_id(&w, pid));
-                    matches!(role.as_deref(), Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"))
-                        && window.map(i64::from) == Some(input.target.id)
-                })
-                .ok_or_else(|| background_unsupported("后台文本要求目标窗口已有可确认的输入控件焦点"))?;
-            for (index, chunk) in utf16_chunks(text).into_iter().enumerate() {
-                if index > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(12));
-                }
-                background_keyboard_pair(input, 0, 0, &chunk, Some(&focus))?;
-            }
-        }
-        BackgroundAction::Hotkey { key, modifiers, repeat } => {
-            let code = keycode(key).ok_or_else(|| ActionResult::refused(Reason::InvalidArguments, "不支持的按键"))?;
-            let flags = modifier_flags(&modifiers);
-            for i in 0..repeat {
-                if i > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(45));
-                }
-                background_keyboard_pair(input, code, flags, &[], None)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn clipboard_read() -> Result<String, String> {
@@ -1438,29 +714,6 @@ pub(crate) fn clipboard_write(text: &str) -> Result<(), String> {
     }
     let status = child.wait().map_err(|e| format!("写入剪贴板失败：{e}"))?;
     if status.success() { Ok(()) } else { Err("pbcopy 返回失败".into()) }
-}
-
-pub(crate) fn window_control(target: WindowTarget, action: &str, input: ForegroundInput<'_>) -> Result<String, String> {
-    match action {
-        "focus" => Ok("已将窗口置顶聚焦".into()),
-        "minimize" => {
-            let window = resolve_window(target)?;
-            let err = window.set_bool("AXMinimized", true);
-            if err != AX_SUCCESS {
-                return Err(format!("最小化失败 (AXError {err})"));
-            }
-            Ok("已请求最小化窗口".into())
-        }
-        "maximize" => {
-            send_hotkey(input, "f", &["ctrl".into(), "cmd".into()])?;
-            Ok("已发送最大化/全屏快捷键".into())
-        }
-        "close_tab" => {
-            send_hotkey(input, "w", &["mod".into()])?;
-            Ok("已发送关闭标签页快捷键".into())
-        }
-        other => Err(format!("不支持的窗口操作：{other}")),
-    }
 }
 
 #[cfg(test)]
@@ -1537,41 +790,6 @@ pub(crate) fn focus_window(app_name: &str, title: &str) -> Result<String, String
     let _ = window.set_bool("AXMain", true);
     activate_pid(app.pid)?;
     Ok(format!("已把「{name}」切到最前面，请重新 observe"))
-}
-
-/// Click a menu-bar item by its path, e.g. ["文件", "导出为", "PDF…"]. Titles match
-/// exactly first, then by containment (ignoring "…" and case).
-pub(crate) fn menu_select(app_name: &str, path: &[String]) -> Result<String, String> {
-    if path.is_empty() {
-        return Err("path 至少要有一级菜单".into());
-    }
-    let app = find_app(app_name).ok_or_else(|| format!("未找到运行中的应用「{app_name}」"))?;
-    // Menus answer AXPress from behind too; in front is only nicer for what follows.
-    let _ = activate_pid(app.pid);
-    let el = AxEl::app(app.pid);
-    let bar = el.element("AXMenuBar").ok_or("读不到这个应用的菜单栏")?;
-    let norm = |s: &str| s.trim().trim_end_matches('…').trim_end_matches("...").trim().to_lowercase();
-    let pick = |items: Vec<AxEl>, want: &str| -> Result<AxEl, String> {
-        let w = norm(want);
-        let titled: Vec<(String, AxEl)> = items.into_iter().map(|i| (i.string("AXTitle").unwrap_or_default(), i)).filter(|(t, _)| !t.is_empty()).collect();
-        let names: Vec<String> = titled.iter().map(|(t, _)| t.clone()).collect();
-        let pos = titled.iter().position(|(t, _)| norm(t) == w).or_else(|| titled.iter().position(|(t, _)| norm(t).contains(&w)));
-        match pos {
-            Some(i) => Ok(titled.into_iter().nth(i).map(|(_, e)| e).unwrap()),
-            None => Err(format!("没有「{want}」，这一级有：{}", names.join("、"))),
-        }
-    };
-    let mut item = pick(bar.children("AXChildren"), &path[0])?;
-    for want in &path[1..] {
-        // A menu item's submenu is its only child (AXMenu), whose children are the items.
-        let menu = item.children("AXChildren").into_iter().next().ok_or_else(|| format!("「{want}」的上一级没有子菜单"))?;
-        item = pick(menu.children("AXChildren"), want)?;
-    }
-    if item.attr("AXEnabled").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from) == Some(false) {
-        return Err(format!("菜单项「{}」现在是灰的（不可用）", path.join(" › ")));
-    }
-    item.press()?;
-    Ok(format!("已点菜单 {}，请 observe 看结果", path.join(" › ")))
 }
 
 /// Ask the app to quit (as Cmd+Q would: it may ask to save first).
@@ -1735,4 +953,40 @@ pub(crate) fn yield_foreground() -> Result<(), String> {
     let Some(pid) = crate::context::macos::topmost_other_pid(own) else { return Ok(()) };
     crate::log!("computer: Fairy is in front, handing the front to pid {pid}");
     activate_pid(pid)
+}
+
+/// Resolve a single visible document without activating its app or changing keyboard focus.
+pub(super) fn named_target(app: &str, title: &str) -> Result<WindowTarget, String> {
+    let pid = find_app(app).ok_or("应用未运行")?.pid;
+    let title = title.trim();
+    if title.is_empty() { return Err("窗口标题不能为空".into()); }
+    let mut matches = Vec::new();
+    let mut exact = Vec::new();
+    for window in AxEl::app(pid).children("AXWindows") {
+        let Some(name) = window.string("AXTitle") else { continue };
+        if !name.contains(title) { continue; }
+        let id = window_id(&window, pid).ok_or("窗口身份不明，请重新列窗")?;
+        let target = WindowTarget { pid: pid.into(), id: id.into() };
+        matches.push(target);
+        if name == title { exact.push(target); }
+    }
+    match if exact.is_empty() { &matches[..] } else { &exact[..] } {
+        [only] => Ok(*only),
+        [] => Err("没有匹配窗口，请 list_windows 后使用实际标题".into()),
+        _ => Err("窗口标题不唯一，请提供完整标题".into()),
+    }
+}
+
+/// Expose OS state separately from the model's description of its actions.
+/// An absent AXEdited property says nothing about whether a save succeeded.
+pub(super) fn window_status(target: WindowTarget) -> String {
+    if target.is_desktop() { return String::new(); }
+    let mut status = format!("窗口 ID {}，{}台", target.id, if is_foreground(target) { "前" } else { "后" });
+    if let Ok(window) = resolve_window(target) {
+        if let Some(v) = window.attr("AXEdited").and_then(|v| v.downcast::<CFBoolean>()) {
+            status.push_str(if bool::from(v) { "，应用报告有未保存更改" } else { "，应用报告无待保存更改" });
+        }
+    }
+    status.push('\n');
+    status
 }

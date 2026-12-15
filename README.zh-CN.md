@@ -58,6 +58,8 @@ pnpm tauri dev                    # 开发模式运行
 pnpm run release                  # 打包安装程序
 ```
 
+macOS 首次运行 Tauri 开发或打包命令时会下载并校验 Cua Driver 0.73.7。离线时可提前运行 `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz`。桌面操作使用 Fairy 的辅助功能与屏幕录制权限。
+
 打 Windows 安装包前，还要运行 `scripts/fetch-runtime.ps1`，下载后台任务用的 Codex 运行时。
 
 ## 代码结构

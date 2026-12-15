@@ -19,6 +19,10 @@ Third-party material included in this repository or its installers:
     private world data, user data, and personal corpora are intentionally not
     distributed by this repository.
 
+- The macOS installer bundles Cua Driver 0.73.7 from https://github.com/trycua/cua
+  (MIT, Copyright (c) 2025 Cua AI, Inc.). Its LICENSE and THIRD_PARTY_NOTICES.md
+  are included in Contents/Resources/cua-macos/.
+
 - The Windows installer bundles the DeepSeek Harness runtime
   (deepseek-harness-runtime-bin, MIT); its LICENSE and THIRD_PARTY_NOTICES.md
   are installed alongside it.

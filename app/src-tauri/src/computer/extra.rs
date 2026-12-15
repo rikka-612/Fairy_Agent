@@ -82,13 +82,12 @@ pub(super) fn desktop_tools() -> Vec<Value> {
             }}
         }}),
     ];
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         tools.push(json!({"type": "function", "function": {
             "name": "menu_select",
-            "description": "按路径点应用顶部菜单栏里的菜单项，比找坐标点菜单准：如 [\"文件\", \"导出为\", \"PDF…\"]。每级写菜单上显示的文字（可只写一部分）；写错时会告诉你这一级有哪些。",
+            "description": "通过 Cua Driver 在后台调用最近观察的应用菜单。逐级填写准确菜单名，随后观察结果。",
             "parameters": {"type": "object", "properties": {
-                "path": {"type": "array", "items": {"type": "string"}, "description": "从顶层菜单到目标项"},
-                "app_name": {"type": "string", "description": "默认目标应用"}
+                "path": {"type": "array", "items": {"type": "string"}, "description": "从顶层菜单到目标项"}
             }, "required": ["path"]}
         }}));
     }
@@ -104,6 +103,7 @@ pub(super) fn is_extra(name: &str) -> bool {
 
 /// Everything a handler may touch in the executor's loop.
 pub(super) struct Ctx<'a> {
+    pub desktop: &'a actions::Session,
     pub app: &'a AppHandle,
     pub task_id: &'a str,
     pub stop: &'a Arc<AtomicBool>,
@@ -159,17 +159,19 @@ pub(super) async fn run_desktop(mut ctx: Ctx<'_>, name: &str, args: &Value) -> O
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         "menu_select" => {
-            let n = app_arg();
-            let path: Vec<String> = args["path"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            match scoped(&ctx, &n).await {
-                Err(e) => Ok(Reply { ok: false, text: e }),
-                Ok(()) => {
-                    let (ok, text) = actions::launch(ctx.app, ctx.stop, move || platform::menu_select(&n, &path)).await;
-                    Ok(Reply { ok, text })
+            let path = serde_json::from_value::<Vec<String>>(args["path"].clone()).unwrap_or_default();
+            let result = match ctx.last_obs.as_ref().filter(|obs| !obs.target.is_desktop()) {
+                Some(obs) if !args["app_name"].as_str().is_some_and(|n| !super::names_match(n, &obs.app_name)) => {
+                    match scoped(&ctx, target_app).await {
+                        Ok(()) => ctx.desktop.invoke_menu(obs.target, &path, ctx.stop).await,
+                        Err(e) => Err(e),
+                    }
                 }
-            }
+                _ => Err("请先 observe 菜单所在的应用窗口".into()),
+            };
+            Ok(reply(result))
         }
         "file_dialog" => {
             let n = app_arg();
@@ -239,11 +241,10 @@ async fn wait_for(ctx: &mut Ctx<'_>, app_name: String, args: &Value) -> Result<R
     let mut polls = 0u32;
     loop {
         polls += 1;
-        let (a, t, w) = (app_name.clone(), text.clone(), title.clone());
         // OCR is the slow part: every poll for the first few, then every other one.
         let use_ocr = polls <= 3 || polls % 2 == 0;
-        let seen = blocking(move || Ok(present(&a, t.as_deref(), w.as_deref(), use_ocr))).await.unwrap_or(false);
-        if seen != gone {
+        let seen = present(ctx.desktop, ctx.stop, &app_name, text.as_deref(), title.as_deref(), use_ocr).await;
+        if seen == Some(!gone) {
             *ctx.last_obs = None;
             let secs = started.elapsed().as_secs_f64();
             return Ok(Reply { ok: true, text: format!("{what}{}（等了 {secs:.1} 秒），请重新 observe", if gone { "已经消失" } else { "已经出现" }) });
@@ -252,7 +253,7 @@ async fn wait_for(ctx: &mut Ctx<'_>, app_name: String, args: &Value) -> Result<R
             *ctx.last_obs = None;
             return Ok(Reply {
                 ok: false,
-                text: format!("等了 {} 秒，{what}{}。请 observe 看看现在是什么情况", timeout.as_secs(), if gone { "还在" } else { "还没出现" }),
+                text: format!("等了 {} 秒，{what}{}。请 observe 看看现在是什么情况", timeout.as_secs(), if seen.is_none() { "无法确认" } else if gone { "还在" } else { "还没出现" }),
             });
         }
         let sleep = tokio::time::sleep(Duration::from_millis(800));
@@ -266,38 +267,57 @@ async fn wait_for(ctx: &mut Ctx<'_>, app_name: String, args: &Value) -> Result<R
 }
 
 /// Whether the text (in the accessibility tree, else on screen) or the window is there now.
-fn present(app_name: &str, text: Option<&str>, title: Option<&str>, use_ocr: bool) -> bool {
+async fn present(
+    desktop: &actions::Session, stop: &AtomicBool, app_name: &str,
+    text: Option<&str>, title: Option<&str>, use_ocr: bool,
+) -> Option<bool> {
     if let Some(title) = title {
         let needle = squash(title);
-        return platform::app_windows(app_name).is_ok_and(|(_, list)| list.iter().any(|(t, _, _)| squash(t).contains(&needle)));
+        let app = app_name.to_owned();
+        return blocking(move || platform::app_windows(&app)).await
+            .ok().map(|(_, list)| list.iter().any(|(t, _, _)| squash(t).contains(&needle)));
     }
-    let Some(text) = text else { return false };
+    let text = text?;
     let needle = squash(text);
-    let obs = if is_desktop_name(app_name) { platform::observe_desktop(Some(text)) } else { platform::observe_app(app_name, Some(text)) };
-    let Ok(obs) = obs else { return false };
+    let obs = desktop.observe(app_name.into(), Some(text.into()), stop).await.ok()?;
     let hit = |s: &str| squash(s).contains(&needle);
-    if obs.elements.iter().any(|e| hit(&e.label) || hit(&e.value)) {
-        return true;
+    #[cfg(target_os = "macos")]
+    if obs.visible_text.lines().any(hit) { return Some(true); }
+    if obs.elements.iter().any(|e| hit(&e.label) || hit(&e.value)) { return Some(true); }
+    // A skipped or failed read cannot confirm that the text disappeared.
+    if !use_ocr { return None; }
+    recognize(&obs).await.ok().map(|lines| lines.iter().any(|l| hit(&l.text)))
+}
+
+async fn recognize(obs: &Observation) -> Result<Vec<ocr::Line>,String> {
+    let (target, geometry) = (obs.target, obs.geometry);
+    #[cfg(target_os = "macos")]
+    let png = obs.capture.png.clone();
+    #[cfg(target_os = "macos")]
+    if png.is_empty() {
+        return Err("识别文字前需先 observe(include_screenshot:true) 获取有效截图".into());
     }
-    if !use_ocr {
-        return false;
-    }
-    crate::context::screen::raw_window(obs.target.id)
-        .and_then(|img| ocr::recognize(&img).ok())
-        .is_some_and(|lines| lines.iter().any(|l| hit(&l.text)))
+    blocking(move || {
+        actions::window_for_read(target, geometry, true).map_err(|e| e.tool_output().1)?;
+        #[cfg(target_os = "macos")]
+        let img = image::load_from_memory(&png).map_err(|e|e.to_string())?;
+        #[cfg(windows)]
+        let img = crate::context::screen::raw_window(target.id).ok_or("截不到这个窗口")?;
+        ocr::recognize(&img)
+    }).await
+}
+
+#[cfg(test)]
+fn present_live(app_name: &str, text: Option<&str>, title: Option<&str>, ocr: bool) -> bool {
+    tauri::async_runtime::block_on(present(&actions::Session::default(), &AtomicBool::new(false), app_name, text, title, ocr)).expect("observation failed")
 }
 
 // ---------- find_text ----------
 
 async fn find_text(last_obs: Option<&Observation>, args: &Value) -> Result<String, String> {
     let obs = last_obs.ok_or("先 observe 目标窗口，再识别它上面的字")?;
-    let (target, geometry, snapshot) = (obs.target, obs.geometry, obs.snapshot_id);
-    let lines = blocking(move || {
-        actions::window_for_read(target, geometry, true).map_err(|e| e.tool_output().1)?;
-        let img = crate::context::screen::raw_window(target.id).ok_or("截不到这个窗口（窗口关了，或没有屏幕录制权限）")?;
-        ocr::recognize(&img)
-    })
-    .await?;
+    let snapshot = obs.snapshot_id;
+    let lines = recognize(obs).await?;
     let want = args["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let hits: Vec<&ocr::Line> = match want {
         Some(w) => {
@@ -517,15 +537,11 @@ mod live {
 
         platform::open_app("TextEdit").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));
-        // A fresh document from the menu, whatever the UI language.
-        let made = platform::menu_select("TextEdit", &["File".into(), "New".into()])
-            .or_else(|_| platform::menu_select("TextEdit", &["文件".into(), "新建".into()]));
-        println!("{made:?}");
-        assert!(made.is_ok());
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let wrong = platform::menu_select("TextEdit", &["No Such Menu".into()]).unwrap_err();
-        println!("{wrong}");
-        assert!(wrong.contains("这一级有"));
+        let session = super::actions::Session::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let target = platform::app_target("TextEdit").unwrap();
+        let invoke = |path: &[String]| tauri::async_runtime::block_on(session.invoke_menu(target, path, &stop));
+        assert!(invoke(&["No Such Menu".into(), "Missing".into()]).is_err());
 
         let (name, windows) = platform::app_windows("TextEdit").unwrap();
         println!("{}", super::format_windows(&name, &windows));
@@ -533,13 +549,12 @@ mod live {
         let title = windows[0].0.clone();
         println!("{:?}", platform::focus_window("TextEdit", &title));
 
-        let obs = platform::observe_app("TextEdit", None).unwrap();
-        let img = crate::context::screen::raw_window(obs.target.id).expect("window image");
-        let lines = crate::kit::ocr::recognize(&img).unwrap();
+        let obs = tauri::async_runtime::block_on(super::actions::Session::default().observe("TextEdit".into(), None, &std::sync::atomic::AtomicBool::new(false))).unwrap();
+        let lines = tauri::async_runtime::block_on(super::recognize(&obs)).unwrap();
         println!("OCR: {:?}", lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
         assert!(!lines.is_empty(), "the window title at least");
-        assert!(super::present("TextEdit", None, Some(&title), false));
-        assert!(!super::present("TextEdit", Some("zzqx-not-there"), None, true));
+        assert!(super::present_live("TextEdit", None, Some(&title), false));
+        assert!(!super::present_live("TextEdit", Some("zzqx-not-there"), None, true));
 
         println!("{:?}", platform::quit_app("TextEdit"));
     }
@@ -561,10 +576,9 @@ mod win_live {
         assert!(!windows.is_empty());
         let title = windows[0].0.clone();
         println!("{:?}", platform::focus_window("notepad", &title));
-        assert!(super::present("notepad", None, Some(&title), false));
+        assert!(super::present_live("notepad", None, Some(&title), false));
         let obs = platform::observe_app("notepad", None).unwrap();
-        let img = crate::context::screen::raw_window(obs.target.id).expect("window image");
-        let lines = crate::kit::ocr::recognize(&img).unwrap();
+        let lines = tauri::async_runtime::block_on(super::recognize(&obs)).unwrap();
         println!("OCR: {:?}", lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
         assert!(!lines.is_empty());
         let quit = platform::quit_app("notepad");

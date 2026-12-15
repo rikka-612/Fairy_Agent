@@ -1,0 +1,269 @@
+题号,步骤,API轮次,工具,应用,指定模式,返回正常,前台PID变化,指针变化,仍与起始状态相同,目标应用在前台,累计秒数,失败摘要
+1,1,1,list_windows,Finder,,true,false,false,true,true,12.2,
+1,2,1,observe,Finder,,true,false,false,true,true,12.5,
+1,3,2,observe,Finder,,true,false,false,true,true,14.5,
+1,4,3,observe,Finder,,true,false,false,true,true,16.8,
+1,5,4,read_text,访达,,true,false,false,true,true,18.4,
+1,6,5,run_steps,访达,,false,false,false,true,true,23.1,run_steps rejected before running anything: step 2 of the ba
+1,7,6,run_steps,访达,,true,false,false,true,true,25.2,
+1,8,7,run_steps,访达,,false,false,false,true,true,26.6,run_steps rejected before running anything: step 1 of the ba
+1,9,8,type_text,访达,,false,false,false,true,true,27.8,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+1,10,9,observe,Finder,,true,false,false,true,true,29.1,
+1,11,10,type_text,访达,,false,false,false,true,true,30.4,{"delivery":"refused" "reason":"background_unsupported" "mes
+1,12,11,type_text,访达,foreground,true,false,false,true,true,32.9,
+1,13,12,observe,Finder,,true,false,false,true,true,34.1,
+1,14,13,send_hotkey,访达,,true,false,false,true,true,36.4,
+1,15,14,observe,Finder,,true,false,false,true,true,37.6,
+1,16,15,type_text,访达,foreground,true,false,false,true,true,39.9,
+1,17,16,observe,Finder,,true,false,false,true,true,41.1,
+1,18,17,send_hotkey,访达,,true,false,false,true,true,42.8,
+1,19,18,observe,Finder,,true,false,false,true,true,44.2,
+1,20,19,type_text,访达,foreground,true,false,false,true,true,46.7,
+1,21,20,observe,Finder,,true,false,false,true,true,48.0,
+1,22,21,send_hotkey,访达,,true,false,false,true,true,49.5,
+1,23,22,observe,Finder,,true,false,false,true,true,50.8,
+1,24,23,type_text,访达,foreground,true,false,false,true,true,53.2,
+1,25,24,observe,Finder,,true,false,false,true,true,54.4,
+1,26,25,observe,Finder,,true,false,false,true,true,55.8,
+2,1,1,list_windows,TextEdit,,true,false,false,true,false,6.2,
+2,2,1,observe,TextEdit,,true,false,false,true,false,6.4,
+2,3,2,menu_select,TextEdit,,true,false,false,true,false,8.3,
+2,4,3,list_windows,TextEdit,,true,false,false,true,false,9.8,
+2,5,3,observe,TextEdit,,true,false,false,true,false,9.9,
+2,6,4,run_steps,文本编辑,,false,false,false,true,false,12.0,run_steps: step 1 of 1 failed; 0 step(s) ran before it  0 no
+2,7,5,run_steps,文本编辑,,false,false,false,true,false,13.2,run_steps rejected before running anything: step 1 of the ba
+2,8,6,run_steps,文本编辑,,true,false,false,true,false,16.8,
+2,9,7,run_steps,文本编辑,,true,false,false,true,false,19.5,
+2,10,8,ax_press,文本编辑,,false,false,false,true,false,20.8,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+2,11,9,observe,TextEdit,,true,false,false,true,false,22.1,
+2,12,10,run_steps,文本编辑,,false,false,false,true,false,24.2,run_steps rejected before running anything: step 1 of the ba
+2,13,11,send_hotkey,文本编辑,foreground,true,false,false,true,false,28.7,
+2,14,12,list_windows,TextEdit,,true,false,false,true,false,30.0,
+2,15,12,observe,TextEdit,,true,false,false,true,false,30.1,
+2,16,13,observe,TextEdit,,true,false,false,true,false,31.8,
+2,17,14,ax_set_value,文本编辑,,true,false,false,true,false,33.9,
+2,18,15,run_steps,文本编辑,,false,false,false,true,false,36.5,run_steps: step 1 of 1 failed; 0 step(s) ran before it  0 no
+2,19,16,menu_select,TextEdit,,true,false,false,true,false,38.8,
+2,20,17,verify_state,文本编辑,,true,false,false,true,false,40.8,
+2,21,17,observe,TextEdit,,true,false,false,true,false,40.9,
+2,22,18,verify_state,文本编辑,,false,false,false,true,false,44.7,[verify_state: unsatisfied] verify_state: unsatisfied after 
+2,23,19,observe,TextEdit,,true,false,false,true,false,46.1,
+2,24,20,verify_state,文本编辑,,true,false,false,true,false,47.6,
+3,1,1,list_windows,wpsoffice,,true,false,false,true,false,3.4,
+3,2,1,observe,wpsoffice,,true,false,false,true,false,4.0,
+3,3,2,observe,桌面,,false,false,false,true,false,5.6,仅限本题应用 ["wpsoffice"  "WPS Office"]
+3,4,2,run_script,WPS Office,,true,false,false,true,false,6.8,
+3,5,3,run_steps,WPS Office,,true,false,false,true,false,10.3,
+3,6,4,run_script,WPS Office,,true,false,false,true,false,12.3,
+3,7,5,menu_select,wpsoffice,,true,false,false,true,false,13.9,
+3,8,6,run_script,WPS Office,,true,false,false,true,false,16.3,
+3,9,7,run_script,WPS Office,,true,false,false,true,false,17.8,
+3,10,8,run_script,WPS Office,,true,false,false,true,false,19.3,
+3,11,9,run_script,WPS Office,,false,false,false,true,false,25.2,run_script: ERROR (exception) at line 131  call 2 (hotkey): 
+3,12,10,run_steps,WPS Office,foreground,false,false,false,true,false,26.4,run_steps rejected before running anything: step 1 of the ba
+3,13,11,send_hotkey,WPS Office,foreground,false,false,false,true,false,28.2,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+3,14,12,observe,WPS Office,,true,false,false,true,false,29.4,
+3,15,13,send_hotkey,WPS Office,foreground,true,false,false,true,false,33.2,
+3,16,14,run_script,WPS Office,,false,false,false,true,false,35.9,run_script: ERROR (exception) at line 131: TypeError: not a 
+3,17,15,run_script,WPS Office,,true,false,false,true,false,37.2,
+3,18,16,run_steps,WPS Office,foreground,true,false,false,true,false,42.8,
+3,19,17,type_text,WPS Office,foreground,false,false,false,true,false,44.3,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+3,20,18,observe,wpsoffice,,true,false,false,true,false,45.8,
+3,21,19,type_text,WPS Office,foreground,true,false,false,true,false,50.0,
+3,22,20,run_script,WPS Office,,true,false,false,true,false,53.7,
+3,23,21,run_script,WPS Office,,true,false,false,true,false,55.9,
+3,24,22,run_script,WPS Office,,true,false,false,true,false,58.7,
+3,25,23,run_script,WPS Office,,false,false,false,true,false,60.5,run_script: ERROR (exception) at line 131: TypeError: not a 
+3,26,24,run_script,WPS Office,,true,false,false,true,false,62.6,
+3,27,25,run_script,WPS Office,,true,false,false,true,false,65.4,
+4,1,1,list_windows,Google Chrome,,true,false,false,true,true,3.6,
+4,2,1,list_windows,TextEdit,,true,false,false,true,true,3.7,
+4,3,2,observe,Google Chrome,,true,false,false,true,true,6.0,
+4,4,2,observe,TextEdit,,true,false,false,true,true,6.2,
+4,5,3,run_steps,文本编辑,,false,false,false,true,true,8.8,步骤中的 ref_id 不在最新快照里，请改用 role/name 或重新 observe
+4,6,4,ax_press,文本编辑,,false,false,false,true,true,10.5,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+4,7,5,observe,Google Chrome,,true,false,false,true,true,12.5,
+4,8,6,observe,Google Chrome,,true,false,false,true,true,13.8,
+4,9,7,ax_press,Google Chrome,,true,false,false,true,true,15.6,
+4,10,8,observe,Google Chrome,,true,false,false,true,true,17.5,
+4,11,9,ax_press,Google Chrome,,true,false,false,true,true,20.2,
+4,12,10,observe,Google Chrome,,true,false,false,true,true,22.2,
+4,13,11,ax_press,Google Chrome,,false,false,false,true,true,26.1,{"delivery":"delivered" "effect":"suspected_noop" "message":
+4,14,12,observe,Google Chrome,,true,false,false,true,true,28.2,
+4,15,13,run_steps,Google Chrome,,false,false,false,true,true,30.4,run_steps rejected before running anything: step 2 of the ba
+4,16,14,run_steps,Google Chrome,,true,false,false,true,true,33.5,
+4,17,15,observe,Google Chrome,,true,false,false,true,true,35.2,
+4,18,16,observe,Google Chrome,,true,false,false,true,true,37.9,
+4,19,17,observe,Google Chrome,,true,false,false,true,true,40.4,
+4,20,18,read_text,Google Chrome,,true,false,false,true,true,42.8,
+4,21,19,ax_press,Google Chrome,,true,false,false,true,true,47.5,
+4,22,20,observe,Google Chrome,,true,false,false,true,true,49.5,
+4,23,21,read_text,Google Chrome,,true,false,false,true,true,51.7,
+4,24,22,ax_press,Google Chrome,,true,false,false,true,true,54.2,
+4,25,23,observe,Google Chrome,,true,false,false,true,true,56.4,
+4,26,24,run_steps,Google Chrome,,false,false,false,true,true,61.4,run_steps rejected before running anything: step 2 of the ba
+4,27,25,run_steps,Google Chrome,foreground,true,false,false,true,true,65.8,
+5,1,1,list_windows,TextEdit,,true,false,false,true,true,3.2,
+5,2,1,list_windows,Google Chrome,,true,false,false,true,true,3.2,
+5,3,2,observe,TextEdit,,false,false,false,true,true,4.8,没有匹配窗口，请 list_windows 后使用实际标题
+5,4,2,observe,Google Chrome,,false,false,false,true,true,4.9,未找到 pid=89406 的匹配窗口
+5,5,3,observe,TextEdit,,true,false,false,true,true,6.4,
+5,6,3,observe,Google Chrome,,true,false,false,true,true,6.7,
+5,7,4,read_text,Google Chrome,,true,false,false,true,true,8.4,
+5,8,5,observe,TextEdit,,true,false,false,true,true,9.9,
+5,9,6,observe,TextEdit,,true,false,false,true,true,11.6,
+5,10,7,run_steps,文本编辑,,false,false,false,true,true,16.9,run_steps: step 2 of 4 failed; 1 step(s) ran before it  2 no
+5,11,8,send_hotkey,文本编辑,,false,false,false,true,true,18.5,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+5,12,9,observe,TextEdit,,true,false,false,true,true,19.6,
+5,13,10,send_hotkey,文本编辑,,true,false,false,true,true,21.3,
+5,14,11,observe,TextEdit,,true,false,false,true,true,22.5,
+5,15,12,ax_set_value,文本编辑,,true,false,false,true,true,24.8,
+5,16,13,observe,TextEdit,,true,false,false,true,true,26.0,
+5,17,14,send_hotkey,文本编辑,,true,false,false,true,true,27.8,
+5,18,15,observe,TextEdit,,true,false,false,true,true,29.3,
+5,19,16,menu_select,TextEdit,,false,false,false,true,true,31.2,invoke_menu: path segment 1 "存储" was not found under "文件". I
+5,20,17,menu_select,TextEdit,,true,false,false,true,true,33.9,
+5,21,18,observe,TextEdit,,true,false,false,true,true,35.9,
+5,22,19,observe,Google Chrome,,true,false,false,true,true,37.8,
+5,23,20,run_steps,Google Chrome,,true,false,false,true,true,42.3,
+5,24,21,ax_press,Google Chrome,,false,false,false,true,true,45.5,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+5,25,22,observe,Google Chrome,,true,false,false,true,true,47.2,
+5,26,23,ax_press,Google Chrome,,true,false,false,true,true,49.3,
+5,27,24,observe,Google Chrome,,true,false,false,true,true,50.6,
+5,28,25,observe,Google Chrome,,true,false,false,true,true,52.2,
+6,1,1,list_windows,Preview,,true,false,false,true,false,3.1,
+6,2,1,list_windows,TextEdit,,true,false,false,true,false,3.2,
+6,3,2,observe,Preview,,false,false,false,true,false,4.7,没有匹配窗口，请 list_windows 后使用实际标题
+6,4,2,observe,TextEdit,,false,false,false,true,false,4.7,没有匹配窗口，请 list_windows 后使用实际标题
+6,5,3,observe,Preview,,false,false,false,true,false,6.0,没有匹配窗口，请 list_windows 后使用实际标题
+6,6,3,observe,TextEdit,,false,false,false,true,false,6.1,没有匹配窗口，请 list_windows 后使用实际标题
+6,7,4,observe,Preview,,true,false,false,true,false,7.6,
+6,8,4,observe,TextEdit,,true,false,false,true,false,7.7,
+6,9,5,read_text,文本编辑,,true,false,false,true,false,10.0,
+6,10,5,read_text,文本编辑,,true,false,false,true,false,10.1,
+6,11,6,run_steps,文本编辑,,true,false,false,true,false,21.8,
+6,12,7,run_steps,文本编辑,,false,false,false,true,false,29.6,run_steps: step 1 of 2 failed; 0 step(s) ran before it  1 no
+6,13,8,run_steps,文本编辑,,false,false,false,true,false,33.5,run_steps: step 1 of 2 failed; 0 step(s) ran before it  1 no
+6,14,9,run_steps,文本编辑,,false,false,false,true,false,37.8,run_steps rejected before running anything: step 2 of the ba
+6,15,10,run_steps,文本编辑,,true,false,false,true,false,44.5,
+6,16,11,verify_state,文本编辑,,false,false,false,true,false,50.8,[verify_state: unknown] verify_state predicate 2 element.exi
+6,17,12,verify_state,文本编辑,,true,false,false,true,false,54.4,
+7,1,1,list_windows,Visual Studio Code,,false,false,false,true,false,2.7,未找到运行中的应用「Visual Studio Code」
+7,2,1,observe,Visual Studio Code,,false,false,false,true,false,2.8,未找到 pid=90393 的匹配窗口
+7,3,2,list_windows,Code,,true,false,false,true,false,4.0,
+7,4,2,observe,桌面,,false,false,false,true,false,4.0,仅限本题应用 ["Visual Studio Code"  "Code"  "Electron"]
+7,5,3,list_windows,Electron,,false,false,false,true,false,5.4,未找到运行中的应用「Electron」
+7,6,3,run_script,,,true,false,false,true,false,6.5,
+7,7,4,run_script,,,true,false,false,true,false,7.9,
+7,8,5,observe,Code,,false,false,false,true,false,9.2,未找到 pid=90393 的匹配窗口
+7,9,5,run_script,,,true,false,false,true,false,9.3,
+7,10,6,run_script,,,true,true,false,false,true,13.7,
+7,11,7,observe,Code,,true,false,false,false,true,15.3,
+7,12,8,run_script,Code,,true,false,false,false,true,19.6,
+7,13,9,run_script,Code,,false,false,false,false,true,21.9,run_script: ERROR (exception) at line 133  call 4 (click): c
+7,14,10,run_script,Code,,true,false,false,false,true,25.5,
+7,15,11,run_script,Code,,true,false,false,false,true,29.7,
+7,16,12,observe,Code,,true,false,false,false,true,32.1,
+7,17,13,run_script,Code,,true,false,false,false,true,36.5,
+7,18,14,menu_select,Code,,true,false,false,false,true,38.6,
+7,19,15,run_script,Code,,true,false,false,false,true,41.8,
+7,20,16,run_script,Code,,true,false,false,false,true,43.2,
+7,21,17,run_script,Code,,true,false,false,false,true,48.3,
+7,22,18,menu_select,Code,,true,false,false,false,true,50.1,
+7,23,19,run_script,Code,,true,false,false,false,true,54.5,
+7,24,20,run_script,Code,,true,false,false,false,true,60.0,
+7,25,21,run_script,Code,,true,false,false,false,true,63.8,
+7,26,22,run_script,Code,,true,false,false,false,true,74.3,
+7,27,23,run_script,Code,,true,false,false,false,true,77.1,
+7,28,24,run_script,Code,,true,false,false,false,true,79.1,
+7,29,25,run_script,Code,,true,false,false,false,true,84.6,
+8,1,1,list_windows,Google Chrome,,true,false,false,true,true,4.1,
+8,2,1,observe,Google Chrome,,true,false,false,true,true,4.3,
+8,3,2,observe,Google Chrome,,true,false,false,true,true,5.6,
+8,4,3,observe,Google Chrome,,true,false,false,true,true,7.7,
+8,5,4,run_steps,Google Chrome,,false,false,false,true,true,10.2,run_steps rejected before running anything: step 1 of the ba
+8,6,5,run_steps,Google Chrome,,true,false,false,true,true,13.1,
+8,7,6,observe,Google Chrome,,true,false,false,true,true,14.9,
+8,8,7,observe,Google Chrome,,true,false,false,true,true,16.4,
+8,9,8,run_steps,Google Chrome,,true,false,false,true,true,22.2,
+8,10,9,run_steps,Google Chrome,,true,false,false,true,true,25.2,
+8,11,10,run_steps,Google Chrome,,true,false,false,true,true,28.0,
+8,12,11,run_steps,Google Chrome,,false,false,false,true,true,30.5,run_steps: step 1 of 1 failed; 0 step(s) ran before it  0 no
+8,13,12,run_steps,Google Chrome,,true,false,false,true,true,33.5,
+8,14,13,observe,Google Chrome,,true,false,false,true,true,35.3,
+8,15,14,ax_press,Google Chrome,,false,false,false,true,true,37.1,{"delivery":"refused" "reason":"stale_snapshot" "message":"C
+8,16,15,observe,Google Chrome,,true,false,false,true,true,38.4,
+8,17,16,ax_press,Google Chrome,,false,false,false,true,true,40.2,{"delivery":"refused" "reason":"stale_snapshot" "message":"C
+8,18,17,run_steps,Google Chrome,,false,false,false,true,true,42.2,run_steps rejected before running anything: step 1 of the ba
+8,19,18,run_steps,Google Chrome,,true,false,false,true,true,44.0,
+8,20,19,observe,Google Chrome,,true,false,false,true,true,47.1,
+8,21,20,run_steps,Google Chrome,,true,false,false,true,true,50.0,
+8,22,21,run_steps,Google Chrome,,true,false,false,true,true,52.5,
+8,23,22,observe,Google Chrome,,true,false,false,true,true,54.1,
+8,24,23,verify_state,Google Chrome,,false,false,false,true,true,60.0,[verify_state: unknown] verify_state: unknown after 18 sampl
+8,25,24,verify_state,Google Chrome,,false,false,false,true,true,63.7,[verify_state: unknown] verify_state: unknown after 13 sampl
+9,1,1,list_windows,wpsoffice,,true,false,false,true,true,11.9,
+9,2,1,list_windows,TextEdit,,true,false,false,true,true,12.0,
+9,3,2,observe,TextEdit,,false,false,false,true,true,13.5,没有匹配窗口，请 list_windows 后使用实际标题
+9,4,2,observe,wpsoffice,,false,false,false,true,true,13.5,没有匹配窗口，请 list_windows 后使用实际标题
+9,5,3,observe,TextEdit,,true,false,false,true,true,14.9,
+9,6,3,observe,桌面,,false,false,false,true,true,15.0,仅限本题应用 ["wpsoffice"  "WPS Office"  "TextEdit"]
+9,7,4,observe,wpsoffice,,true,false,false,true,true,16.3,
+9,8,5,observe,wpsoffice,,true,false,false,true,true,18.2,
+9,9,6,observe,wpsoffice,,true,false,false,true,true,20.7,
+9,10,7,observe,wpsoffice,,false,false,false,true,true,22.7,目标窗口已关闭或身份无法确认，请重新 observe
+9,11,8,list_windows,wpsoffice,,true,false,false,true,true,24.0,
+9,12,9,observe,WPS Office,,true,false,false,true,true,25.8,
+9,13,10,run_steps,WPS Office,,false,false,false,true,true,29.6,run_steps rejected before running anything: step 1 of the ba
+9,14,11,run_steps,WPS Office,,true,false,false,true,true,31.5,
+9,15,12,list_windows,WPS Office,,true,false,false,true,true,34.8,
+9,16,13,run_steps,WPS Office,,true,false,false,true,true,36.6,
+9,17,14,wait,WPS Office,,true,false,false,true,true,39.3,
+9,18,15,observe,WPS Office,,true,false,false,true,true,40.9,
+9,19,16,run_steps,WPS Office,,false,false,false,true,true,43.2,run_steps rejected before running anything: step 1 of the ba
+9,20,17,send_hotkey,WPS Office,foreground,true,false,false,true,true,47.4,
+9,21,18,list_windows,WPS Office,,true,false,false,true,true,49.8,
+9,22,19,run_script,WPS Office,,false,false,false,true,true,52.3,run_script: ERROR (exception) at line 102  call to list_wind
+9,23,20,run_script,WPS Office,,false,false,false,true,true,54.0,run_script: ERROR (exception) at line 102  call 1 (list_wind
+9,24,21,run_script,WPS Office,,true,false,false,true,true,55.3,
+9,25,22,run_script,WPS Office,,true,false,false,true,true,60.9,
+9,26,23,run_script,WPS Office,,true,false,false,true,true,63.5,
+9,27,24,run_script,WPS Office,,false,false,false,true,true,67.4,run_script: ERROR (exception) at line 131  call 2 (hotkey): 
+9,28,25,run_script,WPS Office,,true,false,false,true,true,68.8,
+10,1,1,list_windows,TextEdit,,true,false,false,true,false,3.0,
+10,2,2,observe,TextEdit,,true,false,false,true,false,4.7,
+10,3,2,observe,TextEdit,,true,false,false,true,false,4.8,
+10,4,3,ax_set_value,文本编辑,,true,false,false,true,false,6.9,
+10,5,4,send_hotkey,文本编辑,,true,false,false,true,false,8.6,
+10,6,5,observe,TextEdit,,true,false,false,true,false,9.9,
+10,7,5,observe,TextEdit,,true,false,false,true,false,9.9,
+10,8,6,verify_state,文本编辑,,false,false,false,true,false,14.0,[verify_state: unsatisfied] verify_state: unsatisfied after 
+10,9,7,observe,TextEdit,,true,false,false,true,false,17.0,
+10,10,8,send_hotkey,文本编辑,,true,false,false,true,false,19.7,
+10,11,9,observe,TextEdit,,true,false,false,true,false,21.7,
+10,12,10,menu_select,TextEdit,,false,false,false,true,false,23.9,invoke_menu: path segment 1 "存储" was not found under "文件". I
+10,13,11,menu_select,TextEdit,,true,false,false,true,false,26.3,
+10,14,12,observe,TextEdit,,true,false,false,true,false,28.0,
+10,15,12,observe,TextEdit,,true,false,false,true,false,28.1,
+10,16,13,verify_state,文本编辑,,false,false,false,true,false,32.5,[verify_state: unknown] verify_state: unknown after 15 sampl
+10,17,14,verify_state,文本编辑,,false,false,false,true,false,35.5,[verify_state: unknown] verify_state: unknown after 8 sample
+10,18,16,note,文本编辑,,true,false,false,false,false,46.3,
+11,1,1,list_windows,TextEdit,,true,false,false,true,false,2.9,
+11,2,2,observe,TextEdit,,false,false,false,true,false,4.1,没有匹配窗口，请 list_windows 后使用实际标题
+11,3,2,observe,TextEdit,,false,false,false,true,false,4.2,没有匹配窗口，请 list_windows 后使用实际标题
+11,4,3,observe,TextEdit,,true,false,false,true,false,5.5,
+11,5,4,observe,TextEdit,,true,false,false,true,false,6.9,
+11,6,5,ax_set_value,文本编辑,,false,false,false,true,false,8.7,{"delivery":"refused" "reason":"stale_snapshot" "message":"请
+11,7,6,observe,TextEdit,,true,false,false,true,false,9.9,
+11,8,7,ax_set_value,文本编辑,,true,false,false,true,false,11.6,
+11,9,8,observe,TextEdit,,true,false,false,true,false,12.8,
+11,10,9,send_hotkey,文本编辑,,true,false,false,true,false,14.2,
+11,11,10,observe,TextEdit,,true,false,false,true,false,15.5,
+11,12,11,verify_state,文本编辑,,true,false,false,true,false,18.1,
+11,13,11,observe,TextEdit,,true,false,false,true,false,18.1,
+11,14,12,observe,TextEdit,,true,false,false,true,false,19.5,
+11,15,13,send_hotkey,文本编辑,foreground,true,false,false,true,false,23.8,
+11,16,14,observe,TextEdit,,true,false,false,true,false,25.1,
+11,17,15,verify_state,文本编辑,,true,false,false,true,false,27.8,
+11,18,16,observe,TextEdit,,true,false,false,true,false,29.7,
+11,19,17,verify_state,文本编辑,,true,false,false,true,false,31.4,

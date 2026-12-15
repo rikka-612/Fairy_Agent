@@ -57,14 +57,9 @@ pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
     Some(shot)
 }
 
-/// Capture an already resolved CGWindowID/HWND (0: the whole main screen), optionally
-/// cropping before encoding.
-#[cfg(any(target_os = "macos", windows))]
+/// Capture an HWND (0 for the main screen), optionally cropping before encoding.
+#[cfg(windows)]
 pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> Option<Screenshot> {
-    // 0 is the desktop target: the whole main screen.
-    #[cfg(target_os = "macos")]
-    let img = if id == 0 { super::macos::screen_image()? } else { super::macos::window_image_by_id(u32::try_from(id).ok()?)? };
-    #[cfg(windows)]
     let img = if id == 0 { super::win::screen_image()? } else { super::win::window_image(id as isize)? };
     let Some(region) = region else { return encode(img) };
     let (w, h) = (img.width() as f64, img.height() as f64);
@@ -77,11 +72,8 @@ pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> O
 }
 
 /// A window (0: the whole main screen) at full size, for reading text off it.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 pub(crate) fn raw_window(id: i64) -> Option<DynamicImage> {
-    #[cfg(target_os = "macos")]
-    return if id == 0 { super::macos::screen_image() } else { super::macos::window_image_by_id(u32::try_from(id).ok()?) };
-    #[cfg(windows)]
     return if id == 0 { super::win::screen_image() } else { super::win::window_image(id as isize) };
 }
 

@@ -10,3 +10,10 @@
 /runtime/
 /target-win/
 /voice/
+
+/cua-macos/cua-driver
+/cua-macos/LICENSE
+/cua-macos/THIRD_PARTY_NOTICES.md
+/cua-win/cua-driver.exe
+/cua-win/LICENSE
+/cua-win/THIRD_PARTY_NOTICES.md

@@ -58,6 +58,8 @@ pnpm tauri dev                    # run in development mode
 pnpm run release                  # build an installer
 ```
 
+On macOS the first Tauri development or build command fetches and verifies Cua Driver 0.73.7. To use a local archive run `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz` first. Desktop actions use Fairy’s Accessibility and Screen Recording permissions.
+
 For a Windows installer, also run `scripts/fetch-runtime.ps1` to bundle the Codex runtime for background tasks.
 
 ## Code layout

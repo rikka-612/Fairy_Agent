@@ -11,6 +11,10 @@ var commits = 0
 var queued = 0
 var rowHits: [String] = []
 var wheel = 0
+var clicks = 0
+var drags = 0
+var keys = 0
+var lastClick = [Int]()
 var target: ProbeWindow!
 var secondary: ProbeWindow?
 var editor: NSTextField!
@@ -24,7 +28,7 @@ func persist() {
         "pid": ProcessInfo.processInfo.processIdentifier, "window": target.windowNumber,
         "secondary": secondary?.windowNumber ?? 0,
         "left": left, "right": right, "commits": commits, "queued": queued,
-        "rows": rowHits, "events": events, "wheel": wheel,
+        "clicks": clicks, "drags": drags, "keys": keys, "lastClick": lastClick, "rows": rowHits, "events": events, "wheel": wheel,
         "text": editor.stringValue, "switched": switched.stringValue, "sequence": sequence
     ]
     if let bytes = try? JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]) {
@@ -34,6 +38,12 @@ func persist() {
 
 class ProbeWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDragged { drags += 1 }
+        if event.type == .keyDown { keys += 1 }
+        if event.type == .leftMouseDown && contentView?.bounds.contains(event.locationInWindow) == true {
+            clicks += 1
+            lastClick = [Int(event.locationInWindow.x), Int(event.locationInWindow.y)]
+        }
         if [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown, .keyUp].contains(event.type) {
             let type = String(describing: event.type)
             let key = "\(title):\(type)"
@@ -68,7 +78,7 @@ class Runner: NSObject, NSTextFieldDelegate {
 
 let runner = Runner()
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(CommandLine.arguments.contains("--background") ? .accessory : .regular)
 target = ProbeWindow(contentRect: NSRect(x: 110,y: 160,width: 560,height: 420),
                      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
 target.isReleasedWhenClosed = false

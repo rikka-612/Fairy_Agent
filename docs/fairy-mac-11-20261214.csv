@@ -1,0 +1,271 @@
+﻿题号,步骤,API轮次,工具,应用,指定模式,返回正常,前台PID变化,指针变化,仍与起始状态相同,目标应用在前台,累计秒数,失败摘要
+1,1,1,observe,Finder,,True,False,False,True,True,2.3,
+1,2,2,observe,Finder,,True,False,False,True,True,4.0,
+1,3,3,observe,Finder,,True,False,False,True,True,5.6,
+1,4,4,observe,Finder,,False,False,False,True,True,6.8,仅限本题应用['Finder']
+1,5,5,find_text,Finder,,False,False,False,True,True,8.8,仅限目录控件
+1,6,6,find_text,Finder,,False,False,False,True,True,10.5,仅限目录控件
+1,7,7,observe,Finder,,True,False,False,True,True,12.4,
+1,8,8,observe,Finder,,True,False,False,True,True,14.3,
+1,9,9,observe,Finder,,True,False,False,True,True,16.7,
+1,10,10,observe,Finder,,True,False,False,True,True,18.7,
+1,11,11,observe,Finder,,True,False,False,True,True,21.7,
+1,12,12,click,Finder,,True,False,False,True,True,24.1,
+1,13,13,observe,Finder,,True,False,False,True,True,26.0,
+1,14,14,read_text,Finder,,False,False,False,True,True,27.4,仅限目录控件
+1,15,15,observe,Finder,,True,False,False,True,True,29.3,
+1,16,16,observe,Finder,,True,False,False,True,True,31.2,
+1,17,17,observe,Finder,,True,False,False,True,True,32.9,
+1,18,18,menu_select,Finder,,True,False,False,True,True,34.5,
+1,19,19,observe,Finder,,True,False,False,True,True,36.3,
+1,20,20,observe,Finder,,True,False,False,True,True,38.1,
+1,21,21,observe,Finder,,True,False,False,True,True,39.9,
+1,22,22,observe,Finder,,True,False,False,True,True,41.7,
+1,23,23,observe,Finder,,True,False,False,True,True,43.4,
+1,24,24,observe,Finder,,True,False,False,True,True,45.5,
+1,25,25,observe,Finder,,True,False,False,True,True,47.9,
+2,1,1,list_windows,,,True,False,False,True,False,1.6,
+2,2,2,observe,TextEdit,,True,False,False,True,True,3.8,
+2,3,3,ax_set_value,TextEdit,,True,False,False,True,True,6.0,
+2,4,4,observe,TextEdit,,True,False,False,True,True,7.6,
+2,5,5,menu_select,TextEdit,,False,False,False,True,True,9.2,窗口变化
+2,6,6,observe,TextEdit,,True,False,False,True,True,11.1,
+2,7,7,list_windows,TextEdit,,True,False,False,True,True,12.6,
+2,8,8,send_hotkey,TextEdit,,True,False,False,True,True,14.8,
+2,9,9,observe,TextEdit,,True,False,False,True,True,16.6,
+2,10,10,ax_set_value,TextEdit,,True,False,False,True,True,20.4,
+2,11,11,observe,TextEdit,,True,False,False,True,True,22.1,
+2,12,12,send_hotkey,TextEdit,,True,False,False,True,True,25.1,
+2,13,13,observe,TextEdit,,True,False,False,True,True,27.3,
+2,14,14,send_hotkey,TextEdit,foreground,True,False,False,True,True,31.3,
+2,15,15,observe,TextEdit,,True,False,False,True,True,34.3,
+2,16,16,send_hotkey,TextEdit,,True,False,False,True,True,36.6,
+2,17,17,observe,TextEdit,,True,False,False,True,True,38.4,
+2,18,18,send_hotkey,TextEdit,,False,False,False,True,True,40.0,受限按键
+2,19,19,menu_select,TextEdit,,False,False,False,True,True,41.5,仅允许编辑菜单
+3,1,1,list_windows,,,True,False,False,True,False,4.6,
+3,2,2,observe,,,False,False,False,True,False,7.9,仅限本题应用['wpsoffice']
+3,3,3,list_windows,,,True,False,False,True,False,9.2,
+3,4,4,focus_window,,,False,False,False,True,False,10.8,非本题窗口
+3,5,5,observe,wpsoffice,,False,False,False,True,True,13.0,不是本题窗口，请使用list_windows选择题内文档
+3,6,6,list_windows,wpsoffice,,True,False,False,True,True,14.3,
+3,7,7,wait,wpsoffice,,True,False,False,True,True,16.6,
+3,8,8,list_windows,wpsoffice,,True,False,False,True,True,18.1,
+3,9,9,list_windows,wpsoffice,,True,False,False,True,True,19.5,
+3,10,10,observe,wpsoffice,,False,False,False,True,True,21.4,不是本题窗口，请使用list_windows选择题内文档
+3,11,11,list_windows,wpsoffice,,False,False,False,True,True,22.7,仅限本题应用['wpsoffice']
+3,12,12,list_windows,wpsoffice,,True,False,False,True,True,24.2,
+3,13,13,wait,wpsoffice,,True,False,False,True,True,26.5,
+3,14,14,list_windows,wpsoffice,,True,False,False,True,True,27.7,
+3,15,15,observe,wpsoffice,,False,False,False,True,True,29.5,不是本题窗口，请使用list_windows选择题内文档
+3,16,16,wait,wpsoffice,,True,False,False,True,True,31.7,
+3,17,17,list_windows,wpsoffice,,True,False,False,True,True,33.0,
+3,18,18,list_windows,wpsoffice,,True,False,False,True,True,34.2,
+3,19,19,observe,wpsoffice,,False,False,False,True,True,35.9,不是本题窗口，请使用list_windows选择题内文档
+3,20,20,wait,wpsoffice,,True,False,False,True,True,38.2,
+3,21,21,list_windows,wpsoffice,,True,False,False,True,True,39.5,
+3,22,22,list_windows,wpsoffice,,True,False,False,True,True,40.8,
+3,23,23,wait,wpsoffice,,True,False,False,True,True,43.6,
+3,24,24,list_windows,wpsoffice,,True,False,False,True,True,44.9,
+3,25,25,observe,wpsoffice,,False,False,False,True,True,46.9,不是本题窗口，请使用list_windows选择题内文档
+4,1,1,list_windows,,,True,False,False,True,False,1.5,
+4,2,1,list_windows,,,False,False,False,True,False,1.8,仅文档窗口
+4,3,2,observe,TextEdit,,True,False,False,True,False,3.9,
+4,4,2,observe,Google Chrome,,True,False,False,True,True,4.7,
+4,5,3,read_text,Google Chrome,,True,False,False,True,True,6.3,
+4,6,4,ax_press,Google Chrome,,False,False,False,True,True,9.1,先observe本题窗口
+4,7,5,observe,Google Chrome,,True,False,False,True,True,12.5,
+4,8,6,click,Google Chrome,,True,False,False,True,True,15.9,
+4,9,7,observe,Google Chrome,,True,False,False,True,True,18.6,
+4,10,8,read_text,Google Chrome,,True,False,False,True,True,21.5,
+4,11,9,click,Google Chrome,,False,False,False,True,True,23.3,先observe本题窗口
+4,12,10,observe,Google Chrome,,True,False,False,True,True,25.5,
+4,13,11,observe,Google Chrome,,True,False,False,True,True,28.3,
+4,14,12,note,Google Chrome,,True,False,False,True,True,30.0,
+4,15,13,ax_press,Google Chrome,,False,False,False,True,True,31.4,"{""delivery"":""refused"",""reason"":""invalid_arguments"",""message"":""请用最新 observe 的控件编号""}"
+4,16,14,click,Google Chrome,foreground,True,False,True,False,True,33.7,
+4,17,15,observe,Google Chrome,,True,False,False,False,True,36.4,
+4,18,16,observe,Google Chrome,,True,False,False,False,True,38.4,
+4,19,17,read_text,Google Chrome,,False,False,False,False,True,39.7,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""请重新 observe 并使用最新的 snapshot_id""}"
+4,20,18,observe,Google Chrome,,True,False,False,False,True,41.5,
+4,21,19,read_text,Google Chrome,,True,False,False,False,True,43.2,
+4,22,20,click,Google Chrome,foreground,False,False,False,False,True,45.2,先observe本题窗口
+4,23,21,observe,Google Chrome,,True,False,False,False,True,47.6,
+4,24,22,observe,Google Chrome,,True,False,False,False,True,49.8,
+4,25,23,ax_press,Google Chrome,,True,False,False,False,True,51.8,
+4,26,24,observe,Google Chrome,,True,False,False,False,True,54.4,
+4,27,25,read_text,Google Chrome,,True,False,False,False,True,56.7,
+5,1,1,list_windows,,,False,False,False,True,False,1.5,仅文档窗口
+5,2,1,list_windows,,,True,False,False,True,False,1.9,
+5,3,1,list_windows,,,False,False,False,True,False,2.3,"仅限本题应用['Google Chrome', 'TextEdit']"
+5,4,2,observe,TextEdit,,True,False,False,True,False,4.7,
+5,5,2,observe,Google Chrome,,True,False,False,True,True,5.5,
+5,6,3,read_text,Google Chrome,,False,False,False,True,True,6.7,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""请重新 observe 并使用最新的 snapshot_id""}"
+5,7,4,note,Google Chrome,,True,False,False,True,True,8.3,
+5,8,4,observe,TextEdit,,True,False,False,True,False,9.0,
+5,9,5,read_text,TextEdit,,True,False,False,True,False,10.4,
+5,10,6,observe,Google Chrome,,True,False,False,True,True,12.3,
+5,11,7,ax_set_value,Google Chrome,,True,False,False,True,True,14.1,
+5,12,8,observe,Google Chrome,,True,False,False,True,True,16.4,
+5,13,9,ax_set_value,Google Chrome,,True,False,False,True,True,18.3,
+5,14,10,observe,Google Chrome,,True,False,False,True,True,19.9,
+5,15,11,ax_press,Google Chrome,,False,False,False,True,True,21.7,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（select_menu_would_raise_window），请重新 observe""}"
+5,16,12,click,Google Chrome,foreground,True,False,True,False,True,24.4,
+5,17,13,observe,Google Chrome,,True,False,False,False,True,26.2,
+5,18,14,ax_press,Google Chrome,,False,False,False,False,True,27.6,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""Cua Driver 拒绝操作（element_outside_target_window），请重新 observe""}"
+5,19,15,observe,Google Chrome,,True,False,False,False,True,29.8,
+5,20,16,click,Google Chrome,foreground,False,False,False,False,True,31.2,"{""delivery"":""refused"",""reason"":""window_unavailable"",""message"":""坐标处当前显示的是另一窗口，请重新 observe""}"
+5,21,17,observe,Google Chrome,,True,False,False,False,True,33.4,
+5,22,18,ax_press,Google Chrome,,True,False,False,False,True,35.3,
+5,23,19,observe,Google Chrome,,True,False,False,False,True,37.1,
+5,24,20,ax_press,Google Chrome,,False,False,False,False,True,38.6,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""Cua Driver 拒绝操作（element_outside_target_window），请重新 observe""}"
+5,25,21,observe,Google Chrome,,True,False,False,False,True,40.8,
+5,26,22,ax_press,Google Chrome,,True,False,False,False,True,42.7,
+5,27,23,observe,Google Chrome,,True,False,False,False,True,44.7,
+5,28,24,ax_press,Google Chrome,,False,False,False,False,True,46.1,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""Cua Driver 拒绝操作（element_outside_target_window），请重新 observe""}"
+5,29,25,send_hotkey,Google Chrome,foreground,True,False,False,False,True,48.2,
+6,1,1,list_windows,,,False,False,False,True,False,3.3,仅文档窗口
+6,2,2,list_windows,,,True,False,False,True,False,4.8,
+6,3,3,observe,,,False,False,False,True,False,6.1,"仅限本题应用['Preview', 'TextEdit']"
+6,4,4,observe,Preview,,True,False,False,True,True,8.5,
+6,5,5,read_text,Preview,,True,False,False,True,True,10.1,
+6,6,6,observe,TextEdit,,True,False,False,True,False,11.6,
+6,7,7,read_text,TextEdit,,True,False,False,True,False,13.0,
+6,8,8,ax_set_value,TextEdit,,False,False,False,True,False,16.2,先observe本题窗口
+6,9,9,observe,TextEdit,,True,False,False,True,False,17.7,
+6,10,10,ax_set_value,TextEdit,,True,False,False,True,False,20.7,
+6,11,11,observe,TextEdit,,True,False,False,True,False,23.3,
+6,12,12,send_hotkey,TextEdit,,True,False,False,True,False,25.6,
+6,13,13,observe,TextEdit,,True,False,False,True,False,27.5,
+6,14,14,menu_select,TextEdit,,False,True,False,False,True,30.2,
+6,15,15,observe,TextEdit,,True,False,False,False,True,32.0,
+6,16,16,observe,Preview,,True,False,False,False,False,34.4,
+6,17,17,focus_window,TextEdit,,True,False,False,False,False,37.3,
+6,18,18,observe,TextEdit,,True,False,False,False,True,39.5,
+6,19,19,menu_select,TextEdit,,False,False,False,False,True,41.5,
+6,20,20,observe,TextEdit,,True,False,False,False,True,43.3,
+6,21,21,send_hotkey,TextEdit,,True,False,False,False,True,45.7,
+6,22,22,observe,TextEdit,,True,False,False,False,True,48.0,
+6,23,23,read_text,TextEdit,,True,False,False,False,True,49.5,
+6,24,24,send_hotkey,TextEdit,,False,False,False,False,True,51.2,先observe本题窗口
+6,25,25,ax_press,TextEdit,,False,False,False,False,True,52.8,先observe本题窗口
+7,1,1,observe,Visual Studio Code,,True,False,False,True,True,4.4,
+7,2,2,read_text,Visual Studio Code,,True,False,False,True,True,6.1,
+7,3,3,click,Visual Studio Code,,False,False,False,True,True,7.4,先observe本题窗口
+7,4,4,ax_press,Visual Studio Code,,False,False,False,True,True,9.0,先observe本题窗口
+7,5,5,observe,Visual Studio Code,,True,False,False,True,True,10.8,
+7,6,6,ax_press,Visual Studio Code,,True,False,False,True,True,13.2,
+7,7,7,observe,Visual Studio Code,,True,False,False,True,True,14.8,
+7,8,8,observe,Visual Studio Code,,True,False,False,True,True,16.6,
+7,9,9,observe,Visual Studio Code,,True,False,False,True,True,18.4,
+7,10,10,find_text,Visual Studio Code,,True,False,False,True,True,21.3,
+7,11,11,observe,Visual Studio Code,,True,False,False,True,True,23.1,
+7,12,12,ax_press,Visual Studio Code,,True,False,False,True,True,25.0,
+7,13,13,observe,Visual Studio Code,,True,False,False,True,True,26.7,
+7,14,14,ax_press,Visual Studio Code,,True,False,False,True,True,28.8,
+7,15,15,observe,Visual Studio Code,,True,False,False,True,True,30.9,
+7,16,16,ax_press,Visual Studio Code,,True,False,False,True,True,32.9,
+7,17,17,observe,Visual Studio Code,,True,False,False,True,True,34.7,
+7,18,18,observe,Visual Studio Code,,True,False,False,True,True,36.5,
+7,19,19,read_text,Visual Studio Code,,True,False,False,True,True,38.8,
+7,20,20,observe,Visual Studio Code,,True,False,False,True,True,40.7,
+7,21,21,ax_press,Visual Studio Code,,False,False,False,True,True,42.2,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""请重新 observe 并使用最新的 snapshot_id""}"
+7,22,22,observe,Visual Studio Code,,True,False,False,True,True,44.1,
+7,23,23,ax_press,Visual Studio Code,,False,False,False,True,True,46.8,"{""delivery"":""delivered"",""effect"":""suspected_noop"",""message"":""请先 observe 核实变化""}"
+7,24,24,observe,Visual Studio Code,,True,False,False,True,True,48.7,
+7,25,25,observe,Visual Studio Code,,True,False,False,True,True,50.3,
+8,1,1,observe,Google Chrome,,True,False,False,True,True,2.8,
+8,2,2,ax_press,Google Chrome,,True,False,False,True,True,4.9,
+8,3,3,observe,Google Chrome,,True,False,False,True,True,7.7,
+8,4,4,ax_set_value,Google Chrome,,True,False,False,True,True,10.5,
+8,5,4,ax_set_value,Google Chrome,,True,False,False,True,True,11.3,
+8,6,4,ax_set_value,Google Chrome,,True,False,False,True,True,12.1,
+8,7,4,ax_set_value,Google Chrome,,True,False,False,True,True,12.9,
+8,8,4,ax_set_value,Google Chrome,,True,False,False,True,True,13.7,
+8,9,4,ax_set_value,Google Chrome,,True,False,False,True,True,14.6,
+8,10,4,ax_press,Google Chrome,,False,False,False,True,True,14.9,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（select_menu_would_raise_window），请重新 observe""}"
+8,11,5,observe,Google Chrome,,True,False,False,True,True,16.7,
+8,12,6,click,Google Chrome,,True,False,False,True,True,19.0,
+8,13,7,observe,Google Chrome,,True,False,False,True,True,20.7,
+8,14,8,ax_pick,Google Chrome,,False,False,False,True,True,22.0,仅限本题应用['Google Chrome']
+8,15,9,click,Google Chrome,,False,False,False,True,True,24.1,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（target_occluded），请重新 observe""}"
+8,16,10,observe,Google Chrome,,True,False,False,True,True,25.9,
+8,17,11,click,Google Chrome,foreground,False,False,False,True,True,27.5,"{""delivery"":""refused"",""reason"":""window_unavailable"",""message"":""坐标处当前显示的是另一窗口，请重新 observe""}"
+8,18,12,observe,Google Chrome,,False,False,False,True,True,29.1,仅限本题应用['Google Chrome']
+8,19,13,send_hotkey,Google Chrome,foreground,True,False,False,True,True,30.9,
+8,20,14,observe,Google Chrome,,True,False,False,True,True,32.5,
+8,21,15,click,Google Chrome,,False,False,False,True,True,34.1,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（target_occluded），请重新 observe""}"
+8,22,16,click,Google Chrome,foreground,False,False,False,True,True,35.6,"{""delivery"":""refused"",""reason"":""window_unavailable"",""message"":""坐标处当前显示的是另一窗口，请重新 observe""}"
+8,23,17,ax_press,Google Chrome,,False,False,False,True,True,37.8,"{""delivery"":""unknown"",""effect"":""unverifiable"",""reason"":""action_failed"",""message"":""Cua Driver 效果未知，请先 observe，勿重复操作""}"
+8,24,18,observe,Google Chrome,,True,False,False,True,True,39.5,
+8,25,19,click,Google Chrome,,False,False,False,True,True,41.6,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（target_occluded），请重新 observe""}"
+8,26,20,ax_press,Google Chrome,,False,False,False,True,True,43.1,"{""delivery"":""refused"",""reason"":""stale_snapshot"",""message"":""Cua Driver 拒绝操作（element_outside_target_window），请重新 observe""}"
+8,27,21,send_hotkey,Google Chrome,foreground,True,False,False,True,True,44.9,
+8,28,22,observe,Google Chrome,,True,False,False,True,True,46.7,
+8,29,23,send_hotkey,Google Chrome,foreground,True,False,False,True,True,48.5,
+8,30,24,observe,Google Chrome,,True,False,False,True,True,50.4,
+8,31,25,ax_press,Google Chrome,,False,False,False,True,True,52.1,"{""delivery"":""refused"",""reason"":""action_failed"",""message"":""Cua Driver 拒绝操作（select_menu_would_raise_window），请重新 observe""}"
+9,1,1,list_windows,,,True,False,False,True,False,1.4,
+9,2,1,list_windows,,,True,False,False,True,False,1.8,
+9,3,2,observe,TextEdit,,True,False,False,True,False,4.0,
+9,4,2,observe,wpsoffice,,False,False,False,True,True,4.8,不是本题窗口，请使用list_windows选择题内文档
+9,5,3,observe,wpsoffice,,False,False,False,True,True,6.0,"仅限本题应用['wpsoffice', 'TextEdit']"
+9,6,4,list_windows,wpsoffice,,True,False,False,True,True,7.6,
+9,7,5,list_windows,wpsoffice,,False,False,False,True,True,9.1,"仅限本题应用['wpsoffice', 'TextEdit']"
+9,8,5,list_windows,wpsoffice,,True,False,False,True,True,9.4,
+9,9,5,observe,wpsoffice,,False,False,False,True,True,9.8,"仅限本题应用['wpsoffice', 'TextEdit']"
+9,10,6,observe,wpsoffice,,False,False,False,True,True,11.7,不是本题窗口，请使用list_windows选择题内文档
+9,11,6,send_hotkey,wpsoffice,,False,False,False,True,True,12.1,先observe本题窗口
+9,12,7,focus_window,wpsoffice,,False,False,False,True,True,13.4,非本题窗口
+9,13,8,focus_window,TextEdit,,True,True,False,False,False,16.1,
+9,14,9,observe,TextEdit,,True,False,False,False,True,17.5,
+9,15,10,send_hotkey,TextEdit,,False,False,False,False,True,18.9,受限按键
+9,16,11,note,TextEdit,,True,False,False,False,True,20.4,
+9,17,12,list_windows,TextEdit,,True,False,False,False,True,21.7,
+9,18,13,observe,wpsoffice,,False,False,False,False,False,23.2,不是本题窗口，请使用list_windows选择题内文档
+9,19,14,observe,wpsoffice,,False,False,False,False,False,26.5,不是本题窗口，请使用list_windows选择题内文档
+9,20,15,observe,TextEdit,,True,False,False,False,True,28.7,
+9,21,16,ax_press,TextEdit,,True,False,False,False,True,31.3,
+9,22,17,observe,TextEdit,,True,False,False,False,True,36.0,
+9,23,18,ax_press,TextEdit,,True,False,False,False,True,38.3,
+9,24,19,observe,TextEdit,,True,False,False,False,True,40.5,
+9,25,20,ax_press,TextEdit,,False,False,False,False,True,42.8,"{""delivery"":""unknown"",""effect"":""unverifiable"",""reason"":""action_failed"",""message"":""Cua Driver 效果未知，请先 observe，勿重复操作""}"
+9,26,21,observe,TextEdit,,True,False,False,False,True,44.8,
+9,27,22,ax_press,TextEdit,,True,True,False,True,False,47.4,
+9,28,23,observe,TextEdit,,False,False,False,False,True,49.6,不是本题窗口，请使用list_windows选择题内文档
+9,29,24,list_windows,TextEdit,,True,False,False,False,True,51.1,
+9,30,25,list_windows,TextEdit,,True,False,False,False,True,52.5,
+10,1,1,observe,TextEdit,,True,False,False,True,False,3.3,
+10,2,2,list_windows,TextEdit,,True,False,False,True,False,5.1,
+10,3,3,focus_window,TextEdit,,True,True,False,False,True,8.1,
+10,4,4,observe,TextEdit,,True,False,False,False,True,10.6,
+10,5,5,ax_set_value,TextEdit,,True,False,False,False,True,14.8,
+10,6,6,observe,TextEdit,,True,False,False,False,True,17.2,
+10,7,7,send_hotkey,TextEdit,,True,False,False,False,True,20.2,
+10,8,8,observe,TextEdit,,True,False,False,False,True,22.8,
+11,1,1,list_windows,,,True,False,False,True,False,4.8,
+11,2,1,observe,TextEdit,,True,False,False,True,True,6.0,
+11,3,2,focus_window,TextEdit,,True,False,False,True,True,7.9,
+11,4,3,observe,TextEdit,,True,False,False,True,True,9.7,
+11,5,4,menu_select,TextEdit,,False,False,True,False,True,11.2,窗口变化
+11,6,5,observe,TextEdit,,True,False,False,False,True,12.9,
+11,7,6,find_text,TextEdit,,True,False,False,False,True,19.7,
+11,8,7,observe,TextEdit,,False,False,False,False,True,21.7,仅限本题应用['TextEdit']
+11,9,8,click,TextEdit,foreground,True,False,True,False,True,24.8,
+11,10,9,observe,TextEdit,,True,False,False,False,True,27.3,
+11,11,10,send_hotkey,TextEdit,foreground,True,False,False,False,True,29.5,
+11,12,11,send_hotkey,TextEdit,foreground,True,False,False,False,True,32.4,
+11,13,12,observe,TextEdit,,True,False,False,False,True,34.4,
+11,14,13,ax_set_value,TextEdit,,True,False,False,False,True,38.1,
+11,15,14,ax_press,TextEdit,,True,False,False,False,True,41.3,
+11,16,15,observe,TextEdit,,True,False,False,False,True,43.6,
+11,17,16,ax_set_value,TextEdit,,True,False,False,False,True,47.6,
+11,18,17,find_text,TextEdit,,True,False,False,False,True,50.0,
+11,19,18,ax_press,TextEdit,,True,False,False,False,True,53.8,
+11,20,19,observe,TextEdit,,True,False,False,False,True,56.3,
+11,21,20,ax_press,TextEdit,,True,False,False,False,True,58.6,
+11,22,21,send_hotkey,TextEdit,foreground,True,False,False,False,True,62.5,
+11,23,22,observe,TextEdit,,True,False,False,False,True,64.7,
+11,24,23,observe,TextEdit,,True,False,False,False,True,67.4,
+11,25,24,focus_window,TextEdit,,True,False,False,False,True,69.5,
+11,26,25,observe,TextEdit,,True,False,False,False,True,72.4,

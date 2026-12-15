@@ -648,11 +648,15 @@ impl CdpSession {
                 const val = secret ? (el.value ? '（已填写，内容隐藏）' : '')
                     : (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value || '').slice(0, 120)
                     : el.isContentEditable ? String(el.innerText || '').slice(0, 120) : '';
-                if (!label && !val && tag !== 'input' && tag !== 'textarea') continue;
+                if (!label && !val && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
                 // Rows repeat the same short control ("编辑", "收藏"); say which row it is in.
                 const row = el.closest('tr,li,[role="row"],[role="listitem"],article');
                 const context = row && row !== el ? String(row.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 50) : '';
                 let shown = context && label.length <= 12 && !context.startsWith(label) ? label + '（' + context + '）' : label;
+                if (tag === 'select' && !el.multiple) {{
+                    const choices = Array.from(el.options).filter(o => !o.matches(':disabled')).map(o => o.label);
+                    shown += ' 可选 ' + choices.join(' / ').slice(0, 180);
+                }}
                 if (q && !shown.toLowerCase().includes(q) && !val.toLowerCase().includes(q)) continue;
                 // Where a link goes, so the task can open it directly.
                 const link = tag === 'a' ? fairyHref(el) : '';
@@ -695,6 +699,7 @@ impl CdpSession {
                     value: item["value"].as_str().unwrap_or_default().to_string(),
                     actions,
                     frame,
+                    #[cfg(windows)]
                     path: Vec::new(),
                     #[cfg(any(target_os = "macos", windows))]
                     identity: super::platform::ElementIdentity::default_empty(),
@@ -775,13 +780,21 @@ impl CdpSession {
             const el = fairyRef('{token}');
             if (!el) return false;
             const value = {val_json};
+            if (el.tagName === 'SELECT') {{
+                if (el.multiple || el.matches(':disabled')) return '只支持可用的单选下拉框';
+                const matches = Array.from(el.options).filter(o => o.value === value || o.label.trim() === value.trim());
+                if (matches.length !== 1 || matches[0].matches(':disabled')) return '没有唯一且可用的匹配选项';
+                const option = matches[0];
+                if (option.selected) return true;
+                el.selectedIndex = option.index;
+                el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                return el.isConnected && option.selected && el.options[el.selectedIndex] === option
+                    || '已触发选择，页面未确认结果，请重新 observe';
+            }}
             el.focus();
             const doc = el.ownerDocument;
-            if (el.tagName === 'SELECT') {{
-                const option = Array.from(el.options).find(o => o.value === value || o.text.trim() === value.trim());
-                if (!option) return false;
-                el.value = option.value;
-            }} else if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
                 const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                 Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
             }} else if (el.isContentEditable) {{
@@ -806,10 +819,11 @@ impl CdpSession {
             el.dispatchEvent(new Event('change', {{ bubbles: true }}));
             return true;
         }})()"#, DEEP_JS = DEEP_JS);
-        if self.eval_value(&js)?.as_bool() != Some(true) {
-            return Err("找不到或无法写入该元素，请重新 observe".into());
+        match self.eval_value(&js)? {
+            Value::Bool(true) => Ok(format!("已在后台设置元素 #{ref_id} 的值")),
+            Value::String(reason) => Err(reason),
+            _ => Err("找不到或无法写入该元素，请重新 observe".into()),
         }
-        Ok(format!("已在后台向元素 #{ref_id} 写入文本"))
     }
 
     /// Accept the next confirm/prompt the page opens (the agent's `accept_dialog`).
@@ -2079,6 +2093,31 @@ mod new_tools_live {
             }
         });
         port
+    }
+
+    #[test]
+    #[ignore]
+    fn cdp_select_live() {
+        let root = std::env::temp_dir().join(format!("fairy-select-{}", std::process::id()));
+        let stop = AtomicBool::new(false);
+        let mut s = CdpSession::launch(&root.join("profile"), &stop).unwrap();
+        s.open_url(&format!("http://127.0.0.1:{}/", serve()), &stop).unwrap();
+        s.eval_value(r#"document.body.innerHTML = `<select aria-label="Color" onchange="window.changes++">
+            <option value="">Choose</option><option value="b">Blue</option>
+            <option disabled>Gray</option><option>Red</option><option>Red</option></select>`;
+            window.changes = 0"#).unwrap();
+        let page = s.observe(1, Some("Color")).unwrap();
+        let el = &page.elements[0];
+        assert!(el.label.contains("Blue") && !el.label.contains("Gray"));
+        for bad in ["Gray", "Red", "Missing"] {
+            assert!(s.ax_set_value(1, el.id, bad).is_err());
+        }
+        s.ax_set_value(1, el.id, "Blue").unwrap();
+        s.ax_set_value(1, el.id, "b").unwrap();
+        assert_eq!(s.eval_value("window.changes").unwrap(), 1);
+        assert_eq!(s.eval_value("document.querySelector('select').value").unwrap(), "b");
+        drop(s);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `cargo test --lib cdp_new_tools_live -- --ignored --nocapture`

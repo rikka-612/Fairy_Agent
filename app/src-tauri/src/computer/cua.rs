@@ -1,0 +1,1706 @@
+//! One local MCP process per macOS desktop task. No input retry after a lost reply.
+use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
+use super::*;
+use serde_json::json;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+};
+
+const CUA_MAX_ELEMENTS: usize = 250;
+#[cfg(target_os = "macos")]
+const MOD_KEY: &str = "cmd";
+#[cfg(windows)]
+const MOD_KEY: &str = "ctrl";
+
+pub(crate) struct BatchOutcome {
+    pub(crate) ok: bool,
+    pub(crate) text: String,
+    rejected_before_execution: bool,
+    pub(crate) expect_passed: bool,
+    pub(crate) observation: Option<Observation>,
+}
+
+impl BatchOutcome {
+    fn parse(obs: &Observation, geometry: WindowGeometry, mut reply: Value) -> Self {
+        let mut text = content_text(&reply);
+        let state = &reply["structuredContent"];
+        if text.is_empty() {
+            text = state.to_string();
+        }
+        let ok = reply["isError"] != true && state["ok"] == true && state["failed_step"].is_null();
+        let rejected_before_execution = state["code"] == "invalid_batch" && state["executed"] == 0;
+        // An earlier postcondition cannot attest to later actions.
+        let expect_passed = ok && state["steps"].as_array().and_then(|steps| steps.last())
+            .and_then(|step| step["expect"].as_array())
+            .is_some_and(|checks| !checks.is_empty() && checks.iter().all(|c| c["ok"] == true));
+        // A partially executed batch can still carry a useful same-window read.
+        let observation = if state["observation"]["ok"] == true {
+            let fresh = reply["structuredContent"]["observation"]["state"].take();
+            reply["structuredContent"] = fresh;
+            parse_observation(obs.target, geometry, reply, Some(obs), false).ok()
+        } else {
+            None
+        };
+        Self { ok, text, rejected_before_execution, expect_passed, observation }
+    }
+
+    pub(crate) fn apply(self, progress: &mut super::super::progress::Progress,
+        last: &mut Option<Observation>, snapshot_id: &mut u64) -> (bool, String) {
+        if self.rejected_before_execution {
+            return (false, self.text);
+        }
+        progress.record_batch(self.ok, self.observation.is_some(), self.expect_passed);
+        let mut text = self.text;
+        *last = self.observation;
+        if let Some(fresh) = last {
+            *snapshot_id += 1;
+            fresh.snapshot_id = *snapshot_id;
+            text.push_str(&format!("\n最新 snapshot_id: {snapshot_id}"));
+        } else {
+            text.push_str("\n没有可用的新快照，请先 observe 确认现状，勿重放已执行步骤。");
+        }
+        (self.ok, text)
+    }
+}
+
+fn executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    #[cfg(target_os = "macos")]
+    let (root, rel) = {
+        let root = if dir.ends_with("Contents/MacOS") {
+            dir.parent()?.join("Resources")
+        } else if cfg!(debug_assertions) {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        } else {
+            return None;
+        };
+        (root, "cua-macos/cua-driver")
+    };
+    #[cfg(windows)]
+    let (root, rel) = {
+        let candidate = dir.join("cua-win/cua-driver.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let root = if cfg!(debug_assertions) {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        } else {
+            dir.to_path_buf()
+        };
+        (root, "cua-win/cua-driver.exe")
+    };
+    let path = root.join(rel);
+    path.is_file().then_some(path)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Driver(Arc<Mutex<Option<Client>>>);
+
+struct Client {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl Client {
+    async fn start(path: &Path) -> io::Result<Self> {
+        let mut cmd = Command::new(path);
+        cmd.env_clear();
+        #[cfg(target_os = "macos")]
+        let env_keys: &[&str] = &["HOME", "TMPDIR", "USER", "LANG", "__CF_USER_TEXT_ENCODING"];
+        #[cfg(windows)]
+        let env_keys: &[&str] = &[
+            "SYSTEMROOT",
+            "WINDIR",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PATH",
+            "COMSPEC",
+            "ProgramData",
+        ];
+        for key in env_keys {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let mut child = cmd
+            .args(["mcp", "--direct"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut client = Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            _child: child,
+            id: 0,
+        };
+        client
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion":"2025-06-18", "capabilities":{},
+                    "clientInfo":{"name":"Fairy","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        client
+            .stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n")
+            .await?;
+        Ok(client)
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.id += 1;
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc":"2.0","id":self.id,"method":method,"params":params
+        }))?;
+        bytes.push(b'\n');
+        self.stdin.write_all(&bytes).await?;
+        loop {
+            bytes.clear();
+            (&mut self.stdout).take(32 * 1024 * 1024).read_until(b'\n', &mut bytes).await?;
+            if bytes.last() != Some(&b'\n') {
+                return Err(io::Error::other("驱动断开或回包过大"));
+            }
+            let mut msg: Value = serde_json::from_slice(&bytes)?;
+            if msg.get("id").is_none() {
+                continue;
+            }
+            if msg["id"] != self.id || !msg["result"].is_object() {
+                return Err(io::Error::other("驱动协议异常"));
+            }
+            return Ok(msg["result"].take());
+        }
+    }
+
+    async fn call(&mut self, name: &str, arguments: Value) -> io::Result<Value> {
+        self.rpc("tools/call", json!({"name":name,"arguments":arguments})).await
+    }
+}
+
+fn unsupported(message: &str) -> ActionResult {
+    background_unsupported(format!("Cua Driver：{message}"))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Capture {
+    pub(crate) png: Arc<Vec<u8>>,
+    id: String,
+    width: u64,
+    height: u64,
+}
+
+fn image(reply: &Value) -> Result<String, String> {
+    reply["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|part| {
+            let mime = part["mimeType"].as_str()?;
+            let data = part["data"].as_str()?;
+            matches!(mime, "image/png" | "image/jpeg").then(|| format!("data:{mime};base64,{data}"))
+        })
+        .ok_or_else(|| "Cua Driver 未返回截图，请检查 Fairy 的屏幕录制权限".into())
+}
+
+pub(crate) fn content_text(reply: &Value) -> String {
+    reply["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn target_args(target: WindowTarget) -> Value {
+    json!({"pid":target.pid,"window_id":target.id})
+}
+
+// Long form, shorthand, checks and the trailing read all inherit the same window.
+fn bind_batch(value: &mut Value, obs: &Observation, foreground: &mut bool) -> Result<(), String> {
+    let object = match value {
+        Value::Array(items) => return items.iter_mut().try_for_each(|item| bind_batch(item, obs, foreground)),
+        Value::Object(object) => object,
+        _ => return Ok(()),
+    };
+    *foreground |= object.get("delivery_mode").is_some_and(|mode| mode == "foreground");
+    if let Some(pid) = object.get("pid") {
+        if pid != &json!(obs.target.pid) {
+            return Err("不允许跨进程操作".into());
+        }
+    }
+    if let Some(window_id) = object.get("window_id") {
+        if window_id != &json!(obs.target.id) {
+            return Err("不允许跨窗口操作".into());
+        }
+    }
+    if let Some(app) = object.remove("app") {
+        if !app.as_str().is_some_and(|name| !name.is_empty() && super::super::norm_app(name) == super::super::norm_app(&obs.app_name)) {
+            return Err("不允许跨应用操作".into());
+        }
+    }
+    if object.remove("window").is_some_and(|title| title != obs.window_title) {
+        return Err("不允许跨窗口操作".into());
+    }
+    if object.remove("snapshot_id").is_some_and(|id| id != obs.snapshot_id) {
+        return Err("快照已过期，请使用最新观察结果".into());
+    }
+    if let Some(ref_id) = object.get("ref_id").and_then(Value::as_u64) {
+        let element = obs
+            .elements
+            .iter()
+            .find(|e| e.id as u64 == ref_id)
+            .ok_or_else(|| {
+                "步骤中的 ref_id 不在最新快照里，请改用 role/name 或重新 observe".to_string()
+            })?;
+        object.remove("ref_id");
+        object.insert("element_token".to_string(), json!(element.identity.token()));
+    }
+    object.values_mut().try_for_each(|item| bind_batch(item, obs, foreground))
+}
+
+fn normalize_step_tool(fields: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    for (alias, tool) in [
+        ("ax_set_value", "set_value"),
+        ("ax_press", "click"),
+        ("send_hotkey", "hotkey"),
+    ] {
+        if fields.get("tool").is_some_and(|name| name == alias) {
+            fields.insert("tool".into(), json!(tool));
+        }
+        if let Some(params) = fields.remove(alias) {
+            if fields.insert(tool.into(), params).is_some() {
+                return Err("单步包含重复动作".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn step_tool_and_params(
+    step: &mut Value,
+) -> Result<Option<(String, &mut serde_json::Map<String, Value>)>, String> {
+    let fields = step.as_object_mut().ok_or("批次单步必须是对象")?;
+    normalize_step_tool(fields)?;
+    let tool = fields
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            fields
+                .iter()
+                .find(|(key, value)| {
+                    !matches!(key.as_str(), "tool" | "args" | "expect" | "wait_for")
+                        && value.is_object()
+                })
+                .map(|(key, _)| key.clone())
+        });
+    let Some(tool) = tool else {
+        return Ok(None);
+    };
+    let param_key = if fields.get(&tool).is_some_and(Value::is_object) {
+        tool.clone()
+    } else if fields.get("args").is_some_and(Value::is_object) {
+        "args".to_string()
+    } else {
+        return Ok(None);
+    };
+    let Some(Value::Object(params)) = fields.get_mut(&param_key) else {
+        return Ok(None);
+    };
+    Ok(Some((tool, params)))
+}
+
+fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>) {
+    if let Some(mode) = params.remove("mode") {
+        if !params.contains_key("delivery_mode") {
+            params.insert("delivery_mode".into(), mode);
+        }
+    }
+    match tool {
+        "hotkey" => {
+            if !params.contains_key("keys") {
+                if let Some(key) = params.remove("key").and_then(|v| v.as_str().map(str::to_string)) {
+                    let mut keys: Vec<Value> = params
+                        .remove("modifiers")
+                        .and_then(|v| v.as_array().cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|m| match m.as_str() {
+                            Some("mod") => json!(MOD_KEY),
+                            _ => m,
+                        })
+                        .collect();
+                    keys.push(json!(key));
+                    params.insert("keys".into(), Value::Array(keys));
+                }
+            } else {
+                params.remove("key");
+                params.remove("modifiers");
+            }
+        }
+        "type_text" => {
+            params.remove("replace");
+            params.remove("press_enter");
+        }
+        "press_key" => {
+            params.remove("repeat");
+        }
+        _ => {}
+    }
+}
+
+fn prepare_run_steps(
+    obs: &Observation,
+    args: &Value,
+) -> Result<(Value, bool), String> {
+    if obs.target.is_desktop() {
+        return Err("run_steps 仅支持具体应用窗口，请先 observe 目标应用".into());
+    }
+    if !args["steps"].as_array().is_some_and(|steps| (1..=64).contains(&steps.len())) {
+        return Err("steps 必须包含 1 到 64 个步骤".into());
+    }
+    let mut args = args.clone();
+    let mut expanded: Vec<Value> = Vec::new();
+    for mut step in args["steps"].as_array().unwrap().iter().cloned() {
+        if let Some((tool, params)) = step_tool_and_params(&mut step)? {
+            let replace = params.get("replace").and_then(Value::as_bool).unwrap_or(false);
+            let press_enter = params.get("press_enter").and_then(Value::as_bool).unwrap_or(false);
+            let repeat = params
+                .get("repeat")
+                .and_then(Value::as_u64)
+                .filter(|&count| count >= 2)
+                .map(|count| count.clamp(1, 10) as usize);
+            normalize_step_params(&tool, params);
+            let delivery_mode = params.get("delivery_mode").cloned();
+
+            if tool == "type_text" {
+                if replace {
+                    let mut hotkey = json!({"hotkey": {"keys": [MOD_KEY, "a"]}});
+                    if let Some(mode) = &delivery_mode {
+                        hotkey["hotkey"]["delivery_mode"] = mode.clone();
+                    }
+                    expanded.push(hotkey);
+                }
+                expanded.push(step);
+                if press_enter {
+                    let mut press = json!({"press_key": {"key": "return"}});
+                    if let Some(mode) = &delivery_mode {
+                        press["press_key"]["delivery_mode"] = mode.clone();
+                    }
+                    expanded.push(press);
+                }
+            } else if let Some(count) = repeat {
+                for _ in 0..count {
+                    expanded.push(step.clone());
+                }
+            } else {
+                expanded.push(step);
+            }
+        } else {
+            expanded.push(step);
+        }
+    }
+    if expanded.len() > 64 {
+        return Err("steps 展开后不能超过 64 步".into());
+    }
+    args["steps"] = Value::Array(expanded);
+
+    let top_foreground = args["delivery_mode"] == "foreground" || args["mode"] == "foreground";
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("mode");
+    }
+    let foreground_fallback = args["foreground_fallback"] == true;
+    let mut needs_foreground = top_foreground || foreground_fallback;
+    bind_batch(&mut args, obs, &mut needs_foreground)?;
+
+    let mut payload = json!({
+        "pid": obs.target.pid,
+        "window_id": obs.target.id,
+        "steps": args["steps"].take(),
+        "delivery_mode": if top_foreground { "foreground" } else { "background" },
+        "foreground_fallback": foreground_fallback,
+    });
+    if let Some(delay) = args.get("delay_ms").and_then(Value::as_u64) {
+        payload["delay_ms"] = json!(delay.min(2000));
+    }
+    let had_observe = match args.get("observe") {
+        Some(Value::Bool(false)) | Some(Value::Null) => false,
+        _ => true,
+    };
+    if had_observe {
+        let mut observe = args
+            .get("observe")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if observe.get("include_screenshot").is_none() {
+            observe["include_screenshot"] = json!(false);
+        }
+        if observe.get("tree_format").is_none() {
+            observe["tree_format"] = json!("both");
+        }
+        payload["observe"] = observe;
+    }
+    Ok((payload, needs_foreground))
+}
+
+fn parse_verify_status(reply: &Value) -> String {
+    if reply["isError"] == true {
+        return "unknown".into();
+    }
+    match reply["structuredContent"]["status"].as_str() {
+        Some("satisfied") => "satisfied".into(),
+        Some("unsatisfied") => "unsatisfied".into(),
+        _ => "unknown".into(),
+    }
+}
+
+fn wrap_scoped_script(
+    allowed_app: &str,
+    observed_app: Option<&str>,
+    allowed_pid: Option<i64>,
+    allow_foreground: bool,
+    script: &str,
+) -> String {
+    let allowed_pid = allowed_pid.filter(|&pid| pid > 0);
+    let mut apps: Vec<String> = Vec::new();
+    let primary = allowed_app.trim();
+    if !primary.is_empty() {
+        apps.push(primary.to_string());
+    }
+    if let Some(obs) = observed_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if !apps.iter().any(|a| a.eq_ignore_ascii_case(obs)) {
+            apps.push(obs.to_string());
+        }
+    }
+    let apps_json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".into());
+    let pid = allowed_pid.map(|pid| pid.to_string()).unwrap_or_else(|| "null".into());
+    let foreground_guard = if allow_foreground {
+        ""
+    } else {
+        r#"    if (value.delivery_mode === "foreground") {
+      __deny("foreground delivery is disabled");
+    }
+"#
+    };
+    format!(
+        r#"return await (async (__rawCua) => {{
+  const __allowedApps = {apps_json};
+  const __allowedPid = {pid};
+  const __norm = (value) => String(value == null ? "" : value)
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/\.app$/, "")
+    .replace(/\.exe$/, "");
+  const __sameApp = (value) => {{
+    if (typeof value !== "string") return false;
+    const left = __norm(value);
+    if (!left) return false;
+    for (const allowed of __allowedApps) {{
+      const right = __norm(allowed);
+      if (!right) continue;
+      if (left === right || (left.length >= 3 && right.length >= 3 && (left.includes(right) || right.includes(left)))) {{
+        return true;
+      }}
+    }}
+    return false;
+  }};
+  const __deny = (message) => {{
+    throw new Error("cua scope: " + message);
+  }};
+  const __check = (value, depth) => {{
+    if (!value || typeof value !== "object" || depth > 8) return;
+    if (Object.prototype.hasOwnProperty.call(value, "pid") && value.pid != null && __allowedPid !== null && Number(value.pid) !== __allowedPid) {{
+      __deny("cross-process access");
+    }}
+    if (typeof value.app === "string" && !__sameApp(value.app)) {{
+      __deny("cross-app access");
+    }}
+    if (typeof value.app_name === "string" && !__sameApp(value.app_name)) {{
+      __deny("cross-app access");
+    }}
+{foreground_guard}    for (const key of Object.keys(value)) {{
+      if (key === "expect") continue;
+      const child = value[key];
+      if (child && typeof child === "object") __check(child, depth + 1);
+    }}
+  }};
+  const __map = (value, fn) => value && typeof value.then === "function" ? value.then(fn) : fn(value);
+  const __filterApps = (value) => {{
+    if (!Array.isArray(value)) return value;
+    return value.filter((item) => {{
+      if (typeof item === "string") return __sameApp(item);
+      if (!item || typeof item !== "object") return false;
+      if (__allowedPid !== null && item.pid != null) return Number(item.pid) === __allowedPid;
+      const appName = item.app_name ?? item.app ?? item.name ?? item.bundle_name;
+      return typeof appName === "string" && __sameApp(appName);
+    }});
+  }};
+  const __filterWindows = (value) => {{
+    if (!Array.isArray(value)) return value;
+    return value.filter((item) => {{
+      if (!item || typeof item !== "object") return false;
+      if (__allowedPid !== null && item.pid != null) return Number(item.pid) === __allowedPid;
+      const appName = item.app_name ?? item.app;
+      return typeof appName === "string" && __sameApp(appName);
+    }});
+  }};
+  const __checkSelector = (args) => {{
+    for (const arg of args) {{
+      if (typeof arg === "string") {{
+        if (!__sameApp(arg)) __deny("cross-app access");
+      }} else if (arg && typeof arg === "object") {{
+        if (__allowedPid !== null && arg.pid != null) {{
+          if (Number(arg.pid) !== __allowedPid) __deny("cross-process access");
+          continue;
+        }}
+        const appName = arg.app ?? arg.app_name ?? arg.name;
+        if (typeof appName === "string" && !__sameApp(appName)) __deny("cross-app access");
+      }}
+    }}
+    __check(args, 0);
+  }};
+  const __checkAppHandle = (app) => {{
+    if (!app || typeof app !== "object") return app;
+    if (__allowedPid !== null && app.pid != null) {{
+      if (Number(app.pid) !== __allowedPid) __deny("cross-process access");
+      return app;
+    }}
+    const appName = app.app_name ?? app.app ?? app.name;
+    if (typeof appName === "string" && !__sameApp(appName)) __deny("cross-app access");
+    return app;
+  }};
+  const __scoped = {{
+    getApp(...args) {{
+      __checkSelector(args);
+      return __map(__rawCua.getApp(...args), __checkAppHandle);
+    }},
+    listApps(...args) {{
+      __checkSelector(args);
+      return __map(__rawCua.listApps(...args), __filterApps);
+    }},
+    listWindows(...args) {{
+      __checkSelector(args);
+      return __map(__rawCua.listWindows(...args), __filterWindows);
+    }},
+    call(...args) {{
+      if (typeof args[0] === "string" && args[0].toLowerCase() === "launch") {{
+        __deny("launch is disabled");
+      }}
+      __check(args, 0);
+      return __rawCua.call(...args);
+    }},
+    launch() {{
+      __deny("launch is disabled");
+    }}
+  }};
+  const cua = new Proxy(__scoped, {{
+    get(target, prop) {{
+      if (prop === "getApp" || prop === "listApps" || prop === "listWindows" || prop === "call" || prop === "launch") {{
+        return target[prop];
+      }}
+      const value = __rawCua[prop];
+      return typeof value === "function" ? value.bind(__rawCua) : value;
+    }},
+    set(target, prop, value) {{
+      if (prop === "launch") {{
+        __deny("launch is disabled");
+      }}
+      return Reflect.set(__rawCua, prop, value, __rawCua);
+    }}
+  }});
+  return await (async () => {{
+{script}
+  }})();
+}})(typeof cua === "undefined" ? globalThis.cua : cua);"#
+    )
+}
+
+fn row_text(row: &Value) -> impl Iterator<Item = &str> {
+    let label = row["label"].as_str();
+    [label, row["value"].as_str().filter(|value| Some(*value) != label)]
+        .into_iter().flatten().filter(|s| !s.is_empty())
+}
+
+fn parse_observation(
+    target: WindowTarget,
+    geometry: WindowGeometry,
+    reply: Value,
+    prev: Option<&Observation>,
+    include_screenshot: bool,
+) -> Result<Observation, String> {
+    let state = &reply["structuredContent"];
+    if !target.is_desktop() && (state["pid"] != target.pid || state["window_id"] != target.id) {
+        return Err("Cua Driver 无法确认窗口，请重新 observe".into());
+    }
+    // A failed screenshot can accompany a valid AX tree. Never keep an old
+    // frame or use pixels that the driver cannot bind to this observation.
+    let frame = (|| {
+        use base64::Engine;
+        if state["screenshot_frame_valid"] == false { return None; }
+        let url = image(&reply).ok()?;
+        let raw = url.split_once(',')?.1;
+        let png = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+        let dimension = |key: &str| state[key].as_u64().filter(|&n| n > 0);
+        let capture = Capture {
+            png: Arc::new(png),
+            id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
+            width: dimension("screenshot_width")?,
+            height: dimension("screenshot_height")?,
+        };
+        (!capture.png.is_empty()).then_some((capture, Some(url)))
+    })();
+    let (capture, image_data_url) = frame.unwrap_or_default();
+    let diff_text = if state.get("since_status").is_some() || state.get("tree_diff").is_some() {
+        state["tree_diff"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let text = content_text(&reply);
+                (!text.is_empty()).then_some(text)
+            })
+    } else {
+        None
+    };
+    let driver_snapshot_id = state["snapshot_id"].as_str().map(str::to_string);
+    let string = |v: &Value| v.as_str().unwrap_or_default().chars().take(160).collect::<String>();
+    let mut elements: Vec<UiElement> = state["elements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let f = &e["frame"];
+            let frame = (|| {
+                screen_rect_to_norm(
+                    geometry.rect,
+                    (f["x"].as_f64()?, f["y"].as_f64()?, f["w"].as_f64()?, f["h"].as_f64()?),
+                )
+            })();
+            Some(UiElement {
+                id: e["element_index"].as_u64()? as usize + 1,
+                role: string(&e["role"]),
+                label: string(&e["label"]),
+                value: string(&e["value"]),
+                actions: e["actions"].as_array().into_iter().flatten().map(string).collect(),
+                frame,
+                #[cfg(windows)]
+                path: Vec::new(),
+                identity: platform::ElementIdentity::from_token(e["element_token"].as_str()?.into()),
+            })
+        })
+        .take(CUA_MAX_ELEMENTS)
+        .collect();
+    // On incremental `since:"latest"` `no_change`, Cua Driver omits unchanged element rows
+    // and instructs callers to reuse the previous indices with the new snapshot_id prefix.
+    if elements.is_empty() && state["since_status"].as_str() == Some("no_change") {
+        if let Some(prev_obs) = prev.filter(|p| p.target == target && !p.elements.is_empty()) {
+            elements = prev_obs.elements.clone();
+            if let Some(new_sid) = driver_snapshot_id.as_deref() {
+                for el in &mut elements {
+                    if let Some((_, suffix)) = el.identity.token().split_once(':') {
+                        let next = format!("{new_sid}:{suffix}");
+                        el.identity.set_token(next);
+                    }
+                }
+            }
+        }
+    }
+    let visible_text = state["observations"].as_array().into_iter().flatten()
+        .flat_map(row_text).collect::<Vec<_>>().join("\n").chars().take(2400).collect::<String>();
+    if image_data_url.is_none() && (target.is_desktop() ||
+        (elements.is_empty() && visible_text.is_empty() && diff_text.is_none())) {
+        let reason = state["degraded_reason"].as_str().or_else(|| state["screenshot_error"].as_str())
+            .unwrap_or(if include_screenshot { "没有有效截图或可读控件" } else { "未返回可读控件，请检查查询范围或请求截图" });
+        return Err(format!("窗口观察不可用：{reason}"));
+    }
+    Ok(Observation {
+        target,
+        geometry,
+        capture,
+        elements,
+        snapshot_id: 0,
+        app_name: if target.is_desktop() { "桌面".into() } else { string(&state["app_name"]) },
+        window_title: string(&state["window_title"]),
+        image_data_url,
+        driver_snapshot_id,
+        diff_text,
+        visible_text,
+    })
+}
+
+impl Driver {
+    async fn call(&self, name: &str, args: Value, stop: &AtomicBool) -> Result<Value, String> {
+        self.call_with_timeout(name, args, Duration::from_secs(15), stop).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        name: &str,
+        args: Value,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Result<Value, String> {
+        let mut slot = self.0.lock().await;
+        if stop.load(Ordering::SeqCst) {
+            return Err("已停止".into());
+        }
+        if slot.is_none()
+            && !matches!(
+                name,
+                "get_window_state"
+                    | "get_desktop_state"
+                    | "list_windows"
+                    | "run_steps"
+                    | "run_script"
+                    | "verify_state"
+                    | "invoke_menu"
+            )
+        {
+            return Err("驱动会话已失效，请重新 observe".into());
+        }
+        let path = executable().ok_or(if cfg!(target_os = "macos") {
+            "缺少 macOS Cua Driver，请运行 sh app/scripts/fetch-cua-macos.sh 或重新安装 Fairy"
+        } else {
+            "缺少 Windows Cua Driver，请运行 powershell -File app/scripts/fetch-cua-win.ps1 或重新安装 Fairy"
+        })?;
+        let work = async {
+            if slot.is_none() {
+                *slot = Some(Client::start(&path).await?);
+            }
+            slot.as_mut().unwrap().call(name, args).await
+        };
+        let result = tokio::select! {
+            result = tokio::time::timeout(timeout, work) => match result {
+                Ok(r) => r.map_err(|e| format!("Cua Driver 通信失败：{e}")),
+                Err(_) => Err("Cua Driver 超时".into()),
+            },
+            _ = until_stopped(stop) => Err("已停止".into()),
+        };
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        name: String,
+        query: Option<String>,
+        stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        self.observe_with_opts(name, None, query, None, true, None, stop).await
+    }
+
+    pub(crate) async fn observe_named(
+        &self,
+        name: String,
+        title: Option<String>,
+        query: Option<String>,
+        stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        self.observe_with_opts(name, title, query, None, true, None, stop).await
+    }
+
+    pub(crate) async fn observe_with_opts(
+        &self,
+        name: String,
+        title: Option<String>,
+        query: Option<String>,
+        since: Option<String>,
+        include_screenshot: bool,
+        prev: Option<&Observation>,
+        stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        let target = tokio::task::spawn_blocking(move || {
+            if let Some(t) = title {
+                platform::named_target(&name, &t)
+            } else if is_desktop_name(&name) {
+                Ok(WindowTarget::DESKTOP)
+            } else {
+                platform::app_target(&name)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let prev_obs = prev.filter(|p| p.target == target);
+        self.capture_target(target, query, false, since, include_screenshot, prev_obs, stop)
+            .await
+            .map(|(obs, _)| obs)
+    }
+
+    pub(crate) async fn list_windows_driver(
+        &self,
+        pid: Option<i64>,
+        app: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<(i64, i64, String, String)>, String> {
+        let mut args = json!({"on_screen_only": false});
+        if let Some(p) = pid {
+            args["pid"] = json!(p);
+        }
+        if let Some(a) = app.filter(|s| !s.trim().is_empty()) {
+            args["app"] = json!(a);
+        }
+        let reply = self.call("list_windows", args, stop).await?;
+        let windows = reply["structuredContent"]["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some((
+                    w["pid"].as_i64()?,
+                    w["window_id"].as_i64()?,
+                    w["app_name"].as_str().unwrap_or_default().to_string(),
+                    w["title"].as_str().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect();
+        Ok(windows)
+    }
+
+    pub(crate) async fn observe_target(
+        &self,
+        target: WindowTarget,
+        query: Option<String>,
+        since: Option<String>,
+        include_screenshot: bool,
+        prev: Option<&Observation>,
+        stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        let prev_obs = prev.filter(|p| p.target == target);
+        self.capture_target(target, query, false, since, include_screenshot, prev_obs, stop)
+            .await
+            .map(|(obs, _)| obs)
+    }
+
+    async fn capture_target(
+        &self,
+        target: WindowTarget,
+        query: Option<String>,
+        full: bool,
+        since: Option<String>,
+        include_screenshot: bool,
+        prev: Option<&Observation>,
+        stop: &AtomicBool,
+    ) -> Result<(Observation, String), String> {
+        let geometry = platform::window_geometry(target)?;
+        let reply = if target.is_desktop() {
+            self.call("get_desktop_state", json!({"max_image_dimension":1440}), stop).await?
+        } else {
+            let mut args = target_args(target);
+            args["max_image_dimension"] = json!(1440);
+            args["include_screenshot"] = json!(include_screenshot);
+            if let Some(since) = since {
+                args["since"] = json!(since);
+                args["tree_format"] = json!("both");
+            } else {
+                args["tree_format"] = json!("elements");
+                args["max_elements"] = json!(if full { 2500 } else { CUA_MAX_ELEMENTS });
+            }
+            if let Some(q) = query {
+                args["query"] = json!(q);
+            }
+            self.call("get_window_state", args, stop).await?
+        };
+        if platform::window_geometry(target)? != geometry {
+            return Err("窗口在观察期间发生变化，请重新观察".into());
+        }
+        let state = &reply["structuredContent"];
+        let text = if full {
+            let text = state["elements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(state["observations"].as_array().into_iter().flatten())
+                .flat_map(row_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            text.chars().take(20000).collect()
+        } else {
+            String::new()
+        };
+        Ok((parse_observation(target, geometry, reply, prev, include_screenshot)?, text))
+    }
+
+    // Replace both the token tree and the image from the same response. Never
+    // redirect an old reference to a different window or retry an input.
+    pub(crate) async fn read_text(
+        &self,
+        obs: &Observation,
+        stop: &AtomicBool,
+    ) -> Result<(Observation, String), String> {
+        window_for_read(obs.target, obs.geometry, false).map_err(|e| e.message)?;
+        self.capture_target(obs.target, None, true, None, true, Some(obs), stop).await
+    }
+
+    pub(crate) async fn zoom(&self, obs: &Observation, args: &Value, stop: &AtomicBool) -> Result<String, String> {
+        window_for_read(obs.target, obs.geometry, true).map_err(|e| e.message)?;
+        if obs.capture.png.is_empty() {
+            return Err("放大前需先 observe(include_screenshot:true) 获取有效截图".into());
+        }
+        let mut params = target_args(obs.target);
+        for (k, extent, dim) in [("x", "w", obs.capture.width), ("y", "h", obs.capture.height)] {
+            let start = args[k].as_f64().unwrap_or(0.);
+            let end = start + args[extent].as_f64().unwrap_or(300.);
+            if !(0.0..1000.).contains(&start) || end <= start {
+                return Err("放大区域无效".into());
+            }
+            params[format!("{k}1")] = json!((start * dim as f64 / 1000.).floor() as u64);
+            params[format!("{k}2")] = json!((end.min(1000.) * dim as f64 / 1000.).ceil() as u64);
+        }
+        image(&self.call("zoom", params, stop).await?)
+    }
+
+    pub(crate) async fn run_steps(
+        &self,
+        obs: &Observation,
+        args: &Value,
+        app: Option<&AppHandle>,
+        stop: &AtomicBool,
+    ) -> Result<BatchOutcome, String> {
+        if let Some(err) = cancellation(stop) {
+            return Err(err.message);
+        }
+        let (payload, needs_foreground) = prepare_run_steps(obs, args)?;
+        let _lease = if needs_foreground {
+            Some(ForegroundLease::enter(app, None, false).map_err(|e| e.message)?)
+        } else {
+            None
+        };
+        let reply = self
+            .call_with_timeout("run_steps", payload, Duration::from_secs(65), stop)
+            .await?;
+        let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
+        Ok(BatchOutcome::parse(obs, geometry, reply))
+    }
+
+    pub(crate) async fn verify_state(
+        &self,
+        obs: &Observation,
+        args: &Value,
+        stop: &AtomicBool,
+    ) -> Result<(String, String), String> {
+        if let Some(err) = cancellation(stop) {
+            return Err(err.message);
+        }
+        if obs.target.is_desktop() {
+            return Err("verify_state 仅支持具体应用窗口，请先 observe 目标应用".into());
+        }
+        if let Some(pid) = args.get("pid") {
+            if pid.as_i64() != Some(obs.target.pid) {
+                return Err("不允许跨进程操作".into());
+            }
+        }
+        if let Some(window_id) = args.get("window_id") {
+            if window_id.as_i64() != Some(obs.target.id) {
+                return Err("不允许跨窗口操作".into());
+            }
+        }
+        let expect = args
+            .get("expect")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty() && items.len() <= 8)
+            .ok_or_else(|| "expect 必须包含 1 到 8 条断言".to_string())?
+            .clone();
+        let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(3000).min(10000);
+        let stable_samples = if timeout_ms == 0 {
+            1
+        } else {
+            args["stable_samples"].as_u64().unwrap_or(2).clamp(1, 5)
+        };
+        let include_screenshot = args["include_screenshot"].as_bool().unwrap_or(false);
+        let payload = json!({
+            "pid": obs.target.pid,
+            "window_id": obs.target.id,
+            "expect": expect,
+            "timeout_ms": timeout_ms,
+            "stable_samples": stable_samples,
+            "include_screenshot": include_screenshot,
+        });
+        let reply = self
+            .call_with_timeout("verify_state", payload, Duration::from_secs(15), stop)
+            .await?;
+        let mut text = content_text(&reply);
+        let state = &reply["structuredContent"];
+        if let Some(checks) = state["predicates"].as_array() {
+            for check in checks {
+                let evidence = check["unknown_reason"].as_str().or_else(|| check["observed_json"].as_str());
+                if let Some(detail) = evidence {
+                    text.push_str(&format!("\n[{}] {} {}", check["index"], check["status"], detail.chars().take(300).collect::<String>()));
+                }
+            }
+        }
+        if text.is_empty() { text = state.to_string(); }
+        Ok((parse_verify_status(&reply), text))
+    }
+
+    pub(crate) async fn run_script(
+        &self,
+        allowed_app: &str,
+        observed_app: Option<&str>,
+        allowed_pid: Option<i64>,
+        args: &Value,
+        app: Option<&AppHandle>,
+        stop: &AtomicBool,
+    ) -> Result<(bool, String), String> {
+        if let Some(err) = cancellation(stop) {
+            return Err(err.message);
+        }
+        let script = args
+            .get("script")
+            .and_then(Value::as_str)
+            .filter(|script| !script.is_empty() && script.len() <= 32768)
+            .ok_or_else(|| "script 必须为 1 到 32768 字节的字符串".to_string())?;
+        let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(45000).clamp(1000, 90000);
+        let max_calls = args["max_calls"].as_u64().unwrap_or(150).clamp(1, 200);
+        let allow_foreground = args["allow_foreground"] == true
+            || args["delivery_mode"] == "foreground"
+            || args["mode"] == "foreground";
+        let _lease = if allow_foreground {
+            Some(ForegroundLease::enter(app, None, false).map_err(|e| e.message)?)
+        } else {
+            None
+        };
+        let wrapped = wrap_scoped_script(
+            allowed_app,
+            observed_app,
+            allowed_pid,
+            allow_foreground,
+            script,
+        );
+        let payload = json!({
+            "script": wrapped,
+            "timeout_ms": timeout_ms,
+            "max_calls": max_calls,
+        });
+        let reply = self
+            .call_with_timeout("run_script", payload, Duration::from_millis(timeout_ms + 5000), stop)
+            .await?;
+        let state = &reply["structuredContent"];
+        let ok = reply["isError"] != true
+            && state["ok"].as_bool().unwrap_or(true)
+            && !matches!(state["status"].as_str(), Some("failed" | "error" | "refused" | "timeout"));
+        let mut text = content_text(&reply);
+        if text.is_empty() {
+            text = serde_json::to_string(state).unwrap_or_default();
+        }
+        Ok((ok, text))
+    }
+
+    pub(crate) async fn invoke_menu(
+        &self,
+        target: WindowTarget,
+        path: &[String],
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        if let Some(err) = cancellation(stop) {
+            return Err(err.message);
+        }
+        if target.is_desktop() {
+            return Err("invoke_menu 仅支持具体应用窗口".into());
+        }
+        if path.is_empty() || path.len() > 16 || path.iter().any(|part| part.trim().is_empty()) {
+            return Err("菜单路径无效（需包含 1 到 16 个非空菜单项）".into());
+        }
+        let mut payload = target_args(target);
+        payload["path"] = serde_json::to_value(path).map_err(|e| e.to_string())?;
+        payload["delivery_mode"] = json!("background");
+        let reply = self
+            .call_with_timeout("invoke_menu", payload, Duration::from_secs(15), stop)
+            .await?;
+        let state = &reply["structuredContent"];
+        if reply["isError"] == true
+            || state["status"].as_str() == Some("refused")
+            || state["effect"].as_str() == Some("refused")
+        {
+            let text = content_text(&reply);
+            if !text.is_empty() {
+                return Err(text);
+            }
+            let code = state["code"]
+                .as_str()
+                .or_else(|| state["refusal"]["code"].as_str())
+                .unwrap_or("refused");
+            return Err(format!("Cua Driver 拒绝菜单操作（{code}）"));
+        }
+        let text = content_text(&reply);
+        Ok(if text.is_empty() { format!("已触发菜单：{}", path.join(" → ")) } else { text })
+    }
+}
+
+fn invalid(msg: impl Into<String>) -> ActionResult {
+    ActionResult::refused(Reason::InvalidArguments, msg)
+}
+
+fn outcome(reply: &Value) -> ActionResult {
+    let r = &reply["structuredContent"];
+    if r["effect"] == "refused" || r["status"] == "refused" {
+        let code = r["code"].as_str().or_else(|| r["refusal"]["code"].as_str()).unwrap_or("refused");
+        let reason = match code {
+            "background_unavailable" | "background_unsupported" | "facility_unavailable" => {
+                Reason::BackgroundUnsupported
+            }
+            "permission_denied" | "permissions_pending" => Reason::PermissionDenied,
+            "stale_revision" | "stale_capture" | "element_outside_target_window" | "stale_snapshot" => {
+                Reason::StaleSnapshot
+            }
+            _ => Reason::ActionFailed,
+        };
+        return ActionResult::refused(reason, format!("Cua Driver 拒绝操作（{code}），请重新 observe"));
+    }
+    if reply["isError"] != true {
+        match r["effect"].as_str() {
+            Some("confirmed") => return ActionResult::delivered(Effect::Confirmed, "Cua Driver 已读回核实"),
+            Some("unverifiable") => {
+                return ActionResult::delivered(Effect::Unverifiable, "已投递，请先 observe 核实效果");
+            }
+            Some("suspected_noop") => return ActionResult::delivered(Effect::SuspectedNoop, "请先 observe 核实变化"),
+            _ => {}
+        }
+    }
+    ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
+}
+
+fn pixels(obs: &Observation, args: &Value, name: &str, prefix: &str) -> Result<(u64, u64), ActionResult> {
+    if obs.capture.width == 0 || obs.capture.height == 0 {
+        return Err(invalid("当前快照未包含截图，按坐标操作前请先 observe(include_screenshot:true) 或改用 run_steps/控件操作"));
+    }
+    let coordinate = |axis, size: u64| {
+        let key = format!("{prefix}{axis}");
+        let n = match args.get(&key) {
+            None if name == "scroll" => 500.,
+            Some(v) => {
+                v.as_f64().filter(|v| (0.0..=1000.).contains(v)).ok_or_else(|| invalid("坐标必须在 0..1000"))?
+            }
+            None => return Err(invalid(format!("缺少 {key}"))),
+        };
+        Ok(((n * size as f64 / 1000.).floor() as u64).min(size.saturating_sub(1)))
+    };
+    Ok((coordinate("x", obs.capture.width)?, coordinate("y", obs.capture.height)?))
+}
+
+type Step = (&'static str, Value);
+
+fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result<Vec<Step>, ActionResult> {
+    let desktop = obs.target.is_desktop();
+    let mut p = if desktop { json!({"scope":"desktop"}) } else { target_args(obs.target) };
+    let mode = if foreground { "foreground" } else { "background" };
+    let mut steps = vec![];
+    let key = |key: &str, mods: Value| {
+        let mut request = p.clone();
+        request["key"] = json!(key);
+        request["modifiers"] = mods;
+        request["delivery_mode"] = json!(mode);
+        ("press_key", request)
+    };
+    match name {
+        "ax_press" | "ax_set_value" => {
+            let element = obs
+                .elements
+                .iter()
+                .find(|e| Some(e.id as u64) == args["ref_id"].as_u64())
+                .ok_or_else(|| invalid("请用最新 observe 的控件编号"))?;
+            p["element_token"] = json!(element.identity.token());
+            if name == "ax_press" {
+                p["delivery_mode"] = json!("background");
+                steps.push(("click", p));
+            } else {
+                p["value"] = json!(args["value"].as_str().ok_or_else(|| invalid("缺少文本"))?);
+                steps.push(("set_value", p));
+            }
+        }
+        "click" | "scroll" | "drag" => {
+            p["delivery_mode"] = json!(mode);
+            if name == "drag" {
+                for prefix in ["from_", "to_"] {
+                    let (x, y) = pixels(obs, args, name, prefix)?;
+                    p[format!("{prefix}x")] = json!(x);
+                    p[format!("{prefix}y")] = json!(y);
+                }
+                steps.push(("drag", p));
+            } else {
+                let (x, y) = pixels(obs, args, name, "")?;
+                p["x"] = json!(x);
+                p["y"] = json!(y);
+                if name == "click" {
+                    p["capture_id"] = json!(obs.capture.id);
+                    p["button"] = json!(args["button"].as_str().unwrap_or("left"));
+                    p["count"] = json!(args["count"].as_u64().unwrap_or(1).clamp(1, 3));
+                    steps.push(("click", p));
+                } else {
+                    let dx = scroll_delta(args, "delta_x", 0);
+                    let dy = scroll_delta(args, "delta_y", if dx == 0 { 400 } else { 0 });
+                    for (delta, negative, positive) in [(dx, "left", "right"), (dy, "up", "down")] {
+                        if delta == 0 {
+                            continue;
+                        }
+                        p["direction"] = json!(if delta < 0 { negative } else { positive });
+                        p["amount"] = json!(((delta.abs() + 60) / 120).clamp(1, 50));
+                        steps.push(("scroll", p.clone()));
+                    }
+                }
+            }
+        }
+        "type_text" => {
+            let replace = args["replace"] == true;
+            let enter = args["press_enter"] == true;
+            if !foreground && (replace || enter) {
+                return Err(unsupported("后台替换请用 ax_set_value，回车单独发送"));
+            }
+
+            let mut text = p.clone();
+            text["delivery_mode"] = json!(mode);
+            text["text"] = json!(args["text"].as_str().ok_or_else(|| invalid("缺少文本"))?);
+            text["literal"] = json!(true);
+            steps.push(("type_text", text));
+            if enter {
+                steps.push(key("return", json!([])));
+            }
+        }
+        "send_hotkey" => {
+            let k = args["key"].as_str().ok_or_else(|| invalid("缺少按键"))?;
+            let mut mods = Vec::new();
+            for m in modifiers(args) {
+                mods.push(match m.to_lowercase().as_str() {
+                    "mod" => MOD_KEY,
+                    "cmd" | "meta" | "command" | "win" => if cfg!(target_os = "macos") { "cmd" } else { "win" },
+                    "ctrl" | "control" => "ctrl",
+                    "alt" | "option" => if cfg!(target_os = "macos") { "option" } else { "alt" },
+                    "shift" => "shift",
+                    _ => return Err(invalid("未知修饰键")),
+                });
+            }
+            steps.resize(args["repeat"].as_u64().unwrap_or(1).clamp(1, 30) as usize, key(k, json!(mods)));
+        }
+        "window_control" if !desktop => steps.push(match args["action"].as_str() {
+            Some("focus") => ("bring_to_front", p),
+            Some("maximize") => if cfg!(target_os = "macos") { key("f", json!(["ctrl", "cmd"])) } else { key("up", json!(["win"])) },
+            Some("minimize") => if cfg!(target_os = "macos") { key("m", json!(["cmd"])) } else { key("down", json!(["win"])) },
+            Some("close_tab") => key("w", json!([MOD_KEY])),
+            _ => return Err(invalid("未知窗口操作")),
+        }),
+        _ => return Err(invalid("不支持的操作")),
+    }
+    if steps.is_empty() {
+        return Err(invalid("空操作"));
+    }
+    Ok(steps)
+}
+
+pub(crate) async fn run(
+    session: &Driver,
+    app: Option<AppHandle>,
+    stop: &Arc<AtomicBool>,
+    name: &str,
+    args: &Value,
+    obs: &Observation,
+) -> (bool, String) {
+    match execute(session, app.as_ref(), stop, name, args, obs).await {
+        Ok(r) | Err(r) => r.tool_output(),
+    }
+}
+
+async fn execute(
+    session: &Driver,
+    app: Option<&AppHandle>,
+    stop: &AtomicBool,
+    name: &str,
+    args: &Value,
+    obs: &Observation,
+) -> Result<ActionResult, ActionResult> {
+    if let Some(err) = cancellation(stop) {
+        return Err(err);
+    }
+    let target = obs.target;
+    let geometry = current_geometry(target, obs.geometry)?;
+    let foreground = match args["mode"].as_str() {
+        None | Some("background") => target.is_desktop() || name == "window_control",
+        Some("foreground") => true,
+        _ => return Err(invalid("未知投递模式")),
+    };
+    let mut lease = if foreground {
+        Some(ForegroundLease::enter(app, None, matches!(args["key"].as_str(), Some("esc" | "escape")))?)
+    } else {
+        None
+    };
+    // Direct MCP lacks the AppKit overlay required by move_cursor.
+    if name == "hover" {
+        let lease = lease.as_mut().ok_or_else(|| unsupported("悬停需要显式前台"))?;
+        let (x, y) = point(name, args, geometry, "x", "y").map_err(invalid)?;
+        lease.raise(target, !target.is_desktop())?;
+        return Ok(action_result(
+            platform::hover(ForegroundInput { target, stop }, x, y).map(|_| "已移动指针".into()),
+        ));
+    }
+    let steps = plan(obs, name, args, foreground)?;
+    if let Some(lease) = lease.as_mut() {
+        // macOS may report a focused window even when its sibling covers the
+        // requested point. Verify the actual recipient before a global gesture.
+        if name != "window_control" {
+            lease.raise(target, !target.is_desktop())?;
+        }
+        let current = current_geometry(target, geometry)?;
+        let input = ForegroundInput { target, stop };
+        let axes: &[(&str, &str)] = match name {
+            "click" | "scroll" => &[("x", "y")],
+            "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
+            _ => &[],
+        };
+        for &(x, y) in axes {
+            let (x, y) = point(name, args, current, x, y).map_err(invalid)?;
+            platform::verify_hit(input, x, y).map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
+        }
+        if name == "type_text" && args["replace"] == true && !platform::select_all_focused(target) {
+            return Err(ActionResult::refused(Reason::ActionFailed, "无法确认目标输入框已全选，请用 ax_set_value"));
+        }
+    }
+    let mut result = None;
+    for (tool, params) in steps {
+        if let Some(err) = cancellation(stop) {
+            return Err(if result.is_some() { err.after_partial_delivery() } else { err });
+        }
+        current_geometry(target, geometry)
+            .map_err(|e| if result.is_some() { e.after_partial_delivery() } else { e })?;
+        if foreground && name != "window_control" && !platform::is_foreground(target) {
+            let e = ActionResult::refused(Reason::ForegroundUnavailable, "前台已切换，请重新 observe");
+            return Err(if result.is_some() { e.after_partial_delivery() } else { e });
+        }
+        let reply = session
+            .call(tool, params, stop)
+            .await
+            .map_err(|e| ActionResult::uncertain(format!("{e}，先 observe，勿重放")))?;
+        let r = if tool == "bring_to_front" && platform::is_foreground(target) {
+            ActionResult::delivered(Effect::Confirmed, "目标已在前台")
+        } else {
+            outcome(&reply)
+        };
+        if !matches!(r.delivery, Delivery::Delivered) || matches!(r.effect, Some(Effect::SuspectedNoop)) {
+            return Err(if result.is_some() { r.after_partial_delivery() } else { r });
+        }
+        result = Some(r);
+    }
+    Ok(result.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_actions_to_the_observed_window_and_capture() {
+        let target = WindowTarget { pid: 7, id: 42 };
+        let geometry = WindowGeometry { rect: (5., 6., 400., 200.), scale: 2. };
+        let reply = json!({
+            "content":[{"mimeType":"image/png","data":"AA=="}],
+            "structuredContent":{"pid":7,"window_id":42,"capture_id":"frame",
+                "screenshot_width":800,"screenshot_height":400,
+                "elements":[{"element_index":0,"element_token":"token"}]}
+        });
+        assert!(parse_observation(WindowTarget { pid: 7, id: 41 }, geometry, reply.clone(), None, true).is_err());
+        let obs = parse_observation(target, geometry, reply, None, true).unwrap();
+        let steps = plan(&obs, "ax_press", &json!({"ref_id":1,"window_id":13}), false).ok().unwrap();
+        assert_eq!(steps[0].1, json!({"pid":7,"window_id":42,"delivery_mode":"background","element_token":"token"}));
+        assert!(plan(&obs, "ax_press", &json!({"ref_id":2}), false).is_err());
+        let steps = plan(&obs, "click", &json!({"x":1000,"y":500}), false).ok().unwrap();
+        assert_eq!(steps[0].1["x"], 799);
+        assert_eq!(steps[0].1["y"], 200);
+        assert_eq!(steps[0].1["capture_id"], "frame");
+        assert!(plan(&obs, "type_text", &json!({"text":"abc","press_enter":true}), false).is_err());
+    }
+
+    #[test]
+    fn script_invalidation_drops_both_pixels_and_element_handles() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.capture = Capture { id: "old".into(), width: 10, height: 10, png: Arc::new(vec![1]) };
+        obs.driver_snapshot_id = Some("before".into());
+        obs.invalidate_snapshot();
+        assert!(obs.capture.png.is_empty() && obs.elements.is_empty() && obs.driver_snapshot_id.is_none());
+        assert!(plan(&obs, "click", &json!({"x":1,"y":1}), false).is_err());
+        assert!(plan(&obs, "ax_press", &json!({"ref_id":1}), false).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"steps":[{"click":{"role":"button","name":"OK"}}]})).is_ok());
+    }
+
+    #[test]
+    fn missing_capture_keeps_readable_rows_but_never_pixels() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let mut reply = json!({"content":[{"mimeType":"image/png","data":"AA=="}],
+            "structuredContent":{"pid":7,"window_id":42,"screenshot_width":80,"screenshot_height":40,
+            "observations":[{"label":"Ready","value":"Ready"}]}});
+        let parse = |reply| parse_observation(obs.target, obs.geometry, reply, Some(&obs), true);
+        let text = parse(reply.clone()).unwrap();
+        assert_eq!(text.visible_text, "Ready");
+        assert!(text.image_data_url.is_none() && text.capture.png.is_empty());
+        assert!(plan(&text, "click", &json!({"x":1,"y":1}), false).is_err());
+        reply["structuredContent"]["observations"] = json!([]);
+        reply["structuredContent"]["capture_id"] = json!("bad");
+        reply["structuredContent"]["screenshot_frame_valid"] = json!(false);
+        reply["structuredContent"]["degraded_reason"] = json!("surface unavailable");
+        assert!(parse(reply).err().unwrap().contains("surface unavailable"));
+    }
+
+    #[test]
+    fn parses_incremental_since_without_screenshot() {
+        let target = WindowTarget { pid: 7, id: 42 };
+        let geometry = WindowGeometry { rect: (5., 6., 400., 200.), scale: 2. };
+        let mut prev_obs = sample_observation(target);
+        prev_obs.capture = Capture {
+            png: Arc::new(vec![1, 2, 3]),
+            id: "prev-frame".into(),
+            width: 320,
+            height: 200,
+        };
+        prev_obs.elements[0].identity = platform::ElementIdentity::from_token("s00000001:0".into());
+        let reply = json!({
+            "content":[{"type":"text","text":"no change"}],
+            "structuredContent":{"pid":7,"window_id":42,"since_status":"no_change",
+                "snapshot_id":"s00000002","tree_diff":"no change"}
+        });
+        let obs = parse_observation(target, geometry, reply, Some(&prev_obs), false).unwrap();
+        assert!(obs.capture.png.is_empty());
+        assert_eq!(obs.capture.width, 0);
+        assert!(obs.image_data_url.is_none());
+        assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s00000002"));
+        assert_eq!(obs.diff_text.as_deref(), Some("no change"));
+        assert_eq!(obs.elements.len(), 1);
+        assert_eq!(obs.elements[0].identity.token(), "s00000002:0");
+    }
+
+    #[test]
+    fn distinguishes_refusal_from_missing_confirmation() {
+        let refused = outcome(&json!({"structuredContent":{"status":"refused","code":"stale_capture"}}));
+        assert!(matches!(refused.delivery, Delivery::Refused));
+        assert!(matches!(outcome(&json!({})).delivery, Delivery::Unknown));
+        assert!(matches!(
+            outcome(&json!({"isError":true,"structuredContent":{"effect":"confirmed"}})).delivery,
+            Delivery::Unknown
+        ));
+    }
+
+    fn sample_observation(target: WindowTarget) -> Observation {
+        Observation {
+            target,
+            geometry: WindowGeometry { rect: (0.0, 0.0, 800.0, 600.0), scale: 1.0 },
+            capture: Capture::default(),
+            elements: vec![UiElement {
+                id: 1,
+                role: "button".into(),
+                label: "OK".into(),
+                value: String::new(),
+                actions: vec!["press".into()],
+                frame: None,
+                #[cfg(windows)]
+                path: Vec::new(),
+                identity: platform::ElementIdentity::from_token("token-1".into()),
+            }],
+            snapshot_id: 1,
+            app_name: "Safari".into(),
+            window_title: "Example".into(),
+            image_data_url: None,
+            driver_snapshot_id: None,
+            diff_text: None,
+            visible_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn batch_uses_returned_state_and_final_checks_only() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let mut reply = json!({"structuredContent":{
+            "ok":true, "steps":[{"expect":[{"ok":true}]}, {"ok":true}],
+            "observation":{"ok":true,"state":{"pid":7,"window_id":42,"snapshot_id":"s2","tree_diff":"changed"}}
+        }});
+        let parse = |reply| BatchOutcome::parse(&obs, obs.geometry, reply);
+        let batch = parse(reply.clone());
+        assert!(!batch.expect_passed);
+        assert_eq!(batch.observation.unwrap().driver_snapshot_id.as_deref(), Some("s2"));
+        reply["structuredContent"]["steps"][1]["expect"] = json!([{"ok":true}]);
+        assert!(parse(reply.clone()).expect_passed);
+        reply["structuredContent"]["failed_step"] = json!(0);
+        let failed = parse(reply.clone());
+        assert!(!failed.ok && !failed.expect_passed && failed.observation.is_some());
+        reply["structuredContent"]["observation"]["state"]["window_id"] = json!(43);
+        let mut last = Some(sample_observation(obs.target));
+        let mut id = 1;
+        parse(reply).apply(&mut Default::default(), &mut last, &mut id);
+        assert!(last.is_none());
+        assert_eq!(id, 1);
+    }
+
+    #[test]
+    fn rejected_batch_preserves_snapshot_and_ax_names_map_to_driver_tools() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let (payload, _) = prepare_run_steps(&obs, &json!({"steps":[
+            {"tool":"ax_set_value","args":{"ref_id":1,"value":"a"}},
+            {"ax_press":{"ref_id":1}}
+        ]})).unwrap();
+        assert_eq!(payload["steps"][0]["tool"], "set_value");
+        assert_eq!(payload["steps"][1]["click"]["element_token"], "token-1");
+        let batch = BatchOutcome::parse(&obs, obs.geometry, json!({"isError":true,
+            "structuredContent":{"code":"invalid_batch","executed":0,"ok":false}}));
+        let mut last = Some(obs);
+        let mut id = 1;
+        assert!(!batch.apply(&mut Default::default(), &mut last, &mut id).0);
+        assert_eq!(last.unwrap().snapshot_id, id);
+    }
+
+    #[test]
+    fn prepare_run_steps_enforces_scope_and_translates_ref_id() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let desktop = sample_observation(WindowTarget::DESKTOP);
+        assert!(prepare_run_steps(&desktop, &json!({"steps": [{}]})).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"pid": 8, "steps": [{}]})).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"window_id": 43, "steps": [{}]})).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"app": "Finder", "steps": [{}]})).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"steps": [{"ref_id": 2}]})).is_err());
+
+        for args in [
+            json!({"steps":[{"expect":[{"app":"Safari Beta"}]}]}),
+            json!({"steps":[{"click":{"ref_id":1,"snapshot_id":0}}]}),
+            json!({"steps":[{"click":{"ref_id":1}}],"observe":{"window_id":43}}),
+        ] {
+            assert!(prepare_run_steps(&obs, &args).is_err());
+        }
+
+        let args = json!({
+            "pid": 7,
+            "window_id": 42,
+            "app": "safari",
+            "delivery_mode": "foreground",
+            "observe": {},
+            "steps": [{
+                "tool": "click",
+                "args": {"ref_id": 1},
+                "expect": [{"role": "button"}]
+            }]
+        });
+        let (payload, needs_foreground) = prepare_run_steps(&obs, &args).unwrap();
+        assert!(needs_foreground);
+        assert_eq!(payload["pid"], json!(7));
+        assert_eq!(payload["window_id"], json!(42));
+        assert_eq!(payload["delivery_mode"], json!("foreground"));
+        assert_eq!(payload["observe"]["include_screenshot"], json!(false));
+        assert_eq!(payload["observe"]["tree_format"], json!("both"));
+        assert_eq!(payload["steps"][0]["args"]["element_token"], json!("token-1"));
+        assert!(payload["steps"][0]["args"].get("ref_id").is_none());
+
+        let (payload, _) = prepare_run_steps(
+            &obs,
+            &json!({"steps": [{"expect": {"role": "button"}}], "observe": false}),
+        )
+        .unwrap();
+        assert!(payload.get("observe").is_none());
+    }
+
+    #[test]
+    fn pixels_rejects_empty_capture_without_panicking() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        assert!(pixels(&obs, &json!({"x": 500, "y": 500}), "click", "").is_err());
+        assert!(pixels(&obs, &json!({"delta_y": 400}), "scroll", "").is_err());
+    }
+
+    #[test]
+    fn parse_verify_status_handles_all_states() {
+        assert_eq!(parse_verify_status(&json!({"structuredContent": {"status": "satisfied"}})), "satisfied");
+        assert_eq!(parse_verify_status(&json!({"structuredContent": {"status": "unsatisfied"}})), "unsatisfied");
+        assert_eq!(parse_verify_status(&json!({"structuredContent": {"status": "unknown"}})), "unknown");
+        assert_eq!(parse_verify_status(&json!({"structuredContent": {"status": "other"}})), "unknown");
+        assert_eq!(parse_verify_status(&json!({"isError": true, "structuredContent": {"status": "satisfied"}})), "unknown");
+    }
+
+    #[test]
+    fn wrap_scoped_script_includes_scope_guard() {
+        let wrapped = wrap_scoped_script("TextEdit", Some("文本编辑"), Some(42), false, "return 123;");
+        assert!(wrapped.starts_with("return await (async"));
+        assert!(wrapped.contains("__allowedApps"));
+        assert!(wrapped.contains("__allowedPid"));
+        assert!(wrapped.contains("\"TextEdit\""));
+        assert!(wrapped.contains("\"文本编辑\""));
+        assert!(wrapped.contains("42"));
+        assert!(wrapped.contains("launch is disabled"));
+        assert!(wrapped.contains("foreground delivery is disabled"));
+        assert!(wrapped.contains("return 123;"));
+        // Desktop pid 0 must never be treated as an allowed app pid.
+        let desktop_pid = wrap_scoped_script("TextEdit", None, Some(0), false, "return 1;");
+        assert!(desktop_pid.contains("const __allowedPid = null;"));
+
+        let foreground = wrap_scoped_script("TextEdit", Some("文本编辑"), Some(42), true, "return 456;");
+        assert!(foreground.contains("launch is disabled"));
+        assert!(!foreground.contains("foreground delivery is disabled"));
+        assert!(foreground.contains("cross-app access"));
+        assert!(foreground.contains("cross-process access"));
+        assert!(foreground.contains("return 456;"));
+    }
+
+    #[test]
+    fn prepare_run_steps_normalizes_send_hotkey_alias() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let (payload, needs_foreground) = prepare_run_steps(
+            &obs,
+            &json!({"steps": [{
+                "send_hotkey": {"key": "s", "modifiers": ["mod", "shift"], "mode": "foreground"}
+            }]}),
+        )
+        .unwrap();
+        assert!(needs_foreground);
+        assert_eq!(payload["steps"][0]["hotkey"]["keys"], json!([MOD_KEY, "shift", "s"]));
+        assert_eq!(payload["steps"][0]["hotkey"]["delivery_mode"], json!("foreground"));
+        assert!(payload["steps"][0]["hotkey"].get("key").is_none());
+        assert!(payload["steps"][0]["hotkey"].get("modifiers").is_none());
+        assert!(payload["steps"][0]["hotkey"].get("mode").is_none());
+    }
+
+    #[test]
+    fn prepare_run_steps_expands_type_text_and_press_key() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let (payload, _) = prepare_run_steps(
+            &obs,
+            &json!({"steps": [{
+                "type_text": {"text": "hello", "replace": true, "press_enter": true, "mode": "background"}
+            }]}),
+        )
+        .unwrap();
+        let steps = payload["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["hotkey"]["keys"], json!([MOD_KEY, "a"]));
+        assert_eq!(steps[0]["hotkey"]["delivery_mode"], json!("background"));
+        assert_eq!(steps[1]["type_text"]["text"], json!("hello"));
+        assert!(steps[1]["type_text"].get("replace").is_none());
+        assert!(steps[1]["type_text"].get("press_enter").is_none());
+        assert_eq!(steps[2]["press_key"]["key"], json!("return"));
+        assert_eq!(steps[2]["press_key"]["delivery_mode"], json!("background"));
+
+        let (payload, _) = prepare_run_steps(
+            &obs,
+            &json!({"steps": [{"press_key": {"key": "tab", "repeat": 3}}]}),
+        )
+        .unwrap();
+        let steps = payload["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        for step in steps {
+            assert_eq!(step["press_key"]["key"], json!("tab"));
+            assert!(step["press_key"].get("repeat").is_none());
+        }
+    }
+}

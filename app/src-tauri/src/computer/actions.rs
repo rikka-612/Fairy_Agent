@@ -1,7 +1,7 @@
 //! Dispatch one action against the current observation and report what was verified.
 
 use super::{norm_to_screen, platform, ForegroundInput, Observation, UiElement, WindowGeometry, WindowTarget};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -10,7 +10,8 @@ use std::sync::{
 use std::time::Duration;
 use tauri::AppHandle;
 
-#[derive(Clone, Copy, Deserialize, Default)]
+#[cfg(windows)]
+#[derive(Clone, Copy, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum DeliveryMode {
     #[default]
@@ -47,7 +48,7 @@ pub(super) enum Reason {
     Cancelled,
     ActionFailed,
     PartialDelivery,
-    DeliveryUnconfirmed,
+
 }
 
 #[derive(Serialize)]
@@ -215,23 +216,34 @@ async fn dispatch(action: impl FnOnce() -> ActionResult + Send + 'static) -> (bo
         .tool_output()
 }
 
+#[cfg(any(target_os = "macos", windows))]
+#[path = "cua.rs"]
+mod cua;
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) use cua::{Driver as Session, Capture, run};
+
+#[cfg(all(windows, test))]
+#[allow(dead_code)]
+fn _keep_win_helpers_checked() {}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[derive(Default, Clone)]
+pub(super) struct Session;
+
+#[cfg(not(any(target_os = "macos", windows)))]
+impl Session {
+    pub(super) async fn observe(&self, name: String, query: Option<String>, _stop: &AtomicBool) -> Result<Observation,String> {
+        tokio::task::spawn_blocking(move || {
+            if super::is_desktop_name(&name) { platform::observe_desktop(query.as_deref()) }
+            else { platform::observe_app(&name, query.as_deref()) }
+        }).await.map_err(|e|e.to_string())?
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(super) async fn run(
-    app: &AppHandle,
-    stop: &Arc<AtomicBool>,
-    name: &str,
-    args: &Value,
-    obs: &Observation,
-) -> (bool, String) {
-    run_with(Some(app.clone()), stop, name, args, obs).await
-}
-
-/// The same action path without Fairy's on-screen overlay (end-to-end tests).
-#[cfg(test)]
-pub(super) async fn run_detached(stop: &Arc<AtomicBool>, name: &str, args: &Value, obs: &Observation) -> (bool, String) {
-    run_with(None, stop, name, args, obs).await
-}
-
-async fn run_with(
+    _session: &Session,
     app: Option<AppHandle>,
     stop: &Arc<AtomicBool>,
     name: &str,
@@ -252,19 +264,6 @@ async fn run_with(
         ).tool_output();
     }
     let mode = if desktop { DeliveryMode::Foreground } else { mode };
-    #[cfg(target_os = "macos")]
-    let click_target = if matches!(mode, DeliveryMode::Background) && name == "click"
-        && args["button"].as_str().unwrap_or("left") == "left"
-        && args["count"].as_u64().unwrap_or(1) <= 1
-    {
-        match snapshot_click_target(&obs.elements, args) {
-            Ok(target) => target.cloned(),
-            Err(error) => return error.tool_output(),
-        }
-    } else {
-        None
-    };
-
     let target = obs.target;
     let geometry = obs.geometry;
     let stop = stop.clone();
@@ -290,18 +289,6 @@ async fn run_with(
             if matches!(name.as_str(), "drag" | "hover") {
                 return background_unsupported("拖拽和悬停需要明确传 mode=foreground");
             }
-            #[cfg(target_os = "macos")]
-            if let Some(element) = click_target.as_ref() {
-                let (x, y) = match point(&name, &args, current, "x", "y") {
-                    Ok(point) => point,
-                    Err(message) => return ActionResult::refused(Reason::InvalidArguments, message),
-                };
-                let input = BackgroundInput { target, geometry: current, stop: &stop, posted: Default::default() };
-                return match platform::background_press(&input, element, x, y) {
-                    Ok(()) => ActionResult::delivered(Effect::Unverifiable, "已通过无障碍触发目标控件，请按需 observe 核对效果"),
-                    Err(error) => error,
-                };
-            }
             if !experimental_background() {
                 return background_unsupported("当前仅开放后台无障碍动作，可对这一步明确使用前台输入");
             }
@@ -325,16 +312,7 @@ async fn run_with(
         let key = args["key"].as_str().unwrap_or_default();
         let sends_escape = name == "send_hotkey" && matches!(key.to_ascii_lowercase().as_str(), "escape" | "esc");
         let (x, y, w, h) = current.rect;
-        let scale = if cfg!(target_os = "macos") {
-            if current.scale > 0.0 {
-                current.scale
-            } else {
-                app.as_ref().and_then(|app| app.primary_monitor().ok().flatten()).map(|m| m.scale_factor()).unwrap_or(1.0)
-            }
-        } else {
-            1.0
-        };
-        let center = Some(((x + w / 2.0) * scale, (y + h / 2.0) * scale));
+        let center = Some((x + w / 2.0, y + h / 2.0));
         // On the desktop the point is to change what is in front (open the Start menu, a
         // dialog): handing focus back would undo it.
         let restore = (name != "window_control" || control == "close_tab") && !target.is_desktop();
@@ -346,8 +324,7 @@ async fn run_with(
             return cancelled;
         }
 
-        let raises = name != "window_control" || matches!(control, "focus" | "close_tab")
-            || (cfg!(target_os = "macos") && control == "maximize");
+        let raises = name != "window_control" || matches!(control, "focus" | "close_tab");
         if raises {
             if let Err(error) = lease.raise(target, restore) {
                 return error;
@@ -382,41 +359,14 @@ async fn run_with(
     }).await
 }
 
-#[cfg(target_os = "macos")]
-fn background_event_result() -> ActionResult {
-    // CGEventPostToPid has no acknowledgment from the target process.
-    ActionResult {
-        delivery: Delivery::Unknown,
-        effect: Some(Effect::Unverifiable),
-        reason: Some(Reason::DeliveryUnconfirmed),
-        message: "已请求 macOS 投递，目标窗口是否收到或执行仍未知。请先 observe 核对，避免重复操作。".into(),
-    }
-}
-
 #[cfg(windows)]
 fn background_event_result() -> ActionResult {
     ActionResult::delivered(Effect::Unverifiable, "窗口消息已入队，请先 observe 核对实际效果")
 }
 
-#[cfg(target_os = "macos")]
-fn snapshot_click_target<'a>(elements: &'a [UiElement], args: &Value) -> Result<Option<&'a UiElement>, ActionResult> {
-    let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) else { return Ok(None) };
-    let mut candidates = elements.iter().filter(|element| {
-        element.actions.iter().any(|action| action == "AXPress")
-            && element.frame.is_some_and(|(left, top, width, height)| {
-                x >= f64::from(left) && x < f64::from(left + width)
-                    && y >= f64::from(top) && y < f64::from(top + height)
-            })
-    });
-    let first = candidates.next();
-    if candidates.next().is_some() {
-        return Err(background_unsupported("坐标对应多个可点击控件，请使用无障碍控件编号明确目标"));
-    }
-    Ok(first)
-}
-
 /// A delayed read-back helps providers that apply writes asynchronously. A
 /// transformed, masked or unreadable value is insufficient to infer success.
+#[cfg(any(windows, test))]
 pub(super) fn verify_value<T: Eq>(previous: Option<T>, expected: T, mut read: impl FnMut() -> Option<T>) -> Effect {
     if read().as_ref() == Some(&expected) {
         return Effect::Confirmed;
@@ -443,20 +393,16 @@ pub(super) fn verify_change<T: Eq>(previous: Option<T>, mut read: impl FnMut() -
     }
 }
 
+#[cfg(windows)]
 fn semantic_action(target: WindowTarget, name: &str, args: &Value, element: &UiElement) -> ActionResult {
     let id = element.id;
     let effect = match name {
         "ax_press" => {
-            #[cfg(windows)]
-            {
-                let action = args["action"].as_str().unwrap_or("invoke");
-                if !element.actions.iter().any(|name| name == action) {
-                    return ActionResult::refused(Reason::BackgroundUnsupported, "请选择控件在 observe 中列出的动作");
-                }
-                platform::ax_press(target, element, action)
+            let action = args["action"].as_str().unwrap_or("invoke");
+            if !element.actions.iter().any(|name| name == action) {
+                return ActionResult::refused(Reason::BackgroundUnsupported, "请选择控件在 observe 中列出的动作");
             }
-            #[cfg(target_os = "macos")]
-            platform::ax_press(target, element).map(|()| Effect::Unverifiable)
+            platform::ax_press(target, element, action)
         }
         _ => match args["value"].as_str() {
             Some(value) => platform::ax_set_value(target, element, value),
@@ -479,6 +425,7 @@ pub(super) fn background_unsupported(message: impl Into<String>) -> ActionResult
     ActionResult::refused(Reason::BackgroundUnsupported, message)
 }
 
+#[cfg(windows)]
 pub(super) struct BackgroundInput<'a> {
     pub target: WindowTarget,
     geometry: WindowGeometry,
@@ -486,6 +433,7 @@ pub(super) struct BackgroundInput<'a> {
     posted: std::cell::Cell<bool>,
 }
 
+#[cfg(windows)]
 impl BackgroundInput<'_> {
     pub fn check(&self) -> Result<(), ActionResult> {
         if let Some(cancelled) = cancellation(self.stop) {
@@ -503,6 +451,7 @@ impl BackgroundInput<'_> {
     }
 }
 
+#[cfg(windows)]
 pub(super) enum BackgroundAction<'a> {
     Click { x: f64, y: f64, button: &'a str, count: u32 },
     Scroll { x: f64, y: f64, dx: i32, dy: i32 },
@@ -519,6 +468,7 @@ fn scroll_delta(args: &Value, axis: &str, default: i64) -> i32 {
     args[axis].as_i64().unwrap_or(default).clamp(-10_000, 10_000) as i32
 }
 
+#[cfg(windows)]
 fn parse_background<'a>(name: &str, args: &'a Value, geometry: WindowGeometry) -> Result<BackgroundAction<'a>, String> {
     Ok(match name {
         "click" => {
@@ -558,6 +508,7 @@ fn point(name: &str, args: &Value, geometry: WindowGeometry, x: &str, y: &str) -
     Ok((sx.min(wx + (ww - 1.0).max(0.0)), sy.min(wy + (wh - 1.0).max(0.0))))
 }
 
+#[cfg(windows)]
 fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, String> {
     let position = |x, y| point(name, args, geometry, x, y);
     match name {
@@ -610,17 +561,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_public_macos_event_request_does_not_report_delivery() {
-        let (ok, output) = background_event_result().tool_output();
-        let report: Value = serde_json::from_str(&output).unwrap();
-        assert!(!ok);
-        assert_eq!(report["delivery"], "unknown");
-        assert_eq!(report["effect"], "unverifiable");
-        assert_eq!(report["reason"], "delivery_unconfirmed");
-    }
-
     #[test]
     fn partial_event_delivery_requires_observation_before_retry() {
         let refused = background_unsupported("窗口路由已变化");
@@ -633,6 +573,7 @@ mod tests {
         assert!(report["message"].as_str().unwrap().contains("observe"));
     }
 
+#[cfg(windows)]
     #[test]
     fn background_pointer_actions_use_the_remapped_rect() {
         let geometry = WindowGeometry { rect: (-1200.0, 600.0, 800.0, 600.0), scale: 1.0 };
@@ -647,6 +588,8 @@ mod tests {
     #[test]
     fn older_or_missing_snapshot_cannot_address_current_window() {
         let obs = Observation {
+            #[cfg(any(target_os = "macos", windows))]
+            capture: Capture::default(),
             target: WindowTarget { pid: 42, id: 10 },
             snapshot_id: 3,
             app_name: String::new(),
@@ -654,6 +597,12 @@ mod tests {
             geometry: WindowGeometry { rect: (0.0, 0.0, 100.0, 100.0), scale: 1.0 },
             elements: vec![],
             image_data_url: None,
+            #[cfg(any(target_os = "macos", windows))]
+            driver_snapshot_id: None,
+            #[cfg(any(target_os = "macos", windows))]
+            diff_text: None,
+            #[cfg(any(target_os = "macos", windows))]
+            visible_text: String::new(),
         };
         assert!(snapshot(Some(&obs), &json!({"snapshot_id": 3})).is_ok());
         assert!(snapshot(Some(&obs), &json!({"snapshot_id": 2})).is_err());

@@ -288,6 +288,53 @@ pub(crate) fn resolve_app(app_name: &str) -> Option<i64> {
     find_window(app_name).map(|w| w.pid as i64)
 }
 
+pub(super) fn app_target(app_name: &str) -> Result<WindowTarget, String> {
+    let w = find_window(app_name).ok_or_else(|| format!("找不到「{app_name}」的可见窗口"))?;
+    Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 })
+}
+
+pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, String> {
+    let want = title.trim();
+    if want.is_empty() {
+        return app_target(app_name);
+    }
+    let needle = app_name.trim().to_lowercase();
+    let al = alias(&needle).to_lowercase();
+    let wins: Vec<_> = enum_visible_windows()
+        .into_iter()
+        .filter(|w| {
+            let e = w.exe.to_lowercase();
+            let s = e.strip_suffix(".exe").unwrap_or(&e);
+            s == needle || s == al || e.contains(&needle) || e.contains(&al) || w.title.to_lowercase().contains(&needle)
+        })
+        .collect();
+    if let Some(w) = wins.iter().find(|w| w.title == want) {
+        return Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 });
+    }
+    let want_low = want.to_lowercase();
+    let matches: Vec<_> = wins.iter().filter(|w| w.title.to_lowercase().contains(&want_low)).collect();
+    match matches.as_slice() {
+        [w] => Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 }),
+        [] => Err("没有匹配窗口，请 list_windows 后使用实际标题".into()),
+        _ => Err("有多个窗口匹配该标题，请 list_windows 后提供更完整的标题".into()),
+    }
+}
+
+pub(super) fn window_status(target: WindowTarget) -> String {
+    if target.is_desktop() {
+        return String::new();
+    }
+    format!(
+        "窗口 ID {}，{}\n",
+        target.id,
+        if is_foreground(target) { "前台" } else { "后台" }
+    )
+}
+
+pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    check_pointer(input, x, y)
+}
+
 fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -510,6 +557,7 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     }
 
     Ok(Observation {
+        capture: Default::default(),
         target,
         snapshot_id: 0,
         app_name: if w.exe.is_empty() { w.title.clone() } else { w.exe },
@@ -517,6 +565,9 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
         geometry,
         elements,
         image_data_url,
+        driver_snapshot_id: None,
+        diff_text: None,
+        visible_text: String::new(),
     })
 }
 
@@ -548,6 +599,7 @@ pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String
     }
     let image_data_url = crate::context::screen::capture_window(0, None).map(|s| s.data_url());
     Ok(Observation {
+        capture: Default::default(),
         target: WindowTarget::DESKTOP,
         snapshot_id: 0,
         app_name: "桌面".into(),
@@ -555,6 +607,9 @@ pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String
         geometry,
         elements,
         image_data_url,
+        driver_snapshot_id: None,
+        diff_text: None,
+        visible_text: String::new(),
     })
 }
 
@@ -642,20 +697,35 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, li
 
 /// Store only the opaque runtime ID across worker calls. UIA COM proxies stay
 /// on the thread that acquired them.
-#[derive(Clone, Debug)]
-pub(crate) struct ElementIdentity(Option<Vec<i32>>);
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ElementIdentity {
+    runtime_id: Option<Vec<i32>>,
+    token: String,
+}
 
 impl ElementIdentity {
     pub(crate) fn default_empty() -> Self {
-        Self(None)
+        Self::default()
+    }
+
+    pub(crate) fn from_token(token: String) -> Self {
+        Self { runtime_id: None, token }
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub(crate) fn set_token(&mut self, token: String) {
+        self.token = token;
     }
 
     fn capture(element: &IUIAutomationElement) -> Self {
-        Self(runtime_id(element))
+        Self { runtime_id: runtime_id(element), token: String::new() }
     }
 
     fn matches(&self, element: &IUIAutomationElement) -> bool {
-        self.0.as_ref().is_some_and(|expected| runtime_id(element).as_ref() == Some(expected))
+        self.runtime_id.as_ref().is_some_and(|expected| runtime_id(element).as_ref() == Some(expected))
     }
 }
 
