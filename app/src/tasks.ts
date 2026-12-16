@@ -27,6 +27,7 @@ export function legacyCommand(step: Step): string | undefined {
   const program = text.replace(/^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*/i, "").split(/\s+/, 1)[0];
   if (/^\$\s/.test(text) || /^(?:\.{0,2}|~)\/[^/]/.test(program) || shellPrograms.has(program)) return step.text;
 }
+export type TimelineMessage = { id: string; role: "agent" | "user" | string; text: string; stepCount: number };
 export type MemoryOp = { kind: "remember" | "recall"; text: string };
 export type TaskState = "running" | "needsApproval" | "done" | "failed" | "stopped";
 export type Task = {
@@ -38,6 +39,8 @@ export type Task = {
   startedMs: number;
   endedMs: number | null;
   steps: Step[];
+  messages?: TimelineMessage[];
+  summary?: string | null;
   answer: string;
   error: string | null;
   approval: { action: string; reason: string } | null;

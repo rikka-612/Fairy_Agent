@@ -8,6 +8,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -17,6 +19,13 @@ class FairyApi {
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    val downloadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     val sseClient: OkHttpClient = OkHttpClient.Builder()
@@ -77,7 +86,8 @@ class FairyApi {
         val shorts: List<ShortSummary>,
         val fairyModel: ModelState?,
         val shortModel: ModelState?,
-        val voiceReady: Boolean
+        val voiceReady: Boolean,
+        val deliveries: List<MobileDelivery> = emptyList()
     )
 
     suspend fun bootstrap(settings: AppSettings, limit: Int = 40): Result<BootstrapData> =
@@ -105,7 +115,8 @@ class FairyApi {
                         shorts = shorts,
                         fairyModel = fairyModel,
                         shortModel = shortModel,
-                        voiceReady = voiceObj.optBoolean("ready", false)
+                        voiceReady = voiceObj.optBoolean("ready", false),
+                        deliveries = parseDeliveries(root.optJSONArray("deliveries"))
                     )
                 }
             }
@@ -136,6 +147,27 @@ class FairyApi {
             }
         }
     }
+
+    suspend fun fairyStatus(settings: AppSettings): Result<FairyStatus> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("${baseUrl(settings)}/api/fairy/status")
+                    .withAuth(settings)
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) throw UnauthorizedException()
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    FairyStatus(
+                        running = root.optBoolean("running", false),
+                        lastMessageId = root.optString("lastMessageId", ""),
+                        lastMessageAtMs = root.optLong("lastMessageAtMs", 0L)
+                    )
+                }
+            }
+        }
 
     suspend fun fetchModelState(
         settings: AppSettings,
@@ -306,19 +338,38 @@ class FairyApi {
                     val turns = buildList {
                         for (i in 0 until turnsArr.length()) {
                             val t = turnsArr.optJSONObject(i) ?: continue
+                            val msgs = buildList {
+                                val arr = t.optJSONArray("messages")
+                                if (arr != null) {
+                                    for (j in 0 until arr.length()) {
+                                        val m = arr.optJSONObject(j) ?: continue
+                                        val text = m.optString("text", "")
+                                        if (text.isBlank()) continue
+                                        add(
+                                            TaskMessage(
+                                                id = m.optString("id", "tm-$j"),
+                                                role = m.optString("role", "agent").ifBlank { "agent" },
+                                                text = text,
+                                                stepCount = m.optInt("stepCount", 0)
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                             add(
                                 ShortTurn(
                                     question = t.optString("question", ""),
                                     answer = t.optString("answer", ""),
                                     model = t.optString("model", ""),
                                     startedMs = if (t.has("startedMs")) t.optLong("startedMs") else null,
-                                    screen = t.optBoolean("screen", false)
+                                    screen = t.optBoolean("screen", false),
+                                    messages = msgs
                                 )
                             )
                         }
                     }
                     val taskObj = obj.optJSONObject("task")
-                    val activeTask = taskObj?.let { parseTask(it) }?.takeIf { it.isActive }
+                    val activeTask = taskObj?.let { parseTask(it) }
                     ShortDetail(
                         id = obj.optString("id", convId),
                         title = obj.optString("title", "Conversation"),
@@ -415,16 +466,66 @@ class FairyApi {
             }
         }
 
-    suspend fun stopShort(settings: AppSettings) = withContext(Dispatchers.IO) {
+    suspend fun stopShort(settings: AppSettings, convId: String? = null) = withContext(Dispatchers.IO) {
         runCatching {
+            val payload = JSONObject().apply {
+                if (!convId.isNullOrBlank()) put("convId", convId)
+            }
             val req = Request.Builder()
                 .url("${baseUrl(settings)}/api/short/stop")
                 .withAuth(settings)
-                .post("{}".toRequestBody(jsonMedia))
+                .post(payload.toString().toRequestBody(jsonMedia))
                 .build()
             client.newCall(req).execute().close()
         }
     }
+
+    suspend fun resumeTask(settings: AppSettings, taskId: String, message: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("taskId", taskId)
+                    put("message", message)
+                }
+                val req = Request.Builder()
+                    .url("${baseUrl(settings)}/api/task/resume")
+                    .withAuth(settings)
+                    .post(payload.toString().toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) throw UnauthorizedException()
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(body).optString("error") }.getOrNull()
+                        throw IOException(err?.takeIf { it.isNotBlank() } ?: "Resume failed (${resp.code})")
+                    }
+                }
+            }
+        }
+
+    suspend fun steerTask(settings: AppSettings, taskId: String, message: String): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = JSONObject().apply {
+                    put("taskId", taskId)
+                    put("message", message)
+                }
+                val req = Request.Builder()
+                    .url("${baseUrl(settings)}/api/task/steer")
+                    .withAuth(settings)
+                    .post(payload.toString().toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) throw UnauthorizedException()
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(body).optString("error") }.getOrNull()
+                        throw IOException(err?.takeIf { it.isNotBlank() } ?: "Steer failed (${resp.code})")
+                    }
+                    JSONObject(body).optBoolean("delivered", false)
+                }
+            }
+        }
 
     suspend fun transcribeWav(settings: AppSettings, wavBytes: ByteArray): Result<String> =
         withContext(Dispatchers.IO) {
@@ -514,21 +615,57 @@ class FairyApi {
 
     fun parseTask(t: JSONObject): ActiveShortTask {
         val state = t.optString("state", "")
-        val stepsArr = t.optJSONArray("steps")
-        var lastStep: String? = null
-        if (stepsArr != null && stepsArr.length() > 0) {
-            for (i in stepsArr.length() - 1 downTo 0) {
-                val s = stepsArr.optJSONObject(i) ?: continue
-                val txt = s.optString("text", "").trim()
-                if (txt.isNotEmpty()) {
-                    lastStep = txt
-                    break
+        val steps = buildList {
+            val arr = t.optJSONArray("steps")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optJSONObject(i) ?: continue
+                    add(
+                        TaskStep(
+                            id = s.optString("id", "step-$i"),
+                            kind = s.optString("kind", "tool"),
+                            text = s.optString("text", ""),
+                            stepType = if (s.isNull("stepType")) null else s.optString("stepType").takeIf { it.isNotBlank() },
+                            detail = if (s.isNull("detail")) null else s.optString("detail").takeIf { it.isNotBlank() },
+                            ok = if (s.isNull("ok")) null else s.optBoolean("ok"),
+                            durMs = if (s.isNull("durMs")) null else s.optLong("durMs")
+                        )
+                    )
                 }
             }
         }
+        val messages = buildList {
+            val arr = t.optJSONArray("messages")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val text = m.optString("text", "")
+                    if (text.isBlank()) continue
+                    add(
+                        TaskMessage(
+                            id = m.optString("id", "msg-$i"),
+                            role = m.optString("role", "agent").ifBlank { "agent" },
+                            text = text,
+                            stepCount = m.optInt("stepCount", 0)
+                        )
+                    )
+                }
+            }
+        }
+        val queued = buildList {
+            val arr = t.optJSONArray("queued")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val q = arr.optString(i, "").trim()
+                    if (q.isNotEmpty()) add(q)
+                }
+            }
+        }
+        val summary = if (t.isNull("summary")) null else t.optString("summary").takeIf { it.isNotBlank() }
+        val lastStep = steps.lastOrNull { it.text.isNotBlank() }?.text
         val hint = when (state) {
             "needsApproval" -> "Waiting for desktop approval..."
-            "running" -> lastStep ?: "Working..."
+            "running" -> summary ?: lastStep ?: "Working..."
             else -> null
         }
         return ActiveShortTask(
@@ -538,8 +675,86 @@ class FairyApi {
             state = state,
             answer = t.optString("answer", ""),
             statusHint = hint,
-            error = t.optString("error").takeIf { it.isNotBlank() && it != "null" }
+            error = t.optString("error").takeIf { it.isNotBlank() && it != "null" },
+            summary = summary,
+            messages = messages,
+            queued = queued,
+            steps = steps,
+            startedMs = t.optLong("startedMs", 0L),
+            endedMs = if (t.isNull("endedMs")) null else t.optLong("endedMs")
         )
+    }
+
+    suspend fun fetchDeliveries(settings: AppSettings): Result<List<MobileDelivery>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/mobile/deliveries")
+                .withAuth(settings)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw UnauthorizedException()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val root = JSONObject(resp.body?.string().orEmpty())
+                parseDeliveries(root.optJSONArray("deliveries"))
+            }
+        }
+    }
+
+    suspend fun ackDelivery(settings: AppSettings, id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${baseUrl(settings)}/api/mobile/deliveries/${URLEncoder.encode(id, "UTF-8")}/ack")
+                .withAuth(settings)
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw UnauthorizedException()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
+        }
+    }
+
+    suspend fun downloadDeliveryTo(settings: AppSettings, urlPath: String, dest: File): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            dest.parentFile?.mkdirs()
+            val fullUrl = if (urlPath.startsWith("http://") || urlPath.startsWith("https://")) urlPath else baseUrl(settings) + urlPath
+            val req = Request.Builder().url(fullUrl).withAuth(settings).get().build()
+            downloadClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401) throw UnauthorizedException()
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val body = resp.body ?: throw IOException("Empty body")
+                body.byteStream().use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output, 64 * 1024) }
+                }
+            }
+            dest
+        }
+    }
+
+    fun parseDelivery(d: JSONObject): MobileDelivery = MobileDelivery(
+        id = d.optString("id", ""),
+        name = d.optString("name", "file"),
+        size = d.optLong("size", 0L),
+        mime = d.optString("mime", "application/octet-stream"),
+        kind = d.optString("kind", "file"),
+        caption = if (d.isNull("caption")) null else d.optString("caption").takeIf { it.isNotBlank() },
+        target = d.optString("target", "main").ifBlank { "main" },
+        createdMs = d.optLong("createdMs", 0L),
+        url = if (d.isNull("url")) null else d.optString("url").takeIf { it.isNotBlank() },
+        saved = d.optBoolean("saved", false),
+        localPath = if (d.isNull("localPath")) null else d.optString("localPath").takeIf { it.isNotBlank() }
+    )
+
+    private fun parseDeliveries(arr: JSONArray?): List<MobileDelivery> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val d = arr.optJSONObject(i) ?: continue
+                val parsed = parseDelivery(d)
+                if (parsed.id.isNotBlank()) add(parsed)
+            }
+        }
     }
 
     private fun parseShortSummaries(arr: JSONArray?): List<ShortSummary> {

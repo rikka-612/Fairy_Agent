@@ -1,4 +1,4 @@
-import { createContext, useContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, createContext, useContext, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -16,7 +16,7 @@ import { QqForm } from "./QqForm";
 import { ChatgptCard } from "./ChatgptCard";
 import { BrowserBridgeCard, WorkflowCard } from "./WorkflowCard";
 import { ScoutNotice, type ScoutSource } from "./ScoutNotice";
-import { isActive, legacyCommand, type MemoryOp, type Step, type Task } from "./tasks";
+import { isActive, legacyCommand, type MemoryOp, type Step, type Task, type TimelineMessage } from "./tasks";
 
 const MAIN_EYE = 34;
 const SPRING = "cubic-bezier(.32,.72,0,1)";
@@ -45,6 +45,7 @@ export type Turn = {
   model: string;
   context: Snapshot | null;
   steps: Step[];
+  messages?: TimelineMessage[];
   startedMs?: number;
   durMs?: number;
   screen?: boolean;
@@ -91,6 +92,8 @@ export type StreamEvent =
   | { kind: "memory"; op: MemoryOp }
   | { kind: "delegate"; task: string; workspace: string; taskId: string }
   | { kind: "step"; step: Step }
+  | { kind: "summary"; text: string }
+  | { kind: "message"; id: string; role: string; text: string }
   | { kind: "stepDone"; id: string; ok: boolean; durMs: number; detail?: string }
   | { kind: "done"; content: string; ttftMs: number | null; totalMs: number }
   | { kind: "error"; message: string };
@@ -256,7 +259,19 @@ function formatDuration(seconds: number) {
   return minutes ? `${minutes}m${remaining ? ` ${remaining}s` : ""}` : `${seconds}s`;
 }
 
-export function ThinkingLine({ startedMs }: { startedMs: number }) {
+export function ThinkingLine({
+  startedMs,
+  summary,
+  canExpand = false,
+  open = false,
+  onToggle,
+}: {
+  startedMs: number;
+  summary?: string | null;
+  canExpand?: boolean;
+  open?: boolean;
+  onToggle?: () => void;
+}) {
   const [now, setNow] = useState(Date.now);
   const seconds = Math.floor(Math.max(0, now - startedMs) / 1000);
 
@@ -271,29 +286,30 @@ export function ThinkingLine({ startedMs }: { startedMs: number }) {
     return () => window.clearTimeout(timeout);
   }, [startedMs]);
 
-  return (
-    <div className="thinking-line" role="timer" aria-label="Thinking">
+  const hasSummary = !!summary?.trim();
+  const text = hasSummary ? summary!.trim() : (seconds === 0 ? "Thinking" : `Thinking for ${formatDuration(seconds)}`);
+  const content = (
+    <>
       <span className="thinking-indicator" aria-hidden="true" />
-      <span className="shimmer">{seconds === 0 ? "Thinking" : `Thinking for ${formatDuration(seconds)}`}</span>
+      <span className="thinking-text">
+        <span className="shimmer">{text}</span>
+        {hasSummary && canExpand && <StepChevron />}
+      </span>
+    </>
+  );
+  if (hasSummary && canExpand) {
+    return (
+      <button type="button" className="thinking-line summary-line" aria-expanded={open} onClick={onToggle}>
+        {content}
+      </button>
+    );
+  }
+  return (
+    <div className="thinking-line" role={hasSummary ? "status" : "timer"} aria-label={hasSummary ? text : "Thinking"}>
+      {content}
     </div>
   );
 }
-
-type StepCategory = "command" | "read" | "edit" | "tool";
-
-function stepCategory(step: Step): StepCategory | "summary" {
-  if (step.kind === "note" || step.stepType === "summary") return "summary";
-  if (step.stepType === "file") return /^read(?:ing)?\b/i.test(step.text) ? "read" : "edit";
-  if (step.stepType === "command" || step.stepType === "read" || step.stepType === "edit") return step.stepType;
-  return legacyCommand(step) ? "command" : "tool";
-}
-
-const stepLabels = {
-  command: ["Running", "Ran", "command"],
-  read: ["Reading", "Read", "file"],
-  edit: ["Editing", "Edited", "file"],
-  tool: ["Using", "Used", "tool"],
-} as const;
 
 function StepChevron() {
   return (
@@ -333,54 +349,48 @@ function CompletedSteps({ steps, durMs }: { steps: Step[]; durMs?: number }) {
   return <>{rows}</>;
 }
 
+function stepDisplayText(step: Step): string {
+  const text = step.text.trim();
+  const generic = /^(Running a command|Using a tool|Editing files|Reading files)$/i.test(text);
+  if (text && !generic) return text;
+  const legacy = legacyCommand(step);
+  if (legacy) return legacy.split("\n").find((line) => line.trim()) ?? legacy;
+  const detail = step.detail?.split("\n").find((line) => line.trim());
+  if (detail) return detail.length > 72 ? `${detail.slice(0, 72)}\u2026` : detail;
+  if (step.stepType === "command") return "Running command";
+  if (step.stepType === "file") return "Reading or editing file";
+  return "Using tool";
+}
+
 export const Steps = memo(function Steps({ steps, running }: { steps: Step[]; running: boolean }) {
-  const groups: { category: StepCategory | "summary"; steps: Step[] }[] = [];
-  for (const step of steps) {
-    if (step.stepType === "think") continue;
-    const category = stepCategory(step);
-    const previous = groups[groups.length - 1];
-    if (category !== "summary" && previous?.category === category) {
-      previous.steps.push(step);
-    } else {
-      groups.push({ category, steps: [step] });
-    }
-  }
-  if (!groups.length) return null;
+  const visible = steps.filter((step) => step.stepType !== "think");
+  if (!visible.length) return null;
   return (
     <ol className="steps">
-      {groups.map(({ category, steps: group }) => {
-        const first = group[0];
-        if (category === "summary") {
-          const text = interjection(first);
-          if (text !== null) return <li key={first.id}><UserMessage text={text} /></li>;
-          return <li key={first.id} className="step-note">{first.text}</li>;
+      {visible.map((step) => {
+        if (step.kind === "note" || step.stepType === "summary") {
+          const text = interjection(step);
+          if (text !== null) return <li key={step.id}><UserMessage text={text} /></li>;
+          return <li key={step.id} className="step-note">{step.text}</li>;
         }
-        const active = running && group.some((step) => step.ok === null);
-        const [present, past, noun] = stepLabels[category];
-        // A file-change event can carry several paths.
-        const count = category === "edit" || category === "read"
-          ? group.reduce((total, step) => total + Math.max(1, step.detail?.split("\n").filter((path) => path.trim()).length ?? 0), 0)
-          : group.length;
-        const label = `${active ? present : past} ${count === 1 ? `a ${noun}` : `${count} ${noun}s`}`;
-        const details = group.map((step) => ({
-          id: step.id,
-          text: step.detail ?? legacyCommand(step) ?? (step.stepType ? undefined : step.text),
-        })).filter(({ text }) => text);
+        const rawDetail = step.detail ?? legacyCommand(step) ?? (step.stepType ? undefined : step.text);
+        const detail = rawDetail?.trim() ? rawDetail : undefined;
+        const active = running && step.ok === null;
         const row = (
           <>
-            <span className="step-label">{label}</span>
-            {details.length > 0 && <StepChevron />}
-            {group.some((step) => step.ok === false) && <span className="step-failure">Failed</span>}
-            {!active && count === 1 && first.durMs !== null && first.durMs >= 300 && <span className="step-duration">{secs(first.durMs)}</span>}
+            <span className="step-label">{stepDisplayText(step)}</span>
+            {detail && <StepChevron />}
+            {step.ok === false && <span className="step-failure">Failed</span>}
+            {!active && step.durMs !== null && step.durMs >= 300 && <span className="step-duration">{secs(step.durMs)}</span>}
           </>
         );
         return (
-          <li key={first.id}>
-            {details.length ? (
+          <li key={step.id} data-active={active || undefined}>
+            {detail ? (
               <details className="step-details">
                 <summary className="step-row">{row}</summary>
                 <ul className="step-detail">
-                  {details.map(({ id, text }) => <li key={id}><code>{text}</code></li>)}
+                  <li><code>{detail}</code></li>
                 </ul>
               </details>
             ) : <div className="step-row">{row}</div>}
@@ -390,6 +400,67 @@ export const Steps = memo(function Steps({ steps, running }: { steps: Step[]; ru
     </ol>
   );
 });
+
+type ArchiveCategory = "command" | "read" | "edit" | "tool";
+
+function archiveCategory(step: Step): ArchiveCategory {
+  if (step.stepType === "file") return /^(read|view)/i.test(step.text) ? "read" : "edit";
+  if (step.stepType === "command" || step.stepType === "read" || step.stepType === "edit") return step.stepType;
+  return legacyCommand(step) ? "command" : "tool";
+}
+
+const archiveLabels = {
+  command: ["Running", "Ran", "command"],
+  read: ["Reading", "Read", "file"],
+  edit: ["Editing", "Edited", "file"],
+  tool: ["Using", "Used", "tool"],
+} as const;
+
+/** Old-style grouped view for the tools/commands between two agent messages. */
+function GroupedSteps({ steps }: { steps: Step[] }) {
+  type Item = { kind: "note"; step: Step } | { kind: "group"; category: ArchiveCategory; steps: Step[] };
+  const items: Item[] = [];
+  for (const step of steps) {
+    if (step.stepType === "think") continue;
+    if (step.kind === "note" || step.stepType === "summary") {
+      items.push({ kind: "note", step });
+      continue;
+    }
+    const category = archiveCategory(step);
+    const last = items[items.length - 1];
+    if (last?.kind === "group" && last.category === category) last.steps.push(step);
+    else items.push({ kind: "group", category, steps: [step] });
+  }
+  if (!items.length) return null;
+  return (
+    <ol className="steps archived-steps">
+      {items.map((item) => {
+        if (item.kind === "note") return <li key={item.step.id} className="step-note">{item.step.text}</li>;
+        const first = item.steps[0];
+        const [, past, noun] = archiveLabels[item.category];
+        const count = item.category === "edit" || item.category === "read"
+          ? item.steps.reduce((total, step) => total + Math.max(1, step.detail?.split("\n").filter((path) => path.trim()).length ?? 0), 0)
+          : item.steps.length;
+        const label = `${past} ${count === 1 ? `a ${noun}` : `${count} ${noun}s`}`;
+        const detailLines = item.steps.map((step) => step.detail ?? legacyCommand(step) ?? stepDisplayText(step));
+        return (
+          <li key={first.id}>
+            <details className="step-details">
+              <summary className="step-row">
+                <span className="step-label">{label}</span>
+                <StepChevron />
+                {item.steps.some((step) => step.ok === false) && <span className="step-failure">Failed</span>}
+              </summary>
+              <ul className="step-detail">
+                {detailLines.map((line, index) => <li key={`${first.id}-${index}`}><code>{line}</code></li>)}
+              </ul>
+            </details>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
 
 /** What the agent wants to do outside its workspace, with allow / refuse. */
 function ApprovalBox({ task }: { task: Task }) {
@@ -868,6 +939,7 @@ function ShortTurn({ saved, task, stream, msgId, wechatConnected, screen }: {
   screen?: ReactNode;
 }) {
   const turn = (saved ?? task ?? stream)!;
+  const completedMessages = saved?.messages ?? task?.messages ?? [];
   const running = task ? isActive(task) : !!stream && !stream.error;
   const failure = task?.state === "failed" ? task.error : stream?.error;
   const stopped = task?.state === "stopped" || failure === "agent 已停止";
@@ -875,6 +947,20 @@ function ShortTurn({ saved, task, stream, msgId, wechatConnected, screen }: {
   const [phase, setPhase] = useState<"working" | "revealed" | "shown">(complete ? "shown" : "working");
   const progress = useRef<HTMLDivElement>(null);
   const collapsing = complete && phase === "working";
+  const [stepsOpen, setStepsOpen] = useState(false);
+  const summary = task?.summary?.trim() ?? "";
+  const hasSummary = summary.length > 0;
+  const timelineMessages = task?.messages ?? [];
+  const segments: { message: TimelineMessage; priorSteps: Step[] }[] = [];
+  let cursor = 0;
+  for (const message of timelineMessages) {
+    const end = Math.max(cursor, Math.min(message.stepCount ?? 0, turn.steps.length));
+    segments.push({ message, priorSteps: turn.steps.slice(cursor, end) });
+    cursor = end;
+  }
+  const currentSteps = turn.steps.slice(cursor);
+  const hasSteps = currentSteps.some((step) => step.stepType !== "think");
+  const showSteps = task ? hasSummary && stepsOpen : hasSteps;
 
   useLayoutEffect(() => {
     if (!complete) {
@@ -909,14 +995,37 @@ function ShortTurn({ saved, task, stream, msgId, wechatConnected, screen }: {
       <MemoryChips ops={turn.memory} />
       {(!complete || collapsing) && (
         <div className="turn-progress" data-collapsing={collapsing || undefined} ref={progress} inert={collapsing}>
-          {(running && task?.state !== "needsApproval" || collapsing) && startedMs != null && <ThinkingLine startedMs={startedMs} />}
-          <Steps steps={turn.steps} running={running && !collapsing} />
+          {segments.map(({ message, priorSteps }) => (
+            <Fragment key={message.id}>
+              {priorSteps.length > 0 && <GroupedSteps steps={priorSteps} />}
+              {message.role === "user"
+                ? <UserMessage text={message.text} />
+                : <div className="agent-progress-message">{message.text}</div>}
+            </Fragment>
+          ))}
+          {(running && task?.state !== "needsApproval" || collapsing) && startedMs != null && (
+            <ThinkingLine
+              startedMs={startedMs}
+              summary={task ? summary : undefined}
+              canExpand={!!task && hasSummary && hasSteps}
+              open={stepsOpen}
+              onToggle={() => setStepsOpen((open) => !open)}
+            />
+          )}
+          {showSteps && (
+            <div className={task ? "executed-steps" : "executed-steps plain"}>
+              <Steps steps={currentSteps} running={running && !collapsing} />
+            </div>
+          )}
         </div>
       )}
       {!complete && task && <ApprovalBox task={task} />}
       {complete && !collapsing && (
         <>
           <CompletedSteps steps={turn.steps} durMs={durMs} />
+          {completedMessages.map((message) => message.role === "user"
+            ? <UserMessage key={message.id} text={message.text} />
+            : <div key={message.id} className="agent-progress-message">{message.text}</div>)}
           {turn.answer && (
             <div className={phase === "revealed" ? "turn-answer-reveal" : undefined}>
               {running && !saved ? <Markdown text={turn.answer} streaming /> : <TaskOutput text={turn.answer} msgId={msgId} wechatConnected={wechatConnected} />}

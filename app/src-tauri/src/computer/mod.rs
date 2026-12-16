@@ -587,6 +587,7 @@ fn append_turn(app: &AppHandle, conv_id: &str, t: &Task, answer: String) {
         model: t.model.clone(),
         context: None,
         steps: t.steps.clone(),
+        messages: t.messages.clone(),
         started_ms: Some(t.started_ms),
         dur_ms: t.ended_ms.map(|ended_ms| ended_ms.saturating_sub(t.started_ms)),
         screen: false,

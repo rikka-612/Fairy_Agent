@@ -3,14 +3,14 @@
 
 use crate::config::{Config, ProviderAccount};
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::ipc::Channel;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StreamEvent {
     Reasoning { text: String },
@@ -23,6 +23,10 @@ pub enum StreamEvent {
     Memory { op: crate::memory::MemoryOp },
     /// A tool call started or the agent narrated a step.
     Step { step: crate::tasks::Step },
+    /// The agent's initial one-sentence statement of what it is about to do.
+    Summary { text: String },
+    /// A normal agent or user message shown outside tool steps in the task timeline.
+    Message { id: String, role: String, text: String },
     /// A tool call finished.
     StepDone {
         id: String,
@@ -164,6 +168,23 @@ fn find_outside_code(text: &str, pat: &str) -> Option<usize> {
 /// A model's reply as the user should see it: thinking some providers write into the
 /// text (`<think>…</think>`, or only the closing tag when the template opened it) taken
 /// out, and leaked tool-call markup cut off with whatever follows it.
+pub(crate) fn strip_leading_time_prefix(text: &str) -> String {
+    let mut t = text.trim_start();
+    loop {
+        if !t.starts_with('[') { break; }
+        let Some(end) = t.find(']') else { break; };
+        let inside = &t[1..end];
+        let b = inside.as_bytes();
+        let looks_date = b.len() >= 10
+            && b[..4].iter().all(|x| x.is_ascii_digit())
+            && b.get(4) == Some(&b'-')
+            && inside.contains(':');
+        if !looks_date { break; }
+        t = t[end + 1..].trim_start();
+    }
+    t.to_string()
+}
+
 pub(crate) fn clean_reply(text: &str) -> String {
     let mut s = text.to_string();
     while let Some(i) = find_outside_code(&s, "<think>") {
@@ -178,11 +199,11 @@ pub(crate) fn clean_reply(text: &str) -> String {
     if let Some(at) = tool_markup_at(&s) {
         s.truncate(at);
     }
-    let s = s.trim();
+    let s = strip_leading_time_prefix(s.trim());
     if s.len() != text.trim().len() {
-        crate::log!("llm: took thinking or tool-call markup out of a reply");
+        crate::log!("llm: stripped leading timestamp or markup from a reply");
     }
-    s.to_string()
+    s
 }
 
 /// A reply streamed so far, shown only as far as it is clean: a trailing `<…` that may

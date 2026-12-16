@@ -77,6 +77,20 @@ pub struct MailSource {
     pub attachment_filename: Option<String>,
 }
 
+/// A timeline message from the agent or the user, shown outside tool steps.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineMessage {
+    pub id: String,
+    /// "agent" or "user".
+    #[serde(default)]
+    pub role: String,
+    pub text: String,
+    /// Number of tool steps that had accumulated when this message arrived.
+    #[serde(default)]
+    pub step_count: usize,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -93,6 +107,12 @@ pub struct Task {
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     pub steps: Vec<Step>,
+    /// Agent and user prose messages, separated from tool steps for the timeline.
+    #[serde(default)]
+    pub messages: Vec<TimelineMessage>,
+    /// Live one-sentence progress summary shown while the task runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub answer: String,
     pub error: Option<String>,
     pub approval: Option<Approval>,
@@ -178,8 +198,9 @@ impl Task {
             ),
             TaskState::Running => (
                 "running",
-                self.steps.iter().rev().find(|s| s.is_tool())
-                    .map(|s| s.text.clone()).unwrap_or_else(|| "Thinking".into()),
+                self.summary.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    .or_else(|| self.steps.iter().rev().find(|s| s.is_tool()).map(|s| s.text.clone()))
+                    .unwrap_or_else(|| "Thinking".into()),
             ),
             TaskState::Done => ("done", one_line(&self.answer, 80)),
             TaskState::Failed | TaskState::Stopped => (
@@ -245,6 +266,8 @@ impl Tasks {
             t.ended_ms = None;
             t.approval = None;
             t.answer.clear();
+            t.messages.clear();
+            t.summary = None;
             t.resumes += 1;
             t.seen = false;
             t.settled = false;
@@ -269,6 +292,8 @@ impl Tasks {
             started_ms: now_ms(),
             ended_ms: None,
             steps: Vec::new(),
+            messages: Vec::new(),
+            summary: None,
             answer: String::new(),
             error: None,
             approval: None,

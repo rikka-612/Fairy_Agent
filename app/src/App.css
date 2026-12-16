@@ -1234,7 +1234,18 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  appearance: none;
+  -webkit-appearance: none;
 }
+button.thinking-line { cursor: pointer; }
 .thinking-indicator {
   flex: none;
   width: 22px;
@@ -1245,11 +1256,22 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 @media (prefers-reduced-motion: reduce) {
   .thinking-indicator { display: none; }
 }
+.thinking-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
 .thinking-line .shimmer {
   font-size: inherit;
   line-height: inherit;
   font-variant-numeric: tabular-nums;
 }
+.thinking-line .step-chevron {
+  display: inline-block;
+  margin-left: 4px;
+  vertical-align: -2px;
+}
+.thinking-line[aria-expanded="true"] .step-chevron { transform: rotate(90deg); }
 .step-row, .steps-toggle {
   display: flex;
   align-items: center;
@@ -1289,7 +1311,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   box-sizing: border-box;
   list-style: none;
   max-height: 14rem;
-  margin: 3px 0 6px;
+  margin: 3px 0 6px 14px;
   padding: 8px 10px;
   overflow: auto;
   border: 1px solid var(--hairline);
@@ -1307,6 +1329,23 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .send.stop:active { transform: scale(0.9); }
 .steps-done,
 .thinking-line { margin: 2px 0 6px; }
+.executed-steps { padding-left: 24px; }
+.executed-steps.plain { padding-left: 0; }
+.steps-done[open] > .steps { padding-left: 18px; }
+.archived-steps { padding-left: 0; margin: 0; }
+.archived-steps .step-row,
+.archived-steps .step-note { padding-block: 4px; line-height: 1.5; }
+.agent-progress-message {
+  margin: 0;
+  padding: 4px 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.turn-progress .thinking-line { margin: 0; padding: 4px 0; line-height: 1.5; }
 
 .turn-progress { display: flow-root; }
 .turn-progress[data-collapsing] { overflow: clip; }

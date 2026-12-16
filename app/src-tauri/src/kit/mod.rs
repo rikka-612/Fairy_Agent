@@ -39,7 +39,7 @@ pub struct Outcome {
 pub const USER_ONLY: &[&str] = &[
     "paste_back", "clipboard_write", "open_path", "file_ops", "file_undo", "archive", "convert_file",
     "screenshot", "annotate_image", "screen_record", "print_file", "qr_make", "user_tools",
-    "browser_tab", "notifications", "watch_folder", "read_file",
+    "browser_tab", "notifications", "watch_folder", "read_file", "send_to_phone",
 ];
 
 pub fn is_user_only(name: &str) -> bool {
@@ -49,7 +49,7 @@ pub fn is_user_only(name: &str) -> bool {
 pub fn handles(name: &str) -> bool {
     usertools::is_user_tool(name)
         || matches!(name, "report_missing_tool" | "tool_gaps" | "clipboard_history" | "find_files" | "list_folder" | "qr_scan" | "install_tool"
-            | "recent_files" | "system_status")
+            | "recent_files" | "system_status" | "send_to_phone")
         || USER_ONLY.contains(&name)
 }
 
@@ -74,7 +74,7 @@ fn mcp_computer_tools() -> [Value; 2] {
 /// tasks (through `serve`). They act only on what their arguments name.
 pub const SHARED: &[&str] = &[
     "find_files", "list_folder", "recent_files", "read_file", "file_ops", "file_undo", "archive", "convert_file",
-    "print_file", "qr_make", "qr_scan", "annotate_image", "paper_search",
+    "print_file", "qr_make", "qr_scan", "annotate_image", "paper_search", "send_to_phone",
 ];
 
 /// What the main chat always has at hand: what depends on this moment (where the user
@@ -83,7 +83,7 @@ pub const SHARED: &[&str] = &[
 const CORE: &[&str] = &[
     "report_missing_tool", "install_tool", "clipboard_history", "clipboard_write", "paste_back",
     "browser_tab", "screenshot", "find_files", "list_folder", "recent_files", "read_file", "open_path",
-    "file_ops", "file_undo",
+    "file_ops", "file_undo", "send_to_phone",
 ];
 
 pub const MORE: &str = "more_tools";
@@ -149,6 +149,11 @@ fn all(app: &AppHandle) -> Vec<Value> {
         f("paste_back", "把内容直接粘贴进用户叫出 Fairy 之前所在的窗口：那里有选中的文字就替换掉，否则插在光标处。用户说「直接替换」「帮我填进去」「改完写回去」时用。表格内容用制表符分列、换行分行，可以直接贴进 Excel 等表格的选中单元格。会收起面板，原剪贴板内容会恢复。", json!({"type": "object", "properties": {
             "text": {"type": "string", "description": "要粘贴的完整内容"}
         }, "required": ["text"]})),
+        f("send_to_phone", "把电脑上的文件、图片或照片发送到用户的 Android 手机。用户从手机发消息说 发给我/发我/send it to me，或明确说 发到我手机 时使用；不要只返回本地路径。可以一次传多个文件，没有数量或大小上限。短对话 Agent 使用上下文给出的 target（如 short:<id>），其他情况省略 target 或传 main。", json!({"type": "object", "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "要发送的文件完整路径，可多个"},
+            "caption": {"type": "string", "description": "可选说明文字"},
+            "target": {"type": "string", "description": "投递目标：main 或 short:<id>；短对话 Agent 用上下文中给出的 short:<id>，其他情况可省略"}
+        }, "required": ["paths"]})),
         f("find_files", "在用户电脑上找文件：按文件名或内容里的词（用系统搜索索引，找不到再逐个文件夹找），也能找最近几天改过的文件。用户提到某个文件但没给路径时先用它。", json!({"type": "object", "properties": {
             "query": {"type": "string", "description": "文件名或内容里的词，可空（只按时间找）"},
             "folder": {"type": "string", "description": "只在这个文件夹里找（可选）"},
@@ -314,6 +319,19 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
                 }
             });
             Outcome { text: text(r), ..Default::default() }
+        }
+        "send_to_phone" => {
+            let mut paths: Vec<String> = args["paths"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if paths.is_empty() {
+                if let Some(p) = args["path"].as_str().filter(|p| !p.trim().is_empty()) { paths.push(p.to_string()); }
+            }
+            match crate::mobile::queue_delivery(app, &paths, args["caption"].as_str(), args["target"].as_str()) {
+                Ok(list) => {
+                    let names = list.iter().map(|d| format!("{}（{}）", d.name, d.kind)).collect::<Vec<_>>().join("、");
+                    Outcome { changed: true, text: format!("已发送 {} 个文件到手机：{}。手机端会收到通知和对话内文件卡片。", list.len(), names), ..Default::default() }
+                }
+                Err(e) => Outcome { text: format!("发送到手机失败：{e}"), ..Default::default() },
+            }
         }
         "find_files" => Outcome { text: text(blocking(files::find_files, args.clone()).await), ..Default::default() },
         "list_folder" => Outcome { text: text(blocking(files::list_folder, args.clone()).await), ..Default::default() },

@@ -123,6 +123,9 @@ pub struct Turn {
     /// Agent turns: what the agent did, one entry per step.
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// Progress messages and user follow-ups sent to the agent during this turn.
+    #[serde(default)]
+    pub messages: Vec<crate::tasks::TimelineMessage>,
     /// Matches the live turn to its history entry when the reply is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<u64>,
@@ -476,6 +479,7 @@ mod tests {
             model: "test".into(),
             context: None,
             steps: Vec::new(),
+            messages: Vec::new(),
             started_ms: None,
             dur_ms: None,
             screen: false,

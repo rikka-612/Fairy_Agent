@@ -1,19 +1,25 @@
 package com.rikka.fairy.ui
 
 import android.app.Application
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.rikka.fairy.data.ActiveShortTask
 import com.rikka.fairy.data.AppSettings
 import com.rikka.fairy.data.AttachedFile
 import com.rikka.fairy.data.ChatTarget
 import com.rikka.fairy.data.ConnectionState
+import com.rikka.fairy.data.DeliveryStore
 import com.rikka.fairy.data.FairyApi
 import com.rikka.fairy.data.FairyMessage
+import com.rikka.fairy.data.MobileDelivery
 import com.rikka.fairy.data.ModelState
 import com.rikka.fairy.data.Prefs
 import com.rikka.fairy.data.ShortDetail
@@ -35,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 data class AttachedImage(
     val id: String,
@@ -51,6 +58,8 @@ data class ChatUiState(
     val isLoadingOlder: Boolean = false,
     val shorts: List<ShortSummary> = emptyList(),
     val activeShort: ShortDetail? = null,
+    val deliveries: List<MobileDelivery> = emptyList(),
+    val liveTask: ActiveShortTask? = null,
     val pendingShortQuestion: String? = null,
     val fairyStream: StreamingState = StreamingState(),
     val shortStream: StreamingState = StreamingState(),
@@ -76,7 +85,11 @@ data class ChatUiState(
     val activeStream: StreamingState
         get() = when (target) {
             is ChatTarget.Fairy -> fairyStream
-            is ChatTarget.Short -> if (streamingShortId == target.id) shortStream else StreamingState()
+            is ChatTarget.Short -> when {
+                streamingShortId == target.id && (shortStream.active || shortStream.text.isNotEmpty()) -> shortStream
+                liveTask?.convId == target.id && liveTask.isActive -> StreamingState(active = true)
+                else -> StreamingState()
+            }
         }
 
     val activeModelState: ModelState
@@ -93,6 +106,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var shortPollJob: Job? = null
     private var fgSseJob: Job? = null
     private var fgSseCall: okhttp3.Call? = null
+    private val fairyDeltaLock = Any()
+    private val pendingFairyDelta = StringBuilder()
+    private var fairyDeltaJob: Job? = null
+    private var fairyReplyPollJob: Job? = null
+    private var fairyReplyAwaiting = false
+    private var fairyAwaitingSinceMs = 0L
+    private var fairyInitialized = false
+    private var fairyAnimateClearJob: Job? = null
+    private val deliveryPreviewJobs = mutableSetOf<String>()
 
     val voiceAmplitude: StateFlow<Float> = recorder.amplitude
 
@@ -101,7 +123,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         val initial = prefs.load()
-        _ui.update { it.copy(settings = initial, showSettings = initial.token.isBlank()) }
+        _ui.update { it.copy(settings = initial, showSettings = initial.token.isBlank(), deliveries = DeliveryStore.load(getApplication())) }
 
         viewModelScope.launch {
             FairyEventBus.connection.collect { state ->
@@ -261,11 +283,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (settings.token.isBlank()) return
         viewModelScope.launch {
             api.bootstrap(settings, limit = 40).onSuccess { data ->
+                val settled = data.fairyPage.messages.lastOrNull()?.role == "fairy"
+                if (settled) clearPendingFairyDelta()
+                val animate = fairyInitialized
+                var needAnim = false
                 _ui.update { state ->
                     // Preserve any already-loaded older messages when refreshing latest tail
-                    val mergedFairy = mergeLatestFairy(state.fairyMessages, data.fairyPage.messages)
+                    val mergedFairy = mergeLatestFairyAnimated(state.fairyMessages, data.fairyPage.messages, animate)
+                    needAnim = mergedFairy.any { it.animateOnAppear }
                     state.copy(
                         fairyMessages = mergedFairy,
+                        fairyStream = if (settled && state.fairyStream.text.isEmpty()) StreamingState() else state.fairyStream,
                         fairyHasMore = if (state.fairyMessages.size > data.fairyPage.messages.size) {
                             state.fairyHasMore
                         } else {
@@ -274,9 +302,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         shorts = data.shorts,
                         fairyModelState = data.fairyModel ?: state.fairyModelState,
                         shortModelState = data.shortModel ?: state.shortModelState,
-                        voiceReady = data.voiceReady
+                        voiceReady = data.voiceReady,
+                        deliveries = mergeDeliveryLists(state.deliveries, data.deliveries)
                     )
                 }
+                fairyInitialized = true
+                if (needAnim) scheduleClearFairyAnimationFlags()
+                if (settled && isFairyReplySettled(_ui.value.fairyMessages)) clearFairyAwaiting()
+                val mergedDeliveries = _ui.value.deliveries
+                DeliveryStore.save(getApplication(), mergedDeliveries)
+                ensureImagePreviews(mergedDeliveries)
                 val target = _ui.value.target
                 if (target is ChatTarget.Short) {
                     loadShortDetail(target.id)
@@ -358,6 +393,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 target = ChatTarget.Fairy,
+                liveTask = null,
                 inChatSearchOpen = false,
                 inChatSearchQuery = ""
             )
@@ -373,6 +409,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             fairyHasMore = if (cur.fairyMessages.size > page.messages.size) cur.fairyHasMore else page.hasMore
                         )
                     }
+                    fairyInitialized = true
+                    if (isFairyReplySettled(_ui.value.fairyMessages)) clearFairyAwaiting()
                 }
             }
             refreshModelCatalog(short = false)
@@ -383,6 +421,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 target = ChatTarget.Short(summary.id, summary.title),
+                liveTask = null,
                 pendingShortQuestion = null,
                 inChatSearchOpen = false,
                 inChatSearchQuery = ""
@@ -404,6 +443,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         target = ChatTarget.Short(detail.id, detail.title),
                         activeShort = detail,
+                        liveTask = null,
                         pendingShortQuestion = null,
                         shortStream = StreamingState(),
                         streamingShortId = null,
@@ -431,7 +471,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     state.copy(
                         shorts = nextList,
                         target = resetTarget,
-                        activeShort = if (state.activeShort?.id == convId) null else state.activeShort
+                        activeShort = if (state.activeShort?.id == convId) null else state.activeShort,
+                        liveTask = if (state.liveTask?.convId == convId) null else state.liveTask
                     )
                 }
             }.onFailure { err ->
@@ -456,12 +497,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             activeShort = detail,
                             target = updatedTarget,
                             streamingShortId = convId,
-                            pendingShortQuestion = task.question.ifBlank { state.pendingShortQuestion },
-                            shortStream = StreamingState(
-                                active = true,
-                                text = task.answer,
-                                statusHint = if (task.answer.isBlank()) task.statusHint else null
-                            )
+                            liveTask = task,
+                            pendingShortQuestion = null,
+                            shortStream = StreamingState(active = true)
+                        )
+                    } else if (task != null) {
+                        // A stopped / failed task is kept visible with its messages and steps.
+                        state.copy(
+                            activeShort = detail,
+                            target = updatedTarget,
+                            liveTask = task,
+                            pendingShortQuestion = null,
+                            shortStream = StreamingState()
                         )
                     } else {
                         val turnsGrew = clearStreamIfTurnsGrewFrom != null && detail.turns.size > clearStreamIfTurnsGrewFrom
@@ -469,6 +516,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         state.copy(
                             activeShort = detail,
                             target = updatedTarget,
+                            liveTask = null,
                             shortStream = if (shouldClear) StreamingState() else state.shortStream,
                             pendingShortQuestion = if (shouldClear) null else state.pendingShortQuestion
                         )
@@ -494,12 +542,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             st.copy(
                                 activeShort = detail,
                                 streamingShortId = convId,
-                                pendingShortQuestion = task.question.ifBlank { st.pendingShortQuestion },
-                                shortStream = StreamingState(
-                                    active = true,
-                                    text = task.answer,
-                                    statusHint = if (task.answer.isBlank()) task.statusHint else null
-                                )
+                                liveTask = task,
+                                pendingShortQuestion = null,
+                                shortStream = StreamingState(active = true)
                             )
                         }
                     } else if (detail.turns.size > previousTurns) {
@@ -507,6 +552,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             st.copy(
                                 activeShort = detail,
                                 target = ChatTarget.Short(detail.id, detail.title),
+                                liveTask = null,
                                 shortStream = StreamingState(),
                                 pendingShortQuestion = null
                             )
@@ -534,6 +580,70 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val files = _ui.value.attachedFiles
         val replyTo = _ui.value.replyingTo
         if (text.isEmpty() && images.isEmpty() && files.isEmpty()) return
+
+        val shortTarget = _ui.value.target as? ChatTarget.Short
+        val liveTask = _ui.value.liveTask?.takeIf { it.isActive && shortTarget != null && it.convId == shortTarget.id }
+        if (liveTask != null) {
+            if (text.isEmpty()) return
+            if (images.isNotEmpty() || files.isNotEmpty()) {
+                _ui.update { it.copy(toast = "任务运行中插话仅支持文字") }
+                return
+            }
+            val settings = _ui.value.settings
+            _ui.update { it.copy(inputText = "", replyingTo = null) }
+            viewModelScope.launch {
+                api.steerTask(settings, liveTask.id, text).onSuccess { delivered ->
+                    if (!delivered) {
+                        _ui.update { st ->
+                            val task = st.liveTask
+                            if (task != null && task.id == liveTask.id) {
+                                val queued = if (task.queued.any { it == text }) task.queued else task.queued + text
+                                st.copy(liveTask = task.copy(queued = queued))
+                            } else st
+                        }
+                    }
+                }.onFailure { err ->
+                    _ui.update {
+                        it.copy(
+                            inputText = if (it.inputText.isBlank()) text else it.inputText,
+                            toast = err.message ?: "Steer failed"
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        val stoppedTask = _ui.value.liveTask?.takeIf {
+            shortTarget != null && it.convId == shortTarget.id && (it.state == "stopped" || it.state == "failed")
+        }
+        if (stoppedTask != null) {
+            if (text.isEmpty()) return
+            if (images.isNotEmpty() || files.isNotEmpty()) {
+                _ui.update { it.copy(toast = "继续任务仅支持文字") }
+                return
+            }
+            val settings = _ui.value.settings
+            _ui.update { it.copy(inputText = "", replyingTo = null) }
+            viewModelScope.launch {
+                api.resumeTask(settings, stoppedTask.id, text).onSuccess {
+                    _ui.update { st ->
+                        val task = st.liveTask
+                        if (task != null && task.id == stoppedTask.id) {
+                            st.copy(liveTask = task.copy(state = "running", error = null))
+                        } else st
+                    }
+                }.onFailure { err ->
+                    _ui.update {
+                        it.copy(
+                            inputText = if (it.inputText.isBlank()) text else it.inputText,
+                            toast = err.message ?: "Resume failed"
+                        )
+                    }
+                }
+            }
+            return
+        }
 
         _ui.update {
             it.copy(
@@ -577,20 +687,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         com.rikka.fairy.data.ReplyRef(it.id, it.role, it.text.take(80))
                     },
                     voice = voice,
-                    isPending = true
+                    isPending = true,
+                    animateOnAppear = true
                 )
+                clearPendingFairyDelta()
+                fairyInitialized = true
+                fairyReplyAwaiting = true
+                fairyAwaitingSinceMs = optimistic.atMs
                 _ui.update {
                     it.copy(
                         fairyMessages = it.fairyMessages + optimistic,
-                        fairyStream = StreamingState(active = true, statusHint = "Thinking..."),
+                        fairyStream = StreamingState(active = true),
                         scrollToBottomTick = it.scrollToBottomTick + 1
                     )
                 }
+                startFairyReplyReconciliation()
                 viewModelScope.launch {
                     api.sendFairyMessage(settings, text, images, files, voice, replyTo?.id).onFailure { err ->
+                        fairyReplyAwaiting = false
+                        fairyAwaitingSinceMs = 0L
+                        stopFairyReplyPolling()
                         _ui.update {
                             it.copy(
-                                fairyStream = StreamingState(active = false, error = err.message),
+                                fairyStream = StreamingState(),
                                 toast = err.message ?: "Send failed"
                             )
                         }
@@ -602,6 +721,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val prevTurns = _ui.value.activeShort?.takeIf { it.id == target.id }?.turns?.size ?: 0
                 _ui.update {
                     it.copy(
+                        liveTask = null,
                         pendingShortQuestion = fallbackLabel,
                         streamingShortId = target.id,
                         shortStream = StreamingState(active = true, statusHint = "Thinking..."),
@@ -643,15 +763,35 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopStreaming() {
         val settings = _ui.value.settings
+        shortPollJob?.cancel()
         viewModelScope.launch {
-            when (_ui.value.target) {
+            when (val target = _ui.value.target) {
                 is ChatTarget.Fairy -> {
                     api.stopFairy(settings)
-                    _ui.update { it.copy(fairyStream = StreamingState()) }
+                    clearPendingFairyDelta()
+                    fairyReplyAwaiting = false
+                    fairyAwaitingSinceMs = 0L
+                    stopFairyReplyPolling()
+                    _ui.update { st ->
+                        val s = st.fairyStream
+                        st.copy(
+                            fairyStream = if (s.text.isNotBlank()) s.copy(active = false, statusHint = null) else StreamingState()
+                        )
+                    }
                 }
                 is ChatTarget.Short -> {
-                    api.stopShort(settings)
-                    _ui.update { it.copy(shortStream = StreamingState(), pendingShortQuestion = null) }
+                    api.stopShort(settings, target.id)
+                    _ui.update { st ->
+                        val task = st.liveTask?.takeIf { it.convId == target.id }
+                        if (task != null) {
+                            st.copy(shortStream = StreamingState())
+                        } else {
+                            val s = st.shortStream
+                            st.copy(
+                                shortStream = if (s.text.isNotBlank()) s.copy(active = false, statusHint = null) else StreamingState()
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -831,61 +971,194 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return prefix + latest
     }
 
+    private fun mergeLatestFairyAnimated(
+        existing: List<FairyMessage>,
+        latest: List<FairyMessage>,
+        animateNew: Boolean
+    ): List<FairyMessage> {
+        val existingById = existing.associateBy { it.id }
+        val pendingUsers = existing.filter { it.isPending && it.role == "user" }
+        val marked = latest.map { m ->
+            val old = existingById[m.id]
+            when {
+                old != null -> m.copy(animateOnAppear = old.animateOnAppear)
+                animateNew -> {
+                    val isReplacement = m.role == "user" && pendingUsers.any {
+                        it.text == m.text && kotlin.math.abs(it.atMs - m.atMs) <= 30_000L
+                    }
+                    m.copy(animateOnAppear = !isReplacement)
+                }
+                else -> m.copy(animateOnAppear = false)
+            }
+        }
+        return mergeLatestFairy(existing, marked)
+    }
+
+    private fun scheduleClearFairyAnimationFlags() {
+        fairyAnimateClearJob?.cancel()
+        fairyAnimateClearJob = viewModelScope.launch {
+            delay(1_400)
+            _ui.update { st ->
+                if (st.fairyMessages.none { it.animateOnAppear }) st
+                else st.copy(fairyMessages = st.fairyMessages.map {
+                    if (it.animateOnAppear) it.copy(animateOnAppear = false) else it
+                })
+            }
+        }
+    }
+
+    private fun applyFairyPage(pageMessages: List<FairyMessage>) {
+        val merged = mergeLatestFairyAnimated(_ui.value.fairyMessages, pageMessages, fairyInitialized)
+        val hadAnimation = merged.any { it.animateOnAppear }
+        _ui.update { it.copy(fairyMessages = merged) }
+        fairyInitialized = true
+        if (hadAnimation) scheduleClearFairyAnimationFlags()
+    }
+
+    private fun stopFairyReplyPolling() {
+        fairyReplyPollJob?.cancel()
+        fairyReplyPollJob = null
+    }
+
+    private fun clearFairyAwaiting() {
+        fairyReplyAwaiting = false
+        fairyAwaitingSinceMs = 0L
+        stopFairyReplyPolling()
+        clearPendingFairyDelta()
+        _ui.update { it.copy(fairyStream = StreamingState()) }
+    }
+
+    private fun isFairyReplySettled(messages: List<FairyMessage>): Boolean {
+        if (!fairyReplyAwaiting) return false
+        val last = messages.lastOrNull() ?: return false
+        return last.role == "fairy" &&
+            (fairyAwaitingSinceMs <= 0L || last.atMs >= fairyAwaitingSinceMs - 1_500L)
+    }
+
+    private fun beginFairyAwaiting(sinceMs: Long = System.currentTimeMillis()) {
+        if (!fairyReplyAwaiting) {
+            fairyReplyAwaiting = true
+            fairyAwaitingSinceMs = sinceMs
+        } else if (fairyAwaitingSinceMs <= 0L) {
+            fairyAwaitingSinceMs = sinceMs
+        }
+        startFairyReplyReconciliation()
+    }
+
+    private fun startFairyReplyReconciliation() {
+        if (fairyReplyPollJob?.isActive == true) return
+        fairyReplyPollJob = viewModelScope.launch {
+            delay(1_200)
+            repeat(90) {
+                val settings = _ui.value.settings
+                if (settings.token.isBlank()) return@launch
+                val status = api.fairyStatus(settings).getOrNull()
+                val page = api.fetchFairyMessages(settings, limit = 40).getOrNull()
+                if (page != null) {
+                    applyFairyPage(page.messages)
+                    if (isFairyReplySettled(page.messages) && status?.running != true) {
+                        clearFairyAwaiting()
+                        return@launch
+                    }
+                }
+                if (status?.running == false) {
+                    // Only treat this as a finished silent turn once the backend has at
+                    // least seen this user message; otherwise the turn has not started yet.
+                    val pageHasOurUser = page?.messages?.lastOrNull()?.let { m ->
+                        m.role == "user" && m.atMs >= fairyAwaitingSinceMs - 1_500L
+                    } == true
+                    val statusHasOurUser = status.lastMessageAtMs >= fairyAwaitingSinceMs - 1_500L
+                    if (page == null || pageHasOurUser || statusHasOurUser) {
+                        clearFairyAwaiting()
+                        return@launch
+                    }
+                }
+                delay(2_000)
+            }
+            fairyReplyAwaiting = false
+            fairyAwaitingSinceMs = 0L
+            fairyReplyPollJob = null
+            _ui.update { it.copy(fairyStream = StreamingState()) }
+        }
+    }
+
+    private fun flushPendingFairyDelta() {
+        val chunk = synchronized(fairyDeltaLock) {
+            val text = pendingFairyDelta.toString()
+            pendingFairyDelta.clear()
+            text
+        }
+        if (chunk.isNotEmpty()) {
+            _ui.update {
+                it.copy(
+                    fairyStream = it.fairyStream.copy(
+                        active = true,
+                        text = it.fairyStream.text + chunk,
+                        statusHint = null
+                    )
+                )
+            }
+        }
+    }
+
+    private fun clearPendingFairyDelta() {
+        synchronized(fairyDeltaLock) { pendingFairyDelta.clear() }
+        fairyDeltaJob?.cancel()
+        fairyDeltaJob = null
+    }
+
+    private fun enqueueFairyDelta(delta: String) {
+        if (delta.isNotEmpty()) {
+            synchronized(fairyDeltaLock) { pendingFairyDelta.append(delta) }
+        }
+        if (fairyDeltaJob?.isActive == true) return
+        fairyDeltaJob = viewModelScope.launch {
+            while (true) {
+                delay(45)
+                flushPendingFairyDelta()
+                val empty = synchronized(fairyDeltaLock) { pendingFairyDelta.isEmpty() }
+                if (empty) break
+            }
+            fairyDeltaJob = null
+            if (synchronized(fairyDeltaLock) { pendingFairyDelta.isNotEmpty() }) {
+                enqueueFairyDelta("")
+            }
+        }
+    }
+
     private fun handleSseEvent(event: String, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (event) {
             "fairy_stream" -> {
                 when (obj.optString("kind")) {
-                    "delta" -> {
-                        val delta = obj.optString("text", "")
-                        _ui.update {
-                            it.copy(
-                                fairyStream = it.fairyStream.copy(
-                                    active = true,
-                                    text = it.fairyStream.text + delta,
-                                    statusHint = null
-                                )
-                            )
-                        }
-                    }
-                    "reasoning" -> {
-                        val r = obj.optString("text", "")
-                        _ui.update {
-                            it.copy(
-                                fairyStream = it.fairyStream.copy(
-                                    active = true,
-                                    reasoning = it.fairyStream.reasoning + r,
-                                    statusHint = "Thinking..."
-                                )
-                            )
-                        }
-                    }
-                    "step" -> {
-                        val label = obj.optJSONObject("step")?.optString("label").orEmpty()
-                        _ui.update {
-                            it.copy(
-                                fairyStream = it.fairyStream.copy(
-                                    active = true,
-                                    statusHint = label.ifBlank { "Working..." }
-                                )
-                            )
-                        }
+                    "delta", "reasoning", "step" -> {
+                        // Main chat shows only the final saved message; stream activity only
+                        // tells us a turn is in progress (including one started on desktop).
+                        beginFairyAwaiting()
                     }
                     "done" -> {
-                        _ui.update { it.copy(fairyStream = StreamingState()) }
+                        clearPendingFairyDelta()
                         viewModelScope.launch {
-                            api.fetchFairyMessages(_ui.value.settings, limit = 40).onSuccess { page ->
-                                _ui.update { cur ->
-                                    cur.copy(fairyMessages = mergeLatestFairy(cur.fairyMessages, page.messages))
+                            val page = api.fetchFairyMessages(_ui.value.settings, limit = 40).getOrNull()
+                            if (page != null) {
+                                applyFairyPage(page.messages)
+                                if (isFairyReplySettled(page.messages)) {
+                                    clearFairyAwaiting()
+                                    return@launch
                                 }
                             }
+                            beginFairyAwaiting()
                         }
                     }
                     "error" -> {
                         val msg = obj.optString("message", "Reply error")
+                        clearPendingFairyDelta()
+                        fairyReplyAwaiting = false
+                        fairyAwaitingSinceMs = 0L
+                        stopFairyReplyPolling()
                         _ui.update {
                             it.copy(
-                                fairyStream = StreamingState(active = false, error = msg),
+                                fairyStream = StreamingState(),
                                 toast = msg
                             )
                         }
@@ -895,17 +1168,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             "fairy_changed" -> {
                 viewModelScope.launch {
-                    api.fetchFairyMessages(_ui.value.settings, limit = 40).onSuccess { page ->
-                        _ui.update { state ->
-                            state.copy(
-                                fairyMessages = mergeLatestFairy(state.fairyMessages, page.messages),
-                                fairyStream = if (state.fairyStream.active && state.fairyStream.text.isEmpty()) {
-                                    state.fairyStream
-                                } else {
-                                    StreamingState()
-                                }
-                            )
-                        }
+                    val page = api.fetchFairyMessages(_ui.value.settings, limit = 40).getOrNull()
+                        ?: return@launch
+                    applyFairyPage(page.messages)
+                    if (isFairyReplySettled(page.messages)) {
+                        clearFairyAwaiting()
+                    } else if (page.messages.lastOrNull()?.role == "user") {
+                        val last = page.messages.last()
+                        if (fairyAwaitingSinceMs <= 0L) fairyAwaitingSinceMs = last.atMs
+                        beginFairyAwaiting()
                     }
                 }
             }
@@ -1001,20 +1272,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         _ui.update { st ->
                             st.copy(
                                 streamingShortId = convId,
-                                pendingShortQuestion = task.question.ifBlank { st.pendingShortQuestion },
-                                shortStream = StreamingState(
-                                    active = true,
-                                    text = task.answer,
-                                    statusHint = if (task.answer.isBlank()) task.statusHint else null
-                                )
+                                liveTask = task,
+                                pendingShortQuestion = null,
+                                shortStream = StreamingState(active = true)
                             )
                         }
                     } else {
                         // Task finished (done / failed / stopped)
+                        val keepTask = task.state == "stopped" || task.state == "failed"
                         val prevTurns = _ui.value.activeShort?.takeIf { it.id == convId }?.turns?.size ?: 0
                         _ui.update { st ->
                             st.copy(
-                                shortStream = st.shortStream.copy(active = false, statusHint = null),
+                                liveTask = if (keepTask) task else null,
+                                shortStream = StreamingState(),
                                 toast = if (task.state == "failed") (task.error ?: "Task failed") else st.toast
                             )
                         }
@@ -1036,6 +1306,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            "mobile_delivery" -> {
+                val d = obj.optJSONObject("delivery")?.let(api::parseDelivery) ?: return
+                if (d.id.isNotBlank()) ingestDelivery(d)
+            }
+
             "model_changed" -> {
                 val isShort = obj.optBoolean("short", false)
                 refreshModelCatalog(short = isShort)
@@ -1043,6 +1318,149 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             "sync" -> {
                 refreshAll(silent = true)
+            }
+        }
+    }
+
+    private fun mergeDeliveryLists(local: List<MobileDelivery>, remote: List<MobileDelivery>): List<MobileDelivery> {
+        val map = LinkedHashMap<String, MobileDelivery>()
+        local.forEach { map[it.id] = it }
+        remote.forEach { r ->
+            val old = map[r.id]
+            map[r.id] = if (old != null) r.copy(saved = old.saved, localPath = old.localPath) else r
+        }
+        return map.values.sortedBy { it.createdMs }
+    }
+
+    private fun ingestDelivery(d: MobileDelivery) {
+        val merged = mergeDeliveryLists(_ui.value.deliveries, listOf(d))
+        _ui.update { it.copy(deliveries = merged) }
+        DeliveryStore.save(getApplication(), merged)
+        ensureImagePreviews(merged)
+    }
+
+    private fun ensureImagePreviews(list: List<MobileDelivery>) {
+        val settings = _ui.value.settings
+        if (settings.token.isBlank()) return
+        for (d in list) {
+            if (d.kind != "image" || d.url.isNullOrBlank()) continue
+            if (!d.localPath.isNullOrBlank() && File(d.localPath).isFile) continue
+            if (!deliveryPreviewJobs.add(d.id)) continue
+            viewModelScope.launch(Dispatchers.IO) {
+                val dest = DeliveryStore.cacheFile(getApplication(), d)
+                api.downloadDeliveryTo(settings, d.url, dest).onSuccess { file ->
+                    _ui.update { st ->
+                        val updated = st.deliveries.map { if (it.id == d.id) it.copy(localPath = file.absolutePath) else it }
+                        DeliveryStore.save(getApplication(), updated)
+                        st.copy(deliveries = updated)
+                    }
+                }
+                deliveryPreviewJobs.remove(d.id)
+            }
+        }
+    }
+
+    fun saveDelivery(delivery: MobileDelivery) {
+        val current = _ui.value.deliveries.firstOrNull { it.id == delivery.id } ?: delivery
+        if (current.saved) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val settings = _ui.value.settings
+            var source = current.localPath?.let(::File)?.takeIf { it.isFile }
+            if (source == null) {
+                val url = current.url
+                if (url.isNullOrBlank()) {
+                    _ui.update { it.copy(toast = "Missing download URL") }
+                    return@launch
+                }
+                val dest = DeliveryStore.cacheFile(app, current)
+                source = api.downloadDeliveryTo(settings, url, dest).getOrNull()
+                if (source == null) {
+                    _ui.update { it.copy(toast = "Download failed") }
+                    return@launch
+                }
+            }
+            DeliveryStore.saveToDownloads(app, source, current).onSuccess {
+                val updated = _ui.value.deliveries.map {
+                    if (it.id == current.id) it.copy(saved = true, localPath = source.absolutePath) else it
+                }
+                DeliveryStore.save(app, updated)
+                _ui.update { it.copy(deliveries = updated) }
+                api.ackDelivery(settings, current.id)
+            }.onFailure { err ->
+                _ui.update { it.copy(toast = err.message ?: "Save failed") }
+            }
+        }
+    }
+
+    private fun withDeliveryFile(delivery: MobileDelivery, onReady: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val settings = _ui.value.settings
+            val current = _ui.value.deliveries.firstOrNull { it.id == delivery.id } ?: delivery
+            var file = current.localPath?.let(::File)?.takeIf { it.isFile }
+            if (file == null) {
+                val url = current.url
+                if (url.isNullOrBlank()) {
+                    _ui.update { it.copy(toast = "Missing download URL") }
+                    return@launch
+                }
+                val dest = DeliveryStore.cacheFile(app, current)
+                file = api.downloadDeliveryTo(settings, url, dest).getOrNull()
+                if (file == null) {
+                    _ui.update { it.copy(toast = "Download failed") }
+                    return@launch
+                }
+                val localPath = file.absolutePath
+                _ui.update { st ->
+                    val updated = st.deliveries.map { if (it.id == current.id) it.copy(localPath = localPath) else it }
+                    DeliveryStore.save(app, updated)
+                    st.copy(deliveries = updated)
+                }
+            }
+            val ready = file ?: return@launch
+            withContext(Dispatchers.Main) { onReady(ready) }
+        }
+    }
+
+    fun openDelivery(delivery: MobileDelivery) {
+        withDeliveryFile(delivery) { file ->
+            val app = getApplication<Application>()
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, delivery.mime.ifBlank { "*/*" })
+                clipData = android.content.ClipData.newRawUri(delivery.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                app.startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                _ui.update { it.copy(toast = "没有可打开此文件的应用") }
+            } catch (e: Exception) {
+                _ui.update { it.copy(toast = e.message ?: "Open failed") }
+            }
+        }
+    }
+
+    fun shareDelivery(delivery: MobileDelivery) {
+        withDeliveryFile(delivery) { file ->
+            val app = getApplication<Application>()
+            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = delivery.mime.ifBlank { "*/*" }
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri(delivery.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(send, "分享").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                app.startActivity(chooser)
+            } catch (e: Exception) {
+                _ui.update { it.copy(toast = e.message ?: "Share failed") }
             }
         }
     }

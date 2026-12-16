@@ -2,6 +2,7 @@ package com.rikka.fairy.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +10,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -46,6 +48,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -101,7 +104,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -110,10 +115,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -124,6 +131,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -131,15 +139,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.rikka.fairy.data.ActiveShortTask
 import com.rikka.fairy.data.AttachedFile
 import com.rikka.fairy.data.ChatTarget
+import com.rikka.fairy.data.DeliveryStore
 import com.rikka.fairy.data.FairyMessage
+import com.rikka.fairy.data.MobileDelivery
 import com.rikka.fairy.data.ModelState
 import com.rikka.fairy.data.ShortSummary
 import com.rikka.fairy.data.ShortTurn
 import com.rikka.fairy.data.StreamingState
+import com.rikka.fairy.data.TaskMessage
+import com.rikka.fairy.data.TaskStep
 import com.rikka.fairy.ui.theme.LocalFairyPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Calendar
 import kotlin.math.PI
@@ -300,6 +316,10 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                     hasMore = ui.fairyHasMore,
                                     isLoadingOlder = ui.isLoadingOlder,
                                     stream = ui.fairyStream,
+                                    deliveries = ui.deliveries.filter { it.target == "main" },
+                                    onSaveDelivery = viewModel::saveDelivery,
+                                    onOpenDelivery = viewModel::openDelivery,
+                                    onShareDelivery = viewModel::shareDelivery,
                                     searchQuery = ui.inChatSearchQuery,
                                     focusedSearchIndex = focusedSearchItemIndex,
                                     scrollToBottomTick = ui.scrollToBottomTick,
@@ -315,6 +335,11 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                     turns = ui.activeShort?.turns.orEmpty(),
                                     pendingQuestion = ui.pendingShortQuestion,
                                     stream = if (ui.streamingShortId == target.id) ui.shortStream else StreamingState(),
+                                    liveTask = ui.liveTask?.takeIf { it.convId == target.id },
+                                    deliveries = ui.deliveries.filter { it.target == "short:${target.id}" },
+                                    onSaveDelivery = viewModel::saveDelivery,
+                                    onOpenDelivery = viewModel::openDelivery,
+                                    onShareDelivery = viewModel::shareDelivery,
                                     title = target.title,
                                     searchQuery = ui.inChatSearchQuery,
                                     focusedSearchIndex = focusedSearchItemIndex,
@@ -1041,6 +1066,10 @@ private fun FairyMessageList(
     hasMore: Boolean,
     isLoadingOlder: Boolean,
     stream: StreamingState,
+    deliveries: List<MobileDelivery>,
+    onSaveDelivery: (MobileDelivery) -> Unit,
+    onOpenDelivery: (MobileDelivery) -> Unit,
+    onShareDelivery: (MobileDelivery) -> Unit,
     searchQuery: String,
     focusedSearchIndex: Int?,
     scrollToBottomTick: Int,
@@ -1050,7 +1079,8 @@ private fun FairyMessageList(
     val palette = LocalFairyPalette.current
     val listState = rememberLazyListState()
     val reversedMessages = remember(messages) { messages.asReversed() }
-    val streamOffset = if (stream.active || stream.text.isNotEmpty()) 1 else 0
+    val animatedMessageIds = remember { mutableStateMapOf<String, Boolean>() }
+    val streamOffset = deliveries.size
 
     // Immediately snap to index 0 (bottom) when user sends a message so Compose's reverseLayout
     // key-anchoring NEVER hides the newly inserted user bubble or streaming reply off-screen!
@@ -1087,7 +1117,7 @@ private fun FairyMessageList(
         if (shouldLoadMore) onLoadOlder()
     }
 
-    if (messages.isEmpty() && !stream.active) {
+    if (messages.isEmpty() && !stream.active && deliveries.isEmpty()) {
         EyeEmptyState(
             title = timeGreeting(),
             subtitle = "Connected to Fairy. What are we working on?"
@@ -1103,32 +1133,41 @@ private fun FairyMessageList(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 112.dp, bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (stream.active || stream.text.isNotEmpty()) {
-            item(key = "fairy_live_stream") {
-                StreamingMessageRow(stream = stream, useBubble = true)
+        if (deliveries.isNotEmpty()) {
+            items(deliveries.sortedByDescending { it.createdMs }, key = { "delivery_${it.id}" }) { d ->
+                DeliveryCard(delivery = d, onOpen = { onOpenDelivery(d) }, onShare = { onShareDelivery(d) }, onSave = { onSaveDelivery(d) })
             }
         }
 
         items(reversedMessages, key = { it.id }) { msg ->
             val dimmed = searchQuery.isNotBlank() && !msg.text.contains(searchQuery.trim(), ignoreCase = true)
-            if (msg.role == "user") {
-                UserBubbleRow(
-                    text = msg.text,
-                    voice = msg.voice,
-                    reaction = msg.reaction,
-                    replyPreview = msg.replyTo?.text,
-                    searchQuery = searchQuery,
-                    dimmed = dimmed,
-                    onLongPress = { onLongPressMessage(msg) }
-                )
-            } else {
-                FairyBubbleRow(
-                    text = msg.text,
-                    replyPreview = msg.replyTo?.text,
-                    searchQuery = searchQuery,
-                    dimmed = dimmed,
-                    onLongPress = { onLongPressMessage(msg) }
-                )
+            val animate = remember(msg.id) {
+                msg.animateOnAppear && animatedMessageIds[msg.id] != true
+            }
+            SmsBubbleEntrance(
+                messageId = msg.id,
+                animate = animate,
+                onStart = { animatedMessageIds[msg.id] = true }
+            ) {
+                if (msg.role == "user") {
+                    UserBubbleRow(
+                        text = msg.text,
+                        voice = msg.voice,
+                        reaction = msg.reaction,
+                        replyPreview = msg.replyTo?.text,
+                        searchQuery = searchQuery,
+                        dimmed = dimmed,
+                        onLongPress = { onLongPressMessage(msg) }
+                    )
+                } else {
+                    FairyBubbleRow(
+                        text = msg.text,
+                        replyPreview = msg.replyTo?.text,
+                        searchQuery = searchQuery,
+                        dimmed = dimmed,
+                        onLongPress = { onLongPressMessage(msg) }
+                    )
+                }
             }
         }
 
@@ -1154,6 +1193,11 @@ private fun ShortMessageList(
     turns: List<ShortTurn>,
     pendingQuestion: String?,
     stream: StreamingState,
+    liveTask: ActiveShortTask?,
+    deliveries: List<MobileDelivery>,
+    onSaveDelivery: (MobileDelivery) -> Unit,
+    onOpenDelivery: (MobileDelivery) -> Unit,
+    onShareDelivery: (MobileDelivery) -> Unit,
     title: String,
     searchQuery: String,
     focusedSearchIndex: Int?,
@@ -1161,7 +1205,10 @@ private fun ShortMessageList(
     onLongPressText: (Boolean, String) -> Unit
 ) {
     val listState = rememberLazyListState()
-    val headerOffset = (if (stream.active || stream.text.isNotEmpty()) 1 else 0) + (if (pendingQuestion != null) 1 else 0)
+    val liveItems = if (liveTask != null) 1 else 0
+    val streamItems = if (liveTask == null && (stream.active || stream.text.isNotEmpty())) 1 else 0
+    val pendingItems = if (liveTask == null && pendingQuestion != null) 1 else 0
+    val headerOffset = liveItems + streamItems + pendingItems + deliveries.size
 
     // Immediately snap to index 0 (bottom) when user sends a question so reverseLayout key-anchoring
     // NEVER pushes the newly inserted user bubble + streaming reply off the bottom of the screen!
@@ -1171,8 +1218,12 @@ private fun ShortMessageList(
         }
     }
 
+    LaunchedEffect(liveTask?.id) {
+        if (liveTask != null) listState.scrollToItem(0)
+    }
+
     LaunchedEffect(turns.size, pendingQuestion, stream.active, stream.text.length) {
-        if (searchQuery.isBlank() && listState.firstVisibleItemIndex <= 2 && (turns.isNotEmpty() || pendingQuestion != null || stream.active)) {
+        if (liveTask == null && searchQuery.isBlank() && listState.firstVisibleItemIndex <= 2 && (turns.isNotEmpty() || pendingQuestion != null || stream.active)) {
             listState.scrollToItem(0)
         }
     }
@@ -1184,7 +1235,7 @@ private fun ShortMessageList(
         }
     }
 
-    if (turns.isEmpty() && pendingQuestion == null && !stream.active) {
+    if (turns.isEmpty() && pendingQuestion == null && !stream.active && liveTask == null && deliveries.isEmpty()) {
         EyeEmptyState(
             title = if (title == "New conversation") "New conversation" else title,
             subtitle = "Independent short conversation."
@@ -1196,7 +1247,12 @@ private fun ShortMessageList(
         buildList<Triple<String, Boolean, String>> {
             turns.forEachIndexed { idx, t ->
                 add(Triple("q-$idx", true, t.question))
-                add(Triple("a-$idx", false, t.answer))
+                t.messages.forEachIndexed { mi, message ->
+                    if (message.text.isNotBlank()) {
+                        add(Triple("m-$idx-$mi", message.role == "user", message.text))
+                    }
+                }
+                if (t.answer.isNotBlank()) add(Triple("a-$idx", false, t.answer))
             }
         }.asReversed()
     }
@@ -1208,23 +1264,40 @@ private fun ShortMessageList(
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 112.dp, bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        if (stream.active || stream.text.isNotEmpty()) {
-            item(key = "short_live_stream") {
-                StreamingMessageRow(stream = stream, useBubble = false)
+        val live = liveTask
+        if (live != null) {
+            item(key = "short_live_task_${live.id}") {
+                LiveTaskTimeline(
+                    task = live,
+                    searchQuery = searchQuery,
+                    onLongPressText = onLongPressText
+                )
+            }
+        } else {
+            if (stream.active || stream.text.isNotEmpty()) {
+                item(key = "short_live_stream") {
+                    StreamingMessageRow(stream = stream, useBubble = false)
+                }
+            }
+
+            if (pendingQuestion != null) {
+                item(key = "short_pending_q") {
+                    UserBubbleRow(
+                        text = pendingQuestion,
+                        voice = false,
+                        reaction = null,
+                        replyPreview = null,
+                        searchQuery = searchQuery,
+                        dimmed = false,
+                        onLongPress = { onLongPressText(true, pendingQuestion) }
+                    )
+                }
             }
         }
 
-        if (pendingQuestion != null) {
-            item(key = "short_pending_q") {
-                UserBubbleRow(
-                    text = pendingQuestion,
-                    voice = false,
-                    reaction = null,
-                    replyPreview = null,
-                    searchQuery = searchQuery,
-                    dimmed = false,
-                    onLongPress = { onLongPressText(true, pendingQuestion) }
-                )
+        if (deliveries.isNotEmpty()) {
+            items(deliveries.sortedByDescending { it.createdMs }, key = { "short_delivery_${it.id}" }) { d ->
+                DeliveryCard(delivery = d, onOpen = { onOpenDelivery(d) }, onShare = { onShareDelivery(d) }, onSave = { onSaveDelivery(d) })
             }
         }
 
@@ -1253,6 +1326,465 @@ private fun ShortMessageList(
 }
 
 @Composable
+private fun LiveTaskTimeline(
+    task: ActiveShortTask,
+    searchQuery: String,
+    onLongPressText: (Boolean, String) -> Unit
+) {
+    val palette = LocalFairyPalette.current
+    var summaryOpen by remember(task.id) { mutableStateOf(false) }
+    val expandedGroups = remember(task.id) { mutableStateMapOf<String, Boolean>() }
+    val expandedSteps = remember(task.id) { mutableStateMapOf<String, Boolean>() }
+    val timelineMessages = task.messages.filterNot { it.id.startsWith("queued-steer-") }
+    val segments = remember(timelineMessages, task.steps) {
+        val out = mutableListOf<Pair<TaskMessage, List<TaskStep>>>()
+        var cursor = 0
+        timelineMessages.forEach { message ->
+            val end = message.stepCount.coerceIn(cursor, task.steps.size)
+            out += message to task.steps.subList(cursor, end)
+            cursor = end
+        }
+        out.toList() to task.steps.subList(cursor, task.steps.size).toList()
+    }
+    val messageSegments = segments.first
+    val currentSteps = segments.second
+    val summaryText = task.summary?.trim().orEmpty()
+    val terminalLabel = when (task.state) {
+        "stopped" -> "已停止"
+        "failed" -> "已失败"
+        else -> null
+    }
+    val canExpand = currentSteps.isNotEmpty() && (summaryText.isNotEmpty() || terminalLabel != null)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (task.question.isNotBlank()) {
+            UserBubbleRow(
+                text = task.question,
+                voice = false,
+                reaction = null,
+                replyPreview = null,
+                searchQuery = searchQuery,
+                dimmed = false,
+                onLongPress = { onLongPressText(true, task.question) }
+            )
+        }
+
+        messageSegments.forEach { (message, priorSteps) ->
+            if (priorSteps.isNotEmpty()) GroupedTaskSteps(priorSteps, expandedGroups)
+            if (message.role == "user") {
+                UserBubbleRow(
+                    text = message.text,
+                    voice = false,
+                    reaction = null,
+                    replyPreview = null,
+                    searchQuery = searchQuery,
+                    dimmed = false,
+                    onLongPress = { onLongPressText(true, message.text) }
+                )
+            } else {
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = palette.ink,
+                        lineHeight = 21.sp
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                )
+            }
+        }
+
+        TaskSummaryRow(
+            summary = summaryText.takeIf { it.isNotEmpty() },
+            terminalLabel = terminalLabel,
+            canExpand = canExpand,
+            expanded = summaryOpen,
+            onToggle = { summaryOpen = !summaryOpen }
+        )
+        if (summaryOpen && currentSteps.isNotEmpty()) {
+            TaskStepList(currentSteps, expandedSteps)
+        }
+    }
+}
+
+@Composable
+private fun TaskSummaryRow(
+    summary: String?,
+    terminalLabel: String?,
+    canExpand: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val palette = LocalFairyPalette.current
+    val label = summary?.trim().takeUnless { it.isNullOrEmpty() } ?: terminalLabel ?: "Thinking..."
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (canExpand) Modifier.clickable(onClick = onToggle) else Modifier)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (terminalLabel == null) {
+            ThinkingBlobsIndicator(size = 22.dp, color = palette.thinkingBlobs)
+        }
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(color = palette.ink, lineHeight = 21.sp),
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (canExpand) {
+                Box(
+                    modifier = Modifier.size(28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        tint = palette.inkSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .rotate(if (expanded) 0f else -90f)
+                    )
+                }
+            }
+        }
+    }
+}
+private enum class TaskGroupCategory { COMMAND, READ, EDIT, TOOL }
+
+private fun taskGroupCategory(step: TaskStep): TaskGroupCategory {
+    return when (step.stepType) {
+        "file" -> if (step.text.startsWith("Read", ignoreCase = true) || step.text.startsWith("View", ignoreCase = true)) {
+            TaskGroupCategory.READ
+        } else {
+            TaskGroupCategory.EDIT
+        }
+        "command" -> TaskGroupCategory.COMMAND
+        "read" -> TaskGroupCategory.READ
+        "edit" -> TaskGroupCategory.EDIT
+        else -> TaskGroupCategory.TOOL
+    }
+}
+
+@Composable
+private fun GroupedTaskSteps(
+    steps: List<TaskStep>,
+    expandedGroups: MutableMap<String, Boolean>
+) {
+    val visible = remember(steps) { steps.filter { it.stepType != "think" } }
+    if (visible.isEmpty()) return
+    val groups = remember(visible) {
+        val out = mutableListOf<Pair<TaskGroupCategory, MutableList<TaskStep>>>()
+        for (step in visible) {
+            val category = taskGroupCategory(step)
+            val last = out.lastOrNull()
+            if (last != null && last.first == category) last.second.add(step)
+            else out.add(category to mutableListOf(step))
+        }
+        out.map { it.first to it.second.toList() }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        groups.forEach { (category, group) ->
+            val key = "${category.name}:${group.firstOrNull()?.id.orEmpty()}"
+            GroupedTaskStepRow(
+                category = category,
+                steps = group,
+                expanded = expandedGroups[key] == true,
+                onToggle = { expandedGroups[key] = expandedGroups[key] != true }
+            )
+        }
+    }
+}
+
+@Composable
+private fun GroupedTaskStepRow(
+    category: TaskGroupCategory,
+    steps: List<TaskStep>,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val palette = LocalFairyPalette.current
+    val count = if (category == TaskGroupCategory.READ || category == TaskGroupCategory.EDIT) {
+        steps.sumOf { step ->
+            val lines = step.detail?.lines()?.count { it.isNotBlank() } ?: 0
+            maxOf(1, lines)
+        }
+    } else {
+        steps.size
+    }
+    val (verb, noun) = when (category) {
+        TaskGroupCategory.COMMAND -> "Ran" to "command"
+        TaskGroupCategory.READ -> "Read" to "file"
+        TaskGroupCategory.EDIT -> "Edited" to "file"
+        TaskGroupCategory.TOOL -> "Used" to "tool"
+    }
+    val label = "$verb " + if (count == 1) "a $noun" else "$count ${noun}s"
+    val failed = steps.any { it.ok == false }
+    val detailText = steps.joinToString("\n\n") { step ->
+        step.detail?.takeIf { it.isNotBlank() } ?: step.text
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(color = palette.inkSecondary, lineHeight = 21.sp),
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clickable(onClick = onToggle),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = palette.inkSecondary,
+                    modifier = Modifier.size(16.dp).rotate(if (expanded) 0f else -90f)
+                )
+            }
+            if (failed) {
+                Text(
+                    text = "Failed",
+                    style = MaterialTheme.typography.labelSmall.copy(color = palette.error)
+                )
+            }
+        }
+        if (expanded) {
+            TaskDetailBox(detailText)
+        }
+    }
+}
+
+@Composable
+private fun TaskStepList(
+    steps: List<TaskStep>,
+    expandedSteps: MutableMap<String, Boolean>
+) {
+    val visible = remember(steps) { steps.filter { it.stepType != "think" } }
+    if (visible.isEmpty()) return
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        visible.forEach { step ->
+            TaskStepRow(
+                step = step,
+                expanded = expandedSteps[step.id] == true,
+                onToggle = { expandedSteps[step.id] = expandedSteps[step.id] != true }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TaskStepRow(
+    step: TaskStep,
+    expanded: Boolean,
+    onToggle: () -> Unit
+) {
+    val palette = LocalFairyPalette.current
+    val detail = step.detail?.trim()?.takeIf { it.isNotEmpty() }
+    val label = step.text.ifBlank { "Using tool" }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (detail != null) Modifier.clickable(onClick = onToggle) else Modifier)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(color = palette.inkSecondary, lineHeight = 21.sp),
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (detail != null) {
+                Box(
+                    modifier = Modifier.size(28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        tint = palette.inkSecondary,
+                        modifier = Modifier.size(15.dp).rotate(if (expanded) 0f else -90f)
+                    )
+                }
+            }
+            if (step.ok == false) {
+                Text(
+                    text = "Failed",
+                    style = MaterialTheme.typography.labelSmall.copy(color = palette.error)
+                )
+            }
+            val duration = step.durMs
+            if (duration != null && duration >= 300 && step.ok != null) {
+                Text(
+                    text = formatStepDuration(duration),
+                    style = MaterialTheme.typography.labelSmall.copy(color = palette.inkTertiary)
+                )
+            }
+        }
+        if (expanded && detail != null) {
+            TaskDetailBox(detail)
+        }
+    }
+}
+
+@Composable
+private fun TaskDetailBox(text: String) {
+    val palette = LocalFairyPalette.current
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall.copy(
+            color = palette.ink,
+            fontFamily = FontFamily.Monospace,
+            lineHeight = 18.sp
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, top = 2.dp, bottom = 6.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(palette.codeBg)
+            .border(1.dp, palette.codeBorder, RoundedCornerShape(6.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    )
+}
+
+private fun formatStepDuration(ms: Long): String =
+    if (ms < 10_000) "${(ms / 100) / 10.0}s" else "${ms / 1000}s"
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DeliveryCard(
+    delivery: MobileDelivery,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onSave: () -> Unit
+) {
+    val palette = LocalFairyPalette.current
+    val preview by produceState<Bitmap?>(initialValue = null, delivery.localPath) {
+        value = withContext(Dispatchers.IO) { DeliveryStore.decodePreview(delivery.localPath) }
+    }
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 320.dp)
+                .clip(shape)
+                .background(palette.fairyBubble)
+                .border(palette.cardBorderWidth, palette.fairyBubbleBorder, shape)
+                .combinedClickable(onClick = onOpen, onLongClick = onShare)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (delivery.kind == "image" && preview != null) {
+                Image(
+                    bitmap = preview!!.asImageBitmap(),
+                    contentDescription = delivery.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+                Text(
+                    text = delivery.name,
+                    style = MaterialTheme.typography.labelSmall.copy(color = palette.inkSecondary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Description,
+                        contentDescription = null,
+                        tint = palette.inkSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = delivery.name,
+                            style = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = DeliveryStore.formatSize(delivery.size),
+                            style = MaterialTheme.typography.labelSmall.copy(color = palette.inkTertiary)
+                        )
+                    }
+                }
+            }
+            if (!delivery.caption.isNullOrBlank()) {
+                Text(
+                    text = delivery.caption,
+                    style = MaterialTheme.typography.bodyMedium.copy(color = palette.inkSecondary)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (delivery.saved) palette.surface else palette.sendBtnBg)
+                        .clickable(enabled = !delivery.saved, onClick = onSave)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (delivery.saved) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = palette.success,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = if (delivery.saved) "已保存" else "保存",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = if (delivery.saved) palette.success else palette.sendBtnFg
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EyeEmptyState(title: String, subtitle: String) {
     val palette = LocalFairyPalette.current
     Column(
@@ -1275,6 +1807,40 @@ private fun EyeEmptyState(title: String, subtitle: String) {
             style = MaterialTheme.typography.bodyMedium.copy(color = palette.inkSecondary),
             textAlign = TextAlign.Center
         )
+    }
+}
+
+@Composable
+private fun SmsBubbleEntrance(
+    messageId: String,
+    animate: Boolean,
+    onStart: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val alpha = remember(messageId) { Animatable(if (animate) 0f else 1f) }
+    val offsetY = remember(messageId) { Animatable(if (animate) 22f else 0f) }
+    val scale = remember(messageId) { Animatable(if (animate) 0.96f else 1f) }
+    LaunchedEffect(messageId) {
+        if (animate) {
+            onStart()
+            coroutineScope {
+                launch { alpha.animateTo(1f, tween(220, easing = FastOutSlowInEasing)) }
+                launch { offsetY.animateTo(0f, spring(dampingRatio = 0.88f, stiffness = 380f)) }
+                launch { scale.animateTo(1f, spring(dampingRatio = 0.88f, stiffness = 380f)) }
+            }
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                this.alpha = alpha.value
+                this.translationY = offsetY.value.dp.toPx()
+                this.scaleX = scale.value
+                this.scaleY = scale.value
+            }
+    ) {
+        content()
     }
 }
 
@@ -1350,7 +1916,8 @@ private fun UserBubbleRow(
             if (!reaction.isNullOrBlank()) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
+                        .align(Alignment.TopStart)
+                        .offset(x = (-12).dp, y = (-12).dp)
                         .clip(CircleShape)
                         .background(palette.composer)
                         .border(1.dp, palette.border, CircleShape)
@@ -1429,7 +1996,7 @@ private fun ShortAssistantRow(
 }
 
 @Composable
-private fun ShimmerThinkingLabel(text: String) {
+private fun ShimmerThinkingLabel(text: String, modifier: Modifier = Modifier) {
     val palette = LocalFairyPalette.current
     val transition = rememberInfiniteTransition(label = "shimmer")
     val x by transition.animateFloat(
@@ -1452,7 +2019,8 @@ private fun ShimmerThinkingLabel(text: String) {
     )
     Text(
         text = text,
-        style = MaterialTheme.typography.bodyMedium.copy(brush = brush)
+        style = MaterialTheme.typography.bodyMedium.copy(brush = brush, lineHeight = 21.sp),
+        modifier = modifier
     )
 }
 
@@ -1485,12 +2053,12 @@ private fun StreamingMessageRow(stream: StreamingState, useBubble: Boolean) {
             modifier = contentModifier,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (stream.text.isEmpty() || stream.statusHint != null) {
+            if (!useBubble && (stream.text.isEmpty() || stream.statusHint != null)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ThinkingBlobsIndicator(size = 22.dp)
+                    ThinkingBlobsIndicator(size = 22.dp, color = palette.thinkingBlobs)
                     ShimmerThinkingLabel(text = stream.statusHint ?: "Thinking...")
                 }
             }
@@ -1764,7 +2332,12 @@ private fun ComposerBar(
     onCancelVoice: () -> Unit
 ) {
     val palette = LocalFairyPalette.current
+    val activeShortTask = ui.liveTask?.takeIf { it.isActive && (ui.target as? ChatTarget.Short)?.id == it.convId }
+    val queuedMessages = ui.liveTask?.takeIf { (ui.target as? ChatTarget.Short)?.id == it.convId }?.queued.orEmpty()
+    val canSteer = activeShortTask != null && ui.inputText.isNotBlank()
     val isStreaming = ui.activeStream.active
+    // Main chat keeps the send arrow; only short conversations/tasks show stop.
+    val showStop = ui.target is ChatTarget.Short && isStreaming && !canSteer
     val canSend = ui.inputText.isNotBlank() || ui.attachedImages.isNotEmpty() || ui.attachedFiles.isNotEmpty()
     val modelState = ui.activeModelState
 
@@ -1788,6 +2361,34 @@ private fun ComposerBar(
                 .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 460f))
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            if (queuedMessages.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    queuedMessages.forEach { message ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surface)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodyMedium.copy(color = palette.inkSecondary),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
             // Quoted Reply preview bar
             AnimatedVisibility(
                 visible = ui.replyingTo != null,
@@ -2100,7 +2701,7 @@ private fun ComposerBar(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (!isStreaming) {
+                                    if (!showStop) {
                                         IconButton(
                                             onClick = onStartVoice,
                                             modifier = Modifier.size(34.dp)
@@ -2118,14 +2719,14 @@ private fun ComposerBar(
 
                                     val btnBg by animateColorAsState(
                                         when {
-                                            isStreaming || canSend -> palette.sendBtnBg
+                                            showStop || canSend -> palette.sendBtnBg
                                             else -> palette.surface
                                         },
                                         label = "sendBtnBg"
                                     )
-                                    val btnFg = if (isStreaming || canSend) palette.sendBtnFg else palette.inkTertiary
+                                    val btnFg = if (showStop || canSend) palette.sendBtnFg else palette.inkTertiary
                                     val btnScale by animateFloatAsState(
-                                        if (canSend || isStreaming) 1f else 0.92f,
+                                        if (canSend || showStop) 1f else 0.92f,
                                         spring(dampingRatio = 0.7f, stiffness = 500f),
                                         label = "sendScale"
                                     )
@@ -2136,17 +2737,17 @@ private fun ComposerBar(
                                             .clip(CircleShape)
                                             .background(btnBg)
                                             .clickable(
-                                                enabled = isStreaming || canSend,
+                                                enabled = showStop || canSend,
                                                 interactionSource = remember { MutableInteractionSource() },
                                                 indication = null
                                             ) {
-                                                if (isStreaming) onStop() else onSend()
+                                                if (showStop) onStop() else onSend()
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = if (isStreaming) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
-                                            contentDescription = if (isStreaming) "Stop" else "Send",
+                                            imageVector = if (showStop) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
+                                            contentDescription = if (showStop) "Stop" else "Send",
                                             tint = btnFg,
                                             modifier = Modifier.size(18.dp)
                                         )

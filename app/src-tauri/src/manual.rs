@@ -18,6 +18,7 @@ const CHAPTERS: &[(&str, &str, &str)] = &[
     ("settings", "设置：能改什么、怎么改、哪些只能手改", include_str!("../manual/settings.md")),
     ("limits", "权限与局限：系统权限、安全边界、做不到的事", include_str!("../manual/limits.md")),
     ("data", "数据放在哪：数据库、档案、自制工具、日志、钥匙串", include_str!("../manual/data.md")),
+    ("mobile", "手机消息与发送文件到手机：来源语义、send_to_phone、Android 卡片", include_str!("../manual/mobile.md")),
 ];
 
 pub const NAME: &str = "fairy_manual";

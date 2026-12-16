@@ -32,6 +32,7 @@ data class FairyPalette(
     val fairyBubbleBorder: Color,
     val activePill: Color,
     val activePillInk: Color,
+    val thinkingBlobs: Color,
     val border: Color,
     val divider: Color,
     val accent: Color,
@@ -51,18 +52,19 @@ data class FairyPalette(
     val isDark: Boolean
 )
 
-/** Clean white/gray palette with crisp Fairy Blue user bubbles */
+/** Clean white/gray palette: user bubbles and the thinking blobs share Fairy light blue. */
 val LightFairyPalette = FairyPalette(
     canvas = Color(0xFFFFFFFF),
     sidebar = Color(0xFFF7F7F8),
     surface = Color(0xFFF2F2F4),
     composer = Color(0xFFFFFFFF),
-    userBubble = Color(0xFF3045DC),
-    userBubbleInk = Color(0xFFFFFFFF),
+    userBubble = Color(0xFF6ABCE2),
+    userBubbleInk = Color(0xFF0A0A0B),
     fairyBubble = Color(0xFFF3F4F6),
     fairyBubbleBorder = Color(0xFFE7E8EC),
     activePill = Color(0xFFE6E6EA),
     activePillInk = Color(0xFF18181B),
+    thinkingBlobs = Color(0xFF6ABCE2),
     border = Color(0xFFE5E5EB),
     divider = Color(0xFFEFEFF3),
     accent = Color(0xFF3045DC),
@@ -88,12 +90,13 @@ val ZzzDarkFairyPalette = FairyPalette(
     sidebar = Color(0xFF1E1E22),
     surface = Color(0xFF2A2A2F),
     composer = Color(0xFF1E1E22),
-    userBubble = Color(0xFF2F6BFF),
-    userBubbleInk = Color(0xFFFFFFFF),
+    userBubble = Color(0xFFFFE11A),
+    userBubbleInk = Color(0xFF0A0A0B),
     fairyBubble = Color(0xFF242429),
     fairyBubbleBorder = Color(0xFF0A0A0B),
     activePill = Color(0xFFFFE11A),
     activePillInk = Color(0xFF0A0A0B),
+    thinkingBlobs = Color(0xFFFFA41B),
     border = Color(0xFF0A0A0B),
     divider = Color(0x14FFFFFF),
     accent = Color(0xFFFFE11A),

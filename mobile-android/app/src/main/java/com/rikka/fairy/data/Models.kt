@@ -19,7 +19,14 @@ data class FairyMessage(
     val reaction: String? = null,
     val replyTo: ReplyRef? = null,
     val voice: Boolean = false,
-    val isPending: Boolean = false
+    val isPending: Boolean = false,
+    val animateOnAppear: Boolean = false
+)
+
+data class FairyStatus(
+    val running: Boolean = false,
+    val lastMessageId: String = "",
+    val lastMessageAtMs: Long = 0L
 )
 
 data class FairyPage(
@@ -42,7 +49,25 @@ data class ShortTurn(
     val answer: String,
     val model: String,
     val startedMs: Long? = null,
-    val screen: Boolean = false
+    val screen: Boolean = false,
+    val messages: List<TaskMessage> = emptyList()
+)
+
+data class TaskMessage(
+    val id: String,
+    val role: String, // "agent" | "user"
+    val text: String,
+    val stepCount: Int = 0
+)
+
+data class TaskStep(
+    val id: String,
+    val kind: String,
+    val text: String,
+    val stepType: String? = null,
+    val detail: String? = null,
+    val ok: Boolean? = null,
+    val durMs: Long? = null
 )
 
 data class ActiveShortTask(
@@ -52,11 +77,31 @@ data class ActiveShortTask(
     val state: String, // "running" | "needsApproval" | "done" | "failed" | "stopped"
     val answer: String,
     val statusHint: String?,
-    val error: String?
+    val error: String?,
+    val summary: String? = null,
+    val messages: List<TaskMessage> = emptyList(),
+    val queued: List<String> = emptyList(),
+    val steps: List<TaskStep> = emptyList(),
+    val startedMs: Long = 0L,
+    val endedMs: Long? = null
 ) {
     val isActive: Boolean
         get() = state == "running" || state == "needsApproval"
 }
+
+data class MobileDelivery(
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mime: String,
+    val kind: String,
+    val caption: String? = null,
+    val target: String = "main",
+    val createdMs: Long = 0L,
+    val url: String? = null,
+    val saved: Boolean = false,
+    val localPath: String? = null
+)
 
 data class ShortDetail(
     val id: String,

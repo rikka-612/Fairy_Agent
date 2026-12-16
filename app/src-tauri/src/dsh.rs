@@ -38,16 +38,24 @@ const DEVELOPER_INSTRUCTIONS: &str = "You have Fairy's `cdp_browser` MCP tool on
     Never invoke /Applications/Google Chrome.app, Google Chrome, or any system desktop browser binary \
     from shell, Python, or Node scripts, even in headless mode or with --user-data-dir. \
     Never kill or quit a user browser from these scripts. \
-    For multi-step or longer tasks, share a brief, natural, one-sentence progress update in first-person Chinese at meaningful milestones. \
-    For example, update the user when starting the main implementation, finishing a first draft, finding something to fix in a preview or screenshot, or beginning final verification. \
-    Describe what you accomplished, what you found, or the next concrete step. Never report counts of tools or commands, such as 已完成 3 项操作, 1 项仍在进行, or 执行了 2 条命令. \
-    For quick one- or two-step tasks, skip mid-turn narration and answer directly.";
+    At the very start of every task, before calling any tools, output one dedicated summary block, then continue with your normal work. \
+    The block must be exactly: <summary>one concise sentence describing the overall work and goal, preferably under 15 words</summary>. \
+    The <summary> block is shown as the live progress summary; do not repeat it as a normal message. \
+    Before starting work, silently draft a short numbered plan for yourself (do not output the plan). Work through it one step at a time. \
+    After completing each plan step, output a brief one-sentence progress update before starting the next step. If one step takes a long time or several tool calls, also post a short intermediate update. \
+    Never stay silent until the final answer. Keep each progress update concise and separate from the final answer. Never report counts of tools or commands. \
+    When the message or task context says it came from the user's Android phone, 发给我/发我/send it to me means deliver files, photos, or images to the phone with send_to_phone instead of only returning a local path. If the context gives a delivery target such as short:<id>, pass it verbatim as send_to_phone target. You can read fairy_manual(topic=mobile) for details.";
 
 /// Where a turn reports to (the task that owns it).
 pub trait TurnSink: Send + Sync {
     /// Progress, answer text, and usage events.
     fn event(&self, ev: StreamEvent);
     fn is_active(&self) -> bool;
+    /// A file was created by the agent (fileChange kind `add`).
+    fn file_added(&self, _path: &str) {}
+    /// The agent updated a file; only tracked agent-created files care.
+    fn file_updated(&self, _path: &str) {}
+
     /// The runtime wants to do something outside its sandbox: ask the user. The
     /// receiver yields the answer, or an error if the task is stopped meanwhile.
     /// `detail`: the full command / arguments, for auto review.
@@ -482,7 +490,7 @@ impl Dsh {
         let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws));
         crate::log!("dsh/codex-app: starting turn in {} (resume={}, warm={})", ws.display(), resume.is_some(), warm);
 
-        let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>, steps: &mut Vec<Step>| {
+        let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>| {
             proc.next_id += 1;
             let id = proc.next_id;
             steer_ids.insert(id);
@@ -499,18 +507,11 @@ impl Dsh {
                 crate::log!("dsh/codex-app: turn/steer send failed: {e}");
             } else {
                 crate::log!("dsh/codex-app: steered active turn {expected_turn}");
-                let step = Step {
+                sink.event(StreamEvent::Message {
                     id: format!("steer-{id}"),
-                    kind: "note".into(),
-                    text: format!("中途追加指令：{msg}"),
-                    step_type: None,
-                    detail: None,
-                    ok: Some(true),
-                    at_ms: started.elapsed().as_millis() as u64,
-                    dur_ms: None,
-                };
-                sink.event(StreamEvent::Step { step: step.clone() });
-                steps.push(step);
+                    role: "user".into(),
+                    text: msg.to_string(),
+                });
             }
         };
 
@@ -537,7 +538,7 @@ impl Dsh {
                 }
                 LoopEv::Steer(s) => {
                     if !active_thread_id.is_empty() && !turn_id.is_empty() {
-                        send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids, &mut steps);
+                        send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids);
                     } else {
                         pending_steers.push(s);
                     }
@@ -601,7 +602,7 @@ impl Dsh {
                         turn_id = msg["result"]["turn"]["id"].as_str().unwrap_or_default().to_string();
                         for s in pending_steers.drain(..) {
                             if !active_thread_id.is_empty() && !turn_id.is_empty() {
-                                send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids, &mut steps);
+                                send_steer(&mut proc, &active_thread_id, &turn_id, &s, &mut steer_ids);
                             }
                         }
                         Ok(())
@@ -682,6 +683,15 @@ impl Dsh {
                     }
                     let item = &params["item"];
                     let completed = method == "item/completed";
+                    if completed && item["type"].as_str() == Some("fileChange") {
+                        for (path, kind) in file_change_entries(item) {
+                            if kind.eq_ignore_ascii_case("add") || kind.eq_ignore_ascii_case("create") {
+                                sink.file_added(&path);
+                            } else if kind.eq_ignore_ascii_case("update") || kind.eq_ignore_ascii_case("modify") {
+                                sink.file_updated(&path);
+                            }
+                        }
+                    }
                     let id = match item["id"].as_str().filter(|id| !id.is_empty()) {
                         Some(id) => id.to_string(),
                         None if completed => format!("item-{}", steps.len()),
@@ -689,7 +699,7 @@ impl Dsh {
                     };
                     if let Some(mut step) = item_step(item, id.clone(), started) {
                         if let Some((id, text)) = unphased_message.take() {
-                            push_summary(&mut steps, sink, started, id, &text);
+                            push_progress(sink, id, &text);
                         }
                         if completed {
                             let beginning = item_starts.remove(&id);
@@ -740,27 +750,34 @@ impl Dsh {
                             let raw = item["text"].as_str().map(crate::llm::clean_reply).unwrap_or_default();
                             let (text, facts) = crate::memory::take_remember_tags(&raw);
                             remembered.extend(facts);
-                            let text = text.trim();
+                            let (summary, rest) = take_summary_tag(&text);
+                            if let Some(summary) = summary {
+                                let summary = summary_line(&summary);
+                                if !summary.is_empty() {
+                                    sink.event(StreamEvent::Summary { text: summary });
+                                }
+                            }
+                            let text = rest.trim();
                             if text.is_empty() {
                                 continue;
                             }
                             match item["phase"].as_str() {
                                 Some("commentary") => {
                                     if let Some((id, text)) = unphased_message.take() {
-                                        push_summary(&mut steps, sink, started, id, &text);
+                                        push_progress(sink, id, &text);
                                     }
-                                    push_summary(&mut steps, sink, started, id, text);
+                                    push_progress(sink, id, text);
                                 }
                                 Some("partial_answer" | "final_answer") => {
                                     if let Some((id, text)) = unphased_message.take() {
-                                        push_summary(&mut steps, sink, started, id, &text);
+                                        push_progress(sink, id, &text);
                                     }
                                     push_answer(&mut answer, sink, text);
                                 }
                                 _ => {
                                     // Older servers can omit the phase. Further tool work means this was narration.
                                     if let Some((id, text)) = unphased_message.replace((id, text.to_string())) {
-                                        push_summary(&mut steps, sink, started, id, &text);
+                                        push_progress(sink, id, &text);
                                     }
                                 }
                             }
@@ -861,49 +878,335 @@ impl Drop for Slot<'_> {
 
 fn item_step(item: &Value, id: String, started: Instant) -> Option<Step> {
     let (step_type, text, detail) = match item["type"].as_str()? {
-        "commandExecution" => ("command", "Running a command", item["command"].as_str().map(str::to_string)),
-        "fileChange" => (
-            "file", "Editing files",
-            item["changes"].as_array().map(|changes| {
-                changes.iter().filter_map(|change| change["path"].as_str()).collect::<Vec<_>>().join("\n")
-            }),
-        ),
-        "imageView" => ("file", "Reading files", item["path"].as_str().map(str::to_string)),
-        "mcpToolCall" | "dynamicToolCall" | "collabToolCall" | "collabAgentToolCall" => {
-            let name = item["tool"].as_str().unwrap_or_default();
-            let name = match item["server"].as_str() {
-                Some(server) => format!("{server}/{name}"),
-                None => name.to_string(),
-            };
-            let args = item.get("arguments").filter(|args| !args.is_null())
-                .and_then(|args| serde_json::to_string_pretty(args).ok())
-                .or_else(|| item["prompt"].as_str().map(str::to_string));
-            ("tool", "Using a tool", Some(match args {
-                Some(args) if !name.is_empty() => format!("{name}\n{args}"),
-                Some(args) => args,
-                None => name,
-            }))
+        "commandExecution" => {
+            let command = item["command"].as_str().map(str::to_string);
+            let label = command.as_deref().map(summarize_command).unwrap_or_else(|| "Running command".into());
+            ("command", label, command)
         }
-        "webSearch" => (
-            "tool", "Using a tool",
-            item.get("action").filter(|action| !action.is_null())
+        "fileChange" => {
+            let paths = file_paths(item);
+            let label = summarize_paths(&paths, "Editing");
+            let detail = Some(paths.join("\n")).filter(|value| !value.is_empty());
+            ("file", label, detail)
+        }
+        "imageView" => {
+            let path = item["path"].as_str().map(str::to_string);
+            let label = match path.as_deref() {
+                Some(path) if !path.trim().is_empty() => format!("Viewing image: {}", short_path(path)),
+                _ => "Viewing image".into(),
+            };
+            ("file", label, path.filter(|p| !p.trim().is_empty()))
+        }
+        "mcpToolCall" | "dynamicToolCall" | "collabToolCall" | "collabAgentToolCall" => {
+            let tool = item["tool"].as_str().unwrap_or_default();
+            let server = item["server"].as_str();
+            let args = item.get("arguments").filter(|args| !args.is_null());
+            let prompt = item["prompt"].as_str();
+            let label = summarize_tool(server, tool, args, prompt);
+            let args_pretty = args.and_then(|args| serde_json::to_string_pretty(args).ok());
+            let detail = match (server, tool, args_pretty) {
+                (Some(server), "", _) => Some(server.to_string()),
+                (_, "", Some(args)) => Some(args),
+                (Some(server), tool, Some(args)) => Some(format!("{server}/{tool}\n{args}")),
+                (None, tool, Some(args)) => Some(format!("{tool}\n{args}")),
+                (Some(server), tool, None) => Some(format!("{server}/{tool}")),
+                (None, tool, None) => Some(tool.to_string()).filter(|value| !value.is_empty()),
+            };
+            ("tool", label, detail.filter(|value| !value.trim().is_empty()))
+        }
+        "webSearch" => {
+            let label = summarize_web_search(item);
+            let detail = item.get("action").filter(|action| !action.is_null())
                 .and_then(|action| serde_json::to_string_pretty(action).ok())
-                .or_else(|| item["query"].as_str().map(str::to_string)),
-        ),
+                .or_else(|| item["query"].as_str().map(str::to_string));
+            ("tool", label, detail.filter(|value| !value.trim().is_empty()))
+        }
         _ => return None,
     };
     Some(Step {
         id,
         kind: "tool".into(),
-        text: text.into(),
+        text,
         step_type: Some(step_type.into()),
-        detail: detail.filter(|value| !value.trim().is_empty()),
+        detail,
         ok: None,
         at_ms: started.elapsed().as_millis() as u64,
         dur_ms: None,
     })
 }
+fn file_paths(item: &Value) -> Vec<String> {
+    item["changes"].as_array().map(|changes| {
+        changes.iter().filter_map(|change| change["path"].as_str().map(str::to_string)).collect()
+    }).unwrap_or_default()
+}
 
+/// Paths and change kinds from a `fileChange` item.
+fn file_change_entries(item: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let kind_of = |info: &Value| -> String {
+        info["kind"].as_str()
+            .or_else(|| info["kind"]["type"].as_str())
+            .or_else(|| info["type"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for key in ["changes", "fileChanges"] {
+        if let Some(arr) = item[key].as_array() {
+            for info in arr {
+                if let Some(path) = info["path"].as_str() {
+                    out.push((path.to_string(), kind_of(info)));
+                }
+            }
+        } else if let Some(obj) = item[key].as_object() {
+            for (path, info) in obj {
+                out.push((path.clone(), kind_of(info)));
+            }
+        }
+    }
+    out
+}
+
+fn clip_text(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    if line.chars().count() > max {
+        let mut out: String = line.chars().take(max).collect();
+        out.push_str("...");
+        out
+    } else {
+        line.to_string()
+    }
+}
+
+fn strip_quotes(text: &str) -> &str {
+    text.trim().trim_matches(|c| c == '"' || c == '\'' || c == '\u{201c}' || c == '\u{201d}')
+}
+
+fn short_path(path: &str) -> String {
+    clip_text(strip_quotes(path), 56)
+}
+
+fn short_url(raw: &str) -> String {
+    let value = strip_quotes(raw);
+    let without = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")).unwrap_or(value);
+    let clean = without.split(['?', '#']).next().unwrap_or(without);
+    clip_text(clean.trim_end_matches('/'), 60)
+}
+
+fn quoted(text: &str, max: usize) -> String {
+    format!("\"{}\"", clip_text(strip_quotes(text), max))
+}
+
+fn summarize_paths(paths: &[String], verb: &str) -> String {
+    match paths {
+        [] => verb.to_string(),
+        [one] => format!("{} file: {}", verb, short_path(one)),
+        _ => {
+            let sample = paths.iter().take(2).map(|path| short_path(path)).collect::<Vec<_>>().join(", ");
+            let more = if paths.len() > 2 { " ..." } else { "" };
+            format!("{} {} files: {}{}", verb, paths.len(), sample, more)
+        }
+    }
+}
+
+fn value_str(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = value.get(*key).and_then(Value::as_str) {
+            let found = found.trim();
+            if !found.is_empty() {
+                return Some(found.to_string());
+            }
+        }
+    }
+    None
+}
+fn summarize_command(command: &str) -> String {
+    let line = command.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let line = line.trim_start_matches("$ ").trim();
+    if line.is_empty() {
+        return "Running command".into();
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() && tokens[i].contains('=') && !tokens[i].starts_with('-') {
+        i += 1;
+    }
+    let prog = tokens.get(i).copied().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let rest: &[&str] = if i + 1 < tokens.len() { &tokens[i + 1..] } else { &[] };
+    let skip = |flags: &[&str]| -> Option<&str> {
+        let mut j = 0;
+        while j < rest.len() {
+            let token = rest[j];
+            if token.starts_with('-') {
+                if flags.contains(&token) { j += 2; } else { j += 1; }
+            } else {
+                return Some(token);
+            }
+        }
+        None
+    };
+    let http = rest.iter().find(|token| token.starts_with("http://") || token.starts_with("https://")).copied();
+    match prog {
+        "rg" | "grep" | "egrep" | "fgrep" => {
+            let pattern = skip(&["-e", "-f", "-g", "-t", "-A", "-B", "-C", "-m"]).unwrap_or("");
+            if pattern.is_empty() { "Searching files".into() } else { format!("Searching code: {}", quoted(pattern, 40)) }
+        }
+        "git" => {
+            let sub = skip(&["-C", "-c", "--git-dir", "--work-tree"]).unwrap_or("");
+            match sub {
+                "status" => "Checking Git status".into(),
+                "diff" => "Reviewing code changes".into(),
+                "log" => "Checking commit history".into(),
+                "show" => "Inspecting commit".into(),
+                "add" | "commit" => "Committing changes".into(),
+                "push" | "pull" | "fetch" => format!("Syncing Git ({sub})"),
+                "" => "Running Git".into(),
+                _ => format!("Running git {sub}"),
+            }
+        }
+        "curl" | "wget" => match http {
+            Some(url) => format!("Requesting page: {}", short_url(url)),
+            None => "Requesting page".into(),
+        },
+        "cat" | "head" | "tail" | "less" | "more" => {
+            let path = rest.iter().find(|token| !token.starts_with('-')).copied().unwrap_or("");
+            if path.is_empty() { "Reading file".into() } else { format!("Reading file: {}", short_path(path)) }
+        }
+        "sed" => {
+            let path = rest.iter().copied().find(|token| token.contains('/') || token.contains('.')).unwrap_or("");
+            if path.is_empty() { "Reading file".into() } else { format!("Reading file: {}", short_path(path)) }
+        }
+        "ls" | "find" => {
+            let path = skip(&[]).unwrap_or("");
+            let suffix = if path.is_empty() { String::new() } else { format!(": {}", short_path(path)) };
+            if prog == "find" { format!("Finding files{suffix}") } else { format!("Listing folder{suffix}") }
+        }        "pnpm" | "npm" | "yarn" | "bun" => match skip(&[]).unwrap_or("") {
+            "test" | "t" => "Running tests".into(),
+            "build" => "Building project".into(),
+            "install" | "i" | "add" => "Installing dependencies".into(),
+            "dev" | "start" => "Starting dev server".into(),
+            "lint" => "Running linter".into(),
+            "" => "Running package manager".into(),
+            sub => format!("Running {} {}", prog, sub),
+        },
+        "cargo" => match skip(&["--manifest-path", "--target-dir"]).unwrap_or("") {
+            "test" => "Running Rust tests".into(),
+            "build" => "Building Rust project".into(),
+            "check" => "Checking Rust code".into(),
+            "run" => "Running Rust program".into(),
+            "" => "Running Cargo".into(),
+            sub => format!("Running cargo {sub}"),
+        },
+        "pytest" | "jest" | "vitest" => "Running tests".into(),
+        "python" | "python3" | "node" | "deno" => {
+            let script = rest.iter().copied().find(|token| !token.starts_with('-') && !matches!(*token, "-c" | "-e" | "-m"));
+            match script {
+                Some(script) if script.ends_with(".py") || script.ends_with(".js") || script.ends_with(".ts") || script.ends_with(".mjs") => {
+                    format!("Running script: {}", short_path(script))
+                }
+                Some(script) if prog.starts_with("python") => format!("Running Python: {}", short_path(script)),
+                _ if prog.starts_with("python") => "Running Python script".into(),
+                _ => "Running Node script".into(),
+            }
+        }
+        "go" => match skip(&[]).unwrap_or("") {
+            "test" => "Running Go tests".into(),
+            "build" => "Building Go project".into(),
+            _ => "Running Go command".into(),
+        },
+        "make" => "Running build".into(),
+        "docker" => "Running Docker command".into(),
+        "echo" | "printf" => "Printing output".into(),
+        "" => "Running command".into(),
+        _ => format!("Running: {}", clip_text(line, 56)),
+    }
+}
+fn tool_label(tool: &str) -> String {
+    if tool.is_empty() { "Using tool".into() } else { format!("Using {}", tool) }
+}
+
+fn summarize_tool(server: Option<&str>, tool: &str, args: Option<&Value>, prompt: Option<&str>) -> String {
+    let key = tool.to_ascii_lowercase();
+    let arg = |keys: &[&str]| -> Option<String> { args.and_then(|args| value_str(args, keys)) };
+    let action = arg(&["action"]).unwrap_or_default().to_ascii_lowercase();
+    let url = arg(&["url", "uri", "href"]);
+    let query = arg(&["query", "q", "search", "keyword", "pattern", "text"]);
+    let path = arg(&["path", "file", "folder", "dir"]);
+    match key.as_str() {
+        "cdp_browser" => match action.as_str() {
+            "open" | "navigate" => url.map(|url| format!("Opening page: {}", short_url(&url))).unwrap_or_else(|| "Opening page".into()),
+            "read_text" => url.map(|url| format!("Reading page: {}", short_url(&url))).unwrap_or_else(|| "Reading page content".into()),
+            "screenshot" => "Taking page screenshot".into(),
+            "click" => "Clicking page element".into(),
+            "type" => "Typing on page".into(),
+            "eval" => "Inspecting page script".into(),
+            "close" => "Closing page preview".into(),
+            _ => "Browsing page".into(),
+        },
+        "browser_tab" => if action == "list" { "Listing open tabs".into() } else { "Reading current tab".into() },
+        "browser_open_url" | "browser_navigate" => url.map(|url| format!("Opening page: {}", short_url(&url))).unwrap_or_else(|| "Opening page".into()),
+        "browser_read_text" | "read_text" => "Reading page content".into(),
+        "browser_search" | "web_search" => query.map(|query| format!("Searching web: {}", quoted(&query, 40))).unwrap_or_else(|| "Searching web".into()),
+        "web_fetch" => url.map(|url| format!("Fetching page: {}", short_url(&url))).unwrap_or_else(|| "Fetching page".into()),
+        "browser_run_steps" | "run_steps" => "Running browser steps".into(),
+        "browser_observe" | "observe" => "Inspecting page".into(),
+        "browser_click" | "click" => "Clicking page element".into(),
+        "browser_set_value" | "set_value" => "Filling page form".into(),
+        "paper_search" | "search_papers" => query.map(|query| format!("Searching papers: {}", quoted(&query, 40))).unwrap_or_else(|| "Searching papers".into()),
+        "read_file" => path.map(|path| format!("Reading file: {}", short_path(&path))).unwrap_or_else(|| "Reading file".into()),
+        "find_files" => query.map(|query| format!("Finding files: {}", quoted(&query, 40))).unwrap_or_else(|| "Finding files".into()),
+        "list_folder" => path.map(|path| format!("Listing folder: {}", short_path(&path))).unwrap_or_else(|| "Listing folder".into()),
+        "file_ops" => "Organizing files".into(),
+        "archive" => "Compressing or extracting files".into(),
+        "convert_file" => path.map(|path| format!("Converting file: {}", short_path(&path))).unwrap_or_else(|| "Converting file".into()),
+        "screenshot" => "Taking screenshot".into(),
+        "computer_use" => arg(&["target_app"]).map(|app| format!("Operating desktop app: {}", clip_text(&app, 30))).unwrap_or_else(|| "Operating desktop app".into()),
+        "notifications" => "Checking system notifications".into(),
+        "watch_folder" => "Watching folder".into(),
+        "open_path" => path.map(|path| format!("Opening: {}", short_path(&path))).unwrap_or_else(|| "Opening file".into()),        _ => {
+            if let Some(query) = query {
+                format!("{}: {}", tool_label(tool), quoted(&query, 40))
+            } else if let Some(url) = url {
+                format!("{}: {}", tool_label(tool), short_url(&url))
+            } else if let Some(path) = path {
+                format!("{}: {}", tool_label(tool), short_path(&path))
+            } else if let Some(prompt) = prompt {
+                format!("{}: {}", tool_label(tool), clip_text(prompt, 40))
+            } else if !tool.is_empty() {
+                tool_label(tool)
+            } else if let Some(server) = server.filter(|server| !server.is_empty()) {
+                format!("Calling {}", server)
+            } else {
+                "Using tool".into()
+            }
+        }
+    }
+}
+
+fn summarize_web_search(item: &Value) -> String {
+    let action = item.get("action").filter(|value| value.is_object());
+    let kind = action.and_then(|action| action.get("type")).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let query = value_str(item, &["query", "q"])
+        .or_else(|| action.and_then(|action| value_str(action, &["query", "q", "pattern", "text"])));
+    let url = value_str(item, &["url", "uri"])
+        .or_else(|| action.and_then(|action| value_str(action, &["url", "uri"])));
+    if kind.contains("open") || kind.contains("navigate") || kind.contains("click") {
+        if let Some(url) = url {
+            return format!("Opening page: {}", short_url(&url));
+        }
+    }
+    if kind.contains("find") {
+        if let Some(query) = query {
+            return format!("Finding in page: {}", quoted(&query, 40));
+        }
+    }
+    if let Some(query) = query {
+        return format!("Searching web: {}", quoted(&query, 40));
+    }
+    if let Some(url) = url {
+        return format!("Visiting page: {}", short_url(&url));
+    }
+    "Searching web".into()
+}
 fn item_succeeded(item: &Value) -> bool {
     item["status"].as_str().is_none_or(|status| status == "completed")
         && item["exitCode"].as_i64().unwrap_or(0) == 0
@@ -921,30 +1224,52 @@ fn push_answer(answer: &mut String, sink: &dyn TurnSink, text: &str) {
     sink.event(StreamEvent::Delta { text });
 }
 
-fn concise_summary(text: &str) -> String {
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let excerpt = lines.by_ref().take(2).collect::<Vec<_>>().join("\n");
-    let mut chars = excerpt.chars();
-    let mut summary: String = chars.by_ref().take(140).collect();
-    if chars.next().is_some() || lines.next().is_some() {
-        summary.push('…');
+fn progress_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > 600 {
+        let mut out: String = trimmed.chars().take(600).collect();
+        out.push('\u{2026}');
+        out
+    } else {
+        trimmed.to_string()
     }
-    summary
 }
 
-fn push_summary(steps: &mut Vec<Step>, sink: &dyn TurnSink, started: Instant, id: String, text: &str) {
-    let text = concise_summary(text);
+fn summary_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line.trim_matches(|c| c == '"' || c == '\'' || c == '\u{201c}' || c == '\u{201d}').trim();
+    if line.chars().count() > 200 {
+        let mut out: String = line.chars().take(200).collect();
+        out.push('\u{2026}');
+        out
+    } else {
+        line.to_string()
+    }
+}
+
+/// Pull a dedicated `<summary>...</summary>` block out of an agent message. The
+/// remaining normal prose stays in the agent message timeline.
+fn take_summary_tag(text: &str) -> (Option<String>, String) {
+    let lower = text.to_ascii_lowercase();
+    let Some(open) = lower.find("<summary>") else {
+        return (None, text.to_string());
+    };
+    let body_start = open + "<summary>".len();
+    let Some(close_rel) = lower[body_start..].find("</summary>") else {
+        return (None, text.to_string());
+    };
+    let body_end = body_start + close_rel;
+    let summary = text[body_start..body_end].trim().to_string();
+    let mut rest = String::with_capacity(text.len());
+    rest.push_str(&text[..open]);
+    rest.push_str(&text[body_end + "</summary>".len()..]);
+    (Some(summary).filter(|s| !s.trim().is_empty()), rest.trim().to_string())
+}
+
+fn push_progress(sink: &dyn TurnSink, id: String, text: &str) {
+    let text = progress_text(text);
     if !text.is_empty() {
-        push_step(steps, sink, Step {
-            id,
-            kind: "note".into(),
-            text,
-            step_type: Some("summary".into()),
-            detail: None,
-            ok: None,
-            at_ms: started.elapsed().as_millis() as u64,
-            dur_ms: None,
-        });
+        sink.event(StreamEvent::Message { id, role: "agent".into(), text });
     }
 }
 
@@ -1399,7 +1724,7 @@ mod tests {
         let item = json!({"type": "commandExecution", "command": command, "status": "completed", "exitCode": 1});
         let step = item_step(&item, "c".into(), started).unwrap();
         assert_eq!(step.step_type.as_deref(), Some("command"));
-        assert_eq!(step.text, "Running a command");
+        assert_eq!(step.text, "Printing output");
         assert_eq!(step.detail.as_deref(), Some(command));
         assert!(!item_succeeded(&item));
 
@@ -1410,12 +1735,33 @@ mod tests {
         let changes: Vec<_> = paths.iter().map(|path| json!({"path": path})).collect();
         let files = item_step(&json!({"type": "fileChange", "changes": changes}), "f".into(), started).unwrap();
         assert_eq!(files.step_type.as_deref(), Some("file"));
+        assert!(files.text.contains("4"));
         assert_eq!(files.detail.unwrap(), paths.join("\n"));
 
         let mcp = json!({"type": "mcpToolCall", "server": "docs", "tool": "read", "arguments": {"path": "a b.md"}});
         let tool = item_step(&mcp, "t".into(), started).unwrap();
         assert_eq!(tool.step_type.as_deref(), Some("tool"));
         assert_eq!(tool.detail.as_deref(), Some("docs/read\n{\n  \"path\": \"a b.md\"\n}"));
+        assert_eq!(tool.text, "Using read: a b.md");
+        let search = item_step(&json!({"type": "webSearch", "query": "deepseek api"}), "w".into(), started).unwrap();
+        assert_eq!(search.text, "Searching web: \"deepseek api\"");
+        let browser = item_step(&json!({"type": "mcpToolCall", "server": "fairy", "tool": "cdp_browser", "arguments": {"action": "open", "url": "https://example.com/a?b=1"}}), "b".into(), started).unwrap();
+        assert_eq!(browser.text, "Opening page: example.com/a");
+        let rg = item_step(&json!({"type": "commandExecution", "command": "rg needle src"}), "r".into(), started).unwrap();
+        assert_eq!(rg.text, "Searching code: \"needle\"");
+        let git = item_step(&json!({"type": "commandExecution", "command": "git status"}), "g".into(), started).unwrap();
+        assert_eq!(git.text, "Checking Git status");
+        let test = item_step(&json!({"type": "commandExecution", "command": "pnpm test"}), "p".into(), started).unwrap();
+        assert_eq!(test.text, "Running tests");
+        let curl = item_step(&json!({"type": "commandExecution", "command": "curl -sS https://example.com/a?b=1"}), "u".into(), started).unwrap();
+        assert_eq!(curl.text, "Requesting page: example.com/a");
+
+        let (summary, rest) = take_summary_tag("<summary>Researching options.</summary>\nI will inspect the files.");
+        assert_eq!(summary.as_deref(), Some("Researching options."));
+        assert_eq!(rest, "I will inspect the files.");
+        let (missing, unchanged) = take_summary_tag("No summary block here.");
+        assert!(missing.is_none());
+        assert_eq!(unchanged, "No summary block here.");
     }
 
     #[test]

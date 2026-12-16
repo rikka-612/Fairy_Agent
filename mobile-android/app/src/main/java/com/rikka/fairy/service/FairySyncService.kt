@@ -134,8 +134,11 @@ class FairySyncService : Service() {
                                         val payload = dataBuilder.toString().trimEnd('\n')
                                         val ev = SseEvent(currentEvent, payload)
                                         FairyEventBus.emitEvent(ev)
-                                        if (currentEvent == "push" && !FairyEventBus.isAppForeground) {
-                                            postPushNotification(payload)
+                                        if (!FairyEventBus.isAppForeground) {
+                                            when (currentEvent) {
+                                                "push" -> postPushNotification(payload)
+                                                "mobile_delivery" -> postDeliveryNotification(payload)
+                                            }
                                         }
                                         dataBuilder.clear()
                                         currentEvent = "message"
@@ -193,6 +196,41 @@ class FairySyncService : Service() {
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(nextNotifyId++, notif)
+    }
+
+    private fun postDeliveryNotification(payload: String) {
+        val delivery = runCatching { JSONObject(payload).optJSONObject("delivery") }.getOrNull() ?: return
+        val id = delivery.optString("id", "")
+        val name = delivery.optString("name", "file").ifBlank { "file" }
+        val kind = delivery.optString("kind", "file")
+        val caption = delivery.optString("caption", "").trim()
+        val title = if (kind == "image") "Fairy 发来一张图片" else "Fairy 发来一个文件"
+        val text = if (caption.isBlank()) name else "$name · $caption"
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("fairy_delivery_id", id)
+            putExtra("fairy_delivery_target", delivery.optString("target", "main"))
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            id.hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+            .setSmallIcon(R.drawable.ic_launcher_fairy)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifyId = 3000 + (id.hashCode() and 0x0fffffff)
+        nm.notify(notifyId, notif)
     }
 
     private fun buildStatusNotification(text: String): Notification {

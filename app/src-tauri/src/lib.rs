@@ -29,11 +29,13 @@ mod mcp;
 mod wechat;
 mod qq;
 mod mobile;
+mod task_summary;
 mod kit;
 mod manual;
 mod remote;
 mod memory;
 mod autoreview;
+mod agent_files;
 mod onboard;
 mod uiscale;
 mod voice;
@@ -88,6 +90,8 @@ struct App {
     voice: voice::Voice,
     /// Background agent turns (see tasks.rs).
     tasks: Arc<Tasks>,
+    /// Files created by agent tasks (auto-allow deleting our own files).
+    agent_files: agent_files::AgentFiles,
     /// Topics of the short conversations, for the "recent topics" note (timeline.rs).
     timeline: Arc<Timeline>,
     /// The main conversation (fairy.rs).
@@ -1539,17 +1543,16 @@ fn stop_task(app: AppHandle, task_id: String) {
     stop_task_now(&app, &task_id);
 }
 
-#[tauri::command]
-fn steer_task(app: AppHandle, task_id: String, message: String) -> Result<bool, String> {
+pub(crate) fn steer_task_now(app: &AppHandle, task_id: &str, message: &str) -> Result<bool, String> {
     let message = message.trim();
     if message.is_empty() {
         return Err("请输入追加指令".into());
     }
     let state = app.state::<App>();
     let mut delivered = false;
-    let task = state.tasks.update_active(&task_id, |task| {
+    let task = state.tasks.update_active(task_id, |task| {
         delivered = if task.session.is_empty() {
-            state.computer.answer_ask(&task_id, message)
+            state.computer.answer_ask(task_id, message)
         } else {
             state.dsh.steer(&task.session, message)
         };
@@ -1558,9 +1561,14 @@ fn steer_task(app: AppHandle, task_id: String, message: String) -> Result<bool, 
         }
     }).ok_or("任务已结束，请重新发送")?;
     if !delivered {
-        task_changed(&app, &task);
+        task_changed(app, &task);
     }
     Ok(delivered)
+}
+
+#[tauri::command]
+fn steer_task(app: AppHandle, task_id: String, message: String) -> Result<bool, String> {
+    steer_task_now(&app, &task_id, &message)
 }
 
 /// The user allowed or refused what a task asked for.
@@ -1597,6 +1605,7 @@ fn dismiss_notice(app: AppHandle, state: State<App>, task_id: String) {
 fn task_changed(app: &AppHandle, task: &Task) {
     let _ = app.emit("task:update", task);
     mobile::notify_task_changed(app, task);
+    task_summary::notify_task_changed(app, task);
     presence::refresh(app);
 }
 
@@ -1611,12 +1620,25 @@ impl dsh::TurnSink for TaskSink {
         self.app.state::<App>().tasks.get(&self.task_id).is_some_and(|t| t.state.active())
     }
 
+    fn file_added(&self, path: &str) {
+        let st = self.app.state::<App>();
+        let Some(task) = st.tasks.get(&self.task_id) else { return };
+        st.agent_files.record_created(path, &task.workspace, &task.id);
+    }
+
+    fn file_updated(&self, path: &str) {
+        let st = self.app.state::<App>();
+        let Some(task) = st.tasks.get(&self.task_id) else { return };
+        st.agent_files.refresh_existing(path, &task.workspace);
+    }
+
     fn event(&self, ev: StreamEvent) {
-        if !matches!(ev, StreamEvent::Step { .. } | StreamEvent::StepDone { .. } | StreamEvent::Delta { .. }) {
+        if !matches!(ev, StreamEvent::Step { .. } | StreamEvent::StepDone { .. } | StreamEvent::Delta { .. } | StreamEvent::Summary { .. } | StreamEvent::Message { .. }) {
             return;
         }
         let st = self.app.state::<App>();
         let refresh_notice = matches!(&ev, StreamEvent::Step { step } if step.is_tool());
+        let summary_trigger = matches!(&ev, StreamEvent::Step { .. } | StreamEvent::StepDone { .. });
         let t = st.tasks.update_active(&self.task_id, |t| match ev {
             StreamEvent::Step { step } => t.steps.push(step),
             StreamEvent::StepDone { id, ok, dur_ms, detail } => {
@@ -1629,10 +1651,16 @@ impl dsh::TurnSink for TaskSink {
                 }
             }
             StreamEvent::Delta { text } => t.answer.push_str(&text),
+            StreamEvent::Summary { text } => t.summary = Some(text),
+            StreamEvent::Message { id, role, text } => t.messages.push(tasks::TimelineMessage { id, role, text, step_count: t.steps.len() }),
             _ => {}
         });
         if let Some(t) = t {
             let _ = self.app.emit("task:update", &t);
+            mobile::notify_task_changed(&self.app, &t);
+            if summary_trigger {
+                task_summary::notify_task_changed(&self.app, &t);
+            }
             if refresh_notice {
                 presence::refresh(&self.app);
             }
@@ -1650,9 +1678,14 @@ impl dsh::TurnSink for TaskSink {
                 let _ = tx.send(false);
                 return;
             }
-            // Blanket permission never overrides a destructive command.
+            // Blanket permission never overrides a destructive command, but deleting
+            // a file this agent created (and you have not changed) does not need asking.
             let risk = autoreview::destructive(&detail, &action);
-            let granted = if risk.is_some() {
+            let our_delete = risk == Some("删除文件")
+                && st.agent_files.allows_deletion(&task.workspace, &task.id, task.started_ms, &detail);
+            let granted = if our_delete {
+                Some("删除的是 agent 生成且未改动的文件".to_string())
+            } else if risk.is_some() {
                 None
             } else if st.tasks.allowed_rest(&task.conv_id) {
                 Some("你已授权这件事后面都允许".to_string())
@@ -1758,10 +1791,11 @@ fn resume_after_sleep(app: &AppHandle, task_id: &str, session: &AgentSession, me
     let Some(t) = st.tasks.resume(task_id) else { return false };
     task_changed(app, &t);
     let text = resume_text(&t, "电脑睡眠了（合上了盖子）");
+    let question = if t.question.trim().is_empty() { "（电脑睡眠醒来后，接着做被打断的任务）".into() } else { t.question.clone() };
     let (app, session) = (app.clone(), session.clone());
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 15 })).await;
-        run_task(app, t.id, session, text, Vec::new(), "（电脑睡眠醒来后，接着做被打断的任务）".into(), None, Vec::new()).await;
+        run_task(app, t.id, session, text, Vec::new(), question, None, Vec::new()).await;
     });
     true
 }
@@ -1799,10 +1833,92 @@ fn resume_interrupted(app: &AppHandle) {
             log!("resume: task {} ({}), time {}", t.id, if t.title.is_empty() { &t.question } else { &t.title }, t.resumes);
             task_changed(&app, &t);
             let text = resume_text(&t, "电脑关机或应用退出了");
+            let question = if t.question.trim().is_empty() { "（应用重启后，接着做被打断的任务）".into() } else { t.question.clone() };
             // More than MAX_RUNNING: the runtime queues the rest.
-            tauri::async_runtime::spawn(run_task(app.clone(), t.id.clone(), session, text, Vec::new(), "（应用重启后，接着做被打断的任务）".into(), None, Vec::new()));
+            tauri::async_runtime::spawn(run_task(app.clone(), t.id.clone(), session, text, Vec::new(), question, None, Vec::new()));
         }
     });
+}
+
+fn merge_task_steps(mut existing: Vec<tasks::Step>, incoming: Vec<tasks::Step>) -> Vec<tasks::Step> {
+    for step in incoming {
+        if let Some(pos) = existing.iter().position(|s| s.id == step.id) {
+            existing[pos] = step;
+        } else {
+            existing.push(step);
+        }
+    }
+    existing
+}
+
+/// Put a stopped/failed short-chat task back to Running with a new user follow-up,
+/// keep its existing steps/messages, and continue the same Codex thread.
+pub(crate) fn resume_task_now(app: &AppHandle, task_id: &str, message: &str) -> Result<(), String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("请输入内容".into());
+    }
+    let st = app.state::<App>();
+    let Some(task) = st.tasks.get(task_id) else { return Err("任务不存在".into()); };
+    if task.state.active() {
+        return Err("任务仍在运行".into());
+    }
+    if task.state != TaskState::Stopped && task.state != TaskState::Failed {
+        return Err("这个任务已经完成，无法继续".into());
+    }
+    let session = {
+        let g = st.inner.lock().unwrap();
+        let conv = g.current.iter().chain(g.history.iter()).find(|c| c.id == task.conv_id);
+        conv.and_then(|c| c.agent.clone())
+    }.ok_or("当前对话没有可继续的 agent 会话")?;
+
+    let has_thread = st.dsh.has_thread(&session.id);
+    let prompt = if has_thread {
+        format!("（接着刚才被用户暂停的任务继续，不要从头重来）\n\n{}", message)
+    } else {
+        let mut s = String::from("【继续被用户暂停的任务】\n");
+        s += &format!("原任务：{}\n", task.question.trim());
+        if !task.messages.is_empty() {
+            s += "\n之前已经发生的内容：\n";
+            let recent: Vec<_> = task.messages.iter().filter(|m| !m.id.starts_with("queued-steer-")).collect();
+            for m in recent.iter().skip(recent.len().saturating_sub(12)) {
+                let who = if m.role == "user" { "用户" } else { "助手" };
+                s += &format!("- {who}：{}\n", m.text.chars().take(400).collect::<String>());
+            }
+        }
+        if !task.steps.is_empty() {
+            s += "\n已经执行过的步骤（不要重复）：\n";
+            for step in task.steps.iter().skip(task.steps.len().saturating_sub(20)) {
+                s += &format!("- {}\n", step.text.chars().take(200).collect::<String>());
+            }
+        }
+        s += &format!("\n用户补充：\n{}\n\n请从已经完成的部分接着做，不要从头重来。", message);
+        s
+    };
+
+    let updated = st.tasks.update(task_id, |t| {
+        t.state = TaskState::Running;
+        t.error = None;
+        t.ended_ms = None;
+        t.answer.clear();
+        t.seen = false;
+        t.settled = false;
+        let step_count = t.steps.len();
+        t.messages.push(tasks::TimelineMessage {
+            id: format!("resume-user-{}", step_count),
+            role: "user".into(),
+            text: message.to_string(),
+            step_count,
+        });
+    }).ok_or("任务不存在")?;
+    task_changed(app, &updated);
+    let app_clone = app.clone();
+    let task_id = task_id.to_string();
+    let question = task.question.clone();
+    tauri::async_runtime::spawn(async move {
+        run_task(app_clone, task_id, session, prompt, Vec::new(), question, None, Vec::new()).await;
+    });
+    Ok(())
 }
 
 /// Run an agent turn in the background and settle it: the answer becomes a turn of
@@ -1887,6 +2003,9 @@ async fn run_task(
     };
     #[cfg(not(debug_assertions))]
     let result = codex.await;
+    if let Some(t) = st.tasks.get(&task_id) {
+        st.agent_files.refresh_workspace(&t.workspace, &task_id, t.started_ms);
+    }
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -1904,6 +2023,10 @@ async fn run_task(
                     ops.push(MemoryOp { kind: "remember".into(), text: fact });
                 }
             }
+            let turn_messages: Vec<_> = st.tasks.get(&task_id).map(|t| t.messages.clone()).unwrap_or_default()
+                .into_iter().filter(|m| !m.id.starts_with("queued-steer-")).collect();
+            let existing_steps = st.tasks.get(&task_id).map(|t| t.steps.clone()).unwrap_or_default();
+            let merged_steps = merge_task_steps(existing_steps, steps.clone());
             let settled = {
                 let mut g = st.inner.lock().unwrap();
                 let turn = Turn {
@@ -1911,7 +2034,8 @@ async fn run_task(
                     answer: answer.clone(),
                     model: cfg.agent_model.clone(),
                     context,
-                    steps: steps.clone(),
+                    steps: merged_steps.clone(),
+                    messages: turn_messages,
                     started_ms: Some(task.started_ms),
                     dur_ms: Some(ended_ms.saturating_sub(task.started_ms)),
                     screen: !images.is_empty(),
@@ -1940,11 +2064,11 @@ async fn run_task(
             if settled {
                 tauri::async_runtime::spawn(compact_conversation_later(app.clone(), conv_id.clone(), false));
             }
-            log!("task {task_id}: done, {} steps", steps.len());
+            log!("task {task_id}: done, {} steps", merged_steps.len());
             st.tasks.update_active(&task_id, |t| {
                 t.state = TaskState::Done;
                 t.answer = answer;
-                t.steps = steps;
+                t.steps = merged_steps;
                 t.memory = ops;
                 t.approval = None;
                 t.ended_ms = Some(ended_ms);
@@ -2084,16 +2208,11 @@ fn create_short_task(state: &App, conv_id: &str, session: &AgentSession, questio
 }
 
 fn queue_interjection(task: &mut Task, message: String) {
-    let now = tasks::now_ms();
-    task.steps.push(tasks::Step {
+    task.messages.push(tasks::TimelineMessage {
         id: format!("queued-steer-{}", task.steps.len()),
-        kind: "note".into(),
-        text: format!("已排队的追加指令：{message}"),
-        step_type: None,
-        detail: None,
-        ok: Some(true),
-        at_ms: now.saturating_sub(task.started_ms),
-        dur_ms: None,
+        role: "user".into(),
+        text: message.clone(),
+        step_count: task.steps.len(),
     });
     task.queued.push(message);
 }
@@ -2130,7 +2249,7 @@ async fn ask(
     started_ms: Option<u64>,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
-    ask_short(app, None, question, deep, include_context, attach_screen, voice, images, files, started_ms, on_event).await
+    ask_short(app, None, question, deep, include_context, attach_screen, voice, images, files, started_ms, false, on_event).await
 }
 
 pub(crate) async fn ask_short(
@@ -2144,6 +2263,7 @@ pub(crate) async fn ask_short(
     images: Option<Vec<String>>,
     files: Option<Vec<ChatFileAttachment>>,
     started_ms: Option<u64>,
+    from_mobile: bool,
     on_event: Channel<StreamEvent>,
 ) -> Result<(), String> {
     let state = app.state::<App>();
@@ -2254,6 +2374,12 @@ pub(crate) async fn ask_short(
         let text = last["content"].as_str().unwrap_or_default().to_string();
         last["content"] = json!(format!("{text}\n\n{related}"));
     }
+    if from_mobile {
+        if let Some(last) = messages.last_mut() {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            last["content"] = json!(format!("{text}\n\n{}", crate::mobile::short_quick_note(&conv_id)));
+        }
+    }
     // The user attached the screenshot by hand; otherwise the model may ask for it.
     let mut attach = attach_screen && screen.is_some();
     log!("ask: model={model} deep={deep} context_attached={} question_chars={} sticky_agent={sticky} forced={}",
@@ -2345,7 +2471,7 @@ pub(crate) async fn ask_short(
                     let mut g = state.inner.lock().unwrap();
                     let in_history = g.current.as_ref().is_none_or(|c| c.id != conv_id);
                     if let Some(conv) = g.short_mut(&conv_id) {
-                        conv.push(Turn { question, answer, model, context, steps: Vec::new(), started_ms: Some(started_ms), dur_ms: None, screen: attach || !pasted_images.is_empty(), memory: ops });
+                        conv.push(Turn { question, answer, model, context, steps: Vec::new(), messages: Vec::new(), started_ms: Some(started_ms), dur_ms: None, screen: attach || !pasted_images.is_empty(), memory: ops });
                         state.timeline.touch_topic(conv);
                         if in_history {
                             card_later(&app, &state, conv);
@@ -2373,7 +2499,7 @@ pub(crate) async fn ask_short(
 
     // Agent path: a background task in the conversation's dsh session (opened now on
     // the first hand-off). The panel follows it through `task:update`.
-    let (session, text, t) = {
+    let (session, mut text, t) = {
         let mut g = state.inner.lock().unwrap();
         if state.tasks.running_in_conv(&conv_id) {
             let _ = on_event.send(StreamEvent::Error { message: "agent 还在做上一件事：等它做完，或者先停止".into() });
@@ -2408,6 +2534,10 @@ pub(crate) async fn ask_short(
         session::save_history(&state.db, g.current.as_ref(), &g.history);
         (session, text, t)
     };
+    if from_mobile {
+        text.push_str("\n\n");
+        text.push_str(&crate::mobile::short_agent_note(&conv_id));
+    }
     task_changed(&app, &t);
     let _ = on_event.send(StreamEvent::Delegate {
         task: if task.is_empty() { question.clone() } else { task },
@@ -2651,6 +2781,7 @@ pub fn run() {
                 memory,
                 voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()),
                 tasks,
+                agent_files: agent_files::AgentFiles::load(db.clone()),
                 timeline,
                 fairy,
                 llm,

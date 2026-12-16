@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -22,6 +24,8 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 
 const STATE_DOC: &str = "mobile_bridge";
+const DELIVERY_DOC: &str = "mobile_deliveries";
+static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_PORT: u16 = 18731;
 const MAX_BODY: usize = 24 * 1024 * 1024;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(20);
@@ -51,6 +55,20 @@ fn hub() -> &'static broadcast::Sender<HubEvent> {
 
 fn broadcast_json(event: &'static str, payload: Value) {
     let _ = hub().send(HubEvent { event, data: payload.to_string() });
+}
+
+pub(crate) fn broadcast_fairy_stream(value: Value) {
+    broadcast_json("fairy_stream", value);
+}
+
+pub const MAIN_SOURCE_NOTE: &str = "【内部来源，不向用户展示】这条消息来自用户的 Android 手机。用户说 发给我/发我/send it to me 时是发到手机，不是只给本地路径；要发文件、图片或照片时调用 send_to_phone，target 传 main；规则可读 fairy_manual(topic=mobile)。";
+
+pub fn short_quick_note(conv_id: &str) -> String {
+    format!("【内部来源，不向用户展示】这条消息来自 Android 手机，短对话 short:{conv_id}。发给我/发我 指发到手机；要发文件、图片或照片到手机时请用 delegate_to_agent 交给后台助手，不要只返回本地路径。")
+}
+
+pub fn short_agent_note(conv_id: &str) -> String {
+    format!("【内部来源，不向用户展示】这条请求来自 Android 手机，短对话 short:{conv_id}。发给我/发我 指发到手机；要发文件、图片或照片时调用 send_to_phone，target 传 short:{conv_id}，让卡片出现在当前对话；规则可读 fairy_manual(topic=mobile)。")
 }
 
 fn generate_token() -> String {
@@ -354,6 +372,13 @@ async fn handle_conn(stream: TcpStream, _addr: SocketAddr, app: AppHandle) -> st
         return handle_sse(stream).await;
     }
 
+    if method == "GET" && path.starts_with("/api/mobile/deliveries/") {
+        let id = path.trim_start_matches("/api/mobile/deliveries/").split('/').next().unwrap_or("");
+        if !id.is_empty() {
+            return serve_delivery(&mut stream, &app, id).await;
+        }
+    }
+
     let response = dispatch(&app, &method, &path, &query, body).await;
     match response {
         Ok(val) => write_json(&mut stream, 200, val).await,
@@ -417,6 +442,26 @@ struct FairySendReq {
     images: Vec<String>,
     #[serde(default)]
     files: Vec<crate::ChatFileAttachment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskSteerReq {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    conv_id: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskResumeReq {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -515,6 +560,12 @@ async fn dispatch(
     body: Vec<u8>,
 ) -> Result<Value, (u16, String)> {
     match (method, path) {
+        ("GET", "/api/mobile/deliveries") => Ok(json!({ "deliveries": list_deliveries(app) })),
+        ("POST", p) if p.starts_with("/api/mobile/deliveries/") && p.ends_with("/ack") => {
+            let id = p.trim_start_matches("/api/mobile/deliveries/").trim_end_matches("/ack").trim_end_matches('/');
+            ack_delivery(app, id).map_err(|e| (500, e))?;
+            Ok(json!({ "ok": true }))
+        }
         ("GET", "/api/bootstrap") => {
             let limit = query
                 .get("limit")
@@ -544,6 +595,17 @@ async fn dispatch(
                 "models": { "fast": fast_model, "deep": deep_model },
                 "modelState": { "fairy": fairy_model, "short": short_model },
                 "voice": voice_status,
+                "deliveries": list_deliveries(app),
+            }))
+        }
+
+        ("GET", "/api/fairy/status") => {
+            let st = app.state::<App>();
+            let (last_id, last_at) = st.fairy.last_visible().unwrap_or_default();
+            Ok(json!({
+                "running": st.fairy.is_running(),
+                "lastMessageId": last_id,
+                "lastMessageAtMs": last_at,
             }))
         }
 
@@ -627,16 +689,9 @@ async fn dispatch(
 
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
-                let channel = Channel::<llm::StreamEvent>::new(move |body| {
-                    if let InvokeResponseBody::Json(raw) = body {
-                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                            broadcast_json("fairy_stream", val);
-                        }
-                    }
-                    Ok(())
-                });
-                fairy::turn(app_clone.clone(), input, Some(channel)).await;
+                fairy::turn_from_mobile(app_clone.clone(), input, None).await;
                 notify_fairy_changed(&app_clone);
+                broadcast_json("fairy_stream", json!({ "kind": "done" }));
             });
             Ok(json!({ "ok": true }))
         }
@@ -661,8 +716,54 @@ async fn dispatch(
             }))
         }
 
+        ("POST", "/api/task/resume") => {
+            let req: TaskResumeReq = serde_json::from_slice(&body)
+                .map_err(|e| (400, format!("JSON 解析失败: {e}")))?;
+            let task_id = req.task_id.unwrap_or_default();
+            if task_id.trim().is_empty() {
+                return Err((400, "缺少 taskId".into()));
+            }
+            crate::resume_task_now(app, task_id.trim(), &req.message).map_err(|e| (400, e))?;
+            Ok(json!({ "ok": true }))
+        }
+
+        ("POST", "/api/task/steer") => {
+            let req: TaskSteerReq = serde_json::from_slice(&body)
+                .map_err(|e| (400, format!("JSON 解析失败: {e}")))?;
+            let message = req.message.trim();
+            if message.is_empty() {
+                return Err((400, "请输入追加指令".into()));
+            }
+            let st = app.state::<App>();
+            let task_id = if let Some(id) = req.task_id.filter(|id| !id.trim().is_empty()) {
+                id
+            } else if let Some(cid) = req.conv_id.filter(|id| !id.trim().is_empty()) {
+                st.tasks.in_conv(&cid).into_iter()
+                    .find(|t| t.state.active())
+                    .map(|t| t.id)
+                    .ok_or_else(|| (404, "该对话没有正在运行的任务".to_string()))?
+            } else {
+                return Err((400, "缺少 taskId 或 convId".into()));
+            };
+            let delivered = crate::steer_task_now(app, &task_id, message).map_err(|e| (400, e))?;
+            Ok(json!({ "ok": true, "delivered": delivered }))
+        }
+
         ("POST", "/api/short/stop") => {
-            app.state::<App>().llm.cancel();
+            let conv_id = serde_json::from_slice::<Value>(&body).ok()
+                .and_then(|v| v.get("convId").and_then(|c| c.as_str()).map(str::to_string))
+                .filter(|c| !c.trim().is_empty());
+            let st = app.state::<App>();
+            if let Some(cid) = conv_id {
+                let ids: Vec<String> = st.tasks.in_conv(&cid).into_iter()
+                    .filter(|t| t.state.active())
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    crate::stop_task_now(app, &id);
+                }
+            }
+            st.llm.cancel();
             Ok(json!({ "ok": true }))
         }
 
@@ -731,6 +832,7 @@ async fn dispatch(
                                 if imgs.is_empty() { None } else { Some(imgs) },
                                 if attached.is_empty() { None } else { Some(attached) },
                                 None,
+                                true,
                                 channel,
                             )
                             .await
@@ -764,3 +866,209 @@ async fn dispatch(
         }
     }
 }
+
+// ---------- Android phone outbox / file deliveries ----------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileDelivery {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    pub target: String,
+    pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+fn outbox_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| format!("无法定位应用数据目录：{e}"))?.join("mobile_outbox");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建手机投递目录：{e}"))?;
+    Ok(dir)
+}
+
+fn load_deliveries(app: &AppHandle) -> Vec<MobileDelivery> {
+    let st = app.state::<App>();
+    st.db.get_doc(DELIVERY_DOC)
+        .and_then(|raw| serde_json::from_str::<Vec<MobileDelivery>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_deliveries(app: &AppHandle, list: &[MobileDelivery]) {
+    let st = app.state::<App>();
+    if let Ok(raw) = serde_json::to_string(list) {
+        st.db.put_doc(DELIVERY_DOC, &raw);
+    }
+}
+
+fn normalize_delivery_target(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim();
+    if s == "main" || s.is_empty() {
+        "main".into()
+    } else if let Some(rest) = s.strip_prefix("short:") {
+        if rest.trim().is_empty() { "main".into() } else { format!("short:{}", rest.trim()) }
+    } else {
+        "main".into()
+    }
+}
+
+fn delivery_mime(name: &str) -> String {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "json" => "application/json",
+        "csv" => "text/csv; charset=utf-8",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    };
+    mime.to_string()
+}
+
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name.chars()
+        .map(|c| if c.is_control() || c == '/' || c == '\\' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '?' || c == '*' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() { "file".into() } else { trimmed.chars().take(180).collect() }
+}
+
+pub fn queue_delivery(
+    app: &AppHandle,
+    paths: &[String],
+    caption: Option<&str>,
+    target: Option<&str>,
+) -> Result<Vec<MobileDelivery>, String> {
+    if paths.is_empty() {
+        return Err("缺少要发送的文件路径".into());
+    }
+    let outbox = outbox_dir(app)?;
+    let target = normalize_delivery_target(target);
+    let caption = caption.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut created = Vec::new();
+    for (idx, raw) in paths.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { continue; }
+        let src = crate::kit::expand(trimmed);
+        let meta = std::fs::metadata(&src).map_err(|_| format!("文件不存在或无法读取：{}", src.display()))?;
+        if !meta.is_file() {
+            return Err(format!("不是普通文件：{}", src.display()));
+        }
+        let original_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let name = safe_file_name(&original_name);
+        let seq = DELIVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("m{}-{}-{}", tasks::now_ms(), idx, seq);
+        let dir = outbox.join(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建投递目录：{e}"))?;
+        let dest = dir.join(&name);
+        std::fs::copy(&src, &dest).map_err(|e| format!("复制文件失败 {}：{e}", src.display()))?;
+        let mime = delivery_mime(&name);
+        let kind = if mime.starts_with("image/") { "image" } else { "file" };
+        created.push(MobileDelivery {
+            id: id.clone(),
+            name,
+            size: meta.len(),
+            mime,
+            kind: kind.into(),
+            caption: caption.clone(),
+            target: target.clone(),
+            created_ms: tasks::now_ms(),
+            url: Some(format!("/api/mobile/deliveries/{id}")),
+        });
+    }
+    if created.is_empty() {
+        return Err("没有可发送的文件".into());
+    }
+    let mut all = load_deliveries(app);
+    all.extend(created.iter().cloned());
+    save_deliveries(app, &all);
+    for rec in &created {
+        broadcast_json("mobile_delivery", json!({ "delivery": rec }));
+    }
+    Ok(created)
+}
+
+pub fn list_deliveries(app: &AppHandle) -> Vec<MobileDelivery> {
+    let mut list = load_deliveries(app);
+    for rec in &mut list {
+        if rec.url.is_none() {
+            rec.url = Some(format!("/api/mobile/deliveries/{}", rec.id));
+        }
+    }
+    list
+}
+
+fn delivery_file(app: &AppHandle, id: &str) -> Option<(PathBuf, MobileDelivery)> {
+    let rec = load_deliveries(app).into_iter().find(|d| d.id == id)?;
+    let path = outbox_dir(app).ok()?.join(&rec.id).join(&rec.name);
+    if path.is_file() { Some((path, rec)) } else { None }
+}
+
+pub fn ack_delivery(app: &AppHandle, id: &str) -> Result<(), String> {
+    if id.trim().is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("投递 id 无效".into());
+    }
+    let mut list = load_deliveries(app);
+    let found = list.iter().any(|d| d.id == id);
+    if found {
+        list.retain(|d| d.id != id);
+        save_deliveries(app, &list);
+        if let Ok(dir) = outbox_dir(app) {
+            let _ = std::fs::remove_dir_all(dir.join(id));
+        }
+    }
+    Ok(())
+}
+
+fn percent_encode_header(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+async fn serve_delivery(stream: &mut TcpStream, app: &AppHandle, id: &str) -> std::io::Result<()> {
+    let Some((path, rec)) = delivery_file(app, id) else {
+        return write_json(stream, 404, json!({ "error": "未找到该文件" })).await;
+    };
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(rec.size);
+    let encoded = percent_encode_header(&rec.name);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        rec.mime, size, encoded
+    );
+    stream.write_all(header.as_bytes()).await?;
+    let mut file = tokio::fs::File::open(&path).await?;
+    let _ = tokio::io::copy(&mut file, stream).await?;
+    stream.flush().await
+}
+
