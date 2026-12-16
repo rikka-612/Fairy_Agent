@@ -6,6 +6,7 @@ mod companion;
 mod checklists;
 mod chatgpt;
 mod scout;
+mod interests;
 mod web;
 mod policy;
 mod computer;

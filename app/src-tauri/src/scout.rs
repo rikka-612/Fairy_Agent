@@ -1217,7 +1217,7 @@ pub fn tools() -> Vec<Value> {
     vec![
         json!({"type": "function", "function": {
             "name": "watch_add",
-            "description": "把一个值得长期留意的兴趣线索加入后台巡检清单（如喜欢的乐队/演出、期待的新作品/展览/赛事等）。之后 Fairy 会在后台低频静默联网留意，撞上真正有时效的好消息才主动告诉你。",
+            "description": "仅在用户明确要求持续关注时，把指定主题加入后台巡检清单（如喜欢的乐队/演出、期待的新作品/展览/赛事等）。之后 Fairy 会在后台低频静默联网留意，撞上真正有时效的好消息才主动告诉你。",
             "parameters": {"type": "object", "properties": {
                 "topic": {"type": "string", "description": "要留意的主题，简短清晰，例如“DOUDOU、回春丹 演出/音乐节”或“原神 前瞻兑换码”"},
                 "context": {"type": "string", "description": "为什么在意（如“用户提到她玩国际服”，仅本地参考，不会发给搜索引擎）"},

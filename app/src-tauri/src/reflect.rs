@@ -1,9 +1,9 @@
 //! Reflection: every six hours, look back over the conversations since the last time and
 //! update what is known about the user in `profile.md`.
 //!
-//! Facts that come from a single conversation go in as guesses ("（推测）…"); when a later
-//! reflection sees them backed up by another conversation they become plain facts;
-//! guesses not backed up for `FADE_DAYS` are dropped. Lines the reflection did not
+//! Verified user statements and directly observed actions need only one source.
+//! Inferences stay tentative until direct support arrives and expire after
+//! FADE_DAYS if unsupported. Lines the reflection did not
 //! write (what the user said to remember, or edited by hand) change only when the
 //! user's own later words say so, with the conversation cited; never for silence.
 //! Facts that changed or ended become history (memory.rs); a project not mentioned
@@ -11,6 +11,7 @@
 //! Its own bookkeeping is in the database (db.rs).
 
 use super::*;
+use interests::Evidence;
 use memory::{plain, SECTIONS, TENTATIVE};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -108,9 +109,10 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 - 工具链：常用的编程语言、框架、软件、设备\n\
 不要记：电脑配置、系统信息、目录和命令输出；一次性的任务、测试和临时状态；助手自己做了什么；只从一次任务结果里猜出来的东西。\
 助手或 agent 用了什么工具、跑了什么命令，不代表用户常用；只有用户自己提到或要求的才算。\n\
-证据来自用户自己说的话、用户反复在做的事，以及（若有）[desktop] 中的桌面轨迹（可辅助推断在做的项目、常用工具链、作息，以及在玩的游戏/影音等兴趣娱乐并记入「兴趣与生活」，但单次看到的记为 tentative=true，且不能凭 [desktop] 改动标着 [用户写的] 的条目）。可以合理推断（比如反复问 ARPES 数据处理 → 可能做 ARPES 实验），\
-但只在一段对话里看到、不完全确定的，tentative 设为 true（记为推测）。\n\
-材料里又提到了现有的某条（任何条目），说明它仍然成立，用 confirm。\n\
+档案 ops 中，evidence 仍用材料 id 数组，另给 basis 和 quote。用户自己明确陈述的事实用 said，quote 为保留否定、时态、主语的完整分句，fact 原样使用 quote（可去掉“我”），不翻译，不改写，不把引用、他人偏好或假设当成本人陈述；短对话只有“用户说”部分算原话。\
+活跃桌面明确可见的动作（如“在读 ARPES 论文”“在玩星布谷地”）用 observed，quote 和 fact 取停留摘要的完整原文；无摘要且活跃至少 180 秒只可确认“使用”加应用名。直接证据一次就确认。\
+身份、偏好等延伸判断是 inferred，标记推测；转述、假设、单纯标题、挂机、广告和助手自己的操作不算兴趣证据。单次观察不写成长期习惯。不得凭桌面改动[用户写的]条目。\n\
+已有推测得到直接支持时用 confirm 并提供 basis 和 quote。新旧表述不同时用 replace；remove 也要给用户原话 quote。\n\
 人会变：和新材料冲突的条目要更新。情况变了（换了工作或学校、项目结束、换了工具、改了习惯）：有新情况用 replace，\
 只是结束了用 remove 并写 why=\"ended\"，旧的会作为过往保留；当初就记错了，用 remove 并写 why=\"wrong\"。\
 只是很久没提到不算冲突，不要因此删改。\n\
@@ -121,7 +123,7 @@ fact 写成一句简短的话，无主语，例如“物理方向博士生，做
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
 about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
 每轮复查已有档案的兴趣与生活、研究方向，结合新增材料和近期统计，判断是否有值得关注的新旧兴趣。新发现或单日首次出现的兴趣优先写入 explorations 临时聊一次，不要直接建 watches。\n\
-只有用户明确要求持续关注（basis=request）、已探索话题获得正反馈或另一日再次投入（promote），或已有跨天反复参与证据（basis=repeated）时，才加入 watches。跨天持续玩游戏且关注玩法/资讯时，可跟踪游戏版本、活动、兑换码和官方公告；科研方向用 research。\n\
+只有用户明确要求持续关注（basis=request）、已探索话题获得正反馈或另一日再次投入（promote），或已有跨天反复参与证据（basis=repeated）时，才加入 watches。领域不限，只有用户本人的研究方向用 research。\n\
 关注仅启动后台搜索，通知另行筛选。排除偶然浏览、系统工具、一次性任务和已有关注；具体日期的事项用 followups。仅使用公开主题，禁止把私人信息、窗口指令或原始标题作为检索请求。\n\
 watches 最多新增2项；watch_skipped 最多列3个考虑过但未加入的主题。reason 只写简短依据，不含私人信息。新增材料再次支持档案时用 confirm，fact 须逐字匹配档案正文，不含（推测）标记。\n\
 只输出 JSON：{\"ops\": [\
@@ -222,11 +224,14 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     // desktop activity trajectory (with 3-min dwell summaries).
     let cards: Vec<memory::Card> = st.memory.cards_since(cards_upto).into_iter().filter(|c| c.app != "Fairy").collect();
     let newest_card = st.memory.cards_since(cards_upto).last().map(|c| c.updated_at).unwrap_or(cards_upto);
-    let (main_said, main_upto) = st.fairy.user_messages_since(main_seen);
-    let (desktop_material, newest_journal) = if st.cfg.companion {
+    let (main_messages, main_upto) = st.fairy.user_messages_since(main_seen);
+    let main_said: Vec<String> = main_messages.iter().rev().take(MAX_MAIN).rev()
+        .map(|m| m.text.chars().take(200).collect()).collect();
+    let mut rows = Vec::new();
+    let (desktop_material, newest_journal, journal) = if st.cfg.companion {
         st.companion.journal_material(journal_upto)
     } else {
-        (String::new(), journal_upto)
+        (String::new(), journal_upto, Vec::new())
     };
     if cards.is_empty() && main_said.is_empty() && desktop_material.is_empty() {
         // Nothing new said; quiet projects still get their check-in.
@@ -239,8 +244,10 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     let mut material = String::new();
     for c in cards.iter().rev().take(MAX_CARDS).rev() {
         material += &format!("[{}] {}（{}，{}）\n摘要：{}\n", c.id, c.title, if c.workspace.is_empty() { &c.app } else { &c.workspace }, memory::ago(c.updated_at), c.summary);
-        for t in c.transcript.iter().take(6) {
-            material += &format!("  用户说：{}\n", t.question.chars().take(200).collect::<String>());
+        for (i, t) in c.transcript.iter().enumerate().rev().take(6).rev() {
+            let question: String = t.question.chars().take(200).collect();
+            material += &format!("  用户说：{question}\n");
+            rows.push(Evidence::said(&c.id, &question, c.updated_at, format!("c:{}:{i}", c.id)));
         }
         material.push('\n');
     }
@@ -257,11 +264,13 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     }
     if !main_said.is_empty() {
         material += "[main] 用户在主对话里对助手说的话：\n";
-        for m in main_said.iter().rev().take(MAX_MAIN).rev() {
-            material += &format!("  - {}\n", m.chars().take(200).collect::<String>());
+        for (m, text) in main_messages.iter().rev().take(MAX_MAIN).rev().zip(&main_said) {
+            material += &format!("  - [{}] {text}\n", m.stamp());
+            rows.push(Evidence::said("main", text, m.at_ms / 1000, format!("m:{}", m.id)));
         }
         material.push('\n');
     }
+    rows.extend(journal.iter().filter_map(Evidence::observed));
     if !desktop_material.is_empty() {
         material += &desktop_material;
     }
@@ -304,10 +313,12 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
     if !main_said.is_empty() {
         sources.push("main".into());
     }
-    let mut changes = apply(&st, &ops, &sources, !desktop_material.is_empty(), now);
+    let mut changes = apply(&st, &ops, &sources, &rows, !desktop_material.is_empty(), now);
+    let active_desktop = rows.iter().filter(|e| e.origin == interests::Origin::Observed)
+        .map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n");
     let mut promotions = Vec::new();
     for u in v["thread_updates"].as_array().into_iter().flatten().take(12) {
-        if let Some(title) = st.proactive.feedback(u, &main_said, &desktop_material, now as i64) {
+        if let Some(title) = st.proactive.feedback(u, &main_said, &active_desktop, now as i64) {
             promotions.push(title);
         }
         if let (Some(id), Some(action), Some(proof)) = (u["id"].as_str(), u["action"].as_str(), u["evidence"].as_str()) {
@@ -340,14 +351,15 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         let basis = w["basis"].as_str();
         let proof_ok = proof.chars().count() >= 2 && match basis {
             Some("request") => main_said.iter().any(|m| m.contains(proof)),
-            Some("repeated") => material[..fresh_end].contains(proof),
+            Some("repeated") => rows.iter().any(|r| r.contains(proof)
+                && topic_terms(topic, keywords).iter().any(|term| r.text.to_lowercase().contains(term))),
             _ => false,
         };
         if st.scout.known_topic(topic) || st.proactive.blocked(topic) { continue; }
         let promoted = promotions.iter().any(|t| t == topic);
         let cross_day = basis != Some("repeated")
             || has_cross_day_backing(&st, &meta_before, topic, keywords, now);
-        if !(promoted || (temporary.is_none() && proof_ok && cross_day)) {
+        if !(promoted || (proof_ok && (basis == Some("request") || (temporary.is_none() && cross_day)))) {
             if temporary.is_none() && basis == Some("repeated") && proof_ok && !cross_day && st.cfg.proactive_per_day > 0 {
                 let about: String = ctx.trim().chars().take(300).collect();
                 let about = if about.is_empty() { brief(&w["reason"]) } else { about };
@@ -374,7 +386,7 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         for e in v["explorations"].as_array().into_iter().flatten().take(2) {
             let title = brief(&e["title"]);
             let proof = e["evidence"].as_str().unwrap_or("").trim();
-            if proof.chars().count() < 2 || !material[..fresh_end].contains(proof) || st.scout.known_topic(&title) { continue; }
+            if proof.chars().count() < 2 || !rows.iter().any(|r| r.contains(proof)) || st.scout.known_topic(&title) { continue; }
             let about: String = e["about"].as_str().unwrap_or_default().trim().chars().take(300).collect();
             if st.proactive.explore(title, about, now as i64).is_ok() {
                 log!("reflect: temporary interest added");
@@ -423,16 +435,21 @@ fn strip_tentative(raw: &str) -> String {
 
 /// Apply the model's edits to the profile. Lines the reflection wrote change freely;
 /// the user's lines only with evidence from the material (the user's own words).
-fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, now: u64) -> usize {
+fn apply(st: &App, ops: &[Value], sources: &[String], rows: &[Evidence], desktop_available: bool, now: u64) -> usize {
     let mut s = st.reflector.state.lock().unwrap();
     let mut changes = 0;
     for op in ops {
         let get = |k: &str| op[k].as_str().map(strip_tentative).filter(|v| !v.is_empty());
         let evidence: Vec<String> = op["evidence"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        let desktop = evidence.iter().any(|e| e == "desktop");
         if !valid_sources(&evidence, sources, desktop_available) { continue; }
-        let tentative = desktop || op["tentative"].as_bool().unwrap_or(true);
-        match op["op"].as_str().unwrap_or_default() {
+        let direct = get("fact").is_some_and(|fact| interests::direct(rows, op, &fact).is_some());
+        let tentative = !direct;
+        let action = op["op"].as_str().unwrap_or_default();
+        // Models sometimes repeat an add instead of returning confirm.
+        let action = if action == "add" && direct && get("fact").is_some_and(|f| s.facts.contains_key(&f)) {
+            "confirm"
+        } else { action };
+        match action {
             "add" => {
                 let Some(fact) = get("fact") else { continue };
                 let section = op["section"].as_str().filter(|x| SECTIONS.contains(x)).unwrap_or(memory::DEFAULT_SECTION).to_string();
@@ -440,9 +457,6 @@ fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, n
                 if known || s.facts.contains_key(&fact) {
                     continue;
                 }
-                // A new inference is a guess unless two different conversations back it up.
-                let distinct: std::collections::BTreeSet<&String> = evidence.iter().collect();
-                let tentative = tentative || distinct.len() < 2;
                 let f = Fact { section: section.clone(), tentative, first_seen: now, last_seen: now, evidence };
                 let line = f.line(&fact);
                 st.memory.edit_profile(|sections| match sections.iter_mut().find(|(x, _)| *x == section) {
@@ -465,8 +479,8 @@ fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, n
                         f.evidence.push(e);
                     }
                 }
-                // Backed up by a second conversation: no longer a guess.
-                if f.tentative && f.evidence.len() >= 2 {
+                // Repeating a guess does not promote it. One verified statement does.
+                if f.tentative && direct {
                     f.tentative = false;
                     let new = f.line(&fact);
                     st.memory.edit_profile(|sections| {
@@ -493,7 +507,7 @@ fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, n
                         }
                     }
                     // The user's line: only on their own words, and it stays theirs.
-                    None if cited(&evidence, sources) => {
+                    None if direct && cited(&evidence, sources) => {
                         if st.memory.change_line(&old, Some(&fact), true).is_some() {
                             log!("reflect: user's {old:?} -> {fact:?} ({evidence:?})");
                             changes += 1;
@@ -506,7 +520,9 @@ fn apply(st: &App, ops: &[Value], sources: &[String], desktop_available: bool, n
                 let Some(old) = get("old") else { continue };
                 let ended = op["why"].as_str() == Some("ended");
                 let owned = s.facts.contains_key(&old);
-                if !owned && !cited(&evidence, sources) {
+                if !owned && !(cited(&evidence, sources) && op["quote"].as_str().is_some_and(|q| {
+                    rows.iter().any(|r| evidence.contains(&r.source) && r.contains(q))
+                })) {
                     log!("reflect: not removing the user's {old:?} without evidence");
                     continue;
                 }

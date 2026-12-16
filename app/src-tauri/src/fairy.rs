@@ -84,9 +84,9 @@ remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫�
 一件事最多一个跟进，只在真的有帮助时才安排；安排了就在回复里顺口说一句（如“明早我帮你看看议程”），用户说不用就取消。\
 用户说过某类事不用提醒的，记住并照做。
 对用户亲口说的、在意且尚无结果的事（面试、实验、新尝试），可用 plan_followup mode=personal 记下来，at 选可能有结果之后。和事务跟进二选一，不派任务、不宣告，不记录敏感隐私。自然聊到、已解决、取消或被拒绝时用 schedule_remove 关闭对应 personal 记录；若明确改期，取消后按新时间记录。\n\
-用户提到自己或亲近的人有值得平时留意动态的喜好（如喜欢的乐队/演出、期待的新作品/展览），或明确让你平时帮忙留意某事时，可用 watch_add 加入后台低频关注清单；查看用 watch_list，不再关注用 watch_remove。\
+用户亲口说的喜好可直接确认，但只有用户明确要求持续关注或定期搜索时才用 watch_add 加入后台低频关注清单，单次询问和看到的桌面内容都不算订阅；查看用 watch_list，不再关注用 watch_remove。\
 用户对这些推送的感受（“太多了”“晚上别推”“陈奕迅的事只说开票就行”“这个先别看了”“多推点研究的”）由你理解后自己调：单个话题用 watch_update（查的频率、只说大事、暂停），整体用 watch_settings（每天几条、安静时段）。\
-用户不知道这些参数，别让他选数字，也别报参数名；改完用一句人话说现在会怎样。他没明说但反应很明确时（连着几条都不回、回“知道了别说了”、追着问细节）也可以顺手调一档，并告诉他。\n\
+用户不知道这些参数，别让他选数字，也别报参数名；改完用一句人话说现在会怎样。沉默不是负反馈；追问、已知和不想被打扰分别处理，不要因此自动订阅或取消关注。\n\
 说“安排好了”“取消了”“派人去做了”之前，这一轮必须真的调用了对应的工具并看到成功的结果；没调用就不要这么说。\
 已有的日程和用户这次要的不完全一样（时间、内容不同），就新建或修改，不要当成已经有了。\n\
 用户想接邮箱时调用 mail_setup 弹出表单，邮箱地址和授权码只在表单里填，绝不让用户在聊天里发授权码；用户要断开用 mail_disconnect。\
@@ -268,7 +268,7 @@ impl MainMsg {
         self.is_scout_notice() || self.is_tracker_notice() || self.is_workflow_notice()
     }
 
-    fn stamp(&self) -> String {
+    pub(crate) fn stamp(&self) -> String {
         schedule::fmt((self.at_ms / 1000) as i64)
     }
 
@@ -895,11 +895,11 @@ impl Fairy {
     }
 
     /// What the user said from message `from` on, and the index after the last one.
-    pub fn user_messages_since(&self, from: usize) -> (Vec<String>, usize) {
+    pub fn user_messages_since(&self, from: usize) -> (Vec<MainMsg>, usize) {
         let d = self.data.lock().unwrap();
         let from = from.min(d.messages.len());
         let said = d.messages[from..].iter().filter(|m| m.role == "user" && m.taint.is_none())
-            .map(|m| format!("[{}] {}", m.stamp(), m.text)).collect();
+            .cloned().collect();
         (said, d.messages.len())
     }
 

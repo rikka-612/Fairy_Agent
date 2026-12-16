@@ -5,7 +5,7 @@
 //!   read and edited by hand. Written two ways: what the user says to remember goes in
 //!   at once (`remember`); what can be inferred about them is added, confirmed and
 //!   faded by a background reflection over many conversations (reflect.rs), marked
-//!   "（推测）" until a second conversation backs it up.
+//!   "（推测）" until a first-hand statement or observation supports it.
 //!   Life changes, so every line carries when it was last mentioned (`LineMeta`):
 //!   "在做的事" not mentioned for a month is shown to the model as possibly changed and
 //!   Fairy asks about it once; facts that stop being true (changed or ended) move to
@@ -879,7 +879,7 @@ pub fn profile_block(profile: &str) -> String {
     } else {
         format!(
             "<user_profile>\n关于用户（长期记忆）：\n{profile}\
-这是用户现在的情况。过往对话里的说法可能已经过时，和这里冲突时以这里为准；标着“可能已变”的不要当成确定的事来说；“过往”里的只在聊到时作为背景。\n</user_profile>"
+这是用户现在的情况。过往对话里的说法可能已经过时，和这里冲突时以这里为准；标着“可能已变”或“推测”的不要当成确定的事来说；“过往”里的只在聊到时作为背景。\n</user_profile>"
         )
     }
 }
