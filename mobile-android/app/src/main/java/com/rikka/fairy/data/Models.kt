@@ -100,8 +100,15 @@ data class MobileDelivery(
     val createdMs: Long = 0L,
     val url: String? = null,
     val saved: Boolean = false,
-    val localPath: String? = null
-)
+    val localPath: String? = null, // disposable download cache
+    val savedLocation: String? = null // MediaStore content URI or pre-Q absolute path
+) {
+    fun mergeRemote(remote: MobileDelivery): MobileDelivery =
+        remote.copy(saved = saved, localPath = localPath, savedLocation = savedLocation)
+
+    fun readableLocation(available: (String) -> Boolean): String? =
+        savedLocation?.takeIf(available) ?: localPath?.takeIf(available)
+}
 
 data class ShortDetail(
     val id: String,

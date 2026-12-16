@@ -1686,8 +1686,9 @@ private fun DeliveryCard(
     onSave: () -> Unit
 ) {
     val palette = LocalFairyPalette.current
-    val preview by produceState<Bitmap?>(initialValue = null, delivery.localPath) {
-        value = withContext(Dispatchers.IO) { DeliveryStore.decodePreview(delivery.localPath) }
+    val context = LocalContext.current
+    val preview by produceState<Bitmap?>(initialValue = null, delivery.id, delivery.localPath, delivery.savedLocation) {
+        value = withContext(Dispatchers.IO) { DeliveryStore.decodePreview(context, delivery) }
     }
     val shape = RoundedCornerShape(16.dp)
     Row(

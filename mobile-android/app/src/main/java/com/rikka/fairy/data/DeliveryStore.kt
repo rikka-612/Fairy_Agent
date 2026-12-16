@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.core.content.FileProvider
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -37,6 +39,7 @@ object DeliveryStore {
                             createdMs = o.optLong("createdMs", 0L),
                             url = if (o.isNull("url")) null else o.optString("url").takeIf { it.isNotBlank() },
                             saved = o.optBoolean("saved", false),
+                            savedLocation = if (o.isNull("savedLocation")) null else o.optString("savedLocation").takeIf { it.isNotBlank() },
                             localPath = if (o.isNull("localPath")) null else o.optString("localPath").takeIf { it.isNotBlank() }
                         )
                     )
@@ -45,7 +48,7 @@ object DeliveryStore {
         }.getOrDefault(emptyList())
     }
 
-    fun save(context: Context, items: List<MobileDelivery>) {
+    fun save(context: Context, items: List<MobileDelivery>): Boolean {
         val arr = JSONArray()
         for (d in items) {
             arr.put(JSONObject().apply {
@@ -59,10 +62,11 @@ object DeliveryStore {
                 put("createdMs", d.createdMs)
                 if (d.url != null) put("url", d.url)
                 put("saved", d.saved)
+                if (d.savedLocation != null) put("savedLocation", d.savedLocation)
                 if (d.localPath != null) put("localPath", d.localPath)
             })
         }
-        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString(KEY, arr.toString()).apply()
+        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putString(KEY, arr.toString()).commit()
     }
 
     fun cacheFile(context: Context, d: MobileDelivery): File {
@@ -72,17 +76,29 @@ object DeliveryStore {
         return File(File(context.cacheDir, "delivery_cache/${d.id}"), safe)
     }
 
-    fun decodePreview(path: String?, maxDim: Int = 1200): Bitmap? {
-        if (path.isNullOrBlank()) return null
-        val file = File(path)
-        if (!file.isFile) return null
+    private fun readStream(context: Context, location: String) =
+        if (location.startsWith("content://")) {
+            context.contentResolver.openInputStream(Uri.parse(location)) ?: error("无法打开已保存文件")
+        } else File(location).inputStream()
+
+    fun readableUri(context: Context, delivery: MobileDelivery): Uri? {
+        val location = delivery.readableLocation {
+            runCatching { readStream(context, it).use { true } }.getOrDefault(false)
+        } ?: return null
+        return if (location.startsWith("content://")) Uri.parse(location)
+        else FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(location))
+    }
+
+    fun decodePreview(context: Context, delivery: MobileDelivery, maxDim: Int = 1200): Bitmap? {
+        if (delivery.kind != "image") return null
         return runCatching {
+            val uri = readableUri(context, delivery) ?: return null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, bounds)
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             var sample = 1
             while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeFile(path, opts)
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         }.getOrNull()
     }
 
@@ -100,26 +116,36 @@ object DeliveryStore {
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(collection, values) ?: error("无法创建保存文件")
-            resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
-            } ?: error("无法写入保存文件")
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri.toString()
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    source.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+                } ?: error("无法写入保存文件")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) == 1) { "无法完成保存" }
+                uri.toString()
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
         } else {
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "Fairy").apply { mkdirs() }
             var dest = File(dir, d.name)
             var i = 2
-            while (dest.exists()) {
+            while (!dest.createNewFile()) {
                 val dot = d.name.lastIndexOf('.')
                 val stem = if (dot > 0) d.name.substring(0, dot) else d.name
                 val ext = if (dot > 0) d.name.substring(dot) else ""
                 dest = File(dir, "$stem ($i)$ext")
                 i++
             }
-            source.inputStream().use { input -> FileOutputStream(dest).use { out -> input.copyTo(out, 64 * 1024) } }
-            dest.absolutePath
+            try {
+                source.inputStream().use { input -> FileOutputStream(dest).use { out -> input.copyTo(out, 64 * 1024) } }
+                dest.absolutePath
+            } catch (e: Exception) {
+                dest.delete()
+                throw e
+            }
         }
     }
 

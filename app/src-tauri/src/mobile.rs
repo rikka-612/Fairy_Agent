@@ -898,11 +898,48 @@ fn load_deliveries(app: &AppHandle) -> Vec<MobileDelivery> {
         .unwrap_or_default()
 }
 
-fn save_deliveries(app: &AppHandle, list: &[MobileDelivery]) {
-    let st = app.state::<App>();
-    if let Ok(raw) = serde_json::to_string(list) {
-        st.db.put_doc(DELIVERY_DOC, &raw);
-    }
+/// Serialize enqueue and acknowledgement, including across SQLite connections.
+/// A corrupt document or failed write must never be treated as an empty queue.
+fn update_deliveries(
+    db: &Db,
+    change: impl FnOnce(&mut Vec<MobileDelivery>) -> bool,
+) -> Result<bool, String> {
+    use rusqlite::{OptionalExtension, TransactionBehavior};
+    db.with(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx.query_row(
+            "SELECT json FROM docs WHERE name = ?1", [DELIVERY_DOC], |row| row.get(0),
+        ).optional()?;
+        let mut list = match raw {
+            Some(raw) => serde_json::from_str(&raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+            })?,
+            None => Vec::new(),
+        };
+        let changed = change(&mut list);
+        if changed {
+            let json = serde_json::to_string(&list)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+            crate::db::write_doc(&tx, DELIVERY_DOC, &json)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }).map_err(|err| format!("无法更新手机投递队列：{err}"))
+}
+
+fn enqueue(db: &Db, created: &[MobileDelivery]) -> Result<(), String> {
+    update_deliveries(db, |list| {
+        list.extend_from_slice(created);
+        true
+    }).map(|_| ())
+}
+
+fn acknowledge(db: &Db, id: &str) -> Result<bool, String> {
+    update_deliveries(db, |list| {
+        let before = list.len();
+        list.retain(|d| d.id != id);
+        list.len() != before
+    })
 }
 
 fn normalize_delivery_target(raw: Option<&str>) -> String {
@@ -1003,9 +1040,7 @@ pub fn queue_delivery(
     if created.is_empty() {
         return Err("没有可发送的文件".into());
     }
-    let mut all = load_deliveries(app);
-    all.extend(created.iter().cloned());
-    save_deliveries(app, &all);
+    enqueue(&app.state::<App>().db, &created)?;
     for rec in &created {
         broadcast_json("mobile_delivery", json!({ "delivery": rec }));
     }
@@ -1032,11 +1067,7 @@ pub fn ack_delivery(app: &AppHandle, id: &str) -> Result<(), String> {
     if id.trim().is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
         return Err("投递 id 无效".into());
     }
-    let mut list = load_deliveries(app);
-    let found = list.iter().any(|d| d.id == id);
-    if found {
-        list.retain(|d| d.id != id);
-        save_deliveries(app, &list);
+    if acknowledge(&app.state::<App>().db, id)? {
         if let Ok(dir) = outbox_dir(app) {
             let _ = std::fs::remove_dir_all(dir.join(id));
         }
@@ -1072,3 +1103,50 @@ async fn serve_delivery(stream: &mut TcpStream, app: &AppHandle, id: &str) -> st
     stream.flush().await
 }
 
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    fn delivery(id: usize) -> MobileDelivery {
+        MobileDelivery {
+            id: id.to_string(), name: "test.txt".into(), size: 5,
+            mime: "text/plain".into(), kind: "file".into(), caption: None,
+            target: "main".into(), created_ms: 0, url: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_enqueues_and_acks_preserve_each_change() {
+        let db = crate::db::temp("delivery-race");
+        enqueue(&db, &(0..8).map(delivery).collect::<Vec<_>>()).unwrap();
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let (db, barrier) = (&db, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if i < 8 {
+                        assert!(acknowledge(db, &i.to_string()).unwrap());
+                    } else {
+                        enqueue(db, &[delivery(i)]).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(!acknowledge(&db, "0").unwrap());
+        let list: Vec<MobileDelivery> =
+            serde_json::from_str(&db.get_doc(DELIVERY_DOC).unwrap()).unwrap();
+        let mut ids: Vec<_> = list.iter().map(|d| d.id.parse::<usize>().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (8..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn malformed_queue_does_not_lose_existing_data() {
+        let db = crate::db::temp("delivery-invalid");
+        db.put_doc(DELIVERY_DOC, "bad data");
+        assert!(enqueue(&db, &[delivery(1)]).is_err());
+        assert!(acknowledge(&db, "1").is_err());
+        assert_eq!(db.get_doc(DELIVERY_DOC).as_deref(), Some("bad data"));
+    }
+}

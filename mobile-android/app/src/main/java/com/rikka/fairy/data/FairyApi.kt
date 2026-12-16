@@ -724,8 +724,15 @@ class FairyApi {
                 if (resp.code == 401) throw UnauthorizedException()
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                 val body = resp.body ?: throw IOException("Empty body")
-                body.byteStream().use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output, 64 * 1024) }
+                // Publish only a complete download. Readers may retain the previous cache path.
+                val part = File.createTempFile("delivery-", ".part", dest.parentFile)
+                try {
+                    body.byteStream().use { input ->
+                        FileOutputStream(part).use { output -> input.copyTo(output, 64 * 1024) }
+                    }
+                    if (!part.renameTo(dest)) throw IOException("无法完成缓存写入")
+                } finally {
+                    part.delete()
                 }
             }
             dest
@@ -742,8 +749,8 @@ class FairyApi {
         target = d.optString("target", "main").ifBlank { "main" },
         createdMs = d.optLong("createdMs", 0L),
         url = if (d.isNull("url")) null else d.optString("url").takeIf { it.isNotBlank() },
-        saved = d.optBoolean("saved", false),
-        localPath = if (d.isNull("localPath")) null else d.optString("localPath").takeIf { it.isNotBlank() }
+        // Save state and local paths belong only to this device.
+        saved = false
     )
 
     private fun parseDeliveries(arr: JSONArray?): List<MobileDelivery> {

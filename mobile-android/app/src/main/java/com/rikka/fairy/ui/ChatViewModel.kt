@@ -8,7 +8,8 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
-import androidx.core.content.FileProvider
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rikka.fairy.data.ActiveShortTask
@@ -114,7 +115,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var fairyAwaitingSinceMs = 0L
     private var fairyInitialized = false
     private var fairyAnimateClearJob: Job? = null
-    private val deliveryPreviewJobs = mutableSetOf<String>()
+    private val deliveryState = Mutex()
+    // Serialize downloads, previews and saves for the same card without blocking other files.
+    private val deliveryLocks = Array(32) { Mutex() }
+    private fun deliveryLock(id: String) = deliveryLocks[id.hashCode() and 31]
 
     val voiceAmplitude: StateFlow<Float> = recorder.amplitude
 
@@ -302,16 +306,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         shorts = data.shorts,
                         fairyModelState = data.fairyModel ?: state.fairyModelState,
                         shortModelState = data.shortModel ?: state.shortModelState,
-                        voiceReady = data.voiceReady,
-                        deliveries = mergeDeliveryLists(state.deliveries, data.deliveries)
+                        voiceReady = data.voiceReady
                     )
                 }
                 fairyInitialized = true
                 if (needAnim) scheduleClearFairyAnimationFlags()
                 if (settled && isFairyReplySettled(_ui.value.fairyMessages)) clearFairyAwaiting()
-                val mergedDeliveries = _ui.value.deliveries
-                DeliveryStore.save(getApplication(), mergedDeliveries)
-                ensureImagePreviews(mergedDeliveries)
+                receiveDeliveries(data.deliveries)
                 val target = _ui.value.target
                 if (target is ChatTarget.Short) {
                     loadShortDetail(target.id)
@@ -1308,7 +1309,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             "mobile_delivery" -> {
                 val d = obj.optJSONObject("delivery")?.let(api::parseDelivery) ?: return
-                if (d.id.isNotBlank()) ingestDelivery(d)
+                if (d.id.isNotBlank()) receiveDeliveries(listOf(d))
             }
 
             "model_changed" -> {
@@ -1327,106 +1328,105 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         local.forEach { map[it.id] = it }
         remote.forEach { r ->
             val old = map[r.id]
-            map[r.id] = if (old != null) r.copy(saved = old.saved, localPath = old.localPath) else r
+            map[r.id] = old?.mergeRemote(r) ?: r
         }
         return map.values.sortedBy { it.createdMs }
     }
 
-    private fun ingestDelivery(d: MobileDelivery) {
-        val merged = mergeDeliveryLists(_ui.value.deliveries, listOf(d))
-        _ui.update { it.copy(deliveries = merged) }
-        DeliveryStore.save(getApplication(), merged)
-        ensureImagePreviews(merged)
+    // Serialize whole-list writes and publish the same snapshot we persisted.
+    // All callers run on IO. Never acknowledge a file before its location is durable.
+    private suspend fun updateDeliveries(
+        change: (List<MobileDelivery>) -> List<MobileDelivery>
+    ): Boolean = deliveryState.withLock {
+        val updated = change(_ui.value.deliveries)
+        val persisted = DeliveryStore.save(getApplication(), updated)
+        _ui.update { it.copy(deliveries = updated) }
+        if (!persisted) _ui.update { it.copy(toast = "未能保存文件记录，电脑端保留副本") }
+        persisted
     }
 
-    private fun ensureImagePreviews(list: List<MobileDelivery>) {
+    private fun receiveDeliveries(remote: List<MobileDelivery>) {
         val settings = _ui.value.settings
-        if (settings.token.isBlank()) return
-        for (d in list) {
-            if (d.kind != "image" || d.url.isNullOrBlank()) continue
-            if (!d.localPath.isNullOrBlank() && File(d.localPath).isFile) continue
-            if (!deliveryPreviewJobs.add(d.id)) continue
-            viewModelScope.launch(Dispatchers.IO) {
-                val dest = DeliveryStore.cacheFile(getApplication(), d)
-                api.downloadDeliveryTo(settings, d.url, dest).onSuccess { file ->
-                    _ui.update { st ->
-                        val updated = st.deliveries.map { if (it.id == d.id) it.copy(localPath = file.absolutePath) else it }
-                        DeliveryStore.save(getApplication(), updated)
-                        st.copy(deliveries = updated)
+        viewModelScope.launch(Dispatchers.IO) {
+            val persisted = updateDeliveries { mergeDeliveryLists(it, remote) }
+            val incoming = remote.mapTo(hashSetOf()) { it.id }
+            for (d in _ui.value.deliveries) {
+                if (d.savedLocation != null) {
+                    // Retry an interrupted acknowledgement after reconnecting.
+                    if (persisted && d.id in incoming) launch { api.ackDelivery(settings, d.id) }
+                } else if (d.kind == "image" && d.id in incoming) {
+                    launch {
+                        deliveryLock(d.id).withLock {
+                            val current = currentDelivery(d)
+                            if (current.savedLocation == null) cachedFile(current, settings)
+                        }
                     }
                 }
-                deliveryPreviewJobs.remove(d.id)
             }
         }
+    }
+
+    private fun currentDelivery(d: MobileDelivery) =
+        _ui.value.deliveries.firstOrNull { it.id == d.id } ?: d
+
+    private suspend fun cachedFile(d: MobileDelivery, settings: AppSettings): File? {
+        d.localPath?.let(::File)?.takeIf { it.isFile }?.let { return it }
+        val url = d.url?.takeIf { it.isNotBlank() } ?: return null
+        val dest = DeliveryStore.cacheFile(getApplication(), d)
+        val file = api.downloadDeliveryTo(settings, url, dest).getOrNull() ?: return null
+        updateDeliveries { list ->
+            list.map { if (it.id == d.id) it.copy(localPath = file.absolutePath) else it }
+        }
+        return file
     }
 
     fun saveDelivery(delivery: MobileDelivery) {
-        val current = _ui.value.deliveries.firstOrNull { it.id == delivery.id } ?: delivery
-        if (current.saved) return
         viewModelScope.launch(Dispatchers.IO) {
-            val app = getApplication<Application>()
             val settings = _ui.value.settings
-            var source = current.localPath?.let(::File)?.takeIf { it.isFile }
-            if (source == null) {
-                val url = current.url
-                if (url.isNullOrBlank()) {
-                    _ui.update { it.copy(toast = "Missing download URL") }
-                    return@launch
-                }
-                val dest = DeliveryStore.cacheFile(app, current)
-                source = api.downloadDeliveryTo(settings, url, dest).getOrNull()
+            deliveryLock(delivery.id).withLock {
+                val current = currentDelivery(delivery)
+                if (current.saved) return@withLock
+                val source = cachedFile(current, settings)
                 if (source == null) {
                     _ui.update { it.copy(toast = "Download failed") }
-                    return@launch
+                    return@withLock
                 }
-            }
-            DeliveryStore.saveToDownloads(app, source, current).onSuccess {
-                val updated = _ui.value.deliveries.map {
-                    if (it.id == current.id) it.copy(saved = true, localPath = source.absolutePath) else it
+                DeliveryStore.saveToDownloads(getApplication(), source, current).onSuccess { location ->
+                    val persisted = updateDeliveries { list ->
+                        list.map {
+                            if (it.id == current.id) it.copy(saved = true, savedLocation = location) else it
+                        }
+                    }
+                    if (persisted) api.ackDelivery(settings, current.id)
+                }.onFailure { err ->
+                    _ui.update { it.copy(toast = err.message ?: "Save failed") }
                 }
-                DeliveryStore.save(app, updated)
-                _ui.update { it.copy(deliveries = updated) }
-                api.ackDelivery(settings, current.id)
-            }.onFailure { err ->
-                _ui.update { it.copy(toast = err.message ?: "Save failed") }
             }
         }
     }
 
-    private fun withDeliveryFile(delivery: MobileDelivery, onReady: (File) -> Unit) {
+    private fun withDeliveryUri(delivery: MobileDelivery, onReady: (Uri) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val settings = _ui.value.settings
-            val current = _ui.value.deliveries.firstOrNull { it.id == delivery.id } ?: delivery
-            var file = current.localPath?.let(::File)?.takeIf { it.isFile }
-            if (file == null) {
-                val url = current.url
-                if (url.isNullOrBlank()) {
-                    _ui.update { it.copy(toast = "Missing download URL") }
-                    return@launch
-                }
-                val dest = DeliveryStore.cacheFile(app, current)
-                file = api.downloadDeliveryTo(settings, url, dest).getOrNull()
-                if (file == null) {
-                    _ui.update { it.copy(toast = "Download failed") }
-                    return@launch
-                }
-                val localPath = file.absolutePath
-                _ui.update { st ->
-                    val updated = st.deliveries.map { if (it.id == current.id) it.copy(localPath = localPath) else it }
-                    DeliveryStore.save(app, updated)
-                    st.copy(deliveries = updated)
-                }
+            val uri = deliveryLock(delivery.id).withLock {
+                val current = currentDelivery(delivery)
+                DeliveryStore.readableUri(app, current)?.let { return@withLock it }
+                if (current.saved) return@withLock null
+                val file = cachedFile(current, _ui.value.settings) ?: return@withLock null
+                DeliveryStore.readableUri(app, current.copy(localPath = file.absolutePath))
             }
-            val ready = file ?: return@launch
-            withContext(Dispatchers.Main) { onReady(ready) }
+            if (uri == null) {
+                val message = if (delivery.saved) "无法访问已保存的文件，请在相册或下载目录中查找" else "Download failed"
+                _ui.update { it.copy(toast = message) }
+                return@launch
+            }
+            withContext(Dispatchers.Main) { onReady(uri) }
         }
     }
 
     fun openDelivery(delivery: MobileDelivery) {
-        withDeliveryFile(delivery) { file ->
+        withDeliveryUri(delivery) { uri ->
             val app = getApplication<Application>()
-            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, delivery.mime.ifBlank { "*/*" })
                 clipData = android.content.ClipData.newRawUri(delivery.name, uri)
@@ -1444,9 +1444,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shareDelivery(delivery: MobileDelivery) {
-        withDeliveryFile(delivery) { file ->
+        withDeliveryUri(delivery) { uri ->
             val app = getApplication<Application>()
-            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = delivery.mime.ifBlank { "*/*" }
                 putExtra(Intent.EXTRA_STREAM, uri)
