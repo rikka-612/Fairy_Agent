@@ -767,7 +767,7 @@ fn cross_day_match(journal: &[JournalEntry], terms: &[String], now: u64) -> bool
             e.app.to_lowercase(),
             e.summary.as_deref().unwrap_or_default().to_lowercase()
         );
-        if terms.iter().any(|t| hay.contains(t.as_str())) {
+        if terms.iter().any(|t| crate::interests::mentions(&hay, t)) {
             if let Some(start) = Local.timestamp_opt(e.start_secs as i64, 0).single() {
                 days.insert(start.date_naive());
                 if days.len() >= 2 {

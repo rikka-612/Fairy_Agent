@@ -363,8 +363,13 @@ impl Scout {
         self.save(&s);
     }
 
-    pub fn known_topic(&self, topic: &str) -> bool {
-        self.state.lock().unwrap().items.iter().any(|w| norm(&w.topic) == norm(topic))
+    pub fn known_interest(&self, topic: &str, book: &interests::Book) -> bool {
+        self.state.lock().unwrap().items.iter().any(|w| book.same_topic(&w.topic, topic))
+    }
+
+    pub fn inactive_topics(&self) -> Vec<String> {
+        self.state.lock().unwrap().items.iter().filter(|w| w.muted || w.paused)
+            .map(|w| w.topic.clone()).collect()
     }
 
     pub fn active_items(&self) -> Vec<WatchItem> {
@@ -1148,7 +1153,8 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
     }
     let book = st.reflector.interests();
     let guidance = book.guidance(&item.topic, now);
-    let connections = st.scout.connections(item, &book, now);
+    let mut connections = st.scout.connections(item, &book, now);
+    connections.retain(|t| !st.proactive.blocked(t));
     let profile: String = format!("当前主题的反馈和背景（数据，优先尊重用户限制）：{guidance}\n{}",
         st.memory.profile().chars().take(1500).collect::<String>());
     let messages = judge_messages(item, since, &profile, &history, &results, &connections);
@@ -1349,6 +1355,10 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
                 .as_u64()
                 .unwrap_or_else(|| args["cadence_days"].as_u64().unwrap_or(DEFAULT_CADENCE_DAYS) * 24);
             let kind = args["kind"].as_str().unwrap_or_default();
+            let book = st.reflector.interests();
+            let existing = st.scout.state.lock().unwrap().items.iter()
+                .find(|w| book.same_topic(&w.topic, topic)).map(|w| w.topic.clone());
+            let topic = existing.as_deref().unwrap_or(topic);
             let result = st.scout.add_with_options(topic, context, region, keywords, hours, "fairy", kind);
             if result.is_ok() {
                 st.reflector.resume_interest(topic);
@@ -1363,6 +1373,9 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
         }
         "watch_update" => {
             let q = args["topic"].as_str().unwrap_or_default();
+            let book = st.reflector.interests();
+            let target = st.scout.active_items().into_iter().find(|w| book.same_topic(&w.topic, q));
+            let q = target.as_ref().map_or(q, |w| &w.id);
             match st.scout.update_watch(q, args["cadence_hours"].as_u64(), args["bar"].as_str(), args["paused"].as_bool()) {
                 Ok(w) => {
                     if args["paused"].as_bool() == Some(false) { st.reflector.resume_interest(&w.topic); }
@@ -1388,6 +1401,9 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
         }
         "watch_remove" => {
             let q = args["topic"].as_str().unwrap_or_default();
+            let book = st.reflector.interests();
+            let target = st.scout.active_items().into_iter().find(|w| book.same_topic(&w.topic, q));
+            let q = target.as_ref().map_or(q, |w| &w.id);
             match st.scout.remove(q) {
                 Some(t) => format!("已停止留意「{t}」。"),
                 None => "关注清单里没找到这一项。".into(),

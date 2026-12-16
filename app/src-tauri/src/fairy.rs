@@ -2137,7 +2137,7 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
     let mut mcp_matches = Vec::new();
     let mut kit_loaded: Vec<String> = Vec::new();
     let interest_hint = input.user_text().filter(|_| taint.is_none() && approved.is_none())
-        .and_then(|q| st.reflector.interests().chat_hint(q, session::now_secs()));
+        .and_then(|q| chat_interests(&st, q));
     let answer = 'respond: loop {
         let sys = if from_mobile {
             format!("{}\n\n{}", system_prompt(&app), crate::mobile::MAIN_SOURCE_NOTE)

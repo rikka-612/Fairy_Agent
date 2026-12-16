@@ -2287,7 +2287,7 @@ pub(crate) async fn ask_short(
     let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
     let question = forced.clone().unwrap_or(question);
     let profile = state.memory.profile();
-    let interest_hint = state.reflector.interests().chat_hint(&question, session::now_secs());
+    let interest_hint = chat_interests(&state, &question);
     let (conv_id, messages, context, sticky, screen, workspace, needs_title) = {
         let mut g = state.inner.lock().unwrap();
         if g.quick_conv.is_some() {
@@ -2547,6 +2547,14 @@ pub(crate) async fn ask_short(
 
 /// Memory tool calls allowed per question before the model must answer.
 const MAX_MEMORY_ROUNDS: usize = 4;
+
+fn chat_interests(st: &App, question: &str) -> Option<Value> {
+    let mut view = st.reflector.interests();
+    let inactive = st.scout.inactive_topics();
+    view.hide(|topic| st.proactive.blocked(topic)
+        || inactive.iter().any(|name| name.trim().eq_ignore_ascii_case(topic.trim())));
+    view.chat_hint(question, session::now_secs())
+}
 
 fn memory_for_chat(st: &App, call: &llm::ToolCall, workspace: &str) -> (String, Option<MemoryOp>) {
     let result = run_memory_tool(&st.memory, call, workspace);

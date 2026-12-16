@@ -49,7 +49,7 @@ impl Evidence {
 
     pub fn addresses(&self, topic: &str, quote: &str) -> bool {
         self.origin == Origin::Said && self.contains(quote) && whole_clause(&self.text, quote)
-            && (name(quote).contains(&name(topic))
+            && (mentions(quote, topic)
                 || self.reply_topic.as_ref().is_some_and(|t| name(t) == name(topic)))
     }
 
@@ -151,8 +151,23 @@ fn name(s: &str) -> String {
     s.split_whitespace().collect::<String>().to_lowercase()
 }
 
+// Respect token boundaries in space-separated text without requiring spaces
+// around names embedded in e.g. Japanese or Chinese sentences.
+pub(crate) fn mentions(text: &str, subject: &str) -> bool {
+    let text = text.to_lowercase();
+    let needle = subject.trim().to_lowercase();
+    if needle.is_empty() { return false; }
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '#');
+    text.match_indices(needle.as_str()).any(|(i, _)| {
+        let left = text[..i].chars().next_back();
+        let right = text[i + needle.len()..].chars().next();
+        !(left.is_some_and(word) && needle.starts_with(word)
+            || right.is_some_and(word) && needle.ends_with(word))
+    })
+}
+
 pub fn grounded_topic(rows: &[Evidence], topic: &str, proof: &str) -> bool {
-    label(topic).is_some() && name(proof).contains(&name(topic)) && rows.iter().any(|e| e.contains(proof))
+    label(topic).is_some() && mentions(proof, topic) && rows.iter().any(|e| e.contains(proof))
 }
 
 fn label(s: &str) -> Option<&str> {
@@ -180,6 +195,7 @@ struct Event {
 #[serde(default)]
 pub struct Interest {
     topic: String,
+    aliases: Vec<String>,
     first: u64,
     last: u64,
     // An explicit preference survives inactivity. Activity alone never becomes a declaration.
@@ -195,6 +211,10 @@ pub struct Interest {
 pub struct Book(BTreeMap<String, Interest>);
 
 impl Interest {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.topic.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
+
     fn days(&self, now: u64) -> usize {
         self.recent.iter()
             .filter(|e| e.kind != Kind::Curious && now.saturating_sub(e.at) <= 30 * DAY)
@@ -220,7 +240,7 @@ impl Interest {
             else if self.declared { "本人表达喜好" }
             else if self.established { "多次投入" } else { "有接触，喜好未明" };
         format!("{} · {} · {relation} · 近30天投入{}天 · {}天前 · {}",
-            self.topic, self.stage(now), self.days(now), now.saturating_sub(self.last) / DAY, self.focus.join("、"))
+            self.names().collect::<Vec<_>>().join(" / "), self.stage(now), self.days(now), now.saturating_sub(self.last) / DAY, self.focus.join("、"))
     }
 
     fn record(&mut self, e: &Evidence, kind: Kind, focus: Option<&str>) -> bool {
@@ -243,8 +263,22 @@ impl Interest {
 }
 
 impl Book {
+    /// Filter a per-turn snapshot. A pause must not erase the user's history.
+    pub fn hide(&mut self, blocked: impl Fn(&str) -> bool) {
+        self.0.retain(|_, i| !i.names().any(&blocked));
+    }
+
     pub fn get(&self, topic: &str) -> Option<&Interest> {
-        self.0.get(&name(topic))
+        let key = name(topic);
+        self.0.get(&key).or_else(|| self.0.values().find(|i| i.aliases.iter().any(|a| name(a) == key)))
+    }
+
+    pub fn canonical<'a>(&'a self, topic: &'a str) -> &'a str {
+        self.get(topic).map_or(topic, |i| i.topic.as_str())
+    }
+
+    pub fn same_topic(&self, a: &str, b: &str) -> bool {
+        name(self.canonical(a)) == name(self.canonical(b))
     }
 
     pub fn ingest(&mut self, proposals: &Value, rows: &[Evidence], now: u64) -> usize {
@@ -253,7 +287,11 @@ impl Book {
             let Some(topic) = p["topic"].as_str().and_then(label) else { continue };
             let Some(quote) = p["quote"].as_str().map(str::trim) else { continue };
             let Some(e) = direct(rows, p, quote) else { continue };
-            if e.at == 0 || e.at > now || !name(quote).contains(&name(topic)) { continue; }
+            if e.at == 0 || e.at > now || !mentions(quote, topic) { continue; }
+            // Only link a new surface form to a known subject. Never merge two
+            // established records by guessing from shared words.
+            let previous = p["same_as"].as_str().and_then(|v| self.get(v));
+            let id = self.get(topic).or(previous).map_or_else(|| name(topic), |i| name(&i.topic));
             let kind = match p["kind"].as_str() {
                 Some("declared") if e.origin == Origin::Said => Kind::Declared,
                 Some("engaged") => Kind::Engaged,
@@ -262,9 +300,12 @@ impl Book {
             };
             let focus = p["focus"].as_str().and_then(label)
                 .filter(|f| quote.contains(f) && name(f) != name(topic));
-            let item = self.0.entry(name(topic)).or_insert_with(|| Interest {
+            let item = self.0.entry(id).or_insert_with(|| Interest {
                 topic: topic.into(), ..Default::default()
             });
+            if !item.names().any(|t| name(t) == name(topic)) && item.aliases.len() < 6 {
+                item.aliases.push(topic.into());
+            }
             count += usize::from(item.record(e, kind, focus));
         }
         self.prune(now);
@@ -303,7 +344,7 @@ impl Book {
 
 pub const RULES: &str = r#"同时输出 interests 数组，记录近期兴趣和持续参与。任何领域、语言都用同一判断方式，按参与意图和具体行为判断，不凭领域、软件类别或停留时长猜喜好。每项格式：
 {"topic":"证据中的主题原名","kind":"declared | engaged | curious","basis":"said | observed","evidence":["材料 id"],"quote":"本轮原文完整分句或活跃时的动作摘要","focus":"原文里具体在意的方面，可省略"}
-declared 仅限本人主动明确表达的喜好；engaged 是实际投入、创作、研究、学习、参与；curious 是本人主动了解但尚未投入。被动接触、转述、示例、代办、一次性工具、私人敏感信息、自动化产生的活动不要写入。按每个独立事件记录，topic 与 focus 沿用证据中的词，优先复用已有主题名。新的主动参与也要给已有兴趣写记录。仅对长期稳定的事实另写 ops，勿把短期活动写成长期偏好。兴趣记录本身不代表要求联网。watches 或 explorations 的主题尽量复用 topic，把具体角度放在 keywords 或 context。"#;
+declared 仅限本人主动明确表达的喜好；engaged 是实际投入、创作、研究、学习、参与；curious 是本人主动了解但尚未投入。被动接触、转述、示例、代办、一次性工具、私人敏感信息、自动化产生的活动不要写入。按每个独立事件记录，topic 与 focus 沿用证据中的词，同一主题换用简称、译名或同义表达时，topic 用原文的名称，另写 same_as 为已有主题名。仅限明确同一对象，不要合并只是相关的主题。新的主动参与也要给已有兴趣写记录。仅对长期稳定的事实另写 ops，勿把短期活动写成长期偏好。兴趣记录本身不代表要求联网。watches 或 explorations 的主题尽量复用 topic，把具体角度放在 keywords 或 context。"#;
 
 #[cfg(test)]
 mod lifecycle_tests {
@@ -357,6 +398,28 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn grounded_aliases_share_one_history_and_do_not_match_partial_words() {
+        assert!(!mentions("painting", "AI"));
+        assert!(!mentions("C++", "C"));
+        assert!(mentions("正在研究AI。", "ai"));
+        let mut book = Book::default();
+        note(&mut book, "装帧", "我正在学习装帧", "engaged", "a", T);
+        let quote = "I am practising bookbinding";
+        let row = Evidence::said("main", quote, T + DAY, "b".into());
+        let mut p = json!([{"topic":"bookbinding","same_as":"装帧","quote":quote,
+            "basis":"said","kind":"engaged","evidence":["main"]}]);
+        assert_eq!(book.ingest(&p, std::slice::from_ref(&row), T+DAY), 1);
+        assert_eq!(book.0.len(), 1);
+        assert!(book.repeated("bookbinding", T+DAY));
+        assert!(book.same_topic("装帧", "Bookbinding"));
+        p[0]["topic"] = json!("printmaking");
+        assert_eq!(book.ingest(&p, &[row], T+DAY), 0);
+        assert!(book.get("printmaking").is_none());
+        assert!(book.forget("bookbinding"));
+        assert!(book.get("装帧").is_none());
+    }
+
+    #[test]
     fn explicit_affinity_persists_but_one_off_curiosity_fades() {
         let mut book = Book::default();
         note(&mut book, "film", "I love film framing", "declared", "m", T);
@@ -390,7 +453,9 @@ impl Book {
         for u in updates.as_array().into_iter().flatten().take(12) {
             let Some(topic) = u["topic"].as_str().and_then(label) else { continue };
             let Some(quote) = u["quote"].as_str().map(str::trim) else { continue };
-            let Some(e) = rows.iter().filter(|e| e.addresses(topic, quote)).max_by_key(|e| e.at) else { continue };
+            let Some(e) = rows.iter().filter(|e| e.addresses(topic, quote)
+                || self.get(topic).is_some_and(|i| i.names().any(|alias| e.addresses(alias, quote))))
+                .max_by_key(|e| e.at) else { continue };
             if e.at == 0 || e.at > now { continue; }
             if self.get(topic).is_none() && !watches.iter().any(|w| name(w) == name(topic)) { continue; }
             let aspect = u["focus"].as_str().and_then(label).filter(|f| quote.contains(f));
@@ -408,7 +473,8 @@ impl Book {
                 _ => continue,
             }
             f.at = e.at;
-            let i = self.0.entry(name(topic)).or_insert_with(|| Interest {
+            let id = name(self.canonical(topic));
+            let i = self.0.entry(id).or_insert_with(|| Interest {
                 topic: topic.into(), first: e.at, last: e.at, ..Default::default()
             });
             i.feedback = f;
@@ -426,7 +492,8 @@ impl Book {
     }
 
     pub fn resume(&mut self, topic: &str, now: u64) {
-        if let Some(i) = self.0.get_mut(&name(topic)) {
+        let id = name(self.canonical(topic));
+        if let Some(i) = self.0.get_mut(&id) {
             i.feedback.muted = false;
             i.feedback.ended = false;
             i.feedback.quiet_until = 0;
@@ -436,9 +503,8 @@ impl Book {
 
     pub fn forget(&mut self, fact: &str) -> bool {
         let before = self.0.len();
-        let fact = name(fact);
-        self.0.retain(|id, i| id != &fact && !(id.chars().count() > 1 && fact.contains(id))
-            && !i.focus.iter().any(|f| name(f) == fact));
+        self.0.retain(|_, i| !i.names().any(|n| mentions(fact, n))
+            && !i.focus.iter().any(|f| name(f) == name(fact)));
         self.0.len() != before
     }
 
@@ -462,7 +528,7 @@ impl Book {
             || !i.feedback.avoid.is_empty() || i.dormant(now);
         if self.get(primary).is_some_and(restricted) { return Vec::new(); }
         let mut candidates: Vec<_> = self.0.values().filter(|i| {
-            name(&i.topic) != name(primary) && !restricted(i) && !blocked(&i.topic)
+            !self.same_topic(&i.topic, primary) && !restricted(i) && !i.names().any(&blocked)
                 && (i.declared || i.established || i.feedback.more_until > now)
         }).collect();
         candidates.sort_by_key(|i| std::cmp::Reverse((i.feedback.more_until > now, i.last)));
@@ -473,7 +539,7 @@ impl Book {
         let q = name(question);
         if q.is_empty() { return None; }
         let mut candidates = self.0.values().filter_map(|i| {
-            let related = q.contains(&name(&i.topic)) || i.focus.iter().any(|f| q.contains(&name(f)));
+            let related = i.names().chain(i.focus.iter().map(String::as_str)).any(|v| mentions(question, v));
             if self.quiet(&i.topic, now) || (!related && (i.dormant(now)
                 || (!i.declared && !i.established && i.feedback.more_until <= now))) {
                 return None;
@@ -551,6 +617,17 @@ mod feedback_tests {
         assert!(!b.quiet("印刷", T+101*DAY));
         assert!(b.forget("印刷"));
         assert!(b.get("印刷").is_none() && b.get("手工造纸").is_some());
+    }
+
+    #[test]
+    fn hiding_a_paused_alias_does_not_erase_memory() {
+        let mut b = book();
+        b.0.get_mut("印刷").unwrap().aliases.push("printmaking".into());
+        let mut view = b.clone();
+        view.hide(|topic| topic == "printmaking");
+        assert!(!view.chat_hint("印刷", T).unwrap().to_string().contains("印刷"));
+        assert!(!view.connections("手工造纸", T, |_| false).contains(&"印刷".into()));
+        assert!(b.chat_hint("印刷", T).unwrap().to_string().contains("印刷"));
     }
 
     #[test]

@@ -124,7 +124,7 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 档案只记关于用户这个人、几个月后大概率仍然成立的事，分五栏：\n\
 - 身份背景：职业、学校、专业或研究方向、所在地、使用的语言\n\
 - 在做的事：长期的项目、课题、在学的东西\n\
-- 兴趣与生活：喜欢的乐队/歌手/演出、游戏/电影/书、运动、常去城市、以及用户提到过的伴侣/家人/朋友的喜好等值得惦记的生活线索\n\
+- 兴趣与生活：任何领域的长期偏好、投入和生活线索，明确区分本人和其他人\n\
 - 偏好习惯：希望回答的方式、工作方式、作息\n\
 - 工具链：常用的编程语言、框架、软件、设备\n\
 不要记：电脑配置、系统信息、目录和命令输出；一次性的任务、测试和临时状态；助手自己做了什么；只从一次任务结果里猜出来的东西。\
@@ -138,7 +138,7 @@ const PROMPT: &str = "你在整理用户的长期档案。根据下面最近的�
 只是很久没提到不算冲突，不要因此删改。\n\
 标着 [用户写的] 的条目是用户亲口说的：只有材料里用户自己的话明确说它变了或结束了，才能 replace 或 remove，并且 evidence 必须是那段材料的 id；\
 不能凭你的推测动它。和它意思重复的也不要再加。宁缺毋滥：没有把握的就不写，没有值得改的就返回空数组。\n\
-fact 写成一句简短的话，无主语，例如“物理方向博士生，做 ARPES 实验”。\n\
+inferred 的 fact 写为简短陈述，直接事实保留原话。\n\
 另外，找出材料里用户提到的、将来某个时间要发生的事（会议、出行、截止日期、考试、要交的东西），\
 而现有日程里还没有的，为每件事安排一次跟进（followups）：选一个帮得上忙的时间（如会议当天早上、截止前几个小时），\
 about 写清用户说了什么、到时打算做什么；需要提前查资料的写 prepare_prompt。时间已过或不确定的不要安排，没有就返回空数组。\n\
@@ -147,12 +147,12 @@ about 写清用户说了什么、到时打算做什么；需要提前查资料�
 关注仅启动后台搜索，通知另行筛选。排除偶然浏览、系统工具、一次性任务和已有关注；具体日期的事项用 followups。仅使用公开主题，禁止把私人信息、窗口指令或原始标题作为检索请求。\n\
 watches 最多新增2项；watch_skipped 最多列3个考虑过但未加入的主题。reason 只写简短依据，不含私人信息。新增材料再次支持档案时用 confirm，fact 须逐字匹配档案正文，不含（推测）标记。\n\
 只输出 JSON：{\"ops\": [\
-{\"op\": \"add\", \"section\": \"五栏之一\", \"fact\": \"…\", \"tentative\": true, \"evidence\": [\"材料 id\"]}, \
-{\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"evidence\": [\"材料 id\"]}, \
-{\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"tentative\": false, \"evidence\": [\"材料 id\"]}, \
-{\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"evidence\": [\"材料 id\"]}], \
+{\"op\": \"add\", \"section\": \"五栏之一\", \"fact\": \"…\", \"basis\": \"said 或 observed 或 inferred\", \"quote\": \"直接事实的完整引文\", \"evidence\": [\"材料 id\"]}, \
+{\"op\": \"confirm\", \"fact\": \"已有条目原文（不含（推测））\", \"basis\": \"said 或 observed\", \"quote\": \"完整引文\", \"evidence\": [\"材料 id\"]}, \
+{\"op\": \"replace\", \"old\": \"已有条目原文\", \"fact\": \"…\", \"basis\": \"said 或 observed 或 inferred\", \"quote\": \"完整引文\", \"evidence\": [\"材料 id\"]}, \
+{\"op\": \"remove\", \"old\": \"已有条目原文\", \"why\": \"ended 或 wrong\", \"quote\": \"用户原话\", \"evidence\": [\"材料 id\"]}], \
 \"followups\": [{\"title\": \"…\", \"about\": \"…\", \"at\": \"YYYY-MM-DD HH:MM\", \"prepare_prompt\": \"可选\"}], \
-\"watch_skipped\": [{\"topic\": \"主题\", \"reason\": \"未选原因\"}], \"watches\": [{\"reason\": \"入选依据\", \"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"公开检索词(可选，不含私人信息，如国际服/兑换码/开票)\", \"cadence_hours\": 24, \"kind\": \"interest 或 research\"}]}";
+\"watch_skipped\": [{\"topic\": \"主题\", \"reason\": \"未选原因\"}], \"watches\": [{\"reason\": \"入选依据\", \"topic\": \"简短关注主题\", \"context\": \"为什么在意\", \"region\": \"地域偏好(可选)\", \"keywords\": \"可选的公开检索词，排除私人信息\", \"basis\": \"request 或 repeated\", \"evidence\": \"新增证据原文\", \"cadence_hours\": 24, \"kind\": \"interest 或 research\"}]}";
 
 fn reflection_prompt() -> String {
     format!("{PROMPT}\n{THREAD_RULES}\n{}\n{}", interests::RULES, interests::FEEDBACK_RULES)
@@ -388,8 +388,9 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
             Some("repeated") => interests::grounded_topic(&rows, topic, proof),
             _ => false,
         };
-        if st.scout.known_topic(topic) || st.proactive.blocked(topic) || interests.quiet(topic, now) { continue; }
-        let promoted = promotions.iter().any(|t| t == topic);
+        if st.scout.known_interest(topic, &interests) || st.proactive.blocked(topic)
+            || st.proactive.blocked(interests.canonical(topic)) || interests.quiet(topic, now) { continue; }
+        let promoted = promotions.iter().any(|t| interests.same_topic(t, topic));
         let cross_day = basis != Some("repeated") || interests.repeated(topic, now)
             || (st.cfg.companion && st.companion.cross_day_match(&[topic.to_string()], now));
         if !(promoted || (proof_ok && (basis == Some("request") || (temporary.is_none() && cross_day)))) {
@@ -419,7 +420,8 @@ async fn run(app: &AppHandle) -> Result<usize, String> {
         for e in v["explorations"].as_array().into_iter().flatten().take(2) {
             let title = brief(&e["title"]);
             let proof = e["evidence"].as_str().unwrap_or("").trim();
-            if proof.chars().count() < 2 || !rows.iter().any(|r| r.contains(proof)) || st.scout.known_topic(&title) || interests.quiet(&title, now) { continue; }
+            if proof.chars().count() < 2 || !rows.iter().any(|r| r.contains(proof)) || st.scout.known_interest(&title, &interests)
+                || st.proactive.blocked(interests.canonical(&title)) || interests.quiet(&title, now) { continue; }
             let about: String = e["about"].as_str().unwrap_or_default().trim().chars().take(300).collect();
             if st.proactive.explore(title, about, now as i64).is_ok() {
                 log!("reflect: temporary interest added");
@@ -486,6 +488,10 @@ fn apply(st: &App, ops: &[Value], sources: &[String], rows: &[Evidence], desktop
         let direct = get("fact").is_some_and(|fact| interests::direct(rows, op, &fact).is_some());
         let tentative = !direct;
         let action = op["op"].as_str().unwrap_or_default();
+        // A fabricated or passive observation is not even a tentative fact.
+        if action != "remove" && !direct && matches!(op["basis"].as_str(), Some("observed" | "said")) {
+            continue;
+        }
         // Models sometimes repeat an add instead of returning confirm.
         let action = if action == "add" && direct && get("fact").is_some_and(|f| s.facts.contains_key(&f)) {
             "confirm"
