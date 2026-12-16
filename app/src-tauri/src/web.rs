@@ -34,6 +34,13 @@ pub async fn run(st: &App, name: &str, args: &Value) -> String {
     }
 }
 
+/// Mihomo/Clash TUN fake-ip range: DNS answers are synthetic public-looking
+/// addresses mapped back to the real domain by the local tunnel. URL hosts are
+/// already restricted to domain names (never IP literals) by `page_url`.
+fn fake_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [198, 18 | 19, ..]))
+}
+
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => !matches!(v.octets(),
@@ -59,7 +66,7 @@ async fn fetch(args: &Value) -> Result<Value, String> {
         let port = url.port_or_known_default().ok_or("网页端口无效。")?;
         let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await
             .map_err(|_| "域名解析失败。")?.collect();
-        if addrs.is_empty() || !addrs.iter().all(|a| public_ip(a.ip())) {
+        if addrs.is_empty() || !addrs.iter().all(|a| public_ip(a.ip()) || fake_ip(a.ip())) {
             return Err("仅允许读取公网地址。".into());
         }
         let client = reqwest::Client::builder().no_proxy()
@@ -101,6 +108,9 @@ mod tests {
             assert!(!public_ip(ip.parse().unwrap()));
         }
         assert!(public_ip("1.1.1.1".parse().unwrap()));
+        assert!(fake_ip("198.18.0.55".parse().unwrap()));
+        assert!(fake_ip("198.19.1.2".parse().unwrap()));
+        assert!(!fake_ip("198.20.1.2".parse().unwrap()));
     }
 
     #[test]
