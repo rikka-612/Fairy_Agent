@@ -372,6 +372,10 @@ impl Dsh {
                 let _ = std::fs::remove_file(p);
             }
         };
+        if temp_images.len() != images.len() {
+            remove_temp_images();
+            return Err("图片写入临时目录失败，已取消本轮发送，请检查磁盘空间后重试".into());
+        }
 
         // The proxy: always for OpenAI (ChatGPT plan); for an API provider only when its
         // account says so (domestic providers fail through many proxies).

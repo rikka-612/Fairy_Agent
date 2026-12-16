@@ -9,6 +9,8 @@ use macos as platform;
 
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod win_capture;
 
 pub mod screen;
 #[cfg(windows)]

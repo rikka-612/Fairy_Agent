@@ -572,6 +572,12 @@ mod platform {
         out
     }
 
+    pub fn has_image() -> bool {
+        // Check formats without fetching the user's pixels.
+        [CF_DIB, 17 /* CF_DIBV5 */, 2 /* CF_BITMAP */, register("PNG")]
+            .into_iter().any(|f| f != 0 && unsafe { IsClipboardFormatAvailable(f) } != 0)
+    }
+
     pub fn read_image() -> Option<image::DynamicImage> {
         let png = register("PNG");
         let has_png = unsafe { IsClipboardFormatAvailable(png) } != 0;
@@ -725,6 +731,9 @@ mod platform {
     pub fn restore(_: &Saved) {}
     pub fn paste() -> Result<(), String> { Err("当前平台不支持".into()) }
 }
+
+#[cfg(windows)]
+pub(crate) use platform::has_image;
 
 /// The image on the clipboard right now, for tools that work on "the picture I copied".
 pub fn current_image() -> Option<image::DynamicImage> {

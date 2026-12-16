@@ -162,6 +162,7 @@ struct Inner {
     /// Screenshot of the window that was in front when the panel was summoned
     /// (captured in the background; sent only when asked for).
     screen: Option<context::screen::Screenshot>,
+    screen_unavailable: bool,
 }
 
 #[derive(Serialize)]
@@ -187,6 +188,7 @@ struct PanelState {
     has_api_key: bool,
     /// Thumbnail (data URL) of the screenshot taken at summon, once it is ready.
     screen_thumb: Option<String>,
+    screen_unavailable: bool,
     /// The conversation on screen (None: a fresh one, nothing asked yet).
     conv_id: Option<String>,
     /// Its agent task that is running, or ended without becoming a turn.
@@ -205,7 +207,8 @@ impl App {
         let g = self.inner.lock().unwrap();
         let conv_id = g.current.as_ref().filter(|c| !c.turns.is_empty() || g.quick_conv.as_deref() == Some(&c.id) || self.tasks.open_for_conv(&c.id).is_some()).map(|c| c.id.clone());
         let task = conv_id.as_deref().and_then(|id| self.tasks.open_for_conv(id));
-        let mut notices = self.tasks.notices(conv_id.as_deref());
+        let visible = g.short_on_screen();
+        let mut notices = self.tasks.notices(visible);
         if g.view != View::Main {
             notices.splice(0..0, presence::fairy_notice(self));
         }
@@ -222,6 +225,7 @@ impl App {
             deep_model: if self.chatgpt.ready() { self.chatgpt.active_deep_model(&cfg) } else { cfg.deep_model.clone() },
             has_api_key: self.is_configured(),
             screen_thumb: g.screen.as_ref().map(|s| s.thumb_url.clone()),
+            screen_unavailable: g.screen_unavailable,
             history: g.history.iter().map(Conversation::summary).collect(),
             view: if g.view == View::Main { "main" } else { "short" },
             conv_id,
@@ -662,10 +666,10 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     let cfg = state.turn_cfg.lock().unwrap().clone();
     let model = if main { cfg.deep_model() } else { &cfg.agent_model };
     state.llm.prewarm(&cfg, model);
+    // Start on the original window before focus changes can minimize it.
+    capture_screen(app, prev);
     show_fresh(app, &win, generation);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
-    let front = app.state::<App>().inner.lock().unwrap().prev_focus;
-    capture_screen(app, front);
 }
 
 /// Screenshot the window that was in front, off the UI path; the panel shows its
@@ -680,18 +684,20 @@ fn capture_screen(app: &AppHandle, front: context::PrevFocus) {
         let st = app.state::<App>();
         let mut g = st.inner.lock().unwrap();
         g.screen = None;
+        g.screen_unavailable = false;
         g.show_gen
     };
     let app = app.clone();
     std::thread::spawn(move || {
-        let Some(shot) = context::screen::capture(front) else { return };
+        let shot = context::screen::capture(front);
         let st = app.state::<App>();
         {
             let mut g = st.inner.lock().unwrap();
             if g.show_gen != generation {
                 return; // summoned again meanwhile
             }
-            g.screen = Some(shot);
+            g.screen_unavailable = cfg!(windows) && front.0 != 0 && shot.is_none();
+            g.screen = shot;
         }
         let _ = app.emit("panel:screen", ());
     });
@@ -830,8 +836,7 @@ fn hide(app: &AppHandle, restore: bool) {
             return; // already on its way to (or parked at) the screen edge
         }
     }
-    // A streaming quick answer stops; agent tasks run on in the background.
-    state.llm.cancel();
+    // Hiding changes visibility only. Cancellation belongs to the Stop action.
     if dock::try_dock(app, restore) {
         return;
     }
@@ -921,18 +926,19 @@ fn panel_state(app: AppHandle, state: State<App>) -> PanelState {
 
 /// The panel is on screen with a conversation: its finished tasks count as seen.
 fn mark_seen_if_shown(app: &AppHandle, state: &App) {
-    let (docked, card) = {
-        let g = state.inner.lock().unwrap();
-        (g.docked, g.mode == PanelMode::Card)
-    };
-    if !panel(app).is_visible().unwrap_or(false) || docked {
+    let win = panel(app);
+    if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
         return;
     }
-    let main = state.inner.lock().unwrap().view == View::Main;
-    let changed = if card && main {
+    let (main, short) = {
+        let g = state.inner.lock().unwrap();
+        if !g.card_on_screen() { return; }
+        (g.view == View::Main, g.short_on_screen().map(str::to_owned))
+    };
+    let changed = if main {
         state.fairy.mark_read()
     } else {
-        state.current_conv_id().is_some_and(|id| state.tasks.mark_seen_conv(&id))
+        short.is_some_and(|id| state.tasks.mark_seen_conv(&id))
     };
     if changed {
         presence::refresh(app);
@@ -942,8 +948,9 @@ fn mark_seen_if_shown(app: &AppHandle, state: &App) {
 /// Is the user looking at this conversation right now?
 fn viewing(app: &AppHandle, conv_id: &str) -> bool {
     let st = app.state::<App>();
-    let docked = st.inner.lock().unwrap().docked;
-    panel(app).is_visible().unwrap_or(false) && !docked && st.current_conv_id().as_deref() == Some(conv_id)
+    let win = panel(app);
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
+        && st.inner.lock().unwrap().short_on_screen() == Some(conv_id)
 }
 
 /// Switch the card to the main conversation with Fairy (↓ in the launcher).
@@ -1100,6 +1107,19 @@ pub(crate) fn format_chat_files(files: &[ChatFileAttachment]) -> String {
         parts.push(block);
     }
     parts.join("\n\n")
+}
+
+#[tauri::command]
+async fn prepare_chat_image(data_base64: String) -> Result<String, String> {
+    use base64::Engine as _;
+    if data_base64.len() > (25usize * 1024 * 1024).div_ceil(3) * 4 {
+        return Err("图片超过 25 MB".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let raw = base64::engine::general_purpose::STANDARD.decode(data_base64)
+            .map_err(|_| "图片数据损坏")?;
+        context::screen::prepare_image(&raw)
+    }).await.map_err(|_| "图片处理失败")?
 }
 
 #[tauri::command]
@@ -1379,6 +1399,7 @@ fn activate_history_at(app: &AppHandle, state: &App, idx: usize) {
         let is_agent = chosen.agent.is_some();
         g.current = Some(chosen);
         g.continued = true;
+        g.mode = PanelMode::Card;
         session::save_history(&state.db, g.current.as_ref(), &g.history);
         is_agent
     };
@@ -1397,6 +1418,12 @@ fn open_conversation(app: AppHandle, state: State<App>, id: String) -> PanelStat
     let idx = state.inner.lock().unwrap().history.iter().position(|c| c.id == id);
     if let Some(i) = idx {
         activate_history_at(&app, &state, i);
+    } else {
+        let mut g = state.inner.lock().unwrap();
+        if g.current.as_ref().is_some_and(|c| c.id == id) {
+            g.view = View::Short;
+            g.mode = PanelMode::Card;
+        }
     }
     mark_seen_if_shown(&app, &state);
     state.panel_state()
@@ -1406,7 +1433,11 @@ fn open_conversation(app: AppHandle, state: State<App>, id: String) -> PanelStat
 #[tauri::command]
 fn open_task(app: AppHandle, state: State<App>, task_id: String) -> PanelState {
     if let Some(t) = state.tasks.get(&task_id) {
-        if state.current_conv_id().as_deref() != Some(t.conv_id.as_str()) {
+        if state.current_conv_id().as_deref() == Some(t.conv_id.as_str()) {
+            let mut g = state.inner.lock().unwrap();
+            g.view = View::Short;
+            g.mode = PanelMode::Card;
+        } else {
             let idx = state.inner.lock().unwrap().history.iter().position(|c| c.id == t.conv_id);
             match idx {
                 Some(i) => activate_history_at(&app, &state, i),
@@ -1469,7 +1500,7 @@ pub(crate) fn mobile_new_short(app: &AppHandle) -> String {
     let state = app.state::<App>();
     let mut g = state.inner.lock().unwrap();
     if let Some(cur) = g.current.take() {
-        if !cur.turns.is_empty() || cur.agent.is_some() {
+        if cur.worth_keeping() {
             card_later(app, &state, &cur);
             g.archive_short(cur);
         }
@@ -1514,8 +1545,13 @@ pub(crate) fn mobile_delete_short(app: &AppHandle, id: &str) {
 
 /// Stop a streaming quick answer (agent tasks are stopped with `stop_task`).
 #[tauri::command]
-fn stop(state: State<App>) {
-    state.llm.cancel();
+fn stop(app: AppHandle, state: State<App>) {
+    let pending = state.inner.lock().unwrap().quick_conv.clone();
+    if let Some(t) = pending.and_then(|id| state.tasks.open_for_conv(&id)).filter(Task::is_quick) {
+        stop_task_now(&app, &t.id);
+    } else {
+        state.llm.cancel();
+    }
 }
 
 pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
@@ -1531,7 +1567,11 @@ pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
         t.ended_ms = Some(tasks::now_ms());
         t.seen = true;
     }) else { return false };
-    st.dsh.stop(&updated.session);
+    if updated.is_quick() {
+        st.llm.cancel();
+    } else {
+        st.dsh.stop(&updated.session);
+    }
     st.tasks.drop_approval(task_id);
     task_changed(app, &updated);
     true
@@ -1548,6 +1588,9 @@ pub(crate) fn steer_task_now(app: &AppHandle, task_id: &str, message: &str) -> R
         return Err("请输入追加指令".into());
     }
     let state = app.state::<App>();
+    if state.tasks.get(task_id).is_some_and(|t| t.is_quick()) {
+        return Err("短对话仍在回复，请等回复完成后再发送".into());
+    }
     let mut delivered = false;
     let task = state.tasks.update_active(task_id, |task| {
         delivered = if task.session.is_empty() {
@@ -2155,6 +2198,15 @@ async fn compact_conversation_later(app: AppHandle, conv_id: String, force: bool
 }
 
 impl Inner {
+    fn card_on_screen(&self) -> bool {
+        self.mode == PanelMode::Card && !self.docked && self.dock_pending.is_none() && self.hide_pending.is_none()
+    }
+
+    fn short_on_screen(&self) -> Option<&str> {
+        if !self.card_on_screen() || self.view != View::Short { return None; }
+        self.current.as_ref().map(|c| c.id.as_str())
+    }
+
     fn short_mut(&mut self, id: &str) -> Option<&mut Conversation> {
         self.current.iter_mut().chain(&mut self.history).find(|c| c.id == id)
     }
@@ -2301,13 +2353,13 @@ pub(crate) async fn ask_short(
                 if let Some(pos) = g.history.iter().position(|c| c.id == target_id) {
                     let chosen = g.history.remove(pos);
                     if let Some(prev) = g.current.replace(chosen) {
-                        if !prev.turns.is_empty() || prev.agent.is_some() {
+                        if prev.worth_keeping() {
                             g.archive_short(prev);
                         }
                     }
                 } else {
                     if let Some(prev) = g.current.take() {
-                        if !prev.turns.is_empty() || prev.agent.is_some() {
+                        if prev.worth_keeping() {
                             g.archive_short(prev);
                         }
                     }
@@ -2359,6 +2411,42 @@ pub(crate) async fn ask_short(
         }
     }
     let _turn = QuickTurn(&state);
+    // Register before the first network await. The dock, history and the panel
+    // must be able to find this turn even before routing decides to delegate.
+    struct PendingReply<'a> {
+        app: &'a AppHandle,
+        state: &'a App,
+        id: Option<String>,
+    }
+    impl Drop for PendingReply<'_> {
+        fn drop(&mut self) {
+            // Early return (empty response, stream failure, decoding error).
+            // A deliberate Stop has already marked the row inactive.
+            let Some(id) = &self.id else { return };
+            let shown = self.state.tasks.get(id).is_some_and(|t| viewing(self.app, &t.conv_id));
+            if let Some(t) = self.state.tasks.update_active(id, |t| {
+                t.state = TaskState::Failed;
+                t.error = Some("本次回复未完成，请重新发送".into());
+                t.ended_ms = Some(tasks::now_ms());
+                t.seen = shown;
+            }) {
+                task_changed(self.app, &t);
+            }
+        }
+    }
+    let mut pending = PendingReply { app: &app, state: &state, id: None };
+    if !sticky && forced.is_none() {
+        if state.tasks.running_in_conv(&conv_id) {
+            return Err("上一条消息仍在回复中".into());
+        }
+        let t = state.tasks.start_quick(&conv_id, &question, &workspace, &model, started_ms);
+        pending.id = Some(t.id.clone());
+        {
+            let g = state.inner.lock().unwrap();
+            session::save_history(&state.db, g.current.as_ref(), &g.history);
+        }
+        task_changed(&app, &t);
+    }
     if needs_title {
         tauri::async_runtime::spawn(name_short_conversation(app.clone(), cfg.clone(), conv_id.clone(), question.clone()));
     }
@@ -2407,7 +2495,7 @@ pub(crate) async fn ask_short(
                 session::attach_image(&mut msgs, &s.data_url());
             }
             msgs.extend(extra.iter().cloned());
-            let tools = llm::quick_tools(can_delegate, !attach && screen.is_some(), rounds < MAX_MEMORY_ROUNDS);
+            let tools = llm::quick_tools(can_delegate, !attach && screen.is_some() && pasted_images.is_empty(), rounds < MAX_MEMORY_ROUNDS);
             match state.llm.stream_slot(&cfg, slot, &effort, msgs, tools, &on_event).await {
                 Outcome::Answer(a) => break Quick::Answer(a),
                 Outcome::Failed => break Quick::Failed,
@@ -2415,7 +2503,7 @@ pub(crate) async fn ask_short(
                     if let Some(d) = calls.iter().find(|c| c.name == "delegate_to_agent") {
                         break Quick::Delegate(d.json()["task"].as_str().unwrap_or_default().trim().to_string());
                     }
-                    if calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach {
+                    if calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach && pasted_images.is_empty() {
                         log!("ask: model asked to look at the screen after {:?}", started.elapsed());
                         let _ = on_event.send(StreamEvent::Look);
                         attach = true;
@@ -2463,8 +2551,18 @@ pub(crate) async fn ask_short(
                 let answer = format!("{said}{answer}");
                 log!("ask done in {:?}: answer_chars={} memory_ops={}", started.elapsed(), answer.chars().count(), ops.len());
                 if !answer.trim().is_empty() {
+                    let shown = viewing(&app, &conv_id);
                     let mut g = state.inner.lock().unwrap();
                     let in_history = g.current.as_ref().is_none_or(|c| c.id != conv_id);
+                    let Some(id) = pending.id.take() else { return Ok(()) };
+                    let Some(finished) = state.tasks.update_active(&id, |t| {
+                        t.state = TaskState::Done;
+                        t.answer = answer.clone();
+                        t.memory = ops.clone();
+                        t.settled = true;
+                        t.ended_ms = Some(tasks::now_ms());
+                        t.seen = shown;
+                    }) else { return Ok(()) };
                     if let Some(conv) = g.short_mut(&conv_id) {
                         conv.push(Turn { question, answer, model, context, steps: Vec::new(), messages: Vec::new(), started_ms: Some(started_ms), dur_ms: None, screen: attach || !pasted_images.is_empty(), memory: ops });
                         state.timeline.touch_topic(conv);
@@ -2474,6 +2572,7 @@ pub(crate) async fn ask_short(
                     }
                     session::save_history(&state.db, g.current.as_ref(), &g.history);
                     drop(g);
+                    task_changed(&app, &finished);
                     tauri::async_runtime::spawn(compact_conversation_later(app.clone(), conv_id.clone(), false));
                     let _ = app.emit("conv:changed", &conv_id);
                     mobile::notify_short_changed(&app, &conv_id);
@@ -2496,8 +2595,11 @@ pub(crate) async fn ask_short(
     // the first hand-off). The panel follows it through `task:update`.
     let (session, mut text, t) = {
         let mut g = state.inner.lock().unwrap();
-        if state.tasks.running_in_conv(&conv_id) {
+        if pending.id.is_none() && state.tasks.running_in_conv(&conv_id) {
             let _ = on_event.send(StreamEvent::Error { message: "agent 还在做上一件事：等它做完，或者先停止".into() });
+            return Ok(());
+        }
+        if pending.id.as_deref().is_some_and(|id| !state.tasks.get(id).is_some_and(|t| t.state.active())) {
             return Ok(());
         }
         let conv = g.short_mut(&conv_id).ok_or("This conversation is no longer available")?;
@@ -2525,7 +2627,22 @@ pub(crate) async fn ask_short(
                 (a, conv.agent_handoff(&task, &question, context.as_ref(), &profile, recalled.trim()))
             }
         };
-        let t = create_short_task(&state, &conv_id, &session, &question, &cfg.agent_model, conv.title.as_deref().unwrap_or_default(), &ops, started_ms);
+        let title = conv.title.as_deref().unwrap_or_default();
+        let t = if let Some(id) = pending.id.take() {
+            // Hand off the same id so a docked follow-up never disappears or
+            // becomes two separate running tasks.
+            let Some(t) = state.tasks.update_active(&id, |t| {
+                t.backend.clear();
+                t.session = session.id.clone();
+                t.workspace = session.workspace.to_string_lossy().into_owned();
+                t.model = cfg.agent_model.clone();
+                t.title = title.to_string();
+                t.memory = ops.clone();
+            }) else { return Ok(()) };
+            t
+        } else {
+            create_short_task(&state, &conv_id, &session, &question, &cfg.agent_model, title, &ops, started_ms)
+        };
         session::save_history(&state.db, g.current.as_ref(), &g.history);
         (session, text, t)
     };
@@ -3092,6 +3209,7 @@ pub fn run() {
             compact_context,
             checklists::checklist_toggle,
             checklists::checklists_state,
+            prepare_chat_image,
             save_chat_attachment,
             save_figure_png,
             open_local_file,
@@ -3117,6 +3235,44 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn old_chat_followup_survives_docking_and_switching_conversations() {
+        let db = db::temp("old-chat-followup");
+        let mut g = Inner::default();
+        let mut old = Conversation::new("editor");
+        let id = old.id.clone();
+        let turn = |q: &str, a: &str, ms: u64| Turn {
+            question: q.into(), answer: a.into(), started_ms: Some(ms), model: "model".into(),
+            context: None, steps: vec![], messages: vec![], dur_ms: None, screen: false, memory: vec![],
+        };
+        old.push(turn("first", "one", 1));
+        g.archive_short(old);
+        g.current = g.history.pop();
+        g.mode = PanelMode::Card;
+        assert_eq!(g.short_on_screen(), Some(id.as_str()));
+        g.quick_conv = Some(id.clone());
+        g.docked = true;
+        assert!(g.short_on_screen().is_none());
+        g.docked = false;
+        g.view = View::Main;
+        assert!(g.short_on_screen().is_none());
+        g.view = View::Short;
+        g.hide_pending = Some(true);
+        assert!(g.short_on_screen().is_none());
+        let previous = g.current.replace(Conversation::new("other")).unwrap();
+        g.archive_short(previous);
+        g.short_mut(&id).unwrap().push(turn("follow-up", "two", 2));
+        session::save_history(&db, g.current.as_ref(), &g.history);
+        let saved = session::load_history(&db, std::path::Path::new("unused"));
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, id);
+        assert_eq!(saved[0].turns.len(), 2);
+        assert_eq!(saved[0].turns[1].answer, "two");
+        assert!(g.current.unwrap().turns.is_empty());
+    }
+
     #[test]
     fn only_plain_web_and_mail_links_open() {
         assert!(super::link_ok("https://github.com/foo?q=1#x"));

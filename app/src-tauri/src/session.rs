@@ -365,7 +365,9 @@ impl Conversation {
     /// Worth keeping in the history: it has turns, or an agent task working on its
     /// first one (the answer comes back to it).
     pub fn worth_keeping(&self) -> bool {
-        !self.turns.is_empty() || self.agent.is_some() || self.by_fairy
+        // A submitted first question already has a title while the answer is
+        // still streaming. An empty, untouched launcher has none.
+        !self.turns.is_empty() || self.agent.is_some() || self.by_fairy || self.title.is_some()
     }
 
     pub fn push(&mut self, turn: Turn) {
@@ -487,6 +489,23 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn pasted_images_stay_on_the_followup_when_resuming_history() {
+        let mut conv = Conversation::new("viewer");
+        conv.push(turn("old", "answered"));
+        let mut messages = conv.messages_with("this one", None, "");
+        let previous = messages.clone();
+        let images = ["data:image/jpeg;base64,AQ==", "data:image/jpeg;base64,Ag=="];
+        for url in images { attach_image(&mut messages, url); }
+        let last = messages.len() - 1;
+        assert_eq!(messages[..last], previous[..last]);
+        assert_eq!(messages[last]["role"], "user");
+        assert_eq!(messages[last]["content"][0]["text"], "this one");
+        assert_eq!(messages[last]["content"][1]["image_url"]["url"], images[0]);
+        assert_eq!(messages[last]["content"][2]["image_url"]["url"], images[1]);
+        assert!(!serde_json::to_string(&conv).unwrap().contains("data:image"));
+    }
 
     #[test]
     fn legacy_conversation_keeps_all_turns_in_prompt() {

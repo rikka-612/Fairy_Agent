@@ -568,6 +568,15 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   gap: 8px;
   width: 100%;
 }
+.attachment-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  font-size: 12px;
+}
+.attachment-status span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.attachment-status button { flex: none; cursor: pointer; color: inherit; border: none; background: none; }
 .paste-strip {
   display: flex;
   align-items: center;
@@ -589,7 +598,7 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
 .paste-thumb img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 .paste-del {
@@ -2080,6 +2089,14 @@ button.thinking-line { cursor: pointer; }
 
 
 /* ---------- screenshot of the front window ---------- */
+.screen-unavailable {
+  flex: none;
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--fill-2);
+}
 .screen-thumb {
   position: relative;
   height: 26px;

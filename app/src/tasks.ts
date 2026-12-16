@@ -32,6 +32,7 @@ export type MemoryOp = { kind: "remember" | "recall"; text: string };
 export type TaskState = "running" | "needsApproval" | "done" | "failed" | "stopped";
 export type Task = {
   id: string;
+  backend?: string;
   convId: string;
   question: string;
   workspace: string;

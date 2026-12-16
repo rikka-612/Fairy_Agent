@@ -950,15 +950,24 @@ function ShortTurn({ saved, task, stream, msgId, wechatConnected, screen }: {
   const [stepsOpen, setStepsOpen] = useState(false);
   const summary = task?.summary?.trim() ?? "";
   const hasSummary = summary.length > 0;
-  const timelineMessages = task?.messages ?? [];
+  // Resumed legacy tasks stored follow-up messages among tool steps. Keep
+  // them visible even when the progress disclosure is closed.
+  const timelineMessages = [...(task?.messages ?? [])];
+  turn.steps.forEach((step, stepCount) => {
+    const text = interjection(step);
+    if (text !== null && !timelineMessages.some((m) => m.id === step.id)) {
+      timelineMessages.push({ id: step.id, role: "user", text, stepCount });
+    }
+  });
+  timelineMessages.sort((a, b) => a.stepCount - b.stepCount);
   const segments: { message: TimelineMessage; priorSteps: Step[] }[] = [];
   let cursor = 0;
   for (const message of timelineMessages) {
     const end = Math.max(cursor, Math.min(message.stepCount ?? 0, turn.steps.length));
-    segments.push({ message, priorSteps: turn.steps.slice(cursor, end) });
+    segments.push({ message, priorSteps: turn.steps.slice(cursor, end).filter((step) => interjection(step) === null) });
     cursor = end;
   }
-  const currentSteps = turn.steps.slice(cursor);
+  const currentSteps = turn.steps.slice(cursor).filter((step) => interjection(step) === null);
   const hasSteps = currentSteps.some((step) => step.stepType !== "think");
   const showSteps = task ? hasSummary && stepsOpen : hasSteps;
 

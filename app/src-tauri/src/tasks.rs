@@ -119,7 +119,7 @@ pub struct Task {
     #[serde(default)]
     pub memory: Vec<MemoryOp>,
     pub model: String,
-    /// Agent execution backend ("dsh" or "codex"); empty falls back to config.agent_backend.
+    /// "quick" while a short reply is streaming, otherwise the agent backend.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub backend: String,
     /// "user" (started from a short conversation) or "fairy" (dispatched by Fairy,
@@ -190,6 +190,10 @@ fn one_line(s: &str, max: usize) -> String {
 }
 
 impl Task {
+    pub fn is_quick(&self) -> bool {
+        self.backend == "quick"
+    }
+
     pub fn notice(&self) -> Notice {
         let (kind, text) = match self.state {
             TaskState::NeedsApproval => (
@@ -245,7 +249,8 @@ impl Tasks {
             t.error = Some(INTERRUPTED.into());
             t.approval = None;
             t.ended_ms.get_or_insert_with(now_ms);
-            interrupted.push(t.id.clone());
+            // A quick question has no agent thread to resume.
+            if !t.is_quick() { interrupted.push(t.id.clone()); }
         }
         let me = Self { doc, list: Mutex::new(list), approvals: Mutex::default(), interrupted: Mutex::new(interrupted) };
         me.save(&me.list.lock().unwrap());
@@ -280,6 +285,14 @@ impl Tasks {
 
 
     pub fn create(&self, conv_id: &str, question: &str, workspace: &str, model: &str) -> Task {
+        self.start(conv_id, question, workspace, model, None)
+    }
+
+    pub fn start_quick(&self, conv_id: &str, question: &str, workspace: &str, model: &str, started_ms: u64) -> Task {
+        self.start(conv_id, question, workspace, model, Some(started_ms))
+    }
+
+    fn start(&self, conv_id: &str, question: &str, workspace: &str, model: &str, quick_start: Option<u64>) -> Task {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let task = Task {
@@ -289,7 +302,7 @@ impl Tasks {
             question: question.to_string(),
             workspace: workspace.to_string(),
             state: TaskState::Running,
-            started_ms: now_ms(),
+            started_ms: quick_start.unwrap_or_else(now_ms),
             ended_ms: None,
             steps: Vec::new(),
             messages: Vec::new(),
@@ -299,7 +312,7 @@ impl Tasks {
             approval: None,
             memory: Vec::new(),
             model: model.to_string(),
-            backend: String::new(),
+            backend: if quick_start.is_some() { "quick".into() } else { String::new() },
             origin: user_origin(),
             title: String::new(),
             queued: Vec::new(),
@@ -317,7 +330,15 @@ impl Tasks {
             t.settled = true;
         }
         list.insert(0, task.clone());
-        list.truncate(MAX_TASKS);
+        // Many quick replies must not evict a still-running task. The
+        // permanent copy of a finished reply lives in its conversation.
+        let mut retained = 0;
+        list.retain(|t| {
+            if t.state.active() { return true; }
+            if t.is_quick() && t.seen && t.settled { return false; }
+            retained += 1;
+            retained <= MAX_TASKS
+        });
         self.save(&list);
         task
     }
@@ -495,6 +516,42 @@ mod tests {
 
     fn store(db: &std::sync::Arc<crate::db::Db>) -> crate::db::DocStore {
         crate::db::DocStore::new(db.clone(), "tasks")
+    }
+
+    #[test]
+    fn reopened_conversation_keeps_its_new_reply_until_read() {
+        let db = crate::db::temp("quick-reopen");
+        let tasks = Tasks::load(store(&db), None);
+        let first = tasks.start_quick("previous", "first", "", "m", 10);
+        tasks.update(&first.id, |t| {
+            t.state = TaskState::Done;
+            t.settled = true;
+            t.seen = true;
+        });
+        let next = tasks.start_quick("previous", "follow-up", "", "m", 20);
+        assert_eq!(tasks.open_for_conv("previous").unwrap().id, next.id);
+        assert_eq!(tasks.notices(None)[0].kind, "running");
+        assert!(!tasks.mark_seen_conv("previous"));
+        tasks.update_active(&next.id, |t| {
+            t.state = TaskState::Done;
+            t.settled = true;
+            t.answer = "ready".into();
+        });
+        assert!(tasks.open_for_conv("previous").is_none());
+        let restored = Tasks::load(store(&db), None);
+        assert_eq!(restored.notices(None)[0].task_id, next.id);
+        assert!(restored.mark_seen_conv("previous"));
+        assert!(restored.notices(None).is_empty());
+    }
+
+    #[test]
+    fn interrupted_quick_reply_is_visible_but_never_resumed_as_an_agent() {
+        let db = crate::db::temp("quick-interrupted");
+        let tasks = Tasks::load(store(&db), None);
+        tasks.start_quick("c1", "follow-up", "", "m", 100);
+        let restored = Tasks::load(store(&db), None);
+        assert!(restored.take_interrupted().is_empty());
+        assert_eq!(restored.open_for_conv("c1").unwrap().state, TaskState::Failed);
     }
 
     #[test]

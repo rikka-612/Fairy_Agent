@@ -1,4 +1,4 @@
-import { compressPastedImage, readFileBase64 } from "./chatFiles";
+import { AttachmentDraft, emptyDraft } from "./chatFiles";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -211,6 +211,7 @@ type PanelState = {
   hasApiKey: boolean;
   /** Thumbnail of the front window, captured at summon (null until ready / no permission). */
   screenThumb: string | null;
+  screenUnavailable?: boolean;
   /** The conversation on screen (null: nothing asked yet). */
   convId: string | null;
   /** Its agent task: running, or ended without becoming a turn (failed / stopped). */
@@ -229,7 +230,9 @@ type Live = {
   error?: string;
   delegated?: boolean;
   steps: Step[];
-  /** The screenshot went with this question (attached by hand, or the model looked). */
+  /** Keep the attachments of this exact turn, even if the hotkey captures a new window. */
+  pasted?: string[];
+  screenThumb?: string | null;
   looked?: boolean;
   /** Memory saved or searched while answering. */
   memory: MemoryOp[];
@@ -973,8 +976,16 @@ export default function App() {
   const foldAnims = useRef<Animation[]>([]);
   const [shift, setShift] = useState(false); // launcher drawn at card offset until the window shrinks
   const [quiet, setQuiet] = useState(false); // launcher shown without its entrance animation
-  const [pastedImages, setPastedImages] = useState<string[]>([]);
-  const [attachedFiles, setAttachedFiles] = useState<{ name: string; path: string; size: number }[]>([]);
+  const [{ images: pastedImages, files: attachedFiles, reading, error: attachmentError }, showFiles] = useState(emptyDraft);
+  const [attachments] = useState(() => new AttachmentDraft(showFiles));
+  const shortRequest = useRef(0);
+  // Switching chats detaches the old stream from this view. Its backend
+  // task still finishes and notifies the conversation that started it.
+  const leaveDraft = useCallback(() => {
+    shortRequest.current++;
+    pendingTaskRef.current = null;
+    attachments.clear();
+  }, [attachments]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
@@ -1075,7 +1086,7 @@ export default function App() {
       if (viewRef.current === "main") invoke<PanelState>("panel_state").then(takeState);
     });
     const unPresence = listen<PresenceState>("presence:state", ({ payload }) =>
-      setNotices(payload.notices.filter((n) => n.convId !== convIdRef.current)),
+      setNotices(payload.notices.filter((n) => viewRef.current === "main" || n.convId !== convIdRef.current)),
     );
     const unRestore = listen("panel:restore", () => {
       // Back from the eye: what the task did meanwhile (and it now counts as seen).
@@ -1103,6 +1114,7 @@ export default function App() {
     const un = listen<number>("panel:open", async ({ payload: generation }) => {
       // Keep the stage blank until the fresh mode and content can render together.
       const request = ++panelOpenRequest.current;
+      leaveDraft();
       setWindowVisible(false);
       await refresh(request);
       if (request !== panelOpenRequest.current) return;
@@ -1150,7 +1162,7 @@ export default function App() {
       unDebug.then((f) => f());
       stopChatTrace();
     };
-  }, [refresh]);
+  }, [refresh, leaveDraft]);
 
   // Wait for the fresh stage to commit and paint before asking macOS to reveal it.
   useLayoutEffect(() => {
@@ -1261,7 +1273,6 @@ export default function App() {
       setStatus("idle");
       setMetrics("");
       setInput("");
-      setPastedImages([]);
       setQuiet(true);
       setShift(true); // blur stays off until the window has shrunk
       setMode("compact");
@@ -1388,7 +1399,7 @@ export default function App() {
     };
   }, [dock, mode]);
 
-  const pasteH = pastedImages.length > 0 ? 52 : 0;
+  const pasteH = (pastedImages.length > 0 ? 52 : 0) + (reading || attachmentError ? 26 : 0);
   const pillH = PILL.h + Math.max(0, inputH - INPUT_LINE_H) + pasteH;
 
   // Auto-grow the textarea as text wraps past one line (up to INPUT_MAX_H).
@@ -1482,7 +1493,7 @@ export default function App() {
   /** The conversation's agent task is still at work (it runs on when the panel goes). */
   const steering = useRef(false);
   const [steerError, setSteerError] = useState("");
-  const agentBusy = isActive(agentTask);
+  const agentBusy = isActive(agentTask) && agentTask?.backend !== "quick";
   /** The card shows the main conversation with Fairy. */
   const isMain = mode === "card" && state?.view === "main";
   const compactTarget = isMain ? null : state?.convId ?? "";
@@ -1570,7 +1581,7 @@ export default function App() {
     }
     fillComposer(command.input);
   };
-  const busy = status === "thinking" || agentBusy;
+  const busy = status === "thinking" || isActive(agentTask);
 
   const expandToCard = () => {
     // The launcher keeps its blur until the opaque card covers it (see the morph
@@ -1585,37 +1596,6 @@ export default function App() {
     })();
   };
 
-  const addFileObjects = async (files: File[]) => {
-    const imgFiles: File[] = [];
-    const docFiles: File[] = [];
-    for (const f of files) {
-      if (f.type.startsWith("image/")) imgFiles.push(f);
-      else docFiles.push(f);
-    }
-    if (imgFiles.length > 0) {
-      const urls = await Promise.all(imgFiles.slice(0, 4).map(compressPastedImage));
-      const valid = urls.filter((u): u is string => !!u);
-      if (valid.length > 0) {
-        setPastedImages((prev) => [...prev, ...valid].slice(0, 4));
-      }
-    }
-    for (const f of docFiles.slice(0, 5)) {
-      if (f.size > 25 * 1024 * 1024) continue;
-      try {
-        const dataBase64 = await readFileBase64(f);
-        const saved = await invoke<{ name: string; path: string; size: number }>("save_chat_attachment", {
-          name: f.name || "attachment",
-          dataBase64,
-        });
-        setAttachedFiles((prev) => {
-          if (prev.some((x) => x.path === saved.path)) return prev;
-          return [...prev, saved].slice(0, 5);
-        });
-      } catch (err) {
-        invoke("frontend_log", { msg: `save_chat_attachment failed: ${err}` });
-      }
-    }
-  };
 
   useEffect(() => {
     const subscription = getCurrentWindow().onDragDropEvent(({ payload }) => {
@@ -1627,16 +1607,9 @@ export default function App() {
       }
       setDraggingFiles(false);
       if (payload.type === "drop") {
-        setAttachedFiles((prev) => {
-          const next = [...prev];
-          for (const path of payload.paths) {
-            if (next.length >= 5) break;
-            if (!path || next.some((file) => file.path === path)) continue;
-            const name = path.split(/[/\\]/).pop() || path;
-            next.push({ name, path, size: 0 });
-          }
-          return next;
-        });
+        for (const path of payload.paths) {
+          if (path) attachments.addPath({ name: path.split(/[/\\]/).pop() || path, path, size: 0 });
+        }
       }
     }).catch(() => null);
     return () => { subscription.then((unlisten) => unlisten?.()); };
@@ -1659,7 +1632,7 @@ export default function App() {
     }
     if (files.length === 0) return;
     e.preventDefault();
-    void addFileObjects(files);
+    attachments.add(files);
   };
 
   const send = async (deep: boolean) => {
@@ -1669,8 +1642,9 @@ export default function App() {
       return;
     }
     // With selected text, pasted images, or attached files, an empty input is still valid.
-    const imgs = pastedImages;
-    const files = attachedFiles;
+    const draft = await attachments.ready();
+    if (!draft) return;
+    const { images: imgs, files } = draft;
     const question =
       input.trim() ||
       (files.length > 0
@@ -1679,7 +1653,7 @@ export default function App() {
           ? (imgs.length > 1 ? "看看这些图" : "看看这张图")
           : canAskSelection ? DEFAULT_SELECTION_QUESTION : "");
     if (agentBusy && agentTask && input.trim()) {
-      if (attachedFiles.length || pastedImages.length) {
+      if (files.length || imgs.length) {
         setSteerError("追加指令仅支持文字，请先移除附件");
         return;
       }
@@ -1697,16 +1671,16 @@ export default function App() {
       return;
     }
     if (!question || busy) return;
+    const request = ++shortRequest.current;
     const dictated = dictatedRef.current && !!input.trim();
     dictatedRef.current = false;
     setInput("");
-    setPastedImages([]);
-    setAttachedFiles([]);
+    attachments.clear();
     setMetrics("");
     setStatus("thinking");
-    const pinnedScreen = (attachScreen && !!state?.screenThumb) || imgs.length > 0;
+    const pinnedScreen = attachScreen && !!state?.screenThumb;
     const startedMs = Date.now();
-    setLive({ question, answer: "", startedMs, steps: [], looked: pinnedScreen, memory: [] });
+    setLive({ question, answer: "", startedMs, steps: [], pasted: imgs, screenThumb: state?.screenThumb, looked: pinnedScreen, memory: [] });
     if (mode === "compact") expandToCard();
 
     let answer = "";
@@ -1718,10 +1692,11 @@ export default function App() {
     let failed = false;
     const flush = () => {
       frame = 0;
-      setLive((l) => (l ? { ...l, answer, steps, delegated, looked, memory } : l));
+      setLive((l) => (l?.startedMs === startedMs ? { ...l, answer, steps, delegated, looked, memory } : l));
     };
     const channel = new Channel<StreamEvent>();
     channel.onmessage = (ev) => {
+      if (request !== shortRequest.current) return;
       if (ev.kind === "delta") answer += ev.text;
       else if (ev.kind === "look") looked = true;
       else if (ev.kind === "memory") memory = [...memory, ev.op];
@@ -1735,7 +1710,7 @@ export default function App() {
         steps = steps.map((st) => (st.id === ev.id ? { ...st, ok: ev.ok, durMs: ev.durMs, detail: ev.detail ?? st.detail } : st));
       else if (ev.kind === "error") {
         failed = ev.message !== STOPPED; // stopping is the user's choice, not a failure
-        setLive((l) => (l ? { ...l, error: ev.message } : l));
+        setLive((l) => (l?.startedMs === startedMs ? { ...l, error: ev.message } : l));
       } else if (ev.kind === "done") {
         const total = `共 ${(ev.totalMs / 1000).toFixed(1)} s`;
         setMetrics(ev.ttftMs == null ? total : `首字 ${ev.ttftMs} ms · ${total}`);
@@ -1748,18 +1723,22 @@ export default function App() {
       await invoke("ask", { question, deep, includeContext, attachScreen, voice: dictated, images: imgs, files, startedMs, onEvent: channel });
     } catch (e) {
       failed = true;
-      setLive((l) => (l ? { ...l, error: String(e) } : l));
+      setLive((l) => (l?.startedMs === startedMs ? { ...l, error: String(e) } : l));
     }
     clearTimeout(frame);
+    if (request !== shortRequest.current) return;
     flush();
     setStatus(failed ? "error" : "done");
-    takeState(await invoke<PanelState>("panel_state"));
+    const panel = await invoke<PanelState>("panel_state");
+    if (request !== shortRequest.current) return;
+    takeState(panel);
     pendingTaskRef.current = null;
-    setLive((l) => (l?.error ? l : null)); // a failed turn is not in history; keep it visible
+    setLive((l) => (l?.startedMs === startedMs && !l.error ? null : l));
   };
 
   /** ↓ in the launcher (or a Fairy notice): the main conversation with Fairy. */
   const openMain = async () => {
+    leaveDraft();
     if (historyOpen) closeHistory();
     const s = await invoke<PanelState>("open_main");
     await refreshMain();
@@ -1773,6 +1752,7 @@ export default function App() {
 
   /** Open a short conversation (a Fairy task's, from the main view). */
   const openConversation = async (convId: string) => {
+    leaveDraft();
     takeState(await invoke<PanelState>("open_conversation", { id: convId }));
     setLive(null);
     setReplyTo(null);
@@ -1784,6 +1764,7 @@ export default function App() {
   /** A notice was clicked: Fairy's open the main conversation, a task's its short one. */
   const openNotice = async (n: Notice) => {
     if (n.fairy) return openMain();
+    leaveDraft();
     if (historyOpen) closeHistory();
     const s = await invoke<PanelState>("open_task", { taskId: n.taskId });
     takeState(s);
@@ -1818,6 +1799,7 @@ export default function App() {
   };
 
   const pickHistory = async (id: string) => {
+    leaveDraft();
     clearTimeout(historyCloseTimer.current);
     setHistoryOpen(false);
     setHistoryClosing(false);
@@ -2024,13 +2006,14 @@ export default function App() {
       return;
     }
     // A bare /schedule shows the list; with words after it, it goes to Fairy to add.
-    if (input.trim().toLowerCase() === "/schedule" && pastedImages.length === 0 && attachedFiles.length === 0) {
+    const draft = await attachments.ready();
+    if (!draft) return;
+    const { images: imgs, files } = draft;
+    if (input.trim().toLowerCase() === "/schedule" && !imgs.length && !files.length) {
       setInput("");
       window.dispatchEvent(new Event(SCHEDULE_OPEN));
       return;
     }
-    const imgs = pastedImages;
-    const files = attachedFiles;
     const text =
       input.trim() ||
       (files.length > 0
@@ -2041,8 +2024,7 @@ export default function App() {
     dictatedRef.current = false;
     const target = replyTo;
     setInput("");
-    setPastedImages([]);
-    setAttachedFiles([]);
+    attachments.clear();
     setReplyTo(null);
     setReplyFlying(false);
     replyOriginRef.current = null;
@@ -2139,10 +2121,8 @@ export default function App() {
         clearReply();
         return;
       }
-      // A running agent keeps working: Esc parks the card at the screen edge (docks);
-      // a streaming quick answer just stops.
-      if (!isMain && status === "thinking" && !live?.delegated && !agentBusy) invoke("stop");
-      else invoke("hide_panel");
+      // Dismissing the panel is separate from the explicit Stop button.
+      invoke("hide_panel");
     } else if (mode === "compact" && !input && historyOpen && !historyClosing && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       // Inside the ← list: move the selection (↑ past the top closes it).
       e.preventDefault();
@@ -2158,6 +2138,7 @@ export default function App() {
       openMain();
     } else if (e.key === "ArrowUp" && !input && mode === "compact" && state?.canResume) {
       e.preventDefault();
+      leaveDraft();
       const s = await invoke<PanelState>("resume_previous");
       takeState(s);
       setStatus("done");
@@ -2174,7 +2155,7 @@ export default function App() {
   /** "+" / ⌘N / ↑: a fresh short conversation. From the card (a short one or the main
    *  conversation) it folds back into the launcher; agent tasks keep running. */
   const newConversation = async () => {
-    if (status === "thinking" && !agentBusy) invoke("stop");
+    leaveDraft();
     if (mode === "card") {
       if (collapsing) return;
       blur([], 120);
@@ -2202,11 +2183,11 @@ export default function App() {
   };
   const label = contextLabel(state?.snapshot);
   const turns = state?.turns ?? [];
-  const taskShown = agentTask && (isActive(agentTask) || !live || live.delegated) ? agentTask : null;
-  const liveShown = live && !isActive(agentTask) ? live : null;
+  const taskShown = agentTask && (agentBusy || !live || live.delegated || agentTask.state === "stopped") ? agentTask : null;
+  const liveShown = taskShown ? null : live;
   // Guess the next line whenever the conversation on screen settles on a new state.
   const ghost = useComposerSuggestion(input, {
-    settled: mode === "card" && status !== "thinking" && mainLive === null && !agentBusy && !collapsing,
+    settled: mode === "card" && !busy && mainLive === null && !collapsing,
     view: state?.view,
     conversationId: state?.convId,
     turnCount: state?.turns.length,
@@ -2272,7 +2253,7 @@ export default function App() {
   };
 
   const composer = (
-    <div className={`composer in-${mode} ${pastedImages.length > 0 ? "has-paste" : ""}`}>
+    <div className={`composer in-${mode} ${pastedImages.length || reading || attachmentError ? "has-paste" : ""}`}>
       {steerError && agentBusy && <div role="alert">{steerError}</div>}
       {!input && compactStatus?.target === compactTarget && (
         <div className="slash-popover compaction-status" role="status">{compactStatus.text}</div>
@@ -2296,6 +2277,12 @@ export default function App() {
           ))}
         </div>
       )}
+      {(reading || attachmentError) && (
+        <div className="attachment-status" role={attachmentError ? "alert" : "status"}>
+          <span>{attachmentError || "正在读取附件…"}</span>
+          {attachmentError && <button type="button" onClick={() => attachments.dismissError()} aria-label="忽略附件错误">×</button>}
+        </div>
+      )}
       {pastedImages.length > 0 && (
         <div className="paste-strip">
           {pastedImages.map((src, idx) => (
@@ -2305,7 +2292,7 @@ export default function App() {
                 type="button"
                 className="paste-del"
                 aria-label="移除图片"
-                onClick={() => setPastedImages((prev) => prev.filter((_, i) => i !== idx))}
+                onClick={() => attachments.remove("images", idx)}
               >
                 ×
               </button>
@@ -2374,7 +2361,7 @@ export default function App() {
           onChange={(e) => {
             const list = e.target.files ? Array.from(e.target.files) : [];
             e.target.value = "";
-            if (list.length > 0) void addFileObjects(list);
+            if (list.length > 0) attachments.add(list);
           }}
         />
         <button
@@ -2398,7 +2385,7 @@ export default function App() {
         ) : busy && !localCommand && !(agentBusy && input.trim()) ? (
           <button
             className="send stop"
-            onClick={() => (agentBusy && agentTask ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
+            onClick={() => (agentTask && isActive(agentTask) ? invoke("stop_task", { taskId: agentTask.id }) : invoke("stop"))}
             aria-label="停止"
             data-tip="停止"
           >
@@ -2451,6 +2438,10 @@ export default function App() {
           </button>
         )}
         {state?.snapshot.note && !label && <div className="chip warn" ref={noteChipRef}>{state.snapshot.note}</div>}
+        {state?.screenUnavailable && !pastedImages.length && (
+          <span className="screen-unavailable" title="无法截取这个窗口，请手动粘贴截图"
+            style={{ position: "absolute", right: 460 - PILL.x - PILL.w, top: 82 }}>截图不可用</span>
+        )}
         {state?.screenThumb && (
           <ScreenThumb
             src={state.screenThumb}
@@ -2592,6 +2583,9 @@ export default function App() {
                 {state?.screenThumb && (
                   <ScreenThumb src={state.screenThumb} on={attachScreen} onToggle={() => setAttachScreen((v) => !v)} small />
                 )}
+                {state?.screenUnavailable && !pastedImages.length && (
+                  <span className="screen-unavailable" title="请手动粘贴截图">截图不可用</span>
+                )}
                 {label && <span className="head-ctx">{includeContext ? label : `${label}（未附带）`}</span>}
               </>
             )}
@@ -2660,12 +2654,16 @@ export default function App() {
             )}
             {!isMain && (
               <ShortTurns turns={turns} id={state?.convId ?? null} task={taskShown} stream={liveShown} wechatConnected={wechatConnected}
-                screen={liveShown?.looked && state?.screenThumb && (
-                  <div className="screen-look">
-                    <img src={state.screenThumb} alt="" />
+                screen={<>
+                  {!!liveShown?.pasted?.length && <div className="screen-look">
+                    {liveShown.pasted.map((src, i) => <img key={i} src={src} alt={`附图 ${i + 1}`} />)}
+                    <span>附了 {liveShown.pasted.length} 张图片</span>
+                  </div>}
+                  {liveShown?.looked && liveShown.screenThumb && <div className="screen-look">
+                    <img src={liveShown.screenThumb} alt="" />
                     <span>{attachScreen ? "附带了屏幕截图" : "看了一眼屏幕"}</span>
-                  </div>
-                )} />
+                  </div>}
+                </>} />
             )}
           </div>
           {showScrollBottom && (
@@ -2736,7 +2734,7 @@ export default function App() {
                       className="attach-pill-x"
                       data-tip="移除"
                       aria-label={`移除 ${f.name}`}
-                      onClick={() => setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => attachments.remove("files", idx)}
                     >
                       <svg viewBox="0 0 16 16" width="9" height="9">
                         <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />

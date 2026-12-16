@@ -449,9 +449,19 @@ unsafe fn recent_lnk_for_title(window_title: &str) -> Option<std::path::PathBuf>
     None
 }
 
-/// The window `hwnd` (the one that was in front) as an image, via PrintWindow with
-/// PW_RENDERFULLCONTENT so GPU-composed content (browsers, Electron) is included.
+/// A successful PrintWindow can still leave the entire GPU viewport black.
+/// Both paths target the same HWND, even when Fairy has already covered it.
 pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
+    if hwnd == 0 { return None; }
+    if let Some(img) = print_window(hwnd) {
+        if !super::screen::blank_viewport(&img) {
+            return Some(img);
+        }
+    }
+    super::win_capture::capture(hwnd)
+}
+
+fn print_window(hwnd: isize) -> Option<image::DynamicImage> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
@@ -467,7 +477,7 @@ pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
         let mut r = RECT::default();
         GetWindowRect(hwnd, &mut r).ok()?;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || w as u64 * h as u64 > 64 * 1024 * 1024 {
             return None;
         }
         let screen = GetDC(None);
@@ -489,12 +499,12 @@ pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
             ..Default::default()
         };
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
         SelectObject(mem, old);
+        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        if !printed || lines == 0 {
+        if !printed || lines != h {
             return None;
         }
         for px in buf.chunks_exact_mut(4) {
@@ -772,6 +782,9 @@ mod copy {
     }
 
     pub fn selection(target: HWND, pdf: bool) -> Option<String> {
+        // Ctrl+C cannot safely round-trip bitmap handles. Never overwrite a
+        // screenshot the user is about to paste into the hotkey panel.
+        if crate::kit::clip::has_image() { return None; }
         let started = Instant::now();
         if !settle(target, pdf) { return None; }
         crate::kit::clip::quiet_for(Duration::from_secs(2));

@@ -175,3 +175,19 @@ it("keeps user interjections in order outside collapsed steps", () => {
     assert.doesNotMatch(html, /中途追加指令|<details[^>]*>[^]*?class="bubble">[^]*?<\/details>/);
   }
 });
+
+it("restores an in-flight follow-up alongside old turns and replaces it exactly once", () => {
+  const first = { question: "First question", answer: "Prior result", startedMs: 1, steps: [], memory: [] };
+  const task = {
+    id: "next", backend: "quick", convId: "old", question: "Follow-up", answer: "",
+    state: "running", startedMs: Date.now(), steps: [], memory: [],
+  };
+  const show = (turns) => renderToStaticMarkup(createElement(ShortTurns, {
+    id: "old", turns, task, wechatConnected: false,
+  }));
+  const restored = show([first]);
+  assert.match(restored, /Prior result[^]*Follow-up[^]*role="timer"/);
+  const saved = show([first, { ...task, answer: "Next result" }]);
+  assert.equal((saved.match(/Follow-up/g) ?? []).length, 1);
+  assert.equal((saved.match(/Next result/g) ?? []).length, 1);
+});

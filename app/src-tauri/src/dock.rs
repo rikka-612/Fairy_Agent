@@ -209,12 +209,12 @@ pub fn dock_recall(app: AppHandle) {
             drop(g);
 
             hide_window(&handle, &dock);
-            let main = panel(&handle);
-            show_window(&handle, &main);
-            let _ = main.emit("panel:restore", ());
             if let Some(front) = front {
                 capture_screen(&handle, front);
             }
+            let main = panel(&handle);
+            show_window(&handle, &main);
+            let _ = main.emit("panel:restore", ());
         });
     });
 }
