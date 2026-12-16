@@ -460,52 +460,92 @@ pub(super) fn capture_allowed(hwnd: HWND) -> bool {
 
 /// Screenshots for computer tools must keep the exact window coordinate space.
 pub fn window_image(raw: isize) -> Option<image::DynamicImage> {
-    capture_target(raw, false)
+    capture_target(raw, false, None)
 }
 
-/// A chat screenshot may show the renderer on its own if the outer frame
-/// cannot be reconstructed at its original position.
-pub(super) fn front_image(raw: isize) -> Option<image::DynamicImage> {
-    capture_target(raw, true)
+/// Chat can use a separate render surface when window coordinates are unknown.
+pub(super) fn front_image(raw: isize, backup: Option<super::screen::HotkeyFrame>) -> Option<image::DynamicImage> {
+    capture_target(raw, true, backup)
 }
 
-fn capture_target(raw: isize, allow_surface_only: bool) -> Option<image::DynamicImage> {
+fn capture_target(raw: isize, allow_surface_only: bool, backup: Option<super::screen::HotkeyFrame>) -> Option<image::DynamicImage> {
+    const PW_RENDERFULLCONTENT: u32 = 2;
     let hwnd = HWND(raw as *mut _);
-    if !capture_allowed(hwnd) {
+    let pid = window_pid(hwnd);
+    if pid == 0 || !capture_allowed(hwnd) {
         crate::log!("screenshot: invalid or capture-protected window");
         return None;
     }
-    attempt("window", || capture_layers(hwnd, allow_surface_only))
-        .or_else(|| attempt("WGC", || super::win_capture::capture(raw)))
-}
-
-fn capture_layers(hwnd: HWND, allow_surface_only: bool) -> ImageResult {
-    let viewport = super::win_visible::renderer(hwnd);
-    let mut printed = print_window(hwnd);
-    let Some(v) = viewport else { return printed };
-    if let Ok(frame) = &printed {
-        if !v.missing(frame) { return printed; }
+    let mut wgc_view = None;
+    let started = std::time::Instant::now();
+    let printed = print_window(hwnd, PW_RENDERFULLCONTENT);
+    let blank = printed.as_ref().map_or(true, super::screen::blank_viewport);
+    let views = super::win_visible::renderers(hwnd, blank, blank);
+    let hole = |img: &image::DynamicImage| !blank && views.iter().any(|v| v.missing(img));
+    let valid = || window_pid(hwnd) == pid && capture_allowed(hwnd);
+    let mut printed = match printed {
+        Ok(img) if !blank && !hole(&img) => {
+            crate::log!("screenshot: window {}x{} in {:?}", img.width(), img.height(), started.elapsed());
+            return valid().then_some(img);
+        }
+        Ok(img) => {
+            let why = if blank { "blank viewport" } else { "missing renderer" };
+            crate::log!("screenshot: window {why} {}x{} in {:?}", img.width(), img.height(), started.elapsed());
+            Some(img)
+        }
+        Err(e) => {
+            crate::log!("screenshot: window unavailable ({e})");
+            None
+        }
+    };
+    if !valid() { return None; }
+    if !allow_surface_only && printed.is_none() {
+        return attempt("WGC", || super::win_capture::capture(raw)).filter(|_| valid());
     }
-    if !allow_surface_only && (v.offset.is_none() || printed.is_err()) {
-        return Err("renderer has no matching window coordinates".into());
+    let mut restore = |v: super::win_visible::Viewport, surface: image::DynamicImage| {
+        let other = HWND(v.raw as *mut _);
+        if !valid() || !capture_allowed(other) || !super::win_visible::renderers(hwnd, blank, false).contains(&v) {
+            crate::log!("screenshot: renderer changed during capture");
+            return None;
+        }
+        if let (Some(frame), Some((x, y))) = (&mut printed, v.offset) {
+            if !v.insert(frame, &surface) || super::screen::blank_viewport(frame) { return None; }
+            crate::log!("screenshot: restored renderer at {x},{y} in {}x{} frame", frame.width(), frame.height());
+            return printed.take();
+        }
+        if !allow_surface_only { return None; }
+        crate::log!("screenshot: outer frame unavailable or misaligned, using renderer only");
+        Some(surface)
+    };
+    for &v in views.iter().take(4) {
+        let other = HWND(v.raw as *mut _);
+        if !capture_allowed(other) || (!allow_surface_only && v.offset.is_none()) { continue; }
+        if wgc_view.is_none() && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(hwnd, other) }.as_bool() {
+            wgc_view = Some(v);
+        }
+        if let Some(img) = attempt("renderer PrintWindow", || print_window(other, PW_RENDERFULLCONTENT)).and_then(|img| restore(v, img)) {
+            return Some(img);
+        }
     }
-    let owner = HWND(v.owner as *mut _);
-    if !capture_allowed(owner) { return Err("renderer unavailable or capture-protected".into()); }
-    // The transparent foreground HWND may have no capturable GPU
-    // surface of its own. Capture the linked renderer, never the desktop.
-    let surface = attempt("renderer PrintWindow", || print_window(owner))
-        .or_else(|| attempt("renderer WGC", || super::win_capture::capture(v.owner)))
-        .ok_or("no usable renderer frame")?;
-    if super::win_visible::renderer(hwnd) != Some(v) || !capture_allowed(hwnd) || !capture_allowed(owner) {
-        return Err("renderer changed during capture".into());
+    if let Some(backup) = backup
+        && let Some(img) = attempt("hotkey client", || backup.take(raw, pid)).filter(|_| valid())
+    {
+        return Some(img);
     }
-    if let (Ok(frame), Some((x, y))) = (&mut printed, v.offset) {
-        if !v.insert(frame, &surface) { return Err("renderer size changed during capture".into()); }
-        crate::log!("screenshot: restored renderer at {x},{y} in {}x{} frame", frame.width(), frame.height());
-        return printed;
+    // Some drivers leave the first full-content read black but can repaint
+    // synchronously for the standard PrintWindow request. Retry only once.
+    if valid() && let Some(img) = attempt("PrintWindow retry", || print_window(hwnd, 0))
+        .filter(|img| valid() && !hole(img))
+    {
+        return Some(img);
     }
-    crate::log!("screenshot: outer frame unavailable or misaligned, using renderer only");
-    Ok(surface)
+    if let Some(v) = wgc_view {
+        if let Some(img) = attempt("renderer WGC", || super::win_capture::capture(v.raw)).and_then(|img| restore(v, img)) {
+            return Some(img);
+        }
+    }
+    if !valid() { return None; }
+    attempt("WGC", || super::win_capture::capture(raw)).filter(|img| valid() && !hole(img))
 }
 
 type ImageResult = Result<image::DynamicImage, String>;
@@ -528,15 +568,14 @@ fn attempt(method: &str, take: impl FnOnce() -> ImageResult) -> Option<image::Dy
     }
 }
 
-fn print_window(hwnd: HWND) -> ImageResult {
+fn print_window(hwnd: HWND, flags: u32) -> ImageResult {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut r = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| format!("GetWindowRect HRESULT=0x{:08X}", e.code().0 as u32))?;
     gdi_image(r.right - r.left, r.bottom - r.top, |_, mem| {
-        const PW_RENDERFULLCONTENT: u32 = 2;
-        if !unsafe { PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }.as_bool() {
+        if !unsafe { PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(flags)) }.as_bool() {
             return Err(format!("PrintWindow returned false: {}", std::io::Error::last_os_error()));
         }
         Ok(())
@@ -556,7 +595,7 @@ pub fn screen_image() -> Option<image::DynamicImage> {
 
 use windows::Win32::Graphics::Gdi::HDC;
 
-fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
+pub(super) fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
         ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,

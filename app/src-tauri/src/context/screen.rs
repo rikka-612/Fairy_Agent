@@ -67,15 +67,32 @@ pub(crate) fn prepare_image(raw: &[u8]) -> Result<String, String> {
     Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
+#[cfg(windows)]
+pub(crate) use super::win_client::HotkeyFrame;
+
+#[cfg(not(windows))]
+pub(crate) struct HotkeyFrame;
+
+#[cfg(not(windows))]
+impl HotkeyFrame {
+    pub(crate) fn start() -> Option<Self> { None }
+}
+
 /// Capture the window that was frontmost when the panel was summoned
 /// (`front` is that window/app as recorded by `capture`). Slow-ish (50–300 ms):
 /// call it off the UI path.
 pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
+    capture_with_backup(front, None)
+}
+
+pub(crate) fn capture_with_backup(front: super::PrevFocus, backup: Option<HotkeyFrame>) -> Option<Screenshot> {
+    #[cfg(not(windows))]
+    let _ = backup;
     let started = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     let img = super::macos::window_image(front.0 as i32)?;
     #[cfg(windows)]
-    let Some(img) = super::win::front_image(front.0) else {
+    let Some(img) = super::win::front_image(front.0, backup) else {
         crate::log!("screenshot: no usable window frame after {:?}", started.elapsed());
         return None;
     };

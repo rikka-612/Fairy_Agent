@@ -540,7 +540,7 @@ fn on_hotkey(app: &AppHandle) {
         return;
     }
     context::allow_copy_fallback();
-    summon(app, None, false);
+    summon_inner(app, None, false, context::screen::HotkeyFrame::start());
 }
 
 /// The main-conversation hotkey: open (or close) the panel on the timeline.
@@ -563,7 +563,7 @@ fn on_main_hotkey(app: &AppHandle) {
         return;
     }
     context::allow_copy_fallback();
-    summon(app, None, true);
+    summon_inner(app, None, true, context::screen::HotkeyFrame::start());
 }
 
 /// Show the panel fresh. `focus`: open this conversation (a task's notice was
@@ -607,6 +607,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
+    summon_inner(app, focus, main, None);
+}
+
+fn summon_inner(app: &AppHandle, focus: Option<String>, main: bool, backup: Option<context::screen::HotkeyFrame>) {
     let win = panel(app);
     let state = app.state::<App>();
     let (snap, prev) = context::capture();
@@ -667,14 +671,14 @@ fn summon(app: &AppHandle, focus: Option<String>, main: bool) {
     let model = if main { cfg.deep_model() } else { &cfg.agent_model };
     state.llm.prewarm(&cfg, model);
     // Start on the original window before focus changes can minimize it.
-    capture_screen(app, prev);
+    capture_screen(app, prev, backup);
     show_fresh(app, &win, generation);
     log!("panel shown: pos={:?} size={:?}", win.outer_position(), win.outer_size());
 }
 
 /// Screenshot the window that was in front, off the UI path; the panel shows its
 /// thumbnail when it arrives (`panel:screen`).
-fn capture_screen(app: &AppHandle, front: context::PrevFocus) {
+fn capture_screen(app: &AppHandle, front: context::PrevFocus, backup: Option<context::screen::HotkeyFrame>) {
     // Our own panel in front (macOS reports this after some recalls): there is no user
     // window to capture; keep the screenshot we have.
     if cfg!(target_os = "macos") && front.0 as u32 == std::process::id() {
@@ -689,7 +693,7 @@ fn capture_screen(app: &AppHandle, front: context::PrevFocus) {
     };
     let app = app.clone();
     std::thread::spawn(move || {
-        let shot = context::screen::capture(front);
+        let shot = context::screen::capture_with_backup(front, backup);
         let st = app.state::<App>();
         {
             let mut g = st.inner.lock().unwrap();

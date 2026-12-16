@@ -210,7 +210,7 @@ pub fn dock_recall(app: AppHandle) {
 
             hide_window(&handle, &dock);
             if let Some(front) = front {
-                capture_screen(&handle, front);
+                capture_screen(&handle, front, None);
             }
             let main = panel(&handle);
             show_window(&handle, &main);
