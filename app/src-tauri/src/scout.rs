@@ -274,6 +274,7 @@ impl Scout {
             if existing.muted && by == "reflect" {
                 return Err("该主题已被用户取消关注".into());
             }
+            if by != "reflect" { existing.by = by.to_string(); }
             existing.muted = false;
             if !context.is_empty() {
                 existing.context = context;
@@ -368,7 +369,12 @@ impl Scout {
         self.state.lock().unwrap().items.iter().filter(|w| !w.muted).cloned().collect()
     }
 
+    #[cfg(test)]
     pub fn list_text(&self) -> String {
+        self.list_with_interests(&Default::default())
+    }
+
+    pub fn list_with_interests(&self, book: &crate::interests::Book) -> String {
         let items = self.active_items();
         if items.is_empty() {
             return String::new();
@@ -385,7 +391,7 @@ impl Scout {
                 let paused = if w.paused { " · 已暂停" } else { "" };
                 let (told, replied) = self.stats(&w.id, 30);
                 format!("- [{}] {}{ctx}{reg}{kw}{research}{bar}{paused} · {}巡检 · 近 30 天说了 {told} 条、用户回了 {replied} 条",
-                    w.id, w.topic, format_cadence(w.effective_cadence_hours()))
+                    w.id, w.topic, format_cadence(book.cadence(&w.topic, w.by == "reflect", w.effective_cadence_hours(), session::now_secs())))
             }))
             .collect::<Vec<_>>()
             .join("\n")
@@ -437,6 +443,10 @@ impl Scout {
         let w = s.items.iter_mut()
             .find(|w| !w.muted && (w.id == q || norm(&w.topic) == ql || norm(&w.topic).contains(&ql)))
             .ok_or("关注清单里没找到这一项")?;
+        // Explicit user changes take precedence over any adaptive pacing.
+        if cadence_hours.is_some() || bar.is_some() || paused.is_some() {
+            w.by = "user".into();
+        }
         if let Some(h) = cadence_hours {
             let h = h.clamp(MIN_CADENCE_HOURS, MAX_CADENCE_HOURS);
             w.cadence_hours = h;
@@ -522,7 +532,12 @@ impl Scout {
         s.prefs.clamped().per_day > 0 && (s.told_day != today || s.told_count < s.prefs.clamped().per_day)
     }
 
+    #[cfg(test)]
     fn due_items(&self, now: u64) -> Vec<WatchItem> {
+        self.due_with_interests(now, &Default::default())
+    }
+
+    fn due_with_interests(&self, now: u64, book: &crate::interests::Book) -> Vec<WatchItem> {
         let s = self.state.lock().unwrap();
         if now.saturating_sub(s.last_run) < MIN_RUN_GAP_SECS {
             return Vec::new();
@@ -530,7 +545,7 @@ impl Scout {
         let mut due: Vec<WatchItem> = s
             .items
             .iter()
-            .filter(|w| !w.muted && !w.paused && (now.saturating_sub(w.last_checked) >= w.effective_cadence_hours() * 3600
+            .filter(|w| !w.muted && !w.paused && (now.saturating_sub(w.last_checked) >= book.cadence(&w.topic, w.by == "reflect", w.effective_cadence_hours(), now) * 3600
                 || s.pending.iter().any(|p| p.notice.watch_id == w.id && p.expires > now)))
             .cloned()
             .collect();
@@ -709,7 +724,7 @@ async fn run_if_due(app: &AppHandle, api: Option<&Backend>) {
     let chatgpt = llm::Llm::chatgpt_ready().then_some(Backend::ChatGpt);
     let Some(backend) = chatgpt.as_ref().or(api) else { return };
     let now = session::now_secs();
-    let due = st.scout.due_items(now);
+    let due = st.scout.due_with_interests(now, &st.reflector.interests());
     if due.is_empty() {
         return;
     }
@@ -1302,7 +1317,7 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
             format!("兴趣推送现在：{}。", p.describe())
         }
         "watch_list" => {
-            let list = st.scout.list_text();
+            let list = st.scout.list_with_interests(&st.reflector.interests());
             if list.is_empty() { "当前没有在后台留意的兴趣主题。".into() } else { list }
         }
         "watch_remove" => {
