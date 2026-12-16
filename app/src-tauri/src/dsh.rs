@@ -53,8 +53,6 @@ pub trait TurnSink: Send + Sync {
     fn is_active(&self) -> bool;
     /// A file was created by the agent (fileChange kind `add`).
     fn file_added(&self, _path: &str) {}
-    /// The agent updated a file; only tracked agent-created files care.
-    fn file_updated(&self, _path: &str) {}
 
     /// The runtime wants to do something outside its sandbox: ask the user. The
     /// receiver yields the answer, or an error if the task is stopped meanwhile.
@@ -683,12 +681,11 @@ impl Dsh {
                     }
                     let item = &params["item"];
                     let completed = method == "item/completed";
-                    if completed && item["type"].as_str() == Some("fileChange") {
+                    if completed && item["type"].as_str() == Some("fileChange")
+                        && item["status"].as_str() == Some("completed") && item_succeeded(item) {
                         for (path, kind) in file_change_entries(item) {
                             if kind.eq_ignore_ascii_case("add") || kind.eq_ignore_ascii_case("create") {
                                 sink.file_added(&path);
-                            } else if kind.eq_ignore_ascii_case("update") || kind.eq_ignore_ascii_case("modify") {
-                                sink.file_updated(&path);
                             }
                         }
                     }

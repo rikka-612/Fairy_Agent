@@ -90,8 +90,6 @@ struct App {
     voice: voice::Voice,
     /// Background agent turns (see tasks.rs).
     tasks: Arc<Tasks>,
-    /// Files created by agent tasks (auto-allow deleting our own files).
-    agent_files: agent_files::AgentFiles,
     /// Topics of the short conversations, for the "recent topics" note (timeline.rs).
     timeline: Arc<Timeline>,
     /// The main conversation (fairy.rs).
@@ -1611,6 +1609,7 @@ fn task_changed(app: &AppHandle, task: &Task) {
 
 /// Where an agent turn reports to: its task.
 struct TaskSink {
+    agent_files: Arc<agent_files::AgentFiles>,
     app: AppHandle,
     task_id: String,
 }
@@ -1623,13 +1622,7 @@ impl dsh::TurnSink for TaskSink {
     fn file_added(&self, path: &str) {
         let st = self.app.state::<App>();
         let Some(task) = st.tasks.get(&self.task_id) else { return };
-        st.agent_files.record_created(path, &task.workspace, &task.id);
-    }
-
-    fn file_updated(&self, path: &str) {
-        let st = self.app.state::<App>();
-        let Some(task) = st.tasks.get(&self.task_id) else { return };
-        st.agent_files.refresh_existing(path, &task.workspace);
+        self.agent_files.record_created(path, &task.workspace);
     }
 
     fn event(&self, ev: StreamEvent) {
@@ -1668,6 +1661,7 @@ impl dsh::TurnSink for TaskSink {
     }
 
     fn approval(&self, action: String, reason: String, detail: String) -> tokio::sync::oneshot::Receiver<bool> {
+        let agent_files = self.agent_files.clone();
         // Decided off this call: auto review may ask the model first.
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (app, task_id) = (self.app.clone(), self.task_id.clone());
@@ -1682,7 +1676,7 @@ impl dsh::TurnSink for TaskSink {
             // a file this agent created (and you have not changed) does not need asking.
             let risk = autoreview::destructive(&detail, &action);
             let our_delete = risk == Some("删除文件")
-                && st.agent_files.allows_deletion(&task.workspace, &task.id, task.started_ms, &detail);
+                && agent_files.allows_deletion(&task.workspace, &detail);
             let granted = if our_delete {
                 Some("删除的是 agent 生成且未改动的文件".to_string())
             } else if risk.is_some() {
@@ -1941,6 +1935,7 @@ async fn run_task(
         task = updated;
     }
     let sink = TaskSink {
+        agent_files: Default::default(),
         app: app.clone(),
         task_id: task_id.clone(),
     };
@@ -2003,9 +1998,6 @@ async fn run_task(
     };
     #[cfg(not(debug_assertions))]
     let result = codex.await;
-    if let Some(t) = st.tasks.get(&task_id) {
-        st.agent_files.refresh_workspace(&t.workspace, &task_id, t.started_ms);
-    }
     // If the user already stopped this task while it was queued or finishing, keep it Stopped.
     if st.tasks.get(&task_id).is_some_and(|t| t.state == TaskState::Stopped) {
         return;
@@ -2781,7 +2773,6 @@ pub fn run() {
                 memory,
                 voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()),
                 tasks,
-                agent_files: agent_files::AgentFiles::load(db.clone()),
                 timeline,
                 fairy,
                 llm,
