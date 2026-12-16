@@ -2287,6 +2287,7 @@ pub(crate) async fn ask_short(
     let forced = question.trim_start().strip_prefix('/').map(|q| q.trim().to_string());
     let question = forced.clone().unwrap_or(question);
     let profile = state.memory.profile();
+    let interest_hint = state.reflector.interests().chat_hint(&question, session::now_secs());
     let (conv_id, messages, context, sticky, screen, workspace, needs_title) = {
         let mut g = state.inner.lock().unwrap();
         if g.quick_conv.is_some() {
@@ -2333,6 +2334,7 @@ pub(crate) async fn ask_short(
         let context = conv.context_for_next(&snap, include_context);
         let workspace = conv.workspace().unwrap_or(snap.workspace.clone());
         let mut messages = conv.messages_with(&question, context.as_ref(), &profile);
+        if let Some(hint) = interest_hint { messages.insert(1, hint); }
         // The time goes with this question only (history stays the same: the prefix cache keeps hitting).
         if let Some(last) = messages.last_mut() {
             let text = last["content"].as_str().unwrap_or_default().to_string();
@@ -2440,7 +2442,7 @@ pub(crate) async fn ask_short(
                             let r = crate::web::run(&state, "web_fetch", &c.json()).await;
                             (r, None)
                         } else {
-                            run_memory_tool(&state.memory, c, &workspace)
+                            memory_for_chat(&state, c, &workspace)
                         };
                         if c.name == "recall" {
                             recalled += &result;
@@ -2545,6 +2547,18 @@ pub(crate) async fn ask_short(
 
 /// Memory tool calls allowed per question before the model must answer.
 const MAX_MEMORY_ROUNDS: usize = 4;
+
+fn memory_for_chat(st: &App, call: &llm::ToolCall, workspace: &str) -> (String, Option<MemoryOp>) {
+    let result = run_memory_tool(&st.memory, call, workspace);
+    if call.name == "forget_fact" {
+        if let Some(fact) = call.json()["fact"].as_str().filter(|s| !s.trim().is_empty()) {
+            if st.reflector.forget_interest(fact) && result.1.is_none() {
+                return ("已清除兴趣记录。".into(), Some(MemoryOp { kind: "remember".into(), text: format!("不再记：{fact}") }));
+            }
+        }
+    }
+    result
+}
 
 /// Run a `remember` / `recall` call; returns the tool result for the model and the
 /// chip to show (if any).

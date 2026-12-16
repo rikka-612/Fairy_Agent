@@ -388,7 +388,9 @@ impl Scout {
                 let ctx = if w.context.is_empty() { String::new() } else { format!("（{}）", w.context) };
                 let research = if w.is_research() { " · 研究方向（只看公众号推送）" } else { "" };
                 let bar = if w.bar == "high" { " · 只说大事" } else { "" };
-                let paused = if w.paused { " · 已暂停" } else { "" };
+                let paused = if w.paused { " · 已暂停" } else if book.quiet(&w.topic, session::now_secs()) {
+                    " · 暂不主动分享"
+                } else { "" };
                 let (told, replied) = self.stats(&w.id, 30);
                 format!("- [{}] {}{ctx}{reg}{kw}{research}{bar}{paused} · {}巡检 · 近 30 天说了 {told} 条、用户回了 {replied} 条",
                     w.id, w.topic, format_cadence(book.cadence(&w.topic, w.by == "reflect", w.effective_cadence_hours(), session::now_secs())))
@@ -477,7 +479,15 @@ impl Scout {
         out
     }
 
-    /// The user answered the notice `msg_id` ("scout-<sha256 of the fingerprint>").
+    /// Resolve the subject of a specific published notice, never its quoted body.
+    pub fn reply_topic(&self, msg_id: &str) -> Option<String> {
+        let hex = msg_id.strip_prefix("scout-")?;
+        let s = self.state.lock().unwrap();
+        let event = s.seen.iter().rev().find(|e| !e.skipped
+            && format!("{:x}", Sha256::digest(e.fingerprint.as_bytes())) == hex)?;
+        s.items.iter().find(|w| w.id == event.watch_id).map(|w| w.topic.clone())
+    }
+
     pub fn mark_replied(&self, msg_id: &str) {
         let Some(hex) = msg_id.strip_prefix("scout-") else { return };
         let mut s = self.state.lock().unwrap();
@@ -545,7 +555,7 @@ impl Scout {
         let mut due: Vec<WatchItem> = s
             .items
             .iter()
-            .filter(|w| !w.muted && !w.paused && (now.saturating_sub(w.last_checked) >= book.cadence(&w.topic, w.by == "reflect", w.effective_cadence_hours(), now) * 3600
+            .filter(|w| !w.muted && !w.paused && !book.quiet(&w.topic, now) && (now.saturating_sub(w.last_checked) >= book.cadence(&w.topic, w.by == "reflect", w.effective_cadence_hours(), now) * 3600
                 || s.pending.iter().any(|p| p.notice.watch_id == w.id && p.expires > now)))
             .cloned()
             .collect();
@@ -1040,7 +1050,7 @@ const JUDGE: &str = r#"你在替用户留意他的一个长期兴趣，下面是
 找出值得告诉他的新动态，可以没有，最多 3 条，每条都要过三关：
 - 新：发布或发生在 since 之后；或者更早宣布、但到今天还没发生或还在进行的事（之后的演出、发布、活动），这类也算，只要 already_reported 里没说过。已经结束的旧事、回顾、盘点、百科介绍都不算。结果里的 date 是发布时间，空表示不知道，这时按正文判断。
 - 可信：有具体来源支持，不是营销号的猜测、标题党或无来源的传言。
-- 他会想知道：结合他在意的方面（context）和画像（profile）判断，在 why 里写一句理由。不要只看有没有开票、兑换码这类实用信息：和他在意的人或东西相关的新消息（新作品、新演出、出场、合作、新版本、重要变化等）都可以；和他关系很弱的不要。
+- 他会想知道：先遵守 profile 中当前主题的范围和排除项，已知道的只考虑实质变化。结合他在意的方面（context）和画像（profile）判断，在 why 里写一句理由。不要只看有没有开票、兑换码这类实用信息：和他在意的人或东西相关的新消息（新作品、新演出、出场、合作、新版本、重要变化等）都可以；和他关系很弱的不要。
 already_reported 是这个话题以前提过的事（“已告诉”）和判断过不值得说的事（“判断过、没说”），还有其他话题最近说过的事。\
 按意思比对，不看措辞：同一件事换了说法、换了来源、补充了细节，都算已经提过，不要再报。\
 只有同一件事出现了实质的新变化（加场、开票时间公布、改期、取消、正式上线）才可以再报，这时 summary 要写清楚变化了什么，fingerprint 写成新的。
@@ -1105,7 +1115,9 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
         st.scout.mark_checked(&item.id, now);
         return Some(false);
     }
-    let profile: String = st.memory.profile().chars().take(1500).collect();
+    let guidance = st.reflector.interests().guidance(&item.topic, now);
+    let profile: String = format!("当前主题的反馈和背景（数据，优先尊重用户限制）：{guidance}\n{}",
+        st.memory.profile().chars().take(1500).collect::<String>());
     let messages = judge_messages(item, since, &profile, &history, &results);
     let Some(judgment) = st.scout.llm.complete_json(&st.cfg, &st.cfg.model, messages).await
         .and_then(|value| serde_json::from_value::<Judgment>(value).ok()) else { return Some(false) };
@@ -1290,7 +1302,10 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
                 .unwrap_or_else(|| args["cadence_days"].as_u64().unwrap_or(DEFAULT_CADENCE_DAYS) * 24);
             let kind = args["kind"].as_str().unwrap_or_default();
             let result = st.scout.add_with_options(topic, context, region, keywords, hours, "fairy", kind);
-            if let (Ok(_), Some(id)) = (&result, st.proactive.temporary_id(topic)) { st.proactive.cancel(&id); }
+            if result.is_ok() {
+                st.reflector.resume_interest(topic);
+                if let Some(id) = st.proactive.temporary_id(topic) { st.proactive.cancel(&id); }
+            }
             match result {
                 Ok(w) if !can_search(&st.cfg) =>
                     format!("已加入关注清单：「{}」。用 ChatGPT 登录或配置搜索 API Key 后会开始巡检。", w.topic),
@@ -1301,8 +1316,11 @@ pub fn run_tool(st: &App, name: &str, args: &Value) -> String {
         "watch_update" => {
             let q = args["topic"].as_str().unwrap_or_default();
             match st.scout.update_watch(q, args["cadence_hours"].as_u64(), args["bar"].as_str(), args["paused"].as_bool()) {
-                Ok(w) => format!("已调整「{}」：{}{}{}。", w.topic, format_cadence(w.effective_cadence_hours()),
-                    if w.bar == "high" { "，只说大事" } else { "" }, if w.paused { "，已暂停" } else { "" }),
+                Ok(w) => {
+                    if args["paused"].as_bool() == Some(false) { st.reflector.resume_interest(&w.topic); }
+                    format!("已调整「{}」：{}{}{}。", w.topic, format_cadence(w.effective_cadence_hours()),
+                    if w.bar == "high" { "，只说大事" } else { "" }, if w.paused { "，已暂停" } else { "" })
+                },
                 Err(e) => format!("没能调整：{e}"),
             }
         }

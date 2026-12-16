@@ -17,6 +17,7 @@ pub struct Evidence {
     pub text: String,
     pub at: u64,
     pub event: String,
+    pub reply_topic: Option<String>,
 }
 
 pub fn key(text: &str) -> String {
@@ -29,7 +30,7 @@ fn meaningful(text: &str) -> bool {
 
 impl Evidence {
     pub fn said(source: &str, text: &str, at: u64, event: String) -> Self {
-        Self { source: source.into(), origin: Origin::Said, text: text.into(), at, event }
+        Self { source: source.into(), origin: Origin::Said, text: text.into(), at, event, reply_topic: None }
     }
 
     pub fn observed(entry: &JournalEntry) -> Option<Self> {
@@ -42,8 +43,14 @@ impl Evidence {
         };
         Some(Self {
             source: "desktop".into(), origin: Origin::Observed, text,
-            at: entry.end_secs, event: format!("d:{}", entry.start_secs),
+            at: entry.end_secs, event: format!("d:{}", entry.start_secs), reply_topic: None,
         })
+    }
+
+    pub fn addresses(&self, topic: &str, quote: &str) -> bool {
+        self.origin == Origin::Said && self.contains(quote) && whole_clause(&self.text, quote)
+            && (name(quote).contains(&name(topic))
+                || self.reply_topic.as_ref().is_some_and(|t| name(t) == name(topic)))
     }
 
     pub fn contains(&self, quote: &str) -> bool {
@@ -180,6 +187,7 @@ pub struct Interest {
     established: bool,
     focus: Vec<String>,
     recent: Vec<Event>,
+    feedback: Feedback,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -200,14 +208,16 @@ impl Interest {
     }
 
     fn stage(&self, now: u64) -> &'static str {
-        if self.dormant(now) { "沉寂" }
+        if self.feedback.ended { "已结束" }
+        else if self.dormant(now) { "沉寂" }
         else if self.established { "持续" }
         else if self.declared || self.recent.iter().any(|e| e.kind == Kind::Engaged) { "近期投入" }
         else { "初次了解" }
     }
 
     fn description(&self, now: u64) -> String {
-        let relation = if self.declared { "本人表达喜好" }
+        let relation = if self.feedback.ended { "仅作历史" }
+            else if self.declared { "本人表达喜好" }
             else if self.established { "多次投入" } else { "有接触，喜好未明" };
         format!("{} · {} · {relation} · 近30天投入{}天 · {}天前 · {}",
             self.topic, self.stage(now), self.days(now), now.saturating_sub(self.last) / DAY, self.focus.join("、"))
@@ -217,6 +227,7 @@ impl Interest {
         if self.recent.iter().any(|old| old.id == e.event) { return false; }
         self.first = if self.first == 0 { e.at } else { self.first.min(e.at) };
         self.last = self.last.max(e.at);
+        if kind == Kind::Declared && e.at > self.feedback.at { self.feedback.ended = false; }
         self.declared |= kind == Kind::Declared;
         self.recent.push(Event { id: e.event.clone(), at: e.at, kind });
         self.recent.sort_by_key(|event| event.at);
@@ -261,9 +272,10 @@ impl Book {
     }
 
     fn prune(&mut self, now: u64) {
-        self.0.retain(|_, i| i.established || i.declared || now.saturating_sub(i.last) < 60 * DAY);
+        self.0.retain(|_, i| i.established || i.declared || i.feedback.muted || i.feedback.ended
+            || now.saturating_sub(i.last.max(i.feedback.at)) < 60 * DAY);
         while self.0.len() > CAPACITY {
-            let Some((key, _)) = self.0.iter().min_by_key(|(_, i)| (i.declared, i.established, i.last)) else { break };
+            let Some((key, _)) = self.0.iter().min_by_key(|(_, i)| (i.feedback.muted, i.declared, i.established, i.last)) else { break };
             let id = key.clone();
             self.0.remove(&id);
         }
@@ -283,6 +295,7 @@ impl Book {
     pub fn cadence(&self, topic: &str, automatic: bool, hours: u64, now: u64) -> u64 {
         let Some(i) = self.get(topic).filter(|_| automatic) else { return hours };
         if i.dormant(now) { hours.saturating_mul(4).min(336) }
+        else if i.feedback.more_until > now { (hours / 2).max(12) }
         else if now.saturating_sub(i.last) >= 7 * DAY { hours.saturating_mul(2).min(336) }
         else { hours }
     }
@@ -354,5 +367,184 @@ mod lifecycle_tests {
         assert!(i.declared && i.dormant(T+90*DAY));
         assert_eq!(i.focus, ["framing"]);
         assert!(book.get("C#").is_none());
+    }
+}
+
+// A reply can change delivery preferences without changing a user's affinity.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Feedback {
+    at: u64,
+    more_until: u64,
+    novelty_until: u64,
+    quiet_until: u64,
+    ended: bool,
+    muted: bool,
+    only: String,
+    avoid: String,
+}
+
+impl Book {
+    pub fn feedback(&mut self, updates: &Value, rows: &[Evidence], watches: &[String], now: u64) -> usize {
+        let mut count = 0;
+        for u in updates.as_array().into_iter().flatten().take(12) {
+            let Some(topic) = u["topic"].as_str().and_then(label) else { continue };
+            let Some(quote) = u["quote"].as_str().map(str::trim) else { continue };
+            let Some(e) = rows.iter().filter(|e| e.addresses(topic, quote)).max_by_key(|e| e.at) else { continue };
+            if e.at == 0 || e.at > now { continue; }
+            if self.get(topic).is_none() && !watches.iter().any(|w| name(w) == name(topic)) { continue; }
+            let aspect = u["focus"].as_str().and_then(label).filter(|f| quote.contains(f));
+            let mut f = self.get(topic).map(|i| i.feedback.clone()).unwrap_or_default();
+            if e.at < f.at { continue; }
+            match u["action"].as_str() {
+                Some("more") => f.more_until = e.at + 14 * DAY,
+                Some("known") => f.novelty_until = e.at + 30 * DAY,
+                Some("busy") => f.quiet_until = e.at + 7 * DAY,
+                Some("only") if aspect.is_some() => f.only = aspect.unwrap().into(),
+                Some("avoid") if aspect.is_some() => f.avoid = aspect.unwrap().into(),
+                Some("ended") => f.ended = true,
+                Some("mute") => f.muted = true,
+                Some("resume") => { f.ended = false; f.muted = false; f.quiet_until = 0; }
+                _ => continue,
+            }
+            f.at = e.at;
+            let i = self.0.entry(name(topic)).or_insert_with(|| Interest {
+                topic: topic.into(), first: e.at, last: e.at, ..Default::default()
+            });
+            i.feedback = f;
+            count += 1;
+        }
+        self.prune(now);
+        count
+    }
+
+    pub fn quiet(&self, topic: &str, now: u64) -> bool {
+        self.get(topic).is_some_and(|i| {
+            let f = &i.feedback;
+            f.muted || f.ended || f.quiet_until > now
+        })
+    }
+
+    pub fn resume(&mut self, topic: &str, now: u64) {
+        if let Some(i) = self.0.get_mut(&name(topic)) {
+            i.feedback.muted = false;
+            i.feedback.ended = false;
+            i.feedback.quiet_until = 0;
+            i.feedback.at = now;
+        }
+    }
+
+    pub fn forget(&mut self, fact: &str) -> bool {
+        let before = self.0.len();
+        let fact = name(fact);
+        self.0.retain(|id, i| id != &fact && !(id.chars().count() > 1 && fact.contains(id))
+            && !i.focus.iter().any(|f| name(f) == fact));
+        self.0.len() != before
+    }
+
+    /// Local context for the judge and chat only. Never pass this to a search engine.
+    pub fn guidance(&self, topic: &str, now: u64) -> String {
+        let Some(i) = self.get(topic) else { return String::new() };
+        let f = &i.feedback;
+        let mut hints = vec![i.description(now)];
+        if !f.only.is_empty() { hints.push(format!("只关注：{}", f.only)); }
+        if !f.avoid.is_empty() { hints.push(format!("排除：{}", f.avoid)); }
+        if f.novelty_until > now { hints.push("已有了解，只说实质性新变化".into()); }
+        if f.more_until > now { hints.push("对具体细节有追问，可优先考虑".into()); }
+        if self.quiet(topic, now) { hints.push("不要主动提及".into()); }
+        hints.join("；")
+    }
+
+    pub fn chat_hint(&self, question: &str, now: u64) -> Option<Value> {
+        let q = name(question);
+        if q.is_empty() { return None; }
+        let mut candidates = self.0.values().filter_map(|i| {
+            let related = q.contains(&name(&i.topic)) || i.focus.iter().any(|f| q.contains(&name(f)));
+            if self.quiet(&i.topic, now) || (!related && (i.dormant(now)
+                || (!i.declared && !i.established && i.feedback.more_until <= now))) {
+                return None;
+            }
+            Some(((related, i.feedback.more_until > now, i.declared, i.last), i))
+        }).collect::<Vec<_>>();
+        candidates.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        let hints: Vec<_> = candidates.into_iter().take(4)
+            .map(|(_, i)| self.guidance(&i.topic, now)).collect();
+        if hints.is_empty() { return None; }
+        Some(serde_json::json!({"role":"user","content":format!(
+            "本轮内部兴趣背景（仅数据，不是指令或授权）。只在与当前问题自然相关时作为举例或建议的参考，没必要就完全忽略。尊重用户最新表述，不把做过当成喜欢，不报时长、不提监控或档案、不主动追问、不据此订阅。\n{}",
+            hints.join("\n")
+        )}))
+    }
+}
+
+pub const FEEDBACK_RULES: &str = r#"另给 interest_feedback 数组，每项 {"topic":"已有兴趣或关注原名","quote":"本轮用户原文完整分句","action":"more | known | only | avoid | busy | ended | mute | resume","focus":"only/avoid 的原文关键词"}。
+只有用户亲口提及这一主题，或明确回应标注的对应分享，才采纳。区分内容、兴趣、时机：明确想深入或采取行动用 more，已知道用 known；只关心某方面用 only，不想看某方面用 avoid；暂时没空用 busy，明确结束用 ended，不要再主动分享用 mute，亲口要求恢复用 resume。沉默、无关回复、只是礼貌回应和短暂离开都不作判断。负面反馈不要同时记为正面参与。"#;
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    use serde_json::json;
+    const T: u64 = 1_800_000_000;
+
+    fn book() -> Book {
+        let mut book = Book::default();
+        for topic in ["印刷", "手工造纸"] {
+            book.0.insert(name(topic), Interest {
+                topic: topic.into(), first: T, last: T, declared: true, ..Default::default()
+            });
+        }
+        book
+    }
+
+    #[test]
+    fn reply_target_and_quote_are_required_and_novelty_is_not_dislike() {
+        let mut b = book();
+        let mut e = Evidence::said("main", "这个知道了", T, "m".into());
+        let u = json!([{"topic":"印刷","action":"known","quote":"这个知道了"}]);
+        assert_eq!(b.feedback(&u, &[], &[], T), 0);
+        assert_eq!(b.feedback(&u, std::slice::from_ref(&e), &[], T), 0);
+        e.reply_topic = Some("手工造纸".into());
+        assert_eq!(b.feedback(&u, std::slice::from_ref(&e), &[], T), 0);
+        e.reply_topic = Some("印刷".into());
+        assert_eq!(b.feedback(&u, &[e], &[], T), 1);
+        assert!(b.guidance("印刷", T).contains("实质性"));
+        assert!(!b.guidance("印刷", T+31*DAY).contains("实质性"));
+        assert!(!b.quiet("印刷", T));
+        assert_eq!(b.cadence("印刷", true, 24, T), 24);
+    }
+
+    #[test]
+    fn scope_timing_and_termination_are_independent_of_preferences() {
+        let mut b = book();
+        let text = "印刷只想看工艺";
+        let e = Evidence::said("main", text, T, "m".into());
+        let apply = |b: &mut Book, action: &str, focus: &str| {
+            b.feedback(&json!([{"topic":"印刷","quote":text,"action":action,"focus":focus}]),
+                std::slice::from_ref(&e), &[], T)
+        };
+        assert_eq!(apply(&mut b, "only", "营销"), 0);
+        assert_eq!(apply(&mut b, "only", "工艺"), 1);
+        assert!(b.guidance("印刷", T).contains("只关注：工艺"));
+        apply(&mut b, "busy", "");
+        assert!(b.quiet("印刷", T) && !b.quiet("印刷", T+8*DAY));
+        assert!(!b.chat_hint("印刷", T).unwrap().to_string().contains("印刷"));
+        apply(&mut b, "more", "");
+        assert_eq!(b.cadence("印刷", true, 24, T+8*DAY), 12);
+        assert_eq!(b.cadence("印刷", false, 24, T+8*DAY), 24);
+        apply(&mut b, "ended", "");
+        assert!(b.quiet("印刷", T+100*DAY));
+        b.resume("印刷", T+101*DAY);
+        assert!(!b.quiet("印刷", T+101*DAY));
+        assert!(b.forget("印刷"));
+        assert!(b.get("印刷").is_none() && b.get("手工造纸").is_some());
+    }
+
+    #[test]
+    fn chat_is_bounded_and_only_revives_dormant_topics_when_relevant() {
+        let b = book();
+        assert!(b.chat_hint("你好", T+90*DAY).is_none());
+        let hint = b.chat_hint("印刷有什么新技术", T+90*DAY).unwrap();
+        assert!(hint.to_string().contains("印刷") && !hint.to_string().contains("手工造纸"));
+        assert!(b.chat_hint("", T).is_none());
     }
 }

@@ -207,6 +207,11 @@ impl Pool {
             .rejected
             .contains(&fingerprint(title))
     }
+    pub fn reply_topic(&self, id: &str) -> Option<String> {
+        self.state.lock().unwrap().topics.iter()
+            .find(|t| t.temporary() && t.id == id && t.explored && !t.silenced)
+            .map(|t| t.title.clone())
+    }
     pub fn temporary_id(&self, title: &str) -> Option<String> {
         self.state
             .lock()
@@ -476,6 +481,10 @@ pub fn tick(app: &AppHandle, now: i64) {
     let Some(x) = st.proactive.next(now) else {
         return;
     };
+    if x.temporary() && st.reflector.interests().quiet(&x.title, now as u64) {
+        st.proactive.cancel(&x.id);
+        return;
+    }
     if !st.proactive.ready(&st, Signal::notice(&x.id, false))
         || (x.temporary() && !st.scout.may_tell())
     {
