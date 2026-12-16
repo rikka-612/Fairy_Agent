@@ -145,6 +145,8 @@ struct SeenEvent {
     skipped: bool,
     /// The user answered the notice.
     replied: bool,
+    /// A secondary interest helped select this development. Older entries are regular.
+    discovery: bool,
 }
 
 /// How much scouting may say, which Fairy sets from what the user says ("fewer
@@ -607,7 +609,20 @@ impl Scout {
             || s.dismissed.iter().any(|e| e.fingerprint == fingerprint && e.until > now)
     }
 
-    fn finish(&self, watch_id: &str, fingerprint: String, summary: String, now: u64, outcome: ScoutOutcome) {
+    fn connections(&self, item: &WatchItem, book: &interests::Book, now: u64) -> Vec<String> {
+        if item.bar == "high" { return Vec::new(); }
+        let s = self.state.lock().unwrap();
+        // At most one discovery in any five actual watch notices. No target to fill.
+        let mut delivered = s.seen.iter().rev().filter(|e| !e.skipped);
+        if !(0..4).all(|_| delivered.next().is_some_and(|e| !e.discovery)) {
+            return Vec::new();
+        }
+        book.connections(&item.topic, now, |topic| s.items.iter().any(|w| {
+            norm(&w.topic) == norm(topic) && (w.muted || w.paused || w.bar == "high")
+        }))
+    }
+
+    fn finish(&self, watch_id: &str, fingerprint: String, summary: String, now: u64, outcome: ScoutOutcome, discovery: bool) {
         if matches!(outcome, ScoutOutcome::Deferred | ScoutOutcome::Failed) {
             return;
         }
@@ -621,7 +636,7 @@ impl Scout {
             ScoutOutcome::Silent => true,
             ScoutOutcome::Deferred | ScoutOutcome::Failed => unreachable!(),
         };
-        s.seen.push(SeenEvent { fingerprint, summary, reported_at: now, watch_id: watch_id.to_string(), skipped, replied: false });
+        s.seen.push(SeenEvent { fingerprint, summary, reported_at: now, watch_id: watch_id.to_string(), skipped, replied: false, discovery });
         self.save(&s);
     }
 
@@ -837,9 +852,25 @@ struct Finding {
     /// For "now": the date/time the sources give.
     when: String,
     sources: Vec<usize>,
+    // Optional on normal findings; malformed metadata cannot invalidate siblings.
+    connection: Value,
 }
 
 impl Finding {
+    fn valid_connection(&self, candidates: &[String], results: &[SearchResult]) -> bool {
+        if self.connection.is_null() { return true; }
+        let Some(topic) = self.connection["topic"].as_str() else { return false };
+        let Some(quote) = self.connection["quote"].as_str().map(str::trim) else { return false };
+        if self.tier != "later" || self.why.trim().is_empty() || !candidates.iter().any(|t| t == topic)
+            || !self.score.is_some_and(|score| (0.75..=1.0).contains(&score))
+            || !(6..=200).contains(&quote.chars().count()) {
+            return false;
+        }
+        self.sources.iter().any(|&idx| results.get(idx).is_some_and(|r| {
+            r.title.contains(quote) || r.excerpt(true).contains(quote) || r.excerpt(false).contains(quote)
+        }))
+    }
+
     /// "now" only with a sourced time, and never for research (it can wait).
     fn urgent(&self, item: &WatchItem) -> bool {
         self.tier == "now" && !self.when.trim().is_empty() && !item.is_research()
@@ -1086,7 +1117,7 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
             if outcome == ScoutOutcome::Published && item.is_research() {
                 st.scout.count_research(&today);
             }
-            st.scout.finish(&item.id, pending.fingerprint, summary, session::now_secs(), outcome);
+            st.scout.finish(&item.id, pending.fingerprint, summary, session::now_secs(), outcome, false);
             return Some(outcome == ScoutOutcome::Published);
         }
     }
@@ -1115,13 +1146,16 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
         st.scout.mark_checked(&item.id, now);
         return Some(false);
     }
-    let guidance = st.reflector.interests().guidance(&item.topic, now);
+    let book = st.reflector.interests();
+    let guidance = book.guidance(&item.topic, now);
+    let connections = st.scout.connections(item, &book, now);
     let profile: String = format!("当前主题的反馈和背景（数据，优先尊重用户限制）：{guidance}\n{}",
         st.memory.profile().chars().take(1500).collect::<String>());
-    let messages = judge_messages(item, since, &profile, &history, &results);
+    let messages = judge_messages(item, since, &profile, &history, &results, &connections);
     let Some(judgment) = st.scout.llm.complete_json(&st.cfg, &st.cfg.model, messages).await
         .and_then(|value| serde_json::from_value::<Judgment>(value).ok()) else { return Some(false) };
     let findings: Vec<_> = judgment.items.into_iter().take(MAX_FINDINGS)
+        .filter(|f| f.valid_connection(&connections, &results))
         .filter_map(|f| notice(&f, &results).map(|(fp, sources)| (f, fp, sources)))
         .filter(|(_, fp, _)| !st.scout.already_handled(fp, now))
         .collect();
@@ -1138,8 +1172,12 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
         }
         let digest = Sha256::digest(fingerprint.as_bytes());
         let summary: String = finding.summary.trim().chars().take(600).collect();
+        let discovery = !finding.connection.is_null();
         let why = finding.why.trim();
         let context = if why.is_empty() { item.context.clone() } else { format!("{}（这次想到告诉他：{why}）", item.context) };
+        let context = if let Some(other) = finding.connection["topic"].as_str() {
+            format!("{context}（与“{other}”有关联。仅在事实有依据且自然时分享，不假定喜欢新事物。）")
+        } else { context };
         let notice = fairy::ScoutNotice {
             urgent: finding.urgent(item),
             id: format!("scout-{digest:x}"),
@@ -1151,14 +1189,17 @@ async fn scout_item(app: &AppHandle, backend: &Backend, item: &WatchItem, now: u
         };
         let outcome = fairy::scout_turn(app, notice.clone()).await;
         if matches!(outcome, ScoutOutcome::Deferred | ScoutOutcome::Failed) {
-            st.scout.defer_share(fingerprint, notice, now);
-            stay_due = true;
+            // Re-evaluate secondary interests on the next ordinary check.
+            if !discovery {
+                st.scout.defer_share(fingerprint, notice, now);
+                stay_due = true;
+            }
             break;
         }
         if outcome == ScoutOutcome::Published && item.is_research() {
             st.scout.count_research(&today);
         }
-        st.scout.finish(&item.id, fingerprint, summary, session::now_secs(), outcome);
+        st.scout.finish(&item.id, fingerprint, summary, session::now_secs(), outcome, discovery);
         if outcome == ScoutOutcome::Published {
             told = true;
             // One notice at a time: what is left comes on the next run.
@@ -1210,7 +1251,7 @@ fn chatgpt_results(v: &Value) -> Vec<SearchResult> {
     }).collect()
 }
 
-fn judge_messages(item: &WatchItem, since: u64, profile: &str, seen: &str, results: &[SearchResult]) -> Vec<Value> {
+fn judge_messages(item: &WatchItem, since: u64, profile: &str, seen: &str, results: &[SearchResult], connections: &[String]) -> Vec<Value> {
     let evidence: Vec<_> = results.iter().enumerate().map(|(i, result)| {
         let high_rank = i < 3 || result.rerank_score.is_some_and(|s| s >= 1.5);
         let limit = if high_rank && !result.content.trim().is_empty() { 2400 } else { 1200 };
@@ -1223,6 +1264,13 @@ fn judge_messages(item: &WatchItem, since: u64, profile: &str, seen: &str, resul
         })
     }).collect();
     let mut system = JUDGE.to_string();
+    if !connections.is_empty() {
+        system.push_str(r#"
+可从现有结果中找一条与 related_topics 中另一项兴趣有实际交集的新发现。领域不限。必须有来源直接支持具体联系，不能仅因主题相似就联想。须同时符合当前关注和另一项兴趣，严格遵守范围限制，按实际价值与普通候选比较。不合适就不选。
+这类条目的 tier 只能是 later，why 解释联系，并另附 connection: {"topic":"related_topics 中的完整原名","quote":"逐字截取该条 sources 中能体现联系的连续原文，6 到 200 字"}。普通条目省略 connection。"#);
+    } else {
+        system.push_str("\n本轮仅判断当前主题的直接进展，不做跨兴趣推荐。");
+    }
     if item.is_research() {
         system = format!("{system}\n{JUDGE_RESEARCH}");
     }
@@ -1234,7 +1282,7 @@ fn judge_messages(item: &WatchItem, since: u64, profile: &str, seen: &str, resul
         json!({"role":"user", "content": json!({
             "today": schedule::fmt(schedule::now()), "since": schedule::fmt(since as i64),
             "topic": item.topic, "context": item.context, "region": item.region, "keywords": item.keywords,
-            "profile": profile, "already_reported": seen, "search_results": evidence,
+            "profile": profile, "already_reported": seen, "search_results": evidence, "related_topics": connections,
         }).to_string()}),
     ]
 }
@@ -1493,6 +1541,60 @@ mod tests {
     }
 
     #[test]
+    fn discoveries_need_a_matching_source_and_cannot_be_urgent() {
+        let results: SearchResponse = serde_json::from_value(json!({"results":[
+            {"title":"Workshop", "url":"https://example.org/1","summary":"Digitising old scripts using multispectral imaging"}
+        ]})).unwrap();
+        let mut f = Finding { tier:"later".into(), score:Some(0.9), sources:vec![0],
+            why:"Imaging helps read a manuscript".into(), connection:json!({
+                "topic":"Imaging", "quote":"using multispectral imaging"
+            }), ..Default::default() };
+        let allowed = ["Imaging".into()];
+        assert!(f.valid_connection(&allowed, &results.results));
+        assert!(!f.valid_connection(&[], &results.results));
+        f.tier = "now".into();
+        assert!(!f.valid_connection(&allowed, &results.results));
+        f.tier = "later".into();
+        f.sources = vec![1];
+        assert!(!f.valid_connection(&allowed, &results.results));
+        f.sources = vec![0];
+        f.connection["quote"] = json!("invented detail");
+        assert!(!f.valid_connection(&allowed, &results.results));
+    }
+
+    #[test]
+    fn secondary_interests_are_post_search_only_and_bounded_across_restarts() {
+        let db = crate::db::temp("discovery-cap");
+        let open = || Scout::load(crate::db::DocStore::new(db.clone(), "scout"), &config::Config::default());
+        let scout = open();
+        let w = scout.add("Ceramics", "", "", 1, "user").unwrap();
+        let now = session::now_secs();
+        let mut book = interests::Book::default();
+        let text = "I love surface chemistry";
+        let row = interests::Evidence::said("main", text, now, "m".into());
+        assert_eq!(book.ingest(&json!([{"topic":"surface chemistry","quote":text,
+            "basis":"said","evidence":["main"],"kind":"declared"}]), &[row], now), 1);
+        for n in 0..4 {
+            assert!(scout.connections(&w, &book, now).is_empty());
+            scout.finish(&w.id, n.to_string(), "regular".into(), now, ScoutOutcome::Published, false);
+        }
+        let topics = scout.connections(&w, &book, now);
+        assert_eq!(topics, ["surface chemistry"]);
+        assert!(!json!(plan_messages(&w, now, "")).to_string().contains("surface chemistry"));
+        assert!(json!(judge_messages(&w, now, "", "", &[], &topics)).to_string().contains("surface chemistry"));
+        let secondary = scout.add(&topics[0], "", "", 1, "user").unwrap();
+        scout.update_watch(&secondary.id, None, None, Some(true)).unwrap();
+        assert!(scout.connections(&w, &book, now).is_empty());
+        scout.update_watch(&secondary.id, None, None, Some(false)).unwrap();
+        scout.finish(&w.id, "cross".into(), "discovery".into(), now, ScoutOutcome::Published, true);
+        assert!(open().connections(&w, &book, now).is_empty());
+        for n in 0..5 {
+            scout.finish(&w.id, format!("skip{n}"), "silent".into(), now, ScoutOutcome::Silent, false);
+        }
+        assert!(scout.connections(&w, &book, now).is_empty());
+    }
+
+    #[test]
     fn every_urgent_finding_is_told_but_only_the_best_of_the_rest() {
         let item = WatchItem::default();
         let picked = pick(&item, vec![
@@ -1565,7 +1667,7 @@ mod tests {
                             println!("     {} | {} | {}", if r.date.is_empty() { "  --  " } else { &r.date }, source_url(&r.url).and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(), r.title.chars().take(40).collect::<String>());
                         }
                     }
-                    let j = llm.complete_json(&cfg, &cfg.model, judge_messages(&item, since, "", &history, &results)).await;
+                    let j = llm.complete_json(&cfg, &cfg.model, judge_messages(&item, since, "", &history, &results, &[])).await;
                     let judgment: Judgment = j.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                     let findings: Vec<_> = judgment.items.into_iter().take(MAX_FINDINGS)
                         .filter_map(|f| notice(&f, &results).map(|(fp, s)| (f, fp, s)))
@@ -1577,7 +1679,7 @@ mod tests {
                     for (i, (f, fp, _)) in picked.into_iter().enumerate() {
                         println!("   {} [{}{}] {fp}: {}", if i == 0 { "WOULD TELL" } else { "next run " }, f.tier, if f.urgent(&item) { "" } else { "→later" }, f.summary);
                         // As if told: the next pass sees it in the history.
-                        scout.finish(&item.id, fp, f.summary, now, ScoutOutcome::Published);
+                        scout.finish(&item.id, fp, f.summary, now, ScoutOutcome::Published, false);
                     }
                 }
             }
@@ -1611,7 +1713,7 @@ mod tests {
         assert!(scout.pending_share(&watch.id, 11).is_some());
         assert!(scout.pending_share(&watch.id, 10 + 6*3600).is_none());
         assert!(scout.may_tell());
-        scout.finish(&watch.id, "snow".into(), notice.summary.clone(), 12, ScoutOutcome::Silent);
+        scout.finish(&watch.id, "snow".into(), notice.summary.clone(), 12, ScoutOutcome::Silent, false);
         assert!(scout.pending_share(&watch.id, 13).is_none());
         scout.defer_share("deadline".into(), fairy::ScoutNotice { urgent:true, ..notice }, 14);
         assert!(scout.pending_share(&watch.id, 15).is_none());
@@ -1635,17 +1737,17 @@ mod tests {
         let watch = scout.add("Event", "", "", 3, "user").unwrap();
         let other = scout.add("Other", "", "", 3, "user").unwrap();
         for outcome in [ScoutOutcome::Failed, ScoutOutcome::Deferred] {
-            scout.finish(&watch.id, "event".into(), "Summary".into(), 100, outcome);
+            scout.finish(&watch.id, "event".into(), "Summary".into(), 100, outcome, false);
             assert_eq!(scout.active_items()[0].last_checked, 0);
             assert!(!scout.already_handled("event", 100));
         }
         // Judged not worth telling: remembered (for good, not for a week) and shown as such.
-        scout.finish(&watch.id, "event".into(), "Summary".into(), 100, ScoutOutcome::Silent);
+        scout.finish(&watch.id, "event".into(), "Summary".into(), 100, ScoutOutcome::Silent, false);
         assert_eq!(scout.active_items()[0].last_checked, 100);
         assert!(scout.already_handled("event", 100 + 30 * 86400));
         assert!(scout.history_lines(&watch.id).contains("判断过、没说"));
-        scout.finish(&watch.id, "told".into(), "Told summary".into(), 101, ScoutOutcome::Published);
-        scout.finish(&other.id, "elsewhere".into(), "Other summary".into(), 102, ScoutOutcome::AlreadyPublished);
+        scout.finish(&watch.id, "told".into(), "Told summary".into(), 101, ScoutOutcome::Published, false);
+        scout.finish(&other.id, "elsewhere".into(), "Other summary".into(), 102, ScoutOutcome::AlreadyPublished, false);
         let lines = scout.history_lines(&watch.id);
         assert!(lines.starts_with("这个话题："));
         assert!(lines.contains("已告诉] told"));

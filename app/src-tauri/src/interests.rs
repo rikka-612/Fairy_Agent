@@ -455,6 +455,20 @@ impl Book {
         hints.join("；")
     }
 
+    /// For post-search ranking only. A strong independent signal is required
+    /// for each secondary topic; the search itself receives none of these.
+    pub fn connections(&self, primary: &str, now: u64, blocked: impl Fn(&str) -> bool) -> Vec<String> {
+        let restricted = |i: &Interest| self.quiet(&i.topic, now) || !i.feedback.only.is_empty()
+            || !i.feedback.avoid.is_empty() || i.dormant(now);
+        if self.get(primary).is_some_and(restricted) { return Vec::new(); }
+        let mut candidates: Vec<_> = self.0.values().filter(|i| {
+            name(&i.topic) != name(primary) && !restricted(i) && !blocked(&i.topic)
+                && (i.declared || i.established || i.feedback.more_until > now)
+        }).collect();
+        candidates.sort_by_key(|i| std::cmp::Reverse((i.feedback.more_until > now, i.last)));
+        candidates.iter().take(6).map(|i| i.topic.clone()).collect()
+    }
+
     pub fn chat_hint(&self, question: &str, now: u64) -> Option<Value> {
         let q = name(question);
         if q.is_empty() { return None; }
