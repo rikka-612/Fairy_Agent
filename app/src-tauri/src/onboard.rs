@@ -10,7 +10,7 @@
 //!   key never goes through the model). Settings take effect after an automatic restart,
 //!   once no task is running.
 
-use crate::config::{Config, ProviderAccount};
+use crate::config::{Config, ProviderAccount, MAX_PROACTIVE_PER_DAY, PROACTIVE_GAP_SECS};
 use crate::App;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -951,7 +951,7 @@ pub fn tools() -> Vec<Value> {
                 "autostart": {"type": "boolean", "description": "开机自动启动"},
                 "presence": {"type": "string", "enum": ["always", "when_busy", "summon"], "description": "屏幕边缘的眼睛：always 一直在；when_busy 有任务或有结果没看时在（默认）；summon 只在需要你确认时出现"},
                 "approvals": {"type": "string", "enum": ["smart", "ask", "auto"], "description": "后台助手要越出工作目录操作时：smart 本地规则快路径对非删除/高危操作直接放行，只有删除、清空、格式化、强推等危险操作才由轻量模型复核，涉及任务外已有数据时才问用户（默认）；ask 每次都问；auto 全部直接允许。Computer Use 始终要用户点确认，不受影响"},
-                "proactive_per_day": {"type": "integer", "description": "非紧急主动消息每日共享上限（最多3，间隔2小时；兴趣还受 watch_settings 限制）。0 关闭主动跟进及兴趣推送，不影响用户设置的提醒"},
+                "proactive_per_day": {"type": "integer", "description": format!("非紧急主动消息每天共用最多 {MAX_PROACTIVE_PER_DAY} 条，间隔至少 {} 分钟。兴趣还受 watch_settings 限制。设为 0 关闭主动跟进及兴趣推送，不影响用户设置的提醒", PROACTIVE_GAP_SECS / 60)},
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
                 "companion_dwell_capture": {"type": "boolean", "description": "在一个界面停留 3 分钟以上时截一张图让模型总结一句（图不保存）"},
@@ -1112,7 +1112,7 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         });
         c.approvals = v;
     }
-    if let Some(v) = n("proactive_per_day").map(|v| v.min(3) as u32).filter(|v| *v != c.proactive_per_day) {
+    if let Some(v) = n("proactive_per_day").map(|v| v.min(u64::from(MAX_PROACTIVE_PER_DAY)) as u32).filter(|v| *v != c.proactive_per_day) {
         c.proactive_per_day = v;
         changed.push(format!("每天主动提起最多 {v} 件"));
     }
@@ -1253,6 +1253,11 @@ mod tests {
         let c = Config::load(&dir);
         assert_eq!(c.hotkey, "Ctrl+Shift+K");
         assert!(!c.autostart && c.main_hotkey.is_empty());
+        assert_eq!(c.proactive_per_day, 5);
+        for (requested, expected) in [(0, 0), (3, 3), (5, 5), (99, 5)] {
+            apply(&dir, &json!({"proactive_per_day": requested})).unwrap();
+            assert_eq!(Config::load(&dir).proactive_per_day, expected);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

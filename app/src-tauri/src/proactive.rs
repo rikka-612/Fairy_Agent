@@ -86,8 +86,8 @@ impl Signal {
 impl State {
     fn available(&self, now: i64, limit: u32) -> bool {
         limit > 0
-            && (self.sent.0 != today() || self.sent.1 < limit.min(3))
-            && (self.sent.2 == 0 || now - self.sent.2 >= 7200)
+            && (self.sent.0 != today() || self.sent.1 < limit.min(config::MAX_PROACTIVE_PER_DAY))
+            && (self.sent.2 == 0 || now - self.sent.2 >= config::PROACTIVE_GAP_SECS as i64)
     }
     fn record(&mut self, now: i64) {
         self.sent = (
@@ -598,14 +598,24 @@ mod tests {
             open().publish("scout-1", 3, || panic!()),
             ScoutOutcome::Deferred
         );
+    }
+
+    #[test]
+    fn shared_budget_spaces_five_messages_and_respects_lower_limits() {
         let mut s = State::default();
-        s.record(100);
-        assert!(!s.available(7299, 3));
-        assert!(s.available(7300, 3));
-        assert!(!s.available(7300, 1));
-        s.record(7300);
-        s.record(14500);
-        assert!(!s.available(21700, 5));
+        let mut now = 100;
+        assert!(!s.available(now, 0));
+        for sent in 0..5 {
+            assert!(s.available(now, 5));
+            assert!(!s.available(now, sent));
+            s.record(now);
+            now += 90 * 60;
+            assert!(!s.available(now - 1, 5));
+        }
+        assert!(!s.available(now, 5));
+        assert!(!s.available(now, 99));
+        s.sent.0.clear();
+        assert!(s.available(now, 5));
     }
 
     #[test]

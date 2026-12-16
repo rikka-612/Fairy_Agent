@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Shared limit for ordinary proactive messages, also the default interest budget.
+pub(crate) const MAX_PROACTIVE_PER_DAY: u32 = 5;
+pub(crate) const PROACTIVE_GAP_SECS: u64 = 90 * 60;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProviderAccount {
@@ -140,7 +144,7 @@ impl Default for Config {
             approvals: "smart".into(),
             approvals_v: 2,
             presence: "when_busy".into(),
-            proactive_per_day: 3,
+            proactive_per_day: MAX_PROACTIVE_PER_DAY,
             scout_custom_search: false,
             scout_api_key: String::new(),
             companion: true,

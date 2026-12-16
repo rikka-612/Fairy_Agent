@@ -16,14 +16,13 @@ use crate::fairy::ScoutOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 /// Maximum active (non-muted) watchlist items kept at once.
 const MAX_WATCHES: usize = 12;
-/// Minimum interval between background scout runs (seconds).
-const MIN_RUN_GAP_SECS: u64 = 2 * 3600;
+/// Recheck eligibility often enough to use the 90-minute delivery window.
+const POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Maximum due watchlist items checked in a single background run.
 const MAX_PER_RUN: usize = 4;
 /// Default check cadence (days / hours) and allowed bounds.
@@ -165,7 +164,7 @@ pub struct ScoutPrefs {
 
 impl Default for ScoutPrefs {
     fn default() -> Self {
-        Self { per_day: 3, research_per_day: 1, quiet_from: 23, quiet_until: 9 }
+        Self { per_day: config::MAX_PROACTIVE_PER_DAY, research_per_day: 1, quiet_from: 23, quiet_until: 9 }
     }
 }
 
@@ -233,14 +232,13 @@ struct PendingShare {
 pub struct Scout {
     doc: crate::db::DocStore,
     state: Mutex<State>,
-    running: AtomicBool,
     pub(crate) llm: llm::Llm,
 }
 
 impl Scout {
     pub fn load(doc: crate::db::DocStore, cfg: &config::Config) -> Self {
         let state = doc.load(None).unwrap_or_default();
-        Self { doc, state: Mutex::new(state), running: AtomicBool::new(false), llm: llm::Llm::new(cfg) }
+        Self { doc, state: Mutex::new(state), llm: llm::Llm::new(cfg) }
     }
 
     fn save(&self, s: &State) {
@@ -556,7 +554,7 @@ impl Scout {
 
     fn due_with_interests(&self, now: u64, book: &crate::interests::Book) -> Vec<WatchItem> {
         let s = self.state.lock().unwrap();
-        if now.saturating_sub(s.last_run) < MIN_RUN_GAP_SECS {
+        if now.saturating_sub(s.last_run) < config::PROACTIVE_GAP_SECS {
             return Vec::new();
         }
         let mut due: Vec<WatchItem> = s
@@ -728,16 +726,16 @@ pub(crate) fn can_search(cfg: &config::Config) -> bool {
 /// Start the low-frequency background interest scouting loop. It runs whether or not
 /// search is available yet: signing in to ChatGPT later needs no restart.
 pub fn setup(app: &AppHandle) {
-    let api = api_backend(&app.state::<App>().cfg).map(std::sync::Arc::new);
+    let api = api_backend(&app.state::<App>().cfg);
     let app = app.clone();
-    std::thread::spawn(move || {
+    tauri::async_runtime::spawn(async move {
         // Let startup settle (reflect/mail/voice preload first).
-        std::thread::sleep(Duration::from_secs(300));
+        tokio::time::sleep(Duration::from_secs(300)).await;
         loop {
-            let h = app.clone();
-            let api = api.clone();
-            tauri::async_runtime::spawn(async move { run_if_due(&h, api.as_deref()).await });
-            std::thread::sleep(Duration::from_secs(3600));
+            // Count from completion so a slow search cannot put the next run
+            // just before the previous notification's cooldown ends.
+            run_if_due(&app, api.as_ref()).await;
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
     });
 }
@@ -758,9 +756,6 @@ async fn run_if_due(app: &AppHandle, api: Option<&Backend>) {
     if due.is_empty() {
         return;
     }
-    if st.scout.running.swap(true, Ordering::SeqCst) {
-        return;
-    }
     st.scout.mark_run(now);
     for item in due {
         if !st.scout.may_tell() {
@@ -778,7 +773,6 @@ async fn run_if_due(app: &AppHandle, api: Option<&Backend>) {
             break;
         }
     }
-    st.scout.running.store(false, Ordering::SeqCst);
 }
 
 #[derive(Deserialize)]
@@ -1733,6 +1727,32 @@ mod tests {
         assert!(scout.pending_share(&watch.id, 13).is_none());
         scout.defer_share("deadline".into(), fairy::ScoutNotice { urgent:true, ..notice }, 14);
         assert!(scout.pending_share(&watch.id, 15).is_none());
+    }
+
+    #[test]
+    fn default_budget_allows_five_interest_notices() {
+        let scout = Scout::load(crate::db::DocStore::new(crate::db::temp("scout-default-budget"), "scout"), &config::Config::default());
+        let watch = scout.add("Topic", "", "", 1, "user").unwrap();
+        for _ in 0..5 {
+            assert!(scout.may_tell());
+            assert_eq!(scout.publish_counted(&watch.id, || ScoutOutcome::Published), ScoutOutcome::Published);
+        }
+        assert!(!scout.may_tell());
+        assert_eq!(scout.publish_exploration(|| panic!()), ScoutOutcome::Deferred);
+    }
+
+    #[test]
+    fn next_run_can_check_other_due_topics_after_ninety_minutes() {
+        let scout = Scout::load(crate::db::DocStore::new(crate::db::temp("scout-run-gap"), "scout"), &config::Config::default());
+        let checked = scout.add("First", "", "", 1, "user").unwrap();
+        let waiting = scout.add("Second", "", "", 1, "user").unwrap();
+        let now = 100_000;
+        scout.mark_run(now);
+        scout.mark_checked(&checked.id, now);
+        assert!(scout.due_items(now + 90 * 60 - 1).is_empty());
+        let due = scout.due_items(now + 90 * 60);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, waiting.id);
     }
 
     #[test]
