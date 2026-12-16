@@ -782,20 +782,35 @@ struct SearchResponse {
 
 #[derive(Deserialize)]
 struct SearchResult {
+    #[serde(default, deserialize_with = "lenient_string")]
     title: String,
+    #[serde(default, deserialize_with = "lenient_string")]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     snippet: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     content: String,
     /// The search API sends it as a number or as a string.
     #[serde(default, deserialize_with = "lenient_f32")]
     rerank_score: Option<f32>,
-    /// When the page was published (ISO 8601), if the search knows.
-    #[serde(default)]
+    /// When the page was published (ISO 8601), if the search knows. The API
+    /// sometimes sends an explicit null; treat that as unknown.
+    #[serde(default, deserialize_with = "lenient_string")]
     date: String,
+}
+
+/// Search fields are sometimes explicit null (or a number) in otherwise valid
+/// responses; one null must not discard the whole result batch.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => String::new(),
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    })
 }
 
 fn lenient_f32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> {
@@ -1030,7 +1045,17 @@ pub(crate) async fn public_search(cfg: &config::Config, client: &llm::Llm, query
             let Some(Backend::Api { http, endpoint, token }) = api_backend(cfg) else {
                 return Err("搜索服务不可用，请检查 ChatGPT 登录或搜索 API Key。".into());
             };
-            search(&http, &endpoint, &token, query).await.map_err(|_| "搜索接口请求失败。")?
+            match search(&http, &endpoint, &token, query).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    crate::log!("web_search: search API failed: {e}");
+                    return Err(if e.is_decode() {
+                        "搜索接口返回数据格式异常。".into()
+                    } else {
+                        "搜索接口请求失败。".into()
+                    });
+                }
+            }
         }
     };
     let rows: Vec<_> = results.iter().take(6).map(|r| json!({
@@ -1727,6 +1752,16 @@ mod tests {
         assert!(scout.pending_share(&watch.id, 13).is_none());
         scout.defer_share("deadline".into(), fairy::ScoutNotice { urgent:true, ..notice }, 14);
         assert!(scout.pending_share(&watch.id, 15).is_none());
+    }
+
+    #[test]
+    fn search_response_tolerates_explicit_nulls() {
+        let raw = r#"{"results":[{"title":"T","url":"https://example.com/a","date":null,"summary":null,"snippet":null,"content":null,"rerank_score":null}]}"#;
+        let parsed: SearchResponse = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.results.len(), 1);
+        assert_eq!(parsed.results[0].date, "");
+        assert!(parsed.results[0].published().is_none());
+        assert_eq!(parsed.results[0].url, "https://example.com/a");
     }
 
     #[test]
