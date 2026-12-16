@@ -75,13 +75,19 @@ pub fn capture(front: super::PrevFocus) -> Option<Screenshot> {
     #[cfg(target_os = "macos")]
     let img = super::macos::window_image(front.0 as i32)?;
     #[cfg(windows)]
-    let img = super::win::window_image(front.0)?;
+    let Some(img) = super::win::front_image(front.0) else {
+        crate::log!("screenshot: no usable window frame after {:?}", started.elapsed());
+        return None;
+    };
     #[cfg(not(any(target_os = "macos", windows)))]
     let img: DynamicImage = {
         let _ = front;
         return None;
     };
-    let shot = encode(img)?;
+    let Some(shot) = encode(img) else {
+        crate::log!("screenshot: JPEG encoding failed after {:?}", started.elapsed());
+        return None;
+    };
     crate::log!("screenshot: {} KB in {:?}", shot.jpeg.len() / 1024, started.elapsed());
     Some(shot)
 }
@@ -127,8 +133,7 @@ pub(crate) fn raw_front(front: super::PrevFocus) -> Option<DynamicImage> {
 /// Some renderers give PrintWindow a valid frame and toolbars, but no pixels
 /// from the viewport. Look at the interior, not the title bar or window border.
 #[cfg(any(windows, test))]
-pub(super) fn blank_viewport(img: &DynamicImage) -> bool {
-    use image::GenericImageView;
+pub(super) fn blank_viewport(img: &impl image::GenericImageView<Pixel = image::Rgba<u8>>) -> bool {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 { return true; }
     let mut visible = 0;

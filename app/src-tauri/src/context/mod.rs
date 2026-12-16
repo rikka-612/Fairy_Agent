@@ -11,6 +11,8 @@ use macos as platform;
 mod win;
 #[cfg(windows)]
 mod win_capture;
+#[cfg(any(windows, test))]
+mod win_visible;
 
 pub mod screen;
 #[cfg(windows)]

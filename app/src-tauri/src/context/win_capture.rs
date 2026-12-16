@@ -18,88 +18,152 @@ use windows::Win32::System::WinRT::{
     RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
 };
 
-pub(super) fn capture(window: isize) -> Option<DynamicImage> {
-    // Called on the capture worker. Release WinRT objects before uninitializing.
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
-    let result = capture_frame(HWND(window as *mut _));
-    unsafe { RoUninitialize() };
-    result
+type Shot<T> = Result<T, String>;
+
+fn at<T>(stage: &str, result: windows::core::Result<T>) -> Shot<T> {
+    result.map_err(|e| format!("{stage} HRESULT=0x{:08X}", e.code().0 as u32))
 }
 
-fn capture_frame(hwnd: HWND) -> Option<DynamicImage> {
-    if !GraphicsCaptureSession::IsSupported().ok()? { return None; }
-    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.ok()?;
-    let size = item.Size().ok()?;
-    if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 64 * 1024 * 1024 {
-        return None;
-    }
-    let (mut device, mut context) = (None, None);
-    unsafe {
-        D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION,
-            Some(&mut device), None, Some(&mut context),
-        )
-    }.ok()?;
-    let (device, context) = (device?, context?);
-    let dxgi: IDXGIDevice = device.cast().ok()?;
-    let surface_device: IDirect3DDevice =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.ok()?.cast().ok()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &surface_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size,
-    ).ok()?;
-    let mut result = None;
-    if let Ok(session) = pool.CreateCaptureSession(&item) {
-        let _ = session.SetIsCursorCaptureEnabled(false);
-        if session.StartCapture().is_ok() {
-            let deadline = Instant::now() + Duration::from_millis(650);
-            while Instant::now() < deadline {
-                if let Ok(frame) = pool.TryGetNextFrame() {
-                    let image = read_frame(&frame, &device, &context);
-                    let _ = frame.Close();
-                    if let Some(image) = image.filter(|img| !blank_viewport(img)) {
-                        result = Some(image);
-                        break;
+struct Request {
+    raw: isize,
+    pid: u32,
+    result: std::sync::mpsc::Sender<Shot<DynamicImage>>,
+}
+
+/// WinRT activation factories can be cached beyond a single frame. Keep
+/// their MTA alive across requests instead of repeatedly tearing down the
+/// last initialized thread. Only the apartment is shared, not frame data.
+pub(super) fn capture(window: isize) -> Shot<DynamicImage> {
+    use std::sync::{mpsc, OnceLock};
+    static WORKER: OnceLock<Shot<mpsc::SyncSender<Request>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Request>(1);
+        std::thread::Builder::new().name("window-capture".into()).spawn(move || {
+            let init = at("RoInitialize", unsafe { RoInitialize(RO_INIT_MULTITHREADED) });
+            for request in rx {
+                let hwnd = HWND(request.raw as *mut _);
+                let frame = match &init {
+                    Err(e) => Err(e.clone()),
+                    Ok(()) if super::win::window_pid(hwnd) != request.pid || !super::win::capture_allowed(hwnd) => {
+                        Err("window changed or capture-protected".into())
                     }
-                }
-                std::thread::sleep(Duration::from_millis(16));
+                    Ok(()) => capture_frame(hwnd),
+                };
+                let _ = request.result.send(frame);
             }
-        }
-        let _ = session.Close();
+            if init.is_ok() { unsafe { RoUninitialize() }; }
+        }).map_err(|e| format!("start WGC worker: {e}"))?;
+        Ok(tx)
+    }).as_ref().map_err(Clone::clone)?;
+    let pid = super::win::window_pid(HWND(window as *mut _));
+    if pid == 0 { return Err("invalid window".into()); }
+    let (result, reply) = mpsc::channel();
+    worker.try_send(Request { raw: window, pid, result }).map_err(|e| format!("queue: {e}"))?;
+    reply.recv_timeout(Duration::from_secs(4)).map_err(|e| format!("worker: {e}"))?
+}
+
+fn create_device(driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE) -> Shot<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    at("D3D11CreateDevice", unsafe {
+        D3D11CreateDevice(
+            None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context),
+        )
+    })?;
+    device.zip(context).ok_or_else(|| "empty D3D11 device".into())
+}
+
+fn capture_frame(hwnd: HWND) -> Shot<DynamicImage> {
+    if !at("IsSupported", GraphicsCaptureSession::IsSupported())? {
+        return Err("WGC not supported".into());
     }
+    let interop = at("factory", factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>())?;
+    let item: GraphicsCaptureItem = at("CreateForWindow", unsafe { interop.CreateForWindow(hwnd) })?;
+    let size = at("item.Size", item.Size())?;
+    if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 64 * 1024 * 1024 {
+        return Err(format!("invalid item size {}x{}", size.Width, size.Height));
+    }
+    let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|e| {
+        crate::log!("screenshot: WGC hardware {e}, trying WARP");
+        create_device(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)
+    })?;
+    let dxgi: IDXGIDevice = at("IDXGIDevice", device.cast())?;
+    let surface = at("CreateDirect3D11Device", unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) })?;
+    let surface_device: IDirect3DDevice = at("IDirect3DDevice", surface.cast())?;
+    let pool = at("CreateFreeThreaded", Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &surface_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size,
+    ))?;
+    let result = at("CreateCaptureSession", pool.CreateCaptureSession(&item)).and_then(|session| {
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        let result = at("StartCapture", session.StartCapture())
+            .and_then(|_| next_image(&pool, &device, &context));
+        let _ = session.Close();
+        result
+    });
     let _ = pool.Close();
     let _ = surface_device.Close();
     result
+}
+
+fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Shot<DynamicImage> {
+    // Cold starts and a focus transition can cost several frames. An empty
+    // frame pool is normal while waiting for the first frame.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut frames = 0;
+    let mut black = 0;
+    let mut last_read = None;
+    let mut last_poll = None;
+    while Instant::now() < deadline {
+        match pool.TryGetNextFrame() {
+            Ok(frame) => {
+                frames += 1;
+                let image = read_frame(&frame, device, context);
+                let _ = frame.Close();
+                match image {
+                    Ok(img) if !blank_viewport(&img) => return Ok(img),
+                    Ok(_) => black += 1,
+                    Err(e) => last_read = Some(e),
+                }
+            }
+            Err(e) => last_poll = Some(e.code().0 as u32),
+        }
+        // Avoid repeatedly copying large black textures at the display refresh rate.
+        std::thread::sleep(Duration::from_millis(if frames > 0 { 55 } else { 16 }));
+    }
+    if frames == 0 {
+        return Err(format!("timeout: no frames, last poll HRESULT=0x{:08X}", last_poll.unwrap_or_default()));
+    }
+    Err(format!("timeout: frames={frames} blank={black} last_read={}", last_read.as_deref().unwrap_or("ok")))
 }
 
 fn read_frame(
     frame: &Direct3D11CaptureFrame,
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-) -> Option<DynamicImage> {
-    let size = frame.ContentSize().ok()?;
-    let access: IDirect3DDxgiInterfaceAccess = frame.Surface().ok()?.cast().ok()?;
-    let (w, h) = (u32::try_from(size.Width).ok()?, u32::try_from(size.Height).ok()?);
+) -> Shot<DynamicImage> {
+    let size = at("ContentSize", frame.ContentSize())?;
+    let surface = at("Surface", frame.Surface())?;
+    let access: IDirect3DDxgiInterfaceAccess = at("DXGI surface", surface.cast())?;
+    let (w, h) = (size.Width as u32, size.Height as u32);
     unsafe {
-        let src: ID3D11Texture2D = access.GetInterface().ok()?;
+        let src: ID3D11Texture2D = at("texture", access.GetInterface())?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut desc);
         if w == 0 || h == 0 || w > desc.Width || h > desc.Height
             || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1
             || u64::from(desc.Width) * u64::from(desc.Height) > 64 * 1024 * 1024 {
-            return None;
+            return Err(format!("content={w}x{h}, texture={}x{} format={} samples={}", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count));
         }
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.BindFlags = 0;
         desc.MiscFlags = 0;
         let mut staging = None;
-        device.CreateTexture2D(&desc, None, Some(&mut staging)).ok()?;
-        let staging = staging?;
+        at("CreateTexture2D", device.CreateTexture2D(&desc, None, Some(&mut staging)))?;
+        let staging = staging.ok_or("no staging texture")?;
         context.CopyResource(&staging, &src);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+        at("Map", context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)))?;
         // A texture row may have padding. Copy only the valid ContentSize
         // rectangle, with no borrow of GPU memory surviving Unmap.
         let result = if !mapped.pData.is_null() && mapped.RowPitch >= w * 4 {
@@ -112,9 +176,9 @@ fn read_frame(
                     px[3] = 255;
                 }
             }
-            Some(DynamicImage::ImageRgba8(rgba))
+            Ok(DynamicImage::ImageRgba8(rgba))
         } else {
-            None
+            Err(format!("invalid texture mapping, width={w} pitch={}", mapped.RowPitch))
         };
         context.Unmap(&staging, 0);
         result

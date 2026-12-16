@@ -449,119 +449,173 @@ unsafe fn recent_lnk_for_title(window_title: &str) -> Option<std::path::PathBuf>
     None
 }
 
-/// A successful PrintWindow can still leave the entire GPU viewport black.
-/// Both paths target the same HWND, even when Fairy has already covered it.
-pub fn window_image(hwnd: isize) -> Option<image::DynamicImage> {
-    if hwnd == 0 { return None; }
-    if let Some(img) = print_window(hwnd) {
-        if !super::screen::blank_viewport(&img) {
-            return Some(img);
-        }
+pub(super) fn capture_allowed(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, IsWindow};
+    let mut affinity = 0;
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && (GetWindowDisplayAffinity(hwnd, &mut affinity).is_err() || affinity == 0)
     }
-    super::win_capture::capture(hwnd)
 }
 
-fn print_window(hwnd: isize) -> Option<image::DynamicImage> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    };
-    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-    let hwnd = HWND(hwnd as *mut _);
-    if hwnd.0.is_null() {
+/// Screenshots for computer tools must keep the exact window coordinate space.
+pub fn window_image(raw: isize) -> Option<image::DynamicImage> {
+    capture_target(raw, false)
+}
+
+/// A chat screenshot may show the renderer on its own if the outer frame
+/// cannot be reconstructed at its original position.
+pub(super) fn front_image(raw: isize) -> Option<image::DynamicImage> {
+    capture_target(raw, true)
+}
+
+fn capture_target(raw: isize, allow_surface_only: bool) -> Option<image::DynamicImage> {
+    let hwnd = HWND(raw as *mut _);
+    if !capture_allowed(hwnd) {
+        crate::log!("screenshot: invalid or capture-protected window");
         return None;
     }
-    unsafe {
-        let mut r = RECT::default();
-        GetWindowRect(hwnd, &mut r).ok()?;
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        if w <= 0 || h <= 0 || w as u64 * h as u64 > 64 * 1024 * 1024 {
-            return None;
+    attempt("window", || capture_layers(hwnd, allow_surface_only))
+        .or_else(|| attempt("WGC", || super::win_capture::capture(raw)))
+}
+
+fn capture_layers(hwnd: HWND, allow_surface_only: bool) -> ImageResult {
+    let viewport = super::win_visible::renderer(hwnd);
+    let mut printed = print_window(hwnd);
+    let Some(v) = viewport else { return printed };
+    if let Ok(frame) = &printed {
+        if !v.missing(frame) { return printed; }
+    }
+    if !allow_surface_only && (v.offset.is_none() || printed.is_err()) {
+        return Err("renderer has no matching window coordinates".into());
+    }
+    let owner = HWND(v.owner as *mut _);
+    if !capture_allowed(owner) { return Err("renderer unavailable or capture-protected".into()); }
+    // The transparent foreground HWND may have no capturable GPU
+    // surface of its own. Capture the linked renderer, never the desktop.
+    let surface = attempt("renderer PrintWindow", || print_window(owner))
+        .or_else(|| attempt("renderer WGC", || super::win_capture::capture(v.owner)))
+        .ok_or("no usable renderer frame")?;
+    if super::win_visible::renderer(hwnd) != Some(v) || !capture_allowed(hwnd) || !capture_allowed(owner) {
+        return Err("renderer changed during capture".into());
+    }
+    if let (Ok(frame), Some((x, y))) = (&mut printed, v.offset) {
+        if !v.insert(frame, &surface) { return Err("renderer size changed during capture".into()); }
+        crate::log!("screenshot: restored renderer at {x},{y} in {}x{} frame", frame.width(), frame.height());
+        return printed;
+    }
+    crate::log!("screenshot: outer frame unavailable or misaligned, using renderer only");
+    Ok(surface)
+}
+
+type ImageResult = Result<image::DynamicImage, String>;
+
+fn attempt(method: &str, take: impl FnOnce() -> ImageResult) -> Option<image::DynamicImage> {
+    let started = std::time::Instant::now();
+    match take() {
+        Ok(img) if super::screen::blank_viewport(&img) => {
+            crate::log!("screenshot: {method} blank viewport {}x{} in {:?}", img.width(), img.height(), started.elapsed());
+            None
         }
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(mem, bmp.into());
+        Ok(img) => {
+            crate::log!("screenshot: {method} {}x{} in {:?}", img.width(), img.height(), started.elapsed());
+            Some(img)
+        }
+        Err(e) => {
+            crate::log!("screenshot: {method} unavailable ({e}) in {:?}", started.elapsed());
+            None
+        }
+    }
+}
+
+fn print_window(hwnd: HWND) -> ImageResult {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| format!("GetWindowRect HRESULT=0x{:08X}", e.code().0 as u32))?;
+    gdi_image(r.right - r.left, r.bottom - r.top, |_, mem| {
         const PW_RENDERFULLCONTENT: u32 = 2;
-        let printed = PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down rows
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        SelectObject(mem, old);
-        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        if !printed || lines != h {
-            return None;
+        if !unsafe { PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }.as_bool() {
+            return Err(format!("PrintWindow returned false: {}", std::io::Error::last_os_error()));
         }
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2); // BGRA → RGBA
-            px[3] = 255;
-        }
-        image::RgbaImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgba8)
-    }
+        Ok(())
+    })
 }
 
-/// The whole primary screen (taskbar and Start menu included), copied from the screen DC.
+/// The whole primary screen is reserved for tools that explicitly request it.
 pub fn screen_image() -> Option<image::DynamicImage> {
-    use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, ROP_CODE, SRCCOPY,
-    };
+    use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, ROP_CODE, SRCCOPY};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    gdi_image(w, h, |screen, mem| {
+        unsafe { BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)) }
+            .map_err(|e| e.to_string())
+    }).ok()
+}
+
+use windows::Win32::Graphics::Gdi::HDC;
+
+fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    if w <= 0 || h <= 0 || w as u64 * h as u64 > 64 * 1024 * 1024 {
+        return Err(format!("invalid size {w}x{h}"));
+    }
     unsafe {
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if w <= 0 || h <= 0 {
-            return None;
-        }
         let screen = GetDC(None);
+        if screen.is_invalid() { return Err("GetDC".into()); }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.is_invalid() {
+            ReleaseDC(None, screen);
+            return Err("CreateCompatibleDC".into());
+        }
         let bmp = CreateCompatibleBitmap(screen, w, h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            return Err("CreateCompatibleBitmap".into());
+        }
         let old = SelectObject(mem, bmp.into());
-        let copied = BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)).is_ok();
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down rows
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
+        let result = if old.is_invalid() {
+            Err("SelectObject".to_owned())
+        } else {
+            let result = draw(screen, mem);
+            // GetDIBits requires the bitmap to be deselected, including on
+            // the explicit whole-screen path.
+            SelectObject(mem, old);
+            result
         };
-        let mut buf = vec![0u8; (w * h * 4) as usize];
-        let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
-        SelectObject(mem, old);
+        let pixels = result.and_then(|_| {
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let lines = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+            if lines != h { return Err(format!("GetDIBits {lines}/{h} scanlines")); }
+            Ok(buf)
+        });
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        if !copied || lines == 0 {
-            return None;
-        }
+        let mut buf = pixels?;
         for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2); // BGRA → RGBA
+            px.swap(0, 2);
             px[3] = 255;
         }
         image::RgbaImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgba8)
+            .ok_or_else(|| "invalid pixel buffer".into())
     }
 }
 
-fn window_pid(hwnd: HWND) -> u32 {
+pub(super) fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
