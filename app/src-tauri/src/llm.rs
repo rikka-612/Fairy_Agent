@@ -1,6 +1,8 @@
 //! Streaming and JSON calls to OpenAI-compatible Chat Completions and Responses APIs
 //! (including Sign in with ChatGPT plan-backed `POST /v1/responses`).
 
+mod main_turn;
+
 use crate::config::{Config, ProviderAccount};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -200,9 +202,6 @@ pub(crate) fn clean_reply(text: &str) -> String {
         s.truncate(at);
     }
     let s = strip_leading_time_prefix(s.trim());
-    if s.len() != text.trim().len() {
-        crate::log!("llm: stripped leading timestamp or markup from a reply");
-    }
     s
 }
 
@@ -1226,7 +1225,7 @@ impl Llm {
         channel: &Channel<StreamEvent>,
     ) -> Outcome {
         let slot = if model == cfg.deep_model() { Slot::Deep } else { Slot::Fast };
-        self.stream_inner(cfg, slot, model, cfg.route_for_model(model), effort, messages, tools, channel).await
+        self.stream_inner(cfg, slot, model, cfg.route_for_model(model), effort, messages, tools, channel, None).await
     }
 
     /// `stream` for a slot named outright (model and provider from that slot), where
@@ -1245,7 +1244,7 @@ impl Llm {
             Slot::Fast => (cfg.model.clone(), "fast"),
             Slot::Agent => (cfg.agent_model.clone(), "agent"),
         };
-        self.stream_inner(cfg, slot, &model, cfg.route_for_slot(name), effort, messages, tools, channel).await
+        self.stream_inner(cfg, slot, &model, cfg.route_for_slot(name), effort, messages, tools, channel, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1259,9 +1258,11 @@ impl Llm {
         messages: Vec<Value>,
         tools: Option<Value>,
         channel: &Channel<StreamEvent>,
+        main_attempt: Option<(u64, u8)>,
     ) -> Outcome {
         let tools = tools.map(unique_tools);
-        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_gen = main_attempt.map(|a| a.0).unwrap_or_else(|| self.generation.fetch_add(1, Ordering::SeqCst) + 1);
+        let main = main_attempt.is_some();
         self.last_auth_failed.store(false, Ordering::SeqCst);
         self.last_plan_exhausted.store(false, Ordering::SeqCst);
         let started = std::time::Instant::now();
@@ -1298,6 +1299,7 @@ impl Llm {
                         started,
                         channel,
                         !is_deep,
+                        main,
                     )
                     .await
                 }
@@ -1347,6 +1349,7 @@ impl Llm {
                     started,
                     channel,
                     !is_deep,
+                    main,
                 )
                 .await
             {
@@ -1381,6 +1384,8 @@ impl Llm {
         let mut last_err = None;
         let mut resp_opt = None;
         for (attempt, client) in [(0u8, primary), (1u8, primary), (2u8, alternate)] {
+            // Main chat owns a single retry budget across send, stream and validation.
+            if main_attempt.is_some_and(|(_, n)| n != attempt) { continue; }
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return Outcome::Failed;
             }
@@ -1392,7 +1397,7 @@ impl Llm {
                 Err(e) => {
                     crate::log!("llm: send attempt {attempt} failed for {url}: {e:?}");
                     last_err = Some(e);
-                    if attempt < 2 {
+                    if !main && attempt < 2 {
                         tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 500 })).await;
                     }
                 }
@@ -1423,7 +1428,8 @@ impl Llm {
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut reasoning = String::new();
         let mut last_usage: Option<Value> = None;
-        while let Some(chunk) = stream.next().await {
+        let mut ended = false;
+        'chat: while let Some(chunk) = stream.next().await {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 break; // cancelled or superseded
             }
@@ -1438,9 +1444,27 @@ impl Llm {
                 let Some(data) = line.trim().strip_prefix("data:") else { continue };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    if main {
+                        ended = true;
+                        break 'chat;
+                    }
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    if main { return fail("流中断：模型事件不完整".into()); }
+                    continue;
+                };
+                if main {
+                    if !v["error"].is_null() {
+                        return fail(format!("模型流错误：{}", v["error"]["code"].as_str().unwrap_or("unknown")));
+                    }
+                    if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
+                        if matches!(reason, "length" | "content_filter" | "insufficient_system_resource") {
+                            return fail(format!("模型未完成输出：{reason}"));
+                        }
+                        ended = true;
+                    }
+                }
                 if !v["usage"].is_null() {
                     last_usage = Some(v["usage"].clone());
                 }
@@ -1511,6 +1535,9 @@ impl Llm {
                 }
             }
         }
+        if main && !ended {
+            return fail("流中断：缺少结束标记".into());
+        }
         if let Some(usage) = &last_usage {
             self.record_usage(cfg, &route.provider, model, usage, false);
         }
@@ -1523,6 +1550,9 @@ impl Llm {
                 }
             }
             return Outcome::Tools { calls, content: clean_reply(&content), reasoning, response_items: Vec::new() };
+        }
+        if main && tool_markup_at(&content).is_some() {
+            return fail("回复含有未解析的工具标记".into());
         }
         let Some(content) = final_reply(&content) else { return Outcome::Failed };
         if let Some(d) = live.finish(&content) {
@@ -1552,6 +1582,7 @@ impl Llm {
         started: std::time::Instant,
         channel: &Channel<StreamEvent>,
         is_bg_fast: bool,
+        main: bool,
     ) -> ResponsesAttempt {
         let (instructions, input) = messages_to_responses_input(messages);
         let key = cache_key(&instructions, model, input.first());
@@ -1580,7 +1611,7 @@ impl Llm {
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
         let mut resp_opt = None;
         let mut last_err = None;
-        for attempt in 0..2u8 {
+        for attempt in 0..(if main { 1u8 } else { 2u8 }) {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return ResponsesAttempt::Ok(Outcome::Failed);
             }
@@ -1592,7 +1623,7 @@ impl Llm {
                 Err(e) => {
                     crate::log!("llm responses: send attempt {attempt} failed for {url}: {e:?}");
                     last_err = Some(e);
-                    if attempt == 0 {
+                    if !main && attempt == 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     }
                 }
@@ -1626,6 +1657,7 @@ impl Llm {
         let mut buf: Vec<u8> = Vec::new();
         let mut current_event: Option<String> = None;
         let mut acc = ResponsesStreamAcc::default();
+        let mut ended = false;
         while let Some(chunk) = stream.next().await {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 break;
@@ -1660,7 +1692,16 @@ impl Llm {
                 if data == "[DONE]" {
                     continue;
                 }
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    if main {
+                        acc.failed_message = Some("流中断：模型事件不完整".into());
+                        break;
+                    }
+                    continue;
+                };
+                if v["type"].as_str().or(current_event.as_deref()) == Some("response.completed") {
+                    ended = true;
+                }
                 let elapsed = started.elapsed().as_millis() as u64;
                 if let Err(msg) = acc.feed_event(current_event.as_deref(), &v, elapsed, has_tools, |ev| {
                     let _ = channel.send(ev);
@@ -1673,6 +1714,9 @@ impl Llm {
                     return ResponsesAttempt::MidStreamFailed;
                 }
             }
+        }
+        if main && !ended && acc.failed_message.is_none() {
+            acc.failed_message = Some("流中断：未收到完整响应".into());
         }
         if let Some(err) = acc.failed_message {
             let message = if acc.plan_exhausted {
@@ -1714,6 +1758,10 @@ impl Llm {
                 reasoning: acc.reasoning,
                 response_items: acc.response_items,
             });
+        }
+        if main && tool_markup_at(&acc.content).is_some() {
+            let _ = channel.send(StreamEvent::Error { message: "回复含有未解析的工具标记".into() });
+            return ResponsesAttempt::MidStreamFailed;
         }
         let Some(content) = final_reply(&acc.content) else { return ResponsesAttempt::Ok(Outcome::Failed) };
         if let Some(d) = acc.live.finish(&content) {

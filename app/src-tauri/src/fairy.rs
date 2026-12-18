@@ -2187,6 +2187,7 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
         });
         let confirmed_call = approved.take().map(|pending| pending.call);
         let replaying_approval = confirmed_call.is_some();
+        let mut failure_note = None;
         let outcome = match confirmed_call {
             Some(call) => Outcome::Tools {
                 calls: vec![call], content: String::new(), reasoning: String::new(), response_items: Vec::new(),
@@ -2198,7 +2199,13 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                 } else {
                     turn_cfg.main_effort.clone()
                 };
-                st.fairy.llm.stream_slot(&turn_cfg, llm::Slot::Deep, &effort, msgs, tools, &channel).await
+                if input.is_user() {
+                    let (result, note) = st.fairy.llm.stream_main(&turn_cfg, &effort, msgs, tools, &channel).await;
+                    failure_note = note;
+                    result
+                } else {
+                    st.fairy.llm.stream_slot(&turn_cfg, llm::Slot::Deep, &effort, msgs, tools, &channel).await
+                }
             }
         };
         match outcome {
@@ -2251,8 +2258,8 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                             "apikey".into()
                         });
                         break "当前模型的 API Key 可能已失效、被删除或余额不足（鉴权失败）。你可以直接在下方粘贴新 Key，或随时输入 `/key` 更换。".into();
-                    } else if said.is_empty() {
-                        break "刚才请求模型失败了，请检查网络或代理后重试；如果是 Key 或账号问题，可以输入 `/key` 更换。".into();
+                    } else if let Some(note) = failure_note {
+                        break note.into();
                     }
                 }
                 break String::new();
