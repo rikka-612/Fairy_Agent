@@ -296,7 +296,7 @@ fn normalize_step_tool(fields: &mut serde_json::Map<String, Value>) -> Result<()
     Ok(())
 }
 
-fn step_tool_and_params(
+pub(in crate::computer) fn step_tool_and_params(
     step: &mut Value,
 ) -> Result<Option<(String, &mut serde_json::Map<String, Value>)>, String> {
     let fields = step.as_object_mut().ok_or("批次单步必须是对象")?;

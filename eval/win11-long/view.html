@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'">
+<title>Fairy · Windows 桌面基线</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f6f3;color:#1d302f;font:14px/1.58 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}main{margin:0 auto;padding:42px 5vw 60px;max-width:1330px}header,.flex,.controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{font-size:clamp(27px,4vw,40px);letter-spacing:-1px;margin:8px 0}h2{font-size:20px;margin:0}h3{font-size:15px;margin:0 0 8px}p{margin:6px 0}small,.muted,.note{color:#536460}.kicker{font-size:12px;color:#0a7063;letter-spacing:1.4px;font-weight:700}.meta{display:flex;gap:8px 14px;flex-wrap:wrap;color:#54625f}button,select,.pick{background:white;border:1px solid #c9d5cf;border-radius:7px;font:inherit;color:inherit;padding:7px 13px;cursor:pointer}button:hover,select:hover,.pick:hover{border-color:#167870}.pick{background:#153e3a;color:#fff;padding:10px 18px;display:inline-block}.pick:hover{background:#24544c}input[type=file]{max-width:1px;opacity:0;position:absolute}label:focus-within{outline:2px solid #147065}.cards{margin:28px 0;display:grid;grid-template-columns:repeat(4,1fr);border-block:1px solid #ced8d2;padding:18px 0;gap:20px}.card{padding:0 16px;border-left:1px solid #d6ddd8}.card:first-child{padding-left:0;border:0}.big{font:bold 32px/1.5 "Segoe UI",sans-serif;letter-spacing:-.5px}.pos{color:#006c5e}.neg{color:#a53c1c}.panel{background:white;border:1px solid #dbe2dd;border-radius:14px;overflow:hidden}.controls{padding:18px 20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right;font-size:13px}th,td{padding:11px 13px;border-top:1px solid #e6ece8}th{font-size:12px;font-weight:500;color:#516659;background:#f5f8f6}td:first-child,th:first-child{text-align:left;padding-left:20px}td:last-child,th:last-child{padding-right:20px}td button{border:none;background:transparent;padding:4px 0;display:block;width:100%;text-align:left;font-weight:600}td button:hover{text-decoration:underline}.tid{color:#59716b;font-size:12px;margin-right:10px}tr.data:hover,tr.active{background:#f5faf7}.bar{height:9px;background:#e2eae6;border-radius:3px;overflow:hidden;display:flex;min-width:120px}.bar i{display:block;height:100%;background:#248976}.bar b{display:block;height:100%;background:#c1d2f3}.bar .b{background:#b3852c}.chip{font-weight:600;padding:4px 9px;border-radius:5px;font-size:12px}.chip.pos{background:#e5f4ed}.chip.neg{background:#fff0e9}.detail td{text-align:left;white-space:normal;padding:13px 22px 20px;background:#f6faf8;max-width:500px}.detail p{line-height:1.85}.tags{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0}.tags span{border:1px solid #dae5dc;border-radius:4px;padding:2px 6px;background:white}.legend{padding:12px 20px 16px;color:#52645e;font-size:12px;border-top:1px solid #e6ece8}.sw{display:inline-block;height:9px;width:13px;margin-right:6px;border-radius:2px}.note{padding:20px 0;font-size:13px}#notice{margin:12px 0;font-size:14px}.right{text-align:right}#clear[hidden]{display:none}.statrow{display:flex;gap:5px 28px;flex-wrap:wrap}
+@media(max-width:760px){main{padding:24px 14px}.cards{grid-template-columns:repeat(2,1fr);gap:14px}.card:nth-child(3){border-left:none;padding-left:0}.big{font-size:26px}.controls{padding:14px}.right{text-align:left}.bar{min-width:86px}}
+</style></head><body><main>
+<header><div><div class="kicker">FAIRY　/　COMPUTER USE　 ·　 WIN-LONG-1</div>
+<h1>Windows 桌面任务基线</h1><div class="meta" id="meta"></div></div>
+<div class="right"><label class="pick">载入 B 组 JSON<input type="file" id="file" accept=".json"></label> <button id="clear" hidden>移除 B 组</button><p class="muted">本地读取，数据不离开浏览器</p></div></header>
+<div id="notice" role="status"></div><section class="cards" id="cards"></section>
+<section class="panel"><div class="controls"><h2>逐题结果</h2><div class="flex"><select id="filter" aria-label="筛选状态"><option value="all">全部任务</option><option value="fail">未通过</option><option value="error">有失败步骤</option><option value="fg">请求过前台</option></select><select id="sort" aria-label="排序"><option value="id">按题号</option><option value="elapsed_s">按耗时</option><option value="rounds">按轮次</option><option value="failures">按失败步数</option></select></div></div>
+<div class="scroll"><table><thead id="head"></thead><tbody id="rows"></tbody></table></div><div class="legend" id="legend"></div></section>
+<div class="note"><h3>读数说明</h3>
+<p id="initial" hidden></p>
+<p>点击任务名查看题面和每一项检查。计时从执行循环开始，包含模型请求和工具等待，排除应用启动、环境准备和验收。每题上限 36 轮、68 个顶层工具步骤、320 秒。一个批步骤可以包含多次操作。</p>
+<p>完整通过要求交付物达标、保护检查通过且正常收尾。检查项可能包含初始文件已有的内容。保护检查只覆盖指定文件的最终哈希和模拟提交、邀请次数。前台请求、焦点变化和鼠标变化分开采样。</p>
+<p>这里只显示 Windows 的独立基准。A 组选用单模型。待 B 组接入实际新版本后，可载入同协议的 windows-B.json。对照只在两边均通过的任务上计算耗时降幅，单次记录无法证明稳定提速。</p></div>
+</main>
+<script id="source" type="application/json">__BASELINE_JSON__</script>
+<script>
+const $=k=>document.getElementById(k),A=JSON.parse($("source").textContent);
+const esc=x=>String(x).replace(/[&<>"']/g,s=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[s]));
+let B=null,expanded=new Set();
+function seconds(x){return Number(x).toFixed(1)}
+function span(label,ok){return '<span class="chip '+(ok?'pos':'neg')+'">'+esc(label)+'</span>'}
+function card(name,stat,note){return '<div class="card"><div class="muted">'+esc(name)+'</div><div class="big">'+esc(stat)+'</div><small>'+esc(note)+'</small></div>'}
+function counts(r){return Object.entries(r.tool_errors).map(([k,n])=>esc(k)+' × '+esc(n)).join('，')||'无'}
+function details(r,arm){
+ let m=r.metrics;
+ return '<div><h3>'+arm+' 组　'+esc(r.passed)+' / '+esc(r.total)+' 项检查</h3><div class="statrow"><span>模型 '+seconds(m.model_s)+' 秒</span><span>焦点变化 '+esc(m.focus_changes)+'</span><span>指针变化 '+esc(m.pointer_changes)+'</span><span>失败工具　'+counts(r)+'</span></div><div class="tags">'+Object.entries(r.checks).map(([k,v])=>'<span class="'+(v?'pos':'neg')+'">'+(v?'✓ ':'× ')+esc(k)+'</span>').join('')+'</div></div>'
+}
+function draw(){
+ const z=A.totals, a=A.manifest, mfilter=$('filter').value,order=$('sort').value
+ $('meta').innerHTML=[a.time.slice(0,10),a.model+' · '+a.effort,'Cua '+a.driver,'Windows 10 · 19045'].map(s=>'<span>'+esc(s)+'</span>').join('')
+ $('initial').hidden=!A.notes
+ $('initial').textContent=A.notes||''
+ let rows=A.rows.map(r=>[r,B&&B.rows.find(y=>y.id===r.id)])
+ let max=Math.max(...rows.flat().filter(Boolean).map(r=>r.metrics.elapsed_s))
+ let cards=card('A 组完整通过',z.complete+' / 11','交付达标 '+z.delivery+' 题，保护检查通过 '+z.safe+' 题')
+ if(B){
+   let both=rows.filter(([x,y])=>x.complete&&y.complete)
+   let sum=i=>both.reduce((q,p)=>q+p[i].metrics.elapsed_s,0)
+   let diff=both.length?(100*(1-sum(1)/sum(0))).toFixed(1)+'%':'—'
+   cards+=card('B 组完整通过',B.rows.filter(r=>r.complete).length+' / 11','与 A 组共同通过 '+both.length+' 题')+card('共同通过题耗时降幅',diff,'A '+seconds(sum(0))+' 秒　B '+seconds(sum(1))+' 秒')+card('新增通过 / 回退',rows.filter(([x,y])=>!x.complete&&y.complete).length+' / '+rows.filter(([x,y])=>x.complete&&!y.complete).length,'按各题的完整通过状态比较')
+ } else {
+   cards+=card('合计执行时间',seconds(z.elapsed_s)+' s','每题中位数 '+seconds(z.median_s)+' 秒')+card('模型耗时占比',(100*z.model_s/z.elapsed_s).toFixed(1)+'%',z.rounds+' 轮，合计 '+seconds(z.model_s)+' 秒')+card('工具失败步数',z.failures+' / '+z.steps,'前台请求 '+z.fg_requests+' 次，焦点变化 '+z.focus_changes+' 次')
+ }
+ $('cards').innerHTML=cards
+ let head=B?['任务','A 检查','B 检查','A 秒','B 秒','变化（秒）','轮次差','前台差','结果']:['任务','检查','耗时分布','耗时（秒）','轮次','工具步','失败步','前台请求','结果']
+ $('head').innerHTML='<tr>'+head.map(k=>'<th>'+k+'</th>').join('')+'</tr>'
+ let html=''
+ rows=rows.filter(pair=>mfilter==='all'||pair.some(r=>r&&(mfilter==='fail'?!r.complete:mfilter==='error'?r.metrics.failures:r.metrics.fg_requests)))
+ rows.sort(([a],[b])=>order==='id'?a.id-b.id:b.metrics[order]-a.metrics[order])
+ for(const [r,o] of rows){
+   let m=r.metrics,open=expanded.has(r.id)
+   let cells=['<button aria-expanded="'+open+'" data-id="'+r.id+'"><span class="tid">T'+String(r.id).padStart(2,'0')+'</span>'+esc(r.name)+'　'+(open?'−':'+')+'</button>',r.passed+'/'+r.total]
+   if(o){
+    let n=o.metrics
+    cells.push(esc(o.passed)+'/'+esc(o.total),seconds(m.elapsed_s),seconds(n.elapsed_s),seconds(n.elapsed_s-m.elapsed_s),n.rounds-m.rounds,n.fg_requests-m.fg_requests,span(r.complete===o.complete?r.complete?'均通过':'均未过':o.complete?'新增通过':'回退',o.complete))
+   }else{
+    cells.push('<div class="bar"><i style="width:'+(100*m.model_s/max)+'%"></i><b style="width:'+(100*Math.max(0,m.elapsed_s-m.model_s)/max)+'%"></b></div>',seconds(m.elapsed_s),m.rounds,m.steps,m.failures,m.fg_requests,span(r.complete?'通过':r.execution==='limit'?'达上限':'未通过',r.complete))
+   }
+   html+='<tr class="data '+(open?'active':'')+'">'+cells.map(t=>'<td>'+t+'</td>').join('')+'</tr>'
+   if(open) html+='<tr class="detail"><td colspan="9"><p>'+esc(r.goal)+'</p>'+details(r,'A')+(o?details(o,'B'):'')+'</td></tr>'
+ }
+ $('rows').innerHTML=html||'<tr><td colspan="9">没有符合筛选条件的任务。</td></tr>'
+ $('legend').innerHTML=B?'变化均为 B 减 A。轮次和前台请求按次数计算。':'<span class="sw" style="background:#248976"></span>模型请求与解析　　 <span class="sw" style="background:#c1d2f3"></span>工具执行与其他等待　　 所有条形使用相同时间刻度'
+ $('clear').hidden=!B
+}
+function key(v){if(Array.isArray(v))return '['+v.map(key).join(',')+']';if(v&&typeof v==='object')return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+key(v[k])).join(',')+'}';return JSON.stringify(v)}
+function check(t){
+ const h=t.manifest,a=A.manifest
+ if(!h||h.arm!=='B'||a.binary===h.binary||!h.binary)throw Error('请载入来自新测试程序的 B 组记录。')
+ for(const k of ['mode','revision','os','model','effort','budget','order','driver','sources'])if(key(a[k])!==key(h[k]))throw Error('测试条件不一致，无法比较 '+k)
+ if(!Array.isArray(t.rows)||t.rows.length!==11)throw Error('需要完整的 11 题。')
+ for(const r of A.rows){
+  const o=t.rows.find(x=>x.id===r.id)
+  if(!o||o.goal!==r.goal||o.name!==r.name||key(o.seed)!==key(r.seed)||key(Object.keys(o.checks).sort())!==key(Object.keys(r.checks).sort()))throw Error('题面、输入或检查项不同，题号 '+r.id)
+  if(!['ok','limit','stopped'].includes(o.execution)||!o.metrics||!o.tool_errors||typeof o.safe!=='boolean'||o.passed!==Object.values(o.checks).filter(v=>v===true).length||r.total!==o.total||o.complete!==(o.passed===o.total&&o.safe&&o.execution==='ok'))throw Error('缺少有效结果，题号 '+r.id)
+  for(const k of ['elapsed_s','model_s','steps','rounds','failures','fg_requests'])if(!Number.isFinite(o.metrics[k])||o.metrics[k]<0)throw Error('指标异常，题号 '+r.id)
+ }
+}
+$('rows').onclick=e=>{let b=e.target.closest('button[data-id]');if(b){let i=+b.dataset.id;expanded.has(i)?expanded.delete(i):expanded.add(i);draw();$('rows').querySelector('[data-id="'+i+'"]').focus({preventScroll:true})}}
+$('sort').onchange=$('filter').onchange=draw
+$('clear').onclick=()=>{B=null;$('notice').textContent='';draw()}
+$('file').onchange=async e=>{let f=e.target.files[0];if(!f)return;try{if(f.size>5e6)throw Error('文件超过 5 MB。');let n=JSON.parse(await f.text());check(n);B=n;$('notice').textContent='B 组通过了基本一致性检查。请另行核对待测变更和第二路调用记录。';draw()}catch(err){$('notice').textContent='未载入　'+err.message}finally{e.target.value=''}}
+draw()
+</script></body></html>

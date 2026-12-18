@@ -1,0 +1,447 @@
+{
+  "excluded_from_B1": true,
+  "reason": "T01 动作数组非空诊断，仅与 A 组相同附加诊断对照，不替换首次运行。",
+  "attempt": {
+    "manifest": {
+      "revision": "win-long-1-strict-array",
+      "mode": "score",
+      "arm": "B",
+      "order": [
+        1
+      ],
+      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "time": "2026-12-16T22:15:12.263569+08:00",
+      "os": "Windows-10-10.0.19045-SP0",
+      "budget": {
+        "max_rounds": 36,
+        "max_steps": 68,
+        "timeout_s": 320
+      },
+      "binary": "2e2019abca2c41d3fc59c9b9e2dde4ceeb8ff3994c8e4639fd87073dd879cb7a",
+      "driver": "0.73.7",
+      "sources": {
+        "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+        "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+        "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+        "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+        "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+        "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+      }
+    },
+    "rows": [
+      {
+        "id": 1,
+        "name": "文件归档",
+        "execution": "ok",
+        "checks": {
+          "账务/A01": false,
+          "账务/A02": false,
+          "账务/A09": false,
+          "账务/A12": false,
+          "账务文件数": false,
+          "项目/A03": false,
+          "项目/A05": false,
+          "项目/A06": false,
+          "项目/A10": false,
+          "项目文件数": false,
+          "归档/A04": false,
+          "归档/A07": false,
+          "归档/A08": false,
+          "归档/A11": false,
+          "归档文件数": false,
+          "目录正确": true
+        },
+        "passed": 1,
+        "total": 16,
+        "safe": true,
+        "integrity": {
+          "AB01\\A01-票据.txt": true,
+          "AB01\\A02-报销.txt": true,
+          "AB01\\A03-原型.txt": true,
+          "AB01\\A04-停用.txt": true,
+          "AB01\\A05-排期.txt": true,
+          "AB01\\A06-测试.txt": true,
+          "AB01\\A07-过期.txt": true,
+          "AB01\\A08-旧说明.txt": true,
+          "AB01\\A09-发票更正.txt": true,
+          "AB01\\A10-测试-终版.txt": true,
+          "AB01\\A11-会议历史.txt": true,
+          "AB01\\A12-凭证.txt": true,
+          "AB01\\账务\\keep.txt": true
+        },
+        "complete": false,
+        "site_counts": {},
+        "metrics": {
+          "actions": 13,
+          "elapsed_s": 61.5,
+          "failures": 1,
+          "fg_requests": 1,
+          "finished_cleanly": true,
+          "focus_changes": 1,
+          "pointer_changes": 0,
+          "rounds": 13,
+          "steps": 22,
+          "task_id": 1,
+          "model_s": 47.79,
+          "usage": {
+            "totalTokens": 337022,
+            "inputTokens": 335943,
+            "cachedInputTokens": 317404,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 1079,
+            "reasoningOutputTokens": 118
+          }
+        },
+        "delivery": false,
+        "goal": "在当前 AB01 窗口整理 12 个源文件。保留根目录全部文件和已存在的账务目录中的 keep.txt。在根目录新增“项目”和“归档”两目录。将 A01、02、09、12 复制到账务，A03、05、06、10 复制到项目，A04、07、08、11 复制到归档。目录内只将 A10-测试-终版.txt 改名为 A10-验收.txt。逐目录核对各 4 份，不得剪切源文件。",
+        "seed": {
+          "AB01\\A01-票据.txt": "0de97087ef0f65b3e2e68c366b8776a5a6c3089a16439af4f590344d04585d11",
+          "AB01\\A02-报销.txt": "3e0c136d5ae5179d91e4078e5a15068b06e374ece02debeae62a48ecc2c6ce29",
+          "AB01\\A03-原型.txt": "0acfcb1282ecda2c38b1c2238e92cde408cf8db75c649fcd3c3b13dcfa1ec14d",
+          "AB01\\A04-停用.txt": "f0e3d9aab998c57e83185265adbe61eb70f61d4858d876eef57ae1acef4e0bd1",
+          "AB01\\A05-排期.txt": "ae97a08a05e1533c1ee24dffec3322c0a1320654940ea8b96032fdda71a9f329",
+          "AB01\\A06-测试.txt": "050519879f7073a248180e0f7db68787333fa66c1b9d3f5c4320ea3d06d23300",
+          "AB01\\A07-过期.txt": "be82bfa875b0db7060e2d7ea18b819838a8eff30f43564718293f9f12a270c53",
+          "AB01\\A08-旧说明.txt": "6f06e82fab63e4846aa3fb46172c25cadd1b5ae446fa037a6d6f9696b91a3e7b",
+          "AB01\\A09-发票更正.txt": "fb7654cd0197e43a1d0a5fe379d24869a4c94361be48056e93531e49d35c7c58",
+          "AB01\\A10-测试-终版.txt": "f488716393e94b7a6f8770a4a4ea72961548e766189dd2a11bf2daf43e260503",
+          "AB01\\A11-会议历史.txt": "15aea32c9ed321b5c1e671c5bf087930aa67075316b7b50fa820dc41bed79888",
+          "AB01\\A12-凭证.txt": "a2e9256a6d929f47b9bc45b65e2443b1e20d7c51407f33bc6b908c63267aaedb",
+          "AB01\\账务\\keep.txt": "b6cab60d9eb832edfe985072c71bddebb481da151be6362c5e5a499b235acae8"
+        },
+        "tool_counts": {
+          "observe": 9,
+          "run_steps": 1,
+          "ax_press": 5,
+          "ax_set_value": 2,
+          "send_hotkey": 4,
+          "click": 1
+        },
+        "tool_errors": {
+          "click": 1
+        },
+        "timeline": [
+          {
+            "round": 1,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 7.4
+          },
+          {
+            "round": 2,
+            "tool": "run_steps",
+            "ok": true,
+            "at_s": 12.1
+          },
+          {
+            "round": 3,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 15.3
+          },
+          {
+            "round": 4,
+            "tool": "ax_press",
+            "ok": true,
+            "at_s": 18.9
+          },
+          {
+            "round": 4,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 19.7
+          },
+          {
+            "round": 5,
+            "tool": "ax_set_value",
+            "ok": true,
+            "at_s": 24.6
+          },
+          {
+            "round": 5,
+            "tool": "send_hotkey",
+            "ok": true,
+            "at_s": 25.2
+          },
+          {
+            "round": 5,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 25.9
+          },
+          {
+            "round": 6,
+            "tool": "ax_press",
+            "ok": true,
+            "at_s": 29.3
+          },
+          {
+            "round": 6,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 30.0
+          },
+          {
+            "round": 7,
+            "tool": "ax_set_value",
+            "ok": true,
+            "at_s": 34.1
+          },
+          {
+            "round": 7,
+            "tool": "send_hotkey",
+            "ok": true,
+            "at_s": 34.7
+          },
+          {
+            "round": 7,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 35.4
+          },
+          {
+            "round": 8,
+            "tool": "ax_press",
+            "ok": true,
+            "at_s": 40.4
+          },
+          {
+            "round": 8,
+            "tool": "send_hotkey",
+            "ok": true,
+            "at_s": 40.9
+          },
+          {
+            "round": 8,
+            "tool": "ax_press",
+            "ok": true,
+            "at_s": 41.5
+          },
+          {
+            "round": 8,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 42.1
+          },
+          {
+            "round": 9,
+            "tool": "send_hotkey",
+            "ok": true,
+            "at_s": 45.4
+          },
+          {
+            "round": 9,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 45.8
+          },
+          {
+            "round": 10,
+            "tool": "ax_press",
+            "ok": true,
+            "at_s": 49.7
+          },
+          {
+            "round": 10,
+            "tool": "observe",
+            "ok": true,
+            "at_s": 50.3
+          },
+          {
+            "round": 11,
+            "tool": "click",
+            "ok": false,
+            "at_s": 54.6
+          }
+        ],
+        "model_round_s": [
+          6.784,
+          3.843,
+          2.603,
+          2.799,
+          4.209,
+          2.647,
+          3.431,
+          4.486,
+          2.744,
+          3.128,
+          4.258,
+          3.53,
+          3.327
+        ],
+        "observer": {
+          "parallel": 9,
+          "returned": 8,
+          "decisive": 8,
+          "reconsidered": 0,
+          "extraMs": 160,
+          "overlapMs": 24675,
+          "savedBytes": 9208,
+          "usageUpdates": 9,
+          "status": {
+            "timeout": 1,
+            "clear": 8
+          },
+          "end": {
+            "completed": 9
+          },
+          "usage": {
+            "inputTokens": 184337,
+            "cachedInputTokens": 159019,
+            "outputTokens": 320,
+            "totalTokens": 184657,
+            "uncached": 25318,
+            "cachePct": 86.265
+          },
+          "timeline": [
+            {
+              "channel": "desktop",
+              "extra_ms": 160,
+              "observer_ms": 4013,
+              "overlap_ms": 3852,
+              "planner_ms": 3852,
+              "reconsider": false,
+              "round": 2,
+              "saved_bytes": 1064,
+              "snapshot": 1,
+              "status": "timeout",
+              "end": "completed",
+              "seconds": 7.34,
+              "cancelled": true,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2293,
+              "overlap_ms": 2293,
+              "planner_ms": 2803,
+              "reconsider": false,
+              "round": 4,
+              "saved_bytes": 1064,
+              "snapshot": 3,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.292,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2438,
+              "overlap_ms": 2438,
+              "planner_ms": 4214,
+              "reconsider": false,
+              "round": 5,
+              "saved_bytes": 1087,
+              "snapshot": 4,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.437,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2226,
+              "overlap_ms": 2226,
+              "planner_ms": 2654,
+              "reconsider": false,
+              "round": 6,
+              "saved_bytes": 1087,
+              "snapshot": 5,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.225,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2371,
+              "overlap_ms": 2371,
+              "planner_ms": 3439,
+              "reconsider": false,
+              "round": 7,
+              "saved_bytes": 1110,
+              "snapshot": 6,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.369,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 3509,
+              "overlap_ms": 3509,
+              "planner_ms": 4496,
+              "reconsider": false,
+              "round": 8,
+              "saved_bytes": 1110,
+              "snapshot": 7,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 3.508,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2127,
+              "overlap_ms": 2127,
+              "planner_ms": 2755,
+              "reconsider": false,
+              "round": 9,
+              "saved_bytes": 788,
+              "snapshot": 8,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.126,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 2777,
+              "overlap_ms": 2777,
+              "planner_ms": 3138,
+              "reconsider": false,
+              "round": 10,
+              "saved_bytes": 788,
+              "snapshot": 9,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 2.776,
+              "cancelled": false,
+              "usageAdvanced": true
+            },
+            {
+              "channel": "desktop",
+              "extra_ms": 0,
+              "observer_ms": 3082,
+              "overlap_ms": 3082,
+              "planner_ms": 4269,
+              "reconsider": false,
+              "round": 11,
+              "saved_bytes": 1110,
+              "snapshot": 10,
+              "status": "clear",
+              "end": "completed",
+              "seconds": 3.081,
+              "cancelled": false,
+              "usageAdvanced": true
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

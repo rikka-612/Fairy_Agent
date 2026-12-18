@@ -1,0 +1,4 @@
+# The A/B manifest verifies the six protocol scripts byte for byte.
+*.py text eol=lf
+*.html text eol=lf
+*.json text eol=lf

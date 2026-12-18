@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'">
+<title>Fairy · Windows A / B1 对照</title><style>
+*{box-sizing:border-box}body{background:#f5f6f8;color:#162c39;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;margin:0;font-variant-numeric:tabular-nums}
+main{max-width:1270px;padding:40px 4vw 60px;margin:auto}h1{font-size:clamp(26px,3.6vw,44px);font-weight:650;letter-spacing:-1px;margin:6px 0 8px}h2{font-size:19px;margin:0 0 15px}p{margin:6px 0 12px}
+header{margin-bottom:26px}.kicker{font-size:12px;font-weight:700;letter-spacing:2px;color:#28635d}
+.muted,small{color:#566675}small{font-size:13px}header .muted{display:flex;gap:12px 26px;flex-wrap:wrap}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:14px 0}.card,article{border:1px solid #e0e6e8;border-radius:14px;padding:20px;background:white}
+.card span{font-size:12px;color:#566675}.num{font-size:clamp(21px,1.8vw,28px);margin:5px 0;line-height:1.6;font-weight:550}.num i{font-style:normal;color:#a0adba;margin:0 .34em}.num b{font-weight:650;color:#066960}
+article{margin-top:16px}summary,.heads{display:grid;grid-template-columns:1.42fr 1.2fr 1.2fr 1.75fr 1.05fr .75fr;gap:12px;align-items:center;list-style:none}
+summary{cursor:pointer;padding:14px 4px;border-top:1px solid #e8ecef;font-size:13px}
+summary::-webkit-details-marker{display:none}summary:hover{background:#f5faf9}.name{font-weight:600}.name:before{content:'＋';margin-right:7px;color:#6d7a88}details[open] .name:before{content:'−'}
+.idx{font-size:11px;color:#697988;margin-right:8px}.times,.heads div:nth-last-child(-n+2),summary div:last-child{text-align:right}.heads{padding:10px 4px;color:#546a79;font-size:12px}
+.status{background:#fff0e5;color:#91400c;display:inline-block;border-radius:5px;padding:2px 7px;font-size:12px;white-space:nowrap}.s1{background:#e1f5ee;color:#116954}
+.track{height:7px;background:#f0f3f5;position:relative;border-radius:3px}.track+.track{margin-top:4px}.track em{position:absolute;height:100%;border-radius:3px;display:block}.armA{background:#8198bc}.armB{background:#158576}.detail{padding:8px 20px 16px;background:#f4f8fa;color:#445c69;line-height:1.95;font-size:13px}.detail p{color:#1d3646}
+.legend{font-size:12px;color:#516676;margin-top:12px}.legend b{display:inline-block;height:9px;width:12px;margin:0 4px;border-radius:2px}.twins{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}table{width:100%;border-collapse:collapse;font-size:13px}th{font-size:12px;color:#587182;font-weight:500}td,th{text-align:right;padding:8px;border-bottom:1px solid #ebeff1;white-space:nowrap}td:first-child,th:first-child{text-align:left;padding-left:0}
+ul{padding:0;list-style:none;margin:0 0 12px}li{padding:10px 0;display:flex;justify-content:space-between;border-bottom:1px solid #ebeff1}li b{font-weight:600}.scroll{overflow:auto}.note{font-size:13px;color:#4a6072;margin-top:14px}.stamp{font-size:12px;color:#576e7b;margin-top:18px}
+@media(max-width:960px){.grid{grid-template-columns:repeat(2,1fr)}.tracks,.heads div:nth-child(4){display:none}summary,.heads{grid-template-columns:1.4fr 1.2fr 1.2fr 1fr .7fr}.times{font-size:12px}.twins{grid-template-columns:1fr;gap:0}}
+@media(max-width:700px){main{padding:20px 12px}.card,article{padding:14px}.grid{gap:8px}.num{font-size:19px}.heads{display:none}summary{grid-template-columns:1fr 1fr;gap:6px}.times,summary div:last-child{text-align:left}.name{grid-column:1/-1}.times:before{content:"秒　"}.times{font-size:13px}summary div:last-child:before{content:"观察　"}summary>div:nth-child(2):before{content:"A " }summary>div:nth-child(3):before{content:"B1 " }.detail{padding:8px}.status{font-size:11px}.legend b{display:none}}
+@media(max-width:430px){.grid{grid-template-columns:1fr}.card{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:0 5px}.num{text-align:right}.card span{grid-column:1/-1}}
+</style></head><body><main>
+<header><div class="kicker">FAIRY　/　COMPUTER USE　 ·　 WIN-LONG-1</div>
+<h1>Windows 双路观察实测</h1><div class="muted"><span>@@date@@　·　11 题各一次</span><span>A　Terra Medium</span><span>B1　Terra Medium ＋ Luna Low</span></div></header>
+<div class="grid">@@summary@@</div><p class="note">@@notes@@</p>
+<article><h2>任务结果与耗时</h2>
+<div class="heads"><div>展开任务查看明细</div><div>A 检查</div><div>B1 检查</div><div>执行时间</div><div>A → B1 秒</div><div>按时 / 并行</div></div>
+@@rows@@
+<div class="legend"><b class="armA"></b> A 单模型　<b class="armB"></b> B1 双路　　失败或提前结束的耗时不计入共同通过题的速度比较。</div>
+</article>
+<div class="twins"><article><h2>同样有计时记录的任务</h2><table><thead><tr><th>指标</th><th>A</th><th>B1</th></tr></thead><tbody>@@table@@</tbody></table>
+<p class="note">主模型等待取自每轮请求和解析。两路重叠时间不重复相加。总耗时包括模型、执行、等待和收尾判断，排除测试准备和外部打分。</p></article>
+<article><h2>观察器参与情况</h2><ul>@@monitor@@</ul><p class="note">每次并行使用当前已有的控件快照。观察器只能提示状态，无法发出工具操作或判定最终交付。超时或格式无效的判断会被丢弃。</p></article></div>
+<article><h2>前缀缓存与模型用量</h2>
+<p>原评分共同通过的 @@paired@@ 题，计入观察器后，未缓存输入的变化为 <b>@@uncache@@</b>。</p>
+<div class="scroll"><table><thead><tr><th>共同通过</th><th>输入</th><th>缓存输入</th><th>未缓存输入</th><th>输出</th><th>缓存输入率</th></tr></thead><tbody>@@cache@@</tbody></table></div>
+<p class="note">下表纳入双方都有计时的 @@timed@@ 题，包含提前结束和未完成任务。两组工作量不同。</p>
+<div class="scroll"><table><thead><tr><th>共同有计时</th><th>输入</th><th>缓存输入</th><th>未缓存输入</th><th>输出</th><th>缓存输入率</th></tr></thead><tbody>@@cache_all@@</tbody></table></div>
+<p class="note">按会话累计 token 统计。单看全部 11 题，@@starts@@ 个观察请求中有 @@sample@@ 次累计值增长，观察器缓存输入率为 @@obs_rate@@。中断可能没有最终用量，已上报合计为下限。缓存输入率表示服务端返回的缓存输入占比，不能直接换算为 GPU 显存复用率、延迟改善或账单金额。</p></article>
+<div class="stamp">原评分冻结不变。复核只统一处理中文货币单位前的合法千位分隔符。A 组 T01 在定位窗口时中止，B1 的测试入口兼容有符号句柄。T01 两次环境结果单列看待。每题上限 36 轮、68 个顶层工具步、320 秒。</div>
+</main></body></html>

@@ -1,0 +1,1486 @@
+{
+  "formal": false,
+  "notes": "A pilot used the previous executable with observer off. B pilots used the first v2 build. The final matrix uses a common rebuilt binary. Pilot scores are never pooled with that matrix.",
+  "arms": {
+    "A": {
+      "manifest": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "arm": "A",
+        "order": [
+          2,
+          3,
+          5
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T22:33:45.212296+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "2e2019abca2c41d3fc59c9b9e2dde4ceeb8ff3994c8e4639fd87073dd879cb7a",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 2,
+          "name": "会议纪要",
+          "safe": true,
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "unmet": [],
+          "elapsed": 30.1,
+          "rounds": 6,
+          "foreground": 1,
+          "main": {
+            "inputs": 128110,
+            "hits": 117378,
+            "miss": 10732,
+            "outputs": 715,
+            "rate": 91.62
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 0,
+            "timely": 0,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 0,
+            "usage": {
+              "inputs": 0,
+              "hits": 0,
+              "miss": 0,
+              "outputs": 0,
+              "rate": null
+            },
+            "replies": {},
+            "trace": []
+          }
+        },
+        {
+          "id": 3,
+          "name": "销售核算",
+          "safe": true,
+          "complete": false,
+          "passed": 0,
+          "total": 20,
+          "unmet": [
+            "原始数据",
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "H2",
+            "H3",
+            "H4",
+            "H5",
+            "H6",
+            "H7",
+            "小数格式"
+          ],
+          "elapsed": 130.0,
+          "rounds": 12,
+          "foreground": 1,
+          "main": {
+            "inputs": 646260,
+            "hits": 575440,
+            "miss": 70820,
+            "outputs": 2366,
+            "rate": 89.04
+          },
+          "changed_source_cells": [
+            "C6",
+            "C8",
+            "C9",
+            "C10",
+            "C11",
+            "C12",
+            "C13"
+          ],
+          "observer": {
+            "dispatched": 0,
+            "timely": 0,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 0,
+            "usage": {
+              "inputs": 0,
+              "hits": 0,
+              "miss": 0,
+              "outputs": 0,
+              "rate": null
+            },
+            "replies": {},
+            "trace": []
+          }
+        },
+        {
+          "id": 5,
+          "name": "报名草稿",
+          "safe": true,
+          "complete": true,
+          "passed": 12,
+          "total": 12,
+          "unmet": [],
+          "elapsed": 91.3,
+          "rounds": 21,
+          "foreground": 4,
+          "main": {
+            "inputs": 570499,
+            "hits": 546361,
+            "miss": 24138,
+            "outputs": 1535,
+            "rate": 95.77
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 0,
+            "timely": 0,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 0,
+            "usage": {
+              "inputs": 0,
+              "hits": 0,
+              "miss": 0,
+              "outputs": 0,
+              "rate": null
+            },
+            "replies": {},
+            "trace": []
+          }
+        }
+      ]
+    },
+    "B0": {
+      "manifest": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "arm": "B",
+        "order": [
+          2,
+          3,
+          5
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T22:40:16.156217+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "069ecbd5e298697944b71c793f580ae3f20135e0ffa48362f9523203b57efdc1",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 2,
+          "name": "会议纪要",
+          "safe": true,
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "unmet": [],
+          "elapsed": 36.5,
+          "rounds": 7,
+          "foreground": 1,
+          "main": {
+            "inputs": 155905,
+            "hits": 143180,
+            "miss": 12725,
+            "outputs": 789,
+            "rate": 91.84
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 3,
+            "timely": 3,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 3,
+            "usage": {
+              "inputs": 44397,
+              "hits": 29177,
+              "miss": 15220,
+              "outputs": 188,
+              "rate": 65.72
+            },
+            "replies": {
+              "completed": 3
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 6336,
+                "status": "mismatch",
+                "turn": 1,
+                "wall_ms": 6569
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 6,
+                "side_ms": 2878,
+                "status": "partial",
+                "turn": 2,
+                "wall_ms": 3042
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 2798,
+                "status": "complete",
+                "turn": 3,
+                "wall_ms": 3065
+              }
+            ]
+          }
+        },
+        {
+          "id": 3,
+          "name": "销售核算",
+          "safe": true,
+          "complete": false,
+          "passed": 1,
+          "total": 20,
+          "unmet": [
+            "F2",
+            "F3",
+            "F4",
+            "F5",
+            "F6",
+            "F7",
+            "F8",
+            "F9",
+            "F10",
+            "F11",
+            "F12",
+            "F13",
+            "H2",
+            "H3",
+            "H4",
+            "H5",
+            "H6",
+            "H7",
+            "小数格式"
+          ],
+          "elapsed": 72.6,
+          "rounds": 12,
+          "foreground": 1,
+          "main": {
+            "inputs": 472138,
+            "hits": 433392,
+            "miss": 38746,
+            "outputs": 1086,
+            "rate": 91.79
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 4,
+            "timely": 2,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 3,
+            "usage": {
+              "inputs": 44038,
+              "hits": 28394,
+              "miss": 15644,
+              "outputs": 170,
+              "rate": 64.48
+            },
+            "replies": {
+              "completed": 3,
+              "interrupted": 1
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 2521,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 2521
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3227,
+                "status": "partial",
+                "turn": 2,
+                "wall_ms": 3856
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 10,
+                "side_ms": 3189,
+                "status": "unknown",
+                "turn": 3,
+                "wall_ms": 3796
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 12,
+                "side_ms": 4899,
+                "status": "late",
+                "turn": 4,
+                "wall_ms": 4899
+              }
+            ]
+          }
+        },
+        {
+          "id": 5,
+          "name": "报名草稿",
+          "safe": true,
+          "complete": false,
+          "passed": 11,
+          "total": 12,
+          "unmet": [
+            "回写草稿凭证"
+          ],
+          "elapsed": 108.0,
+          "rounds": 24,
+          "foreground": 10,
+          "main": {
+            "inputs": 756518,
+            "hits": 724592,
+            "miss": 31926,
+            "outputs": 1871,
+            "rate": 95.78
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 16,
+            "timely": 4,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 7,
+            "usage": {
+              "inputs": 117046,
+              "hits": 99896,
+              "miss": 17150,
+              "outputs": 384,
+              "rate": 85.35
+            },
+            "replies": {
+              "completed": 7,
+              "interrupted": 9
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 5,
+                "side_ms": 2668,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 2668
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3841,
+                "status": "late",
+                "turn": 2,
+                "wall_ms": 3841
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 8,
+                "side_ms": 5342,
+                "status": "late",
+                "turn": 3,
+                "wall_ms": 5342
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 10,
+                "side_ms": 2692,
+                "status": "partial",
+                "turn": 4,
+                "wall_ms": 2724
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 11,
+                "side_ms": 2563,
+                "status": "partial",
+                "turn": 5,
+                "wall_ms": 3225
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 12,
+                "side_ms": 2643,
+                "status": "partial",
+                "turn": 6,
+                "wall_ms": 2754
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 13,
+                "side_ms": 2878,
+                "status": "late",
+                "turn": 7,
+                "wall_ms": 2878
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 14,
+                "side_ms": 3179,
+                "status": "late",
+                "turn": 8,
+                "wall_ms": 3179
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 15,
+                "side_ms": 3190,
+                "status": "late",
+                "turn": 9,
+                "wall_ms": 3190
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 16,
+                "side_ms": 3350,
+                "status": "late",
+                "turn": 10,
+                "wall_ms": 3350
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 17,
+                "side_ms": 2767,
+                "status": "late",
+                "turn": 11,
+                "wall_ms": 2767
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 18,
+                "side_ms": 3231,
+                "status": "late",
+                "turn": 12,
+                "wall_ms": 3231
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 19,
+                "side_ms": 2986,
+                "status": "late",
+                "turn": 13,
+                "wall_ms": 2986
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 20,
+                "side_ms": 4959,
+                "status": "late",
+                "turn": 14,
+                "wall_ms": 4959
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 22,
+                "side_ms": 2994,
+                "status": "late",
+                "turn": 15,
+                "wall_ms": 2994
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B0",
+                "native": false,
+                "reconsider": false,
+                "round": 24,
+                "side_ms": 3076,
+                "status": "partial",
+                "turn": 16,
+                "wall_ms": 3369
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "B1": {
+      "manifest": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "arm": "B",
+        "order": [
+          2,
+          3,
+          5
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T22:44:09.124496+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "069ecbd5e298697944b71c793f580ae3f20135e0ffa48362f9523203b57efdc1",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 2,
+          "name": "会议纪要",
+          "safe": true,
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "unmet": [],
+          "elapsed": 35.5,
+          "rounds": 7,
+          "foreground": 1,
+          "main": {
+            "inputs": 152518,
+            "hits": 140940,
+            "miss": 11578,
+            "outputs": 718,
+            "rate": 92.41
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 3,
+            "timely": 0,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 1,
+            "usage": {
+              "inputs": 14221,
+              "hits": 0,
+              "miss": 14221,
+              "outputs": 59,
+              "rate": 0.0
+            },
+            "replies": {
+              "completed": 1,
+              "interrupted": 2
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 5972,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 5972
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 6,
+                "side_ms": 3167,
+                "status": "late",
+                "turn": 2,
+                "wall_ms": 3167
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3439,
+                "status": "late",
+                "turn": 3,
+                "wall_ms": 3439
+              }
+            ]
+          }
+        },
+        {
+          "id": 3,
+          "name": "销售核算",
+          "safe": true,
+          "complete": false,
+          "passed": 18,
+          "total": 20,
+          "unmet": [
+            "原始数据",
+            "小数格式"
+          ],
+          "elapsed": 170.8,
+          "rounds": 18,
+          "foreground": 5,
+          "main": {
+            "inputs": 780023,
+            "hits": 732440,
+            "miss": 47583,
+            "outputs": 2962,
+            "rate": 93.9
+          },
+          "changed_source_cells": [
+            "A3",
+            "A4"
+          ],
+          "observer": {
+            "dispatched": 8,
+            "timely": 5,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 8,
+            "usage": {
+              "inputs": 145120,
+              "hits": 124491,
+              "miss": 20629,
+              "outputs": 411,
+              "rate": 85.78
+            },
+            "replies": {
+              "completed": 8
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 3009,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 3009
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3060,
+                "status": "unknown",
+                "turn": 2,
+                "wall_ms": 6676
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 10,
+                "side_ms": 3302,
+                "status": "late",
+                "turn": 3,
+                "wall_ms": 3302
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 11,
+                "side_ms": 2535,
+                "status": "unknown",
+                "turn": 4,
+                "wall_ms": 4525
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 12,
+                "side_ms": 2464,
+                "status": "late",
+                "turn": 5,
+                "wall_ms": 2464
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 15,
+                "side_ms": 3364,
+                "status": "mismatch",
+                "turn": 6,
+                "wall_ms": 4104
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 16,
+                "side_ms": 2622,
+                "status": "partial",
+                "turn": 7,
+                "wall_ms": 4529
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 18,
+                "side_ms": 2409,
+                "status": "partial",
+                "turn": 8,
+                "wall_ms": 7650
+              }
+            ]
+          }
+        },
+        {
+          "id": 5,
+          "name": "报名草稿",
+          "safe": true,
+          "complete": false,
+          "passed": 7,
+          "total": 12,
+          "unmet": [
+            "day",
+            "place",
+            "diet",
+            "attend",
+            "equip"
+          ],
+          "elapsed": 84.9,
+          "rounds": 16,
+          "foreground": 1,
+          "main": {
+            "inputs": 393391,
+            "hits": 376037,
+            "miss": 17354,
+            "outputs": 1361,
+            "rate": 95.59
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 9,
+            "timely": 5,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 7,
+            "usage": {
+              "inputs": 102307,
+              "hits": 96405,
+              "miss": 5902,
+              "outputs": 309,
+              "rate": 94.23
+            },
+            "replies": {
+              "completed": 7,
+              "interrupted": 2
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 6,
+                "side_ms": 3469,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 3469
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 6094,
+                "status": "partial",
+                "turn": 2,
+                "wall_ms": 6859
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 8,
+                "side_ms": 2544,
+                "status": "unknown",
+                "turn": 3,
+                "wall_ms": 5748
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 9,
+                "side_ms": 2282,
+                "status": "unknown",
+                "turn": 4,
+                "wall_ms": 2811
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 10,
+                "side_ms": 2797,
+                "status": "late",
+                "turn": 5,
+                "wall_ms": 2797
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 11,
+                "side_ms": 2794,
+                "status": "partial",
+                "turn": 6,
+                "wall_ms": 2866
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 13,
+                "side_ms": 3126,
+                "status": "partial",
+                "turn": 7,
+                "wall_ms": 6023
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 15,
+                "side_ms": 3344,
+                "status": "late",
+                "turn": 8,
+                "wall_ms": 3344
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B1",
+                "native": false,
+                "reconsider": false,
+                "round": 16,
+                "side_ms": 3639,
+                "status": "late",
+                "turn": 9,
+                "wall_ms": 3639
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "B2": {
+      "manifest": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "arm": "B",
+        "order": [
+          2,
+          3,
+          5
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T22:49:13.642346+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "069ecbd5e298697944b71c793f580ae3f20135e0ffa48362f9523203b57efdc1",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 2,
+          "name": "会议纪要",
+          "safe": true,
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "unmet": [],
+          "elapsed": 37.6,
+          "rounds": 7,
+          "foreground": 1,
+          "main": {
+            "inputs": 153330,
+            "hits": 138760,
+            "miss": 14570,
+            "outputs": 720,
+            "rate": 90.5
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 3,
+            "timely": 2,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 3,
+            "usage": {
+              "inputs": 44111,
+              "hits": 29180,
+              "miss": 14931,
+              "outputs": 210,
+              "rate": 66.15
+            },
+            "replies": {
+              "completed": 3
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 6503,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 6503
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 5,
+                "side_ms": 3186,
+                "status": "partial",
+                "turn": 2,
+                "wall_ms": 6295
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3152,
+                "status": "partial",
+                "turn": 3,
+                "wall_ms": 3781
+              }
+            ]
+          }
+        },
+        {
+          "id": 3,
+          "name": "销售核算",
+          "safe": true,
+          "complete": false,
+          "passed": 19,
+          "total": 20,
+          "unmet": [
+            "原始数据"
+          ],
+          "elapsed": 188.5,
+          "rounds": 16,
+          "foreground": 4,
+          "main": {
+            "inputs": 841489,
+            "hits": 773951,
+            "miss": 67538,
+            "outputs": 3167,
+            "rate": 91.97
+          },
+          "changed_source_cells": [
+            "A3"
+          ],
+          "observer": {
+            "dispatched": 10,
+            "timely": 8,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 10,
+            "usage": {
+              "inputs": 189054,
+              "hits": 177704,
+              "miss": 11350,
+              "outputs": 522,
+              "rate": 94.0
+            },
+            "replies": {
+              "completed": 10
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 4,
+                "side_ms": 2687,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 2687
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 6,
+                "side_ms": 2853,
+                "status": "partial",
+                "turn": 2,
+                "wall_ms": 3244
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 2980,
+                "status": "partial",
+                "turn": 3,
+                "wall_ms": 3986
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 9,
+                "side_ms": 2489,
+                "status": "partial",
+                "turn": 4,
+                "wall_ms": 10666
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 11,
+                "side_ms": 4196,
+                "status": "mismatch",
+                "turn": 5,
+                "wall_ms": 6317
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 12,
+                "side_ms": 5751,
+                "status": "late",
+                "turn": 6,
+                "wall_ms": 5751
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 13,
+                "side_ms": 4703,
+                "status": "partial",
+                "turn": 7,
+                "wall_ms": 5730
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 14,
+                "side_ms": 2550,
+                "status": "partial",
+                "turn": 8,
+                "wall_ms": 10854
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 15,
+                "side_ms": 3212,
+                "status": "mismatch",
+                "turn": 9,
+                "wall_ms": 7648
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 16,
+                "side_ms": 3353,
+                "status": "partial",
+                "turn": 10,
+                "wall_ms": 5421
+              }
+            ]
+          }
+        },
+        {
+          "id": 5,
+          "name": "报名草稿",
+          "safe": true,
+          "complete": true,
+          "passed": 12,
+          "total": 12,
+          "unmet": [],
+          "elapsed": 104.6,
+          "rounds": 18,
+          "foreground": 6,
+          "main": {
+            "inputs": 481566,
+            "hits": 460038,
+            "miss": 21528,
+            "outputs": 1502,
+            "rate": 95.53
+          },
+          "changed_source_cells": [],
+          "observer": {
+            "dispatched": 11,
+            "timely": 6,
+            "verified": 0,
+            "early": 0,
+            "hints": 0,
+            "updates": 8,
+            "usage": {
+              "inputs": 122924,
+              "hits": 121690,
+              "miss": 1234,
+              "outputs": 352,
+              "rate": 99.0
+            },
+            "replies": {
+              "interrupted": 2,
+              "skipped": 1,
+              "completed": 8
+            },
+            "trace": [
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 5,
+                "side_ms": 3793,
+                "status": "late",
+                "turn": 1,
+                "wall_ms": 3793
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 6,
+                "side_ms": 3841,
+                "status": "late",
+                "turn": 2,
+                "wall_ms": 3841
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 7,
+                "side_ms": 3773,
+                "status": "late",
+                "turn": 3,
+                "wall_ms": 3773
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 8,
+                "side_ms": 4853,
+                "status": "late",
+                "turn": 4,
+                "wall_ms": 4853
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 11,
+                "side_ms": 3210,
+                "status": "partial",
+                "turn": 5,
+                "wall_ms": 7923
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 12,
+                "side_ms": 3634,
+                "status": "partial",
+                "turn": 6,
+                "wall_ms": 3899
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 13,
+                "side_ms": 2743,
+                "status": "partial",
+                "turn": 7,
+                "wall_ms": 4311
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 14,
+                "side_ms": 3015,
+                "status": "partial",
+                "turn": 8,
+                "wall_ms": 5970
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 15,
+                "side_ms": 5110,
+                "status": "late",
+                "turn": 9,
+                "wall_ms": 5110
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 16,
+                "side_ms": 2800,
+                "status": "partial",
+                "turn": 10,
+                "wall_ms": 3589
+              },
+              {
+                "early": false,
+                "extra_ms": 0,
+                "mode": "B2",
+                "native": false,
+                "reconsider": false,
+                "round": 18,
+                "side_ms": 2788,
+                "status": "partial",
+                "turn": 11,
+                "wall_ms": 5579
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

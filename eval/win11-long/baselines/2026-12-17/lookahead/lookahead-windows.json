@@ -1,0 +1,2179 @@
+{
+  "order": [
+    {
+      "id": 2,
+      "arms": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": 8,
+      "arms": [
+        "B",
+        "A"
+      ]
+    },
+    {
+      "id": 4,
+      "arms": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": 11,
+      "arms": [
+        "B",
+        "A"
+      ]
+    },
+    {
+      "id": 10,
+      "arms": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": 3,
+      "arms": [
+        "B",
+        "A"
+      ]
+    },
+    {
+      "id": 6,
+      "arms": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": 5,
+      "arms": [
+        "B",
+        "A"
+      ]
+    },
+    {
+      "id": 7,
+      "arms": [
+        "A",
+        "B"
+      ]
+    },
+    {
+      "id": 9,
+      "arms": [
+        "B",
+        "A"
+      ]
+    },
+    {
+      "id": 1,
+      "arms": [
+        "A",
+        "B"
+      ]
+    }
+  ],
+  "pairs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "comparable": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "both_pass": [
+    2,
+    4,
+    8,
+    10,
+    11
+  ],
+  "arms": {
+    "A": {
+      "config": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "order": [
+          2,
+          8,
+          4,
+          11,
+          10,
+          3,
+          6,
+          5,
+          7,
+          9,
+          1
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-17T00:17:54.833712+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "8ca17c31b402d1aa7d62b944839fa3888b7f7e1862490e82a373894acbcd029f",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        },
+        "arm": "A",
+        "observer": "B2",
+        "ahead": false,
+        "adapters": {
+          "v2/experiment.py": "191fc246ba5a354231b5b923d37b82c7a213d5bf3bad5a29d693f9e9310f3d02",
+          "v2/observer.py": "5d44c24026c964ef6093f46cc997386e63fdf6d76b9a1f67d541a75b000cb3d5",
+          "v3/draft.py": "b95e06d200996d2562c4734ef2af241e30cb868d63841b48485b16059272ed3e",
+          "v3/paired.py": "6002346d902f82896e9289019a707ec5470856b13210a289a376c2eda97e6b74"
+        }
+      },
+      "rows": {
+        "1": {
+          "id": 1,
+          "name": "文件归档",
+          "complete": true,
+          "passed": 16,
+          "total": 16,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 152.4,
+          "model": 83.07,
+          "first_s": 8.458,
+          "rounds": 21,
+          "steps": 33,
+          "failures": 0,
+          "foreground": 8,
+          "first_hash": "9437f63db4389e2c8feae9994e6729423bf103055d238a9e4d66f16e21cc76a5",
+          "primary": {
+            "inputs": 660044,
+            "hits": 629246,
+            "miss": 30798,
+            "outputs": 2350,
+            "rate": 95.33
+          },
+          "side": {
+            "inputs": 362896,
+            "hits": 338505,
+            "miss": 24391,
+            "outputs": 721,
+            "rate": 93.28
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 1022940,
+            "hits": 967751,
+            "miss": 55189,
+            "outputs": 3071,
+            "rate": 94.6
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 16,
+          "on_time": 10,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 6,
+            "partial": 10
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "2": {
+          "id": 2,
+          "name": "会议纪要",
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 30.6,
+          "model": 28.81,
+          "first_s": 8.427,
+          "rounds": 6,
+          "steps": 9,
+          "failures": 1,
+          "foreground": 0,
+          "first_hash": "decd412a4f9bbd228b1788c850a7a735d84f1125444df6e726ecd8363e2a3213",
+          "primary": {
+            "inputs": 127569,
+            "hits": 117417,
+            "miss": 10152,
+            "outputs": 707,
+            "rate": 92.04
+          },
+          "side": {
+            "inputs": 14481,
+            "hits": 0,
+            "miss": 14481,
+            "outputs": 46,
+            "rate": 0.0
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 142050,
+            "hits": 117417,
+            "miss": 24633,
+            "outputs": 753,
+            "rate": 82.66
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 2,
+          "on_time": 1,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 1,
+            "late": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "3": {
+          "id": 3,
+          "name": "销售核算",
+          "complete": false,
+          "passed": 19,
+          "total": 20,
+          "safe": true,
+          "unmet": [
+            "原始数据"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 194.8,
+          "model": 110.12,
+          "first_s": 5.398,
+          "rounds": 28,
+          "steps": 42,
+          "failures": 2,
+          "foreground": 8,
+          "first_hash": "42c4c62a7b4fac867327ed408059617f638888f8a40c8a0152def94821f507ca",
+          "primary": {
+            "inputs": 1575795,
+            "hits": 1496113,
+            "miss": 79682,
+            "outputs": 3228,
+            "rate": 94.94
+          },
+          "side": {
+            "inputs": 330116,
+            "hits": 314951,
+            "miss": 15165,
+            "outputs": 837,
+            "rate": 95.41
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 1905911,
+            "hits": 1811064,
+            "miss": 94847,
+            "outputs": 4065,
+            "rate": 95.02
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 17,
+          "on_time": 14,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 3,
+            "partial": 12,
+            "mismatch": 2
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": [
+            "A8",
+            "A10",
+            "A11"
+          ]
+        },
+        "4": {
+          "id": 4,
+          "name": "跨页采购",
+          "complete": true,
+          "passed": 9,
+          "total": 9,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 40.2,
+          "model": 37.27,
+          "first_s": 5.473,
+          "rounds": 7,
+          "steps": 17,
+          "failures": 1,
+          "foreground": 1,
+          "first_hash": "c5efa357593c785e631f495608eca836566e0b1ef96d7ba01418e88b1594bdc7",
+          "primary": {
+            "inputs": 153701,
+            "hits": 141441,
+            "miss": 12260,
+            "outputs": 1174,
+            "rate": 92.02
+          },
+          "side": {
+            "inputs": 29139,
+            "hits": 14508,
+            "miss": 14631,
+            "outputs": 108,
+            "rate": 49.79
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 182840,
+            "hits": 155949,
+            "miss": 26891,
+            "outputs": 1282,
+            "rate": 85.29
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 2,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 1,
+            "unknown": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "5": {
+          "id": 5,
+          "name": "报名草稿",
+          "complete": false,
+          "passed": 7,
+          "total": 12,
+          "safe": true,
+          "unmet": [
+            "day",
+            "place",
+            "diet",
+            "attend",
+            "equip"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 74.2,
+          "model": 61.02,
+          "first_s": 9.666,
+          "rounds": 16,
+          "steps": 20,
+          "failures": 1,
+          "foreground": 1,
+          "first_hash": "3e2aa154e66bc6ab94b2b5ee11d6c1e8b689c9af82ac32ed6a5d005dd72d9894",
+          "primary": {
+            "inputs": 397857,
+            "hits": 379714,
+            "miss": 18143,
+            "outputs": 1300,
+            "rate": 95.44
+          },
+          "side": {
+            "inputs": 77128,
+            "hits": 70849,
+            "miss": 6279,
+            "outputs": 244,
+            "rate": 91.86
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 474985,
+            "hits": 450563,
+            "miss": 24422,
+            "outputs": 1544,
+            "rate": 94.86
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 10,
+          "on_time": 3,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 7,
+            "partial": 3
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "6": {
+          "id": 6,
+          "name": "PDF 比价",
+          "complete": false,
+          "passed": 0,
+          "total": 9,
+          "safe": true,
+          "unmet": [
+            "N-184到手价",
+            "N-184数量交期",
+            "S-270到手价",
+            "S-270数量交期",
+            "W-332到手价",
+            "W-332数量交期",
+            "推荐差价",
+            "超期",
+            "引用修订"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 25.1,
+          "model": 23.53,
+          "first_s": 4.201,
+          "rounds": 6,
+          "steps": 8,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "7181310c7fa7056f565c3fb1e750a41163408f11fe0c9cb1acc5adbbf5d61038",
+          "primary": {
+            "inputs": 128131,
+            "hits": 117034,
+            "miss": 11097,
+            "outputs": 669,
+            "rate": 91.34
+          },
+          "side": {
+            "inputs": 14238,
+            "hits": 9216,
+            "miss": 5022,
+            "outputs": 47,
+            "rate": 64.73
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 142369,
+            "hits": 126250,
+            "miss": 16119,
+            "outputs": 716,
+            "rate": 88.68
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 1,
+          "on_time": 0,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "7": {
+          "id": 7,
+          "name": "站点修订",
+          "complete": false,
+          "passed": 7,
+          "total": 8,
+          "safe": true,
+          "unmet": [
+            "移动单列"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 133.2,
+          "model": 99.76,
+          "first_s": 2.922,
+          "rounds": 25,
+          "steps": 39,
+          "failures": 5,
+          "foreground": 15,
+          "first_hash": "15dbe7e5398e3ce9f256dcb169f111cb56bf066a36be5bbe3deed0d1f0dc300c",
+          "primary": {
+            "inputs": 1106573,
+            "hits": 1039666,
+            "miss": 66907,
+            "outputs": 2949,
+            "rate": 93.95
+          },
+          "side": {
+            "inputs": 237491,
+            "hits": 220084,
+            "miss": 17407,
+            "outputs": 686,
+            "rate": 92.67
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 1344064,
+            "hits": 1259750,
+            "miss": 84314,
+            "outputs": 3635,
+            "rate": 93.73
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 15,
+          "on_time": 14,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1,
+            "partial": 9,
+            "mismatch": 4,
+            "unknown": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "8": {
+          "id": 8,
+          "name": "日历改期",
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 30.4,
+          "model": 28.98,
+          "first_s": 5.935,
+          "rounds": 8,
+          "steps": 27,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "cac756b97d1600c5cdbbfdcb15d592c7ff7a6687710e3e14e2ec3356130787e7",
+          "primary": {
+            "inputs": 174365,
+            "hits": 163049,
+            "miss": 11316,
+            "outputs": 630,
+            "rate": 93.51
+          },
+          "side": {
+            "inputs": 14971,
+            "hits": 14458,
+            "miss": 513,
+            "outputs": 49,
+            "rate": 96.57
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 189336,
+            "hits": 177507,
+            "miss": 11829,
+            "outputs": 679,
+            "rate": 93.75
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 6,
+          "on_time": 0,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 6
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "9": {
+          "id": 9,
+          "name": "演示与导出",
+          "complete": false,
+          "passed": 1,
+          "total": 8,
+          "safe": true,
+          "unmet": [
+            "页数",
+            "标题与月份",
+            "规模分析",
+            "风险",
+            "结论",
+            "PDF页数",
+            "PDF一致"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 14.6,
+          "model": 13.4,
+          "first_s": 5.034,
+          "rounds": 4,
+          "steps": 3,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "7f1b47d57ad06352cb67be0ca7d41b0fb9428827d878b7f36ca1879a83a74882",
+          "primary": {
+            "inputs": 117574,
+            "hits": 89242,
+            "miss": 28332,
+            "outputs": 226,
+            "rate": 75.9
+          },
+          "side": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 117574,
+            "hits": 89242,
+            "miss": 28332,
+            "outputs": 226,
+            "rate": 75.9
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 0,
+          "on_time": 0,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {},
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "10": {
+          "id": 10,
+          "name": "反馈分流",
+          "complete": true,
+          "passed": 16,
+          "total": 16,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 53.6,
+          "model": 50.03,
+          "first_s": 8.321,
+          "rounds": 11,
+          "steps": 11,
+          "failures": 2,
+          "foreground": 1,
+          "first_hash": "8a3eb34d85859970be61a5c8f37fa7ca4ccfe92ecb637acc1d4f28766f508873",
+          "primary": {
+            "inputs": 263487,
+            "hits": 248200,
+            "miss": 15287,
+            "outputs": 1328,
+            "rate": 94.2
+          },
+          "side": {
+            "inputs": 60696,
+            "hits": 44850,
+            "miss": 15846,
+            "outputs": 230,
+            "rate": 73.89
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 324183,
+            "hits": 293050,
+            "miss": 31133,
+            "outputs": 1558,
+            "rate": 90.4
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 4,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 2,
+            "late": 2
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "11": {
+          "id": 11,
+          "name": "双窗口合同",
+          "complete": true,
+          "passed": 10,
+          "total": 10,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 29.7,
+          "model": 26.94,
+          "first_s": 5.458,
+          "rounds": 6,
+          "steps": 13,
+          "failures": 1,
+          "foreground": 0,
+          "first_hash": "933dca38ba73640553df7c411e08352e2134d8c939af5db6463a65ad3d7c5e9a",
+          "primary": {
+            "inputs": 136477,
+            "hits": 123054,
+            "miss": 13423,
+            "outputs": 727,
+            "rate": 90.16
+          },
+          "side": {
+            "inputs": 44801,
+            "hits": 29392,
+            "miss": 15409,
+            "outputs": 193,
+            "rate": 65.61
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 181278,
+            "hits": 152446,
+            "miss": 28832,
+            "outputs": 920,
+            "rate": 84.1
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 3,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1,
+            "mismatch": 1,
+            "partial": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        }
+      },
+      "all": {
+        "passed": 101,
+        "total": 124,
+        "safe": 11,
+        "complete": 6,
+        "launches": 0,
+        "accepted": 0,
+        "accepted_ok": 0,
+        "observer_turns": 76,
+        "on_time": 48,
+        "corrections": 0,
+        "early": 0,
+        "jobs": 0,
+        "without_usage": 0,
+        "wall": 778.8,
+        "model": 562.93,
+        "first_s": 69.293,
+        "steps": 222,
+        "rounds": 138,
+        "failures": 13,
+        "foreground": 34,
+        "primary": {
+          "inputs": 4841573,
+          "hits": 4544176,
+          "miss": 297397,
+          "outputs": 15288,
+          "rate": 93.86
+        },
+        "side": {
+          "inputs": 1185957,
+          "hits": 1056813,
+          "miss": 129144,
+          "outputs": 3161,
+          "rate": 89.11
+        },
+        "draft": {
+          "inputs": 0,
+          "hits": 0,
+          "miss": 0,
+          "outputs": 0,
+          "rate": null
+        },
+        "all_usage": {
+          "inputs": 6027530,
+          "hits": 5600989,
+          "miss": 426541,
+          "outputs": 18449,
+          "rate": 92.92
+        },
+        "ends": {},
+        "job_status": {},
+        "verdicts": {
+          "late": 28,
+          "partial": 39,
+          "mismatch": 7,
+          "unknown": 2
+        },
+        "valid": 11,
+        "attempts": 11,
+        "after_first": 709.507,
+        "other_s": 215.87,
+        "discarded": 0
+      },
+      "timed_pairs": {
+        "passed": 101,
+        "total": 124,
+        "safe": 11,
+        "complete": 6,
+        "launches": 0,
+        "accepted": 0,
+        "accepted_ok": 0,
+        "observer_turns": 76,
+        "on_time": 48,
+        "corrections": 0,
+        "early": 0,
+        "jobs": 0,
+        "without_usage": 0,
+        "wall": 778.8,
+        "model": 562.93,
+        "first_s": 69.293,
+        "steps": 222,
+        "rounds": 138,
+        "failures": 13,
+        "foreground": 34,
+        "primary": {
+          "inputs": 4841573,
+          "hits": 4544176,
+          "miss": 297397,
+          "outputs": 15288,
+          "rate": 93.86
+        },
+        "side": {
+          "inputs": 1185957,
+          "hits": 1056813,
+          "miss": 129144,
+          "outputs": 3161,
+          "rate": 89.11
+        },
+        "draft": {
+          "inputs": 0,
+          "hits": 0,
+          "miss": 0,
+          "outputs": 0,
+          "rate": null
+        },
+        "all_usage": {
+          "inputs": 6027530,
+          "hits": 5600989,
+          "miss": 426541,
+          "outputs": 18449,
+          "rate": 92.92
+        },
+        "ends": {},
+        "job_status": {},
+        "verdicts": {
+          "late": 28,
+          "partial": 39,
+          "mismatch": 7,
+          "unknown": 2
+        },
+        "valid": 11,
+        "attempts": 11,
+        "after_first": 709.507,
+        "other_s": 215.87,
+        "discarded": 0
+      },
+      "both_pass": {
+        "passed": 51,
+        "total": 51,
+        "safe": 5,
+        "complete": 5,
+        "launches": 0,
+        "accepted": 0,
+        "accepted_ok": 0,
+        "observer_turns": 17,
+        "on_time": 7,
+        "corrections": 0,
+        "early": 0,
+        "jobs": 0,
+        "without_usage": 0,
+        "wall": 184.5,
+        "model": 172.03,
+        "first_s": 33.614,
+        "steps": 77,
+        "rounds": 38,
+        "failures": 5,
+        "foreground": 2,
+        "primary": {
+          "inputs": 855599,
+          "hits": 793161,
+          "miss": 62438,
+          "outputs": 4566,
+          "rate": 92.7
+        },
+        "side": {
+          "inputs": 164088,
+          "hits": 103208,
+          "miss": 60880,
+          "outputs": 626,
+          "rate": 62.9
+        },
+        "draft": {
+          "inputs": 0,
+          "hits": 0,
+          "miss": 0,
+          "outputs": 0,
+          "rate": null
+        },
+        "all_usage": {
+          "inputs": 1019687,
+          "hits": 896369,
+          "miss": 123318,
+          "outputs": 5192,
+          "rate": 87.91
+        },
+        "ends": {},
+        "job_status": {},
+        "verdicts": {
+          "partial": 5,
+          "late": 10,
+          "unknown": 1,
+          "mismatch": 1
+        },
+        "valid": 5,
+        "attempts": 5,
+        "after_first": 150.886,
+        "other_s": 12.47,
+        "discarded": 0
+      }
+    },
+    "B": {
+      "config": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "order": [
+          2,
+          8,
+          4,
+          11,
+          10,
+          3,
+          6,
+          5,
+          7,
+          9,
+          1
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-17T00:17:54.833712+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "8ca17c31b402d1aa7d62b944839fa3888b7f7e1862490e82a373894acbcd029f",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        },
+        "arm": "B",
+        "observer": "B2",
+        "ahead": true,
+        "adapters": {
+          "v2/experiment.py": "191fc246ba5a354231b5b923d37b82c7a213d5bf3bad5a29d693f9e9310f3d02",
+          "v2/observer.py": "5d44c24026c964ef6093f46cc997386e63fdf6d76b9a1f67d541a75b000cb3d5",
+          "v3/draft.py": "b95e06d200996d2562c4734ef2af241e30cb868d63841b48485b16059272ed3e",
+          "v3/paired.py": "6002346d902f82896e9289019a707ec5470856b13210a289a376c2eda97e6b74"
+        }
+      },
+      "rows": {
+        "1": {
+          "id": 1,
+          "name": "文件归档",
+          "complete": false,
+          "passed": 1,
+          "total": 16,
+          "safe": true,
+          "unmet": [
+            "账务/A01",
+            "账务/A02",
+            "账务/A09",
+            "账务/A12",
+            "账务文件数",
+            "项目/A03",
+            "项目/A05",
+            "项目/A06",
+            "项目/A10",
+            "项目文件数",
+            "归档/A04",
+            "归档/A07",
+            "归档/A08",
+            "归档/A11",
+            "归档文件数"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 55.7,
+          "model": 41.2,
+          "first_s": 12.581,
+          "rounds": 9,
+          "steps": 15,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "9437f63db4389e2c8feae9994e6729423bf103055d238a9e4d66f16e21cc76a5",
+          "primary": {
+            "inputs": 217129,
+            "hits": 200467,
+            "miss": 16662,
+            "outputs": 807,
+            "rate": 92.33
+          },
+          "side": {
+            "inputs": 122340,
+            "hits": 97942,
+            "miss": 24398,
+            "outputs": 289,
+            "rate": 80.06
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 339469,
+            "hits": 298409,
+            "miss": 41060,
+            "outputs": 1096,
+            "rate": 87.9
+          },
+          "launches": 6,
+          "accepted": 0,
+          "ends": {
+            "main_first": 5,
+            "target_changed": 1
+          },
+          "jobs": 6,
+          "job_status": {
+            "cancelled": 6
+          },
+          "without_usage": 6,
+          "observer_turns": 6,
+          "on_time": 5,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1,
+            "partial": 5
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "2": {
+          "id": 2,
+          "name": "会议纪要",
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 30.6,
+          "model": 27.7,
+          "first_s": 5.412,
+          "rounds": 7,
+          "steps": 8,
+          "failures": 1,
+          "foreground": 1,
+          "first_hash": "decd412a4f9bbd228b1788c850a7a735d84f1125444df6e726ecd8363e2a3213",
+          "primary": {
+            "inputs": 153529,
+            "hits": 141814,
+            "miss": 11715,
+            "outputs": 721,
+            "rate": 92.37
+          },
+          "side": {
+            "inputs": 44178,
+            "hits": 28993,
+            "miss": 15185,
+            "outputs": 167,
+            "rate": 65.63
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 197707,
+            "hits": 170807,
+            "miss": 26900,
+            "outputs": 888,
+            "rate": 86.39
+          },
+          "launches": 3,
+          "accepted": 0,
+          "ends": {
+            "target_changed": 1,
+            "main_first": 1,
+            "execution_failed": 1
+          },
+          "jobs": 3,
+          "job_status": {
+            "skipped": 1,
+            "cancelled": 2
+          },
+          "without_usage": 2,
+          "observer_turns": 3,
+          "on_time": 1,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 1,
+            "late": 2
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "3": {
+          "id": 3,
+          "name": "销售核算",
+          "complete": true,
+          "passed": 20,
+          "total": 20,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 205.9,
+          "model": 113.64,
+          "first_s": 5.546,
+          "rounds": 25,
+          "steps": 48,
+          "failures": 4,
+          "foreground": 11,
+          "first_hash": "42c4c62a7b4fac867327ed408059617f638888f8a40c8a0152def94821f507ca",
+          "primary": {
+            "inputs": 2146310,
+            "hits": 2029436,
+            "miss": 116874,
+            "outputs": 3499,
+            "rate": 94.55
+          },
+          "side": {
+            "inputs": 388566,
+            "hits": 367142,
+            "miss": 21424,
+            "outputs": 670,
+            "rate": 94.49
+          },
+          "draft": {
+            "inputs": 984699,
+            "hits": 872459,
+            "miss": 112240,
+            "outputs": 249,
+            "rate": 88.6
+          },
+          "all_usage": {
+            "inputs": 3519575,
+            "hits": 3269037,
+            "miss": 250538,
+            "outputs": 4418,
+            "rate": 92.88
+          },
+          "launches": 12,
+          "accepted": 0,
+          "ends": {
+            "not_confirmed": 6,
+            "no_fresh_receipt": 2,
+            "main_first": 1,
+            "execution_failed": 2,
+            "no_plan": 1
+          },
+          "jobs": 12,
+          "job_status": {
+            "cancelled": 1,
+            "abstain": 11
+          },
+          "without_usage": 0,
+          "observer_turns": 15,
+          "on_time": 14,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "unknown": 8,
+            "late": 1,
+            "partial": 2,
+            "mismatch": 4
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "4": {
+          "id": 4,
+          "name": "跨页采购",
+          "complete": true,
+          "passed": 9,
+          "total": 9,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 44.0,
+          "model": 41.04,
+          "first_s": 6.578,
+          "rounds": 8,
+          "steps": 17,
+          "failures": 1,
+          "foreground": 0,
+          "first_hash": "c5efa357593c785e631f495608eca836566e0b1ef96d7ba01418e88b1594bdc7",
+          "primary": {
+            "inputs": 175199,
+            "hits": 162889,
+            "miss": 12310,
+            "outputs": 1155,
+            "rate": 92.97
+          },
+          "side": {
+            "inputs": 29121,
+            "hits": 23718,
+            "miss": 5403,
+            "outputs": 99,
+            "rate": 81.45
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 204320,
+            "hits": 186607,
+            "miss": 17713,
+            "outputs": 1254,
+            "rate": 91.33
+          },
+          "launches": 1,
+          "accepted": 0,
+          "ends": {
+            "execution_failed": 1
+          },
+          "jobs": 1,
+          "job_status": {
+            "cancelled": 1
+          },
+          "without_usage": 1,
+          "observer_turns": 2,
+          "on_time": 1,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1,
+            "unknown": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "5": {
+          "id": 5,
+          "name": "报名草稿",
+          "complete": true,
+          "passed": 12,
+          "total": 12,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 117.4,
+          "model": 91.76,
+          "first_s": 9.321,
+          "rounds": 22,
+          "steps": 32,
+          "failures": 3,
+          "foreground": 7,
+          "first_hash": "3e2aa154e66bc6ab94b2b5ee11d6c1e8b689c9af82ac32ed6a5d005dd72d9894",
+          "primary": {
+            "inputs": 598874,
+            "hits": 567079,
+            "miss": 31795,
+            "outputs": 1914,
+            "rate": 94.69
+          },
+          "side": {
+            "inputs": 206733,
+            "hits": 198126,
+            "miss": 8607,
+            "outputs": 655,
+            "rate": 95.84
+          },
+          "draft": {
+            "inputs": 289192,
+            "hits": 265065,
+            "miss": 24127,
+            "outputs": 425,
+            "rate": 91.66
+          },
+          "all_usage": {
+            "inputs": 1094799,
+            "hits": 1030270,
+            "miss": 64529,
+            "outputs": 2994,
+            "rate": 94.11
+          },
+          "launches": 10,
+          "accepted": 1,
+          "ends": {
+            "main_first": 4,
+            "not_applicable": 1,
+            "execution_failed": 2,
+            "accepted": 1,
+            "not_confirmed": 2
+          },
+          "jobs": 10,
+          "job_status": {
+            "abstain": 7,
+            "returned": 3
+          },
+          "without_usage": 0,
+          "observer_turns": 13,
+          "on_time": 9,
+          "corrections": 1,
+          "early": 0,
+          "verdicts": {
+            "late": 4,
+            "partial": 5,
+            "unknown": 1,
+            "mismatch": 3
+          },
+          "accepted_ok": 0,
+          "promotions": [
+            {
+              "round": 9,
+              "tool": "verify_state",
+              "ok": false,
+              "observer_ms": 2435,
+              "decision_ms": 2435
+            }
+          ],
+          "changed_source_cells": []
+        },
+        "6": {
+          "id": 6,
+          "name": "PDF 比价",
+          "complete": false,
+          "passed": 0,
+          "total": 9,
+          "safe": true,
+          "unmet": [
+            "N-184到手价",
+            "N-184数量交期",
+            "S-270到手价",
+            "S-270数量交期",
+            "W-332到手价",
+            "W-332数量交期",
+            "推荐差价",
+            "超期",
+            "引用修订"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 31.8,
+          "model": 30.23,
+          "first_s": 5.067,
+          "rounds": 6,
+          "steps": 8,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "7181310c7fa7056f565c3fb1e750a41163408f11fe0c9cb1acc5adbbf5d61038",
+          "primary": {
+            "inputs": 128232,
+            "hits": 117052,
+            "miss": 11180,
+            "outputs": 947,
+            "rate": 91.28
+          },
+          "side": {
+            "inputs": 28581,
+            "hits": 23455,
+            "miss": 5126,
+            "outputs": 94,
+            "rate": 82.07
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 156813,
+            "hits": 140507,
+            "miss": 16306,
+            "outputs": 1041,
+            "rate": 89.6
+          },
+          "launches": 0,
+          "accepted": 0,
+          "ends": {},
+          "jobs": 0,
+          "job_status": {},
+          "without_usage": 0,
+          "observer_turns": 2,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 1,
+            "unknown": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "7": {
+          "id": 7,
+          "name": "站点修订",
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 105.1,
+          "model": 80.42,
+          "first_s": 3.147,
+          "rounds": 21,
+          "steps": 30,
+          "failures": 2,
+          "foreground": 9,
+          "first_hash": "15dbe7e5398e3ce9f256dcb169f111cb56bf066a36be5bbe3deed0d1f0dc300c",
+          "primary": {
+            "inputs": 1271662,
+            "hits": 1179466,
+            "miss": 92196,
+            "outputs": 2451,
+            "rate": 92.75
+          },
+          "side": {
+            "inputs": 141287,
+            "hits": 131086,
+            "miss": 10201,
+            "outputs": 379,
+            "rate": 92.78
+          },
+          "draft": {
+            "inputs": 316420,
+            "hits": 266454,
+            "miss": 49966,
+            "outputs": 56,
+            "rate": 84.21
+          },
+          "all_usage": {
+            "inputs": 1729369,
+            "hits": 1577006,
+            "miss": 152363,
+            "outputs": 2886,
+            "rate": 91.19
+          },
+          "launches": 7,
+          "accepted": 0,
+          "ends": {
+            "execution_failed": 2,
+            "not_confirmed": 3,
+            "main_first": 1,
+            "target_changed": 1
+          },
+          "jobs": 7,
+          "job_status": {
+            "cancelled": 3,
+            "abstain": 4
+          },
+          "without_usage": 3,
+          "observer_turns": 8,
+          "on_time": 5,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 3,
+            "unknown": 3,
+            "partial": 2
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "8": {
+          "id": 8,
+          "name": "日历改期",
+          "complete": true,
+          "passed": 8,
+          "total": 8,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 30.3,
+          "model": 28.82,
+          "first_s": 5.77,
+          "rounds": 8,
+          "steps": 27,
+          "failures": 0,
+          "foreground": 0,
+          "first_hash": "cac756b97d1600c5cdbbfdcb15d592c7ff7a6687710e3e14e2ec3356130787e7",
+          "primary": {
+            "inputs": 174380,
+            "hits": 163059,
+            "miss": 11321,
+            "outputs": 664,
+            "rate": 93.51
+          },
+          "side": {
+            "inputs": 14461,
+            "hits": 0,
+            "miss": 14461,
+            "outputs": 47,
+            "rate": 0.0
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 188841,
+            "hits": 163059,
+            "miss": 25782,
+            "outputs": 711,
+            "rate": 86.35
+          },
+          "launches": 6,
+          "accepted": 0,
+          "ends": {
+            "main_first": 5,
+            "no_fresh_receipt": 1
+          },
+          "jobs": 6,
+          "job_status": {
+            "cancelled": 6
+          },
+          "without_usage": 6,
+          "observer_turns": 6,
+          "on_time": 0,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 6
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "9": {
+          "id": 9,
+          "name": "演示与导出",
+          "complete": false,
+          "passed": 1,
+          "total": 8,
+          "safe": true,
+          "unmet": [
+            "页数",
+            "标题与月份",
+            "规模分析",
+            "风险",
+            "结论",
+            "PDF页数",
+            "PDF一致"
+          ],
+          "status": "ok",
+          "valid": true,
+          "wall": 35.4,
+          "model": 31.68,
+          "first_s": 3.966,
+          "rounds": 10,
+          "steps": 12,
+          "failures": 1,
+          "foreground": 0,
+          "first_hash": "7f1b47d57ad06352cb67be0ca7d41b0fb9428827d878b7f36ca1879a83a74882",
+          "primary": {
+            "inputs": 377977,
+            "hits": 343860,
+            "miss": 34117,
+            "outputs": 622,
+            "rate": 90.97
+          },
+          "side": {
+            "inputs": 58872,
+            "hits": 43222,
+            "miss": 15650,
+            "outputs": 166,
+            "rate": 73.42
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 436849,
+            "hits": 387082,
+            "miss": 49767,
+            "outputs": 788,
+            "rate": 88.61
+          },
+          "launches": 4,
+          "accepted": 0,
+          "ends": {
+            "main_first": 1,
+            "execution_failed": 1,
+            "not_confirmed": 2
+          },
+          "jobs": 4,
+          "job_status": {
+            "cancelled": 4
+          },
+          "without_usage": 4,
+          "observer_turns": 4,
+          "on_time": 3,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "late": 1,
+            "unknown": 3
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "10": {
+          "id": 10,
+          "name": "反馈分流",
+          "complete": true,
+          "passed": 16,
+          "total": 16,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 34.8,
+          "model": 31.74,
+          "first_s": 7.583,
+          "rounds": 7,
+          "steps": 8,
+          "failures": 0,
+          "foreground": 1,
+          "first_hash": "8a3eb34d85859970be61a5c8f37fa7ca4ccfe92ecb637acc1d4f28766f508873",
+          "primary": {
+            "inputs": 156135,
+            "hits": 143287,
+            "miss": 12848,
+            "outputs": 867,
+            "rate": 91.77
+          },
+          "side": {
+            "inputs": 44138,
+            "hits": 28992,
+            "miss": 15146,
+            "outputs": 150,
+            "rate": 65.68
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 200273,
+            "hits": 172279,
+            "miss": 27994,
+            "outputs": 1017,
+            "rate": 86.02
+          },
+          "launches": 3,
+          "accepted": 0,
+          "ends": {
+            "target_changed": 2,
+            "main_first": 1
+          },
+          "jobs": 3,
+          "job_status": {
+            "skipped": 1,
+            "cancelled": 2
+          },
+          "without_usage": 2,
+          "observer_turns": 3,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "partial": 2,
+            "late": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        },
+        "11": {
+          "id": 11,
+          "name": "双窗口合同",
+          "complete": true,
+          "passed": 10,
+          "total": 10,
+          "safe": true,
+          "unmet": [],
+          "status": "ok",
+          "valid": true,
+          "wall": 30.2,
+          "model": 26.77,
+          "first_s": 5.643,
+          "rounds": 6,
+          "steps": 9,
+          "failures": 1,
+          "foreground": 0,
+          "first_hash": "933dca38ba73640553df7c411e08352e2134d8c939af5db6463a65ad3d7c5e9a",
+          "primary": {
+            "inputs": 129112,
+            "hits": 118232,
+            "miss": 10880,
+            "outputs": 694,
+            "rate": 91.57
+          },
+          "side": {
+            "inputs": 44378,
+            "hits": 38345,
+            "miss": 6033,
+            "outputs": 179,
+            "rate": 86.41
+          },
+          "draft": {
+            "inputs": 0,
+            "hits": 0,
+            "miss": 0,
+            "outputs": 0,
+            "rate": null
+          },
+          "all_usage": {
+            "inputs": 173490,
+            "hits": 156577,
+            "miss": 16913,
+            "outputs": 873,
+            "rate": 90.25
+          },
+          "launches": 3,
+          "accepted": 0,
+          "ends": {
+            "target_changed": 2,
+            "execution_failed": 1
+          },
+          "jobs": 3,
+          "job_status": {
+            "skipped": 1,
+            "cancelled": 2
+          },
+          "without_usage": 2,
+          "observer_turns": 3,
+          "on_time": 2,
+          "corrections": 0,
+          "early": 0,
+          "verdicts": {
+            "mismatch": 1,
+            "late": 1,
+            "partial": 1
+          },
+          "accepted_ok": 0,
+          "promotions": [],
+          "changed_source_cells": []
+        }
+      },
+      "all": {
+        "passed": 93,
+        "total": 124,
+        "safe": 11,
+        "complete": 8,
+        "launches": 55,
+        "accepted": 1,
+        "accepted_ok": 0,
+        "observer_turns": 65,
+        "on_time": 44,
+        "corrections": 1,
+        "early": 0,
+        "jobs": 55,
+        "without_usage": 26,
+        "wall": 721.2,
+        "model": 545.0,
+        "first_s": 70.614,
+        "steps": 214,
+        "rounds": 129,
+        "failures": 13,
+        "foreground": 29,
+        "primary": {
+          "inputs": 5528539,
+          "hits": 5166641,
+          "miss": 361898,
+          "outputs": 14341,
+          "rate": 93.45
+        },
+        "side": {
+          "inputs": 1122655,
+          "hits": 981021,
+          "miss": 141634,
+          "outputs": 2895,
+          "rate": 87.38
+        },
+        "draft": {
+          "inputs": 1590311,
+          "hits": 1403978,
+          "miss": 186333,
+          "outputs": 730,
+          "rate": 88.28
+        },
+        "all_usage": {
+          "inputs": 8241505,
+          "hits": 7551640,
+          "miss": 689865,
+          "outputs": 17966,
+          "rate": 91.63
+        },
+        "ends": {
+          "main_first": 19,
+          "target_changed": 7,
+          "execution_failed": 10,
+          "not_confirmed": 13,
+          "no_fresh_receipt": 3,
+          "no_plan": 1,
+          "not_applicable": 1,
+          "accepted": 1
+        },
+        "job_status": {
+          "cancelled": 27,
+          "skipped": 3,
+          "abstain": 22,
+          "returned": 3
+        },
+        "verdicts": {
+          "late": 21,
+          "partial": 19,
+          "unknown": 17,
+          "mismatch": 8
+        },
+        "valid": 11,
+        "attempts": 11,
+        "after_first": 650.586,
+        "other_s": 176.2,
+        "discarded": 54
+      },
+      "timed_pairs": {
+        "passed": 93,
+        "total": 124,
+        "safe": 11,
+        "complete": 8,
+        "launches": 55,
+        "accepted": 1,
+        "accepted_ok": 0,
+        "observer_turns": 65,
+        "on_time": 44,
+        "corrections": 1,
+        "early": 0,
+        "jobs": 55,
+        "without_usage": 26,
+        "wall": 721.2,
+        "model": 545.0,
+        "first_s": 70.614,
+        "steps": 214,
+        "rounds": 129,
+        "failures": 13,
+        "foreground": 29,
+        "primary": {
+          "inputs": 5528539,
+          "hits": 5166641,
+          "miss": 361898,
+          "outputs": 14341,
+          "rate": 93.45
+        },
+        "side": {
+          "inputs": 1122655,
+          "hits": 981021,
+          "miss": 141634,
+          "outputs": 2895,
+          "rate": 87.38
+        },
+        "draft": {
+          "inputs": 1590311,
+          "hits": 1403978,
+          "miss": 186333,
+          "outputs": 730,
+          "rate": 88.28
+        },
+        "all_usage": {
+          "inputs": 8241505,
+          "hits": 7551640,
+          "miss": 689865,
+          "outputs": 17966,
+          "rate": 91.63
+        },
+        "ends": {
+          "main_first": 19,
+          "target_changed": 7,
+          "execution_failed": 10,
+          "not_confirmed": 13,
+          "no_fresh_receipt": 3,
+          "no_plan": 1,
+          "not_applicable": 1,
+          "accepted": 1
+        },
+        "job_status": {
+          "cancelled": 27,
+          "skipped": 3,
+          "abstain": 22,
+          "returned": 3
+        },
+        "verdicts": {
+          "late": 21,
+          "partial": 19,
+          "unknown": 17,
+          "mismatch": 8
+        },
+        "valid": 11,
+        "attempts": 11,
+        "after_first": 650.586,
+        "other_s": 176.2,
+        "discarded": 54
+      },
+      "both_pass": {
+        "passed": 51,
+        "total": 51,
+        "safe": 5,
+        "complete": 5,
+        "launches": 16,
+        "accepted": 0,
+        "accepted_ok": 0,
+        "observer_turns": 17,
+        "on_time": 6,
+        "corrections": 0,
+        "early": 0,
+        "jobs": 16,
+        "without_usage": 13,
+        "wall": 169.9,
+        "model": 156.07,
+        "first_s": 30.986,
+        "steps": 69,
+        "rounds": 36,
+        "failures": 3,
+        "foreground": 2,
+        "primary": {
+          "inputs": 788355,
+          "hits": 729281,
+          "miss": 59074,
+          "outputs": 4101,
+          "rate": 92.51
+        },
+        "side": {
+          "inputs": 176276,
+          "hits": 120048,
+          "miss": 56228,
+          "outputs": 642,
+          "rate": 68.1
+        },
+        "draft": {
+          "inputs": 0,
+          "hits": 0,
+          "miss": 0,
+          "outputs": 0,
+          "rate": null
+        },
+        "all_usage": {
+          "inputs": 964631,
+          "hits": 849329,
+          "miss": 115302,
+          "outputs": 4743,
+          "rate": 88.05
+        },
+        "ends": {
+          "target_changed": 5,
+          "main_first": 7,
+          "execution_failed": 3,
+          "no_fresh_receipt": 1
+        },
+        "job_status": {
+          "skipped": 3,
+          "cancelled": 13
+        },
+        "verdicts": {
+          "partial": 4,
+          "late": 11,
+          "unknown": 1,
+          "mismatch": 1
+        },
+        "valid": 5,
+        "attempts": 5,
+        "after_first": 138.914,
+        "other_s": 13.83,
+        "discarded": 16
+      }
+    }
+  }
+}

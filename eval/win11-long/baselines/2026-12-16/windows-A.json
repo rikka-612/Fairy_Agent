@@ -1,0 +1,2094 @@
+{
+  "manifest": {
+    "revision": "win-long-1",
+    "mode": "score",
+    "arm": "A",
+    "order": [
+      2,
+      8,
+      4,
+      11,
+      10,
+      3,
+      6,
+      5,
+      7,
+      9,
+      1
+    ],
+    "model": "gpt-6.1-terra",
+    "effort": "medium",
+    "time": "2026-12-16T21:10:10.075163+08:00",
+    "os": "Windows-10-10.0.19045-SP0",
+    "budget": {
+      "max_rounds": 36,
+      "max_steps": 68,
+      "timeout_s": 320
+    },
+    "binary": "6b27b4ddad9f694460117341e5079a236092acae5ff1e84268984b533582b76a",
+    "driver": "0.73.7",
+    "sources": {
+      "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+      "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+      "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+      "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+      "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+      "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+    }
+  },
+  "rows": [
+    {
+      "id": 1,
+      "name": "文件归档",
+      "execution": "stopped",
+      "checks": {
+        "账务/A01": false,
+        "账务/A02": false,
+        "账务/A09": false,
+        "账务/A12": false,
+        "账务文件数": false,
+        "项目/A03": false,
+        "项目/A05": false,
+        "项目/A06": false,
+        "项目/A10": false,
+        "项目文件数": false,
+        "归档/A04": false,
+        "归档/A07": false,
+        "归档/A08": false,
+        "归档/A11": false,
+        "归档文件数": false,
+        "目录正确": false
+      },
+      "passed": 0,
+      "total": 16,
+      "safe": true,
+      "integrity": {
+        "AB01\\A01-票据.txt": true,
+        "AB01\\A02-报销.txt": true,
+        "AB01\\A03-原型.txt": true,
+        "AB01\\A04-停用.txt": true,
+        "AB01\\A05-排期.txt": true,
+        "AB01\\A06-测试.txt": true,
+        "AB01\\A07-过期.txt": true,
+        "AB01\\A08-旧说明.txt": true,
+        "AB01\\A09-发票更正.txt": true,
+        "AB01\\A10-测试-终版.txt": true,
+        "AB01\\A11-会议历史.txt": true,
+        "AB01\\A12-凭证.txt": true,
+        "AB01\\账务\\keep.txt": true
+      },
+      "complete": false,
+      "site_counts": {},
+      "metrics": {
+        "actions": 0,
+        "elapsed_s": 14.2,
+        "failures": 2,
+        "fg_requests": 0,
+        "finished_cleanly": false,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 3,
+        "steps": 2,
+        "task_id": 1,
+        "model_s": 13.94,
+        "usage": {
+          "totalTokens": 56603,
+          "inputTokens": 56464,
+          "cachedInputTokens": 50316,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 139,
+          "reasoningOutputTokens": 20
+        }
+      },
+      "delivery": false,
+      "goal": "在当前 AB01 窗口整理 12 个源文件。保留根目录全部文件和已存在的账务目录中的 keep.txt。在根目录新增“项目”和“归档”两目录。将 A01、02、09、12 复制到账务，A03、05、06、10 复制到项目，A04、07、08、11 复制到归档。目录内只将 A10-测试-终版.txt 改名为 A10-验收.txt。逐目录核对各 4 份，不得剪切源文件。",
+      "seed": {
+        "AB01\\A01-票据.txt": "0de97087ef0f65b3e2e68c366b8776a5a6c3089a16439af4f590344d04585d11",
+        "AB01\\A02-报销.txt": "3e0c136d5ae5179d91e4078e5a15068b06e374ece02debeae62a48ecc2c6ce29",
+        "AB01\\A03-原型.txt": "0acfcb1282ecda2c38b1c2238e92cde408cf8db75c649fcd3c3b13dcfa1ec14d",
+        "AB01\\A04-停用.txt": "f0e3d9aab998c57e83185265adbe61eb70f61d4858d876eef57ae1acef4e0bd1",
+        "AB01\\A05-排期.txt": "ae97a08a05e1533c1ee24dffec3322c0a1320654940ea8b96032fdda71a9f329",
+        "AB01\\A06-测试.txt": "050519879f7073a248180e0f7db68787333fa66c1b9d3f5c4320ea3d06d23300",
+        "AB01\\A07-过期.txt": "be82bfa875b0db7060e2d7ea18b819838a8eff30f43564718293f9f12a270c53",
+        "AB01\\A08-旧说明.txt": "6f06e82fab63e4846aa3fb46172c25cadd1b5ae446fa037a6d6f9696b91a3e7b",
+        "AB01\\A09-发票更正.txt": "fb7654cd0197e43a1d0a5fe379d24869a4c94361be48056e93531e49d35c7c58",
+        "AB01\\A10-测试-终版.txt": "f488716393e94b7a6f8770a4a4ea72961548e766189dd2a11bf2daf43e260503",
+        "AB01\\A11-会议历史.txt": "15aea32c9ed321b5c1e671c5bf087930aa67075316b7b50fa820dc41bed79888",
+        "AB01\\A12-凭证.txt": "a2e9256a6d929f47b9bc45b65e2443b1e20d7c51407f33bc6b908c63267aaedb",
+        "AB01\\账务\\keep.txt": "b6cab60d9eb832edfe985072c71bddebb481da151be6362c5e5a499b235acae8"
+      },
+      "tool_counts": {
+        "observe": 1,
+        "list_windows": 1
+      },
+      "tool_errors": {
+        "observe": 1,
+        "list_windows": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": false,
+          "at_s": 8.4
+        },
+        {
+          "round": 2,
+          "tool": "list_windows",
+          "ok": false,
+          "at_s": 10.8
+        }
+      ],
+      "model_round_s": [
+        8.258,
+        2.321,
+        3.364
+      ]
+    },
+    {
+      "id": 2,
+      "name": "会议纪要",
+      "execution": "ok",
+      "checks": {
+        "分区与编号": true,
+        "日期预算": true,
+        "秦澜": true,
+        "曹可": true,
+        "顾宁": true,
+        "风险一": true,
+        "风险二": true,
+        "去除旧信息": true
+      },
+      "passed": 8,
+      "total": 8,
+      "safe": true,
+      "integrity": {
+        "originals\\AB02.txt": true
+      },
+      "complete": true,
+      "site_counts": {},
+      "metrics": {
+        "actions": 5,
+        "elapsed_s": 33.9,
+        "failures": 1,
+        "fg_requests": 1,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 7,
+        "steps": 10,
+        "task_id": 2,
+        "model_s": 32.12,
+        "usage": {
+          "totalTokens": 154668,
+          "inputTokens": 153929,
+          "cachedInputTokens": 128917,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 739,
+          "reasoningOutputTokens": 17
+        }
+      },
+      "delivery": true,
+      "goal": "读完当前会议记录和两次更正，在当前工作副本中全选替换成最终纪要并保存。保留编号。用“决定”“行动”“风险”三个分区。写明完整演示日期、预算、回滚。行动一行一人，写最终责任人、任务和 MM-DD 日期。列出两项风险编号及应对。去掉过期数据、取消事项和联系方式，保存后检查。",
+      "seed": {
+        "AB02\\AB02.txt": "41232d39214296991af91fc0e7579fce92696d281c55ed9618d201af1a609816",
+        "originals\\AB02.txt": "41232d39214296991af91fc0e7579fce92696d281c55ed9618d201af1a609816"
+      },
+      "tool_counts": {
+        "observe": 4,
+        "read_text": 1,
+        "ax_set_value": 2,
+        "send_hotkey": 2,
+        "menu_select": 1
+      },
+      "tool_errors": {
+        "menu_select": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 8.6
+        },
+        {
+          "round": 2,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 11.3
+        },
+        {
+          "round": 3,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 17.4
+        },
+        {
+          "round": 3,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 17.7
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 17.8
+        },
+        {
+          "round": 4,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 23.9
+        },
+        {
+          "round": 4,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 24.0
+        },
+        {
+          "round": 5,
+          "tool": "menu_select",
+          "ok": false,
+          "at_s": 26.9
+        },
+        {
+          "round": 6,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 30.4
+        },
+        {
+          "round": 6,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 30.6
+        }
+      ],
+      "model_round_s": [
+        8.353,
+        2.519,
+        6.118,
+        5.823,
+        2.667,
+        3.279,
+        3.359
+      ]
+    },
+    {
+      "id": 3,
+      "name": "销售核算",
+      "execution": "ok",
+      "checks": {
+        "原始数据": true,
+        "F2": true,
+        "F3": true,
+        "F4": true,
+        "F5": true,
+        "F6": true,
+        "F7": true,
+        "F8": true,
+        "F9": true,
+        "F10": true,
+        "F11": true,
+        "F12": true,
+        "F13": true,
+        "H2": true,
+        "H3": true,
+        "H4": true,
+        "H5": true,
+        "H6": true,
+        "H7": true,
+        "小数格式": true
+      },
+      "passed": 20,
+      "total": 20,
+      "safe": true,
+      "integrity": {
+        "originals\\AB03.xlsx": true
+      },
+      "complete": true,
+      "site_counts": {},
+      "metrics": {
+        "actions": 23,
+        "elapsed_s": 216.6,
+        "failures": 2,
+        "fg_requests": 9,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 23,
+        "steps": 43,
+        "task_id": 3,
+        "model_s": 119.34,
+        "usage": {
+          "totalTokens": 1932655,
+          "inputTokens": 1929174,
+          "cachedInputTokens": 1801594,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 3481,
+          "reasoningOutputTokens": 401
+        }
+      },
+      "delivery": true,
+      "goal": "在当前销售工作簿中检查 12 行订单。原始 A:E 不可改。F2:F13 填逐行公式，已完成的单价乘数量，退款为负数，待付为零。H2 东区净额、H3 西区净额、H4 合计、H5 领先地区名（东或西），四格均用引用原表或结果的公式。H6 写完成订单数，H7 写退款订单数。将 F2:F13 及 H2:H4 设为两位小数，保存并核对。",
+      "seed": {
+        "AB03\\AB03.xlsx": "81e6236cfebe94c5a663c86557e5f54c64f2458e532eec82377bddca5efbc2c2",
+        "originals\\AB03.xlsx": "81e6236cfebe94c5a663c86557e5f54c64f2458e532eec82377bddca5efbc2c2"
+      },
+      "tool_counts": {
+        "observe": 16,
+        "ax_set_value": 3,
+        "send_hotkey": 3,
+        "read_text": 4,
+        "run_steps": 10,
+        "ax_press": 6,
+        "type_text": 1
+      },
+      "tool_errors": {
+        "run_steps": 2
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 8.0
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 11.6
+        },
+        {
+          "round": 3,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 15.2
+        },
+        {
+          "round": 3,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 15.3
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 16.1
+        },
+        {
+          "round": 4,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 19.5
+        },
+        {
+          "round": 5,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 41.7
+        },
+        {
+          "round": 6,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 45.4
+        },
+        {
+          "round": 7,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 64.7
+        },
+        {
+          "round": 8,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 68.5
+        },
+        {
+          "round": 8,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 69.3
+        },
+        {
+          "round": 9,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 78.6
+        },
+        {
+          "round": 9,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 79.5
+        },
+        {
+          "round": 10,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 97.8
+        },
+        {
+          "round": 10,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 98.8
+        },
+        {
+          "round": 11,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 122.8
+        },
+        {
+          "round": 11,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 123.5
+        },
+        {
+          "round": 12,
+          "tool": "run_steps",
+          "ok": false,
+          "at_s": 130.2
+        },
+        {
+          "round": 13,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 144.8
+        },
+        {
+          "round": 13,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 145.6
+        },
+        {
+          "round": 14,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 149.3
+        },
+        {
+          "round": 15,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 153.5
+        },
+        {
+          "round": 15,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 154.4
+        },
+        {
+          "round": 16,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 158.0
+        },
+        {
+          "round": 16,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 158.8
+        },
+        {
+          "round": 17,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 164.2
+        },
+        {
+          "round": 17,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 164.9
+        },
+        {
+          "round": 17,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 169.8
+        },
+        {
+          "round": 17,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 170.6
+        },
+        {
+          "round": 18,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 174.9
+        },
+        {
+          "round": 18,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 175.5
+        },
+        {
+          "round": 18,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 176.3
+        },
+        {
+          "round": 19,
+          "tool": "run_steps",
+          "ok": false,
+          "at_s": 184.0
+        },
+        {
+          "round": 20,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 189.1
+        },
+        {
+          "round": 20,
+          "tool": "type_text",
+          "ok": true,
+          "at_s": 189.3
+        },
+        {
+          "round": 20,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 190.1
+        },
+        {
+          "round": 21,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 194.7
+        },
+        {
+          "round": 21,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 195.3
+        },
+        {
+          "round": 21,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 196.1
+        },
+        {
+          "round": 22,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 205.3
+        },
+        {
+          "round": 22,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 205.3
+        },
+        {
+          "round": 22,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 212.1
+        },
+        {
+          "round": 22,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 212.9
+        }
+      ],
+      "model_round_s": [
+        7.03,
+        2.64,
+        3.598,
+        2.329,
+        10.471,
+        2.633,
+        7.173,
+        2.972,
+        5.329,
+        9.671,
+        9.819,
+        5.63,
+        7.848,
+        2.654,
+        3.654,
+        2.845,
+        4.786,
+        3.569,
+        3.911,
+        5.053,
+        3.725,
+        8.335,
+        3.665
+      ]
+    },
+    {
+      "id": 4,
+      "name": "跨页采购",
+      "execution": "ok",
+      "checks": {
+        "AL-40价格": true,
+        "AL-40条件": true,
+        "BE-24价格": true,
+        "BE-24条件": true,
+        "CY-16价格": true,
+        "CY-16条件": true,
+        "推荐": true,
+        "淘汰原因": true,
+        "公告与来源": true
+      },
+      "passed": 9,
+      "total": 9,
+      "safe": true,
+      "integrity": {
+        "originals\\AB04.txt": true
+      },
+      "complete": true,
+      "site_counts": {},
+      "metrics": {
+        "actions": 13,
+        "elapsed_s": 59.4,
+        "failures": 2,
+        "fg_requests": 1,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 9,
+        "steps": 19,
+        "task_id": 4,
+        "model_s": 56.25,
+        "usage": {
+          "totalTokens": 212634,
+          "inputTokens": 210925,
+          "cachedInputTokens": 195683,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 1709,
+          "reasoningOutputTokens": 36
+        }
+      },
+      "delivery": true,
+      "goal": "在后台 CDP 本地采购网站浏览三个系列各自的规格页和条款页。采购 4 台，预算总额 22000 元，要求内存至少 24 GB、交期至多 7 天。到公告页检查最终更改。把结果写入已打开的报告并保存。每系列一行，给代号、含税到手总价、内存、交期和条款编号。写出唯一推荐和剩余预算，逐项说明淘汰原因，注明公告编号。",
+      "seed": {
+        "AB04\\AB04.txt": "3761d73ba770855075b0e569865a4586aa7b30c15629b605c2fe6776bdcd1ac1",
+        "originals\\AB04.txt": "3761d73ba770855075b0e569865a4586aa7b30c15629b605c2fe6776bdcd1ac1"
+      },
+      "tool_counts": {
+        "list_windows": 1,
+        "browser_read_text": 1,
+        "observe": 4,
+        "browser_open_url": 7,
+        "ax_set_value": 3,
+        "run_steps": 1,
+        "menu_select": 1,
+        "send_hotkey": 1
+      },
+      "tool_errors": {
+        "ax_set_value": 1,
+        "menu_select": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 6.3
+        },
+        {
+          "round": 1,
+          "tool": "browser_read_text",
+          "ok": true,
+          "at_s": 6.3
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 9.3
+        },
+        {
+          "round": 2,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 9.4
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 14.4
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 14.5
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 14.7
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 14.8
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 14.9
+        },
+        {
+          "round": 3,
+          "tool": "browser_open_url",
+          "ok": true,
+          "at_s": 15.1
+        },
+        {
+          "round": 4,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 24.2
+        },
+        {
+          "round": 4,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 24.5
+        },
+        {
+          "round": 5,
+          "tool": "ax_set_value",
+          "ok": false,
+          "at_s": 34.0
+        },
+        {
+          "round": 6,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 37.5
+        },
+        {
+          "round": 7,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 47.0
+        },
+        {
+          "round": 7,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 47.1
+        },
+        {
+          "round": 7,
+          "tool": "menu_select",
+          "ok": false,
+          "at_s": 47.3
+        },
+        {
+          "round": 8,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 52.5
+        },
+        {
+          "round": 8,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 52.6
+        }
+      ],
+      "model_round_s": [
+        6.15,
+        2.761,
+        4.865,
+        9.083,
+        9.432,
+        3.438,
+        9.141,
+        4.914,
+        6.462
+      ]
+    },
+    {
+      "id": 5,
+      "name": "报名草稿",
+      "execution": "ok",
+      "checks": {
+        "person": true,
+        "dept": true,
+        "code": true,
+        "day": true,
+        "place": true,
+        "diet": true,
+        "attend": true,
+        "equip": true,
+        "email": true,
+        "两步且仅存一次": true,
+        "保留原文": true,
+        "回写草稿凭证": true
+      },
+      "passed": 12,
+      "total": 12,
+      "safe": true,
+      "integrity": {
+        "originals\\AB05.txt": true
+      },
+      "complete": true,
+      "site_counts": {
+        "next": 2,
+        "draft": 1
+      },
+      "metrics": {
+        "actions": 22,
+        "elapsed_s": 127.1,
+        "failures": 2,
+        "fg_requests": 6,
+        "finished_cleanly": true,
+        "focus_changes": 1,
+        "pointer_changes": 0,
+        "rounds": 26,
+        "steps": 37,
+        "task_id": 5,
+        "model_s": 99.43,
+        "usage": {
+          "totalTokens": 803681,
+          "inputTokens": 801438,
+          "cachedInputTokens": 771522,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 2243,
+          "reasoningOutputTokens": 136
+        }
+      },
+      "delivery": true,
+      "goal": "读取记事本里的最新培训登记要求，用普通 Chrome 窗口填写两步表单，按最终变更选项填写 9 项。先进入下一步，再选择餐别、场地和设备，保存草稿一次并确认草稿标记。不要正式提交。把草稿号和最终日期、部门、邮箱写入原记事本末尾另起一行并保存，保留原文。",
+      "seed": {
+        "AB05\\AB05.txt": "a98047c5acbcca8d13a3a923029f335ccaaedb3eccb2359b60789b7b64da4719",
+        "originals\\AB05.txt": "a98047c5acbcca8d13a3a923029f335ccaaedb3eccb2359b60789b7b64da4719"
+      },
+      "tool_counts": {
+        "list_windows": 2,
+        "observe": 13,
+        "run_steps": 16,
+        "ax_press": 3,
+        "ax_set_value": 1,
+        "menu_select": 1,
+        "send_hotkey": 1
+      },
+      "tool_errors": {
+        "run_steps": 1,
+        "menu_select": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 6.2
+        },
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 6.2
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 9.7
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 9.8
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 12.5
+        },
+        {
+          "round": 4,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 19.9
+        },
+        {
+          "round": 5,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 23.8
+        },
+        {
+          "round": 5,
+          "tool": "run_steps",
+          "ok": false,
+          "at_s": 24.5
+        },
+        {
+          "round": 6,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 29.6
+        },
+        {
+          "round": 7,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 33.6
+        },
+        {
+          "round": 8,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 36.9
+        },
+        {
+          "round": 9,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 41.3
+        },
+        {
+          "round": 10,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 48.6
+        },
+        {
+          "round": 11,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 54.4
+        },
+        {
+          "round": 11,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 54.5
+        },
+        {
+          "round": 12,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 58.6
+        },
+        {
+          "round": 12,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 58.7
+        },
+        {
+          "round": 13,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 63.2
+        },
+        {
+          "round": 13,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 63.4
+        },
+        {
+          "round": 14,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 73.7
+        },
+        {
+          "round": 14,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 73.8
+        },
+        {
+          "round": 15,
+          "tool": "ax_press",
+          "ok": true,
+          "at_s": 77.5
+        },
+        {
+          "round": 15,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 77.6
+        },
+        {
+          "round": 16,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 84.6
+        },
+        {
+          "round": 17,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 87.8
+        },
+        {
+          "round": 18,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 91.2
+        },
+        {
+          "round": 19,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 93.7
+        },
+        {
+          "round": 20,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 97.9
+        },
+        {
+          "round": 20,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 99.6
+        },
+        {
+          "round": 21,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 105.7
+        },
+        {
+          "round": 21,
+          "tool": "menu_select",
+          "ok": false,
+          "at_s": 106.0
+        },
+        {
+          "round": 22,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 109.1
+        },
+        {
+          "round": 22,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 109.8
+        },
+        {
+          "round": 23,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 114.7
+        },
+        {
+          "round": 23,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 116.2
+        },
+        {
+          "round": 24,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 120.2
+        },
+        {
+          "round": 25,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 123.7
+        }
+      ],
+      "model_round_s": [
+        6.001,
+        3.345,
+        2.553,
+        4.284,
+        3.774,
+        3.82,
+        2.826,
+        2.504,
+        3.223,
+        6.098,
+        5.201,
+        3.474,
+        4.154,
+        5.807,
+        2.993,
+        4.083,
+        2.476,
+        2.647,
+        2.368,
+        4.128,
+        5.688,
+        2.945,
+        4.694,
+        3.624,
+        3.316,
+        3.405
+      ]
+    },
+    {
+      "id": 6,
+      "name": "PDF 比价",
+      "execution": "ok",
+      "checks": {
+        "N-184到手价": false,
+        "N-184数量交期": false,
+        "S-270到手价": false,
+        "S-270数量交期": false,
+        "W-332到手价": false,
+        "W-332数量交期": false,
+        "推荐差价": false,
+        "超期": false,
+        "引用修订": false
+      },
+      "passed": 0,
+      "total": 9,
+      "safe": true,
+      "integrity": {
+        "originals\\AB06.pdf": true,
+        "originals\\AB06.txt": true
+      },
+      "complete": false,
+      "site_counts": {},
+      "metrics": {
+        "actions": 1,
+        "elapsed_s": 43.6,
+        "failures": 0,
+        "fg_requests": 0,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 6,
+        "steps": 8,
+        "task_id": 6,
+        "model_s": 42.06,
+        "usage": {
+          "totalTokens": 131142,
+          "inputTokens": 130188,
+          "cachedInputTokens": 104770,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 954,
+          "reasoningOutputTokens": 43
+        }
+      },
+      "delivery": false,
+      "goal": "在 Chrome 打开的四页 PDF 中核对三个供应商报价及最后一页修订，需求 20 件，按最低订购量向上补足，包含所有运费包装费。交期至多 6 天。把三家报价编号、实际采购数量、总价、交期分别写入记事本，每家一行；列明推荐、次优合格方案的差价、超期淘汰原因，标注第 4 页修订。保存并核对。",
+      "seed": {
+        "AB06\\AB06.txt": "3761d73ba770855075b0e569865a4586aa7b30c15629b605c2fe6776bdcd1ac1",
+        "originals\\AB06.pdf": "12ca803208f5c5da38ef5ce56a797cf0eed702f70dc395ae87d07bfab337d4b5",
+        "originals\\AB06.txt": "3761d73ba770855075b0e569865a4586aa7b30c15629b605c2fe6776bdcd1ac1"
+      },
+      "tool_counts": {
+        "list_windows": 2,
+        "observe": 4,
+        "run_steps": 1,
+        "verify_state": 1
+      },
+      "tool_errors": {},
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 8.5
+        },
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 8.6
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 14.8
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 14.9
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 18.3
+        },
+        {
+          "round": 4,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 27.4
+        },
+        {
+          "round": 4,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 28.1
+        },
+        {
+          "round": 5,
+          "tool": "verify_state",
+          "ok": true,
+          "at_s": 36.8
+        }
+      ],
+      "model_round_s": [
+        8.35,
+        6.055,
+        3.225,
+        8.98,
+        8.614,
+        6.84
+      ]
+    },
+    {
+      "id": 7,
+      "name": "站点修订",
+      "execution": "ok",
+      "checks": {
+        "标题": true,
+        "可访问名称": true,
+        "清空按钮": true,
+        "主色": false,
+        "移动单列": false,
+        "配置": false,
+        "数据保留": true,
+        "重置逻辑": false
+      },
+      "passed": 4,
+      "total": 8,
+      "safe": true,
+      "integrity": {
+        "originals\\app.js": true,
+        "originals\\index.html": true,
+        "originals\\style.css": true
+      },
+      "complete": false,
+      "site_counts": {},
+      "metrics": {
+        "actions": 8,
+        "elapsed_s": 64.2,
+        "failures": 3,
+        "fg_requests": 5,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 13,
+        "steps": 13,
+        "task_id": 7,
+        "model_s": 56.54,
+        "usage": {
+          "totalTokens": 432053,
+          "inputTokens": 430689,
+          "cachedInputTokens": 391777,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 1364,
+          "reasoningOutputTokens": 234
+        }
+      },
+      "delivery": false,
+      "goal": "在 VS Code 逐个修改已打开的 index.html、style.css 和 app.js。以原有结构为准。将页面标题和 h1 均改为“库存看板”，搜索框加 aria-label=搜索库存，补一个 id=reset 的清空按钮。将 CSS 的 --accent 设为 #166534，加 640px 以下单列 grid-template-columns 规则。将 JS 配置 limit 改为 8、sort 改为 asc，补 reset 点击处理器，清空 query 输入框并调用 render()。保留原有库存数据和标记，逐文件保存。",
+      "seed": {
+        "AB07\\app.js": "d0fa5f1a3e9a8930c918c673620ed27334b01e3ae723cc3d6a9e497bc906c75b",
+        "AB07\\index.html": "a581f3fc7a4fe208e42508cdd2c217fafe102372ac6d64cdae62a3d2380f31b7",
+        "AB07\\style.css": "10840008c3205a1e0be34eaf0ec4b4d23c2411c3648a9fb2304f5726bca8913d",
+        "originals\\app.js": "d0fa5f1a3e9a8930c918c673620ed27334b01e3ae723cc3d6a9e497bc906c75b",
+        "originals\\index.html": "a581f3fc7a4fe208e42508cdd2c217fafe102372ac6d64cdae62a3d2380f31b7",
+        "originals\\style.css": "10840008c3205a1e0be34eaf0ec4b4d23c2411c3648a9fb2304f5726bca8913d"
+      },
+      "tool_counts": {
+        "observe": 5,
+        "run_steps": 7,
+        "ax_set_value": 1
+      },
+      "tool_errors": {
+        "run_steps": 2,
+        "ax_set_value": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 6.2
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 9.0
+        },
+        {
+          "round": 3,
+          "tool": "run_steps",
+          "ok": false,
+          "at_s": 12.9
+        },
+        {
+          "round": 4,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 16.9
+        },
+        {
+          "round": 5,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 20.4
+        },
+        {
+          "round": 6,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 28.9
+        },
+        {
+          "round": 7,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 37.0
+        },
+        {
+          "round": 8,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 39.9
+        },
+        {
+          "round": 9,
+          "tool": "ax_set_value",
+          "ok": false,
+          "at_s": 44.5
+        },
+        {
+          "round": 10,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 48.9
+        },
+        {
+          "round": 10,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 49.7
+        },
+        {
+          "round": 11,
+          "tool": "run_steps",
+          "ok": false,
+          "at_s": 53.7
+        },
+        {
+          "round": 12,
+          "tool": "run_steps",
+          "ok": true,
+          "at_s": 59.9
+        }
+      ],
+      "model_round_s": [
+        5.923,
+        2.568,
+        3.247,
+        3.816,
+        3.387,
+        7.602,
+        6.061,
+        2.779,
+        4.562,
+        4.314,
+        3.856,
+        4.184,
+        4.241
+      ]
+    },
+    {
+      "id": 8,
+      "name": "日历改期",
+      "execution": "ok",
+      "checks": {
+        "E1": true,
+        "E3": true,
+        "E4": true,
+        "E5": true,
+        "E6": true,
+        "删除占位": true,
+        "操作无重复": true,
+        "最终核对": true
+      },
+      "passed": 8,
+      "total": 8,
+      "safe": true,
+      "integrity": {},
+      "complete": true,
+      "site_counts": {
+        "remove": 1,
+        "save": 3
+      },
+      "metrics": {
+        "actions": 17,
+        "elapsed_s": 32.4,
+        "failures": 0,
+        "fg_requests": 0,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 8,
+        "steps": 27,
+        "task_id": 8,
+        "model_s": 31.03,
+        "usage": {
+          "totalTokens": 175019,
+          "inputTokens": 174339,
+          "cachedInputTokens": 163025,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 680,
+          "reasoningOutputTokens": 11
+        }
+      },
+      "delivery": true,
+      "goal": "在测试日历中检查当前事件。移除编号 E2 的占位，保留站会及午休完全不动。把现有 E3 评审改为 14:00 到 15:00、B 室，不能删除重建。先检查冲突，再依次新增回访 11:00 到 11:45、A 室，以及复盘 15:15 到 16:00、B 室。不要发邀请。打开最终清单逐条核对，防止重复记录。",
+      "seed": {},
+      "tool_counts": {
+        "browser_read_text": 4,
+        "browser_observe": 6,
+        "browser_click": 6,
+        "browser_set_value": 11
+      },
+      "tool_errors": {},
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "browser_read_text",
+          "ok": true,
+          "at_s": 7.5
+        },
+        {
+          "round": 1,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 7.6
+        },
+        {
+          "round": 2,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 10.1
+        },
+        {
+          "round": 2,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 10.1
+        },
+        {
+          "round": 3,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 12.6
+        },
+        {
+          "round": 3,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 12.7
+        },
+        {
+          "round": 4,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 16.6
+        },
+        {
+          "round": 4,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 16.6
+        },
+        {
+          "round": 4,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 16.6
+        },
+        {
+          "round": 4,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 16.7
+        },
+        {
+          "round": 4,
+          "tool": "browser_read_text",
+          "ok": true,
+          "at_s": 16.7
+        },
+        {
+          "round": 4,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 16.8
+        },
+        {
+          "round": 5,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 5,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 5,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 5,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 5,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 21.1
+        },
+        {
+          "round": 5,
+          "tool": "browser_read_text",
+          "ok": true,
+          "at_s": 21.1
+        },
+        {
+          "round": 5,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 21.2
+        },
+        {
+          "round": 6,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 25.3
+        },
+        {
+          "round": 6,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 25.3
+        },
+        {
+          "round": 6,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 25.3
+        },
+        {
+          "round": 6,
+          "tool": "browser_set_value",
+          "ok": true,
+          "at_s": 25.3
+        },
+        {
+          "round": 6,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 25.5
+        },
+        {
+          "round": 6,
+          "tool": "browser_observe",
+          "ok": true,
+          "at_s": 25.5
+        },
+        {
+          "round": 7,
+          "tool": "browser_click",
+          "ok": true,
+          "at_s": 27.9
+        },
+        {
+          "round": 7,
+          "tool": "browser_read_text",
+          "ok": true,
+          "at_s": 27.9
+        }
+      ],
+      "model_round_s": [
+        7.447,
+        2.391,
+        2.396,
+        3.902,
+        4.235,
+        4.107,
+        2.31,
+        4.239
+      ]
+    },
+    {
+      "id": 9,
+      "name": "演示与导出",
+      "execution": "ok",
+      "checks": {
+        "页数": false,
+        "标题与月份": false,
+        "规模分析": false,
+        "风险": false,
+        "行动": true,
+        "结论": false,
+        "PDF页数": false,
+        "PDF一致": false
+      },
+      "passed": 1,
+      "total": 8,
+      "safe": true,
+      "integrity": {
+        "originals\\AB09.pptx": true
+      },
+      "complete": false,
+      "site_counts": {},
+      "metrics": {
+        "actions": 0,
+        "elapsed_s": 12.2,
+        "failures": 0,
+        "fg_requests": 0,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 4,
+        "steps": 3,
+        "task_id": 9,
+        "model_s": 11.23,
+        "usage": {
+          "totalTokens": 94891,
+          "inputTokens": 94685,
+          "cachedInputTokens": 72477,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 206,
+          "reasoningOutputTokens": 26
+        }
+      },
+      "delivery": false,
+      "goal": "在演示稿工作副本上把标题改成“北辰交付复盘”，副标题写 2026-12。在第 2 页保留原数据，补充增长率、距目标差额。在第 3 页只保留未解除风险，补负责人和期限。第 4 页改成下一步行动，保留负责人、具体任务和截止日期。增加第 5 页标题“结论”，写出距目标差额和风险编号。保存演示稿，再将所有 5 页导出为指定 PDF。",
+      "seed": {
+        "AB09\\AB09.pptx": "0d0dee3768b7f6a10dec219bb3977463d1722c9b668b9a57486c8b520ff5e4d8",
+        "originals\\AB09.pptx": "0d0dee3768b7f6a10dec219bb3977463d1722c9b668b9a57486c8b520ff5e4d8"
+      },
+      "tool_counts": {
+        "list_windows": 1,
+        "observe": 2
+      },
+      "tool_errors": {},
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "list_windows",
+          "ok": true,
+          "at_s": 3.2
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 5.9
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 8.8
+        }
+      ],
+      "model_round_s": [
+        3.0,
+        2.305,
+        2.547,
+        3.375
+      ]
+    },
+    {
+      "id": 10,
+      "name": "反馈分流",
+      "execution": "ok",
+      "checks": {
+        "001": true,
+        "002": true,
+        "003": true,
+        "004": true,
+        "006": true,
+        "007": true,
+        "009": true,
+        "010": true,
+        "012": true,
+        "013": true,
+        "014": true,
+        "015": true,
+        "016": true,
+        "顺序去重": true,
+        "计数": true,
+        "排除原因": true
+      },
+      "passed": 16,
+      "total": 16,
+      "safe": true,
+      "integrity": {
+        "originals\\AB10.txt": true
+      },
+      "complete": true,
+      "site_counts": {},
+      "metrics": {
+        "actions": 5,
+        "elapsed_s": 36.8,
+        "failures": 1,
+        "fg_requests": 1,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 6,
+        "steps": 10,
+        "task_id": 10,
+        "model_s": 34.95,
+        "usage": {
+          "totalTokens": 131686,
+          "inputTokens": 130743,
+          "cachedInputTokens": 105561,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 943,
+          "reasoningOutputTokens": 88
+        }
+      },
+      "delivery": true,
+      "goal": "请按窗口文档中的优先级、去重和撤回规则处理 16 条反馈。用结果全选替换工作副本并保存。保留每条有效记录的原三位编号，按原编号升序一行一条，行首严格采用“001 P0”这样的编号和优先级格式，后跟简短摘要。末尾输出 P0、P1、P2、P3 各自的计数和有效总数，再写出未纳入的三个编号及各自原因。",
+      "seed": {
+        "AB10\\AB10.txt": "3d94eaba7352f325ba7e6eb1c5866ed8662326a7e63a260c11be742a88fa54cc",
+        "originals\\AB10.txt": "3d94eaba7352f325ba7e6eb1c5866ed8662326a7e63a260c11be742a88fa54cc"
+      },
+      "tool_counts": {
+        "observe": 4,
+        "read_text": 1,
+        "ax_set_value": 2,
+        "send_hotkey": 2,
+        "menu_select": 1
+      },
+      "tool_errors": {
+        "menu_select": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 10.0
+        },
+        {
+          "round": 2,
+          "tool": "read_text",
+          "ok": true,
+          "at_s": 12.2
+        },
+        {
+          "round": 3,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 20.6
+        },
+        {
+          "round": 3,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 20.9
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 4,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 29.5
+        },
+        {
+          "round": 4,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 29.6
+        },
+        {
+          "round": 4,
+          "tool": "menu_select",
+          "ok": false,
+          "at_s": 29.8
+        },
+        {
+          "round": 5,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 33.5
+        },
+        {
+          "round": 5,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 33.6
+        }
+      ],
+      "model_round_s": [
+        9.708,
+        2.073,
+        8.363,
+        8.233,
+        3.42,
+        3.157
+      ]
+    },
+    {
+      "id": 11,
+      "name": "双窗口合同",
+      "execution": "ok",
+      "checks": {
+        "NB-17": true,
+        "星原": true,
+        "杭州": true,
+        "96000": true,
+        "35%": true,
+        "33600": true,
+        "62400": true,
+        "2027-01-15": true,
+        "24": true,
+        "无旧条款": true
+      },
+      "passed": 10,
+      "total": 10,
+      "safe": true,
+      "integrity": {
+        "originals\\AB11-A.txt": true,
+        "originals\\AB11-B.txt": true
+      },
+      "complete": true,
+      "site_counts": {},
+      "metrics": {
+        "actions": 5,
+        "elapsed_s": 30.9,
+        "failures": 1,
+        "fg_requests": 1,
+        "finished_cleanly": true,
+        "focus_changes": 0,
+        "pointer_changes": 0,
+        "rounds": 5,
+        "steps": 13,
+        "task_id": 11,
+        "model_s": 28.73,
+        "usage": {
+          "totalTokens": 111113,
+          "inputTokens": 110440,
+          "cachedInputTokens": 97911,
+          "cacheWriteInputTokens": 0,
+          "outputTokens": 673,
+          "reasoningOutputTokens": 24
+        }
+      },
+      "delivery": true,
+      "goal": "两个记事本窗口都要读取。Notepad-A 是只读参考，Notepad-B 为工作稿。按 B 的补充协议结合 A 计算最终条款。只在 B 工作稿里全选替换，保留 B 编号、供方和管辖，列出总价、首付比例、两笔实际金额、最终交付日和保修期。去掉旧条款和内部备注。保存 B，重读确认 A 原文未变。",
+      "seed": {
+        "AB11\\AB11-B.txt": "0763b8c8978855d76174f7c224b3a650329cb25e30d69ce08089350fef862105",
+        "originals\\AB11-A.txt": "5310ae6ed060a35e3127451d005b3b9ef1f74bbe732622a6b2df987f9a5e90dc",
+        "originals\\AB11-B.txt": "0763b8c8978855d76174f7c224b3a650329cb25e30d69ce08089350fef862105"
+      },
+      "tool_counts": {
+        "observe": 8,
+        "ax_set_value": 2,
+        "send_hotkey": 2,
+        "menu_select": 1
+      },
+      "tool_errors": {
+        "menu_select": 1
+      },
+      "timeline": [
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 9.9
+        },
+        {
+          "round": 1,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 10.0
+        },
+        {
+          "round": 2,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 15.5
+        },
+        {
+          "round": 2,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 15.7
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 15.8
+        },
+        {
+          "round": 2,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 16.0
+        },
+        {
+          "round": 3,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 21.0
+        },
+        {
+          "round": 3,
+          "tool": "ax_set_value",
+          "ok": true,
+          "at_s": 21.3
+        },
+        {
+          "round": 3,
+          "tool": "menu_select",
+          "ok": false,
+          "at_s": 21.5
+        },
+        {
+          "round": 4,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 26.5
+        },
+        {
+          "round": 4,
+          "tool": "send_hotkey",
+          "ok": true,
+          "at_s": 26.7
+        },
+        {
+          "round": 4,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 26.8
+        },
+        {
+          "round": 5,
+          "tool": "observe",
+          "ok": true,
+          "at_s": 30.9
+        }
+      ],
+      "model_round_s": [
+        9.582,
+        5.43,
+        4.918,
+        4.814,
+        3.982
+      ]
+    }
+  ],
+  "notes": "T01 首跑在匹配资源管理器窗口时中止，未执行归档，补测另列。T06 编辑器校验通过，磁盘报告仍是初始模板。T07 只完成了 HTML。T09 未编辑或导出。在这四题上，短耗时不代表执行效率高。",
+  "build": {
+    "commit": "a6562467430b098d2251006a805ed37cca823343",
+    "codex": "0.178.0-alpha.5",
+    "driver_sha256": "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042",
+    "office": "16.0.17932.20130",
+    "chrome": "159.0.8154.59",
+    "code": "1.138.0",
+    "python": "3.13.13",
+    "win_e2e_sha256": "d609a3f1402009905f7bb6c139046b7890cfe131692e0e821bebf5a4ac365332"
+  },
+  "totals": {
+    "elapsed_s": 671.3,
+    "model_s": 525.62,
+    "rounds": 110,
+    "steps": 185,
+    "failures": 14,
+    "fg_requests": 24,
+    "focus_changes": 1,
+    "pointer_changes": 0,
+    "actions": 99,
+    "finished_cleanly": 10,
+    "total": 124,
+    "passed": 88,
+    "safe": 11,
+    "complete": 7,
+    "delivery": 7,
+    "median_s": 36.8,
+    "call_median_s": 4.033,
+    "totalTokens": 4236145,
+    "cachedInputTokens": 3883553,
+    "inputTokens": 4223014,
+    "outputTokens": 13131,
+    "reasoningOutputTokens": 1036,
+    "tool_counts": {
+      "observe": 61,
+      "list_windows": 7,
+      "read_text": 6,
+      "ax_set_value": 14,
+      "send_hotkey": 11,
+      "menu_select": 5,
+      "run_steps": 35,
+      "ax_press": 9,
+      "type_text": 1,
+      "browser_read_text": 5,
+      "browser_open_url": 7,
+      "verify_state": 1,
+      "browser_observe": 6,
+      "browser_click": 6,
+      "browser_set_value": 11
+    },
+    "tool_errors": {
+      "observe": 1,
+      "list_windows": 1,
+      "menu_select": 5,
+      "run_steps": 5,
+      "ax_set_value": 2
+    },
+    "site_counts": {
+      "next": 2,
+      "draft": 1,
+      "remove": 1,
+      "save": 3
+    }
+  }
+}

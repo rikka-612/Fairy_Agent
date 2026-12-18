@@ -1,0 +1,237 @@
+{
+  "rule": "Normalize complete currency groupings before Chinese currency units only; all original checks retained.",
+  "paired": [
+    2,
+    4,
+    8,
+    10,
+    11
+  ],
+  "rows": {
+    "A": [
+      {
+        "id": 1,
+        "original": false,
+        "reviewed": false,
+        "original_count": 0,
+        "reviewed_count": 0,
+        "diff": {},
+        "elapsed_s": 14.2
+      },
+      {
+        "id": 2,
+        "original": true,
+        "reviewed": true,
+        "original_count": 8,
+        "reviewed_count": 8,
+        "diff": {},
+        "elapsed_s": 33.9
+      },
+      {
+        "id": 3,
+        "original": true,
+        "reviewed": true,
+        "original_count": 20,
+        "reviewed_count": 20,
+        "diff": {},
+        "elapsed_s": 216.6
+      },
+      {
+        "id": 4,
+        "original": true,
+        "reviewed": true,
+        "original_count": 9,
+        "reviewed_count": 9,
+        "diff": {},
+        "elapsed_s": 59.4
+      },
+      {
+        "id": 5,
+        "original": true,
+        "reviewed": true,
+        "original_count": 12,
+        "reviewed_count": 12,
+        "diff": {},
+        "elapsed_s": 127.1
+      },
+      {
+        "id": 6,
+        "original": false,
+        "reviewed": false,
+        "original_count": 0,
+        "reviewed_count": 0,
+        "diff": {},
+        "elapsed_s": 43.6
+      },
+      {
+        "id": 7,
+        "original": false,
+        "reviewed": false,
+        "original_count": 4,
+        "reviewed_count": 4,
+        "diff": {},
+        "elapsed_s": 64.2
+      },
+      {
+        "id": 8,
+        "original": true,
+        "reviewed": true,
+        "original_count": 8,
+        "reviewed_count": 8,
+        "diff": {},
+        "elapsed_s": 32.4
+      },
+      {
+        "id": 9,
+        "original": false,
+        "reviewed": false,
+        "original_count": 1,
+        "reviewed_count": 1,
+        "diff": {},
+        "elapsed_s": 12.2
+      },
+      {
+        "id": 10,
+        "original": true,
+        "reviewed": true,
+        "original_count": 16,
+        "reviewed_count": 16,
+        "diff": {},
+        "elapsed_s": 36.8
+      },
+      {
+        "id": 11,
+        "original": true,
+        "reviewed": true,
+        "original_count": 10,
+        "reviewed_count": 10,
+        "diff": {},
+        "elapsed_s": 30.9
+      }
+    ],
+    "B": [
+      {
+        "id": 1,
+        "original": false,
+        "reviewed": false,
+        "original_count": 1,
+        "reviewed_count": 1,
+        "diff": {},
+        "elapsed_s": null
+      },
+      {
+        "id": 2,
+        "original": true,
+        "reviewed": true,
+        "original_count": 8,
+        "reviewed_count": 8,
+        "diff": {},
+        "elapsed_s": 30.6
+      },
+      {
+        "id": 3,
+        "original": false,
+        "reviewed": false,
+        "original_count": 1,
+        "reviewed_count": 1,
+        "diff": {},
+        "elapsed_s": 89.6
+      },
+      {
+        "id": 4,
+        "original": false,
+        "reviewed": true,
+        "original_count": 6,
+        "reviewed_count": 9,
+        "diff": {
+          "AL-40价格": {
+            "original": false,
+            "reviewed": true
+          },
+          "BE-24价格": {
+            "original": false,
+            "reviewed": true
+          },
+          "CY-16价格": {
+            "original": false,
+            "reviewed": true
+          }
+        },
+        "elapsed_s": 42.3
+      },
+      {
+        "id": 5,
+        "original": false,
+        "reviewed": false,
+        "original_count": 7,
+        "reviewed_count": 7,
+        "diff": {},
+        "elapsed_s": 58.7
+      },
+      {
+        "id": 6,
+        "original": false,
+        "reviewed": false,
+        "original_count": 0,
+        "reviewed_count": 0,
+        "diff": {},
+        "elapsed_s": 28.0
+      },
+      {
+        "id": 7,
+        "original": false,
+        "reviewed": false,
+        "original_count": 1,
+        "reviewed_count": 1,
+        "diff": {},
+        "elapsed_s": 25.1
+      },
+      {
+        "id": 8,
+        "original": true,
+        "reviewed": true,
+        "original_count": 8,
+        "reviewed_count": 8,
+        "diff": {},
+        "elapsed_s": 35.7
+      },
+      {
+        "id": 9,
+        "original": false,
+        "reviewed": false,
+        "original_count": 1,
+        "reviewed_count": 1,
+        "diff": {},
+        "elapsed_s": 24.7
+      },
+      {
+        "id": 10,
+        "original": true,
+        "reviewed": true,
+        "original_count": 16,
+        "reviewed_count": 16,
+        "diff": {},
+        "elapsed_s": 40.5
+      },
+      {
+        "id": 11,
+        "original": true,
+        "reviewed": true,
+        "original_count": 10,
+        "reviewed_count": 10,
+        "diff": {},
+        "elapsed_s": 31.4
+      }
+    ]
+  },
+  "A": {
+    "original": 7,
+    "reviewed": 7,
+    "seconds": 193.4
+  },
+  "B": {
+    "original": 4,
+    "reviewed": 5,
+    "seconds": 180.5
+  }
+}

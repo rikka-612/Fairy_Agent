@@ -341,6 +341,30 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+// UI Automation, COM and the Win32 adapters may transport one HWND as
+// either a signed LONG or an unsigned 32-bit value. Never truncate wider IDs.
+pub(super) fn handle_id(id:i64)->i64 {
+    if id < 0 && i32::try_from(id).is_ok() { i64::from(id as u32) } else { id }
+}
+pub(super) fn checked_pin(pid:i64,id:i64)-> Option<WindowTarget> {
+    let id=handle_id(id);
+    if pid<=0 || id==0 {return None}
+    let window=HWND(id as *mut _);
+    if i64::from(window_pid(window))!=pid || !unsafe{IsWindowVisible(window)}.as_bool() {return None}
+    let t=WindowTarget{pid,id};
+    window_geometry(t).ok()?;
+    Some(t)
+}
+#[test]
+fn hwnd_preserves_wider_ids_and_rejects_unknown_owners() {
+    assert_eq!(handle_id(-200),4294967096);
+    assert_eq!(handle_id(4294967096),4294967096);
+    assert_eq!(handle_id(-4294967297),-4294967297);
+    assert_eq!(handle_id(4294967397),4294967397);
+    assert!(checked_pin(0,-200).is_none());
+    assert!(checked_pin(101,0).is_none());
+}
+
 pub(crate) fn foreground_window() -> Option<WindowTarget> {
     let window = unsafe { GetForegroundWindow() };
     let pid = window_pid(window);
@@ -729,7 +753,7 @@ impl ElementIdentity {
     }
 }
 
-fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+pub(super) fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
     struct RuntimeArray(*mut SAFEARRAY);
     impl Drop for RuntimeArray {
         fn drop(&mut self) {

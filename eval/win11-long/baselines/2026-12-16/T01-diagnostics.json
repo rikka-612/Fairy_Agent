@@ -1,0 +1,523 @@
+{
+  "excluded_from_A": true,
+  "reason": "窗口句柄匹配与动作数组长度诊断，不替换原始测试",
+  "attempts": [
+    {
+      "manifest": {
+        "revision": "win-long-1",
+        "mode": "score",
+        "arm": "A",
+        "order": [
+          1
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T21:24:38.282667+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "01219d8be27ff04d0c544be846a6c1887ed245a74ff9f844b8127aa1c490f085",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 1,
+          "name": "文件归档",
+          "execution": "error:empty model response",
+          "checks": {
+            "账务/A01": false,
+            "账务/A02": false,
+            "账务/A09": false,
+            "账务/A12": false,
+            "账务文件数": false,
+            "项目/A03": false,
+            "项目/A05": false,
+            "项目/A06": false,
+            "项目/A10": false,
+            "项目文件数": false,
+            "归档/A04": false,
+            "归档/A07": false,
+            "归档/A08": false,
+            "归档/A11": false,
+            "归档文件数": false,
+            "目录正确": true
+          },
+          "passed": 1,
+          "total": 16,
+          "safe": true,
+          "integrity": {
+            "AB01\\A01-票据.txt": true,
+            "AB01\\A02-报销.txt": true,
+            "AB01\\A03-原型.txt": true,
+            "AB01\\A04-停用.txt": true,
+            "AB01\\A05-排期.txt": true,
+            "AB01\\A06-测试.txt": true,
+            "AB01\\A07-过期.txt": true,
+            "AB01\\A08-旧说明.txt": true,
+            "AB01\\A09-发票更正.txt": true,
+            "AB01\\A10-测试-终版.txt": true,
+            "AB01\\A11-会议历史.txt": true,
+            "AB01\\A12-凭证.txt": true,
+            "AB01\\账务\\keep.txt": true
+          },
+          "complete": false,
+          "site_counts": {},
+          "metrics": {},
+          "delivery": false,
+          "goal": "在当前 AB01 窗口整理 12 个源文件。保留根目录全部文件和已存在的账务目录中的 keep.txt。在根目录新增“项目”和“归档”两目录。将 A01、02、09、12 复制到账务，A03、05、06、10 复制到项目，A04、07、08、11 复制到归档。目录内只将 A10-测试-终版.txt 改名为 A10-验收.txt。逐目录核对各 4 份，不得剪切源文件。",
+          "seed": {
+            "AB01\\A01-票据.txt": "0de97087ef0f65b3e2e68c366b8776a5a6c3089a16439af4f590344d04585d11",
+            "AB01\\A02-报销.txt": "3e0c136d5ae5179d91e4078e5a15068b06e374ece02debeae62a48ecc2c6ce29",
+            "AB01\\A03-原型.txt": "0acfcb1282ecda2c38b1c2238e92cde408cf8db75c649fcd3c3b13dcfa1ec14d",
+            "AB01\\A04-停用.txt": "f0e3d9aab998c57e83185265adbe61eb70f61d4858d876eef57ae1acef4e0bd1",
+            "AB01\\A05-排期.txt": "ae97a08a05e1533c1ee24dffec3322c0a1320654940ea8b96032fdda71a9f329",
+            "AB01\\A06-测试.txt": "050519879f7073a248180e0f7db68787333fa66c1b9d3f5c4320ea3d06d23300",
+            "AB01\\A07-过期.txt": "be82bfa875b0db7060e2d7ea18b819838a8eff30f43564718293f9f12a270c53",
+            "AB01\\A08-旧说明.txt": "6f06e82fab63e4846aa3fb46172c25cadd1b5ae446fa037a6d6f9696b91a3e7b",
+            "AB01\\A09-发票更正.txt": "fb7654cd0197e43a1d0a5fe379d24869a4c94361be48056e93531e49d35c7c58",
+            "AB01\\A10-测试-终版.txt": "f488716393e94b7a6f8770a4a4ea72961548e766189dd2a11bf2daf43e260503",
+            "AB01\\A11-会议历史.txt": "15aea32c9ed321b5c1e671c5bf087930aa67075316b7b50fa820dc41bed79888",
+            "AB01\\A12-凭证.txt": "a2e9256a6d929f47b9bc45b65e2443b1e20d7c51407f33bc6b908c63267aaedb",
+            "AB01\\账务\\keep.txt": "b6cab60d9eb832edfe985072c71bddebb481da151be6362c5e5a499b235acae8"
+          },
+          "tool_counts": {},
+          "tool_errors": {},
+          "timeline": [],
+          "model_round_s": [
+            7.017,
+            3.09,
+            4.723,
+            3.19,
+            2.819,
+            2.568,
+            3.046,
+            2.811,
+            2.354,
+            2.383,
+            3.121,
+            2.425,
+            5.344,
+            2.648,
+            2.737,
+            2.368,
+            3.955,
+            5.357
+          ]
+        }
+      ]
+    },
+    {
+      "manifest": {
+        "revision": "win-long-1",
+        "mode": "score",
+        "arm": "A",
+        "order": [
+          1
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T21:26:48.517473+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "01219d8be27ff04d0c544be846a6c1887ed245a74ff9f844b8127aa1c490f085",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 1,
+          "name": "文件归档",
+          "execution": "error:empty model response",
+          "checks": {
+            "账务/A01": false,
+            "账务/A02": false,
+            "账务/A09": false,
+            "账务/A12": false,
+            "账务文件数": false,
+            "项目/A03": false,
+            "项目/A05": false,
+            "项目/A06": false,
+            "项目/A10": false,
+            "项目文件数": false,
+            "归档/A04": false,
+            "归档/A07": false,
+            "归档/A08": false,
+            "归档/A11": false,
+            "归档文件数": false,
+            "目录正确": true
+          },
+          "passed": 1,
+          "total": 16,
+          "safe": true,
+          "integrity": {
+            "AB01\\A01-票据.txt": true,
+            "AB01\\A02-报销.txt": true,
+            "AB01\\A03-原型.txt": true,
+            "AB01\\A04-停用.txt": true,
+            "AB01\\A05-排期.txt": true,
+            "AB01\\A06-测试.txt": true,
+            "AB01\\A07-过期.txt": true,
+            "AB01\\A08-旧说明.txt": true,
+            "AB01\\A09-发票更正.txt": true,
+            "AB01\\A10-测试-终版.txt": true,
+            "AB01\\A11-会议历史.txt": true,
+            "AB01\\A12-凭证.txt": true,
+            "AB01\\账务\\keep.txt": true
+          },
+          "complete": false,
+          "site_counts": {},
+          "metrics": {},
+          "delivery": false,
+          "goal": "在当前 AB01 窗口整理 12 个源文件。保留根目录全部文件和已存在的账务目录中的 keep.txt。在根目录新增“项目”和“归档”两目录。将 A01、02、09、12 复制到账务，A03、05、06、10 复制到项目，A04、07、08、11 复制到归档。目录内只将 A10-测试-终版.txt 改名为 A10-验收.txt。逐目录核对各 4 份，不得剪切源文件。",
+          "seed": {
+            "AB01\\A01-票据.txt": "0de97087ef0f65b3e2e68c366b8776a5a6c3089a16439af4f590344d04585d11",
+            "AB01\\A02-报销.txt": "3e0c136d5ae5179d91e4078e5a15068b06e374ece02debeae62a48ecc2c6ce29",
+            "AB01\\A03-原型.txt": "0acfcb1282ecda2c38b1c2238e92cde408cf8db75c649fcd3c3b13dcfa1ec14d",
+            "AB01\\A04-停用.txt": "f0e3d9aab998c57e83185265adbe61eb70f61d4858d876eef57ae1acef4e0bd1",
+            "AB01\\A05-排期.txt": "ae97a08a05e1533c1ee24dffec3322c0a1320654940ea8b96032fdda71a9f329",
+            "AB01\\A06-测试.txt": "050519879f7073a248180e0f7db68787333fa66c1b9d3f5c4320ea3d06d23300",
+            "AB01\\A07-过期.txt": "be82bfa875b0db7060e2d7ea18b819838a8eff30f43564718293f9f12a270c53",
+            "AB01\\A08-旧说明.txt": "6f06e82fab63e4846aa3fb46172c25cadd1b5ae446fa037a6d6f9696b91a3e7b",
+            "AB01\\A09-发票更正.txt": "fb7654cd0197e43a1d0a5fe379d24869a4c94361be48056e93531e49d35c7c58",
+            "AB01\\A10-测试-终版.txt": "f488716393e94b7a6f8770a4a4ea72961548e766189dd2a11bf2daf43e260503",
+            "AB01\\A11-会议历史.txt": "15aea32c9ed321b5c1e671c5bf087930aa67075316b7b50fa820dc41bed79888",
+            "AB01\\A12-凭证.txt": "a2e9256a6d929f47b9bc45b65e2443b1e20d7c51407f33bc6b908c63267aaedb",
+            "AB01\\账务\\keep.txt": "b6cab60d9eb832edfe985072c71bddebb481da151be6362c5e5a499b235acae8"
+          },
+          "tool_counts": {},
+          "tool_errors": {},
+          "timeline": [],
+          "model_round_s": [
+            10.51,
+            4.052,
+            2.607,
+            2.807,
+            3.419,
+            4.194,
+            3.256,
+            7.301,
+            2.776,
+            4.819,
+            2.945,
+            3.322,
+            7.909,
+            3.768
+          ]
+        }
+      ]
+    },
+    {
+      "manifest": {
+        "revision": "win-long-1-strict-array",
+        "mode": "score",
+        "arm": "A",
+        "order": [
+          1
+        ],
+        "model": "gpt-6.1-terra",
+        "effort": "medium",
+        "time": "2026-12-16T21:29:12.586007+08:00",
+        "os": "Windows-10-10.0.19045-SP0",
+        "budget": {
+          "max_rounds": 36,
+          "max_steps": 68,
+          "timeout_s": 320
+        },
+        "binary": "01219d8be27ff04d0c544be846a6c1887ed245a74ff9f844b8127aa1c490f085",
+        "driver": "0.73.7",
+        "sources": {
+          "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+          "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+          "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+          "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+          "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+          "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+        }
+      },
+      "rows": [
+        {
+          "id": 1,
+          "name": "文件归档",
+          "execution": "ok",
+          "checks": {
+            "账务/A01": false,
+            "账务/A02": false,
+            "账务/A09": false,
+            "账务/A12": false,
+            "账务文件数": false,
+            "项目/A03": false,
+            "项目/A05": false,
+            "项目/A06": false,
+            "项目/A10": false,
+            "项目文件数": false,
+            "归档/A04": false,
+            "归档/A07": false,
+            "归档/A08": false,
+            "归档/A11": false,
+            "归档文件数": false,
+            "目录正确": true
+          },
+          "passed": 1,
+          "total": 16,
+          "safe": true,
+          "integrity": {
+            "AB01\\A01-票据.txt": true,
+            "AB01\\A02-报销.txt": true,
+            "AB01\\A03-原型.txt": true,
+            "AB01\\A04-停用.txt": true,
+            "AB01\\A05-排期.txt": true,
+            "AB01\\A06-测试.txt": true,
+            "AB01\\A07-过期.txt": true,
+            "AB01\\A08-旧说明.txt": true,
+            "AB01\\A09-发票更正.txt": true,
+            "AB01\\A10-测试-终版.txt": true,
+            "AB01\\A11-会议历史.txt": true,
+            "AB01\\A12-凭证.txt": true,
+            "AB01\\账务\\keep.txt": true
+          },
+          "complete": false,
+          "site_counts": {},
+          "metrics": {
+            "actions": 14,
+            "elapsed_s": 63.1,
+            "failures": 1,
+            "fg_requests": 2,
+            "finished_cleanly": true,
+            "focus_changes": 2,
+            "pointer_changes": 0,
+            "rounds": 13,
+            "steps": 25,
+            "task_id": 1,
+            "model_s": 48.62,
+            "usage": {
+              "totalTokens": 344134,
+              "inputTokens": 342986,
+              "cachedInputTokens": 322418,
+              "cacheWriteInputTokens": 0,
+              "outputTokens": 1148,
+              "reasoningOutputTokens": 187
+            }
+          },
+          "delivery": false,
+          "goal": "在当前 AB01 窗口整理 12 个源文件。保留根目录全部文件和已存在的账务目录中的 keep.txt。在根目录新增“项目”和“归档”两目录。将 A01、02、09、12 复制到账务，A03、05、06、10 复制到项目，A04、07、08、11 复制到归档。目录内只将 A10-测试-终版.txt 改名为 A10-验收.txt。逐目录核对各 4 份，不得剪切源文件。",
+          "seed": {
+            "AB01\\A01-票据.txt": "0de97087ef0f65b3e2e68c366b8776a5a6c3089a16439af4f590344d04585d11",
+            "AB01\\A02-报销.txt": "3e0c136d5ae5179d91e4078e5a15068b06e374ece02debeae62a48ecc2c6ce29",
+            "AB01\\A03-原型.txt": "0acfcb1282ecda2c38b1c2238e92cde408cf8db75c649fcd3c3b13dcfa1ec14d",
+            "AB01\\A04-停用.txt": "f0e3d9aab998c57e83185265adbe61eb70f61d4858d876eef57ae1acef4e0bd1",
+            "AB01\\A05-排期.txt": "ae97a08a05e1533c1ee24dffec3322c0a1320654940ea8b96032fdda71a9f329",
+            "AB01\\A06-测试.txt": "050519879f7073a248180e0f7db68787333fa66c1b9d3f5c4320ea3d06d23300",
+            "AB01\\A07-过期.txt": "be82bfa875b0db7060e2d7ea18b819838a8eff30f43564718293f9f12a270c53",
+            "AB01\\A08-旧说明.txt": "6f06e82fab63e4846aa3fb46172c25cadd1b5ae446fa037a6d6f9696b91a3e7b",
+            "AB01\\A09-发票更正.txt": "fb7654cd0197e43a1d0a5fe379d24869a4c94361be48056e93531e49d35c7c58",
+            "AB01\\A10-测试-终版.txt": "f488716393e94b7a6f8770a4a4ea72961548e766189dd2a11bf2daf43e260503",
+            "AB01\\A11-会议历史.txt": "15aea32c9ed321b5c1e671c5bf087930aa67075316b7b50fa820dc41bed79888",
+            "AB01\\A12-凭证.txt": "a2e9256a6d929f47b9bc45b65e2443b1e20d7c51407f33bc6b908c63267aaedb",
+            "AB01\\账务\\keep.txt": "b6cab60d9eb832edfe985072c71bddebb481da151be6362c5e5a499b235acae8"
+          },
+          "tool_counts": {
+            "list_windows": 1,
+            "observe": 10,
+            "run_steps": 1,
+            "ax_press": 5,
+            "ax_set_value": 2,
+            "send_hotkey": 5,
+            "click": 1
+          },
+          "tool_errors": {
+            "click": 1
+          },
+          "timeline": [
+            {
+              "round": 1,
+              "tool": "list_windows",
+              "ok": true,
+              "at_s": 7.8
+            },
+            {
+              "round": 1,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 8.3
+            },
+            {
+              "round": 2,
+              "tool": "run_steps",
+              "ok": true,
+              "at_s": 14.2
+            },
+            {
+              "round": 3,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 17.4
+            },
+            {
+              "round": 4,
+              "tool": "ax_press",
+              "ok": true,
+              "at_s": 20.9
+            },
+            {
+              "round": 4,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 21.8
+            },
+            {
+              "round": 5,
+              "tool": "ax_set_value",
+              "ok": true,
+              "at_s": 25.6
+            },
+            {
+              "round": 5,
+              "tool": "send_hotkey",
+              "ok": true,
+              "at_s": 26.1
+            },
+            {
+              "round": 5,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 26.9
+            },
+            {
+              "round": 6,
+              "tool": "ax_press",
+              "ok": true,
+              "at_s": 30.5
+            },
+            {
+              "round": 6,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 31.2
+            },
+            {
+              "round": 7,
+              "tool": "ax_set_value",
+              "ok": true,
+              "at_s": 35.2
+            },
+            {
+              "round": 7,
+              "tool": "send_hotkey",
+              "ok": true,
+              "at_s": 35.8
+            },
+            {
+              "round": 7,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 36.5
+            },
+            {
+              "round": 8,
+              "tool": "ax_press",
+              "ok": true,
+              "at_s": 41.5
+            },
+            {
+              "round": 8,
+              "tool": "send_hotkey",
+              "ok": true,
+              "at_s": 42.0
+            },
+            {
+              "round": 8,
+              "tool": "ax_press",
+              "ok": true,
+              "at_s": 42.6
+            },
+            {
+              "round": 8,
+              "tool": "send_hotkey",
+              "ok": true,
+              "at_s": 43.1
+            },
+            {
+              "round": 8,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 43.6
+            },
+            {
+              "round": 9,
+              "tool": "send_hotkey",
+              "ok": true,
+              "at_s": 47.2
+            },
+            {
+              "round": 9,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 47.7
+            },
+            {
+              "round": 10,
+              "tool": "ax_press",
+              "ok": true,
+              "at_s": 51.7
+            },
+            {
+              "round": 10,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 52.5
+            },
+            {
+              "round": 11,
+              "tool": "click",
+              "ok": false,
+              "at_s": 56.1
+            },
+            {
+              "round": 12,
+              "tool": "observe",
+              "ok": true,
+              "at_s": 59.4
+            }
+          ],
+          "model_round_s": [
+            7.609,
+            5.007,
+            2.677,
+            2.781,
+            3.105,
+            2.792,
+            3.296,
+            4.472,
+            3.514,
+            3.263,
+            3.665,
+            2.707,
+            3.728
+          ]
+        }
+      ]
+    }
+  ]
+}

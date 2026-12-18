@@ -1,0 +1,64 @@
+"""Run each Windows task once, reusing the frozen B2-off protocol for comparison."""
+from pathlib import Path
+import argparse, datetime, json, os, platform, sys, time
+BASE=Path(__file__).resolve().parent.parent
+sys.path.insert(0,str(BASE))
+from v2.experiment import Planner, run, terra
+
+def read(p):
+    return json.loads(p.read_text(encoding="utf-8"))
+
+from v3.run_b3 import AuditedPlanner
+
+from v6.run_b6 import BoundWindows
+
+def execute(exe,baseline,root):
+    exe=exe.resolve(strict=True)
+    baseline=baseline.resolve(strict=True)
+    root=root.resolve()
+    prev=read(baseline/"manifest.json")
+    ref=read(baseline/"variant.json")
+    if ref["observer"]!="B2" or ref["ahead"] or prev["arm"]!="A":raise RuntimeError("Requires B2 with lookahead disabled")
+    os.environ.update(FAIRY_B1_PYTHON=sys.executable,FAIRY_COMPUTER_OBSERVER="routed",
+                      FAIRY_COMPUTER_LOOKAHEAD="0",PYTHONDONTWRITEBYTECODE="1")
+    run.Windows=BoundWindows
+    run.Engine=AuditedPlanner
+    terra.SCHEMA["properties"]["calls"].update(minItems=1,maxItems=16)
+    config=dict(revision=run.REV+"-strict-array",mode="score",order=run.ORDER,model=run.MODEL,
+        effort=run.EFFORT,os=platform.platform(),budget=run.BUDGET,driver="0.73.7",
+        sources={n:run.digest(BASE/n) for n in ("cases.py","grade.py","run.py","site_local.py","desktop.py","terra.py")})
+    for k,v in config.items():
+        if prev[k]!=v: raise RuntimeError("Protocol differs: "+k)
+    extra={n:run.digest(BASE/n) for n in ("v2/experiment.py","v2/observer.py","v3/supervised.py","v3/run_b3.py","v4/monitor.py","v4/run_b4.py","v6/run_b6.py","v7/run_b7.py")}
+    for n in ("v2/experiment.py","v2/observer.py"):
+        if extra[n]!=ref["sources"][n]: raise RuntimeError("Common adapter changed")
+    config.update(arm="B7",time=datetime.datetime.now().astimezone().isoformat(),binary=run.digest(exe))
+    root.mkdir(exist_ok=False,parents=True)
+    run.save(root/"manifest.json",config)
+    run.save(root/"variant.json",dict(observer="B7",ahead=False,sources=extra,baseline=prev["binary"]))
+    results=[]
+    for i in config["order"]:
+        case=root/f"T{i:02}"
+        print(time.strftime("%H:%M:%S"),case.name,"B7 no lookahead",flush=True)
+        start=time.monotonic()
+        r=run.one(exe,case,i,"score")
+        run.save(case/"wall.json",{"whole_fixture_s":round(time.monotonic()-start,3)})
+        results.append(r)
+        run.save(root/"results.json",results)
+        if not r["safe"] or r["execution"].startswith(("error:turn failed","error:Codex")):
+            raise RuntimeError("Protected check or transport failed")
+        if (case/"console.log").exists():
+            log=(case/"console.log").read_text(encoding="utf-8",errors="replace")
+            if "V2_MODE B7" not in log or "AHEAD_MODE false" not in log or "PREFETCH " in log or (case/"draft.jsonl").exists():
+                raise RuntimeError("Unexpected scheduler configuration")
+        if (case/"prefix.json").exists():
+            if read(case/"prefix.json")[0]["initial"]!=read(baseline/case.name/"prefix.json")[0]["initial"]:
+                raise RuntimeError("Initial Planner input differs")
+        if run.digest(exe)!=config["binary"] or any(run.digest(BASE/n)!=h for n,h in {**config["sources"],**extra}.items()):
+            raise RuntimeError("Test code changed while running")
+    print("Complete",len(results),flush=True)
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    for name in ("exe","baseline","out"):p.add_argument("--"+name,type=Path,required=True)
+    a=p.parse_args()
+    execute(a.exe,a.baseline,a.out)

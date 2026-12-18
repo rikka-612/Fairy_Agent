@@ -1,0 +1,59 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RikkaAgent · Windows 实测</title><style>
+:root{--bg:#f4f5f2;--ink:#1c2f31;--muted:#536667;--line:#d8e0da;--base:#6d7d93;--new:#027764;--warn:#a54324}
+*{box-sizing:border-box}body{background:var(--bg);margin:0;color:var(--ink);font:15px/1.6 'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:0 auto;padding:42px 26px 70px}header{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid var(--ink);padding-bottom:17px}b{font-weight:650}strong{font-weight:700}h1,h2,p{margin:0}h1{font-size:clamp(23px,3vw,35px);letter-spacing:-.02em;margin:23px 0 4px}h2{font-size:19px;margin:0 0 13px}p,.muted{color:var(--muted)}.eyebrow{font-weight:700;letter-spacing:.09em;font-size:13px}.strip{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:24px 0 18px}label{display:flex;align-items:center;gap:7px;cursor:pointer}
+select{font:inherit;color:var(--ink);background:white;padding:8px;border:1px solid #a8b6b3;border-radius:6px}input{accent-color:var(--new);height:17px;width:17px}.checks{display:flex;gap:18px;margin-left:auto;flex-wrap:wrap}.grid{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);border-radius:11px;background:white;padding:18px 0}
+.k{padding:0 20px;border-left:1px solid var(--line)}.k:first-child{border:0}.k strong{display:block;font-size:clamp(22px,3.3vw,34px);line-height:1.45}.k span,.small{color:var(--muted);font-size:13px}.ok{color:var(--new)}.bad{color:var(--warn);font-weight:600}.panel{background:white;border-radius:11px;border:1px solid var(--line);margin-top:18px;padding:20px 22px}.wide{overflow-x:auto}table{border-collapse:collapse;min-width:700px;width:100%;text-align:right;font-size:14px;white-space:nowrap}td,th{padding:10px 12px;border-bottom:1px solid var(--line)}th{font-size:13px;font-weight:600;color:var(--muted);background:#f6f8f5}td:first-child,th:first-child{text-align:left;padding-left:10px}td:first-child b{display:inline-block;width:37px;font-size:12px;color:var(--muted)}tr:last-child td{border:0}tr:hover{background:#f7f9f7}
+.viz{width:26%;min-width:150px}.bar{height:7px;min-width:1px;border-radius:1px 4px 4px 1px;margin:3px 0}.base{background:var(--base)}.new{background:var(--new)}.dot{display:inline-block;width:11px;height:8px;border-radius:2px;margin:0 6px 0 12px}.foot{margin-top:12px;font-size:13px;line-height:1.85}.title{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap}.legend{font-size:13px;padding-bottom:8px}.fine{margin-top:18px;color:var(--muted);font-size:13px}
+ul{margin:8px 0 0;padding-left:1.3em}li+li{margin-top:8px}details summary{font-weight:600;cursor:pointer}.split{display:grid;gap:18px;grid-template-columns:1fr 1fr}.split h2{font-size:17px}
+@media(max-width:760px){main{padding:22px 12px}.grid{grid-template-columns:repeat(2,1fr);row-gap:17px}.k:nth-child(3){border:0}.panel{padding:15px 12px}.checks{margin:0}.split{display:block}.eyebrow{font-size:11px}.strip{gap:9px}td,th{padding:8px}.k{padding:0 12px}header{gap:10px;align-items:start}}
+</style>
+<main><header><div class="eyebrow">RIKKAAGENT &nbsp; / &nbsp; COMPUTER USE</div><div class="small">WINDOWS &nbsp; · &nbsp; 2026-12-17</div></header>
+<h1>桌面任务的完成率与耗时</h1>
+<p>11 项长流程，124 个检查点。每个版本各跑一轮，按最终文件和网页状态复评。提前规划全程关闭。</p>
+<div class="strip"><label>对照<select id="a" aria-label="对照版本"></select></label><label>实验<select id="b" aria-label="实验版本"></select></label><div class="checks"><label><input id="warm" type="checkbox">扣除每题首轮模型耗时</label><label><input id="common" type="checkbox">仅两版都完成的题</label></div></div>
+<section class="grid" id="cards" aria-live="polite"></section>
+<section class="panel"><div class="title"><h2>逐题表现</h2><div class="legend" id="legend"></div></div><div class="wide">
+<table><thead id="h"></thead><tbody id="t"></tbody></table></div><p class="foot" id="caveat"></p></section>
+<section class="panel"><h2>每版完整一轮</h2><div class="wide"><table><thead><tr><th>版本</th><th>完成</th><th>检查点</th><th>任务合计</th><th>其中首轮</th><th>规划轮次</th><th>外层步骤</th><th>按时复查</th><th>专属操作核验</th></tr></thead><tbody id="all"></tbody></table></div>
+<p class="foot">按时复查按 Observer 在决策前返回的次数统计。外层一个步骤可能包含多次界面操作。专属操作核验只确认本次请求的效果，整题完成另由评分器判断。</p></section>
+<div class="split"><section class="panel"><h2>三路请求去了哪里</h2><div id="extra"></div></section><section class="panel"><h2>如何读这些数字</h2><p>默认计时包含模型、执行器、验证与等待。扣首轮可观察启动延迟的影响。勾选共同完成题，可以排除某版未完成却提前停止的影响。</p><p class="foot" id="suite"></p></section></div>
+<section class="panel"><details open><summary>各版区别和统计范围</summary>
+<ul class="small">
+<li>B7 为原版。B7-off 使用同一个二进制，只关闭 Observer 模型。执行器和本地核验继续运行。</li>
+<li>B8 改用分阶段检查、并行读取已授权的源文件，并修正 PowerPoint 的文档绑定。</li>
+<li>B8R 沿用 B8 二进制，开启三路读取及有条件的写入提案竞速。三个进程复用，每题会话独立。规划器可以看到新增工具的完整参数。</li>
+<li>B9 只对首轮读取竞速，保留首次修改后的观察机会，改用受前台窗口约束的编辑键输入。所有版本均由同一个执行器串行操作。</li>
+<li>每版一轮，服务延迟、工具选择和结果都有波动。并行、工具描述和传输方式一起变化，无法单独估计各项贡献。取消的分支可能已经消耗 token。</li>
+</ul></details></section><p class="fine">使用 Terra Medium 规划。开启模型观察时使用 Luna Low。页面仅包含本地汇总数据，无外部请求。</p>
+</main><script>
+const db=__DATA__, $=id=>document.getElementById(id), keys=Object.keys(db), name=k=>k==='B7-off'?'B7 关模型观察':k;
+const pct=(a,b)=>a?((a-b)/a*100).toFixed(1):'0.0', f=n=>n.toFixed(1),s=n=>f(n)+' 秒';
+const signed=(v,unit='')=>(v>0?'+':'')+(unit?v.toFixed(1):v)+unit;
+for(const k of keys){for(const id of ['a','b'])$(id).add(new Option(name(k),k))}
+$('a').value='B7';$('b').value='__LAST__';
+function draw(){
+const a=$('a').value,b=$('b').value, left=db[a].rows,right=db[b].rows, metric=$('warm').checked?'after_first_s':'wall';
+const ids=Object.keys(left).filter(i=>!$('common').checked||left[i].complete&&right[i].complete);
+const sum=(d,k)=>ids.reduce((n,i)=>n+Number(d[i][k]),0);
+const x=sum(left,metric),y=sum(right,metric),n=sum(left,'total');
+const card=(l,label,desc,delta)=>'<div class="k"><span>'+l+'</span><strong class="'+(delta>0?'ok':delta<0?'bad':'')+'">'+label+'</strong><span>'+desc+'</span></div>';
+$('cards').innerHTML=card('严格完成',sum(right,'complete')+' / '+ids.length,'对照 '+sum(left,'complete')+' 项',sum(right,'complete')-sum(left,'complete'))+
+card('检查点',sum(right,'passed')+' / '+n,'对照 '+sum(left,'passed')+' 个',sum(right,'passed')-sum(left,'passed'))+
+card(metric==='wall'?'任务耗时':'扣首轮后',s(y),'对照 '+s(x)+' · '+(Math.abs(x-y)<.01?'持平':(y<x?'缩短 ':'增加 ')+Math.abs(pct(x,y)).toFixed(1)+'%'),x-y)+
+card('规划轮次',sum(right,'rounds')+' 轮','对照 '+sum(left,'rounds')+' 轮',sum(left,'rounds')-sum(right,'rounds'));
+$('legend').innerHTML='<span class="dot base"></span>'+name(a)+'<span class="dot new"></span>'+name(b);
+$('h').innerHTML='<tr><th>任务</th><th>检查点变化</th><th>两版耗时 · 秒</th><th>对照</th><th>实验</th><th>相差</th><th>规划轮次</th></tr>';
+const max=Math.max(1,...ids.flatMap(i=>[left[i][metric],right[i][metric]]));
+const points=r=>'<span class="'+(r.complete?'':'bad')+'">'+r.passed+'/'+r.total+'</span>';
+$('t').innerHTML=ids.map(i=>{
+const l=left[i],r=right[i],t=l[metric],u=r[metric],delta=u-t;
+return '<tr><td><b>T'+String(i).padStart(2,'0')+'</b>'+r.name+'</td><td>'+points(l)+' → '+points(r)+'</td><td class="viz"><div class="bar base" style="width:'+t/max*100+'%"></div><div class="bar new" style="width:'+u/max*100+'%"></div></td><td>'+f(t)+'</td><td>'+f(u)+'</td><td class="'+(delta>.05?'bad':delta<-.05&&r.complete?'ok':'')+'">'+signed(delta,' s')+'</td><td>'+l.rounds+' → '+r.rounds+'</td></tr>'}).join('');
+const missing=ids.filter(i=>!right[i].complete).map(i=>right[i].name+'（'+(right[i].unmet.join('、')||'未正常结束')+'）');
+$('caveat').textContent=missing.length?'实验版未通过的项目包括'+missing.join('，')+'。红色分数表示整题未达标。':'所选范围内，实验版的每题都通过了全部检查并正常结束。';
+}
+$('all').innerHTML=keys.map(k=>{let a=db[k].all;return '<tr><td>'+name(k)+'</td><td>'+a.complete+'/11</td><td>'+a.passed+'/124</td><td>'+s(a.wall)+'</td><td>'+s(a.first_s)+'</td><td>'+a.rounds+'</td><td>'+a.steps+'</td><td>'+a.on_time+'/'+a.observer_turns+'</td><td>'+a.verified+'/'+a.tried+'</td></tr>'}).join('');
+$('extra').innerHTML=['B8R','B9'].map(k=>{const a=db[k].all,b=a.branches;return '<p class="foot"><b>'+k+'</b> 的 '+a.rounds+' 轮规划发出 '+b.predicts+' 个请求，额外请求 '+b.extra_predictions+' 次。备用分支赢得 '+b.opening_alternate_won+' 次首轮读取。'+b.unknown_usage+' 个请求缺少用量，完整费用未知。</p>'}).join('');
+$('suite').textContent='包含启动、夹具准备和清理，B8R 用时 '+s(db.B8R.all.setup.wall_s)+'，B9 用时 '+s(db.B9.all.setup.wall_s)+'。';
+document.querySelectorAll('select,input').forEach(el=>el.addEventListener('change',draw));draw();
+</script></html>

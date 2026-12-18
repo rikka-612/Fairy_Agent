@@ -165,6 +165,21 @@ impl<'a> ForegroundLease<'a> {
 
 }
 
+/// Fixed editor input is part of the same foreground lease as other actions.
+/// Never raise or re-focus a window when it has lost control mid-operation.
+#[cfg(windows)]
+pub(super) fn with_editor_input(
+    app: Option<&AppHandle>,
+    target: WindowTarget,
+    stop: &AtomicBool,
+    edit: impl FnOnce(ForegroundInput<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lease = ForegroundLease::enter(app, None, true).map_err(|e| e.message)?;
+    let input = ForegroundInput { target, stop };
+    input.check()?;
+    edit(input)
+}
+
 impl Drop for ForegroundLease<'_> {
     fn drop(&mut self) {
         let Some((target, previous)) = self.restore else { return };
@@ -222,6 +237,8 @@ mod cua;
 
 #[cfg(any(target_os = "macos", windows))]
 pub(super) use cua::{Driver as Session, Capture, run};
+#[cfg(any(target_os = "macos", windows))]
+pub(super) use cua::step_tool_and_params;
 
 #[cfg(all(windows, test))]
 #[allow(dead_code)]

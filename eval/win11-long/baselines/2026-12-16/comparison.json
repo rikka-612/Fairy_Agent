@@ -1,0 +1,326 @@
+{
+  "protocol": "win-long-1",
+  "planner": [
+    "gpt-6.1-terra",
+    "medium"
+  ],
+  "observer": [
+    "gpt-6-luna",
+    "low"
+  ],
+  "partial": true,
+  "timing_exclusions": [
+    1
+  ],
+  "both_pass": [
+    2,
+    8,
+    10,
+    11
+  ],
+  "gained": [],
+  "lost": [
+    3,
+    4,
+    5
+  ],
+  "all": {
+    "A": {
+      "elapsed_s": 671.3,
+      "model_s": 525.62,
+      "rounds": 110,
+      "steps": 185,
+      "failures": 14,
+      "fg_requests": 24,
+      "focus_changes": 1,
+      "pointer_changes": 0,
+      "tasks": 11,
+      "timed": 11,
+      "complete": 7,
+      "safe": 11,
+      "checks": 88,
+      "planner": {
+        "inputTokens": 4223014,
+        "cachedInputTokens": 3883553,
+        "outputTokens": 13131,
+        "totalTokens": 4236145,
+        "uncached": 339461,
+        "cachePct": 91.962
+      },
+      "totalUsage": {
+        "inputTokens": 4223014,
+        "cachedInputTokens": 3883553,
+        "outputTokens": 13131,
+        "totalTokens": 4236145,
+        "uncached": 339461,
+        "cachePct": 91.962
+      }
+    },
+    "B": {
+      "elapsed_s": 406.6,
+      "model_s": 346.09,
+      "rounds": 78,
+      "steps": 129,
+      "failures": 6,
+      "fg_requests": 5,
+      "focus_changes": 0,
+      "pointer_changes": 0,
+      "tasks": 11,
+      "timed": 10,
+      "complete": 4,
+      "safe": 11,
+      "checks": 59,
+      "planner": {
+        "inputTokens": 2105986,
+        "cachedInputTokens": 1919694,
+        "outputTokens": 7958,
+        "totalTokens": 2113944,
+        "uncached": 186292,
+        "cachePct": 91.154
+      },
+      "totalUsage": {
+        "inputTokens": 2739254,
+        "cachedInputTokens": 2440884,
+        "outputTokens": 9336,
+        "totalTokens": 2748590,
+        "uncached": 298370,
+        "cachePct": 89.108
+      },
+      "observer": {
+        "parallel": 51,
+        "returned": 28,
+        "decisive": 28,
+        "reconsidered": 1,
+        "extraMs": 3675,
+        "overlapMs": 164410,
+        "savedBytes": 13232,
+        "usageUpdates": 37,
+        "first": {
+          "parallel": 11,
+          "returned": 2
+        },
+        "later": {
+          "parallel": 40,
+          "returned": 26
+        },
+        "status": {
+          "clear": 26,
+          "timeout": 23,
+          "limited": 2
+        },
+        "end": {
+          "completed": 37,
+          "interrupted": 10,
+          "skipped": 4
+        },
+        "usage": {
+          "inputTokens": 633268,
+          "cachedInputTokens": 521190,
+          "outputTokens": 1378,
+          "totalTokens": 634646,
+          "uncached": 112078,
+          "cachePct": 82.302
+        }
+      }
+    }
+  },
+  "timed": {
+    "A": {
+      "elapsed_s": 657.1,
+      "model_s": 511.68,
+      "rounds": 107,
+      "steps": 183,
+      "failures": 12,
+      "fg_requests": 24,
+      "focus_changes": 1,
+      "pointer_changes": 0,
+      "tasks": 10,
+      "timed": 10,
+      "complete": 7,
+      "safe": 10,
+      "checks": 88,
+      "planner": {
+        "inputTokens": 4166550,
+        "cachedInputTokens": 3833237,
+        "outputTokens": 12992,
+        "totalTokens": 4179542,
+        "uncached": 333313,
+        "cachePct": 92.0
+      },
+      "totalUsage": {
+        "inputTokens": 4166550,
+        "cachedInputTokens": 3833237,
+        "outputTokens": 12992,
+        "totalTokens": 4179542,
+        "uncached": 333313,
+        "cachePct": 92.0
+      }
+    },
+    "B": {
+      "elapsed_s": 406.6,
+      "model_s": 346.09,
+      "rounds": 78,
+      "steps": 129,
+      "failures": 6,
+      "fg_requests": 5,
+      "focus_changes": 0,
+      "pointer_changes": 0,
+      "tasks": 10,
+      "timed": 10,
+      "complete": 4,
+      "safe": 10,
+      "checks": 58,
+      "planner": {
+        "inputTokens": 2105986,
+        "cachedInputTokens": 1919694,
+        "outputTokens": 7958,
+        "totalTokens": 2113944,
+        "uncached": 186292,
+        "cachePct": 91.154
+      },
+      "totalUsage": {
+        "inputTokens": 2555015,
+        "cachedInputTokens": 2281964,
+        "outputTokens": 9011,
+        "totalTokens": 2564026,
+        "uncached": 273051,
+        "cachePct": 89.313
+      },
+      "observer": {
+        "parallel": 42,
+        "returned": 19,
+        "decisive": 19,
+        "reconsidered": 1,
+        "extraMs": 3675,
+        "overlapMs": 142259,
+        "savedBytes": 4024,
+        "usageUpdates": 28,
+        "first": {
+          "parallel": 10,
+          "returned": 1
+        },
+        "later": {
+          "parallel": 32,
+          "returned": 18
+        },
+        "status": {
+          "timeout": 23,
+          "clear": 17,
+          "limited": 2
+        },
+        "end": {
+          "interrupted": 10,
+          "skipped": 4,
+          "completed": 28
+        },
+        "usage": {
+          "inputTokens": 449029,
+          "cachedInputTokens": 362270,
+          "outputTokens": 1053,
+          "totalTokens": 450082,
+          "uncached": 86759,
+          "cachePct": 80.679
+        }
+      }
+    }
+  },
+  "paired": {
+    "A": {
+      "elapsed_s": 134.0,
+      "model_s": 126.83,
+      "rounds": 26,
+      "steps": 60,
+      "failures": 3,
+      "fg_requests": 3,
+      "focus_changes": 0,
+      "pointer_changes": 0,
+      "tasks": 4,
+      "timed": 4,
+      "complete": 4,
+      "safe": 4,
+      "checks": 42,
+      "planner": {
+        "inputTokens": 569451,
+        "cachedInputTokens": 495414,
+        "outputTokens": 3035,
+        "totalTokens": 572486,
+        "uncached": 74037,
+        "cachePct": 86.999
+      },
+      "totalUsage": {
+        "inputTokens": 569451,
+        "cachedInputTokens": 495414,
+        "outputTokens": 3035,
+        "totalTokens": 572486,
+        "uncached": 74037,
+        "cachePct": 86.999
+      }
+    },
+    "B": {
+      "elapsed_s": 138.2,
+      "model_s": 128.66,
+      "rounds": 27,
+      "steps": 59,
+      "failures": 3,
+      "fg_requests": 2,
+      "focus_changes": 0,
+      "pointer_changes": 0,
+      "tasks": 4,
+      "timed": 4,
+      "complete": 4,
+      "safe": 4,
+      "checks": 42,
+      "planner": {
+        "inputTokens": 594921,
+        "cachedInputTokens": 546383,
+        "outputTokens": 2854,
+        "totalTokens": 597775,
+        "uncached": 48538,
+        "cachePct": 91.841
+      },
+      "totalUsage": {
+        "inputTokens": 738666,
+        "cachedInputTokens": 659385,
+        "outputTokens": 3188,
+        "totalTokens": 741854,
+        "uncached": 79281,
+        "cachePct": 89.267
+      },
+      "observer": {
+        "parallel": 17,
+        "returned": 7,
+        "decisive": 7,
+        "reconsidered": 0,
+        "extraMs": 1664,
+        "overlapMs": 62232,
+        "savedBytes": 0,
+        "usageUpdates": 10,
+        "first": {
+          "parallel": 4,
+          "returned": 1
+        },
+        "later": {
+          "parallel": 13,
+          "returned": 6
+        },
+        "status": {
+          "timeout": 10,
+          "clear": 7
+        },
+        "end": {
+          "interrupted": 5,
+          "skipped": 2,
+          "completed": 10
+        },
+        "usage": {
+          "inputTokens": 143745,
+          "cachedInputTokens": 113002,
+          "outputTokens": 334,
+          "totalTokens": 144079,
+          "uncached": 30743,
+          "cachePct": 78.613
+        }
+      }
+    }
+  }
+}

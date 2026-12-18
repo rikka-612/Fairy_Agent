@@ -4,6 +4,8 @@
 //! loopback debugging port) so browser tasks execute 100% in the background without ever
 //! stealing user focus, mouse, or keyboard. Zero external runtime or extra crate deps.
 
+#[path="web_ops.rs"]
+pub(super) mod workflow;
 use super::UiElement;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
@@ -95,6 +97,7 @@ pub(crate) struct CdpFrame {
 
 /// An isolated background Chromium session connected over localhost CDP WebSocket.
 pub(crate) struct CdpSession {
+    flow: workflow::Flow,
     child: Child,
     ws: LocalWs,
     /// DevTools port, and the page (tab) this session drives.
@@ -258,7 +261,7 @@ impl CdpSession {
 
     fn finish_launch(child: Child, ws: LocalWs, port: u16, target: String, allow_downloads: bool) -> Result<Self, String> {
         let mut session = Self {
-            child, ws, port, target, next_id: 1, allow_downloads, dialog_note: None, accept_dialog: false,
+            flow: Default::default(), child, ws, port, target, next_id: 1, allow_downloads, dialog_note: None, accept_dialog: false,
             downloads: Default::default(), downloads_done: Vec::new(), downloads_failed: Vec::new(),
         };
         session.setup_page()?;
@@ -350,6 +353,11 @@ fn start_browser(bin: &Path, profile_dir: &Path, stop: &AtomicBool) -> Result<(C
     let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
     {
         let mut cmd = Command::new(bin);
+        // No ambient component downloads in isolated, local-only benchmark profiles.
+        #[cfg(test)]
+        if std::env::var_os("FAIRY_COMPUTER_PINNED_READ").is_some(){
+            cmd.args(["--disable-background-networking","--disable-component-update"]);
+        }
         cmd.args([
             "--headless=new",
             "--remote-debugging-port=0",
@@ -2055,6 +2063,7 @@ impl CdpSession {
 
     /// Drive another tab from now on.
     fn attach(&mut self, id: &str) -> Result<(), String> {
+        self.clear_web();
         let ws = LocalWs::connect(self.port, &format!("/devtools/page/{id}"))?;
         let mut old = std::mem::replace(&mut self.ws, ws);
         let _ = old.close();
@@ -2141,15 +2150,19 @@ impl CdpSession {
             const isFile = e => e && e.tagName === 'INPUT' && (e.type || '').toLowerCase() === 'file';
             const ref = '{token}' ? fairyRef('{token}') : null;
             let el = null;
+            if ('{token}' && !ref) return null;
             if (ref) {{
                 if (isFile(ref)) el = ref;
                 if (!el && ref.querySelector) el = ref.querySelector('input[type=file]');
                 if (!el && isFile(ref.control)) el = ref.control;
-                for (let c = ref.parentElement, i = 0; !el && c && i < 6; c = c.parentElement, i++) el = c.querySelector('input[type=file]');
+                for (let c = ref.parentElement, i = 0; !el && c && i < 4; c = c.parentElement, i++) {{
+                    const found = c.querySelectorAll('input[type=file]'); if (found.length > 1) return null;
+                    if (found.length === 1 && c !== document.body) el = found[0];
+                }}
             }}
-            if (!el) {{ const all = fairyAll('input[type=file]'); if (all.length === 1 || (!ref && all.length)) el = all[0]; }}
-            return el;
-        }})()"#, DEEP_JS = DEEP_JS);
+            if (!el && !ref) {{ const all = fairyAll('input[type=file]'); if (all.length === 1) el = all[0]; }}
+            return el && !el.disabled && !el.webkitdirectory && (el.multiple || {count} === 1) ? el : null;
+        }})()"#, DEEP_JS = DEEP_JS, count=paths.len());
         let res = self.call("Runtime.evaluate", json!({"expression": js, "returnByValue": false}))?;
         let object_id = res["result"]["objectId"].as_str().map(str::to_string).ok_or(
             "页面上找不到上传文件的输入框。有些网站要先点「上传」按钮才会出现，点了再 observe 后重试；拖拽上传区一般旁边也有隐藏的输入框，用那个区域的编号",

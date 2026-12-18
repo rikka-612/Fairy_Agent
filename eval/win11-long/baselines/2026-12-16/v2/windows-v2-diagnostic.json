@@ -1,0 +1,133 @@
+{
+  "note": "Single B2 T07 repeat, excluded from every formal comparison.",
+  "id": 7,
+  "formal": false,
+  "manifest": {
+    "revision": "win-long-1-strict-array",
+    "mode": "score",
+    "arm": "B",
+    "order": [
+      7
+    ],
+    "model": "gpt-6.1-terra",
+    "effort": "medium",
+    "time": "2026-12-16T23:44:33.605562+08:00",
+    "os": "Windows-10-10.0.19045-SP0",
+    "budget": {
+      "max_rounds": 36,
+      "max_steps": 68,
+      "timeout_s": 320
+    },
+    "binary": "b2807bc56348d264fc9fe8ee938b4b272c747b544611548011dc336e7bc8cf36",
+    "driver": "0.73.7",
+    "sources": {
+      "cases.py": "54cfde4c7817e4141987fe2a273b2e35057697ab4727662f5dc7e6982ed50314",
+      "desktop.py": "96003e3cdc8a91ff21acf1f1e458333fec53515715e56666acfab5f214e748a8",
+      "grade.py": "8520852dd32baeea5f5c6cf0fee62bb745047f048798d99b3f366a3a25e8788c",
+      "run.py": "3faeee7536a56d8c020ea273c6a1f2a88877e4b8a7c593a6ccb91426e6c00424",
+      "site_local.py": "bed0f353a4d375db08b645a1f36046fbd23583a1341cb5c2bfaed38a1c361346",
+      "terra.py": "24c27f3a4c50025103a5fab2d55974677c5cea6663ad65290a2564dcad8f085c"
+    }
+  },
+  "passed": 5,
+  "total": 8,
+  "complete": false,
+  "status": "error",
+  "safe": true,
+  "checks": {
+    "标题": true,
+    "可访问名称": true,
+    "清空按钮": true,
+    "主色": true,
+    "移动单列": false,
+    "配置": false,
+    "数据保留": true,
+    "重置逻辑": false
+  },
+  "seconds": null,
+  "observer": {
+    "dispatched": 5,
+    "timely": 4,
+    "verified": 0,
+    "early": 0,
+    "hints": 0,
+    "updates": 5,
+    "usage": {
+      "inputs": 89464,
+      "hits": 69119,
+      "miss": 20345,
+      "outputs": 261,
+      "rate": 77.26
+    },
+    "replies": {
+      "completed": 5
+    },
+    "trace": [
+      {
+        "confidence": null,
+        "early": false,
+        "grace_ms": 0,
+        "mode": "B2",
+        "native": false,
+        "reconsider": false,
+        "round": 5,
+        "side_ms": 4743,
+        "status": "late",
+        "turn": 1,
+        "wall_ms": 4744
+      },
+      {
+        "confidence": 98,
+        "early": false,
+        "grace_ms": 0,
+        "mode": "B2",
+        "native": false,
+        "reconsider": false,
+        "round": 7,
+        "side_ms": 2259,
+        "status": "unknown",
+        "turn": 2,
+        "wall_ms": 2918
+      },
+      {
+        "confidence": 99,
+        "early": false,
+        "grace_ms": 0,
+        "mode": "B2",
+        "native": false,
+        "reconsider": false,
+        "round": 9,
+        "side_ms": 2521,
+        "status": "mismatch",
+        "turn": 3,
+        "wall_ms": 4207
+      },
+      {
+        "confidence": 99,
+        "early": false,
+        "grace_ms": 0,
+        "mode": "B2",
+        "native": false,
+        "reconsider": false,
+        "round": 11,
+        "side_ms": 3080,
+        "status": "partial",
+        "turn": 4,
+        "wall_ms": 3827
+      },
+      {
+        "confidence": 98,
+        "early": false,
+        "grace_ms": 0,
+        "mode": "B2",
+        "native": false,
+        "reconsider": false,
+        "round": 13,
+        "side_ms": 2547,
+        "status": "unknown",
+        "turn": 5,
+        "wall_ms": 2811
+      }
+    ]
+  }
+}
