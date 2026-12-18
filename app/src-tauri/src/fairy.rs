@@ -1825,8 +1825,6 @@ impl Drop for InFlight {
     }
 }
 
-/// Local offline escape hatch: `/key [primary|deep|fast|agent]` or `/apikey [...]`
-/// opens the API key form directly without calling any LLM, so users can never get locked out.
 /// Slash commands the user typed stay as typed in the chat; the model reads what
 /// they mean. `(command, meaning without arguments, meaning with arguments)`.
 const SLASH_COMMANDS: &[(&str, &str, &str)] = &[
@@ -1854,23 +1852,21 @@ fn expand_slash(text: &str) -> String {
     text.to_string()
 }
 
-fn parse_local_key_command(text: &str) -> Option<&'static str> {
-    let trimmed = text.trim();
-    let rest = trimmed
-        .strip_prefix("/key")
-        .or_else(|| trimmed.strip_prefix("/apikey"))
-        .or_else(|| trimmed.strip_prefix("/KEY"))
-        .or_else(|| trimmed.strip_prefix("/APIKEY"))?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+/// Keep /key local even if a secret is pasted after the command by mistake.
+/// Only the canonical command is safe to persist in the conversation.
+fn parse_local_key_command(text: &str) -> Option<(&'static str, &'static str)> {
+    let mut parts = text.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("/key") && !cmd.eq_ignore_ascii_case("/apikey") {
         return None;
     }
-    match rest.trim().to_ascii_lowercase().as_str() {
-        "" | "primary" | "default" => Some("apikey"),
-        "deep" | "main" => Some("apikey:deep"),
-        "fast" | "quick" => Some("apikey:fast"),
-        "agent" => Some("apikey:agent"),
-        _ => None,
-    }
+    Some(match parts.next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "deep" | "main" => ("/key deep", "apikey:deep"),
+        "fast" | "quick" => ("/key fast", "apikey:fast"),
+        "agent" => ("/key agent", "apikey:agent"),
+        "voice" | "语音" => ("/key voice", "apikey:voice"),
+        _ => ("/key", "apikey"),
+    })
 }
 
 fn tool_activity(name: &str) -> &'static str {
@@ -1943,20 +1939,18 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
     let _running = RunningGuard(&st.fairy.running);
     let turn_cfg = st.turn_cfg.lock().unwrap().clone();
     let mailbox = st.mail.mailbox();
-    if let Input::User(ref text) = input {
-        if let Some(form_name) = parse_local_key_command(text) {
-            st.fairy.push_user(text, None, &mailbox);
-            let slot_label = match form_name {
-                "apikey:deep" => "主对话 / 深度模型",
-                "apikey:fast" => "轻量后台 / 短对话",
-                "apikey:agent" => "后台助手",
-                _ => "默认主力",
-            };
-            let reply = format!("请把新的{slot_label} API Key 粘贴到下方输入框，保存后几秒自动重启生效。");
-            st.fairy.push_full("fairy", &reply, None, None, !main_shown(&app), None, Some(form_name.into()), None, None, None);
-            main_changed(&app);
-            return;
-        }
+    if let Some((command, form)) = input.user_text().and_then(parse_local_key_command) {
+        st.fairy.next_voice.store(false, std::sync::atomic::Ordering::SeqCst);
+        st.fairy.next_images.lock().unwrap().clear();
+        st.fairy.push_user(command, None, &mailbox);
+        let reply = match form {
+            "apikey:voice" => "请在下方配置豆包语音。验证通过后，下次录音直接生效。",
+            "apikey" => "可在下方配置模型和豆包语音。密钥只填在对应的密码框里。",
+            _ => "请在下方填写对应的模型 API Key。保存后 Fairy 会自动重启。",
+        };
+        st.fairy.push_full("fairy", reply, None, None, !main_shown(&app), None, Some(form.into()), None, None, None);
+        main_changed(&app);
+        return;
     }
     let mail_revision = match &input {
         Input::Mail { revision, .. } => *revision,
@@ -2648,7 +2642,7 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                     } else {
                         if c.name == "api_key_setup" {
                             form = Some(match c.json()["slot"].as_str() {
-                                Some(slot @ ("deep" | "fast" | "agent")) => format!("apikey:{slot}"),
+                                Some(slot @ ("deep" | "fast" | "agent" | "voice")) => format!("apikey:{slot}"),
                                 _ => "apikey".into(),
                             });
                         }
@@ -3302,6 +3296,22 @@ mod tests {
         assert!(super::SOUL_2026_12.contains("一本正经地毒舌") && !super::SOUL_2026_12.contains("别自我辩护"));
         assert!(!super::LEGACY_SOULS.contains(&super::DEFAULT_SOUL));
         assert!(super::DEFAULT_SOUL.contains("一本正经地毒舌") && super::DEFAULT_SOUL.contains("## 别自我辩护"));
+    }
+
+    #[test]
+    fn local_key_forms_never_forward_or_echo_inline_credentials() {
+        for (cmd, expected) in [
+            ("/key", ("/key", "apikey")),
+            ("/key deep", ("/key deep", "apikey:deep")),
+            ("/key agent", ("/key agent", "apikey:agent")),
+            ("/Apikey quick", ("/key fast", "apikey:fast")),
+            ("/key 语音", ("/key voice", "apikey:voice")),
+            ("/KEY VOICE accidental-token", ("/key voice", "apikey:voice")),
+            ("/key accidental-token", ("/key", "apikey")),
+        ] {
+            assert_eq!(super::parse_local_key_command(cmd), Some(expected));
+        }
+        assert!(super::parse_local_key_command("/keyboard").is_none());
     }
 
     #[test]

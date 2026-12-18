@@ -2022,6 +2022,13 @@ button.thinking-line { cursor: pointer; }
 .mail-hint { font-size: 11.5px; color: var(--fg-3); line-height: 1.45; }
 .mail-error { font-size: 12px; color: var(--err); line-height: 1.45; }
 .mail-form.done { color: var(--fg-3); font-size: 12.5px; }
+.speech-key .wx-head { margin: 0; flex-wrap: wrap; }
+.speech-key .speech-source { margin-left: auto; color: var(--fg-2); font-size: 11.5px; }
+.speech-key input { min-width: 0; }
+.speech-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.speech-actions .wx-btn { margin-left: 0; }
+.speech-actions .wx-btn:disabled { cursor: default; opacity: .55; }
+.speech-actions .speech-save:not(:disabled) { background: var(--accent); color: white; border-color: transparent; }
 
 /* In-chat Computer Use consent card inside Fairy's bubble. */
 .cu-consent {

@@ -252,7 +252,7 @@ const slashCommands = [
   { name: "/record", hint: "开始示范录制浏览器工作流", input: "/record" },
   { name: "/workflow", hint: "查看和运行已保存的工作流", input: "/workflow" },
   { name: "/schedule", hint: "定时任务 · 后面接一句话就是新加一个", input: "/schedule " },
-  { name: "/key", hint: "更换 API Key · deep / fast / agent", input: "/key " },
+  { name: "/key", hint: "配置模型和豆包语音 · /key voice", input: "/key " },
 ];
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
@@ -1497,7 +1497,8 @@ export default function App() {
   /** The card shows the main conversation with Fairy. */
   const isMain = mode === "card" && state?.view === "main";
   const compactTarget = isMain ? null : state?.convId ?? "";
-  const localCommand = input.trim().toLowerCase() === "/compact";
+  const keyCommand = /^\/(?:api)?key(?:\s|$)/i.test(input.trimStart());
+  const localCommand = keyCommand || input.trim().toLowerCase() === "/compact";
   const slashMatches = isMain && inputFocused && input !== slashDismissed && /^\/[a-z]*$/i.test(input)
     ? slashCommands.filter(({ name }) => name.startsWith(input.toLowerCase()))
     : [];
@@ -1637,6 +1638,11 @@ export default function App() {
 
   const send = async (deep: boolean) => {
     if (runCompactCommand(input)) return;
+    if (keyCommand) {
+      // Key setup belongs in the main chat, never in a short task's prompts.
+      await openMain();
+      return sendMain();
+    }
     if (input.trim().toLowerCase() === "/usage") {
       openUsage();
       return;
@@ -2094,7 +2100,8 @@ export default function App() {
       }
       if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
         e.preventDefault();
-        fillSlashCommand(slashMatches[slashActive]);
+        if (e.key === "Enter" && keyCommand) void sendMain();
+        else fillSlashCommand(slashMatches[slashActive]);
         return;
       }
     }
@@ -2663,7 +2670,7 @@ export default function App() {
               setShowScrollBottom(false);
             }
           }}>
-            {state && !state.hasApiKey && <div className="notice">还没有 API Key：在 config.json 里填 api_key 后重启。</div>}
+            {state && !state.hasApiKey && <div className="notice">输入 /key 登录 ChatGPT 或配置模型和语音。</div>}
             {isMain && (
               <MainChat
                 view={mainView}

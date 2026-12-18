@@ -1,6 +1,7 @@
 //! Native microphone capture. With a Doubao key, stream PCM directly from Rust.
 //! Unconfigured ordinary chat keeps the existing offline Whisper backend.
 mod doubao;
+pub(crate) mod settings;
 
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
@@ -46,7 +47,8 @@ struct Recording {
 }
 
 pub struct Voice {
-    cloud:Option<Result<doubao::Key,String>>,
+    cloud: Mutex<settings::Settings>,
+    changing: tokio::sync::Mutex<()>,
     /// Where a downloaded model goes (and is used from when there is no bundled one).
     dir: PathBuf,
     /// The model shipped with the app, if any.
@@ -80,13 +82,22 @@ impl Voice {
             loaded: Mutex::new(None),
             downloading: AtomicBool::new(false),
             recording: Mutex::new(None),
-            cloud:None,
+            cloud: Mutex::default(),
+            changing: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn with_speech_config(mut self, config_dir: &std::path::Path) -> Self {
-        self.cloud = doubao::Key::configured(config_dir);
+        self.cloud = Mutex::new(settings::Settings::load(config_dir));
         self
+    }
+
+    fn key(&self) -> Result<Option<doubao::Key>, String> {
+        self.cloud.lock().unwrap().key.clone().transpose()
+    }
+
+    fn uses_cloud(&self) -> bool {
+        self.cloud.lock().unwrap().key.is_some()
     }
 
     /// The model in use: the bundled one, else the downloaded one.
@@ -95,14 +106,16 @@ impl Voice {
     }
 
     fn ready(&self) -> bool {
-        self.cloud.is_some() || FILES.iter().all(|f| self.model_dir().join(f).is_file())
+        self.uses_cloud() || FILES.iter().all(|f| self.model_dir().join(f).is_file())
     }
 
     fn status(&self) -> Status {
+        let cloud = self.key();
+        let offline = matches!(cloud, Ok(None));
         Status {
-            provider: if self.cloud.is_some() { "doubao" } else { "whisper" },
-            ready: self.ready(),
-            downloading: self.downloading.load(Ordering::SeqCst),
+            provider: if offline { "whisper" } else { "doubao" },
+            ready: cloud.is_ok() && (!offline || self.ready()),
+            downloading: offline && self.downloading.load(Ordering::SeqCst),
             recording: self.recording.lock().unwrap().is_some(),
         }
     }
@@ -148,6 +161,7 @@ async fn download(app: &AppHandle) -> Result<(), String> {
         let mut last = String::new();
         let mut ok = false;
         for host in HOSTS {
+            if st.voice.uses_cloud() { return Err("已切换到云端转写".into()); }
             let url = format!("{host}/{REPO}/resolve/main/{f}");
             match fetch_to(app, &http, &url, &path.with_extension("part"), f == WEIGHTS).await {
                 Ok(sum) => {
@@ -204,6 +218,7 @@ async fn fetch_to(app: &AppHandle, http: &reqwest::Client, url: &str, to: &std::
             Ok(c) => c.map_err(|e| e.to_string())?,
         };
         let Some(chunk) = chunk else { break };
+        if app.state::<crate::App>().voice.uses_cloud() { return Err("已切换到云端转写".into()); }
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         hash.update(&chunk);
         done += chunk.len() as u64;
@@ -501,7 +516,7 @@ fn decode(l: &mut Loaded, mel: &Tensor) -> Result<String, String> {
 /// Fetch the model in the background after startup (retrying with backoff), so voice
 /// input simply works when first used.
 pub fn setup(app: &AppHandle) {
-    if app.state::<crate::App>().voice.cloud.is_some(){return;}
+    if app.state::<crate::App>().voice.uses_cloud() { return; }
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         // Let startup (and the first-run key setup) settle first.
@@ -520,6 +535,7 @@ pub fn setup(app: &AppHandle) {
                 crate::log!("voice: fetching the model");
                 let r = download(&h).await;
                 st.voice.downloading.store(false, Ordering::SeqCst);
+                if st.voice.uses_cloud() { return; }
                 match r {
                     Ok(()) => {
                         let _ = h.emit("voice:ready", ());
@@ -555,6 +571,7 @@ pub fn voice_prepare(app: AppHandle) {
         let r = download(&h).await;
         let st = h.state::<crate::App>();
         st.voice.downloading.store(false, Ordering::SeqCst);
+        if st.voice.uses_cloud() { return; }
         match r {
             Ok(()) => {
                 let _ = h.emit("voice:ready", ());
@@ -659,9 +676,9 @@ pub fn voice_start(
         return Err("语音输入窗口无效".into());
     }
     let st = app.state::<crate::App>();
-    let cloud = st.voice.cloud.clone().transpose()?;
+    let cloud = st.voice.key()?;
     if session.is_some() && cloud.is_none() {
-        return Err("Live 需要配置豆包语音 API Key。".into());
+        return Err("请在 Fairy 输入 /key voice 配置豆包语音。".into());
     }
     if !st.voice.ready() {
         return Err("本地语音模型尚未就绪".into());
@@ -678,7 +695,7 @@ pub fn voice_start(
         }
         *rec = Some(Recording { owner, id: id.clone(), live: session, stop: tx, cancel });
     }
-    if st.voice.cloud.is_none() {
+    if cloud.is_none() {
         let h = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = h.state::<crate::App>().voice.load();
@@ -792,7 +809,7 @@ fn decode_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
 
 /// Mobile supplies a complete PCM WAV. It uses the same provider without disclosing the key.
 pub async fn transcribe_wav(app: AppHandle, wav_bytes: Vec<u8>) -> Result<String, String> {
-    let configured = app.state::<crate::App>().voice.cloud.clone().transpose()?;
+    let configured = app.state::<crate::App>().voice.key()?;
     if let Some(key) = configured {
         let pcm = tauri::async_runtime::spawn_blocking(move || {
             let (samples, rate) = decode_wav_pcm16(&wav_bytes)?;

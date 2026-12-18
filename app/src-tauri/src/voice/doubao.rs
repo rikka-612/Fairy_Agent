@@ -1,5 +1,5 @@
-//! Doubao Realtime ASR. All credentials, audio and WebSocket I/O stay on the
-//! native side. The endpoint is fixed; neither a URL nor a key comes from IPC.
+//! Doubao Realtime ASR. The fixed WebSocket endpoint, saved credentials
+//! and microphone audio are handled natively.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Clone)]
 pub(super) struct Key(HeaderValue);
 impl Key {
-    fn parse(value: String) -> Result<Self, String> {
+    pub(super) fn parse(value: String) -> Result<Self, String> {
         let value = value.trim().trim_start_matches('\u{feff}').trim();
         if value.is_empty() || value.len() > 512 || value.bytes().any(|b| !b.is_ascii_graphic()) {
             return Err(BAD_KEY.into());
@@ -39,26 +39,15 @@ impl Key {
         header.set_sensitive(true);
         Ok(Self(header))
     }
-    fn file(path: &Path) -> Option<Result<Self, String>> {
-        match std::fs::read_to_string(path) {
+    pub(super) fn file(dir: &Path) -> Option<Result<Self, String>> {
+        match std::fs::read_to_string(dir.join(KEY_FILE)) {
             Ok(s) => Some(Self::parse(s)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => Some(Err("无法读取本机豆包语音配置。".into())),
         }
     }
-    // No compile-time include, environment macro containing the secret, or
-    // arbitrary current-directory lookup. Local development overrides user settings.
-    pub(super) fn configured(config_dir: &Path) -> Option<Result<Self, String>> {
-        if let Ok(value) = std::env::var("FAIRY_DOUBAO_API_KEY")
-            && !value.trim().is_empty()
-        {
-            return Some(Self::parse(value));
-        }
-        #[cfg(debug_assertions)]
-        if let Some(key) = Self::file(&Path::new(env!("CARGO_MANIFEST_DIR")).join(KEY_FILE)) {
-            return Some(key);
-        }
-        Self::file(&config_dir.join(KEY_FILE))
+    pub(super) fn secret(&self) -> &str {
+        self.0.to_str().expect("validated ASCII speech credential")
     }
 }
 
@@ -117,6 +106,21 @@ async fn open(key: Key) -> Result<Socket, String> {
         Some("error") => Err("豆包语音会话创建失败，请检查密钥、实时识别权限和额度。".into()),
         _ => Err(SERVICE.into()),
     }
+}
+
+/// Validate the actual realtime model permission without starting a mic or sending audio.
+pub(super) async fn verify(key: Key) -> Result<(), String> {
+    let mut socket = timeout(Duration::from_secs(10), open(key))
+        .await
+        .map_err(|_| TIMEOUT)??;
+    let _ = timeout(Duration::from_secs(1), async {
+        let _ = socket
+            .send(Message::Text(json!({"type":"session.close"}).to_string()))
+            .await;
+        let _ = socket.close(None).await;
+    })
+    .await;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -339,7 +343,8 @@ mod tests {
         let data = std::env::var_os("FAIRY_ASR_TEST_CONFIG")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).to_owned());
-        let key = Key::configured(&data)
+        let key = super::super::settings::Settings::load(&data)
+            .key
             .expect("configure a speech key")
             .unwrap();
         let bytes = std::fs::read(std::env::var("FAIRY_ASR_TEST_PCM").unwrap()).unwrap();

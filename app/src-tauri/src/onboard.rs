@@ -979,7 +979,7 @@ pub fn tools() -> Vec<Value> {
             "name": "api_key_setup",
             "description": "用户要设置或更换 API Key 时调用：会在你这条回复下面显示填写框，用户在框里粘贴新 Key。不要让用户把 Key 发在聊天里。",
             "parameters": {"type": "object", "properties": {
-                "slot": {"type": "string", "enum": ["primary", "deep", "fast", "agent"], "description": "可选：只给某个槽位单独绑定一家官方 Key：deep=主对话与深度模型，fast=轻量后台与短对话，agent=后台干活助手，primary=主默认供应商"}
+                "slot": {"type": "string", "enum": ["primary", "deep", "fast", "agent", "voice"], "description": "voice 用于豆包语音转写，deep 用于主对话与深度模型，fast 用于轻量后台与短对话，agent 用于后台干活助手，primary 为主默认供应商。密钥必须由用户在表单填写。"}
             }}
         }}),
     ]
@@ -1060,6 +1060,7 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
             }
             Err(e) => format!("没有保存：{e}"),
         },
+        "api_key_setup" if args["slot"] == "voice" => "已显示豆包语音配置。请用户在密码框内验证并保存，无需重启。".into(),
         "api_key_setup" => "填写框已经显示在你这条回复下面。请用户把新的 API Key 粘贴到框里，不要发在聊天里。".into(),
         _ => format!("工具 {name} 不可用。"),
     }

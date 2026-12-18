@@ -3157,6 +3157,8 @@ pub fn run() {
             computer::cdp_browser_key,
             computer::cdp_browser_navigate,
             computer::cdp_browser_resume,
+            voice::settings::voice_key_status,
+            voice::settings::voice_key_update,
             voice::voice_status,
             voice::voice_prepare,
             voice::voice_start,

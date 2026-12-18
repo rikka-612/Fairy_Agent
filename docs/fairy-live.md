@@ -8,15 +8,20 @@
 
 浮条默认关闭麦克风。点击麦克风后，Fairy 才开始向豆包语音发送音频，显示音量和实时字幕。说话期间暂停派发下一步桌面操作，临时字幕只用于显示。每句定稿后，Live 将这一句自动交给 Director，沿用文字指令的排队、打断和授权机制。再次点击麦克风会结束录音并等待最后一句定稿。按 Esc、切换到打字或画笔会丢弃未定稿的声音。已经提交的工作可以用停止按钮取消。关闭麦克风后 Live 仍在等待。持续收音会产生网络流量，可能按语音服务用量计费。
 
-普通聊天仍支持按住空格或点击麦克风，转写完成后可以编辑再发送。安卓客户端把 WAV 发给已配对的桌面端，桌面端使用相同的转写服务。密钥只由桌面端 Rust 读取。没有配置密钥时，普通聊天和手机录音沿用本地 Whisper，Live 可以使用文字。配置豆包后，启动时跳过本地语音模型下载。连接或鉴权失败时会提示错误。
+普通聊天仍支持按住空格或点击麦克风，转写完成后可以编辑再发送。安卓客户端把 WAV 发给已配对的桌面端，桌面端使用相同的转写服务。已保存的密钥仅由桌面端 Rust 读取。没有配置密钥时，普通聊天和手机录音沿用本地 Whisper，Live 可以使用文字。配置豆包后，启动时跳过本地语音模型下载。连接或鉴权失败时会提示错误。
 
 ### 配置
 
-在 [豆包语音控制台](https://www.volcengine.com/product/speech) 开通实时语音识别。将语音 API Key 写入下列位置之一，重启 Fairy 生效。优先级由高到低排列。
+在 [豆包语音控制台](https://www.volcengine.com/product/speech) 开通实时语音识别。按 `Alt + Space` 输入 `/key`，找到「豆包语音」，也可直接输入 `/key voice`。把语音 API Key 粘贴到密码框，点「验证并保存」。验证会创建实时识别会话，不录音，不发送音频。验证失败时保留原配置。保存后从下一次录音生效。
+
+可以测试连接、更换密钥或移除在 Fairy 中保存的密钥。移除后，如有手动配置的本机文件，会恢复使用该文件。不要把密钥写在聊天消息里。
+
+运行时按下列顺序读取密钥。手动改动环境变量或文件后需要重启。
 
 1. 运行进程的环境变量 `FAIRY_DOUBAO_API_KEY`。
 2. 仅限开发版的 `app/src-tauri/doubao-voice.local.key`。
-3. 用户配置目录中与 `config.json` 同级的 `doubao-voice.local.key`。Windows 默认路径为 `%APPDATA%\com.rikka.agent\doubao-voice.local.key`。
+3. 在 `/key voice` 中保存的本机系统凭据。
+4. 用户配置目录中与 `config.json` 同级的 `doubao-voice.local.key`。Windows 默认路径为 `%APPDATA%\com.rikka.agent\doubao-voice.local.key`。
 
 密钥文件只写一行密钥，不加引号，限制为当前用户可读。Git 会忽略同名文件。构建不嵌入个人密钥，其他电脑需要单独配置。当前使用 [豆包实时语音识别](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) 的 `seed-asr-realtime-2.0`，低延迟模式，16 kHz 单声道 PCM16，80 毫秒分包，语音停顿阈值为 500 毫秒。
 

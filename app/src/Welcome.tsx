@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatgptCard } from "./ChatgptCard";
+import { VoiceKeyForm } from "./VoiceKeyForm";
 import { invoke } from "@tauri-apps/api/core";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import "./App.css";
@@ -883,6 +884,7 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
   const [error, setError] = useState<string | null>(null);
   const [ok, setOk] = useState<KeyCheck | null>(null);
   const slot = form.startsWith("apikey:") ? form.slice("apikey:".length) : null;
+  if (slot === "voice") return <VoiceKeyForm />;
   if (form === "apikey_done") return <div className="mail-form done">API Key 已保存</div>;
   if (ok)
     return (
@@ -908,9 +910,7 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
   const keyForm = (
     <form className="mail-form" onSubmit={submit}>
       <div className="mail-form-note">
-        {slot === "agent"
-          ? "配置 API Key（国内模型优先直连，国外模型默认走代理）；可在上方切换优先用 ChatGPT 还是 API Key。"
-          : "配置 API Key（国内模型优先直连，国外模型默认走代理）；可在上方切换优先用 ChatGPT 还是 API Key。"}
+        模型 API Key · 国内模型优先直连，国外模型默认使用代理。
       </div>
       <input
         type="password"
@@ -926,6 +926,7 @@ export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
     <>
       <ChatgptCard />
       {keyForm}
+      {!slot && <VoiceKeyForm />}
     </>
   );
 }

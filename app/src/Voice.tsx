@@ -46,12 +46,21 @@ export function useSpeech(session?: number, insert?: (text:string)=>void, enable
   useEffect(()=>{
     if(!enabled) return;
     let active=true;
-    invoke<Status>("voice_status").then(s=>{
-      if(!active) return;
-      setProvider(s.provider);
-      if(!session && s.downloading && phaseRef.current==="idle")setPhase("downloading");
-    }).catch(()=>{});
-    const uns = session ? [] : [
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      void invoke<Status>("voice_status").then(s => {
+        if (!active || request !== revision) return;
+        setProvider(s.provider);
+        setError(null);
+        if (!session && (phaseRef.current === "idle" || phaseRef.current === "downloading"))
+          setPhase(s.downloading ? "downloading" : "idle");
+      }).catch(() => {});
+    };
+    const settings = listen("voice:settings", refresh);
+    refresh();
+    const uns = session ? [settings] : [
+      settings,
       listen<{ pct: number }>("voice:download", ({ payload }) => {
         setPct(payload.pct);
         if (phaseRef.current === "idle") setPhase("downloading");
@@ -96,7 +105,7 @@ export function useSpeech(session?: number, insert?: (text:string)=>void, enable
         const s=await invoke<Status>("voice_status");
         if(recording.current!==id)return;
         setProvider(s.provider);
-        if(!s.ready){
+        if(s.provider==="whisper" && !s.ready){
           reset();setPhase("downloading");
           await invoke("voice_prepare");
           return;
