@@ -13,7 +13,7 @@ import kotlin.math.sqrt
 
 /**
  * Records 16kHz mono 16-bit PCM directly into memory and encodes a standard RIFF WAV buffer
- * compatible with RikkaAgent's local Whisper engine (`POST /api/voice/transcribe`).
+ * compatible with the host's configured speech recognition service (`POST /api/voice/transcribe`).
  */
 class VoiceRecorder {
     private val sampleRate = 16000

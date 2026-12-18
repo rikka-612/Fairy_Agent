@@ -129,6 +129,30 @@ fn win_bench11_one() -> Result<(), String> {
             ws.iter().any(|w| fixture_matches(w, pid, wid)))
     };
     let web_ab = bridge && spec["web_arm"].is_string();
+    let timeline = spec["live_visible"] == true && spec["live_timeline"] == true;
+    // The long-running Live session owns cancellation. Use its answer for
+    // every tool in a batch, including the interval after focusing a window.
+    let gate = |name: &str, label: &str, stage: &str| -> Result<(), String> {
+        use std::io::{self, Write};
+        if !timeline { return Ok(()); }
+        println!("FAIRY_LIVE_GATE {}",json!({"name":name,"label":label,"stage":stage,
+            "invalidate":!super::progress::read_only(name)||matches!(name,"observe"|"read_text")}));
+        io::stdout().flush().map_err(|e|e.to_string())?;
+        let mut ack=String::new();
+        io::stdin().read_line(&mut ack).map_err(|e|e.to_string())?;
+        if ack.trim()!="proceed" { return Err("Live executor released".into()); }
+        Ok(())
+    };
+    let visible = if spec["live_visible"] == true {
+        if !bridge || cdp_url.is_some() || allowed_apps.len() != 1 || spec["fixture_windows"].as_array().map(Vec::len) != Some(1) {
+            return Err("Live requires a single desktop fixture, never CDP".into());
+        }
+        let name = &allowed_apps[0];
+        let pid = pinned_pids[&name.to_lowercase()];
+        let id = spec["fixture_windows"][0]["id"].as_i64().ok_or("missing HWND")?;
+        let pin = platform::checked_pin(pid,id).filter(|w|is_fixture(w.pid,w.id)).ok_or("invalid test window")?;
+        Some(super::live_window::resolve(name, Some(pin))?)
+    } else { None };
     let upgraded = spec["web_arm"] == "B";
     if web_ab && (!allowed_apps.is_empty() || !cdp_url.as_deref().is_some_and(|u|
         u.strip_prefix("http://127.0.0.1:").and_then(|s|s.strip_suffix('/')).and_then(|p|p.parse::<u16>().ok()).is_some())) {
@@ -284,6 +308,11 @@ fn win_bench11_one() -> Result<(), String> {
         }
     }
     if web_ab && upgraded {super::cdp::workflow::specialize(&mut tool_list,goal);}
+    if timeline { super::live_window::tools(&mut tool_list); }
+    let mut review = if timeline && spec["contract"].is_object() {
+        Some(super::live_review::Review::new(spec["contract"]["read_only"]==true,
+            serde_json::from_value(spec["contract"]["acceptance"].clone()).map_err(|e|e.to_string())?))
+    } else {None};
     let all_tools = Value::Array(tool_list);
 
     let apps_label = allowed_apps.join("、");
@@ -306,6 +335,7 @@ fn win_bench11_one() -> Result<(), String> {
          若弹出系统打开/保存文件对话框，可直接用 file_dialog 填入完整路径。\n{cdp_hint}{}",
         super::progress::GUIDE
     );
+    let system=if review.is_some(){system+super::live_review::GUIDE} else {system};
     let mut msgs = vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": format!("允许应用：{apps_label}\n任务目标：{goal}\n请先确认现状再执行，完成后调用 finish。")}),
@@ -342,8 +372,14 @@ fn win_bench11_one() -> Result<(), String> {
 
     let mut observer = super::observer::Lane::configured(goal);
     let mut native=super::window_ops::Channel::default();
+    if let Some(r)=&review {observer.live_inspection(r.is_read_only());native.inspection=r.is_read_only();}
     if bridge && observer.mode.routes() {native.routed(goal);native.adaptive=observer.mode.adaptive();}
-    if bridge && (observer.mode==super::observer::Mode::Evidence || observer.mode.is_parallel())
+    native.parallel=review.is_some() && super::live_opening::enabled();
+    let mut opening=if native.parallel {
+        serde_json::from_value::<super::live_opening::Opening>(spec["contract"]["opening"].clone()).ok()
+    } else {None};
+    let mut discover = timeline && spec["live_discover"]==true;
+    if !discover && bridge && (observer.mode==super::observer::Mode::Evidence || observer.mode.is_parallel())
         && let Some(docs)=spec["opened_documents"].as_array(){
         for d in docs {
             if let (Some(pid),Some(hwnd),Some(path))=(d["pid"].as_i64(),d["hwnd"].as_i64(),d["path"].as_str())
@@ -374,6 +410,9 @@ fn win_bench11_one() -> Result<(), String> {
     let mut failures = 0usize;
     let mut action_count = 0usize;
     let mut fg_requests = 0usize;
+    let mut front_checks = 0usize;
+    let mut front_raises = 0usize;
+    let mut front_misses = 0usize;
     let mut focus_changes = 0usize;
     let mut pointer_changes = 0usize;
     let mut finished_cleanly = false;
@@ -393,18 +432,36 @@ fn win_bench11_one() -> Result<(), String> {
             println!("  [WIN T{task_id:02} r{round:02}] prepare_round: {e}");
         }
         native.expose(&mut round_tools);
+        if let Some(r)=&review {r.restrict(&mut round_tools);}
+        if review.is_some() && round==2 {
+            super::live_context::opening_tools(&mut round_tools, |name| native.direct(name));
+        }
         let outcome = if bridge {
-            let prediction = if let Some(worker) = &mut worker {
+            let candidate=if round==2 && let Some(proposal)=opening.take(){
+                let outcome=proposal.consume(native.source.as_ref(),&round_tools);
+                println!("FAIRY_LIVE_CANDIDATE {}",json!({"accepted":outcome.is_some()}));
+                outcome
+            }else{None};
+            let prediction = if let Some(out)=candidate {
+                observer.unguided(out)?
+            }else if let Some(worker) = &mut worker {
                 match rt.block_on(worker.step(&mut observer, round, msgs.clone(), round_tools.clone()))? {
                     Ok(p) => p,
                     Err(mut hint) => {
                         if observer.halted() { summary = hint; break; }
                         if let Some(control) = observer.undo() {
                             if step_count >= max_steps || started.elapsed().as_secs() >= timeout_s { break; }
+                            if timeline && let Some(w)=visible {
+                                gate("undo","核对撤销","before")?;
+                                super::live_window::ensure(w,&stop)?;
+                                gate("undo","核对撤销","ready")?;
+                                if !super::live_window::visible(w) {return Err("foreground lost".into());}
+                            }
                             step_count += 1;
                             let effect = rt.block_on(undo.apply(control, &session, &mut last_obs, &mut snapshot_id, &stop))?;
                             hint.push_str(effect.message());
                             let restored = effect == super::restore::Effect::Restored;
+                            if timeline { println!("FAIRY_LIVE_RECEIPT {}", json!({"name":"undo","ok":restored})); }
                             action_count += 1;
                             if !restored { failures += 1; }
                             csv_rows.push(format!("{task_id},{step_count},{round},scoped_undo,,recovery,{restored},false,false,false,false,{:.1},",started.elapsed().as_secs_f64()));
@@ -425,6 +482,13 @@ fn win_bench11_one() -> Result<(), String> {
                 &cfg, Slot::Agent, "low", msgs.clone(), Some(round_tools.clone()), &sink,
             ))
         };
+        if let Some(r)=&mut review {
+            match r.review(&outcome) {
+                Ok(Some(hint))=>{msgs.push(json!({"role":"user","content":hint}));continue;}
+                Err(reason)=>{summary=reason;break;}
+                Ok(None)=>{}
+            }
+        }
         match outcome {
             Outcome::Failed => {
                 net_retries += 1;
@@ -485,6 +549,16 @@ fn win_bench11_one() -> Result<(), String> {
                     }
                     let args = c.json();
                     let is_finish = c.name == "finish";
+                    if let Some(w) = visible {
+                        if timeline { gate(&c.name,"","before")?; }
+                        front_raises += usize::from(!super::live_window::visible(w));
+                        super::live_window::ensure(w, &stop)?;
+                        if timeline {
+                            gate(&c.name,&super::format_step(&c.name,&args),"ready")?;
+                            if !super::live_window::visible(w) { return Err("foreground lost".into()); }
+                        }
+                        front_checks += 1;
+                    }
                     if !is_finish {
                         step_count += 1;
                     }
@@ -604,6 +678,19 @@ fn win_bench11_one() -> Result<(), String> {
                                 let query = args["query"].as_str().map(String::from);
                                 let since = args["since"].as_str().map(String::from);
                                 let include_screenshot = args["include_screenshot"].as_bool().unwrap_or(false);
+                                if discover {
+                                    discover=false;
+                                    let target=visible.ok_or("missing pinned window")?;
+                                    let path=super::window_ops::live_object(target, &name).ok_or("no foreground document identity")?;
+                                    let allowed=spec["opened_documents"].as_array().is_some_and(|docs|docs.iter().any(|d|{
+                                        d["hwnd"]==target.id && d["pid"]==target.pid
+                                            && d["path"].as_str().is_some_and(|p|std::path::Path::new(p)==path)
+                                    }));
+                                    if !allowed {return Err("test document identity mismatch".into())}
+                                    println!("LIVE_VERIFIED_DOCUMENT");
+                                    native.allow(target.pid,target.id,path.clone());
+                                    observer.bind_document(target.pid,target.id,path);
+                                }
                                 native.start(&name,resolve_pinned_pid(&name),&stop);
                                 // A trusted host can supply a unique window directly. The
                                 // model cannot specify an HWND. Recheck its live owner and
@@ -686,7 +773,7 @@ fn win_bench11_one() -> Result<(), String> {
                                         snapshot_id += 1;
                                         obs.snapshot_id = snapshot_id;
                                         let text = super::format_observation(&obs);
-                                        let text = native.describe(&obs,&stop,text);
+                                        let text = native.describe(&obs, &stop, text, review.as_mut(), timeline && round==1);
                                         observer.window(&obs);
                                         last_obs = Some(obs);
                                         (true, text)
@@ -698,7 +785,7 @@ fn win_bench11_one() -> Result<(), String> {
                         "form_fill" if native.adaptive => {
                             progress_recorded=true;
                             undo.clear();
-                            native.execute_form(last_obs.take(),&args,&stop,&mut progress)
+                            native.execute_form(last_obs.take(),&args,&stop,&mut progress,visible.is_some())
                         }
                         "editor_update" | "editor_patch" if native.adaptive => {
                             progress_recorded=true;
@@ -962,6 +1049,10 @@ fn win_bench11_one() -> Result<(), String> {
                         rt.block_on(observer.readback(&session, &mut last_obs, &mut snapshot_id, &stop))
                     } else { String::new() };
                     native.after(&c.name,ok);
+                    let citations = if let Some(r) = &mut review {
+                        if ok && r.is_read_only() && c.name=="observe" {out.push_str("\n只读权限，未开放写入工具");}
+                        r.record(&c.name, ok, &out, &readback, false)
+                    } else { String::new() };
                     observer.record(&c.name, ok, &out, &args);
                     if ok && !stop.load(std::sync::atomic::Ordering::SeqCst) && c.name=="ax_set_value"
                         && let (Some(o),Some(value))=(last_obs.as_ref(),args["value"].as_str())
@@ -977,6 +1068,18 @@ fn win_bench11_one() -> Result<(), String> {
                         nudge_opt = progress.record(&c.name, ok, &out);
                     }
 
+                    if let Some(w) = visible {
+                        front_misses += usize::from(!super::live_window::visible(w));
+                        front_checks += 1;
+                        if timeline {
+                            let frame = if ok && matches!(c.name.as_str(),"observe"|"read_text")
+                                && last_obs.as_ref().is_some_and(|o|o.target==w) && allowed_apps[0]!="Explorer" {
+                                json!({"pid":w.pid,"id":w.id,"facts":out.chars().take(2800).collect::<String>()})
+                            } else {Value::Null};
+                            println!("FAIRY_LIVE_RECEIPT {}", json!({"name":c.name,"ok":ok,"frame":frame,"source":native.source,
+                                "front":super::live_window::visible(w),"checks":front_checks,"raises":front_raises,"misses":front_misses}));
+                        }
+                    }
                     let cur_front = front_pid();
                     let cur_mouse = mouse();
                     let front_changed = cur_front != last_front;
@@ -1020,6 +1123,7 @@ fn win_bench11_one() -> Result<(), String> {
                     );
                     out.push_str(&readback);
                     observer.annotate(&c.name, &mut out);
+                    out.push_str(&citations);
                     msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": out}));
                     if let Some(hint) = nudge_opt {
                         observer.ahead.discard("guard");
@@ -1059,6 +1163,10 @@ fn win_bench11_one() -> Result<(), String> {
         "failures": failures,
         "actions": action_count,
         "fg_requests": fg_requests,
+        "live_visible": visible.is_some(),
+        "front_checks": front_checks,
+        "front_raises": front_raises,
+        "front_misses": front_misses,
         "focus_changes": focus_changes,
         "pointer_changes": pointer_changes,
         "finished_cleanly": finished_cleanly,

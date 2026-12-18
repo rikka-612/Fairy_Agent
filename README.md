@@ -23,7 +23,7 @@ It's a personal project. I use it every day, but expect rough edges.
 - **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Desktop sessions ask for confirmation by default. With automatic approvals, user-requested tasks start directly. `Esc` stops it at any time.
 - **Built-in local toolkit (Fairy Kit) & custom tools.** File search, reversible batch organization, compression, format conversion (including Office/PDF), printing, QR codes, screenshots/recording/annotation, OCR, clipboard history, folder watching, and academic paper lookup—all shared with Codex tasks over a local MCP server. Fairy can also write and install reusable `x_*` script tools (auto-audited before installation).
 - **WeChat, QQ, mail and calendar.** Chat with Fairy and dispatch tasks from personal WeChat (including sending files back to your phone) or your own official QQ bot. Connect an IMAP account (QQ, 163, Gmail, iCloud, etc.) to surface important mail and add calendar invites in the right time zone.
-- **Voice input.** Hold `Space` in the input box to talk and let go to finish. Transcription runs locally with `whisper-small`, so the audio never leaves your machine.
+- **Voice input.** [Configure Doubao](docs/fairy-live.md#配置) for cloud transcription. With the Live mic on, finalized sentences become commands. Chat dictation stays editable and uses local Whisper when no speech key is configured.
 - **Memory.** Conversations and facts it learns about you go into a local SQLite database, searched by full text plus vectors. Every so often it reviews them and drops what's out of date.
 - **Keep track of things you're interested in.** Mention a band's tour or a game's redeem codes and it checks every 12 to 72 hours. When something new turns up, it tells you with the source link.
 - **Stay out of the way.** While you're full screen or focused, non-urgent notices wait until you're back.
@@ -43,7 +43,7 @@ On first launch you can either **sign in with your ChatGPT account** (Plus/Pro, 
 
 Web search for interest tracking goes through DeepSeek (or OpenAI hosted search when signed in with ChatGPT).
 
-On Intel/AMD machines, voice input needs a CPU with AVX2, which almost anything from the last ten years has.
+Intel and AMD release builds use AVX2 for local model inference.
 
 ## Building
 
@@ -53,10 +53,11 @@ You need [Node.js](https://nodejs.org/), [pnpm](https://pnpm.io/), [Rust](https:
 git clone https://github.com/rikka-612/Fairy_Agent.git
 cd Fairy_Agent/app
 pnpm install
-sh scripts/fetch-voice-model.sh   # optional: bundle voice model (~485 MB); Windows uses .ps1
 pnpm tauri dev                    # run in development mode
 pnpm run release                  # build an installer
 ```
+
+To bundle optional local Whisper weights, run `sh scripts/fetch-voice-model.sh` or its Windows PowerShell counterpart, then `pnpm run release:offline`. The standard installer contains no speech credentials.
 
 On macOS the first Tauri development or build command fetches and verifies Cua Driver 0.73.7. To use a local archive run `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz` first. Desktop actions use Fairy’s Accessibility and Screen Recording permissions.
 
@@ -84,7 +85,7 @@ app/src-tauri/
     scout.rs          interest tracking
     memory.rs         memory and recall
     companion.rs      full screen and focus detection
-    voice.rs          local voice transcription
+    voice.rs          microphone capture, Doubao streaming and offline dictation
 ```
 
 ## Privacy and safety

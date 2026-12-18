@@ -23,7 +23,7 @@
 - **桌面操控（Computer Use）**：可以在其他桌面软件里甚至整个桌面上观察、点击和输入，并支持本地命令行（Windows PowerShell / macOS zsh）。默认在启动前询问。开启自动批准后，你发起的任务可直接开始。按 `Esc` 随时停止。
 - **手边工具箱（Fairy Kit）与自制工具**：内置找文件、可撤销批量整理、压缩、格式转换（含 Office/PDF）、打印、二维码、截图/录屏/标注、OCR、剪贴板历史、文件夹监控、学术论文查询等工具，并通过本机 MCP 服务共享给后台 Codex 任务；Fairy 还能给自己编写并安装 `x_*` 脚本工具（安装前自动安全审查）。
 - **微信、QQ、邮件与日程**：支持绑定个人微信（可手机对话派活、把电脑文件发回微信）和自己的官方 QQ 机器人；接入 IMAP 邮箱（QQ、163、Gmail、iCloud 等）后会自动挑出要紧邮件，并把会议邀请按正确时区加进日程。
-- **语音输入**：在输入框里按住空格说话，松开结束。用 `whisper-small` 在本机转写，音频不离开你的电脑。
+- **语音输入**支持[豆包实时语音识别](docs/fairy-live.md#配置)。配置后，录音会发往豆包转写。Live 开麦后按句提交，普通聊天可编辑再发送。没有密钥时，普通聊天沿用本地 Whisper。
 - **记忆**：聊过的内容和它了解到的你的情况存在本地 SQLite，用全文加向量检索。它会定期整理，删掉过时的内容。
 - **关注你感兴趣的事**：提过某个乐队的巡演、某个游戏的兑换码，它会每隔 12 到 72 小时查一次，有新消息再带着来源链接告诉你。
 - **不打扰**：你全屏或专注的时候，不急的提醒会等你空下来再说。
@@ -43,7 +43,7 @@ Mac 暂时没有安装包，需要按下面的步骤自己编译。
 
 关注功能的联网搜索支持 DeepSeek 或 ChatGPT 登录后的托管搜索。
 
-Intel/AMD 的电脑上，语音输入要求 CPU 支持 AVX2（近十年的 CPU 基本都支持）。
+Intel/AMD 的发行版构建使用 AVX2 优化本地模型推理。
 
 ## 编译
 
@@ -53,10 +53,11 @@ Intel/AMD 的电脑上，语音输入要求 CPU 支持 AVX2（近十年的 CPU �
 git clone https://github.com/rikka-612/Fairy_Agent.git
 cd Fairy_Agent/app
 pnpm install
-sh scripts/fetch-voice-model.sh   # 可选：打包语音模型，约 485 MB；Windows 用同名 .ps1
 pnpm tauri dev                    # 开发模式运行
 pnpm run release                  # 打包安装程序
 ```
+
+若要把本地 Whisper 模型打进安装包，先运行 `sh scripts/fetch-voice-model.sh`（Windows 使用同名 PowerShell 脚本），再运行 `pnpm run release:offline`。默认安装包不附带语音密钥。
 
 macOS 首次运行 Tauri 开发或打包命令时会下载并校验 Cua Driver 0.73.7。离线时可提前运行 `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz`。桌面操作使用 Fairy 的辅助功能与屏幕录制权限。
 
@@ -84,7 +85,7 @@ app/src-tauri/
     scout.rs          兴趣关注
     memory.rs         记忆和检索
     companion.rs      全屏和专注状态识别
-    voice.rs          本地语音转写
+    voice.rs          麦克风采集、豆包实时转写及本地语音转写
 ```
 
 ## 隐私和安全

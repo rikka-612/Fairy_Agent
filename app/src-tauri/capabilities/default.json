@@ -7,7 +7,9 @@
     "dock",
     "welcome",
     "cuoverlay",
-    "cdpbrowser"
+    "cdpbrowser",
+    "live-bar",
+    "live-ink"
   ],
   "permissions": [
     "core:default",

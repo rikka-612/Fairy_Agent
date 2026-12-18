@@ -989,12 +989,12 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
-  const eyeSlotRef = useRef<HTMLDivElement>(null);
+  const eyePress = useRef<{ id: number; x: number; y: number; dragged: boolean } | null>(null);
   const panelOpenRequest = useRef(0);
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  // Hold Space to talk (local Whisper, voice.rs). Whether the input holds dictated text
+  // Hold Space to dictate using the configured native speech provider. Whether the input holds dictated text
   // (sent along, so the model allows for transcription errors; cleared with the input).
   const dictatedRef = useRef(false);
   const voice = useVoice(inputRef, setInput, () => (dictatedRef.current = true));
@@ -2309,9 +2309,9 @@ export default function App() {
             value={input}
             placeholder={
               voice.phase === "recording"
-                ? "正在听… 松开空格结束（Esc 取消）"
+                ? voice.partial || (voice.provider === "doubao" ? "豆包转写中… Esc 取消" : "正在听… 松开空格结束（Esc 取消）")
                 : voice.phase === "transcribing"
-                  ? "正在转成文字…"
+                  ? voice.partial || "正在转成文字…"
                   : ghost
                 ? ""
                 : isMain
@@ -2418,9 +2418,37 @@ export default function App() {
         key={`c${openSeq}`}
         style={{ position: "absolute", top: 0, left: dx, width: 460, visibility: stageVisibility }}
       >
-        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y }} onMouseDown={startDrag} title="拖动">
+        <button
+          type="button"
+          className="eye-slot"
+          style={{ left: EYE.x, top: EYE.y }}
+          aria-label="进入 Fairy Live"
+          title="点击进入 Fairy Live · 拖动移动面板"
+          onPointerDown={(e) => {
+            if (e.button !== 0 || !e.isPrimary) return;
+            eyePress.current = { id: e.pointerId, x: e.screenX, y: e.screenY, dragged: false };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const press = eyePress.current;
+            if (!press || press.id !== e.pointerId || press.dragged || !(e.buttons & 1)) return;
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            if (Math.hypot(e.screenX - press.x, e.screenY - press.y) < 5) return;
+            // Native dragging can consume pointerup or leave a trailing click.
+            press.dragged = true;
+            e.currentTarget.releasePointerCapture(e.pointerId);
+            void getCurrentWindow().startDragging();
+          }}
+          onPointerCancel={() => { eyePress.current = null; }}
+          onClick={(e) => {
+            const press = eyePress.current;
+            eyePress.current = null;
+            if (e.detail && (!press || press.dragged)) return;
+            void invoke("live_show").catch((err) => setCompactStatus({ target: compactTarget, text: String(err) }));
+          }}
+        >
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={windowVisible ? launcherGlitch : null} still={!windowVisible} />
-        </div>
+        </button>
         {notices.length > 0 && (
           <div className="eye-bubble" ref={bubbleRef} style={{ left: EYE.x + EYE.size + 10, top: 18, maxWidth: PILL.x + PILL.w - (EYE.x + EYE.size + 10) }}>
             <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />

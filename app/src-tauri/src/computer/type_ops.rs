@@ -5,6 +5,49 @@ use std::collections::BTreeMap;
 pub(super) fn params() -> Value {
     json!({"type":"object","additionalProperties":{"type":"object","properties":{"size":{"type":"number","minimum":6,"maximum":96},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"align":{"type":"string","enum":["left","center","right"]}},"additionalProperties":false}})
 }
+/// Snapshot the range itself, never the ribbon or the insertion point.
+/// Omit unavailable, inherited or mixed values rather than guessing them.
+pub(super) fn snapshot(r: &Dispatch, ppt: bool) -> Value {
+    let Ok(font) = r.obj("Font") else {
+        return Value::Null;
+    };
+    let mut fields = json!({});
+    if let Ok(size) = font.numeric("Size")
+        && size.is_finite()
+        && size > 0.0
+        && size < 10_000.0
+    {
+        fields["size"] = json!(size);
+    }
+    for (name, field) in [("Bold", "bold"), ("Italic", "italic")] {
+        if let Ok(v @ (-1 | 0)) = font.int(name) {
+            fields[field] = json!(v == -1);
+        }
+    }
+    let color = if ppt {
+        font.obj("Color").and_then(|v| v.int("RGB"))
+    } else {
+        font.int("Color")
+    };
+    if let Ok(c @ 0..=0xffffff) = color
+        && c != 9_999_999
+    {
+        fields["color"] = json!(format!(
+            "#{:02X}{:02X}{:02X}",
+            c & 255,
+            (c >> 8) & 255,
+            (c >> 16) & 255
+        ));
+    }
+    if let Ok(a) = r.obj("ParagraphFormat").and_then(|p| p.int("Alignment"))
+        && let Some(label) =
+            ["left", "center", "right"].get(a.saturating_sub(i32::from(ppt)) as usize)
+    {
+        fields["align"] = json!(label);
+    }
+    fields
+}
+
 #[derive(Default)]
 pub(super) struct Style {
     size: Option<f64>,

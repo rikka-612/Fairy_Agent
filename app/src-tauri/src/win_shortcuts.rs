@@ -115,9 +115,11 @@ mod native {
         fn GetAsyncKeyState(vk: i32) -> i16;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
     }
+    enum Trigger { Panel(bool), LiveEscape }
     struct Handler {
         keys: Vec<Binding>,
-        tx: SyncSender<bool>,
+        tx: SyncSender<Trigger>,
+        escape_down:bool,
     }
     thread_local! { static HANDLER:RefCell<Option<Handler>>=const {RefCell::new(None)}; }
 
@@ -144,6 +146,16 @@ mod native {
         let result = HANDLER.with(|state| {
             let mut state = state.try_borrow_mut().ok()?;
             let h = state.as_mut()?;
+            // During Director-only work no foreground execution lease has
+            // registered Escape yet. Forward physical presses, never repeats.
+            if ev.vkCode==27 {
+                if h.escape_down {h.escape_down=!up;return Some(false)}
+                if !up && crate::live::shell::BUSY.load(std::sync::atomic::Ordering::Acquire)
+                    && modifiers().is_empty() && h.tx.try_send(Trigger::LiveEscape).is_ok() {
+                    h.escape_down=true;
+                    return Some(false)
+                }
+            }
             if !h.keys.iter().any(|b| b.vk == ev.vkCode) {
                 return None;
             }
@@ -152,7 +164,7 @@ mod native {
                 Action::Pass => None,
                 Action::Eat => Some(false),
                 Action::Trigger(main) => {
-                    if h.tx.try_send(main).is_err() {
+                    if h.tx.try_send(Trigger::Panel(main)).is_err() {
                         for b in &mut h.keys {
                             if b.vk == ev.vkCode {
                                 b.down = false
@@ -195,7 +207,7 @@ mod native {
         if std::thread::Builder::new()
             .name("fairy-shortcuts".into())
             .spawn(move || unsafe {
-                HANDLER.with(|s| *s.borrow_mut() = Some(Handler { keys, tx }));
+                HANDLER.with(|s| *s.borrow_mut() = Some(Handler { keys, tx, escape_down:false }));
                 let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), None, 0) {
                     Ok(h) => h,
                     Err(e) => {
@@ -219,10 +231,11 @@ mod native {
             return (false, false);
         }
         std::thread::spawn(move || {
-            while let Ok(main) = rx.recv() {
+            while let Ok(trigger) = rx.recv() {
                 let handle = app.clone();
                 if app
                     .run_on_main_thread(move || {
+                        let Trigger::Panel(main)=trigger else {crate::live::shell::escape(&handle);return;};
                         crate::log!("hotkey: exclusive {}", if main { "main" } else { "quick" });
                         if main {
                             crate::on_main_hotkey(&handle)

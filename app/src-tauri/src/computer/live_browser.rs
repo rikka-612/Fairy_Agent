@@ -102,7 +102,10 @@ fn live_browser_desktop() {
                 bound = None;
                 previous = None;
                 let (messages, mut tools) =
-                    desktop_request(browser, goal, false, crate::kit::shared_builtins());
+                    desktop_request(browser, goal, DesktopMode::Standard {
+                        direct_read: false,
+                        shared: crate::kit::shared_builtins(),
+                    });
                 progress::Progress::default()
                     .prepare_round(&mut tools)
                     .unwrap();

@@ -1,14 +1,6 @@
-//! Voice input, fully local: the microphone is recorded natively (cpal), and the speech
-//! is transcribed on the CPU by Whisper (openai/whisper-small, multilingual) with candle,
-//! the same runtime as the embeddings. Nothing leaves the computer.
-//!
-//! The model is part of the app: the installer carries it (f16, ~485 MB, put in
-//! `src-tauri/voice/` by scripts/fetch-voice-model.*, where dev builds read it too).
-//! Only if it is missing (a build without it) is it fetched in the background after
-//! startup, into `<app data>/models/whisper-small` (f32, ~970 MB, from hf-mirror.com
-//! first, then huggingface.co, checked against its SHA-256), resuming where a broken
-//! download stopped. Recording is a toggle (the mic button or the shortcut): stop → transcribe →
-//! the text lands in the input box, to edit before sending.
+//! Native microphone capture. With a Doubao key, stream PCM directly from Rust.
+//! Unconfigured ordinary chat keeps the existing offline Whisper backend.
+mod doubao;
 
 use candle_core::{Device, Tensor};
 use candle_nn::VarBuilder;
@@ -46,11 +38,15 @@ struct Loaded {
 }
 
 struct Recording {
+    owner: String,
+    id: String,
+    live: Option<u64>,
     stop: std::sync::mpsc::Sender<()>,
-    thread: std::thread::JoinHandle<Result<(Vec<f32>, u32), String>>,
+    cancel: tokio::sync::oneshot::Sender<()>,
 }
 
 pub struct Voice {
+    cloud:Option<Result<doubao::Key,String>>,
     /// Where a downloaded model goes (and is used from when there is no bundled one).
     dir: PathBuf,
     /// The model shipped with the app, if any.
@@ -58,13 +54,12 @@ pub struct Voice {
     loaded: Mutex<Option<Arc<Mutex<Loaded>>>>,
     downloading: AtomicBool,
     recording: Mutex<Option<Recording>>,
-    /// Input level 0..1000 while recording (for the button's meter).
-    level: Arc<AtomicU32>,
 }
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    provider:&'static str,
     ready: bool,
     downloading: bool,
     recording: bool,
@@ -85,8 +80,13 @@ impl Voice {
             loaded: Mutex::new(None),
             downloading: AtomicBool::new(false),
             recording: Mutex::new(None),
-            level: Arc::new(AtomicU32::new(0)),
+            cloud:None,
         }
+    }
+
+    pub fn with_speech_config(mut self, config_dir: &std::path::Path) -> Self {
+        self.cloud = doubao::Key::configured(config_dir);
+        self
     }
 
     /// The model in use: the bundled one, else the downloaded one.
@@ -95,11 +95,12 @@ impl Voice {
     }
 
     fn ready(&self) -> bool {
-        FILES.iter().all(|f| self.model_dir().join(f).is_file())
+        self.cloud.is_some() || FILES.iter().all(|f| self.model_dir().join(f).is_file())
     }
 
     fn status(&self) -> Status {
         Status {
+            provider: if self.cloud.is_some() { "doubao" } else { "whisper" },
             ready: self.ready(),
             downloading: self.downloading.load(Ordering::SeqCst),
             recording: self.recording.lock().unwrap().is_some(),
@@ -221,8 +222,14 @@ async fn fetch_to(app: &AppHandle, http: &reqwest::Client, url: &str, to: &std::
 // ---------- recording ----------
 
 /// Record the default microphone on a thread of its own (a cpal stream is not `Send`)
-/// until `stop` fires; returns mono samples and their rate.
-fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<(Vec<f32>, u32), String> {
+/// until stopped. Drain cloud audio incrementally. Only offline mode keeps the full buffer.
+fn record(
+    stop: std::sync::mpsc::Receiver<()>,
+    output: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    continuous: bool,
+    events: Events,
+) -> Result<(Vec<f32>, u32), String> {
+    let level = Arc::new(AtomicU32::new(0));
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or("没有找到麦克风")?;
@@ -248,13 +255,17 @@ fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<
         }
     }
 
-    let err = |e| crate::log!("voice: stream error: {e}");
+    let failed = Arc::new(AtomicBool::new(false));
+    let fault = failed.clone();
+    let err = move |_: cpal::StreamError| fault.store(true, Ordering::Relaxed);
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             let (b, l) = (buf.clone(), level.clone());
             device.build_input_stream(
                 &config.clone().into(),
-                move |data: &[f32], _: &_| push(&b, &l, data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32), max),
+                move |data: &[f32], _: &_| {
+                    push(&b, &l, data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32), max)
+                },
                 err,
                 None,
             )
@@ -264,7 +275,13 @@ fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<
             device.build_input_stream(
                 &config.clone().into(),
                 move |data: &[i16], _: &_| {
-                    push(&b, &l, data.chunks(channels).map(|f| f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32), max)
+                    push(
+                        &b,
+                        &l,
+                        data.chunks(channels)
+                            .map(|f| f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32),
+                        max,
+                    )
                 },
                 err,
                 None,
@@ -275,7 +292,14 @@ fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<
             device.build_input_stream(
                 &config.clone().into(),
                 move |data: &[u16], _: &_| {
-                    push(&b, &l, data.chunks(channels).map(|f| f.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).sum::<f32>() / channels as f32), max)
+                    push(
+                        &b,
+                        &l,
+                        data.chunks(channels).map(|f| {
+                            f.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).sum::<f32>() / channels as f32
+                        }),
+                        max,
+                    )
                 },
                 err,
                 None,
@@ -285,9 +309,45 @@ fn record(stop: std::sync::mpsc::Receiver<()>, level: Arc<AtomicU32>) -> Result<
     }
     .map_err(|e| format!("打不开麦克风：{e}（请在系统设置的隐私里允许本应用使用麦克风）"))?;
     stream.play().map_err(|e| format!("打不开麦克风：{e}"))?;
-    let _ = stop.recv_timeout(std::time::Duration::from_secs(MAX_SECONDS as u64 + 5));
-    drop(stream);
-    level.store(0, Ordering::Relaxed);
+    events.send(Event::Started).map_err(|_| "语音输入窗口已关闭")?;
+    let mut stream = Some(stream);
+    let mut frame = Vec::new();
+    let mut next_meter = std::time::Instant::now();
+    let size = (rate as usize * 80 / 1000).max(1);
+    let start = std::time::Instant::now();
+    loop {
+        let finish = !matches!(
+            stop.recv_timeout(std::time::Duration::from_millis(40)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) || (!continuous && start.elapsed().as_secs() >= MAX_SECONDS as u64);
+        if failed.load(Ordering::Relaxed) {
+            return Err("麦克风连接已断开。".into());
+        }
+        if finish {
+            drop(stream.take());
+        }
+        if let Some(out) = &output {
+            {
+                let mut samples = buf.lock().unwrap();
+                frame.append(&mut *samples);
+            }
+            let count = if finish { frame.len() } else { frame.len() / size * size };
+            for block in frame[..count].chunks(size) {
+                let pcm = doubao::pcm16(&resample(block, rate));
+                out.try_send(pcm).map_err(|_| "语音数据发送不畅，请检查网络。")?;
+            }
+            frame.drain(..count);
+        }
+        if finish {
+            break;
+        }
+        if std::time::Instant::now() >= next_meter {
+            next_meter = std::time::Instant::now() + std::time::Duration::from_millis(80);
+            events
+                .send(Event::Level(level.load(Ordering::Relaxed) as f32 / 1000.0))
+                .map_err(|_| "语音窗口已关闭")?;
+        }
+    }
     let samples = std::mem::take(&mut *buf.lock().unwrap());
     Ok((samples, rate))
 }
@@ -441,6 +501,7 @@ fn decode(l: &mut Loaded, mel: &Tensor) -> Result<String, String> {
 /// Fetch the model in the background after startup (retrying with backoff), so voice
 /// input simply works when first used.
 pub fn setup(app: &AppHandle) {
+    if app.state::<crate::App>().voice.cloud.is_some(){return;}
     let h = app.clone();
     tauri::async_runtime::spawn(async move {
         // Let startup (and the first-run key setup) settle first.
@@ -511,66 +572,172 @@ pub fn voice_prepare(app: AppHandle) {
     });
 }
 
-#[tauri::command]
-pub fn voice_start(app: AppHandle) -> Result<(), String> {
-    let st = app.state::<crate::App>();
-    if !st.voice.ready() {
-        return Err("语音模型还没下载好".into());
+#[derive(Serialize, Clone)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Event {
+    Started,
+    Level(f32),
+    Partial(String),
+    Final(String),
+    Done(String),
+    Error(String),
+}
+
+type Events = tauri::ipc::Channel<Event>;
+
+// Each recording has its own channel, owner and cancellation signal. A closing
+// Live bar can never stop a hold-to-talk recording in the main panel.
+async fn capture(
+    app: AppHandle,
+    live: Option<u64>,
+    id: String,
+    cloud: Option<doubao::Key>,
+    stop: std::sync::mpsc::Receiver<()>,
+    events: Events,
+) -> Result<String, String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(144);
+    let output = cloud.as_ref().map(|_| tx);
+    let updates = events.clone();
+    let reader = async move {
+        tauri::async_runtime::spawn_blocking(move || record(stop, output, live.is_some(), updates))
+            .await
+            .map_err(|_| "麦克风线程已结束".to_string())?
+    };
+    if let Some(key) = cloud {
+        let mut prior = String::new();
+        let worker = doubao::recognize(key, rx, |update| {
+            use doubao::Update::*;
+            let send = |e| events.send(e).map_err(|_| "语音输入窗口已关闭".to_string());
+            match update {
+                Speaking => {
+                    if let Some(session) = live {
+                        crate::live::speech_started(&app, session, &id)?;
+                    }
+                }
+                Partial(text) => {
+                    send(Event::Partial(if live.is_some() { text } else { format!("{prior}{text}") }))?
+                }
+                Final { text, more } => {
+                    if let Some(session) = live {
+                        crate::live::speech_final(&app, session, &id, text.clone(), more)?;
+                        send(Event::Final(text))?;
+                    } else if !text.is_empty() {
+                        prior.push_str(&text);
+                        prior.push(' ');
+                        send(Event::Partial(prior.trim().to_owned()))?;
+                    }
+                }
+            }
+            Ok(())
+        });
+        let (_, text) = tokio::try_join!(reader, worker)?;
+        return Ok(text);
     }
-    let mut rec = st.voice.recording.lock().unwrap();
-    if rec.is_some() {
-        return Ok(());
+    let (samples, rate) = reader.await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let pcm = resample(&samples, rate);
+        let loaded = app.state::<crate::App>().voice.load()?;
+        transcribe(&mut loaded.lock().unwrap(), &pcm)
+    })
+    .await
+    .map_err(|_| "本地语音转写失败".to_owned())?
+}
+
+#[tauri::command]
+pub fn voice_start(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    session: Option<u64>,
+    on_event: Events,
+) -> Result<(), String> {
+    let owner = window.label().to_owned();
+    if !matches!((owner.as_str(), session), ("main", None) | ("live-bar", Some(_)))
+        || id.is_empty()
+        || id.len() > 80
+    {
+        return Err("语音输入窗口无效".into());
+    }
+    let st = app.state::<crate::App>();
+    let cloud = st.voice.cloud.clone().transpose()?;
+    if session.is_some() && cloud.is_none() {
+        return Err("Live 需要配置豆包语音 API Key。".into());
+    }
+    if !st.voice.ready() {
+        return Err("本地语音模型尚未就绪".into());
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let level = st.voice.level.clone();
-    let thread = std::thread::spawn(move || record(rx, level));
-    *rec = Some(Recording { stop: tx, thread });
-    drop(rec);
-    // Warm the model up while the user speaks.
-    let h = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _ = h.state::<crate::App>().voice.load();
-    });
-    // The input level, for the button's meter.
-    let h = app.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let st = h.state::<crate::App>();
-        if st.voice.recording.lock().unwrap().is_none() {
-            break;
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    {
+        let mut rec = st.voice.recording.lock().unwrap();
+        if rec.is_some() {
+            return Err("另一个窗口正在使用麦克风。".into());
         }
-        let _ = h.emit("voice:level", st.voice.level.load(Ordering::Relaxed) as f32 / 1000.0);
+        if let Some(s) = session {
+            crate::live::voice_open(&app, s, &id)?;
+        }
+        *rec = Some(Recording { owner, id: id.clone(), live: session, stop: tx, cancel });
+    }
+    if st.voice.cloud.is_none() {
+        let h = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = h.state::<crate::App>().voice.load();
+        });
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            _=cancelled=>return,
+            result=capture(app.clone(),session,id.clone(),cloud,rx,on_event.clone())=>result,
+        };
+        if let Some(s) = session {
+            crate::live::voice_end(&app, s, &id);
+        }
+        let st = app.state::<crate::App>();
+        let mut slot = st.voice.recording.lock().unwrap();
+        if slot.as_ref().is_some_and(|r| r.id == id) {
+            slot.take();
+            drop(slot);
+            let _ = on_event.send(match result {
+                Ok(text) => Event::Done(if session.is_some() { String::new() } else { text }),
+                Err(e) => Event::Error(e),
+            });
+        }
     });
-    crate::log!("voice: recording");
     Ok(())
 }
 
-fn take_recording(app: &AppHandle) -> Result<(Vec<f32>, u32), String> {
-    let rec = app.state::<crate::App>().voice.recording.lock().unwrap().take().ok_or("没有在录音")?;
+#[tauri::command]
+pub fn voice_stop(app: AppHandle, window: tauri::WebviewWindow, id: String) -> Result<(), String> {
+    let st = app.state::<crate::App>();
+    let slot = st.voice.recording.lock().unwrap();
+    let rec = slot.as_ref().filter(|r| r.owner == window.label() && r.id == id).ok_or("录音已结束")?;
     let _ = rec.stop.send(());
-    rec.thread.join().map_err(|_| "录音线程出错".to_string())?
+    Ok(())
 }
 
-/// Stop recording and transcribe what was said.
-#[tauri::command]
-pub async fn voice_stop(app: AppHandle) -> Result<String, String> {
-    let h = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (samples, rate) = take_recording(&h)?;
-        let pcm = resample(&samples, rate);
-        let started = std::time::Instant::now();
-        let loaded = h.state::<crate::App>().voice.load()?;
-        let text = transcribe(&mut loaded.lock().unwrap(), &pcm)?;
-        crate::log!("voice: {:.1}s of audio -> {} chars in {:?}", pcm.len() as f32 / 16000.0, text.chars().count(), started.elapsed());
-        Ok(text)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+fn cancel(app: &AppHandle, owns: impl FnOnce(&Recording) -> bool) {
+    let Some(st) = app.try_state::<crate::App>() else { return };
+    let mut slot = st.voice.recording.lock().unwrap();
+    if !slot.as_ref().is_some_and(owns) {
+        return;
+    }
+    let rec = slot.take().unwrap();
+    drop(slot);
+    let _ = rec.stop.send(());
+    let _ = rec.cancel.send(());
+    if let Some(session) = rec.live {
+        crate::live::voice_end(app, session, &rec.id);
+    }
+}
+
+pub(crate) fn cancel_live(app: &AppHandle, session: u64) {
+    cancel(app, |r| r.live == Some(session))
 }
 
 #[tauri::command]
-pub fn voice_cancel(app: AppHandle) {
-    let _ = take_recording(&app);
+pub fn voice_cancel(app: AppHandle, window: tauri::WebviewWindow, id: String) {
+    cancel(&app, |r| r.owner == window.label() && r.id == id)
 }
 
 /// Decode a 16-bit PCM WAV buffer (mono or stereo) into f32 samples and its sample rate.
@@ -623,8 +790,18 @@ fn decode_wav_pcm16(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     Ok((samples, sample_rate))
 }
 
-/// Transcribe a 16-bit PCM WAV buffer sent from the mobile client using local Whisper.
+/// Mobile supplies a complete PCM WAV. It uses the same provider without disclosing the key.
 pub async fn transcribe_wav(app: AppHandle, wav_bytes: Vec<u8>) -> Result<String, String> {
+    let configured = app.state::<crate::App>().voice.cloud.clone().transpose()?;
+    if let Some(key) = configured {
+        let pcm = tauri::async_runtime::spawn_blocking(move || {
+            let (samples, rate) = decode_wav_pcm16(&wav_bytes)?;
+            Ok::<_, String>(resample(&samples, rate))
+        })
+        .await
+        .map_err(|_| "无法解码音频")??;
+        return doubao::from_samples(key, pcm).await;
+    }
     let h = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (samples, rate) = decode_wav_pcm16(&wav_bytes)?;

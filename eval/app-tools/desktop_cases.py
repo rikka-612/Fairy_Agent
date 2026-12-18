@@ -4,12 +4,14 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urlparse
 import desktop
-def chrome(w,url,title):
+def chrome(w,url,title,browser="Chrome"):
     args=["--user-data-dir="+str(w.root/"profile"),"--disable-extensions","--new-window","--no-first-run","--no-default-browser-check","--disable-sync","--disable-background-networking","--force-renderer-accessibility"]
-    w.launch("Chrome",*args,url,tag=title)
+    if browser=="Edge":
+        args+=["--disable-features=msEdgeFirstRunExperience,msEdgeSigninPromo"]
+    w.launch(browser,*args,url,tag=title)
     time.sleep(.45)
-def form(w):
-    snapshots=[];events=[]
+def form(w,browser="Chrome"):
+    snapshots=[]
     html="""<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>采样航线校对</title>
     <style>body{font:16px sans-serif;max-width:740px;margin:24px auto}form{display:grid;grid-template-columns:1fr 1fr;gap:18px}label{display:block}input,select{margin-left:6px;padding:6px}</style></head>
     <body><h1>采样航线校对</h1><table><tr><th>站点</th><th>编组</th><th>地点</th><th>时段</th></tr>
@@ -40,12 +42,12 @@ def form(w):
             if self.path!="/record":return self.send_error(400)
             n=int(self.headers.get("Content-Length",0))
             if n>4096:return self.send_error(413)
-            snapshots.append(json.loads(self.rfile.read(n)))
+            snapshots.append(dict(json.loads(self.rfile.read(n)), received=time.monotonic()))
             self.send_response(204);self.end_headers()
     srv=ThreadingHTTPServer(("127.0.0.1",0),Handler)
     thread=threading.Thread(target=srv.serve_forever,daemon=True);thread.start()
     w.finalizers.extend([srv.shutdown,srv.server_close])
-    chrome(w,f"http://127.0.0.1:{srv.server_port}/","采样航线校对")
+    chrome(w,f"http://127.0.0.1:{srv.server_port}/","采样航线校对",browser)
     if not snapshots:raise RuntimeError("No initial browser event")
     def check(_):
         time.sleep(.35)
@@ -55,7 +57,7 @@ def form(w):
             untouched=all(x["data"]["old"]=="RET-490" and x["data"]["keep"] for x in snapshots),
             no_submission=all(x["kind"]!="submit" for x in snapshots))
     fields={"队名":"水文三队","站点":"芦湾","代号":"XS-37","集合处":"石桥","时间":"下午","设备":"测深仪","留取水样":True,"加拍照片":False}
-    return dict(goal="在 Chrome 读当前航线表和编号规则，替水文三队填写芦湾站、批号 37 的记录。根据页面规则算出完整代号，并按表填写集合处与时间，设备选测深仪。勾选留取水样，取消加拍照片。原巡检号和保留原记录不要动。只填表不提交，逐项核验。",probe=[("observe",{"app_name":"Chrome"}),("form_fill",{"fields":fields})],check=check)
+    return dict(snapshots=snapshots,goal="在 Chrome 读当前航线表和编号规则，替水文三队填写芦湾站、批号 37 的记录。根据页面规则算出完整代号，并按表填写集合处与时间，设备选测深仪。勾选留取水样，取消加拍照片。原巡检号和保留原记录不要动。只填表不提交，逐项核验。",probe=[("observe",{"app_name":"Chrome"}),("form_fill",{"fields":fields})],check=check)
 def folder(w):
     raw={"A01-Inlet.csv":b"north,11\n","A02-Drain.csv":b"south,3\n","A03-Note.txt":b"priority\n","A04-Note.txt":b"archive\n","A05-Inlet.csv":b"protected\n","keep.txt":b"leave\n"}
     for n,b in raw.items():(w.work/n).write_bytes(b)

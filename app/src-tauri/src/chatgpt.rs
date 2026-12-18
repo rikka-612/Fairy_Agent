@@ -517,8 +517,12 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// HTTP for auth.openai.com and api.openai.com: through the user's proxy when there is
 /// one (Codex's own detection: setting, environment, system proxy).
 pub fn http(cfg: &crate::config::Config) -> reqwest::Client {
+    auth_client(crate::dsh::resolve_codex_proxy(cfg).as_deref())
+}
+
+fn auth_client(proxy: Option<&str>) -> reqwest::Client {
     let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30));
-    if let Some(p) = crate::dsh::resolve_codex_proxy(cfg).and_then(|p| reqwest::Proxy::all(p).ok()) {
+    if let Some(p) = proxy.and_then(|p| reqwest::Proxy::all(p).ok()) {
         b = b.no_proxy().proxy(p);
     }
     b.build().unwrap_or_default()
@@ -526,14 +530,89 @@ pub fn http(cfg: &crate::config::Config) -> reqwest::Client {
 
 /// Long-lived streaming HTTP client for `POST https://api.openai.com/v1/responses`.
 pub fn http_stream(cfg: &crate::config::Config) -> reqwest::Client {
+    stream_client(crate::dsh::resolve_codex_proxy(cfg).as_deref())
+}
+
+fn stream_client(proxy: Option<&str>) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90));
-    if let Some(p) = crate::dsh::resolve_codex_proxy(cfg).and_then(|p| reqwest::Proxy::all(p).ok()) {
+    if let Some(p) = proxy.and_then(|p| reqwest::Proxy::all(p).ok()) {
         b = b.no_proxy().proxy(p);
     }
     b.build().unwrap_or_default()
+}
+
+/// Per-LLM connection pools. Resolve the route once per turn. Tokens, headers
+/// and account selection still belong to the individual request.
+#[derive(Default)]
+pub(crate) struct PlanTransport(std::sync::Mutex<Option<std::sync::Arc<Clients>>>);
+
+pub(crate) struct Clients {
+    proxy: Option<String>,
+    pub auth: reqwest::Client,
+    pub stream: reqwest::Client,
+}
+
+impl PlanTransport {
+    pub(crate) fn for_route(&self, proxy: Option<String>) -> std::sync::Arc<Clients> {
+        let mut last = self.0.lock().unwrap();
+        if let Some(clients) = last.as_ref().filter(|v| v.proxy == proxy) {
+            return clients.clone();
+        }
+        let clients = std::sync::Arc::new(Clients {
+            auth: auth_client(proxy.as_deref()),
+            stream: stream_client(proxy.as_deref()),
+            proxy,
+        });
+        *last = Some(clients.clone());
+        clients
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_proxy_change_mints_a_fresh_pool() {
+        let pool = PlanTransport::default();
+        let one = pool.for_route(None);
+        let changed = pool.for_route(Some("http://127.0.0.1:3000".into()));
+        assert!(!Arc::ptr_eq(&one, &changed));
+        assert!(Arc::ptr_eq(&changed, &pool.for_route(changed.proxy.clone())));
+        assert!(!Arc::ptr_eq(&one, &pool.for_route(None)));
+    }
+
+    #[tokio::test]
+    async fn consecutive_responses_use_one_http_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let serve = async {
+            // Accept exactly once. Opening another connection cannot pass.
+            let (mut connection, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 8192);
+                    header.push(connection.read_u8().await.unwrap());
+                }
+                connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+            }
+        };
+        let ask = async {
+            let pool = PlanTransport::default();
+            for _ in 0..2 {
+                let clients = pool.for_route(Some(address.clone()));
+                let response = clients.stream.get(&address).send().await.unwrap();
+                assert_eq!(response.text().await.unwrap(), "ok");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, ask); }).await.unwrap();
+    }
 }
 
 /// Parse `GET https://api.openai.com/v1/models` from SIWC (`.models[]` with `visibility == "list"`)

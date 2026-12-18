@@ -4,7 +4,7 @@
   - `rikka.db`：SQLite 数据库，存对话、主对话、记忆卡片、检索索引、各种状态（任务、日程、缺口记录、监听的文件夹…）。
   - `memory/profile.md`：用户档案，可以手改。
   - `user-tools/`：自制工具，每个一个文件夹，包含 tool.json 和脚本。
-  - `models/`：向量模型和（打包里缺语音模型时下载的）语音模型。
+  - `models/` 存放向量模型和可选的离线语音模型。配置豆包语音后会跳过离线语音模型的下载。
   - `chatgpt.json`：ChatGPT 登录凭据，只有本人可读。
   - Codex 任务有自己独立的 CODEX_HOME，skill 也装在那里。
 - **app 配置目录**：`config.json`（设置）。

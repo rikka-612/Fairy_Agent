@@ -498,6 +498,25 @@ pub(crate) fn list_apps() -> Vec<RunningApp> {
     out
 }
 
+pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
+    let mut out = Vec::new();
+    for app in list_apps() {
+        let name = match app.id.to_ascii_lowercase().as_str() {
+            "com.google.chrome" => "Chrome",
+            "com.microsoft.edgemac" => "Edge",
+            _ => continue,
+        };
+        for window in windows_for_pid(app.pid, true) {
+            out.push((name, WindowTarget { pid: i64::from(app.pid), id: i64::from(window.id) }));
+        }
+    }
+    out
+}
+
+pub(super) fn live_on_screen(target: WindowTarget) -> bool {
+    on_screen_window(target).is_some()
+}
+
 fn find_app(app_name: &str) -> Option<RunningApp> {
     let needle = app_name.trim().to_lowercase();
     if needle.is_empty() {

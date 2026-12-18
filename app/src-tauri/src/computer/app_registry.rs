@@ -79,7 +79,14 @@ const APPS: &[Adapter] = &[
     Adapter {
         kind: Kind::Folder,
         tool: "folder_copy",
-        apps: &["explorer", "文件资源管理器"],
+        apps: &[
+            "explorer",
+            "文件资源管理器",
+            "资源管理器",
+            "windows 文件资源管理器",
+            "file explorer",
+            "windows explorer",
+        ],
         classes: &["CabinetWClass", "ExploreWClass"],
         extensions: &[],
         help: "每个键是子目录，值是复制源文件名列表，改名副本用一对新旧名称 [旧名,新名]。自动建目录，保留原文件，拒绝覆盖并核对副本。若要求重命名原件，另用 folder_organize，操作间重新观察。",
@@ -180,6 +187,15 @@ pub(super) fn find(app: &str, p: &Path, alias: bool) -> Option<Kind> {
     });
     let k = items.next()?.kind;
     items.next().is_none().then_some(k)
+}
+pub(super) fn foreground_kind(exe: &str, class: &str) -> Option<Kind> {
+    let name = exe.to_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    let mut matches = APPS
+        .iter()
+        .filter(|a| a.apps.contains(&stem) && a.window(class));
+    let kind = matches.next()?.kind;
+    matches.next().is_none().then_some(kind)
 }
 pub(super) fn reserved(name: &str) -> bool {
     name == "folder_organize" || APPS.iter().any(|a| a.tool == name)

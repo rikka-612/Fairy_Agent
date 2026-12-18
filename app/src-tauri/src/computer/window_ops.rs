@@ -13,6 +13,7 @@ use windows::{
 };
 #[path = "adobe.rs"]
 mod adobe;
+pub(super) use adobe::Published;
 #[path = "cad_ops.rs"]
 mod cad;
 #[path = "document_ops.rs"]
@@ -95,6 +96,46 @@ enum Kind {
     Model,
     Pdf,
 }
+/// Resolve only the host's approved foreground HWND. No Recent list, paths
+/// from titles or model-supplied filenames. Adapters recheck the binding.
+pub(super) fn live_object(w: super::WindowTarget, expected_app: &str) -> Option<PathBuf> {
+    use office::{Dispatch, child};
+    if !super::live_window::visible(w) {
+        return None;
+    }
+    let h = HWND(w.id as *mut _);
+    let exe = super::platform::exe_name(w.pid.try_into().ok()?)?;
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+    let kind = registry::foreground_kind(&exe, &String::from_utf16_lossy(&class[..n]))?;
+    let _apt = Apartment::enter().ok()?;
+    let resolve = || -> Res<PathBuf> {
+        let doc = match kind {
+            Kind::Folder => return folder::location(w.id),
+            Kind::Illustrator | Kind::Photoshop => {
+                return adobe::active_path(w, kind == Kind::Illustrator);
+            }
+            Kind::Word => {
+                let pane = child(child(child(h, w!("_WwF"))?, w!("_WwB"))?, w!("_WwG"))?;
+                Dispatch::native(pane)?.obj("Document")?
+            }
+            Kind::Sheet => {
+                let pane = child(child(h, w!("XLDESK"))?, w!("EXCEL7"))?;
+                Dispatch::native(pane)?.obj("ActiveSheet")?.obj("Parent")?
+            }
+            Kind::Deck => Dispatch::foreground_deck(w)?,
+            _ => return Err("当前应用需要另行指定文件".into()),
+        };
+        Ok(PathBuf::from(doc.text("FullName")?))
+    };
+    let path = resolve().ok()?;
+    (local(&path, kind == Kind::Folder)
+        && registry::find(&exe, &path, false) == Some(kind)
+        && registry::find(expected_app, &path, false) == Some(kind)
+        && super::live_window::visible(w))
+    .then_some(path)
+}
+
 #[derive(Clone)]
 struct Scope {
     pid: i64,
@@ -105,8 +146,44 @@ struct Scope {
     pdf: bool,
     adaptive: bool,
     stamp: [u8; 32],
+    published: Published,
 }
 impl Scope {
+    // Only in-place, versioned document readers can publish a preview.
+    // No extra access to script engines, file listings or export-only views.
+    fn previewable(&self) -> bool {
+        !self.kind.adapter().read_only
+            && !matches!(
+                self.kind,
+                Kind::Folder | Kind::Illustrator | Kind::Photoshop
+            )
+            && self.stamp != [0; 32]
+    }
+    fn source(&self, facts: &str) -> Option<super::live_opening::Source> {
+        if !self.previewable()
+            || facts.is_empty()
+            || facts.len() > 5600
+            || super::observer::sensitive(facts)
+        {
+            return None;
+        }
+        let mut sha = Sha256::new();
+        sha.update(self.pid.to_le_bytes());
+        sha.update(self.id.to_le_bytes());
+        sha.update(self.stamp);
+        sha.update(self.path.as_os_str().as_encoded_bytes());
+        sha.update(Sha256::digest(facts.as_bytes()));
+        let k = self.kind;
+        Some(super::live_opening::Source {
+            pid: self.pid,
+            window: self.id,
+            digest: format!("{:x}", sha.finalize()),
+            name: k.tool().to_string(),
+            declaration: json!({"parameters":k.params(),"help":k.adapter().help}),
+            facts: facts.to_string(),
+            at: std::time::Instant::now(),
+        })
+    }
     fn window(&self) -> HWND {
         HWND(self.id as *mut _)
     }
@@ -131,7 +208,11 @@ impl Scope {
 }
 #[derive(Default)]
 pub(super) struct Channel {
+    pub(super) parallel: bool,
+    pub(super) source: Option<super::live_opening::Source>,
+    pub(super) published: Published,
     pub(super) adaptive: bool,
+    pub(super) inspection: bool,
     pub(super) edit: editor::Books,
     form: Option<form::Snapshot>,
     bound: Vec<(i64, i64, PathBuf)>,
@@ -204,6 +285,11 @@ impl Channel {
         }
     }
     pub(super) fn after(&mut self, name: &str, ok: bool) {
+        if !ok
+            || (!super::progress::read_only(name) && !registry::reserved(name) && name != "finish")
+        {
+            self.source = None;
+        }
         if !(ok
             && (name == "observe"
                 || self.view.as_ref().is_some_and(|s| s.kind.adapter().read_only && s.kind.tool() == name)
@@ -277,6 +363,7 @@ impl Channel {
             kind,
             epoch: 0,
             stamp: [0; 32],
+            published: self.published.clone(),
             pdf: self.pdf_allowed(path),
             adaptive: self.adaptive,
         };
@@ -372,7 +459,12 @@ impl Channel {
         obs: &Observation,
         stop: &AtomicBool,
         base: String,
+        mut review: Option<&mut super::live_review::Review>,
+        first_live: bool,
     ) -> String {
+        if let Some(r) = &mut review {
+            r.observed(&base);
+        }
         if self.adaptive
             && (std::env::var("FAIRY_COMPUTER_FANOUT").as_deref() == Ok("1") || enabled())
             && let Some((state, hint)) = form::describe(obs, stop)
@@ -385,7 +477,46 @@ impl Channel {
         {
             return format!("{hint}\n{base}");
         }
-        match self.observe(obs, stop) {
+        let note = self.observe(obs, stop);
+        let compact = first_live
+            && self.routing
+            && self.adaptive
+            && self.view.is_some()
+            && note.is_some()
+            && review.is_some();
+        let base = if compact {
+            super::format_controls(obs, true)
+        } else {
+            base
+        };
+        // Legacy adapters carry a run_steps example in the first line.
+        // Keep it outside the proof channel and out of read-only queries.
+        let facts = |k: Kind, data: &str| -> String {
+            let body = if matches!(k, Kind::Document | Kind::Sheet | Kind::Folder) {
+                data.split_once('\n').map_or("", |p| p.1)
+            } else {
+                data
+            };
+            format!("{body}\n{base}")
+        };
+        if let (Some(data), Some(scope)) = (&note, &self.view) {
+            let text = facts(scope.kind, data);
+            if let Some(r) = review {
+                r.observed(&text);
+            }
+            if self.inspection {
+                return text;
+            }
+            if compact {
+                // The exact parameter schema and examples are already in the tool.
+                return format!(
+                    "窗口 ID {} 可直接调用 {}。需要其他控件或坐标时再 observe。\n{text}",
+                    scope.id,
+                    scope.kind.tool()
+                );
+            }
+        }
+        match note {
             Some(note) if self.routing => {
                 let s = self.view.as_ref().unwrap();
                 let k = s.kind;
@@ -408,13 +539,9 @@ impl Channel {
                 );
                 if self.adaptive {
                     let instructions = k.adapter().help;
-                    let content = if !matches!(k, Kind::Document | Kind::Sheet | Kind::Folder) {
-                        note.as_str()
-                    } else {
-                        note.split_once('\n').map_or("", |p| p.1)
-                    };
+                    let content = facts(k, &note);
                     format!(
-                        "{hint}{instructions}\n{content}\n{base}\n窗口 ID {} 本轮可直接调用 {} 完成并独立核验。",
+                        "{hint}{instructions}\n{content}\n窗口 ID {} 本轮可直接调用 {} 完成并独立核验。",
                         s.id,
                         k.tool()
                     )
@@ -550,11 +677,13 @@ impl Channel {
             kind,
             epoch: obs.snapshot_id,
             stamp: [0; 32],
+            published: self.published.clone(),
         })
     }
     // A separate STA per call. Handles are obtained again inside the worker
     // and rechecked before every mutation. No cross-apartment interface sharing.
     pub(super) fn observe(&mut self, obs: &Observation, stop: &AtomicBool) -> Option<String> {
+        self.source = None;
         self.clear();
         let live = self.scope(obs)?;
         let (mut scope, result) = if let Some(rx) = self.probe.take() {
@@ -581,6 +710,9 @@ impl Channel {
         self.ready += 1;
         self.read_evidence.clear();
         scope.epoch = obs.snapshot_id;
+        if self.parallel {
+            self.source = scope.source(&result);
+        }
         self.view = Some(scope);
         Some(result)
     }
@@ -615,6 +747,8 @@ impl Channel {
             list.len() == 1 && list[0].as_object().is_some_and(|v| v.len() == 1),
             "每批只允许一个结构化步骤",
         )?;
+        let mut refreshed = None;
+        let refresh = self.parallel && scope.previewable();
         let result = std::thread::scope(|threads| {
             threads
                 .spawn(|| -> Res<String> {
@@ -627,11 +761,23 @@ impl Channel {
                         return folder::organize(&scope, c, stop);
                     }
                     let command = list[0].get(scope.kind.tool()).ok_or("操作与窗口不匹配")?;
-                    (scope.kind.adapter().run)(&scope, command, stop)
+                    let result = (scope.kind.adapter().run)(&scope, command, stop)?;
+                    // Refresh on the existing approved STA only. The old
+                    // observation cannot be used as post-write state.
+                    if refresh && scope.check(stop).is_ok() {
+                        let mut after = scope.clone();
+                        if let Ok(facts) = (after.kind.adapter().read)(&mut after)
+                            && after.check(stop).is_ok()
+                        {
+                            refreshed = after.source(&facts);
+                        }
+                    }
+                    Ok(result)
                 })
                 .join()
         })
         .map_err(|_| "窗口线程异常，请核对实际状态")??;
+        self.source = refreshed;
         self.verified += 1;
         if scope.kind.adapter().read_only {
             self.view = Some(scope);
@@ -654,6 +800,7 @@ mod tests {
             pdf: false,
             adaptive: false,
             stamp: [0; 32],
+            published: Published::default(),
         });
         c
     }

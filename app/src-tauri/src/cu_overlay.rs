@@ -109,6 +109,13 @@ fn publish(app: &AppHandle, center: Option<(f64, f64)>, prewarm: bool) -> std::s
     let _ = app.run_on_main_thread(move || {
         let state = cu_overlay_state();
         let visible = state["visible"].as_bool() == Some(true);
+        // Live supplies its own persistent on-screen stop control. Keep the
+        // normal foreground lease and Escape registration for real inputs.
+        if visible && state["taskId"].as_str().is_some_and(|k|k.starts_with("live:"))
+            && handle.get_webview_window("live-bar").is_some_and(|w|w.is_visible().unwrap_or(false)) {
+            let _=ready.send(true);
+            return;
+        }
         let overlay = if visible || prewarm {
             window(&handle)
         } else {
@@ -196,6 +203,9 @@ pub fn on_esc(app: &AppHandle) -> bool {
     let task = {
         let mut active = ACTIVE.lock().unwrap();
         let Some(a) = active.as_mut().filter(|a| (a.full_overlay || a.foreground) && a.esc_registered) else { return false };
+        if a.task_id.starts_with("live:") && crate::live::shell::escape(app) {
+            return true;
+        }
         if a.stopping {
             return true;
         }

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Fairy 用麦克风做语音输入：按住空格说话，语音在本机转成文字，不会上传。</string>
+  <string>你开启语音输入后，Fairy 会采集麦克风声音。使用豆包识别时音频会发送至豆包语音，使用本地识别时音频留在设备上。</string>
   <key>NSCalendarsUsageDescription</key>
   <string>Fairy 读取 Apple 日历来查看日程和检查时间冲突。</string>
   <key>NSCalendarsFullAccessUsageDescription</key>

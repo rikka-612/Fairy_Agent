@@ -3,7 +3,7 @@
 //! Replaces the QQ / WeChat relay with a low-latency, streaming, bidirectional channel:
 //! - Main Fairy conversation (history, streaming replies, images, voice, reply-to, push notices)
 //! - Short conversations (list, open, create, chat with streaming, delete, stop)
-//! - Local Whisper voice transcription (`POST /api/voice/transcribe` with 16-bit PCM WAV)
+//! - Host-configured voice transcription (`POST /api/voice/transcribe` with 16-bit PCM WAV)
 //! - Persistent SSE event stream (`GET /api/events`) for live streaming deltas, desktop sync,
 //!   and proactive Fairy notifications.
 
