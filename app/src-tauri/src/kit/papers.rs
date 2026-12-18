@@ -35,10 +35,15 @@ struct Paper {
 }
 
 pub async fn run(args: &Value) -> String {
+    search(args).await.0
+}
+
+/// The second value signals a complete, nonempty response suitable for reuse.
+pub(super) async fn search(args: &Value) -> (String, bool) {
     let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let (query, journal, author, category) = (s("query"), s("journal"), s("author"), s("category"));
     if query.is_none() && journal.is_none() && author.is_none() && category.is_none() {
-        return "至少给 query、journal、author、category 其中一个".into();
+        return ("至少给 query、journal、author、category 其中一个".into(), false);
     }
     let from = s("from").and_then(|d| norm_date(&d, false));
     let until = s("until").and_then(|d| norm_date(&d, true));
@@ -54,13 +59,16 @@ pub async fn run(args: &Value) -> String {
     let use_arxiv = source != "crossref" && journal.is_none() || source == "arxiv";
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(25)).user_agent(crate::llm::USER_AGENT).build() {
         Ok(c) => c,
-        Err(e) => return format!("网络初始化失败：{e}"),
+        Err(e) => return (format!("网络初始化失败：{e}"), false),
     };
     let q = Q { query, journal, author, category, from, until, limit, newest };
     let (cr, ax) = tokio::join!(
         async { if use_crossref { Some(crossref(&client, &q).await) } else { None } },
         async { if use_arxiv { Some(arxiv(&client, &q).await) } else { None } },
     );
+    let sources = [cr.as_ref(), ax.as_ref()];
+    let reusable = sources.iter().flatten().all(|r| r.is_ok())
+        && sources.iter().flatten().any(|r| matches!(r, Ok(list) if !list.is_empty()));
     let mut out = String::new();
     for (name, r) in [("Crossref（已发表）", cr), ("arXiv（预印本）", ax)] {
         let Some(r) = r else { continue };
@@ -70,7 +78,7 @@ pub async fn run(args: &Value) -> String {
             Err(e) => out += &format!("【{name}】查询失败：{e}\n\n"),
         }
     }
-    out.trim_end().to_string()
+    (out.trim_end().to_string(), reusable)
 }
 
 struct Q {

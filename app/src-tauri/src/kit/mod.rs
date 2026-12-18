@@ -4,6 +4,7 @@
 //! log of what it could not do.
 
 mod agent;
+mod reads;
 pub mod clip;
 pub mod convert;
 pub mod files;
