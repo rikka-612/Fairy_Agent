@@ -447,6 +447,9 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
     window_geometry(target)?;
     activate_pid(target.pid as i32)?;
     let window = resolve_window(target)?;
+    if window.attr("AXMinimized").and_then(|v| v.downcast::<CFBoolean>()).map(bool::from) == Some(true) {
+        let _ = window.set_bool("AXMinimized", false);
+    }
     let raise = CFString::from_static_string("AXRaise");
     unsafe { AXUIElementPerformAction(window.0, raise.as_concrete_TypeRef()) };
     for _ in 0..10 {
@@ -506,7 +509,17 @@ pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
             "com.microsoft.edgemac" => "Edge",
             _ => continue,
         };
-        for window in windows_for_pid(app.pid, true) {
+        let windows = windows_for_pid(app.pid, true);
+        if windows.is_empty() {
+            // A minimized browser has no on-screen CG window. Preserve each
+            // AX window's identity rather than opening a new profile/window.
+            for window in AxEl::app(app.pid).children("AXWindows") {
+                if let Some(id) = window_id(&window, app.pid) {
+                    out.push((name, WindowTarget { pid: i64::from(app.pid), id: i64::from(id) }));
+                }
+            }
+        }
+        for window in windows {
             out.push((name, WindowTarget { pid: i64::from(app.pid), id: i64::from(window.id) }));
         }
     }
@@ -541,6 +554,46 @@ fn find_app(app_name: &str) -> Option<RunningApp> {
 /// The process behind the running app called `app_name`, if any.
 pub(crate) fn resolve_app(app_name: &str) -> Option<i64> {
     find_app(app_name).map(|a| a.pid as i64)
+}
+
+fn live_name(app: &str) -> &str {
+    if let Some(brand) = super::browser_route::brand(app) {
+        return brand;
+    }
+    match super::norm_app(app).as_str() {
+        "word" => "Microsoft Word",
+        "excel" => "Microsoft Excel",
+        "powerpoint" => "Microsoft PowerPoint",
+        "访达" => "Finder",
+        "文本编辑" => "TextEdit",
+        "计算器" => "Calculator",
+        _ => app.strip_suffix(".app").unwrap_or(app),
+    }
+}
+
+pub(super) fn live_target(app: &str) -> Option<WindowTarget> {
+    let name = super::norm_app(live_name(app));
+    let running = list_apps().into_iter().find(|a| {
+        super::browser_route::brand(&a.id).is_none()
+            && [&a.name, &a.english_name, &a.id].iter().any(|s| super::norm_app(s) == name)
+    })?;
+    window_for_app(running.pid).ok()
+}
+
+pub(super) fn live_program(app: &str) -> Result<(String, String), String> {
+    let label = live_name(app).to_owned();
+    Ok((label.clone(), label))
+}
+
+pub(super) fn launch_live(program: &str) -> Result<(), String> {
+    // LaunchServices receives exactly one application name, never a file or command.
+    let out = Command::new("/usr/bin/open").args(["-a", program]).output()
+        .map_err(|e| format!("无法启动「{program}」：{e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("未能启动「{program}」，请检查应用名称或安装情况。"))
+    }
 }
 
 pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
@@ -605,7 +658,10 @@ pub(super) fn app_target(app_name: &str) -> Result<WindowTarget, String> {
     let Some(app_info) = find_app(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
-    let pid = app_info.pid;
+    window_for_app(app_info.pid)
+}
+
+fn window_for_app(pid: i32) -> Result<WindowTarget, String> {
     // A newly launched background application may not expose AXWindows yet.
     if let [only] = windows_for_pid(pid, true).as_slice() {
         return Ok(WindowTarget { pid: i64::from(pid), id: i64::from(only.id) });

@@ -151,7 +151,7 @@ fn win_bench11_one() -> Result<(), String> {
         let pid = pinned_pids[&name.to_lowercase()];
         let id = spec["fixture_windows"][0]["id"].as_i64().ok_or("missing HWND")?;
         let pin = platform::checked_pin(pid,id).filter(|w|is_fixture(w.pid,w.id)).ok_or("invalid test window")?;
-        Some(super::live_window::resolve(name, Some(pin))?)
+        Some(super::live_window::resolve(name, Some(pin))?.ok_or("fixture window missing")?)
     } else { None };
     let upgraded = spec["web_arm"] == "B";
     if web_ab && (!allowed_apps.is_empty() || !cdp_url.as_deref().is_some_and(|u|

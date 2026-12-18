@@ -153,7 +153,7 @@ impl Route {
         }
     }
 }
-fn default_brand() -> &'static str {
+pub(super) fn default_brand() -> &'static str {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let mut apps = super::platform::list_apps();

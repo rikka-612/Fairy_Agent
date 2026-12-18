@@ -142,14 +142,33 @@ pub(crate) async fn run_live(
         .checkpoint
         .resume_window(|t| platform::window_geometry(t).is_ok());
     let name = run.app.clone();
-    let resolved = tokio::task::spawn_blocking(move || live_window::resolve(&name, saved?))
+    let marked = run.reference.is_some();
+    let binding = tokio::task::spawn_blocking(move || live_window::prepare(&name, saved?, marked))
         .await
         .map_err(|e| e.to_string())?;
+    let resolved = match binding {
+        Ok(live_window::Binding::Window(w)) => Ok(w),
+        Ok(live_window::Binding::Launch { program, identity }) => {
+            // Discovery may have overlapped a correction or a task switch.
+            crate::live::wait_dispatch(app, &run.key).await?;
+            let label = format!("打开 {}", run.app);
+            crate::live::step(app, &run.key, &label, None);
+            let stop = run.stop.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                live_window::launch(&program, &identity, &stop)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            crate::live::step(app, &run.key, &label, Some(result.is_ok()));
+            result
+        }
+        Err(e) => Err(e),
+    };
     let window = match resolved {
         Ok(w) => w,
         Err(reason) => {
-            run.checkpoint.window = None;
-            run.checkpoint.pid = None;
+            // Keep a previous binding across retries. A closed document must not
+            // silently turn into a fresh launch when the user says “continue”.
             run.checkpoint.blocked = Some(reason.clone());
             return Err(reason);
         }
@@ -183,7 +202,7 @@ pub(crate) async fn run_live(
         .and_then(Result::ok)
         .flatten();
         if run.checkpoint.document.is_some() && run.checkpoint.document != fresh {
-            let why = "原来的文件或目录已不在授权窗口中，请切回原对象后继续。".to_owned();
+            let why = "原来的文件或目录已不在绑定窗口中，请切回原对象后继续。".to_owned();
             run.checkpoint.blocked = Some(why.clone());
             return Err(why);
         }

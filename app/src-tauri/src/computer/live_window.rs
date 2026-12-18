@@ -86,7 +86,29 @@ impl Browsers {
         let current = self.windows.iter().find(|(_, w)| Some(*w) == self.front);
         json!({"current":current.map(|(name,_)| name),
             "Chrome":self.windows.iter().filter(|(n,_)| *n=="Chrome").count(),
-            "Edge":self.windows.iter().filter(|(n,_)| *n=="Edge").count()})
+            "Edge":self.windows.iter().filter(|(n,_)| *n=="Edge").count(),
+            "start":self.windows.is_empty().then(browser_route::default_brand)})
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        saved: Option<WindowTarget>,
+    ) -> Result<Option<WindowTarget>, String> {
+        if let Some(w) = saved {
+            return self
+                .windows
+                .iter()
+                .any(|&(n, t)| n == name && t == w)
+                .then_some(Some(w))
+                .ok_or_else(|| {
+                    format!("原来的 {name} 窗口已不可用。请重新选择目标窗口后告诉我继续。")
+                });
+        }
+        if !self.windows.iter().any(|(n, _)| *n == name) {
+            return Ok(None);
+        }
+        self.select(name).map(Some)
     }
 
     pub(crate) fn select(&self, app: &str) -> Result<WindowTarget, String> {
@@ -98,7 +120,7 @@ impl Browsers {
             .map(|(_, w)| *w);
         let first = matches
             .next()
-            .ok_or_else(|| format!("请打开你的 {name} 窗口，切到目标页面后告诉我继续。"))?;
+            .ok_or_else(|| format!("没有找到 {name} 窗口。"))?;
         if Some(first) == self.front || matches.clone().next().is_none() {
             return Ok(first);
         }
@@ -108,21 +130,27 @@ impl Browsers {
     }
 }
 
-pub(super) fn resolve(app: &str, saved: Option<WindowTarget>) -> Result<WindowTarget, String> {
+// Absence is the only case in which a new job can launch an application.
+// An ambiguous browser or a missing saved window must never trigger a launch.
+pub(super) fn resolve(
+    app: &str,
+    saved: Option<WindowTarget>,
+) -> Result<Option<WindowTarget>, String> {
     if let Some(name) = browser_name(app) {
-        let browsers = Browsers::capture();
-        return match saved {
-            Some(w) if browsers.windows.contains(&(name, w)) => Ok(w),
-            Some(_) => Err(format!(
-                "原来的 {name} 窗口已不可用。请重新选择目标窗口后告诉我继续。"
-            )),
-            None => browsers.select(name),
-        };
+        return Browsers::capture().resolve(name, saved);
     }
-    if is_desktop_name(app)
+    let name = app.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+        || is_desktop_name(name)
         || matches!(
-            norm_app(app).as_str(),
-            "browser"
+            norm_app(name).as_str(),
+            "" | "."
+                | ".."
+                | "browser"
                 | "浏览器"
                 | "后台浏览器"
                 | "firefox"
@@ -134,25 +162,70 @@ pub(super) fn resolve(app: &str, saved: Option<WindowTarget>) -> Result<WindowTa
                 | "chromium"
         )
     {
-        return Err("请指定可见的目标应用，网页任务请用 Chrome 或 Edge。".into());
+        return Err("请指定目标应用名称，网页任务请用 Chrome 或 Edge。".into());
     }
     if let Some(w) = saved {
-        return Ok(w);
+        return Ok(Some(w));
     }
-    #[cfg(windows)]
-    let app = match norm_app(app).as_str() {
-        "word" | "microsoftword" => "winword",
-        "microsoftexcel" => "excel",
-        "powerpoint" | "microsoftpowerpoint" => "powerpnt",
-        _ => app,
-    };
-    let target = platform::app_target(app)
-        .map_err(|_| format!("请打开要操作的「{app}」窗口，切到前台后告诉我继续。"))?;
-    // A fuzzy lookup such as "Editor" must not accidentally match a browser page.
-    if platform::live_browsers().iter().any(|(_, w)| *w == target) {
-        return Err("目标名称匹配到网页窗口。请指定 Chrome 或 Edge 及目标页面。".into());
+    Ok(platform::live_target(name))
+}
+
+pub(super) enum Binding {
+    Window(WindowTarget),
+    Launch { program: String, identity: String },
+}
+
+pub(super) fn prepare(
+    app: &str,
+    saved: Option<WindowTarget>,
+    marked: bool,
+) -> Result<Binding, String> {
+    if let Some(w) = resolve(app, saved)? {
+        return Ok(Binding::Window(w));
     }
-    Ok(target)
+    if marked {
+        return Err("没有找到标注所在的窗口，请切回原窗口重新圈选。".into());
+    }
+    // A registered display name and its actual executable can differ. Look
+    // again with the verified identity before starting another instance.
+    let (program, identity) = platform::live_program(app.trim())?;
+    if let Some(w) = resolve(&identity, None)? {
+        return Ok(Binding::Window(w));
+    }
+    Ok(Binding::Launch { program, identity })
+}
+
+pub(super) fn launch(
+    program: &str,
+    identity: &str,
+    stop: &AtomicBool,
+) -> Result<WindowTarget, String> {
+    use std::time::{Duration, Instant};
+    if stop.load(Ordering::SeqCst) {
+        return Err("已中断".into());
+    }
+    platform::launch_live(program)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // A launcher can delegate to a running process. Wait for its actual
+    // window to settle instead of binding to a transient process ID.
+    let mut previous = None;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return Err("已中断".into());
+        }
+        let found = resolve(identity, None)?;
+        if let Some(w) = found
+            && previous == Some(w)
+            && platform::window_geometry(w).is_ok()
+        {
+            return Ok(w);
+        }
+        previous = found;
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    Err(format!(
+        "已请求启动「{identity}」，但未找到可操作的窗口。窗口出现后可以说继续。"
+    ))
 }
 
 pub(super) fn visible(w: WindowTarget) -> bool {
@@ -254,7 +327,8 @@ mod tests {
         assert_eq!(browsers.context()["current"], "Chrome");
         assert!(!browsers.context().to_string().contains("pid"));
         browsers.front = Some(edge);
-        assert!(browsers.select("chrome").is_err());
+        assert!(browsers.resolve("Chrome", None).is_err());
+        assert_eq!(browsers.resolve("Chrome", Some(a)).unwrap(), Some(a));
         assert!(browsers.select("msedgewebview2.exe").is_err());
         assert!(browsers.select("Chrome 文档").is_err());
         assert!(Browsers::default().select("Edge").is_err());
@@ -268,7 +342,93 @@ mod tests {
     }
 
     #[test]
-    fn no_browser_launch_or_unbound_script_in_live() {
+    fn only_an_absent_unbound_app_can_start() {
+        let saved = WindowTarget { pid: 20, id: 3 };
+        let empty = Browsers::default();
+        assert_eq!(empty.resolve("Chrome", None).unwrap(), None);
+        assert!(empty.resolve("Chrome", Some(saved)).is_err());
+        assert!(
+            matches!(prepare("Writer", Some(saved), false), Ok(Binding::Window(w)) if w == saved)
+        );
+        assert!(
+            matches!(prepare("FairyLiveMissingFixture", None, true), Err(e) if e.contains("标注"))
+        );
+        for bad in [
+            "",
+            "Desktop",
+            "browser",
+            "https://example.com",
+            "C:\\sample.exe",
+            "../tool",
+            "-a",
+            "app\0name",
+        ] {
+            assert!(resolve(bad, None).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            launch("never invoked", "Writer", &AtomicBool::new(true)).unwrap_err(),
+            "已中断"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "launches and closes a fresh Windows Character Map window"]
+    fn windows_launch_restore_and_reuse() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, SW_MINIMIZE, ShowWindow, WM_CLOSE,
+        };
+        let stop = AtomicBool::new(false);
+        let previous = platform::foreground_window();
+        let Binding::Launch { program, identity } = prepare("charmap", None, false).unwrap() else {
+            panic!("requires Character Map to be closed");
+        };
+        let w = launch(&program, &identity, &stop).unwrap();
+        let hwnd = HWND(w.id as *mut _);
+        struct Cleanup(WindowTarget);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if platform::checked_pin(self.0.pid, self.0.id) == Some(self.0) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(self.0.id as *mut _)),
+                            WM_CLOSE,
+                            Default::default(),
+                            Default::default(),
+                        );
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup(w);
+        ensure(w, &stop).unwrap();
+        assert!(visible(w));
+        println!("cold launch and foreground verified");
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        assert!(!visible(w));
+        assert!(
+            matches!(prepare("charmap.exe", None, false), Ok(Binding::Window(found)) if found == w)
+        );
+        ensure(w, &stop).unwrap();
+        assert!(visible(w));
+        println!("minimized window restored");
+        if let Some(front) = previous.filter(|t| platform::window_geometry(*t).is_ok()) {
+            platform::raise_window(front).unwrap();
+            assert!(!visible(w));
+            assert!(
+                matches!(prepare("charmap", None, false), Ok(Binding::Window(found)) if found == w)
+            );
+            ensure(w, &stop).unwrap();
+            assert!(visible(w));
+            println!("background window reused");
+        }
+    }
+
+    #[test]
+    fn planner_cannot_launch_another_app_or_run_an_unbound_script() {
         let mut tools = computer_tools();
         super::tools(tools.as_array_mut().unwrap());
         let has = |name: &str| {

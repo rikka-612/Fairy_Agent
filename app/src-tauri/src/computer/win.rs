@@ -287,6 +287,10 @@ fn find_window(app_name: &str) -> Option<EnumEntry> {
     pos.and_then(|p| wins.into_iter().nth(p))
 }
 
+#[path = "win_live_apps.rs"]
+mod live_apps;
+pub(super) use live_apps::{launch_live, live_program, live_target};
+
 /// Match the application, never a page title or a process such as msedgewebview2.
 pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
     enum_visible_windows().into_iter().filter_map(|w| {
