@@ -1280,7 +1280,7 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
             }
         }
         "send_hotkey" => {
-            let k = args["key"].as_str().ok_or_else(|| invalid("缺少按键"))?;
+            let k = super::hotkey(args).map_err(invalid)?;
             let mut mods = Vec::new();
             for m in modifiers(args) {
                 mods.push(match m.to_lowercase().as_str() {
@@ -1317,9 +1317,22 @@ pub(crate) async fn run(
     args: &Value,
     obs: &Observation,
 ) -> (bool, String) {
-    match execute(session, app.as_ref(), stop, name, args, obs).await {
+    // UIA SetValue can reset EM_GETMODIFY. Verify the same edit changed
+    // before restoring its dirty flag, even when no disk path was bound.
+    #[cfg(windows)]
+    let changed = (name == "ax_set_value").then(|| {
+        let wanted = args["value"].as_str()?;
+        let before = super::super::win_edit::visible(obs)?;
+        (before.replace("\r\n", "\n") != wanted.replace("\r\n", "\n")).then_some(wanted)
+    }).flatten();
+    let result = match execute(session, app.as_ref(), stop, name, args, obs).await {
         Ok(r) | Err(r) => r.tool_output(),
+    };
+    #[cfg(windows)]
+    if result.0 && !stop.load(Ordering::SeqCst) && let Some(value) = changed {
+        super::super::win_edit::mark_changed(obs, value);
     }
+    result
 }
 
 async fn execute(

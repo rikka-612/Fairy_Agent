@@ -37,7 +37,7 @@ const DEVELOPER_INSTRUCTIONS: &str = "Use Fairy's public research tools on fairy
     Close the preview when finished. If the tool is unavailable, verify statically. \
     You also have Fairy's `computer_use` MCP tool for desktop GUI tasks in a named app. \
     When the user asks for their own Chrome or Edge, existing tabs or login, use computer_use with browser_mode=personal and target_app set to Google Chrome, Microsoft Edge, or browser if unspecified. \
-    The user must approve desktop requests in Fairy and can stop them with Esc. \
+    Fairy handles approvals according to the user's setting. Do not request duplicate approval. Esc stops desktop actions. \
     Never invoke /Applications/Google Chrome.app, Google Chrome, or any system desktop browser binary \
     from shell, Python, or Node scripts, even in headless mode or with --user-data-dir. \
     Never kill or quit a user browser from these scripts. \
@@ -434,12 +434,12 @@ impl Dsh {
         let resume = self.codex_app_threads.lock().unwrap().get(session).cloned();
 
         let thread_params = |extra: Value| {
-            // "auto": Codex never asks (what the sandbox blocks just fails); otherwise its
-            // requests go through our inline fast path or sink (model review, then the user).
+            // "never" makes Codex reject sandbox exceptions. Let it ask Fairy,
+            // which answers inline in auto mode without opening an approval card.
             let mut p = json!({
                 "cwd": ws.to_string_lossy(),
                 "sandbox": "workspace-write",
-                "approvalPolicy": if cfg.approvals == "auto" { "never" } else { "on-request" },
+                "approvalPolicy": "on-request",
                 "developerInstructions": DEVELOPER_INSTRUCTIONS,
             });
             if let Some(m) = &model {
@@ -491,7 +491,7 @@ impl Dsh {
             remove_temp_images();
             return Err(e);
         }
-        let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws, sink.task_id()));
+        let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws, sink.task_id(), &cfg.approvals));
         crate::log!("dsh/codex-app: starting turn in {} (resume={}, warm={})", ws.display(), resume.is_some(), warm);
 
         let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>| {
@@ -1328,7 +1328,8 @@ const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
 /// Non-destructive requests under `approvals: "smart"` are allowed synchronously inline
 /// right inside the Codex RPC loop — no `spawn`, no `oneshot`, and no per-step DB write.
 fn inline_fast_allow(cfg: &Config, action: &str, detail: &str) -> bool {
-    cfg.approvals == "smart" && crate::autoreview::destructive(detail, action).is_none()
+    crate::policy::automatic(&cfg.approvals)
+        || (cfg.approvals == "smart" && crate::autoreview::destructive(detail, action).is_none())
 }
 
 fn approval_command(command: &Value) -> String {
@@ -1831,6 +1832,9 @@ mod tests {
         assert!(!inline_fast_allow(&cfg, "运行 Chrome", &isolated));
         assert!(!inline_fast_allow(&cfg, "运行 rm -rf tmp", "rm -rf /Users/u/Desktop/tmp"));
         assert!(!inline_fast_allow(&cfg, "修改沙盒外的文件", "delete-file: /Users/u/Desktop/old.pptx"));
+        cfg.approvals = "auto".into();
+        assert!(inline_fast_allow(&cfg, "文件修改", "delete-file: /tmp/test.txt"));
+        assert!(inline_fast_allow(&cfg, "额外权限", "network"));
         cfg.approvals = "ask".into();
         assert!(!inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
     }

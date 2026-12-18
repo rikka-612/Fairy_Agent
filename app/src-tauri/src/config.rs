@@ -77,8 +77,7 @@ pub struct Config {
     /// Empty means auto-detect from env / system proxy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_proxy: String,
-    /// When the agent wants to leave its workspace sandbox: "ask" the user (the eye
-    /// asks, the task waits), or "auto" allow it.
+    /// User-directed agent, desktop and workflow approvals: smart, ask or auto.
     pub approvals: String,
     /// Version of the `approvals` default this file was written with (2: "smart").
     pub approvals_v: u32,

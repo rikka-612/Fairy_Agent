@@ -483,7 +483,7 @@ fn navigate(
 ) -> Res<()> {
     use super::super::{actions::with_editor_input, platform};
     require(
-        matches!(key, "1" | "pagedown" | "a"),
+        matches!(key, "pagedown" | "a"),
         "仅允许编辑导航和全选",
     )?;
     live(target, stop)?;
@@ -757,8 +757,13 @@ async fn apply(
         )?;
         let f = &v.files[i];
         tab(&o, f)?;
-        navigate(v.target, "1", app, stop)?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Ctrl+1 selects an editor group, not the requested file. Stay in
+        // the verified group; confirm_selected checks the actual text focus.
+        let title = live(v.target, stop)?;
+        require(
+            v.files.iter().any(|owned| active(&title, &owned.name)),
+            "编辑器有未保存修改或活动标签已变化",
+        )?;
         // Navigate only when every visible tab belongs to the authorized set.
         // Electron may accept a UIA tab click without actually selecting it.
         // Cycling in editor order includes no mutation and has a hard bound.
@@ -808,17 +813,21 @@ async fn apply(
         )?;
         let mut plan = replacement(body);
         let save = plan.pop().ok_or("缺少保存动作")?;
-        // The driver owns inserting the initial rows and saving the document.
+        // The driver inserts the initial rows. Send the editor shortcuts under
+        // the same foreground lease as line entry, with no replays on timeout.
         navigate(v.target, "a", app, stop)?;
         o = confirm_selected(session, v.target, &f.name, &f.text, true, stop).await?;
         tab(&o, f)?;
         require(source(&f.path)?.stamp == f.stamp, "选择期间文件已变更")?;
-        steps(session, &o, json!(&plan[..2]), app, stop).await?;
+        steps(session, &o, json!(&plan[..1]), app, stop).await?;
         let (target, name, cancel, handle) = (v.target, f.name.clone(), stop.clone(), app.cloned());
         tokio::task::spawn_blocking(move || {
             use super::super::{actions::with_editor_input, platform};
             with_editor_input(handle.as_ref(), target, &cancel, |input| {
                 std::thread::sleep(Duration::from_millis(70));
+                require(active(live(target, &cancel)?.trim_start_matches("● "), &name), "编辑目标已切换")?;
+                platform::send_hotkey(input, "home", &["ctrl".into()])?;
+                std::thread::sleep(Duration::from_millis(45));
                 for operation in &plan[2..] {
                     let title = live(target, &cancel)?;
                     require(
@@ -868,14 +877,13 @@ async fn apply(
             disk.stamp == f.stamp || matches_text(&disk.text, body),
             "保存前外部文件已改变",
         )?;
-        steps(
-            session,
-            &o,
-            json!([{"hotkey":{"keys":["ctrl","home"]}},save]),
-            app,
-            stop,
-        )
-        .await?;
+        require(save["hotkey"]["keys"] == json!(["ctrl","s"]), "缺少保存动作")?;
+        super::super::actions::with_editor_input(app, v.target, stop, |input| {
+            let title = live(v.target, stop)?;
+            require(title == o.window_title && active(title.trim_start_matches("● "), &f.name),
+                "保存前目标已改变")?;
+            super::super::platform::send_hotkey(input, "s", &["ctrl".into()])
+        })?;
         let mut receipt = None;
         for _ in 0..18 {
             tokio::time::sleep(Duration::from_millis(70)).await;

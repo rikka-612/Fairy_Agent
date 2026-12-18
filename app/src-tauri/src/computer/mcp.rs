@@ -260,15 +260,20 @@ impl DesktopRequest {
         Ok(request)
     }
 
-    pub(crate) async fn run(self, app: &AppHandle, mut cancelled: watch::Receiver<bool>) -> Result<Value, String> {
+    pub(crate) async fn run(self, app: &AppHandle, mut cancelled: watch::Receiver<bool>, auto_approve: bool) -> Result<Value, String> {
         if *cancelled.borrow() {
             return Err("The Codex turn has ended".into());
         }
         let route = super::Route::choose(&self.target_app, self.browser_mode, &self.goal)?;
         let title = format!("Computer Use · {}", route.target(&self.target_app));
-        let (result, worker) = super::request_task(app, &title, &self.target_app, &self.goal, "", true, route);
-        let RequestResult::NeedsConsent(task, consent) = result else { unreachable!() };
-        crate::fairy::publish_computer_consent(app, consent);
+        let (result, worker) = super::request_task(app, &title, &self.target_app, &self.goal, "", !auto_approve, route);
+        let task = match result {
+            RequestResult::AutoStarted(task) => task,
+            RequestResult::NeedsConsent(task, consent) => {
+                crate::fairy::publish_computer_consent(app, consent);
+                task
+            }
+        };
         tokio::select! {
             _ = cancelled.wait_for(|ended| *ended) => {
                 crate::stop_task_now(app, &task.id);

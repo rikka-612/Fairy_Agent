@@ -709,7 +709,7 @@ fn win_bench11_one() -> Result<(), String> {
                             progress_recorded=true;
                             undo.clear();
                             let batch=native.batch(n,&args);
-                            native.execute(last_obs.take(),&batch,&stop,&mut observer,&mut progress)
+                            native.execute(&mut last_obs,&batch,&stop,&mut observer,&mut progress)
                         }
                         "run_steps" => match last_obs.as_ref() {
                             None => (false, "请先 observe 目标窗口后再调用 run_steps".into()),

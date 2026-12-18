@@ -20,7 +20,7 @@ It's a personal project. I use it every day, but expect rough edges.
 - **Inline diagrams and charts.** Ask how something works and Fairy draws clean diagrams (`svg`) and charts (`plot`) directly in chat, styled automatically for dark and light themes.
 - **Background tasks (Codex).** Organizing files, running commands, researching web pages, or reading through a repo in the background while you keep chatting. Non-destructive requests are auto-approved via a local fast path; destructive operations (deletions, formatting, force-pushes, etc.) are reviewed or sent to you for confirmation. Interrupted tasks resume automatically after sleep or restart.
 - **Background browser & extension.** Web tasks that need clicking, form-filling or downloading run silently in Fairy's own isolated Chrome/Edge profile (CDP) without touching your daily browser, saving downloads to `Downloads/Fairy` and pausing for you whenever login or a CAPTCHA appears. An optional browser extension (`browser-extension/`) also lets Fairy read your active tab or run saved workflows in your own browser.
-- **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Every desktop session requires your explicit consent first, and `Esc` stops it at any time.
+- **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Desktop sessions ask for confirmation by default. With automatic approvals, user-requested tasks start directly. `Esc` stops it at any time.
 - **Built-in local toolkit (Fairy Kit) & custom tools.** File search, reversible batch organization, compression, format conversion (including Office/PDF), printing, QR codes, screenshots/recording/annotation, OCR, clipboard history, folder watching, and academic paper lookup—all shared with Codex tasks over a local MCP server. Fairy can also write and install reusable `x_*` script tools (auto-audited before installation).
 - **WeChat, QQ, mail and calendar.** Chat with Fairy and dispatch tasks from personal WeChat (including sending files back to your phone) or your own official QQ bot. Connect an IMAP account (QQ, 163, Gmail, iCloud, etc.) to surface important mail and add calendar invites in the right time zone.
 - **Voice input.** Hold `Space` in the input box to talk and let go to finish. Transcription runs locally with `whisper-small`, so the audio never leaves your machine.
@@ -89,7 +89,7 @@ app/src-tauri/
 
 ## Privacy and safety
 
-Chats, memory and cached mail are all stored locally. Mail passwords and tokens go in the system keychain. Content from email and web pages is treated as untrusted: interest tracking has no tools and can't put links in its own text, and acting on external content needs a click from you. Desktop Computer Use always requires explicit approval before starting.
+Chats, memory and cached mail are all stored locally. Mail passwords and tokens go in the system keychain. Content from email and web pages is treated as untrusted: interest tracking has no tools and can't put links in its own text, and acting on external content needs a click from you. Automatic approvals apply to user-requested desktop actions, including screenshots, screen recording and personal browser control.
 
 ## Credits
 

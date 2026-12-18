@@ -95,6 +95,10 @@ fn private(name: &str, args: &Value) -> bool {
             }))
 }
 
+fn needs_approval(auto_approve: bool, name: &str, args: &Value) -> bool {
+    !auto_approve && private(name, args)
+}
+
 async fn confirm(app: &AppHandle, id: &str, name: &str, args: &Value) -> Result<(), String> {
     let st = app.state::<App>();
     let action = format!("后台任务请求使用 {name}");
@@ -123,6 +127,7 @@ pub(super) async fn run(
     id: Option<&str>,
     approval: &tokio::sync::Mutex<()>,
     reads: &super::reads::Reads,
+    auto_approve: bool,
     name: &str,
     args: &Value,
 ) -> Result<Outcome, String> {
@@ -154,7 +159,7 @@ pub(super) async fn run(
     } else {
         None
     };
-    if private(name, args) {
+    if needs_approval(auto_approve, name, args) {
         let _guard = approval.lock().await;
         live()?;
         confirm(app, id, name, args).await?;
@@ -214,6 +219,17 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_runs_private_tools_without_an_approval_per_call() {
+        let args = json!({"ops":[{"op":"trash"}]});
+        for name in ["screenshot", "screen_record", "clipboard_history", "clipboard_write",
+                     "paste_back", "browser_tab", "mail_read", "file_ops", "workflow_run", CONNECTOR] {
+            assert!(needs_approval(false, name, &args), "{name}");
+            assert!(!needs_approval(true, name, &args), "{name}");
+        }
+        assert!(!needs_approval(false, "web_search", &args));
+    }
+
     #[test]
     fn execution_tools_only() {
         let defs = definitions();

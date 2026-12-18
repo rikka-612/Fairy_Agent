@@ -2514,7 +2514,8 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                                     .and_then(|m| Route::choose(&app_name, m.unwrap_or_default(), raw)) {
                                     Err(e) => e,
                                     Ok(route) => {
-                                        let confirm = confirm || (matches!(route, Route::Personal(_)) && !explicit(raw));
+                                        let confirm = confirm || (!crate::policy::automatic(&st.cfg.approvals)
+                                            && matches!(route, Route::Personal(_)) && !explicit(raw));
                                         let app_name = route.target(&app_name);
                                         match crate::computer::request(&app, &title, app_name, &goal, &reason, confirm, route) {
                                             crate::computer::RequestResult::AutoStarted(t) => {
@@ -3524,6 +3525,22 @@ mod tests {
         assert_eq!(approval.call.name, tool.name);
         assert!(!scout_read_only_tool("answer_approval"));
         assert!(scout_read_only_tool("schedule_list"));
+    }
+
+    #[test]
+    fn every_fairy_menu_has_unique_names() {
+        for look in [true, false] {
+            for tainted in [true, false] {
+                for holdable in [true, false] {
+                    let list = tools(look, tainted, holdable);
+                    let mut names = std::collections::HashSet::new();
+                    for tool in list.as_array().unwrap() {
+                        let name = tool["function"]["name"].as_str().unwrap();
+                        assert!(names.insert(name), "duplicate Fairy tool {name}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

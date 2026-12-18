@@ -312,6 +312,7 @@ fn strip_internal_fields(mut messages: Vec<Value>) -> Vec<Value> {
 /// mode does not reject the request with 400 Bad Request.
 fn prepare_chat_messages(messages: Vec<Value>, base_url: &str, model: &str) -> Vec<Value> {
     let mut messages = strip_internal_fields(messages);
+    normalize_tool_ids(&mut messages);
     let is_deepseek = base_url.to_ascii_lowercase().contains("deepseek.com")
         || model.to_ascii_lowercase().contains("deepseek");
     if is_deepseek {
@@ -325,6 +326,73 @@ fn prepare_chat_messages(messages: Vec<Value>, base_url: &str, model: &str) -> V
         }
     }
     messages
+}
+
+// Some gateways restart IDs at call_0 each round. Repair only the outbound
+// copy, in prefix order, so retries and appended turns keep the same cache key.
+fn normalize_tool_ids(items: &mut [Value]) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut seen = HashSet::new();
+    let mut response_ids = HashSet::new();
+    let mut pending = HashMap::<String, VecDeque<String>>::new();
+    let mut sequence = 0;
+    let mut register = |call: &mut Value, key: &str, pending: &mut HashMap<String, VecDeque<String>>| {
+        let original = call[key].as_str().unwrap_or_default().to_owned();
+        let mut id = original.clone();
+        while id.trim().is_empty() || !seen.insert(id.clone()) {
+            sequence += 1;
+            id = format!("call_fairy_{sequence}");
+        }
+        if original != id {
+            call[key] = json!(id);
+        }
+        pending.entry(original).or_default().push_back(id);
+    };
+    for item in items {
+        let key = if item["role"] == "assistant" {
+            if let Some(calls) = item["tool_calls"].as_array_mut() {
+                for call in calls {
+                    register(call, "id", &mut pending);
+                }
+            }
+            continue;
+        } else if item["type"] == "function_call" {
+            if let Some(id) = item["id"].as_str() {
+                if !response_ids.insert(id.to_owned()) {
+                    item.as_object_mut().unwrap().remove("id");
+                }
+            }
+            register(item, "call_id", &mut pending);
+            continue;
+        } else if item["type"] == "function_call_output" {
+            "call_id"
+        } else if item["role"] == "tool" {
+            "tool_call_id"
+        } else {
+            continue;
+        };
+        let original = item[key].as_str().unwrap_or_default();
+        if let Some(id) = pending.get_mut(original).and_then(VecDeque::pop_front) {
+            item[key] = json!(id);
+        }
+    }
+}
+
+fn unique_tools(mut tools: Value) -> Value {
+    let mut seen = std::collections::HashSet::new();
+    if let Some(list) = tools.as_array_mut() {
+        list.retain(|tool| {
+            let Some(name) = tool["function"]["name"].as_str().or_else(|| {
+                (tool["type"] == "function").then(|| tool["name"].as_str()).flatten()
+            }) else { return true };
+            if seen.insert(name.to_owned()) {
+                return true;
+            }
+            crate::log!("llm: omitted duplicate tool schema {name}");
+            false
+        });
+    }
+    tools
 }
 
 /// Convert Chat Completions-shaped messages into Responses API `(instructions, input)`.
@@ -364,7 +432,18 @@ pub(crate) fn messages_to_responses_input(messages: &[Value]) -> (String, Vec<Va
             }
             "assistant" => {
                 if let Some(items) = msg["_response_items"].as_array().filter(|a| !a.is_empty()) {
-                    input.extend(items.iter().cloned());
+                    let mut calls = msg["tool_calls"].as_array().into_iter().flatten();
+                    for mut item in items.iter().cloned() {
+                        if item["type"] == "function_call" {
+                            let call = calls.next();
+                            if item["call_id"].as_str().is_none_or(str::is_empty)
+                                && let Some(id) = call.and_then(|c| c["id"].as_str())
+                            {
+                                item["call_id"] = json!(id);
+                            }
+                        }
+                        input.push(item);
+                    }
                     continue;
                 }
                 if let Some(text) = extract_text_content(&msg["content"]) {
@@ -407,6 +486,7 @@ pub(crate) fn messages_to_responses_input(messages: &[Value]) -> (String, Vec<Va
             _ => {}
         }
     }
+    normalize_tool_ids(&mut input);
     (instructions.join("\n\n"), input)
 }
 
@@ -1178,6 +1258,7 @@ impl Llm {
         tools: Option<Value>,
         channel: &Channel<StreamEvent>,
     ) -> Outcome {
+        let tools = tools.map(unique_tools);
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.last_auth_failed.store(false, Ordering::SeqCst);
         self.last_plan_exhausted.store(false, Ordering::SeqCst);
@@ -1374,7 +1455,11 @@ impl Llm {
                         let raw_idx = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
                         let new_id = c["id"].as_str().filter(|s| !s.is_empty());
                         let target_idx = if let Some(id) = new_id {
-                            if let Some(existing) = calls.iter().position(|tc| tc.id == id) {
+                            if calls.get(raw_idx).is_some_and(|tc| tc.id == id) {
+                                raw_idx
+                            } else if let Some(existing) = calls.iter().position(|tc| tc.id == id)
+                                .filter(|_| c["index"].is_null() || raw_idx < calls.len() && !calls[raw_idx].id.is_empty())
+                            {
                                 existing
                             } else if raw_idx < calls.len() && calls[raw_idx].id.is_empty() && calls[raw_idx].name.is_empty() {
                                 raw_idx
@@ -1790,6 +1875,79 @@ fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn tool_menu_keeps_first_schema_and_non_function_entries() {
+        let t = json!([{"type":"function","function":{"name":"ask_user","description":"first"}},
+            {"type":"web_search"},{"type":"function","name":"ask_user"},
+            {"type":"function","function":{"name":"observe"}}]);
+        assert_eq!(unique_tools(t.clone()), json!([t[0],t[1],t[3]]));
+    }
+
+    #[test]
+    fn response_without_call_id_replays_the_executed_id() {
+        let messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"call_0"}],
+                "_response_items":[{"type":"reasoning","encrypted_content":"opaque"},
+                    {"type":"function_call","name":"observe","arguments":"{}"}]}),
+            json!({"role":"tool","tool_call_id":"call_0","content":"ok"}),
+        ];
+        let (_, input) = messages_to_responses_input(&messages);
+        assert_eq!(input[0]["encrypted_content"],"opaque");
+        assert_eq!(input[1]["call_id"],"call_0");
+        assert_eq!(input[2]["call_id"],"call_0");
+    }
+
+    #[test]
+    fn missing_ids_reordered_results_and_duplicate_response_items() {
+        let mut items = json!([
+            {"type":"function_call","id":"fc_a","call_id":""},
+            {"type":"function_call","id":"fc_a","call_id":"call_fairy_1"},
+            {"type":"function_call_output","call_id":"call_fairy_1","output":"second"},
+            {"type":"function_call_output","call_id":"","output":"first"}
+        ]);
+        normalize_tool_ids(items.as_array_mut().unwrap());
+        assert_ne!(items[0]["call_id"], items[1]["call_id"]);
+        assert_eq!(items[0]["call_id"],items[3]["call_id"]);
+        assert_eq!(items[1]["call_id"],items[2]["call_id"]);
+        assert!(items[1].get("id").is_none());
+    }
+
+    #[test]
+    fn unique_call_ids_in_multi_round_chat_and_responses() {
+        let mut messages = Vec::new();
+        for i in 0..3 {
+            let original = if i == 2 { "parallel" } else { "call_0" };
+            let calls = [original, "parallel"].map(|id| ToolCall {
+                id: id.into(), name: "observe".into(), args: "{}".into(), ..Default::default()
+            });
+            let items = calls.iter().enumerate().map(|(n,c)| json!({
+                "type":"function_call","id":format!("fc_{i}_{n}"),"call_id":c.id,
+                "name":c.name,"arguments":c.args
+            })).collect::<Vec<_>>();
+            messages.push(tool_call_message_with_items(&calls, "", "reason", &items));
+            for (n, c) in calls.iter().enumerate() {
+                messages.push(json!({"role":"tool","tool_call_id":c.id,"content":format!("{i}-{n}")}));
+            }
+        }
+        let chat = prepare_chat_messages(messages.clone(), "https://example.org", "test");
+        let (_, responses) = messages_to_responses_input(&messages);
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..3 {
+            for n in 0..2 {
+                let id = chat[3*i]["tool_calls"][n]["id"].as_str().unwrap();
+                assert!(ids.insert(id), "tool_use ids must be unique: {id}");
+                assert_eq!(chat[3*i+1+n]["tool_call_id"], id);
+                assert_eq!(responses[4*i+n]["call_id"], id);
+                assert_eq!(responses[4*i+n+2]["call_id"], id);
+                assert_eq!(responses[4*i+n+2]["output"], format!("{i}-{n}"));
+            }
+        }
+        assert_eq!(chat[0]["tool_calls"][0]["id"], "call_0");
+        let prefix = prepare_chat_messages(messages[..6].to_vec(), "https://example.org", "test");
+        assert_eq!(prefix, chat[..6]);
+        assert_eq!(prepare_chat_messages(chat.clone(), "", ""), chat);
+    }
 
     #[test]
     fn json_mode_requires_visible_instruction_even_when_image_contains_json() {

@@ -114,7 +114,7 @@ fn successful_batch_does_not_prove_persistence() {
             .unwrap()
             .as_nanos()
     );
-    let path = std::env::temp_dir().join(&name);
+    let path = test_temp_dir().join(&name);
     std::fs::File::create_new(&path).unwrap();
     l.bind(10, 20, path.clone());
     focus(&mut l, 20, &name, "old", "observe");
@@ -236,7 +236,7 @@ fn persistence_blocks_ui_only_success_and_rechecks_disk() {
             .unwrap()
             .as_nanos()
     );
-    let p = std::env::temp_dir().join(&name);
+    let p = test_temp_dir().join(&name);
     std::fs::File::create_new(&p).unwrap();
     l.bind(10, 20, p.clone());
     assert_eq!(l.files.len(), 1);
@@ -334,4 +334,12 @@ async fn terminal_review_waits_and_rejects_malformed_references() {
     )
     .await;
     assert!(j.report.is_some() && j.metrics["grace_ms"].as_u64().unwrap() >= 10);
+}
+
+fn test_temp_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir();
+    // macOS exposes /var as a symlink. Keep production symlink checks intact.
+    #[cfg(target_os = "macos")]
+    let dir = dir.canonicalize().unwrap();
+    dir
 }

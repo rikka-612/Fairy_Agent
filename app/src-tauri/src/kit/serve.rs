@@ -27,6 +27,7 @@ pub(crate) struct Client {
 }
 
 struct Turn {
+    auto_approve: bool,
     task_id: Option<String>,
     approval: tokio::sync::Mutex<()>,
     reads: super::reads::Reads,
@@ -47,8 +48,8 @@ impl Client {
         &self.token
     }
 
-    pub(crate) fn start_turn(self: &Arc<Self>, workspace: &Path, task_id: Option<&str>) -> TurnGuard {
-        let turn = Turn { reads: Default::default(), task_id: task_id.map(str::to_owned), approval: Default::default(), preview: Preview::new(workspace, token()), cancelled: watch::Sender::new(false) };
+    pub(crate) fn start_turn(self: &Arc<Self>, workspace: &Path, task_id: Option<&str>, approvals: &str) -> TurnGuard {
+        let turn = Turn { auto_approve: crate::policy::automatic(approvals), reads: Default::default(), task_id: task_id.map(str::to_owned), approval: Default::default(), preview: Preview::new(workspace, token()), cancelled: watch::Sender::new(false) };
         *self.turn.lock().unwrap() = Some(Arc::new(turn));
         TurnGuard(self.clone())
     }
@@ -283,7 +284,7 @@ async fn call_computer(backend: &Backend, turn: Option<&Turn>, name: &str, args:
         }
         return Ok(result);
     }
-    let out = desktop.expect("desktop tool name").run(app, turn.cancelled.subscribe()).await?;
+    let out = desktop.expect("desktop tool name").run(app, turn.cancelled.subscribe(), turn.auto_approve).await?;
     Ok(tool_result(out.to_string(), out["state"] != "done"))
 }
 
@@ -320,7 +321,7 @@ async fn call(backend: &Backend, turn: Option<&Turn>, name: &str, args: &Value) 
     let out = tokio::select! {
         biased;
         _ = cancelled.changed() => return Ok(tool_result("The Codex turn has ended".into(), true)),
-        result = super::agent::run(app, turn.task_id.as_deref(), &turn.approval, &turn.reads, name, args) => match result {
+        result = super::agent::run(app, turn.task_id.as_deref(), &turn.approval, &turn.reads, turn.auto_approve, name, args) => match result {
             Ok(out) => out,
             Err(error) => return Ok(tool_result(error, true)),
         }
@@ -430,8 +431,9 @@ mod tests {
         let second = Client::register();
         let header = format!("Bearer {}", first.token());
         assert!(Arc::ptr_eq(&authenticate(&header).unwrap(), &first));
-        let guard = first.start_turn(Path::new("first-workspace"), Some("first"));
+        let guard = first.start_turn(Path::new("first-workspace"), Some("first"), "auto");
         let old_turn = first.turn.lock().unwrap().clone().unwrap();
+        assert!(old_turn.auto_approve);
         assert!(second.turn.lock().unwrap().is_none());
         drop(guard);
         assert!(*old_turn.cancelled.borrow());
@@ -440,8 +442,9 @@ mod tests {
         let denied = tauri::async_runtime::block_on(call(&fake, Some(&old_turn), "web_search", &json!({}))).unwrap();
         assert_eq!(denied["isError"], true);
         assert!(calls.lock().unwrap().is_empty());
-        let guard = first.start_turn(Path::new("next-workspace"), Some("next"));
+        let guard = first.start_turn(Path::new("next-workspace"), Some("next"), "ask");
         let new_turn = first.turn.lock().unwrap().clone().unwrap();
+        assert!(!new_turn.auto_approve);
         assert!(!Arc::ptr_eq(&old_turn.preview, &new_turn.preview));
         assert!(!*new_turn.cancelled.borrow());
         assert_eq!(new_turn.task_id.as_deref(), Some("next"));

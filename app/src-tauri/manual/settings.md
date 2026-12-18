@@ -5,7 +5,7 @@
 ## update_settings 能改的
 - `hotkey`（默认 Alt+Space）、`main_hotkey`（默认 Alt+Shift+Space，空字符串表示不要）、`autostart`（开机自启）。
 - `presence`：always / when_busy / summon。
-- `approvals`：smart / ask / auto，只管 Codex 任务越出工作目录时的批准；Computer Use 始终要用户点确认。
+- `approvals`：smart / ask / auto，控制任务审批。auto 自动批准用户发起的 Codex 任务、桌面与个人浏览器操作、截图、录屏、剪贴板和工作流。系统权限和登录仍需自行处理。
 - `proactive_per_day`、`companion`、`companion_whispers_per_day`、`companion_dwell_capture`。
 - `pacing`：打扰节奏。
   - whisper_gap_minutes：两次轻提示至少隔几分钟；

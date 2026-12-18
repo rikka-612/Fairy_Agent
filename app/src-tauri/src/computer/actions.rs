@@ -476,6 +476,17 @@ pub(super) enum BackgroundAction<'a> {
     Hotkey { key: &'a str, modifiers: Vec<String>, repeat: u64 },
 }
 
+fn hotkey(args: &Value) -> Result<&str, String> {
+    let key = args["key"].as_str().ok_or("key 必须是文本")?;
+    Ok(match key.to_ascii_lowercase().as_str() {
+        "arrowleft" => "left",
+        "arrowright" => "right",
+        "arrowup" => "up",
+        "arrowdown" => "down",
+        _ => key,
+    })
+}
+
 fn modifiers(args: &Value) -> Vec<String> {
     args["modifiers"].as_array().into_iter().flatten()
         .filter_map(|value| value.as_str().map(str::to_owned)).collect()
@@ -504,7 +515,7 @@ fn parse_background<'a>(name: &str, args: &'a Value, geometry: WindowGeometry) -
             press_enter: args["press_enter"].as_bool().unwrap_or(false),
         },
         "send_hotkey" => BackgroundAction::Hotkey {
-            key: args["key"].as_str().ok_or("key 必须是文本")?,
+            key: hotkey(args)?,
             modifiers: modifiers(args),
             repeat: args["repeat"].as_u64().unwrap_or(1).clamp(1, 30),
         },
@@ -557,7 +568,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
             platform::type_text(input, text, args["press_enter"].as_bool().unwrap_or(false))?;
         }
         "send_hotkey" => {
-            let key = args["key"].as_str().ok_or("key 必须是文本")?;
+            let key = hotkey(args)?;
             let modifiers = modifiers(args);
             let repeat = args["repeat"].as_u64().unwrap_or(1).clamp(1, 30);
             for i in 0..repeat {

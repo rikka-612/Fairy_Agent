@@ -1,0 +1,2 @@
+B19	https://data.iana.org/time-zones/tzdb/NEWS	iana.org	查找最新一次时区数据库正式发布的版本号和年月日，按页面原样保留日期。	2026f
+B20	https://spdx.org/licenses/GPL-3.0-only.html	GNU	读许可证开头，提取版本号和发布日期。	2007

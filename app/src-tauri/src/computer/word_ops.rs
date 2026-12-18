@@ -92,6 +92,12 @@ fn math_text(r: &Dispatch) -> Res<Option<String>> {
     Ok(Some(t))
 }
 fn safe(r: &Dispatch) -> Res<String> {
+    let text = plain(r)?;
+    require(!sensitive(&text), "不支持该段落内容")?;
+    Ok(text)
+}
+
+fn plain(r: &Dispatch) -> Res<String> {
     for name in ["Fields", "InlineShapes", "ContentControls", "OMaths"] {
         require(
             r.obj(name)?.int("Count")? == 0,
@@ -100,7 +106,7 @@ fn safe(r: &Dispatch) -> Res<String> {
     }
     let v = r.text("Text")?;
     require(
-        v.len() <= 4096 && !v.chars().any(char::is_control) && !sensitive(&v),
+        v.len() <= 4096 && !v.chars().any(char::is_control),
         "不支持该段落内容",
     )?;
     Ok(v)
@@ -149,6 +155,9 @@ fn split_marker<'a>(text: &'a str, m: &str) -> Res<(&'a str, &'a str)> {
 }
 struct Body {
     locked: Fields,
+    // A paragraph can mention credential fields or contain a secret. Keep
+    // its digest local, withhold the text and exclude it from every edit map.
+    hidden: std::collections::BTreeMap<String, [u8; 32]>,
     notes: Vec<String>,
     parts: Fields,
     equations: Fields,
@@ -161,6 +170,7 @@ impl Body {
     fn read(d: &Dispatch) -> Res<Self> {
         let mut parts = Fields::new();
         let mut locked = Fields::new();
+        let mut hidden = std::collections::BTreeMap::new();
         let mut equations = Fields::new();
         let mut styles = Fields::new();
         let mut table = Fields::new();
@@ -179,7 +189,12 @@ impl Body {
             } else if let Some(eq) = math_text(&r)? {
                 equations.insert(key.clone(), eq);
             } else {
-                parts.insert(key.clone(), safe(&r)?);
+                let text = plain(&r)?;
+                if sensitive(&text) {
+                    hidden.insert(key.clone(), Sha256::digest(text.as_bytes()).into());
+                } else {
+                    parts.insert(key.clone(), text);
+                }
             }
             styles.insert(key, paragraph.obj("Style")?.text("NameLocal")?);
         }
@@ -204,6 +219,7 @@ impl Body {
         Ok(Self {
             parts,
             locked,
+            hidden,
             notes: note_text(d)?,
             equations,
             table,
@@ -213,12 +229,17 @@ impl Body {
         })
     }
     fn show(&self) -> String {
-        json!({"read_only_mixed":self.locked,"footnotes":self.notes,"equations":self.equations,"paragraphs":self.parts,"cells":self.table,"styles":self.styles,
+        json!({"withheld_paragraphs":self.hidden.keys().collect::<Vec<_>>(),"read_only_mixed":self.locked,"footnotes":self.notes,"equations":self.equations,"paragraphs":self.parts,"cells":self.table,"styles":self.styles,
             "comment_count":self.n,"track_changes":self.tracking})
         .to_string()
     }
     fn stamp(&self) -> [u8; 32] {
-        Sha256::digest(self.show()).into()
+        let mut hash = Sha256::new();
+        hash.update(self.show());
+        for digest in self.hidden.values() {
+            hash.update(digest);
+        }
+        hash.finalize().into()
     }
 }
 pub(super) fn view(s: &mut Scope) -> Res<String> {

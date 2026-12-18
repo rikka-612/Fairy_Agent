@@ -136,6 +136,7 @@ pub(super) struct Channel {
     form: Option<form::Snapshot>,
     bound: Vec<(i64, i64, PathBuf)>,
     view: Option<Scope>,
+    read_evidence: std::collections::VecDeque<String>,
     attempts: u32,
     verified: u32,
     probe: Option<std::sync::mpsc::Receiver<Res<(Scope, String)>>>,
@@ -205,6 +206,7 @@ impl Channel {
     pub(super) fn after(&mut self, name: &str, ok: bool) {
         if !(ok
             && (name == "observe"
+                || self.view.as_ref().is_some_and(|s| s.kind.adapter().read_only && s.kind.tool() == name)
                 || self.routing
                     && matches!(
                         name,
@@ -287,14 +289,29 @@ impl Channel {
         self.started += 1;
     }
     fn pdf_allowed(&self, path: &Path) -> bool {
-        // PDF must be the explicitly named new sibling of this presentation.
-        let p = path.with_extension("pdf");
-        self.routing
-            && p.to_str().is_some_and(|v| {
-                self.goal
-                    .split_whitespace()
-                    .any(|t| t.trim_matches(['"', '“', '”', '。', '，', ',']) == v)
-            })
+        // The destination is always derived from the bound deck, never from
+        // model output. can_export also requires that it does not yet exist.
+        if !self.routing {
+            return false;
+        }
+        let pdf = path.with_extension("pdf");
+        let Some(file) = pdf.to_str() else { return false };
+        self.goal.split(['。', '！', '？', '\n', ';', '；']).any(|part| {
+            let text = part.to_lowercase();
+            if !text.contains("pdf") || ["不要", "不用", "不需要", "无需", "不能", "禁止", "别", "勿", "not ", "don't", "never "]
+                .iter().any(|word| text.contains(word)) {
+                return false;
+            }
+            let exact = part.match_indices(file).any(|(start,_)| {
+                let end = start + file.len();
+                part[..start].chars().next_back().is_none_or(|c| c.is_whitespace() || "\"“'：:".contains(c))
+                    && part[end..].chars().next().is_none_or(|c| c.is_whitespace() || "\"”',，。".contains(c))
+            });
+            let sibling = ["同名", "same name", "same filename", "same base name"].iter().any(|s| text.contains(s))
+                && ["导出", "另存", "保存为", "export", "save"].iter().any(|s| text.contains(s))
+                && !text.contains(".pdf") && !text.contains(['/', '\\']);
+            exact || sibling
+        })
     }
 
     /// When a UIA provider times out, a successful, independently bound
@@ -411,7 +428,7 @@ impl Channel {
     }
     pub(super) fn execute(
         &mut self,
-        obs: Option<Observation>,
+        obs: &mut Option<Observation>,
         args: &Value,
         stop: &AtomicBool,
         lane: &mut super::observer::Lane,
@@ -428,13 +445,20 @@ impl Channel {
         if read_only {
             return match r {
                 Ok(text) => {
-                    lane.document_read(&text);
+                    // Read adapters recheck the same file and window each time. Keep a
+                    // bounded context so a follow-up lookup can verify a cross-page claim.
+                    if self.read_evidence.len() == 4 {
+                        self.read_evidence.pop_front();
+                    }
+                    self.read_evidence.push_back(text.clone());
+                    lane.document_read(&self.read_evidence.make_contiguous().join("\n"));
                     progress.record("observe", true, &text);
                     (true, text)
                 }
                 Err(e) => (false, e),
             };
         }
+        *obs = None;
         progress.record_batch(r.is_ok(), r.is_ok(), r.is_ok());
         match r {
             Ok(text) => {
@@ -487,6 +511,7 @@ impl Channel {
     }
     pub(super) fn clear(&mut self) {
         self.view = None;
+        self.read_evidence.clear();
         self.edit.clear();
         self.form = None;
     }
@@ -554,6 +579,7 @@ impl Channel {
                 .ok()?
         };
         self.ready += 1;
+        self.read_evidence.clear();
         scope.epoch = obs.snapshot_id;
         self.view = Some(scope);
         Some(result)
@@ -607,6 +633,9 @@ impl Channel {
         })
         .map_err(|_| "窗口线程异常，请核对实际状态")??;
         self.verified += 1;
+        if scope.kind.adapter().read_only {
+            self.view = Some(scope);
+        }
         Ok(result)
     }
 }
@@ -651,5 +680,13 @@ mod tests {
         c.routed("please save /samples/temp.pdf");
         assert!(c.pdf_allowed(deck));
         assert!(!c.pdf_allowed(Path::new("/samples/other.pptx")));
+        for goal in ["另导出同目录同名 PDF。", "Export a PDF with the same name", "保存到 “/samples/temp.pdf”"] {
+            c.routed(goal);
+            assert!(c.pdf_allowed(deck), "{goal}");
+        }
+        for goal in ["不要导出同名 PDF", "查看同名 PDF", "export PDF to /other with same name", "导出 other.pdf"] {
+            c.routed(goal);
+            assert!(!c.pdf_allowed(deck), "{goal}");
+        }
     }
 }

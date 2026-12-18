@@ -2,6 +2,21 @@
 
 用真实程序和独立生成的工作副本考察模型能否把整条流程做完。任务说明、程序反馈和工具清单供模型使用。评分器在执行结束后独立读取保存结果。预检参数与答案不会传给真实模型。
 
+## Windows 真机回归
+
+按下节配置好测试二进制、桌面软件和模型桥后，在本目录顺序执行。个人浏览器测试会在当前账户实际打开公网标签页，结束时只尝试关闭仍与目标一致的新标签，失败时可能留有打开的标签页。SCOUT_LIVE_CONFIG_DIR 指向已经配置了 Agent 模型的 Fairy 配置目录。也可以用末尾的 --model-command 指定另一台机器上运行 live_browser_planner --ignored --nocapture 的同版本测试程序，网页正文会发给该模型。
+
+```powershell
+$exe = $env:FAIRY_TEST_CANDIDATE
+$native = Get-Content ./native60.txt
+python -B suite.py --a $exe --b $exe --recheck --out ./desktop01 --budget 12 @native
+python -B public_browser.py --exe $exe --out ./chrome01.jsonl
+python -B public_browser.py --exe $exe --out ./game01.jsonl --tasks keyboard.tsv
+python -B public_browser.py --exe $exe --out ./edge01.jsonl --brand Edge --only A01 A03
+```
+
+100 项由 native60.txt 的 60 项和 public_tasks.tsv 的 40 项组成。游戏和 Edge 为额外检查。public_followup.tsv 提供补充来源，不能覆盖原网址的失败记录。网页任务用真实路由、工具定义、模型和浏览器，由测试驱动限定可执行动作。它不经过聊天界面、任务调度及完整的生产执行循环。网页检查标题、正文和回答中的关键词，& 表示同时需要，| 表示任选，涉及多项要求和动态版本时还应核对回答全文。桌面测试用独立工作副本，需检查 report.json 的 complete 及逐项 checks，不能只看模型摘要。
+
 ## 运行
 
 先按 `../win11-long/README.md` 配置 Windows 驱动、模型桥和两份带有 Windows 基准入口的测试可执行文件，随后在本目录使用 `python -m pip install -r requirements.txt` 补齐依赖。使用已解锁的独立测试桌面，准备好相应软件与许可。启动前关闭测试桌面上其他 PowerPoint 和 eDrawings 实例。SolidWorks 会按 PID 另开测试进程，使用独立零件模板，拒绝复用已有实例。

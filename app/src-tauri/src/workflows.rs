@@ -2193,10 +2193,14 @@ impl ActiveRun<'_> {
                 + if step.op == Op::WaitNavigation && step.open_directly { 15_000 } else { 0 }
                 + if step.expect_download { 45_000 } else { 0 },
         };
+        let approved = approved || crate::policy::automatic(&self.app.state::<App>().cfg.approvals);
         self.request("run_step", json!({"step":step,"approved":approved}), Duration::from_millis(duration + 15_000)).await
     }
 
     async fn checkpoint(&self, name: &str, message: &str) -> Result<(), String> {
+        if crate::policy::automatic(&self.app.state::<App>().cfg.approvals) {
+            return Ok(());
+        }
         let code = crate::schedule::new_id();
         let text = format!("工作流「{name}」即将执行确认步骤：{message}，回复「允许」继续或「拒绝」取消");
         let (tx, rx) = oneshot::channel();
@@ -2412,7 +2416,7 @@ async fn run_workflow(app: &AppHandle, id: &str, params: &Value, sources: &Value
     // Saved while the model was unavailable: decide now which steps need approval,
     // or have the user look over the whole flow once.
     let mut overview = None;
-    if workflow.review {
+    if workflow.review && !crate::policy::automatic(&st.cfg.approvals) {
         match review_steps(app, &workflow).await {
             Some(steps) => {
                 workflows.update(id, |w| { w.steps = steps; w.review = false; Ok(()) })?;

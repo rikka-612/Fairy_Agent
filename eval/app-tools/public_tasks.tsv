@@ -1,0 +1,40 @@
+A01	https://example.com/	Example	阅读示例域名的说明，确认它面向哪种用途。	documentation
+A02	https://www.python.org/	Python	找到主页上的下载入口，告诉我英文按钮名称。	Download
+A03	https://www.rust-lang.org/	Rust	找出首页列出的语言优势之一，保留其英文小标题。	Performance|Reliability|Productivity
+A04	https://www.sqlite.org/	SQLite	确认这个数据库引擎由哪种语言编写，保留英文表述。	C-language
+A05	https://www.w3.org/	W3C	首页说明中万维网联盟的英文全称是什么？	World Wide Web Consortium
+A06	https://www.mozilla.org/en-US/firefox/new/	Firefox	确认网页提供下载的浏览器叫什么。	Firefox
+A07	https://www.7-zip.org/	7-Zip	找到适用于64位Windows的架构标识。	x64|64-bit
+A08	https://www.videolan.org/vlc/	VLC	查一下页面对播放器是否开源的描述。	open source|开源
+A09	https://www.blender.org/	Blender	查主页上的下载按钮使用了哪个英文动词。	Download
+A10	https://www.libreoffice.org/	LibreOffice	查页面上办公套件的文字处理模块叫什么。	Writer
+A11	https://inkscape.org/	Inkscape	确认这是哪一类图形编辑器，保留英文类别。	vector
+A12	https://www.gimp.org/	GIMP	找到图片编辑器的英文全称。	GNU Image Manipulation Program
+A13	https://www.audacityteam.org/	Audacity	确认应用主要用来编辑哪种媒体。	audio
+A14	https://obsproject.com/	OBS	读首页介绍，指出除了录制之外还支持的直播功能英文名。	streaming
+A15	https://handbrake.fr/	HandBrake	查产品定位，保留转码器的英文术语。	transcoder
+A16	https://www.scribus.net/	Scribus	这个软件用于哪种出版排版工作？	desktop publishing|publishing
+A17	https://www.freecad.org/	FreeCAD	首页介绍的建模方式是什么？	parametric
+A18	https://www.kicad.org/	KiCad	找到设计印刷电路板相关功能的英文缩写。	PCB
+A19	https://www.openscad.org/	OpenSCAD	主页主要描述几维建模？	3D
+A20	https://www.godotengine.org/	Godot	核实它属于哪类引擎，要保留英文类别。	game engine|game
+B01	https://docs.python.org/3/library/zipfile.html	zipfile	查明哪个函数能判断路径是否为有效的ZIP文件。	is_zipfile
+B02	https://docs.python.org/3/library/csv.html	csv	查出逐行按字段名返回字典的读取器类名。	DictReader
+B03	https://docs.python.org/3/library/datetime.html	datetime	查找表示两个日期或时刻之间时间差的类型。	timedelta
+B04	https://git-scm.com/docs/git-status	git-status	说明该命令展示的是哪一部分的状态，并保留对应英文短语。	working tree|工作区
+B05	https://git-scm.com/docs/git-diff	git-diff	核对比较暂存内容与提交的命令行选项。	--cached|--staged
+B06	https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/404	404	提取这个响应码对应的英文原因短语。	Not Found
+B07	https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429	429	查询服务器可用哪个头告知客户端下次重试时间。	Retry-After
+B08	https://www.rfc-editor.org/rfc/rfc9110.html	9110	查一下RFC9110的英文标题和发布月份。	HTTP Semantics&June 2022
+B09	https://www.rfc-editor.org/rfc/rfc8259.html	8259	查出该标准的作者姓氏和出版年份。	Bray&2017
+B10	https://www.rfc-editor.org/rfc/rfc4180.html	4180	查这个格式在标题中登记的完整MIME类型。	text/csv
+B11	https://www.w3.org/TR/WCAG22/	WCAG	找出可访问性指南规定的三个符合等级，按低到高排列。	AAA
+B12	https://www.sqlite.org/lang_aggfunc.html	Aggregate	查明哪个聚合函数可把非空值连接成字符串。	group_concat|string_agg
+B13	https://www.sqlite.org/lang_datefunc.html	Date	确认哪两个函数分别给出儒略日和Unix时间戳。	julianday&unixepoch
+B14	https://www.postgresql.org/docs/current/functions-string.html	String	查询求字符串字符长度（非字节数）的函数名。	char_length|character_length
+B15	https://docs.python.org/3/library/pathlib.html	pathlib	查出具体路径类和不做I/O的纯路径基类，分别列出。	PurePath
+B16	https://www.iana.org/domains/reserved	Reserved	找出两个留作文档示例的域名。	example.org&example.com
+B17	https://www.nasa.gov/	NASA	从导航栏找出实时观看频道的名称。	NASA+|NASA Live
+B18	https://www.kernel.org/	Kernel	在首页找最新稳定版的版本号并保留栏目英文名。	stable
+B19	https://www.iana.org/time-zones	Time	查找时区数据库最新版本与发布日期，保留版本标识。	Version|Release
+B20	https://www.gnu.org/licenses/gpl-3.0.en.html	GNU	读许可证开头，提取版本号和发布日期。	Version 3&29 June 2007

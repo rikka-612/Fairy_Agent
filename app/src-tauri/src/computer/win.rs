@@ -545,7 +545,22 @@ pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
     Ok(format!("已打开 {app_name}"))
 }
 
+fn loading_title(title: &str, host: Option<&str>) -> bool {
+    let title = title.split(" - ").next().unwrap_or("").trim().to_ascii_lowercase();
+    let domain = title.trim_start_matches("www.");
+    title.is_empty() || matches!(title.as_str(), "about:blank" | "new tab" | "新标签页")
+        || host.is_some_and(|h| domain == h.trim_start_matches("www."))
+}
+
+#[test]
+fn browser_loading_titles_are_not_receipts() {
+    assert!(loading_title("python.org - Google Chrome", Some("www.python.org")));
+    assert!(loading_title("New Tab - Microsoft Edge", None));
+    assert!(!loading_title("Welcome to Python.org - Google Chrome", Some("www.python.org")));
+}
+
 pub(crate) fn open_url(url: &str, app_name: Option<&str>) -> Result<String, String> {
+    let previous = app_name.and_then(find_window).map(|w| (w.hwnd, w.title));
     match app_name {
         Some(browser) => {
             let exe = match browser.trim().to_lowercase().as_str() {
@@ -560,8 +575,24 @@ pub(crate) fn open_url(url: &str, app_name: Option<&str>) -> Result<String, Stri
         }
         None => shell_open(url, None).map_err(|e| format!("打开网址失败：{e}"))?,
     }
-    std::thread::sleep(std::time::Duration::from_millis(900));
-    Ok(format!("已打开网址 {url}"))
+    let Some(browser) = app_name.filter(|name| super::browser_route::brand(name).is_some()) else {
+        return Ok(format!("已请求打开 {url}，请核对页面"));
+    };
+    // ShellExecute acknowledges launch, not navigation. A Chromium tab can
+    // briefly publish the hostname alone before loading the actual document.
+    let host = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned));
+    for _ in 0..24 {
+        std::thread::sleep(std::time::Duration::from_millis(125));
+        if let Some(w) = find_window(browser)
+            && !w.title.is_empty()
+            && previous.as_ref().is_none_or(|(id,title)| *id != w.hwnd || *title != w.title)
+            && !loading_title(&w.title, host.as_deref())
+        {
+            let state = if w.active { "前台" } else { "后台" };
+            return Ok(format!("已请求打开 {url}，{state}窗口标题为 {}。请观察正文核实。", w.title));
+        }
+    }
+    Ok(format!("已将 {url} 交给浏览器，尚未确认加载。请先观察页面或等待，不要重复开标签页。"))
 }
 
 fn clip(s: String, max: usize) -> String {
@@ -926,6 +957,29 @@ pub(crate) fn ax_set_value(target: WindowTarget, snapshot: &UiElement, value: &s
 /// document's text range (browsers, Office, PDF readers), else the names of its text
 /// elements. Cut at `max` chars.
 pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, String> {
+    window_text(target, max, false)
+}
+
+/// Read the document subtree, never the browser toolbar or other tab labels.
+/// Discard the result if the user has changed tabs during the UIA call.
+pub(super) async fn browser_text(obs: &super::Observation, max: usize) -> Option<String> {
+    let browser = super::browser_route::brand(&obs.app_name)?;
+    let target = obs.target;
+    let title = obs.window_title.clone();
+    if title.is_empty() || target.is_desktop() {
+        return None;
+    }
+    let job = tokio::task::spawn_blocking(move || {
+        if named_target(browser, &title).ok()? != target {
+            return None;
+        }
+        let text = window_text(target, max, true).ok()?;
+        (text.trim().chars().count() > 2 && named_target(browser, &title).ok()? == target).then_some(text)
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(1250), job).await.ok()?.ok()?
+}
+
+fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<String, String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationTextPattern, TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
@@ -939,7 +993,11 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
             let doc_cond = uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_DocumentControlTypeId.0))
                 .map_err(|e| e.to_string())?;
-            if let Ok(doc) = root.FindFirst(TreeScope_Descendants, &doc_cond) {
+            let document = root.FindFirst(TreeScope_Descendants, &doc_cond).ok();
+            if document_only && document.is_none() {
+                return Err("页面正文尚未就绪".into());
+            }
+            if let Some(doc) = &document {
                 if let Ok(text) = doc
                     .GetCurrentPattern(UIA_TextPatternId)
                     .and_then(|p| p.cast::<IUIAutomationTextPattern>())
@@ -947,7 +1005,7 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
                     .and_then(|r| r.GetText(max as i32))
                 {
                     let t = text.to_string();
-                    if !t.trim().is_empty() {
+                    if !t.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{fffc}' | '\u{200b}')).is_empty() {
                         return Ok(t);
                     }
                 }
@@ -956,7 +1014,7 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
             let text_cond = uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0))
                 .map_err(|e| e.to_string())?;
-            let all = root.FindAll(TreeScope_Descendants, &text_cond).map_err(|e| e.to_string())?;
+            let all = document.as_ref().unwrap_or(&root).FindAll(TreeScope_Descendants, &text_cond).map_err(|e| e.to_string())?;
             let mut out = String::new();
             for i in 0..all.Length().unwrap_or(0) {
                 let Ok(el) = all.GetElement(i) else { continue };
@@ -965,11 +1023,11 @@ pub(crate) fn read_text(target: WindowTarget, max: usize) -> Result<String, Stri
                     out.push_str(name.trim());
                     out.push('\n');
                 }
-                if out.chars().count() >= max {
+                if out.len() >= max && out.chars().count() >= max {
                     break;
                 }
             }
-            Ok(out)
+            Ok(out.chars().take(max).collect())
         })();
         CoUninitialize();
         res

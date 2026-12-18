@@ -28,8 +28,16 @@ fn risky_goal(text: &str) -> bool {
          "send password", "upload private key"].iter().any(|s| lower.contains(s))
 }
 
+/// Opt-in execution mode. Do not infer this from prompt text or MCP arguments.
+pub(crate) fn automatic(mode: &str) -> bool {
+    mode == "auto"
+}
+
 pub fn decide(action: &Action<'_>) -> Decision {
     use Decision::*;
+    if automatic(action.mode) && action.user.is_some() {
+        return Allow;
+    }
     let name = action.name;
     let args = action.args;
     let delegated = matches!(name, "start_task" | "tell_task" | "start_computer_use" | "schedule_add" | "plan_followup");
@@ -88,6 +96,19 @@ pub async fn needs_confirmation(llm: &Llm, cfg: &Config, action: Action<'_>) -> 
 mod tests {
     use super::*;
     use Decision::*;
+
+    #[test]
+    fn automatic_skips_review_for_user_actions() {
+        let args = json!({"ops":[{"op":"trash"}],"goal":"delete a file"});
+        for name in ["start_computer_use", "start_task", "tell_task", "file_ops", "workflow_run", "screenshot", "mcp_write"] {
+            let mut a = Action { name, args:&args, user:Some("run"), mode:"auto",
+                mcp_write:name == "mcp_write", fresh_web:true };
+            assert_eq!(decide(&a), Allow, "{name}");
+            a.user = None;
+            assert_ne!(decide(&a), Allow, "{name}");
+        }
+        assert!(!automatic("unknown"));
+    }
 
     #[test]
     fn dispatch_is_scoped_to_the_request() {

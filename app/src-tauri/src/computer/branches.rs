@@ -134,7 +134,7 @@ pub(super) async fn plan(
     // Cloning Llm would share its cancellation generation, making the
     // second inference cancel the first. The two extras own distinct clients.
     let [left, right] = clients;
-    let primary = computer_step(st, messages.clone(), tools.clone(), &quiet);
+    let primary = computer_step(st, messages.clone(), tools.clone(), sink);
     let requests = [
         primary,
         Box::pin(left.stream_slot(
