@@ -504,6 +504,9 @@ fn find_app(app_name: &str) -> Option<RunningApp> {
         return None;
     }
     let apps = list_apps();
+    if let Some(brand) = super::browser_route::brand(app_name) {
+        return apps.into_iter().find(|a| super::browser_route::brand(&a.id) == Some(brand));
+    }
     if let Some(a) = apps.iter().find(|a| {
         a.name.to_lowercase() == needle || a.english_name.to_lowercase() == needle || a.id.to_lowercase() == needle
     }) {

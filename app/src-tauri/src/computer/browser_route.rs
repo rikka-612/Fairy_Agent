@@ -1,0 +1,351 @@
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    #[default]
+    Auto,
+    Personal,
+    Isolated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Desktop,
+    Isolated,
+    Personal(&'static str),
+}
+
+fn compact(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+pub(super) fn brand(s: &str) -> Option<&'static str> {
+    let s = compact(s);
+    if s == "谷歌浏览器" {
+        return Some("Google Chrome");
+    }
+    let s = s.strip_suffix("浏览器").unwrap_or(&s);
+    match s.trim_end_matches(".app").trim_end_matches(".exe") {
+        "chrome" | "googlechrome" | "com.google.chrome" => Some("Google Chrome"),
+        "edge" | "microsoftedge" | "msedge" | "com.microsoft.edgemac" => Some("Microsoft Edge"),
+        _ => None,
+    }
+}
+fn mentions(s: &str, keys: &[&str]) -> bool {
+    keys.iter().any(|k| s.contains(k))
+}
+fn own_brand(raw: &str) -> Option<&'static str> {
+    let text = raw.to_lowercase();
+    for word in ["chrome", "谷歌浏览器", "edge"] {
+        for (i, _) in text.match_indices(word) {
+            if text[i + word.len()..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            let before = compact(&text[..i]);
+            let prefix = match word {
+                "chrome" => before.strip_suffix("google"),
+                "edge" => before
+                    .strip_suffix("microsoft")
+                    .or_else(|| before.strip_suffix("ms")),
+                _ => None,
+            }
+            .unwrap_or(&before);
+            if [
+                "我的",
+                "自己的",
+                "本机的",
+                "电脑上的",
+                "当前的",
+                "当前",
+                "已打开的",
+                "已经打开的",
+                "my",
+                "myown",
+                "existing",
+            ]
+            .iter()
+            .any(|p| prefix.ends_with(p))
+            {
+                return brand(word);
+            }
+        }
+    }
+    None
+}
+pub(crate) fn explicit(raw: &str) -> bool {
+    let s = compact(raw);
+    own_brand(raw).is_some()
+        || mentions(
+            &s,
+            &[
+                "我的浏览器",
+                "自己浏览器",
+                "自己的浏览器",
+                "个人浏览器",
+                "本机浏览器",
+                "电脑上的浏览器",
+                "日常浏览器",
+                "当前浏览器",
+                "当前的浏览器",
+                "已打开的浏览器",
+                "当前标签页",
+                "这个标签页",
+                "用我的登录态",
+                "mybrowser",
+                "myownbrowser",
+                "currenttab",
+                "existingbrowser",
+            ],
+        )
+}
+impl Route {
+    pub(crate) fn choose(app: &str, mode: Mode, raw: &str) -> Result<Self, String> {
+        let target = brand(app);
+        let generic = matches!(
+            compact(app).as_str(),
+            "浏览器" | "browser" | "网页浏览器" | "默认浏览器" | "chromium"
+        );
+        if target.is_none() && !generic {
+            return if mode != Mode::Auto {
+                Err("浏览器模式只适用于 Chrome 和 Edge".into())
+            } else if super::cdp::is_cdp_browser(app) {
+                Ok(Self::Isolated)
+            } else {
+                Ok(Self::Desktop)
+            };
+        }
+        let s = compact(raw);
+        let deny = mentions(
+            &s,
+            &[
+                "不要用我",
+                "别用我",
+                "不要使用我",
+                "不要操作我",
+                "别动我",
+                "不要用自己",
+                "donotusemy",
+                "don'tusemy",
+                "不要使用个人",
+                "不用我",
+                "别用个人",
+                "不要用个人",
+                "只用隔离",
+            ],
+        );
+        if deny && mode == Mode::Personal {
+            return Err("用户要求不使用个人浏览器，请改用 isolated".into());
+        }
+        if mode == Mode::Isolated || deny || (mode == Mode::Auto && !explicit(raw)) {
+            return Ok(Self::Isolated);
+        }
+        let app = own_brand(raw).or(target).unwrap_or_else(default_brand);
+        Ok(Self::Personal(app))
+    }
+    pub(crate) fn target<'a>(self, requested: &'a str) -> &'a str {
+        if let Self::Personal(name) = self {
+            name
+        } else {
+            requested
+        }
+    }
+}
+fn default_brand() -> &'static str {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut apps = super::platform::list_apps();
+        apps.sort_by_key(|a| !a.active);
+        if let Some(b) = apps.iter().find_map(|a| brand(&a.id)) {
+            return b;
+        }
+    }
+    if super::cdp::find_browser()
+        .is_some_and(|p| p.to_string_lossy().to_lowercase().contains("edge"))
+    {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    }
+}
+
+pub(super) const GUIDE:&str="本次明确使用用户日常浏览器及其现有登录态。仅操作目标窗口和用户指定内容。open_url 用该浏览器新开指定 HTTP(S) 页面，已有页面用 observe、read_text 和控件操作；找不到窗口时 open_app。browser_tab 可切换标签、后退、前进、刷新或新建标签。每次导航后重新 observe。不要改动其他标签、浏览器设置、登录信息或读取密码。遇到登录、验证码用 ask_user 请求用户接手。不要打开内置浏览器或调试端口。";
+pub(super) fn ask_tool() -> Value {
+    json!({"type":"function","function":{"name":"ask_user","description":"需要选择或登录时暂停，提示用户在自己的浏览器完成操作并回复。禁止索取密码或验证码。","parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}}})
+}
+pub(super) fn tab_tool() -> Value {
+    json!({"type":"function","function":{"name":"browser_tab","description":"在最近观察的个人浏览器窗口内发送快捷键。select 使用 1 至 8，last 到末尾。调用后重新 observe。",
+    "parameters":{"type":"object","properties":{"snapshot_id":{"type":"integer"},"action":{"type":"string","enum":["new","next","previous","select","last","back","forward","reload"]},"index":{"type":"integer","minimum":1,"maximum":8}},"required":["action","snapshot_id"],"additionalProperties":false}}})
+}
+pub(super) fn keys(args: &Value) -> Result<Value, String> {
+    let (key, mods) = match args["action"].as_str() {
+        Some("new") => ("t".into(), vec!["mod"]),
+        Some("next") => ("tab".into(), vec!["ctrl"]),
+        Some("previous") => ("tab".into(), vec!["ctrl", "shift"]),
+        Some("reload") => ("r".into(), vec!["mod"]),
+        Some("last") => ("9".into(), vec!["mod"]),
+        Some("select") => (
+            args["index"]
+                .as_u64()
+                .filter(|n| (1..=8).contains(n))
+                .ok_or("标签序号需要在 1 到 8 之间")?
+                .to_string(),
+            vec!["mod"],
+        ),
+        Some("back" | "forward") => (
+            (if args["action"] == "back" {
+                "left"
+            } else {
+                "right"
+            })
+            .into(),
+            vec![if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "alt"
+            }],
+        ),
+        _ => return Err("不支持此标签操作".into()),
+    };
+    Ok(json!({"key":key,"modifiers":mods,"snapshot_id":args["snapshot_id"],"mode":"foreground"}))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn routing() {
+        for (app, mode, raw, expected) in [
+            ("Chrome", Mode::Auto, "查网页", Route::Isolated),
+            (
+                "Edge 浏览器",
+                Mode::Personal,
+                "查看页面",
+                Route::Personal("Microsoft Edge"),
+            ),
+            (
+                "Chrome",
+                Mode::Auto,
+                "use my Microsoft Edge to search",
+                Route::Personal("Microsoft Edge"),
+            ),
+            (
+                "Chrome",
+                Mode::Auto,
+                "请用我自己的 Edge",
+                Route::Personal("Microsoft Edge"),
+            ),
+            (
+                "浏览器",
+                Mode::Auto,
+                "用我的 Google Chrome 查 knowledge",
+                Route::Personal("Google Chrome"),
+            ),
+            (
+                "Chrome",
+                Mode::Auto,
+                "我的 Microsoft Edge",
+                Route::Personal("Microsoft Edge"),
+            ),
+            (
+                "Chrome",
+                Mode::Auto,
+                "不要用我自己的浏览器",
+                Route::Isolated,
+            ),
+            ("Chrome", Mode::Auto, "查我的 EdgeRouter", Route::Isolated),
+            (
+                "Edge",
+                Mode::Personal,
+                "检查页面",
+                Route::Personal("Microsoft Edge"),
+            ),
+            ("Chrome", Mode::Auto, "不要用我的Chrome", Route::Isolated),
+            ("msedge.exe", Mode::Isolated, "我的浏览器", Route::Isolated),
+            ("Notes", Mode::Auto, "打开我的 Chrome 笔记", Route::Desktop),
+            (
+                "Google Chrome",
+                Mode::Auto,
+                "use my own browser",
+                Route::Personal("Google Chrome"),
+            ),
+        ] {
+            assert_eq!(Route::choose(app, mode, raw).unwrap(), expected)
+        }
+        assert!(Route::choose("Finder", Mode::Personal, "").is_err());
+        assert!(Route::choose("Chrome", Mode::Personal, "别用我的 Chrome").is_err());
+    }
+    #[test]
+    fn bounded_shortcuts() {
+        assert!(keys(&json!({"action":"select","index":9})).is_err());
+        assert!(keys(&json!({"action":"close"})).is_err());
+        assert_eq!(
+            keys(&json!({"action":"next","snapshot_id":8})).unwrap()["snapshot_id"],
+            8
+        );
+    }
+
+    #[test]
+    fn agent_contract() {
+        use super::super::mcp::DesktopRequest;
+        let mut req = json!({"target_app":"Edge","goal":"test"});
+        assert!(DesktopRequest::parse(&req).is_ok());
+        req["browser_mode"] = json!("personal");
+        assert!(DesktopRequest::parse(&req).is_ok());
+        req["browser_mode"] = json!("invalid");
+        assert!(DesktopRequest::parse(&req).is_err());
+        let scope = super::super::Scope {
+            target: "Google Chrome".into(),
+            pid: Some(11),
+        };
+        assert!(scope.allows("chrome", Some(11), None).is_ok());
+        assert!(scope.allows("Edge", Some(11), None).is_err());
+        assert!(scope.allows("Chrome", Some(42), None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a disposable Chrome or Edge with two local test tabs"]
+    fn disposable_browser_tabs() {
+        use super::super::{actions, platform};
+        let pid = std::env::var("FAIRY_TEST_BROWSER_PID")
+            .unwrap()
+            .parse::<i64>()
+            .unwrap();
+        let app = std::env::var("FAIRY_TEST_BROWSER").unwrap();
+        let app = brand(&app).unwrap();
+        let find = |title: &str| {
+            platform::named_target(app, title)
+                .ok()
+                .filter(|t| t.pid == pid)
+        };
+        let t = find("FairyProbeFirst")
+            .or_else(|| find("FairyProbeSecond"))
+            .expect("test window");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let session = actions::Session::default();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for (index, title) in [(1, "FairyProbeFirst"), (2, "FairyProbeSecond")] {
+            let mut obs = rt
+                .block_on(session.observe_target(t, None, None, false, None, &stop))
+                .unwrap();
+            assert_eq!(obs.target, t);
+            obs.snapshot_id = index;
+            let args = keys(&json!({"action":"select","index":index,"snapshot_id":index})).unwrap();
+            let (ok, msg) = rt.block_on(actions::run(
+                &session,
+                None,
+                &stop,
+                "send_hotkey",
+                &args,
+                &obs,
+            ));
+            assert!(ok, "{msg}");
+            assert!((0..30).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                find(title) == Some(t)
+            }));
+        }
+    }
+}

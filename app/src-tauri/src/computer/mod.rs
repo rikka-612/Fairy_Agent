@@ -17,6 +17,8 @@
 #[cfg(any(target_os = "macos", windows))]
 mod actions;
 mod ask;
+pub(crate) mod browser_route;
+use browser_route::Route;
 mod cdp;
 mod anticipate;
 mod observer;
@@ -348,14 +350,16 @@ pub enum RequestResult {
 }
 
 /// The caller has already verified scope. Never infer authority from the app name.
-pub fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool) -> RequestResult {
-    request_task(app, title, target_app, goal, reason, confirm).0
+pub(crate) fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool, route: Route) -> RequestResult {
+    request_task(app, title, target_app, goal, reason, confirm, route).0
 }
 
 fn request_task(
-    app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool,
+    app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool, route: Route,
 ) -> (RequestResult, tauri::async_runtime::JoinHandle<()>) {
-    let use_cdp = cdp::is_cdp_browser(target_app);
+    let target_app = route.target(target_app);
+    let use_cdp = route == Route::Isolated;
+    let personal = matches!(route,Route::Personal(_));
     let st = app.state::<App>();
     let mut conv = Conversation::new(target_app);
     conv.by_fairy = true;
@@ -369,6 +373,8 @@ fn request_task(
 
     let question = if use_cdp {
         format!("[后台浏览器 CDP · {target_app}] {goal}")
+    } else if personal {
+        format!("[个人浏览器 · {target_app}] {goal}")
     } else {
         format!("[Computer Use · {target_app}] {goal}")
     };
@@ -385,13 +391,13 @@ fn request_task(
         let stop = st.computer.register_stop(&t.id);
         task_changed(app, &t);
         let worker = tauri::async_runtime::spawn(run_authorized(
-            app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop,
+            app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop, route,
         ));
         return (RequestResult::AutoStarted(t), worker);
     }
 
     let approval = Approval {
-        action: format!("使用 Computer Use 操作「{target_app}」"),
+        action: if personal {format!("操作你的 {target_app} 窗口（使用现有登录态）")} else {format!("使用 Computer Use 操作「{target_app}」")},
         reason: if reason.trim().is_empty() { goal.to_string() } else { reason.to_string() },
     };
     let stop_flag = st.computer.register_stop(&t.id);
@@ -402,7 +408,7 @@ fn request_task(
 
     let consent = ComputerConsent {
         task_id: t.id.clone(),
-        app: target_app.to_string(),
+        app: if personal {format!("个人浏览器 · {target_app}")} else {target_app.to_string()},
         goal: goal.to_string(),
         decision: None,
     };
@@ -415,6 +421,7 @@ fn request_task(
         goal.to_string(),
         rx,
         stop_flag,
+        route,
     ));
 
     (RequestResult::NeedsConsent(t, consent), worker)
@@ -458,6 +465,7 @@ async fn run_after_consent(
     goal: String,
     consent_rx: oneshot::Receiver<bool>,
     stop_flag: Arc<AtomicBool>,
+    route: Route,
 ) {
     let st = app.state::<App>();
 
@@ -504,14 +512,14 @@ async fn run_after_consent(
         return;
     }
 
-    run_authorized(app, task_id, conv_id, target_app, goal, stop_flag).await;
+    run_authorized(app, task_id, conv_id, target_app, goal, stop_flag, route).await;
 }
 
 async fn run_authorized(
     app: AppHandle, task_id: String, conv_id: String, target_app: String,
-    goal: String, stop_flag: Arc<AtomicBool>,
+    goal: String, stop_flag: Arc<AtomicBool>, route: Route,
 ) {
-    if cdp::is_cdp_browser(&target_app) {
+    if route == Route::Isolated {
         return run_cdp_task(app, task_id, conv_id, target_app, goal, stop_flag).await;
     }
     let st = app.state::<App>();
@@ -539,7 +547,16 @@ async fn run_authorized(
 
         // Desktop Computer Use: show surrounding blue glow + "Fairy is using" banner + Esc stop.
         crate::cu_overlay::start(&app, &task_id, &target_app, true);
-        let outcome = execute_loop(&app, &task_id, &target_app, &goal, &stop_flag).await;
+        let outcome = async {
+            if matches!(route, Route::Personal(_)) {
+                let name = target_app.clone();
+                let (ok, msg) = actions::launch(&app, &stop_flag, move || platform::open_app(&name)).await;
+                if !ok {
+                    return Err(msg);
+                }
+            }
+            execute_loop(&app, &task_id, &target_app, &goal, &stop_flag).await
+        }.await;
         crate::cu_overlay::end(&app);
         #[cfg(windows)]
         let _ = tokio::task::spawn_blocking(platform::release).await;
@@ -993,6 +1010,11 @@ impl Scope {
     /// Whether the model's `name` (resolved to the running process `resolved`, if any) is
     /// the consented app. `target_pid` is the consented app's own running process.
     fn allows(&self, name: &str, resolved: Option<i64>, target_pid: Option<i64>) -> Result<(), String> {
+        if let Some(browser) = browser_route::brand(&self.target) {
+            if browser_route::brand(name) != Some(browser) {
+                return Err(format!("请只操作授权的 {browser} 窗口"));
+            }
+        }
         let ok = match self.pid {
             Some(pid) => resolved == Some(pid) || (resolved.is_none() && names_match(name, &self.target)),
             None => names_match(name, &self.target) || (resolved.is_some() && resolved == target_pid),
@@ -1317,6 +1339,11 @@ async fn execute_loop(
     let mut scope = Scope { target: target_app.to_string(), pid: None };
     let mut guard = StallGuard::new();
     let mut tools = computer_tools();
+    let personal = browser_route::brand(target_app).is_some();
+    if personal {
+        tools.as_array_mut().unwrap().extend([browser_route::tab_tool(), browser_route::ask_tool()]);
+        msgs[0]["content"] = json!(format!("{system}\n{}",browser_route::GUIDE));
+    }
     if let Some(list) = tools.as_array_mut() {
         list.extend(extra::desktop_tools());
         list.extend(crate::kit::shared_tools(app));
@@ -1597,6 +1624,22 @@ async fn execute_loop(
                             match result {
                                 Ok((ok, text)) => (ok, text),
                                 Err(e) => (false, e),
+                            }
+                        }
+                        "ask_user" if personal => {
+                            last_obs = None;
+                            let reply = ask::ask_user(app, task_id, stop, &args, &mut paused).await?;
+                            (reply.ok, reply.text)
+                        }
+                        "browser_tab" if personal => {
+                            match (actions::snapshot(last_obs.as_ref(), &args), browser_route::keys(&args)) {
+                                (Ok(obs), Ok(keys)) if !obs.target.is_desktop() && scope.pid == Some(obs.target.pid) => {
+                                    let result = actions::run(&desktop, Some(app.clone()), stop, "send_hotkey", &keys, obs).await;
+                                    last_obs = None;
+                                    result
+                                }
+                                (_, Err(error)) => (false, error),
+                                _ => (false, "请先观察授权的浏览器窗口，再使用最新 snapshot_id".into()),
                             }
                         }
                         "ax_press" | "ax_set_value" | "click" | "drag" | "scroll" | "hover"
@@ -2698,6 +2741,7 @@ fn format_step(name: &str, args: &Value) -> String {
         ),
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
         "app_dictionary" => "查应用的脚本接口".into(),
+        "browser_tab" => format!("操作浏览器标签页 {}",short("action")),
         "open_app" => format!("打开 {}", args["app_name"].as_str().unwrap_or("应用")),
         "open_url" => {
             let u = args["url"].as_str().unwrap_or("");

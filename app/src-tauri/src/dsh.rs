@@ -34,6 +34,7 @@ const DEVELOPER_INSTRUCTIONS: &str = "You have Fairy's `cdp_browser` MCP tool on
     Use it for isolated webpage and local file:/// HTML previews, JavaScript inspection, and PNG screenshots. \
     Close the preview when finished. If the tool is unavailable, verify statically. \
     You also have Fairy's `computer_use` MCP tool for desktop GUI tasks in a named app. \
+    When the user asks for their own Chrome or Edge, existing tabs or login, use computer_use with browser_mode=personal and target_app set to Google Chrome, Microsoft Edge, or browser if unspecified. \
     The user must approve desktop requests in Fairy and can stop them with Esc. \
     Never invoke /Applications/Google Chrome.app, Google Chrome, or any system desktop browser binary \
     from shell, Python, or Node scripts, even in headless mode or with --user-data-dir. \

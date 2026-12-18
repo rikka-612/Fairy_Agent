@@ -265,6 +265,10 @@ fn find_window(app_name: &str) -> Option<EnumEntry> {
     }
     let wins = enum_visible_windows();
     let al = alias(&needle).to_string();
+    // A page title or another process containing "Chrome" is not the user's browser.
+    if let Some(browser) = super::browser_route::brand(app_name) {
+        return wins.into_iter().find(|w| super::browser_route::brand(&w.exe) == Some(browser));
+    }
     // Exact exe stem / alias / title match first.
     if let Some(w) = wins.iter().position(|w| {
         let stem = exe_stem(&w.exe).to_lowercase();
@@ -304,6 +308,9 @@ pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, 
         .into_iter()
         .filter(|w| {
             let e = w.exe.to_lowercase();
+            if let Some(browser) = super::browser_route::brand(app_name) {
+                return super::browser_route::brand(&e) == Some(browser);
+            }
             let s = e.strip_suffix(".exe").unwrap_or(&e);
             s == needle || s == al || e.contains(&needle) || e.contains(&al) || w.title.to_lowercase().contains(&needle)
         })

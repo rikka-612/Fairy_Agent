@@ -317,7 +317,7 @@ async fn handle(app: &Backend, turn: Option<&Turn>, m: Value) -> Option<Value> {
             "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fairy", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "用 cdp_browser 在 Fairy 的独立后台浏览器预览网页和本地 HTML、截图。用 computer_use 请求操作桌面应用，等待用户授权。Fairy 也提供找文件、整理、格式转换、发文件到用户手机（send_to_phone，用户手机发来的消息中 发给我 指发到手机）和 x_ 工具。手机发送规则可用 fairy_manual(topic=mobile) 查看。",
+            "instructions": "用 cdp_browser 在 Fairy 的独立后台浏览器预览网页和本地 HTML、截图。用户指定使用自己的 Chrome 或 Edge 时用 computer_use 并传 browser_mode=personal。用 computer_use 请求操作桌面应用，等待用户授权。Fairy 也提供找文件、整理、格式转换、发文件到用户手机（send_to_phone，用户手机发来的消息中 发给我 指发到手机）和 x_ 工具。手机发送规则可用 fairy_manual(topic=mobile) 查看。",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_list(app)})),

@@ -245,6 +245,8 @@ pub(crate) fn shutdown_previews() {
 pub(crate) struct DesktopRequest {
     target_app: String,
     goal: String,
+    #[serde(default)]
+    browser_mode: super::browser_route::Mode,
 }
 
 impl DesktopRequest {
@@ -262,8 +264,9 @@ impl DesktopRequest {
         if *cancelled.borrow() {
             return Err("The Codex turn has ended".into());
         }
-        let title = format!("Computer Use · {}", self.target_app);
-        let (result, worker) = super::request_task(app, &title, &self.target_app, &self.goal, "", true);
+        let route = super::Route::choose(&self.target_app, self.browser_mode, &self.goal)?;
+        let title = format!("Computer Use · {}", route.target(&self.target_app));
+        let (result, worker) = super::request_task(app, &title, &self.target_app, &self.goal, "", true, route);
         let RequestResult::NeedsConsent(task, consent) = result else { unreachable!() };
         crate::fairy::publish_computer_consent(app, consent);
         tokio::select! {
