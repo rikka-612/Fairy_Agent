@@ -17,6 +17,13 @@ fn mark_test(app: AppHandle, phase: String) {
     app.state::<Results>().0.lock().unwrap().push(phase);
 }
 
+#[tauri::command]
+fn panel_state(app: AppHandle) -> serde_json::Value {
+    mark_test(app, "panel mounted".into());
+    json!({"mode":"compact", "view":"short", "snapshot":{"app":"","selectedText":""},
+        "turns":[], "history":[], "notices":[], "task":null, "convId":null, "hasApiKey":true})
+}
+
 // Exercise the real IPC channel and speech gate without opening a microphone.
 // The provider protocol is tested independently with synthetic PCM.
 #[derive(Default)]
@@ -118,7 +125,48 @@ fn run(app: AppHandle) -> Result<(), String> {
         pid: std::process::id() as i64,
         id: fixture.hwnd().unwrap().0 as i64,
     });
-    let view = tauri::async_runtime::block_on(shell::live_show(app.clone()))?;
+    let panel = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+        .inner_size(460., 204.)
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    wait(&app, "panel mounted")?;
+    panel.emit("panel:open", 1u64).map_err(|e| e.to_string())?;
+    script(
+        &panel,
+        r#"
+        const eye=await find('.compact:not([style*="hidden"]) button.eye-slot[aria-label="进入 Fairy Live"]');
+        if(document.querySelectorAll('[aria-label="进入 Fairy Live"]').length!==1)throw Error("duplicate entry");
+        let captured=false;
+        eye.setPointerCapture=()=>{captured=true};
+        eye.hasPointerCapture=()=>captured;
+        eye.releasePointerCapture=()=>{captured=false};
+        const press=dx=>{
+            for(const [type,x] of [["pointerdown",0],["pointermove",dx],["pointerup",dx],["click",dx]])
+                eye.dispatchEvent(new PointerEvent(type,{pointerId:1,isPrimary:true,bubbles:true,
+                    detail:1,buttons:type==="pointerdown"||type==="pointermove"?1:0,screenX:100+x}));
+        };
+        press(12);
+        if(captured)throw Error("drag threshold ignored");
+        await sleep(100);
+        if(await window.__TAURI_INTERNALS__.invoke("live_state"))throw Error("drag opened Live");
+        press(1);
+        for(let n=0;n<90;n++){
+            if(await window.__TAURI_INTERNALS__.invoke("live_state")){
+                await mark("launcher click and drag");return;
+            }
+            await sleep(40);
+        }
+        throw Error("launcher did not open Live");"#,
+    );
+    wait(&app, "launcher click and drag")?;
+    let view = live_state(app.clone()).ok_or("missing Live session")?;
+    for _ in 0..100 {
+        if app.get_webview_window("live-bar").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     let bar = app.get_webview_window("live-bar").unwrap();
     let ink = app.get_webview_window("live-ink").unwrap();
     for _ in 0..150 {
@@ -229,6 +277,8 @@ fn windows_webviews() {
             voice_start,
             voice_stop,
             voice_cancel,
+            panel_state,
+            shell::live_show,
             super::live_state,
             super::live_stop,
             super::live_close,

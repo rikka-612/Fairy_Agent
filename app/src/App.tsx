@@ -989,7 +989,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chipRef = useRef<HTMLButtonElement>(null);
   const noteChipRef = useRef<HTMLDivElement>(null);
-  const eyeSlotRef = useRef<HTMLDivElement>(null);
+  const eyePress = useRef<{ id: number; x: number; y: number; dragged: boolean } | null>(null);
   const panelOpenRequest = useRef(0);
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
@@ -2375,12 +2375,6 @@ export default function App() {
             <path d="M10.8 4.2 5.9 9.1a1.6 1.6 0 1 0 2.3 2.3l5.1-5.1a3 3 0 1 0-4.2-4.2L3.8 7.4a4.4 4.4 0 1 0 6.2 6.2l4.1-4.1" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         </button>
-        <button type="button" className="attach-btn" aria-label="进入 Fairy Live" data-tip="Fairy Live · Alt + Shift + L"
-          onClick={() => void invoke("live_show").catch(e=>setCompactStatus({target:null,text:String(e)}))}>
-          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden>
-            <path d="M1.5 10c4-8 13-8 17 0-4 8-13 8-17 0Z" /><circle cx="10" cy="10" r="2.5" fill="currentColor"/>
-          </svg>
-        </button>
         <MicButton v={voice} />
         {isMain ? (
           <button className={`send ${input.trim() || pastedImages.length > 0 || attachedFiles.length > 0 ? "ready" : ""}`} onClick={sendMain} aria-label="发送" disabled={mainLive !== null && !localCommand}>
@@ -2424,9 +2418,37 @@ export default function App() {
         key={`c${openSeq}`}
         style={{ position: "absolute", top: 0, left: dx, width: 460, visibility: stageVisibility }}
       >
-        <div className="eye-slot" ref={eyeSlotRef} style={{ left: EYE.x, top: EYE.y }} onMouseDown={startDrag} title="拖动">
+        <button
+          type="button"
+          className="eye-slot"
+          style={{ left: EYE.x, top: EYE.y }}
+          aria-label="进入 Fairy Live"
+          title="点击进入 Fairy Live · 拖动移动面板"
+          onPointerDown={(e) => {
+            if (e.button !== 0 || !e.isPrimary) return;
+            eyePress.current = { id: e.pointerId, x: e.screenX, y: e.screenY, dragged: false };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const press = eyePress.current;
+            if (!press || press.id !== e.pointerId || press.dragged || !(e.buttons & 1)) return;
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            if (Math.hypot(e.screenX - press.x, e.screenY - press.y) < 5) return;
+            // Native dragging can consume pointerup or leave a trailing click.
+            press.dragged = true;
+            e.currentTarget.releasePointerCapture(e.pointerId);
+            void getCurrentWindow().startDragging();
+          }}
+          onPointerCancel={() => { eyePress.current = null; }}
+          onClick={(e) => {
+            const press = eyePress.current;
+            eyePress.current = null;
+            if (e.detail && (!press || press.dragged)) return;
+            void invoke("live_show").catch((err) => setCompactStatus({ target: compactTarget, text: String(err) }));
+          }}
+        >
           <FairyEye key={eyeSeq} size={EYE.size} state={launcherState} glitch={windowVisible ? launcherGlitch : null} still={!windowVisible} />
-        </div>
+        </button>
         {notices.length > 0 && (
           <div className="eye-bubble" ref={bubbleRef} style={{ left: EYE.x + EYE.size + 10, top: 18, maxWidth: PILL.x + PILL.w - (EYE.x + EYE.size + 10) }}>
             <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />

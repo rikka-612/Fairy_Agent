@@ -34,7 +34,7 @@ pub(crate) fn register(app: &AppHandle) {
     if app.global_shortcut().register(shortcut()).is_ok() {
         HOTKEY.store(true, Ordering::Relaxed);
     } else {
-        crate::log!("Live: shortcut unavailable; use the panel button");
+        crate::log!("Live: shortcut unavailable; click the launcher eye");
     }
 }
 pub(crate) fn hotkey(app: &AppHandle, key: &Shortcut) -> bool {

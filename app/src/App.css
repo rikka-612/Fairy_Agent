@@ -436,9 +436,14 @@ button:where([data-tip]), .dock-bubble[data-tip] { position: relative; }
   position: absolute;
 }
 .eye-slot {
-  /* Glitch-clones handles the summon entrance directly on FairyEye. */
+  /* Keep the hit area fixed while the inner eye animates. */
+  display: grid;
+  border-radius: 50%;
+  cursor: pointer;
+  touch-action: none;
   animation: none;
 }
+.eye-slot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .eye-slot:active { cursor: grabbing; }
 .flyer {
   z-index: 10;
