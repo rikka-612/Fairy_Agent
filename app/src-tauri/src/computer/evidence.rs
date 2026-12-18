@@ -167,6 +167,7 @@ struct Object {
 }
 #[derive(Default)]
 pub(super) struct Ledger {
+    pub(super) live_inspection: bool,
     parallel: bool,
     dispatched: Option<u64>,
     guided: bool,
@@ -773,6 +774,13 @@ impl Ledger {
         // of the whole goal. Require a planner close AND no concrete open gaps.
         // A local "partial" without an identified gap is advisory. A known
         // contradiction, unresolved requirement or disk mismatch always wins.
+        // Only the restricted Live inspection path may close on a fresh
+        // bound read. A second gate verifies quotes for every acceptance item.
+        let inspection = self.live_inspection
+            && self.action == 0
+            && !partial
+            && self.read_number > 0
+            && self.key != 0;
         let supported = self.parallel
             && self.successful > 0
             && self.last_effect_ok
@@ -782,7 +790,10 @@ impl Ledger {
             && !blocked
             && fresh
             && last_read
-            && (accepted || supported || (self.action > 0 && (native || exact) && !partial))
+            && (accepted
+                || inspection
+                || supported
+                || (self.action > 0 && (native || exact) && !partial))
         {
             return Ok(out);
         }

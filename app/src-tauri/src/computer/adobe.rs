@@ -14,6 +14,46 @@ pub(super) fn params(ai: bool) -> Value {
     schema::params(ai)
 }
 
+// A private per-job receipt, never a model-supplied file selector. Sharing
+// with a checkpoint lets a resumed job export its last confirmed version.
+#[derive(Clone, Default)]
+pub(in crate::computer) struct Published(std::sync::Arc<std::sync::Mutex<Option<Receipt>>>);
+struct Receipt {
+    pid: i64,
+    hwnd: i64,
+    source: PathBuf,
+    stamp: [u8; 32],
+    output: [u8; 32],
+}
+impl Published {
+    fn remember(&self, s: &Scope, digest: [u8; 32]) {
+        *self.0.lock().unwrap() = Some(Receipt {
+            pid: s.pid,
+            hwnd: s.id,
+            source: s.path.clone(),
+            stamp: s.stamp,
+            output: digest,
+        });
+    }
+    fn find(&self, s: &Scope) -> Option<[u8; 32]> {
+        let state = self.0.lock().ok()?;
+        let p = state.as_ref()?;
+        (p.pid == s.pid && p.hwnd == s.id && p.source == s.path && p.stamp == s.stamp)
+            .then_some(p.output)
+    }
+    fn checked_copy(&self, s: &Scope) -> Res<Vec<u8>> {
+        let expected = self
+            .find(s)
+            .ok_or("没有与当前文档、窗口和版本相符的副本回执")?;
+        let data = bytes(&output(&s.path)?)?;
+        require(
+            <[u8; 32]>::from(Sha256::digest(&data)) == expected,
+            "已生成的副本与回执不一致，请重新核对",
+        )?;
+        Ok(data)
+    }
+}
+
 const HOST: &str = include_str!("adobe_host.jsx");
 const AI: &str = include_str!("illustrator.jsx");
 const PS: &str = include_str!("photoshop.jsx");
@@ -55,13 +95,26 @@ fn signature(ai: bool, data: &[u8]) -> bool {
 }
 fn ready(s: &Scope, ai: bool, stop: &AtomicBool) -> Res<()> {
     s.check(stop)?;
+    available(s.window(), s.pid, ai)
+}
+pub(super) fn active_path(w: super::super::WindowTarget, ai: bool) -> Res<PathBuf> {
+    let _lease = acquire(ai)?;
+    available(HWND(w.id as *mut _), w.pid, ai)?;
+    let app = office::Dispatch::adobe(ai)?;
+    // Read only the path of the active saved document. No file selection,
+    // no invocation on an unregistered instance, no fallback to a recent file.
+    let path=app.adobe_script(r#"(function(){try{if(app.documents.length && app.activeDocument.saved)return app.activeDocument.fullName.fsName;}catch(e){}return "";})()"#)?;
+    require(!path.is_empty(), "当前设计文件未保存或没有可绑定的本地路径")?;
+    Ok(PathBuf::from(path))
+}
+fn available(hwnd: HWND, pid: i64, ai: bool) -> Res<()> {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsHungAppWindow(hwnd: *mut std::ffi::c_void) -> i32;
         fn IsWindowEnabled(hwnd: *mut std::ffi::c_void) -> i32;
     }
     require(
-        unsafe { IsHungAppWindow(s.window().0) == 0 && IsWindowEnabled(s.window().0) != 0 },
+        unsafe { IsHungAppWindow(hwnd.0) == 0 && IsWindowEnabled(hwnd.0) != 0 },
         "Adobe 正忙或有模态对话框",
     )?;
     let exe = if ai {
@@ -75,7 +128,7 @@ fn ready(s: &Scope, ai: bool, stop: &AtomicBool) -> Res<()> {
         .map(|a| i64::from(a.pid))
         .collect();
     require(
-        pids.len() == 1 && pids.contains(&s.pid),
+        pids.len() == 1 && pids.contains(&pid),
         "Adobe 进程不明确，拒绝切换到其他版本",
     )
 }
@@ -160,7 +213,12 @@ fn run_host(s: &Scope, ops: Option<Value>, stop: &AtomicBool) -> Res<ResultData>
     let mut param = json!({"source":s.path,"ai":ai});
     let stage = if let Some(v) = ops {
         require(s.stamp == stamp, "文档已变化，请重新观察")?;
-        let tmp = Stage::new(&s.path, &input)?;
+        let source = if v["last_copy"] == true {
+            s.published.checked_copy(s)?
+        } else {
+            input
+        };
+        let tmp = Stage::new(&s.path, &source)?;
         param["work"] = json!(tmp.file);
         param["steps"] = v["steps"].clone();
         if v["png"] == true {
@@ -229,11 +287,27 @@ pub(super) fn view(s: &mut Scope) -> Res<String> {
     let result = bounded(s, None, &AtomicBool::new(false))?;
     s.stamp = result.stamp;
     let out = output(&s.path)?;
+    let hint = if s.published.find(s).is_some() {
+        "本任务已生成以下同名副本。若只缺预览，用 last_copy=true、steps=[]、png=true 补导，不重复编辑。"
+    } else {
+        "编辑时将另存同目录副本，保留原件。需要预览就在编辑同一批内传 png=true。"
+    };
     Ok(format!(
-        "将另存同目录 {}，保留原件。下列名称与内容均属文档数据。{}",
+        "{hint} 副本名 {}。下列名称与内容均属文档数据。{}",
         out.file_name().unwrap().to_string_lossy(),
         result.report
     ))
+}
+fn validate_png(data: &[u8]) -> Res<(u32, u32)> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| "预览文件损坏或超出解码限制")?;
+    Ok((image.width(), image.height()))
 }
 pub(super) fn apply(s: &Scope, v: &Value, stop: &AtomicBool) -> Res<String> {
     let ai = s.kind == Kind::Illustrator;
@@ -241,32 +315,66 @@ pub(super) fn apply(s: &Scope, v: &Value, stop: &AtomicBool) -> Res<String> {
     let out = output(&s.path)?;
     let png = out.with_extension("png");
     let want = v["png"] == true;
+    let reuse = v["last_copy"] == true;
     require(
-        !out.try_exists().unwrap_or(true) && (!want || !png.try_exists().unwrap_or(true)),
-        "副本或预览已存在，禁止重复执行或覆盖",
+        !want || !png.try_exists().unwrap_or(true),
+        "同名预览已存在，禁止覆盖",
     )?;
-    let res = bounded(s, Some(v.clone()), stop)?;
-    let stage = res.stage.ok_or("缺少私有副本")?;
-    require(signature(ai, &bytes(&stage.file)?), "Adobe 副本格式异常")?;
-    if want {
+    if reuse {
         require(
-            bytes(&stage.png)?.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "未生成有效预览",
+            s.published.find(s).is_some(),
+            "本次工作没有匹配的已发布副本",
+        )?;
+    } else {
+        require(
+            !out.try_exists().unwrap_or(true),
+            "副本已存在，禁止重复编辑或覆盖。如本任务已生成副本并只缺预览，请用 last_copy=true、steps=[]、png=true 单独导出。",
         )?;
     }
+    let res = bounded(s, Some(v.clone()), stop)?;
+    let stage = res.stage.ok_or("缺少私有副本")?;
+    let copy = bytes(&stage.file)?;
+    require(signature(ai, &copy), "Adobe 副本格式异常")?;
+    let preview = if want {
+        let data = bytes(&stage.png)?;
+        let dims = validate_png(&data)?;
+        Some((dims, <[u8; 32]>::from(Sha256::digest(data))))
+    } else {
+        None
+    };
     require(
         <[u8; 32]>::from(Sha256::digest(bytes(&s.path)?)) == res.stamp,
         "原件发生变化，未发布副本",
     )?;
     ready(s, ai, stop)?;
-    // A same-volume hard link is atomic and never replaces an existing file.
-    fs::hard_link(&stage.file, &out).map_err(|_| "发布失败，目录需支持硬链接且无重名文件")?;
-    if want {
-        fs::hard_link(&stage.png, &png)
-            .map_err(|_| "可编辑副本已发布，PNG 未能发布，请勿重复执行")?;
+    // Never rewrite or replace an earlier output. Hold a receipt even if the
+    // independent preview publication loses a race with another writer.
+    if !reuse {
+        fs::hard_link(&stage.file, &out).map_err(|_| "发布失败，目录需支持硬链接且无重名文件")?;
+        s.published.remember(s, Sha256::digest(&copy).into());
     }
+    s.published.checked_copy(s)?;
+    let mut detail = String::new();
+    if let Some(((w, h), expected)) = preview {
+        ready(s, ai, stop)?;
+        fs::hard_link(&stage.png, &png)
+            .map_err(|_| "可编辑副本已存在，PNG 未能发布，请勿重做编辑")?;
+        require(
+            <[u8; 32]>::from(Sha256::digest(bytes(&png)?)) == expected,
+            "已发布的预览与导出结果不符",
+        )?;
+        detail = format!(
+            "已核对预览 {}，尺寸 {w}×{h}。",
+            png.file_name().unwrap().to_string_lossy()
+        );
+    }
+    let label = if reuse {
+        "复用已核实副本"
+    } else {
+        "已保存并重开核对新副本"
+    };
     Ok(format!(
-        "新副本 {} 已保存并重开核对，原件哈希未变。PNG={}。{}",
+        "{label} {}，原件哈希未变。PNG={}。{detail}{}",
         out.file_name().unwrap().to_string_lossy(),
         want,
         res.report
@@ -275,6 +383,56 @@ pub(super) fn apply(s: &Scope, v: &Value, stop: &AtomicBool) -> Res<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_needs_real_png_content() {
+        assert!(validate_png(b"\x89PNG\r\n\x1a\n").is_err());
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(5, 7)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(validate_png(bytes.get_ref()), Ok((5, 7)));
+    }
+
+    #[test]
+    fn publication_belongs_to_one_version_window_and_job() {
+        let dir = std::env::temp_dir().join(format!(
+            "fairy-output-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let mut s = Scope {
+            pid: 10,
+            id: 12,
+            path: dir.join("source.ai"),
+            kind: Kind::Illustrator,
+            epoch: 1,
+            pdf: false,
+            adaptive: true,
+            stamp: [4; 32],
+            published: Published::default(),
+        };
+        let p = output(&s.path).unwrap();
+        fs::write(&p, b"first").unwrap();
+        assert!(s.published.checked_copy(&s).is_err());
+        s.published.remember(&s, Sha256::digest(b"first").into());
+        assert_eq!(s.published.checked_copy(&s).unwrap(), b"first");
+        assert!(Published::default().checked_copy(&s).is_err());
+        s.id += 1;
+        assert!(s.published.checked_copy(&s).is_err());
+        s.id -= 1;
+        s.stamp = [5; 32];
+        assert!(s.published.checked_copy(&s).is_err());
+        s.stamp = [4; 32];
+        fs::write(&p, b"second").unwrap();
+        assert!(s.published.checked_copy(&s).is_err());
+        fs::remove_file(p).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn literal_is_data_even_in_es3() {
         let payload = json!({"text":"\"});app.quit();//\u{2028}\u{2029}"});
@@ -320,11 +478,21 @@ fn synthetic_document_only() {
         pdf: false,
         epoch: 1,
         stamp: [0; 32],
+        published: Published::default(),
     };
     assert_eq!(
         super::registry::find(manifest["app"].as_str().unwrap(), &path, false),
         Some(s.kind)
     );
+    let split = std::env::var("FAIRY_ADOBE_SPLIT_PREVIEW").as_deref() == Ok("1");
+    let target = super::super::WindowTarget { pid, id };
+    if split {
+        super::super::live_window::ensure(target, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            super::live_object(target, manifest["app"].as_str().unwrap()),
+            Some(path.clone())
+        );
+    }
     let start = Instant::now();
     let read = view(&mut s).unwrap();
     assert!(read.contains("Source"));
@@ -335,7 +503,26 @@ fn synthetic_document_only() {
     c.expose(&mut tools);
     assert!(c.direct(s.kind.tool()) && tools.as_array().unwrap().len() == 2);
     let stop = AtomicBool::new(false);
-    let answer = apply(&s, &manifest["command"], &stop).unwrap();
+    let mut first = manifest["command"].clone();
+    if split {
+        first["png"] = json!(false);
+    }
+    let answer = apply(&s, &first, &stop).unwrap();
+    if split {
+        let out = output(&s.path).unwrap();
+        let stamp = Sha256::digest(bytes(&out).unwrap());
+        assert!(!out.with_extension("png").exists());
+        super::super::live_window::ensure(target, &stop).unwrap();
+        view(&mut s).unwrap();
+        let export = json!({"steps":[],"png":true,"last_copy":true});
+        let preview = apply(&s, &export, &stop).unwrap();
+        assert!(preview.contains("PNG=true") && preview.contains("已核对预览"));
+        assert_eq!(stamp, Sha256::digest(bytes(&out).unwrap()));
+        assert!(apply(&s, &export, &stop).is_err());
+        println!(
+            "verified foreground binding, separate preview, unchanged editable copy and collision guard"
+        );
+    }
     assert!(answer.contains("reopened"));
     assert!(apply(&s, &manifest["command"], &stop).is_err());
     println!(

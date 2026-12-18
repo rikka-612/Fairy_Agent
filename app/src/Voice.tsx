@@ -1,41 +1,57 @@
-import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-/** Voice input (voice.rs): local Whisper. Hold Space in the input to talk, or click the mic. */
 export type VoicePhase = "idle" | "starting" | "downloading" | "recording" | "transcribing";
-type Status = { ready: boolean; downloading: boolean; recording: boolean };
+type Status = { ready: boolean; downloading: boolean; recording: boolean; provider: "whisper" | "doubao" };
+type Update =
+  | {kind:"started"}
+  | {kind:"level"; value:number}
+  | {kind:"partial"|"final"|"done"|"error"; value:string};
 
-/** Holding Space longer than this (a key repeat arrives) means talking, not a space. */
 const HOLD_MS = 250;
 
-/** `onDictated`: called when dictated text lands in the input (the message is then sent
- *  marked as voice input, so the model allows for transcription errors). */
-export function useVoice(
-  inputRef: React.RefObject<HTMLTextAreaElement | null>,
-  setInput: (f: (v: string) => string) => void,
-  onDictated?: () => void,
-) {
+// Each recording has its own IPC channel. Live commits final sentences directly
+// in Rust. Ordinary dictation inserts a single editable result on release.
+export function useSpeech(session?: number, insert?: (text:string)=>void, enabled=true) {
   const [phase, setPhaseState] = useState<VoicePhase>("idle");
+  const [provider,setProvider] = useState<Status["provider"]>();
   const [pct, setPct] = useState(0);
   const [level, setLevel] = useState(0);
+  const [partial,setPartial] = useState("");
   const [error, setError] = useState<string | null>(null);
   const phaseRef = useRef<VoicePhase>("idle");
+  const recording = useRef<string | null>(null);
+  const starting = useRef(false);
+  const pendingStop = useRef(false);
+  const receive = useRef(insert);
+  receive.current = insert;
   const setPhase = (p: VoicePhase) => {
     phaseRef.current = p;
     setPhaseState(p);
   };
-  // Space pressed: when, and where the caret was (the typed space is taken back if it
-  // turns out to be a hold).
-  const space = useRef<{ t0: number; caret: number } | null>(null);
-  const viaHold = useRef(false);
-  const afterStart = useRef<"stop" | "cancel" | null>(null);
+  const reset = useCallback(()=>{
+    recording.current=null;
+    starting.current=false;
+    pendingStop.current=false;
+    setPartial(""); setLevel(0); setPhase("idle");
+  },[]);
+  const cancel = useCallback(()=>{
+    const id=recording.current;
+    if (!id) return;
+    reset();
+    void invoke("voice_cancel",{id}).catch(()=>{});
+  },[reset]);
 
-  useEffect(() => {
-    invoke<Status>("voice_status")
-      .then((s) => s.downloading && setPhase("downloading"))
-      .catch(() => {});
-    const uns = [
+  useEffect(()=>{
+    if(!enabled) return;
+    let active=true;
+    invoke<Status>("voice_status").then(s=>{
+      if(!active) return;
+      setProvider(s.provider);
+      if(!session && s.downloading && phaseRef.current==="idle")setPhase("downloading");
+    }).catch(()=>{});
+    const uns = session ? [] : [
       listen<{ pct: number }>("voice:download", ({ payload }) => {
         setPct(payload.pct);
         if (phaseRef.current === "idle") setPhase("downloading");
@@ -48,11 +64,83 @@ export function useVoice(
         if (phaseRef.current === "downloading") setPhase("idle");
         setError(payload);
       }),
-      listen<number>("voice:level", ({ payload }) => setLevel(payload)),
+      listen("panel:hide",cancel),
+      listen("window:hidden",cancel,{target:"main"}),
     ];
-    return () => uns.forEach((u) => u.then((f) => f()));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    return ()=>{
+      active=false;
+      cancel();
+      uns.forEach(u=>void u.then(f=>f()).catch(()=>{}));
+    };
+  },[session,cancel,enabled]);
+
+  const stop = async () => {
+    const id=recording.current;
+    if(!id || phaseRef.current==="transcribing") return;
+    if(starting.current){pendingStop.current=true;return;}
+    setPhase("transcribing");
+    setLevel(0);
+    try { await invoke("voice_stop",{id}); }
+    catch(e){ if(recording.current===id){reset();setError(String(e));} }
+  };
+  const start = async () => {
+    if (!enabled || phaseRef.current !== "idle") return;
+    setError(null);
+    setPartial("");
+    const id=crypto.randomUUID();
+    recording.current=id;
+    starting.current=true;
+    setPhase("starting");
+    try{
+      if(!session && provider!=="doubao"){
+        const s=await invoke<Status>("voice_status");
+        if(recording.current!==id)return;
+        setProvider(s.provider);
+        if(!s.ready){
+          reset();setPhase("downloading");
+          await invoke("voice_prepare");
+          return;
+        }
+      }
+      const onEvent=new Channel<Update>();
+      onEvent.onmessage=e=>{
+        if(recording.current!==id) return;
+        switch(e.kind){
+          case "started": if(phaseRef.current==="starting")setPhase("recording"); break;
+          case "level": if(phaseRef.current==="recording")setLevel(e.value); break;
+          case "partial": setPartial(e.value); break;
+          case "final": setPartial(""); break;
+          case "error": reset();setError(e.value);break;
+          case "done": reset();if(!session && e.value.trim()) receive.current?.(e.value.trim());break;
+        }
+      };
+      await invoke("voice_start",{id,session:session ?? null,onEvent});
+      if(recording.current!==id){
+        void invoke("voice_cancel",{id}).catch(()=>{});
+        return;
+      }
+      starting.current=false;
+      if(pendingStop.current) await stop();
+    }catch(e){
+      if(recording.current===id || (phaseRef.current as VoicePhase)==="downloading"){
+        reset();setError(String(e));
+      }
+    }
+  };
+  const toggle = () => {
+    if (phaseRef.current === "recording" || phaseRef.current === "starting") void stop();
+    else void start();
+  };
+  return {phase,phaseRef,provider,pct,level,partial,error,start,stop,cancel,toggle};
+}
+
+export function useVoice(
+  inputRef: React.RefObject<HTMLTextAreaElement | null>,
+  setInput: (f: (v: string) => string) => void,
+  onDictated?: () => void,
+) {
+  const space = useRef<{ t0: number; caret: number } | null>(null);
+  const viaHold = useRef(false);
 
   /** Put the words where the caret is. */
   const insert = (text: string) => {
@@ -74,68 +162,12 @@ export function useVoice(
     });
   };
 
-  const start = async () => {
-    if (phaseRef.current !== "idle") return;
-    setError(null);
-    afterStart.current = null;
-    setPhase("starting");
-    const s = await invoke<Status>("voice_status").catch(() => null);
-    if (!s || afterStart.current) {
-      setPhase("idle");
-      return;
-    }
-    if (!s.ready) {
-      // The app fetches the model by itself after startup; still on its way.
-      setPhase("downloading");
-      invoke("voice_prepare").catch(() => {});
-      return;
-    }
-    try {
-      await invoke("voice_start");
-      setPhase("recording");
-      if (afterStart.current === "cancel") cancel();
-      else if (afterStart.current === "stop") await stop();
-    } catch (e) {
-      setError(String(e));
-      setPhase("idle");
-    }
-  };
-
-  const stop = async () => {
-    if (phaseRef.current === "starting") {
-      if (!afterStart.current) afterStart.current = "stop";
-      return;
-    }
-    if (phaseRef.current !== "recording") return;
-    setPhase("transcribing");
-    setLevel(0);
-    try {
-      insert((await invoke<string>("voice_stop")).trim());
-    } catch (e) {
-      setError(String(e));
-    }
-    setPhase("idle");
-  };
-
-  const cancel = () => {
-    if (phaseRef.current === "starting") {
-      afterStart.current = "cancel";
-      return;
-    }
-    if (phaseRef.current !== "recording") return;
-    invoke("voice_cancel").catch(() => {});
-    setLevel(0);
-    setPhase("idle");
-  };
-
-  const toggle = () => {
-    if (phaseRef.current === "recording" || phaseRef.current === "starting") stop();
-    else start();
-  };
+  const speech=useSpeech(undefined,insert);
+  const {phaseRef,start,stop,cancel}=speech;
 
   /** From the input's keydown (after IME checks). Returns true when handled. */
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if ((phaseRef.current === "recording" || phaseRef.current === "starting") && e.key === "Escape") {
+    if (["recording","starting","transcribing"].includes(phaseRef.current) && e.key === "Escape") {
       e.preventDefault();
       cancel();
       return true;
@@ -170,7 +202,7 @@ export function useVoice(
     if (e.key === " ") endHold();
   };
 
-  return { phase, pct, level, error, toggle, onKeyDown, onKeyUp, onBlur: endHold };
+  return { ...speech, onKeyDown, onKeyUp, onBlur: endHold };
 }
 
 export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
@@ -185,7 +217,7 @@ export function MicButton({ v }: { v: ReturnType<typeof useVoice> }) {
           ? `准备模型 ${v.pct}%`
           : v.error
             ? v.error
-            : "语音输入";
+            : v.provider==="doubao" ? "语音输入 · 豆包云端转写" : "语音输入 · 本地转写";
   return (
     <button
       className={`mic mic-${v.phase} ${v.error ? "mic-err" : ""}`}

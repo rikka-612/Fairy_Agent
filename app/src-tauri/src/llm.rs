@@ -776,6 +776,7 @@ enum ResponsesAttempt {
 
 #[derive(Clone)]
 pub struct Llm {
+    plan_transport: Arc<crate::chatgpt::PlanTransport>,
     http_direct: reqwest::Client,
     http_proxy: reqwest::Client,
     /// Bumped by `cancel()`; a running stream stops when it no longer matches its own value.
@@ -797,6 +798,7 @@ impl Llm {
             if http1_only { b.http1_only() } else { b }
         };
         Self {
+            plan_transport: Arc::default(),
             http_direct: builder().no_proxy().build().expect("direct http client"),
             http_proxy: builder().build().expect("proxy http client"),
             generation: Arc::new(AtomicU64::new(0)),
@@ -1198,11 +1200,12 @@ impl Llm {
             // Computer Use steps, which keep their own effort.)
             let plan_effort = (slot == Slot::Agent).then(|| cg.active_codex_effort(cfg)).flatten();
             let effort = plan_effort.as_deref().unwrap_or(effort);
-            let attempt = match cg.access_token(&crate::chatgpt::http(cfg)).await {
+            let clients = self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg));
+            let attempt = match cg.access_token(&clients.auth).await {
                 Ok(token) => {
                     self.stream_responses_raw(
                         cfg,
-                        &crate::chatgpt::http_stream(cfg),
+                        &clients.stream,
                         crate::chatgpt::API_BASE,
                         &token,
                         "chatgpt-plan",

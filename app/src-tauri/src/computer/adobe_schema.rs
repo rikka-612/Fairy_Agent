@@ -103,7 +103,8 @@ pub(super) fn params(ai: bool) -> Value {
     let mut props = json!({"steps":{"type":"array","maxItems":64,
         "description":format!("按顺序执行，括号内为同层字段，方括号为可选。{}",lines.join("；")),
         "items":{"type":"object","properties":fields,"required":["op"],"additionalProperties":false}},
-        "png":{"type":"boolean","description":"同时导出副本同名的 PNG"}});
+        "png":{"type":"boolean","description":"编辑和预览一起提出时在同一批次开启，生成与副本同名的 PNG"},
+        "last_copy":{"type":"boolean","description":"仅补导本任务已成功发布的副本预览。必须 steps 为空且 png 为 true，不重复编辑。"}});
     if ai {
         props["board"] = json!({"type":"integer","description":"PNG 输出画板，从 1 起"});
         props["scale"] = json!({"type":"number","description":"PNG 缩放百分比"});
@@ -187,6 +188,7 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
     for (k, x) in obj {
         require(
             k == "steps"
+                || (k == "last_copy" && x.is_boolean())
                 || ((k == "png" || ai && matches!(k.as_str(), "board" | "scale"))
                     && valid(k, x, ai)),
             "副本或导出参数无效",
@@ -197,6 +199,10 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
         "请明确导出 PNG",
     )?;
     let steps = v["steps"].as_array().ok_or("需要 steps")?;
+    require(
+        v["last_copy"] != true || (steps.is_empty() && v["png"] == true),
+        "只允许从已核实的副本补导 PNG，不能同时编辑",
+    )?;
     require(
         steps.len() <= 64 && (!steps.is_empty() || v["png"] == true),
         "需要有效步骤或导出",
@@ -241,6 +247,21 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_reuse_never_replays_mutations_or_accepts_a_path() {
+        for ai in [true, false] {
+            assert!(validate(ai, &json!({"last_copy":true,"steps":[],"png":true})).is_ok());
+            for v in [
+                json!({"last_copy":true,"steps":[{"op":"edit","name":"a","opacity":50}],"png":true}),
+                json!({"last_copy":true,"steps":[],"png":false}),
+                json!({"last_copy":"some-name","steps":[],"png":true}),
+                json!({"last_copy":true,"steps":[],"png":true,"path":"elsewhere"}),
+            ] {
+                assert!(validate(ai, &v).is_err());
+            }
+        }
+    }
+
     #[test]
     fn closed_operations() {
         for ai in [true, false] {

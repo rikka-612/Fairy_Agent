@@ -209,7 +209,7 @@ fn enum_visible_windows() -> Vec<EnumEntry> {
     list
 }
 
-fn exe_name(pid: u32) -> Option<String> {
+pub(super) fn exe_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
@@ -252,7 +252,7 @@ fn alias(needle: &str) -> &str {
         "microsoft edge" | "edge" => "msedge",
         "notepad" | "记事本" => "notepad",
         "calculator" | "计算器" => "calculator",
-        "explorer" | "文件资源管理器" | "finder" => "explorer",
+        "explorer" | "文件资源管理器" | "资源管理器" | "windows 文件资源管理器" | "file explorer" | "windows explorer" | "finder" => "explorer",
         "wechat" | "微信" => "wechat",
         other => other,
     }
@@ -281,6 +281,87 @@ fn find_window(app_name: &str) -> Option<EnumEntry> {
         })
         .or_else(|| wins.iter().position(|w| w.title.to_lowercase().contains(&needle)));
     pos.and_then(|p| wins.into_iter().nth(p))
+}
+
+/// Match the application, never a page title or a process such as msedgewebview2.
+pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
+    enum_visible_windows().into_iter().filter_map(|w| {
+        let name = match w.exe.to_ascii_lowercase().as_str() {
+            "chrome.exe" => "Chrome",
+            "msedge.exe" => "Edge",
+            _ => return None,
+        };
+        let hwnd = HWND(w.hwnd as *mut _);
+        let mut class = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+        if !String::from_utf16_lossy(&class[..n]).starts_with("Chrome_WidgetWin_")
+            || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok() { return None; }
+        Some((name, checked_pin(i64::from(w.pid), w.hwnd as i64)?))
+    }).collect()
+}
+
+/// Read only a short selection in this approved foreground window. Never
+/// synthesize Copy or alter the clipboard. Reject ambiguous UIA ancestry.
+pub(super) fn live_selection(target: WindowTarget) -> Option<String> {
+    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !is_foreground(target) || !live_on_screen(target) || BUSY.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    struct Lease;
+    impl Drop for Lease {
+        fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+    }
+    let _lease=Lease;
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let result = (|| {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = uia.GetFocusedElement().ok()?;
+            if el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || super::observer::sensitive(&el.CurrentName().ok()?.to_string()) {
+                return None;
+            }
+            let root = uia.ElementFromHandle(HWND(target.id as *mut _)).ok()?;
+            let walker = uia.RawViewWalker().ok()?;
+            let mut parent = el.clone();
+            let mut inside=false;
+            for _ in 0..36 {
+                if uia.CompareElements(&root,&parent).ok()?.as_bool() { inside=true; break; }
+                parent=walker.GetParentElement(&parent).ok()?;
+            }
+            if !inside { return None; }
+            let pattern:IUIAutomationTextPattern=el.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
+            let ranges=pattern.GetSelection().ok()?;
+            if ranges.Length().ok()? != 1 { return None; }
+            let selected=ranges.GetElement(0).ok()?.GetText(161).ok()?.to_string();
+            let text=selected.trim();
+            (!text.is_empty() && selected.encode_utf16().count()<=160 && !super::observer::sensitive(text)
+                && is_foreground(target) && live_on_screen(target)
+                && uia.CompareElements(&el,&uia.GetFocusedElement().ok()?).ok()?.as_bool())
+                .then(||text.to_owned())
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+pub(super) fn live_blocked(target: WindowTarget) -> bool {
+    unsafe { IsWindowEnabled(target.id as *mut _) == 0 }
+}
+
+pub(super) fn live_on_screen(target: WindowTarget) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    let hwnd = HWND(target.id as *mut _);
+    let mut cloaked = 0u32;
+    unsafe {
+        IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd.0) == 0 && IsWindowEnabled(hwnd.0) != 0
+            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
+            && !(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok()
+                && cloaked != 0)
+    }
 }
 
 /// The process behind the running app called `app_name`, if any.
@@ -412,7 +493,7 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
     if i64::from(window_pid(window)) != target.pid {
         return Err("目标窗口已关闭或已被替换，请重新 observe".into());
     }
-    if is_foreground(target) {
+    if is_foreground(target) && unsafe { IsIconic(window.0) } == 0 {
         return Ok(());
     }
     unsafe {

@@ -10,6 +10,7 @@ mod interests;
 mod web;
 mod policy;
 mod computer;
+mod live;
 mod config;
 mod docpages;
 mod cu_overlay;
@@ -87,7 +88,7 @@ struct App {
     /// Consent-gated desktop Computer Use engine (computer.rs).
     computer: computer::ComputerUse,
     memory: Arc<Memory>,
-    /// Local voice input (Whisper).
+    /// Native voice capture and transcription.
     voice: voice::Voice,
     /// Background agent turns (see tasks.rs).
     tasks: Arc<Tasks>,
@@ -1560,6 +1561,7 @@ fn stop(app: AppHandle, state: State<App>) {
 
 pub(crate) fn stop_task_now(app: &AppHandle, task_id: &str) -> bool {
     let st = app.state::<App>();
+    if task_id.starts_with("live:") { return live::stop_run(app, task_id); }
     // Esc on the overlay of a running workflow.
     if task_id.starts_with("workflow:") { return st.workflows.stop_run() }
     // Stop Computer Use before dropping its consent receiver.
@@ -2901,6 +2903,7 @@ pub fn run() {
             chatgpt.set_prefer_api_key(cfg.prefer_api_key);
             llm::init_chatgpt(chatgpt.clone());
             let llm = Llm::new(&cfg);
+            app.manage(live::Service::default());
             app.manage(App {
                 chatgpt,
                 schedule,
@@ -2915,7 +2918,7 @@ pub fn run() {
                 scout,
                 reflector,
                 memory,
-                voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()),
+                voice: voice::Voice::new(data.join("models"), app.path().resource_dir().ok()).with_speech_config(&config_dir),
                 tasks,
                 timeline,
                 fairy,
@@ -2951,6 +2954,7 @@ pub fn run() {
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
+                            if live::shell::hotkey(app,shortcut) {return;}
                             if cu_overlay::is_esc(shortcut) && cu_overlay::on_esc(app) {
                                 return;
                             }
@@ -3013,6 +3017,7 @@ pub fn run() {
                 }
             }
             onboard::set_active_hotkeys(&active, &main_active);
+            live::shell::register(app.handle());
 
             // Dev builds only: keys written to $TMPDIR/rikka-debug-keys are replayed in the
             // panel ("hotkey" toggles it, "reflect" runs the memory reflection now), so UI
@@ -3118,6 +3123,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            live::shell::live_show,
+            live::shell::live_place,
+            live::shell::live_surface,
+            live::live_open,
+            live::live_state,
+            live::live_input,
+            live::live_approve,
+            live::live_stop,
+            live::live_close,
             panel_state,
             frontend_log,
             set_panel_mode,

@@ -131,8 +131,18 @@ impl Dispatch {
         let app = obj.obj("Application")?;
         let active = app.obj("ActiveWindow")?;
         active.obj("Presentation")?.bound(s)?;
-        if let Ok(h) = active.int("HWND").or_else(|_| app.int("HWND")) {
-            require(h as u32 as i64 == s.id, "当前演示窗口已变化")?;
+        Self::confirm_deck(&app, &active, &obj, s.id, &s.path)?;
+        Ok(obj)
+    }
+    fn handle(&self) -> Res<i64> {
+        let raw = self.get("HWND").or_else(|_| self.call("HWND", vec![]))?;
+        let h = i32::try_from(&raw).map_err(err)? as u32;
+        require(h != 0, "窗口句柄为空")?;
+        Ok(i64::from(h))
+    }
+    fn confirm_deck(app: &Self, active: &Self, obj: &Self, id: i64, path: &Path) -> Res<()> {
+        if let Ok(h) = active.handle().or_else(|_| app.handle()) {
+            require(h == id, "当前演示窗口已变化")?;
         } else {
             // Some PowerPoint builds expose no HWND via IDispatch. Require
             // exactly one presentation/window and re-check its bound title.
@@ -142,10 +152,9 @@ impl Dispatch {
                 "无法消除演示窗口歧义",
             )?;
             let mut title = [0u16; 512];
-            let n = unsafe { GetWindowTextW(s.window(), &mut title) };
+            let n = unsafe { GetWindowTextW(HWND(id as *mut _), &mut title) };
             let t = String::from_utf16_lossy(&title[..n.max(0) as usize]);
-            let file = s
-                .path
+            let file = path
                 .file_name()
                 .and_then(|v| v.to_str())
                 .ok_or("演示窗口文件名缺失")?;
@@ -156,11 +165,38 @@ impl Dispatch {
                 "演示窗口标题已变化",
             )?;
         }
-        Ok(obj)
+        Ok(())
     }
     pub(super) fn result(&self, n: &'static str, args: Vec<VARIANT>) -> Res<Self> {
         Self::from(self.invoke(n, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)?)
     }
+    pub(super) fn foreground_deck(w: super::super::WindowTarget) -> Res<Self> {
+        use windows::Win32::System::Ole::GetActiveObject;
+        let mut object = None;
+        let app = unsafe {
+            let cls = CLSIDFromProgID(w!("PowerPoint.Application")).map_err(err)?;
+            GetActiveObject(&cls, None, &mut object).map_err(err)?;
+            Self(object.ok_or("未找到活动应用")?.cast().map_err(err)?)
+        };
+        let window = app.obj("ActiveWindow")?;
+        let deck = window.obj("Presentation")?;
+        let path = PathBuf::from(deck.text("FullName")?);
+        // Some Office versions advertise HWND through IDispatch but reject
+        // both getters. Accept a unique host only, and verify the file name
+        // against the already approved HWND. Never derive a path from a title.
+        let pids: std::collections::BTreeSet<_> = super::super::platform::list_apps()
+            .into_iter()
+            .filter(|a| a.id.eq_ignore_ascii_case("POWERPNT.EXE"))
+            .map(|a| i64::from(a.pid))
+            .collect();
+        require(
+            pids.len() == 1 && pids.contains(&w.pid),
+            "演示文稿进程不唯一",
+        )?;
+        Self::confirm_deck(&app, &window, &deck, w.id, &path)?;
+        Ok(deck)
+    }
+
     pub(super) fn native(h: HWND) -> Res<Self> {
         let mut raw = std::ptr::null_mut();
         unsafe {

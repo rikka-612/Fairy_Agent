@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+# Personal Doubao speech credential and local editor backups
+doubao-voice.local.key*
 
 # OS / editor
 .DS_Store

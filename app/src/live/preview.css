@@ -1,0 +1,33 @@
+body{margin:0;background:#edeef1;}
+.fl-demo{height:100dvh;overflow:hidden;display:flex;flex-direction:column;color:#2b303b;font:14px/1.4 "Segoe UI Variable","Microsoft Yahei UI",sans-serif;user-select:none}
+.fl-demo button{font:inherit;color:inherit;border:0;outline-offset:2px;cursor:pointer;background:none;padding:0}
+.fl-demo header,.fl-demo footer,.work-area,.fl-demo .page-info,.fl-demo header button,.fl-demo footer button,.deck-icon,.fl-demo header b{display:flex;align-items:center}
+.fl-demo header{height:70px;padding:0 26px;background:#fff;box-shadow:inset 0 -1px #10142f10;gap:12px;flex:none;}
+.fl-demo header small,.fl-demo footer small{color:#878c97;font-weight:400;margin-left:5px;}
+.fl-demo header small{margin:0;border-left:1px solid #dcdde2;padding-left:13px;}
+.fl-demo header b,.deck-icon{height:30px;width:30px;justify-content:center;border-radius:50%;color:#32645b;background:#d1eae0;font-size:13px;}
+.deck-icon{border-radius:8px;background:#e47145;}
+.fl-demo header button{margin-left:auto;border:1px solid #dddee3;padding:7px 18px;border-radius:8px;font-size:13px;}
+.fl-demo header button:hover,.fl-demo footer button:hover{background:#eef1f5;color:#1d47a4;}
+.work-area{flex:1;min-height:0}
+.fl-demo aside{width:15vw;max-width:226px;background:#fafafb;height:100%;border-right:1px solid #e0e1e6;padding:26px 16px;box-sizing:border-box;overflow-y:auto;}
+.fl-demo aside button{display:flex;align-items:start;width:100%;gap:13px;margin-bottom:24px}
+.fl-demo aside small{font-size:11px;color:#797f8c;font-variant-numeric:tabular-nums}
+.fl-demo aside .paper{border-radius:4px}
+.fl-demo aside button[data-current=true] .paper{outline:2px solid #376bfa;outline-offset:3px}
+.fl-demo aside button[data-current=true] small{color:#255dec;}
+.fl-demo section{margin:auto;width:min(75vw, calc((100dvh - 237px) * 16 / 9),1240px)}
+.fl-demo .paper{position:relative;container-type:inline-size;aspect-ratio:16/9;width:100%;overflow:hidden;background:#a7d2d7;box-shadow:0 2px 5px #18203810,0 0 1px #14233742;text-align:left;color:#173f4a;}
+.fl-demo .sea{position:absolute;width:100%;height:100%;top:0;left:0}
+.fl-demo .edition,.fl-demo .headline,.fl-demo .caption{position:absolute;left:8%;white-space:pre;font-weight:600;font-size:1.25cqw;letter-spacing:.18em}
+.fl-demo .edition{top:13%}
+.fl-demo .headline{top:26%;left:7.65%;letter-spacing:.02em;font-family:"Noto Serif SC","Songti SC","SimSun",serif;line-height:1.12;font-weight:bold}
+.fl-demo .caption{top:45%;font-size:1.23cqw;letter-spacing:.36em;}
+.fl-demo .page-info{justify-content:space-between;margin-top:14px;line-height:20px;color:#737985;font-size:12px;letter-spacing:.4px;}
+.fl-demo .page-info i{display:inline-block;width:10px;height:10px;vertical-align:middle;border-radius:3px;}
+.fl-demo footer{justify-content:center;background:white;border-top:1px solid #dddee3;flex:none;min-height:66px;gap:9px;padding:0 12px;flex-wrap:wrap;}
+.fl-demo footer button{padding:8px 13px;justify-content:center;gap:5px;border:1px solid #dedfe5;border-radius:99px;font-size:13px;}
+.fl-demo footer strong{margin-right:12px;font-size:13px;}
+.fl-demo[data-present=true] aside,.fl-demo[data-present=true] .page-info{display:none}
+.fl-demo[data-present=true] section{width:min(98vw,calc((100dvh - 140px) * 16 / 9));}
+@media(max-width:850px){.fl-demo aside,.fl-demo header :is(strong,small,b){display:none}.fl-demo section{width:95vw}.fl-demo footer strong{width:100%;text-align:center}.fl-demo footer{padding:12px}.fl-demo header{padding:0 10px}.fl-demo header button{padding:6px;}.fl-demo footer button{font-size:12px;}}

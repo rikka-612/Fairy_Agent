@@ -335,6 +335,9 @@ impl Lane {
         l.ahead = anticipate::Lane::configured(matches!(l.mode, Mode::Correct | Mode::Supervise));
         l
     }
+    pub(super) fn live_inspection(&mut self, enabled:bool) {
+        self.ledger.live_inspection = enabled;
+    }
     pub(super) fn supervised(&self) -> bool {
         matches!(
             self.mode,

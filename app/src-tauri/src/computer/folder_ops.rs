@@ -10,7 +10,8 @@ use windows::{
     core::HSTRING,
 };
 
-fn active(s: &Scope) -> Res<()> {
+pub(super) fn location(id: i64) -> Res<PathBuf> {
+    let mut matched = None;
     let shell: IShellWindows =
         unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.map_err(err)?;
     for index in 0..unsafe { shell.Count() }.map_err(err)? {
@@ -22,7 +23,7 @@ fn active(s: &Scope) -> Res<()> {
         };
         if unsafe { browser.HWND() }
             .ok()
-            .is_none_or(|h| h.0 as i64 != s.id)
+            .is_none_or(|h| h.0 as i64 != id)
         {
             continue;
         }
@@ -30,11 +31,16 @@ fn active(s: &Scope) -> Res<()> {
         let target = tauri::Url::parse(&url)
             .ok()
             .and_then(|u| u.to_file_path().ok());
-        if target.as_deref().is_some_and(|p| p == s.path) {
-            return Ok(());
+        let target = target.ok_or("无法确认当前文件夹")?;
+        if matched.as_ref().is_some_and(|old| old != &target) {
+            return Err("窗口下存在多个文件夹，无法确认当前标签页".into());
         }
+        matched = Some(target);
     }
-    Err("无法证明 Explorer 正在显示该文件夹，请重新观察".into())
+    matched.ok_or_else(|| "无法证明 Explorer 正在显示该文件夹，请重新观察".to_owned())
+}
+fn active(s: &Scope) -> Res<()> {
+    require(location(s.id)? == s.path, "当前文件夹已经改变，请重新观察")
 }
 fn simple(n: &str) -> bool {
     let stem = n

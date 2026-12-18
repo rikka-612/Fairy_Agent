@@ -1,0 +1,60 @@
+import { after, before, it } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+let server, Bar, sample, sideFor;
+before(async () => {
+  server = await createServer({
+    root: fileURLToPath(new URL("..", import.meta.url)),
+    server: { middlewareMode: true, hmr: false, ws: false },
+    logLevel: "error",
+  });
+  ({default:Bar} = await server.ssrLoadModule("/src/live/Bar.tsx"));
+  ({sample,sideFor} = await server.ssrLoadModule("/src/live/types.ts"));
+});
+after(async () => server?.close());
+
+function render(view = {}) {
+  return renderToStaticMarkup(createElement(Bar, {
+    view: {session:1, activity:"waiting",current:"work-1",tasks:[],question:"",recent:[],
+      board:{version:0,marks:[]},...view},
+    tool:null, send:async()=>{}, side:"center",focus:0,escape:0,
+  }));
+}
+it("Live can wait after an answer and escapes screen text",()=>{
+  const html = render({recent:["Fairy · <b>done</b>"]});
+  assert.match(html,/Fairy Live/);
+  assert.match(html,/&lt;b&gt;done/);
+  assert.doesNotMatch(html,/停止任务|<b>done|麦克风/);
+});
+it("Live leaves a stop control available while routing or executing",()=>{
+  assert.match(render({activity:"working",dispatch_held:true}),/停止任务/);
+  assert.match(render({activity:"working",tasks:[{id:"work-1",phase:"running",objective:"运行中"}]}),/运行中/);
+});
+it("Live suppresses superseded approvals while handling a correction",()=>{
+  const tasks=[{id:"work-1",app:"Writer",objective:"写字",acceptance:["正文"],phase:"approval"}];
+  assert.match(render({tasks}),/允许操作 Writer/);
+  assert.doesNotMatch(render({tasks,dispatch_held:true}),/允许操作 Writer/);
+});
+it("stroke decimation preserves endpoints and positions snap to the three anchors",()=>{
+  const points=Array.from({length:741},(_,i)=>[i,999-i]);
+  const reduced=sample(points);
+  assert.equal(reduced.length,64);
+  assert.deepEqual([reduced[0],reduced.at(-1)],[points[0],points.at(-1)]);
+  assert.deepEqual([0,.5,1].map(sideFor),["left","center","right"]);
+});
+
+it("Live does not listen by default and makes continuous dictation explicit",()=>{
+  const renderSpeech=(voice)=>renderToStaticMarkup(createElement(Bar,{
+    view:{session:1,activity:"waiting",tasks:[],recent:[],question:"",board:{version:0,marks:[]}},
+    tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
+  }));
+  assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后自动发送/);
+  const speaking=renderSpeech({phase:"recording",level:.65,partial:"请调整字号"});
+  assert.match(speaking,/请调整字号/);
+  assert.match(speaking,/关闭麦克风/);
+  assert.doesNotMatch(speaking,/停止任务/);
+});

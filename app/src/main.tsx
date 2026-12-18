@@ -5,6 +5,7 @@ import App from "./App";
 import Dock from "./Dock";
 import Welcome from "./Welcome";
 import CuOverlay from "./CuOverlay";
+import LiveWindow from "./live/Native";
 import CdpBrowser from "./CdpBrowser";
 import "./theme-zzz.css";
 
@@ -20,12 +21,14 @@ document.addEventListener("securitypolicyviolation", (e) =>
 // No frosted glass anywhere: every surface is opaque (theme-zzz.css), so the native
 // blur (NSVisualEffectView, macOS) stays off and the "vibrant" class is never set.
 
-// One frontend, four windows: the panel ("main"), the dock (the eye at the screen
+// One frontend, including the two dedicated Live windows, plus the panel ("main"), the dock (the eye at the screen
 // edge), the first-run window ("welcome", only until an API key is set), and the
 // Computer Use overlay ("cuoverlay", only while a task drives the screen).
 const label = getCurrentWindow().label;
 const root =
-  label === "dock"
+  label === "live-bar" || label === "live-ink"
+    ? <LiveWindow ink={label==="live-ink"} />
+    : label === "dock"
     ? <Dock />
     : label === "welcome"
       ? <Welcome />

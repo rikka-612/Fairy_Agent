@@ -994,7 +994,7 @@ export default function App() {
   const pillSlotRef = useRef<HTMLDivElement>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  // Hold Space to talk (local Whisper, voice.rs). Whether the input holds dictated text
+  // Hold Space to dictate using the configured native speech provider. Whether the input holds dictated text
   // (sent along, so the model allows for transcription errors; cleared with the input).
   const dictatedRef = useRef(false);
   const voice = useVoice(inputRef, setInput, () => (dictatedRef.current = true));
@@ -2309,9 +2309,9 @@ export default function App() {
             value={input}
             placeholder={
               voice.phase === "recording"
-                ? "正在听… 松开空格结束（Esc 取消）"
+                ? voice.partial || (voice.provider === "doubao" ? "豆包转写中… Esc 取消" : "正在听… 松开空格结束（Esc 取消）")
                 : voice.phase === "transcribing"
-                  ? "正在转成文字…"
+                  ? voice.partial || "正在转成文字…"
                   : ghost
                 ? ""
                 : isMain
@@ -2373,6 +2373,12 @@ export default function App() {
         >
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
             <path d="M10.8 4.2 5.9 9.1a1.6 1.6 0 1 0 2.3 2.3l5.1-5.1a3 3 0 1 0-4.2-4.2L3.8 7.4a4.4 4.4 0 1 0 6.2 6.2l4.1-4.1" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <button type="button" className="attach-btn" aria-label="进入 Fairy Live" data-tip="Fairy Live · Alt + Shift + L"
+          onClick={() => void invoke("live_show").catch(e=>setCompactStatus({target:null,text:String(e)}))}>
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden>
+            <path d="M1.5 10c4-8 13-8 17 0-4 8-13 8-17 0Z" /><circle cx="10" cy="10" r="2.5" fill="currentColor"/>
           </svg>
         </button>
         <MicButton v={voice} />

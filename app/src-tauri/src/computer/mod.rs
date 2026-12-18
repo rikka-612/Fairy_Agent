@@ -17,6 +17,16 @@
 #[cfg(any(target_os = "macos", windows))]
 mod actions;
 mod ask;
+mod live_adapter;
+mod live_review;
+pub(crate) mod live_opening;
+#[cfg(any(target_os = "macos", windows))]
+mod live_context;
+#[cfg(any(target_os = "macos", windows))]
+mod live_window;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use live_window::Browsers as LiveBrowsers;
+pub(crate) use live_adapter::{LiveCheckpoint, run_live};
 mod cdp;
 mod anticipate;
 mod observer;
@@ -47,6 +57,8 @@ use macos as platform;
 mod win;
 #[cfg(windows)]
 use win as platform;
+#[cfg(any(windows,target_os="macos"))]
+pub(crate) use platform::{foreground_window as live_front,window_geometry as live_geometry};
 
 use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};
@@ -539,7 +551,7 @@ async fn run_authorized(
 
         // Desktop Computer Use: show surrounding blue glow + "Fairy is using" banner + Esc stop.
         crate::cu_overlay::start(&app, &task_id, &target_app, true);
-        let outcome = execute_loop(&app, &task_id, &target_app, &goal, &stop_flag).await;
+        let outcome = execute_loop(&app, &task_id, &target_app, &goal, &stop_flag, None).await;
         crate::cu_overlay::end(&app);
         #[cfg(windows)]
         let _ = tokio::task::spawn_blocking(platform::release).await;
@@ -1267,22 +1279,48 @@ async fn execute_loop(
     target_app: &str,
     goal: &str,
     stop: &Arc<AtomicBool>,
+    live: Option<&mut LiveCheckpoint>,
 ) -> Result<String, String> {
     let st = app.state::<App>();
+    let is_live = live.is_some();
+    let mut local = LiveCheckpoint::default();
+    let checkpoint = live.unwrap_or(&mut local);
     let desktop = actions::Session::default();
     let mut observer = observer::Lane::configured(goal);
+    if let Some(review) = &checkpoint.review { observer.live_inspection(review.is_read_only()); }
     #[cfg(windows)]
     let mut native = window_ops::Channel::default();
     #[cfg(windows)]
-    if window_ops::enabled() || observer.mode==observer::Mode::Evidence || observer.mode.is_parallel() {
-        if window_ops::enabled() || observer.mode.routes() {
+    let live_browser = is_live && live_window::browser_name(target_app).is_some();
+    #[cfg(windows)]
+    if is_live { native.parallel = live_opening::enabled(); }
+    #[cfg(windows)]
+    {
+        native.inspection = checkpoint.review.as_ref().is_some_and(|r| r.is_read_only());
+        native.published = checkpoint.published.clone();
+    }
+    #[cfg(windows)]
+    let bound_live = is_live && checkpoint.document.is_some();
+    #[cfg(windows)]
+    if live_browser || bound_live || window_ops::enabled() || observer.mode==observer::Mode::Evidence || observer.mode.is_parallel() {
+        if live_browser || bound_live || window_ops::enabled() || observer.mode.routes() {
             native.routed(goal);
-            native.adaptive=window_ops::enabled() || observer.mode.adaptive();
+            native.adaptive=live_browser || bound_live || window_ops::enabled() || observer.mode.adaptive();
         }
         // Only the current user's explicitly named, already open document.
         // Never treat a model argument, Recent Files guess or screen path as authority.
-        let (hwnd,path)={let g=st.inner.lock().unwrap(); (g.prev_focus.0 as i64,g.snapshot.file_path.clone())};
-        if !path.is_empty() && goal.contains(path.as_str()) {
+        let (hwnd,path) = if is_live {
+            let window = checkpoint.window.or_else(|| platform::app_target(target_app).ok());
+            (window.map(|t| t.id).unwrap_or(0), String::new())
+        } else {
+            let g=st.inner.lock().unwrap();
+            (g.prev_focus.0 as i64, g.snapshot.file_path.clone())
+        };
+        if let Some(p) = checkpoint.document.as_ref().filter(|_|bound_live)
+            && let Some(t) = checkpoint.window {
+            native.allow(t.pid,t.id,p.clone());
+            observer.bind_document(t.pid,t.id,p.clone());
+        } else if !path.is_empty() && goal.contains(path.as_str()) {
             if window_ops::enabled() || observer.mode.uses_channel() {native.allow(0,hwnd,path.clone().into());}
             observer.bind_document(0,hwnd,path.into());
         } else {
@@ -1297,7 +1335,11 @@ async fn execute_loop(
          优先后台操作，后台明确不支持时才单步借用前台。坐标始终是全窗口归一化 0..1000。控件树缺少信息时用 OCR 或截图补充。动作效果不明时先读取状态，不要盲目重试。\n{}",
         progress::GUIDE
     );
-    let direct_read=cfg!(windows) && observer.mode==observer::Mode::Lean
+    let system=if is_live {
+        system.replace("优先后台操作，后台明确不支持时才单步借用前台。",
+            "实时协作只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。") + live_review::GUIDE
+    } else {system};
+    let direct_read=!is_live && cfg!(windows) && observer.mode==observer::Mode::Lean
         && std::env::var("FAIRY_COMPUTER_FANOUT").as_deref()==Ok("1");
     #[cfg(windows)]
     let host_pin=if direct_read && std::env::var("FAIRY_COMPUTER_PINNED_READ").as_deref()==Ok("1") {
@@ -1308,62 +1350,95 @@ async fn execute_loop(
     let system=if direct_read {
         format!("{system}\n同页独立操作可合批，跨页面或依赖回执时先读取。保留用户指定的数值、单位和精度。区间请核对两端点是否包含，勿擅自加减或取整。核验回执只证明对应动作，还需逐项对照用户要求。")
     } else {system};
-    let mut msgs = vec![
+    let initial = vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": format!("目标应用：{target_app}\n任务目标：{goal}\n请先确认目标状态，完成后调用 finish。")}),
     ];
+    if is_live { checkpoint.prepare(initial); } else { checkpoint.messages = initial; }
+    let mut refresh = if is_live { Some(checkpoint.observe(target_app)) } else { None };
+    let mut msgs = &mut checkpoint.messages;
     let mut last_obs: Option<Observation> = None;
-    let mut snapshot_id = 0u64;
-    let mut scope = Scope { target: target_app.to_string(), pid: None };
+    let mut snapshot_id = checkpoint.generation * 1_000_000;
+    let mut scope = Scope { target: target_app.to_string(), pid: checkpoint.pid };
     let mut guard = StallGuard::new();
-    let mut tools = computer_tools();
-    if let Some(list) = tools.as_array_mut() {
-        list.extend(extra::desktop_tools());
-        list.extend(crate::kit::shared_tools(app));
-    }
+    let tools = if is_live {
+        live_context::desktop_catalog()
+    } else {
+        let mut tools = computer_tools();
+        if let Some(list) = tools.as_array_mut() {
+            list.extend(extra::desktop_tools());
+            list.extend(crate::kit::shared_tools(app));
+        }
+        tools
+    };
     let mut progress = progress::Progress::default();
     let mut paused = std::time::Duration::ZERO;
     let sink = Channel::new(|_| Ok(()));
     let mut round: usize = 0;
     let mut failures: u32 = 0;
-    let mut steps: usize = 0;
+    let mut steps = checkpoint.steps;
     let started_at = std::time::Instant::now();
 
     loop {
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
-        if started_at.elapsed().saturating_sub(paused) >= MAX_RUNTIME {
+        if (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused) >= MAX_RUNTIME {
             return Err(format!("已运行超过 {} 分钟仍未完成，已自动停止", MAX_RUNTIME.as_secs() / 60));
         }
         let mut round_tools = tools.clone();
         progress.prepare_round(&mut round_tools)?;
         #[cfg(windows)]
         native.expose(&mut round_tools);
+        if is_live && let Some(list)=round_tools.as_array_mut() {
+            list.push(crate::live::ink::tool());
+        }
+        if let Some(review) = &checkpoint.review { review.restrict(&mut round_tools); }
+        #[cfg(windows)]
+        if is_live && round==1 {
+            live_context::opening_tools(&mut round_tools, |name| native.direct(name));
+        }
         compact_history(&mut msgs);
 
         let stream = async {
+            if let Some(read) = refresh.take() { return Ok(read); }
             #[cfg(windows)]
             if direct_read && round==0 && msgs.len()==2
                 && let Some(read)=observer::initial_read(target_app,&round_tools) {
                 return Ok(read);
             }
-            observer::step(&mut observer, &st, msgs.clone(), round_tools.clone(), &sink).await
+            #[cfg(windows)]
+            if is_live && round==1 && let Some(opening)=checkpoint.opening.take() {
+                let outcome=opening.consume(native.source.as_ref(),&round_tools);
+                crate::log!("live: parallel proposal accepted={}",outcome.is_some());
+                if let Some(action)=outcome {return observer.unguided(action);}
+            }
+            let input = if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            observer::step(&mut observer, &st, input, round_tools.clone(), &sink).await
         };
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((result, _)) => result,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),
         };
+        if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
         let outcome = match result {
             Ok(o) => o,
             Err(mut hint) => {
                 if observer.halted() { return Err(hint); }
                 if let Some(control) = observer.undo() {
+                    if is_live {
+                        crate::live::invalidate_view(app,task_id);
+                        if let Err(e) = live_window::before_tool(app, task_id, checkpoint.window, last_obs.as_ref().map(|o|o.target), stop).await {
+                            checkpoint.blocked = Some(e.clone());
+                            return Err(e);
+                        }
+                    }
                     if stop.load(Ordering::SeqCst) { return Err("已停止".into()); }
-                    if steps >= MAX_STEPS || started_at.elapsed().saturating_sub(paused) >= MAX_RUNTIME {
+                    if steps >= MAX_STEPS || (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused) >= MAX_RUNTIME {
                         return Err("已到执行上限，未撤销。".into());
                     }
                     steps += 1;
+                    checkpoint.steps = steps;
                     let id = format!("cu-{round}-recovery");
                     push_step(app, task_id, &id, "核对并撤销最近一次本地编辑");
                     let t = std::time::Instant::now();
@@ -1379,6 +1454,12 @@ async fn execute_loop(
             }
         };
 
+        if let Some(review) = &mut checkpoint.review
+            && let Some(hint) = review.review(&outcome)? {
+            msgs.push(json!({"role":"user","content":hint}));
+            round += 1;
+            continue;
+        }
         match outcome {
             Outcome::Answer(a) => {
                 let answer = a.trim();
@@ -1409,6 +1490,8 @@ async fn execute_loop(
                 let mut images = Vec::new();
                 let mut interrupted = false;
                 for (idx, c) in calls.iter().enumerate() {
+                    if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
+                    if is_live { crate::live::wait_dispatch(app,task_id).await?; }
                     if observer.hold(&c.name,idx) {
                         interrupted = true;
                         observer.ahead.discard("checkpoint");
@@ -1419,6 +1502,7 @@ async fn execute_loop(
                         return Err("已停止".into());
                     }
                     steps += 1;
+                    checkpoint.steps = steps;
                     if steps > MAX_STEPS {
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
                     }
@@ -1438,13 +1522,26 @@ async fn execute_loop(
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"未执行。该工具当前不可用或前一步需要核对，请按当前工具列表和实际状态继续。"}));
                         continue;
                     }
+                    let prior_snapshot = snapshot_id;
+                    if is_live && !matches!(c.name.as_str(), "ask_user" | "note" | "wait" | "finish" | "report_missing_tool")
+                        && let Err(e) = live_window::before_tool(app, task_id, checkpoint.window, last_obs.as_ref().map(|o|o.target), stop).await {
+                        end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
+                        checkpoint.blocked = Some(e.clone());
+                        return Err(e);
+                    }
+                    if is_live && (!progress::read_only(&c.name) || matches!(c.name.as_str(), "browser_open_url"|"observe"|"read_text")) {
+                        crate::live::invalidate_view(app, task_id);
+                    }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
                     let (ok, mut tool_out) = match c.name.as_str() {
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             let verdict = progress.review(summary);
                             end_step(app, task_id, &step_id, matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
-                            let Some(hint) = verdict? else { return Ok(summary.to_string()) };
+                            let Some(hint) = verdict? else {
+                                if is_live { msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"本轮已结束。"})); }
+                                return Ok(summary.to_string());
+                            };
                             msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":hint}));
                             interrupted = true;
                             continue;
@@ -1480,15 +1577,17 @@ async fn execute_loop(
                         "observe" => {
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
-                            let res = if is_desktop_name(&name) {
+                            let res = if is_live && is_desktop_name(&name) {
+                                Err("实时协作只能观察已绑定的目标窗口。".into())
+                            } else if is_desktop_name(&name) {
                                 desktop.observe(name, query, stop).await
                             } else {
-                                match check_scope(&scope, &name).await {
+                                match if is_live && name == target_app { Ok(()) } else { check_scope(&scope, &name).await } {
                                     Err(e) => Err(e),
                                     Ok(()) => {
                                         let result = {
                                             #[cfg(windows)]
-                                            native.start(&name,None,stop);
+                                            native.start(&name,if is_live { checkpoint.pid } else { None },stop);
                                             let since = args["since"].as_str().map(String::from);
                                             let include_screenshot = args["include_screenshot"].as_bool().unwrap_or(true);
                                             #[cfg(windows)]
@@ -1496,6 +1595,7 @@ async fn execute_loop(
                                                 name==target_app && args["title"].is_null() && platform::checked_pin(t.pid,t.id)==Some(*t));
                                             #[cfg(not(windows))]
                                             let pinned: Option<WindowTarget>=None;
+                                            let pinned = if is_live { checkpoint.window } else { pinned };
                                             if let Some(t)=pinned {
                                                 let read=desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await;
                                                 #[cfg(windows)]
@@ -1519,7 +1619,7 @@ async fn execute_loop(
                                     obs.snapshot_id = snapshot_id;
                                     let text = format_observation(&obs);
                                     #[cfg(windows)]
-                                    let text = native.describe(&obs,stop,text);
+                                    let text = native.describe(&obs, stop, text, checkpoint.review.as_mut(), is_live && round==0);
                                     observer.window(&obs);
                                     obs_hash = Some(ui_fingerprint(&obs));
                                     next_image = obs.image_data_url.take();
@@ -1536,7 +1636,7 @@ async fn execute_loop(
                         "form_fill" if native.adaptive => {
                             progress_recorded=true;
                             undo.clear();
-                            native.execute_form(last_obs.take(),&args,stop,&mut progress)
+                            native.execute_form(last_obs.take(),&args,stop,&mut progress,is_live)
                         }
                         #[cfg(windows)]
                         "editor_update" | "editor_patch" if native.adaptive => {
@@ -1545,7 +1645,7 @@ async fn execute_loop(
                             native.execute_editor(&desktop,last_obs.take(),&args,c.name=="editor_patch",Some(app),stop,&mut observer,&mut progress).await
                         }
                         #[cfg(windows)]
-                        n if (observer.mode.uses_channel() || window_ops::enabled()) && (native.direct(n) || (n=="run_steps" && window_ops::Channel::intended(&args))) => {
+                        n if (bound_live || observer.mode.uses_channel() || window_ops::enabled()) && (native.direct(n) || (n=="run_steps" && window_ops::Channel::intended(&args))) => {
                             progress_recorded=true;
                             undo.clear();
                             let batch=native.batch(n,&args);
@@ -1737,6 +1837,20 @@ async fn execute_loop(
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
                             if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
+                        "live_draw" if is_live => match last_obs.as_ref() {
+                            Some(obs) if Some(obs.target)==checkpoint.window => crate::live::draw(app,task_id,obs.target,&args),
+                            _ => (false,"请先观察已授权窗口，再用相对该窗口的坐标标注。".into()),
+                        },
+                        "ask_user" if is_live => {
+                            let question = args["question"].as_str().unwrap_or("").trim();
+                            if !question.is_empty() {
+                                checkpoint.question = Some(question.to_owned());
+                                msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"等待用户回答，后面的操作尚未执行。"}));
+                                end_step(app, task_id, &step_id, true, 0);
+                                return Err("等待用户回答".into());
+                            }
+                            (false, "请明确需要用户回答的问题。".into())
+                        }
                         n if extra::is_extra(n) => {
                             let ctx = extra::Ctx { desktop: &desktop, app, task_id, stop, target_app, scope: &scope, last_obs: &mut last_obs, paused: &mut paused };
                             match extra::run_desktop(ctx, n, &args).await {
@@ -1772,12 +1886,30 @@ async fn execute_loop(
                         other => (false, format!("未知工具 {other}")),
                     };
 
+                    if is_live && ok && c.name=="scroll" && let Some(w)=checkpoint.window {crate::live::scrolled(app,task_id,w);}
+                    checkpoint.pid = scope.pid;
+                    if is_live && last_obs.as_ref().is_some_and(|o|Some(o.target) != checkpoint.window) {
+                        let reason = "目标窗口发生变化，已暂停，请切回原窗口后继续。".to_owned();
+                        checkpoint.blocked = Some(reason.clone());
+                        return Err(reason);
+                    }
                     if observer.supervised() && !ok { undo.clear(); }
-                    let readback = if observer.needs_readback(&calls, idx, ok) {
+                    let readback = if (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
+                    if is_live && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
+                        && scope.pid == Some(obs.target.pid) && !obs.target.is_desktop() {
+                        let image = if readback.is_empty() { next_image.as_deref() } else { None };
+                        crate::live::observed(app, task_id, obs, image);
+                    }
                     #[cfg(windows)]
                     native.after(&c.name,ok);
+                    #[cfg(windows)]
+                    if is_live {checkpoint.source=native.source.clone();}
+                    let citations = if let Some(review) = &mut checkpoint.review {
+                        if ok && review.is_read_only() && c.name=="observe" {tool_out.push_str("\n只读权限，未开放写入工具");}
+                        review.record(&c.name, ok, &tool_out, &readback, next_image.is_some())
+                    } else { String::new() };
                     observer.record(&c.name, ok, &tool_out, &args);
                     #[cfg(windows)]
                     if ok && !stop.load(Ordering::SeqCst) && c.name=="ax_set_value"
@@ -1796,6 +1928,7 @@ async fn execute_loop(
                     end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
                     observer.annotate(&c.name, &mut tool_out);
+                    tool_out.push_str(&citations);
                     msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": tool_out}));
                     if let Some(url) = next_image {
                         images.push(json!({
@@ -2943,6 +3076,11 @@ pub fn cdp_browser_resume(app: AppHandle) {
 
 #[cfg(any(target_os = "macos", windows))]
 fn format_observation(obs: &Observation) -> String {
+    format_controls(obs, false)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn format_controls(obs: &Observation, concise: bool) -> String {
     if let Some(diff) = obs.diff_text.as_deref() {
         let mut s = format!("snapshot_id: {}\n", obs.snapshot_id);
         if let Some(driver_id) = obs.driver_snapshot_id.as_deref() {
@@ -2977,10 +3115,10 @@ fn format_observation(obs: &Observation) -> String {
         if !e.value.is_empty() {
             line += &format!(" val=\"{}\"", e.value);
         }
-        if let Some((x, y, w, h)) = e.frame {
+        if !concise && let Some((x, y, w, h)) = e.frame {
             line += &format!(" @({x},{y},{w}x{h})");
         }
-        if !e.actions.is_empty() {
+        if !concise && !e.actions.is_empty() {
             line += &format!(" actions=[{}]", e.actions.join(","));
         }
         s += &line;
@@ -3054,6 +3192,7 @@ const TRIMMED: &str = "（较早的页面内容已省略，需要时重新读取
 
 #[cfg(any(target_os = "macos", windows))]
 fn push_step(app: &AppHandle, task_id: &str, step_id: &str, text: &str) {
+    if task_id.starts_with("live:") { return crate::live::step(app, task_id, text, None); }
     let st = app.state::<App>();
     if let Some(t) = st.tasks.update(task_id, |t| {
         t.steps.push(Step {
@@ -3073,6 +3212,7 @@ fn push_step(app: &AppHandle, task_id: &str, step_id: &str, text: &str) {
 
 #[cfg(any(target_os = "macos", windows))]
 fn end_step(app: &AppHandle, task_id: &str, step_id: &str, ok: bool, dur_ms: u64) {
+    if task_id.starts_with("live:") { return crate::live::step(app, task_id, "", Some(ok)); }
     let st = app.state::<App>();
     if let Some(t) = st.tasks.update(task_id, |t| {
         if let Some(s) = t.steps.iter_mut().find(|s| s.id == step_id) {

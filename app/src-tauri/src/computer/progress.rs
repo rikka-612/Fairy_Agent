@@ -25,7 +25,7 @@ pub(super) struct Progress {
     reads: usize,
 }
 
-fn read_only(name: &str) -> bool {
+pub(super) fn read_only(name: &str) -> bool {
     matches!(
         name,
         "observe"
@@ -37,6 +37,7 @@ fn read_only(name: &str) -> bool {
             | "wait"
             | "wait_for"
             | "note"
+            | "live_draw"
             | "finish"
             | "clipboard_read"
             | "app_dictionary"
