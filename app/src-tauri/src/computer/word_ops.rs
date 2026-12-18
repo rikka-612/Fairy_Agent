@@ -21,7 +21,7 @@ fn open(s: &Scope) -> Res<Dispatch> {
     })?;
     bound(&d, s)?;
     require(
-        d.flag("Saved")? && !d.flag("ReadOnly")? && d.int("ProtectionType")? == -1,
+        (s.memory || d.flag("Saved")?) && !d.flag("ReadOnly")? && d.int("ProtectionType")? == -1,
         "Word 需要已保存、可编辑且未受保护的文档",
     )?;
     Ok(d)
@@ -302,7 +302,7 @@ fn fields(plan: &Value, key: &str, available: &Fields) -> Res<Fields> {
 }
 pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
     require(
-        plan["save"] == true
+        s.accepts_save(plan)
             && plan.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -321,7 +321,7 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
                 })
             })
             && plan.get("track_changes").is_none_or(|x| x == true),
-        "请用 save=true，需要记录修订时同批传 track_changes=true。仅支持 inline_math、footnotes、format、paragraphs、cells、equations、styles、comments、track_changes、save",
+        "参数或保存方式不匹配。需要记录修订时同批传 track_changes=true。仅支持 inline_math、footnotes、format、paragraphs、cells、equations、styles、comments、track_changes、save",
     )?;
     let d = open(s)?;
     let mut expected = Body::read(&d)?;
@@ -562,7 +562,7 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         "段落、表格、样式或批注核验未通过，未保存",
     )?;
     check()?;
-    d.call("Save", vec![])?;
+    if !s.memory { d.call("Save", vec![])?; }
     let opened = open(s)?;
     let saved = Body::read(&opened)?;
     for (k, style) in &formats {
@@ -590,9 +590,10 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
             require(expected.parts.get(k) == Some(&seen), "正文逐字验证不完整")?;
         }
     }
-    require(saved.stamp() == expected.stamp(), "Word 保存后核对失败")?;
+    require(saved.stamp() == expected.stamp(), "Word 修改后核对失败")?;
     Ok(format!(
-        "Word 已保存并复读核对 {count} 项。段落、表格及样式符合预期。修改前格式 {previous}，核对后格式 {}。{}",
+        "Word {}并复读核对 {count} 项。段落、表格及样式符合预期。修改前格式 {previous}，核对后格式 {}。{}",
+        if s.memory { "已原位编辑，未保存" } else { "已保存" },
         plan["format"],
         saved.show()
     ))

@@ -80,6 +80,7 @@ impl Dispatch {
         Self::from(v).map(Some)
     }
     pub(super) fn registered(s: &Scope) -> Res<Self> {
+        require(!s.memory, "仅通过窗口绑定活动文档")?;
         let path = HSTRING::from(s.path.to_str().ok_or("无法确认文档路径")?);
         let obj = unsafe {
             let table = GetRunningObjectTable(0).map_err(err)?;
@@ -277,6 +278,7 @@ impl Dispatch {
     }
     pub(super) fn bound(&self, s: &Scope) -> Res<()> {
         let path = PathBuf::from(self.text("FullName")?);
+        if s.memory { return require(!path.as_os_str().is_empty() && path == s.path, "前台文档已切换"); }
         require(
             local(&path, false)
                 && path

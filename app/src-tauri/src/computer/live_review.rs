@@ -47,6 +47,15 @@ impl Review {
         }
     }
 
+    pub(super) fn window_changed(&mut self) {
+        self.observation = None;
+        self.image = false;
+        self.evidence.clear();
+        self.checked = false;
+        // Preserve the fact of a completed action but require fresh evidence
+        // on the new window before the task can finish.
+    }
+
     pub(super) fn is_read_only(&self) -> bool {
         self.read_only
     }

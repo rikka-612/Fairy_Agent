@@ -228,6 +228,12 @@ pub(super) fn launch(
     ))
 }
 
+/// Keep the document pinned in the checkpoint. Only the current UI target
+/// follows an owned dialog. Recompute from the root for nested dialogs, too.
+pub(super) fn active(root: WindowTarget) -> WindowTarget {
+    platform::live_dialog(root).unwrap_or(root)
+}
+
 pub(super) fn visible(w: WindowTarget) -> bool {
     !w.is_desktop() && platform::is_foreground(w) && platform::live_on_screen(w)
 }
@@ -286,6 +292,25 @@ pub(super) async fn before_tool(
     Ok(())
 }
 
+// Window-scoped UI actions are still available in dialogs. Avoid tools that
+// resolve another window by app name, or act on the underlying document.
+pub(super) fn dialog_tools(tools: &mut Value) {
+    if let Some(list) = tools.as_array_mut() {
+        list.retain(|v| {
+            !matches!(
+                v["function"]["name"].as_str(),
+                Some(
+                    "menu_select"
+                        | "browser_tab"
+                        | "browser_open_url"
+                        | "app_dictionary"
+                        | "file_dialog"
+                )
+            )
+        });
+    }
+}
+
 // Live does not hand a URL to the OS default handler or open an isolated
 // browser. Use the address bar of the bound window. Remove cross-window
 // launchers, scripts and implicit re-resolution by name for the same reason.
@@ -297,6 +322,7 @@ pub(super) fn tools(list: &mut Vec<Value>) {
             "open_app"
                 | "open_url"
                 | "open_file"
+                | "file_dialog"
                 | "run_command"
                 | "run_script"
                 | "focus_window"
@@ -312,6 +338,30 @@ pub(super) fn tools(list: &mut Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_only_offers_pinned_actions() {
+        let mut t = serde_json::json!([
+            "observe",
+            "menu_select",
+            "file_dialog",
+            "send_hotkey",
+            "click",
+            "browser_open_url"
+        ]);
+        for v in t.as_array_mut().unwrap() {
+            *v = serde_json::json!({"function":{"name":v.clone()}});
+        }
+        dialog_tools(&mut t);
+        assert_eq!(
+            t.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["observe", "send_hotkey", "click"]
+        );
+    }
 
     #[test]
     fn current_window_wins_but_another_profile_is_never_guessed() {
@@ -339,6 +389,36 @@ mod tests {
             browsers.restore_hint(4, "chrome.exe");
             assert_eq!(browsers.select("Chrome").unwrap(), a);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "observes only a designated test window and its foreground owned dialog"]
+    fn windows_owned_dialog() {
+        let get = |key| std::env::var(key).unwrap().parse::<i64>().unwrap();
+        let root = WindowTarget {
+            pid: get("FAIRY_TEST_PID"),
+            id: get("FAIRY_TEST_ROOT"),
+        };
+        let front = active(root);
+        assert_ne!(front, root);
+        assert_eq!(front, platform::foreground_window().unwrap());
+        assert_eq!(front.pid, root.pid);
+        let stop = AtomicBool::new(false);
+        ensure(front, &stop).unwrap();
+        let session = actions::Session::default();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let obs = rt
+            .block_on(session.observe_target(front, None, None, true, None, &stop))
+            .unwrap();
+        assert_eq!(obs.target, front);
+        println!(
+            "owned dialog root_disabled={} screenshot={} controls={}",
+            platform::live_blocked(root),
+            obs.image_data_url.is_some(),
+            obs.elements.len()
+        );
+        assert!(obs.image_data_url.is_some() || !obs.elements.is_empty());
     }
 
     #[test]

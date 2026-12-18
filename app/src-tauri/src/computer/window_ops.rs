@@ -26,6 +26,9 @@ mod folder;
 mod form;
 #[path = "office.rs"]
 mod office;
+#[path = "live_document.rs"]
+mod live_document;
+pub(super) use live_document::LiveDoc;
 #[path = "pdf_ops.rs"]
 mod pdf;
 #[path = "app_registry.rs"]
@@ -138,6 +141,9 @@ pub(super) fn live_object(w: super::WindowTarget, expected_app: &str) -> Option<
 
 #[derive(Clone)]
 struct Scope {
+    // Only a foreground Office document can mint an in-memory scope. Its
+    // FullName is an identity token, never a file to open or write.
+    memory: bool,
     pid: i64,
     id: i64,
     path: PathBuf,
@@ -149,6 +155,35 @@ struct Scope {
     published: Published,
 }
 impl Scope {
+    fn accepts_save(&self, plan: &Value) -> bool {
+        if self.memory {
+            plan.get("save").is_none() && plan.get("export_pdf").is_none()
+        } else {
+            plan["save"] == true
+        }
+    }
+    fn params(&self) -> Value {
+        let mut schema = self.kind.params();
+        if self.memory {
+            if let Some(p) = schema["properties"].as_object_mut() {
+                p.remove("save");
+                p.remove("export_pdf");
+            }
+            if let Some(r) = schema["required"].as_array_mut() {
+                r.retain(|k| k != "save" && k != "export_pdf");
+            }
+        }
+        schema
+    }
+    fn help(&self) -> &'static str {
+        if !self.memory { return self.kind.adapter().help; }
+        match self.kind {
+            Kind::Word => "编辑前台 Word，不保存。paragraphs 按段号替换正文，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。纯排版优先 word_format，禁止把样式值写入正文。",
+            Kind::Sheet => "编辑前台 Excel，不保存。只写空白单元格，A1:Z128 内用 values 和 formulas，区间公式只填首行，支持同批设置格式和图表。",
+            Kind::Deck => "编辑前台 PowerPoint，不保存。replace 按页号.图形号替换指定文本框，append 追加含 title 和 body 的页面，format 设置文字属性。",
+            _ => unreachable!("in-memory scopes are only issued for Office"),
+        }
+    }
     // Only in-place, versioned document readers can publish a preview.
     // No extra access to script engines, file listings or export-only views.
     fn previewable(&self) -> bool {
@@ -179,7 +214,7 @@ impl Scope {
             window: self.id,
             digest: format!("{:x}", sha.finalize()),
             name: k.tool().to_string(),
-            declaration: json!({"parameters":k.params(),"help":k.adapter().help}),
+            declaration: json!({"parameters":self.params(),"help":self.help()}),
             facts: facts.to_string(),
             at: std::time::Instant::now(),
         })
@@ -201,13 +236,18 @@ impl Scope {
                 && self.kind.adapter().window(&name)
         };
         require(
-            ok && local(&self.path, self.kind == Kind::Folder),
+            ok && if self.memory {
+                let w = super::WindowTarget { pid: self.pid, id: self.id };
+                matches!(self.kind, Kind::Word | Kind::Sheet | Kind::Deck)
+                    && super::live_window::visible(w) && super::live_window::active(w) == w
+            } else { local(&self.path, self.kind == Kind::Folder) },
             "窗口或对象已改变，请重新观察",
         )
     }
 }
 #[derive(Default)]
 pub(super) struct Channel {
+    pub(super) live: bool,
     pub(super) parallel: bool,
     pub(super) source: Option<super::live_opening::Source>,
     pub(super) published: Published,
@@ -228,6 +268,9 @@ pub(super) struct Channel {
     goal: String,
 }
 impl Channel {
+    fn use_foreground(&self, kind: Kind) -> bool {
+        self.live && !self.inspection && matches!(kind, Kind::Illustrator | Kind::Photoshop | Kind::Word | Kind::Sheet | Kind::Deck)
+    }
     pub(super) fn routed(&mut self, goal: &str) {
         self.routing = true;
         self.goal = goal.to_owned();
@@ -266,8 +309,8 @@ impl Channel {
             return;
         }
         list.push(json!({"type":"function","function":{"name":kind.tool(),
-            "description":format!("{} 仅按用户授权在最近观察窗口执行。示例参数 {}",kind.adapter().help,kind.example()),
-            "parameters":kind.params()}}));
+            "description":if v.memory { v.help().to_owned() } else { format!("{} 仅按用户授权在最近观察窗口执行。示例参数 {}", v.help(),kind.example()) },
+            "parameters":v.params()}}));
     }
     pub(super) fn direct(&self, name: &str) -> bool {
         self.routing
@@ -345,6 +388,7 @@ impl Channel {
         let Some(kind) = registry::find(name, path, pid.is_some()) else {
             return;
         };
+        if self.use_foreground(kind) { return; }
         let mut proc = *p;
         if proc == 0 {
             let mut live = 0;
@@ -357,6 +401,7 @@ impl Channel {
             return;
         }
         let s = Scope {
+            memory: false,
             pid: proc,
             id: *id,
             path: path.clone(),
@@ -636,6 +681,11 @@ impl Channel {
             self.bound.push((pid, id, path));
         }
     }
+    pub(super) fn window_changed(&mut self) {
+        self.clear();
+        self.probe = None;
+        self.source = None;
+    }
     pub(super) fn clear(&mut self) {
         self.view = None;
         self.read_evidence.clear();
@@ -665,10 +715,12 @@ impl Channel {
             return None;
         }
         let kind = registry::find(&obs.app_name, &path, false)?;
+        if self.use_foreground(kind) { return None; }
         if !self.routing && !matches!(kind, Kind::Document | Kind::Sheet | Kind::Folder) {
             return None;
         }
         Some(Scope {
+            memory: false,
             pid: t.pid,
             id: t.id,
             pdf: self.pdf_allowed(&path),
@@ -792,6 +844,7 @@ mod tests {
         let mut c = Channel::default();
         c.routed("");
         c.view = Some(Scope {
+            memory: false,
             pid: 1,
             id: 2,
             path: PathBuf::from("work.txt"),

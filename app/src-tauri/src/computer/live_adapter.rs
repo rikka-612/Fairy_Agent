@@ -22,6 +22,7 @@ pub(crate) struct LiveCheckpoint {
     #[cfg(windows)]
     pub(super) published: window_ops::Published,
     pub handoff: String,
+    pub(crate) file_requested: bool,
 }
 
 impl LiveCheckpoint {
@@ -108,10 +109,10 @@ impl LiveCheckpoint {
         }
     }
 
-    pub(super) fn observe(&self, target: &str) -> Outcome {
+    pub(super) fn observe(generation: u64, target: &str) -> Outcome {
         Outcome::Tools {
             calls: vec![llm::ToolCall {
-                id: format!("call_live_observe_{}", self.generation),
+                id: format!("call_live_observe_{generation}"),
                 name: "observe".into(),
                 args: json!({"app_name":target,"include_screenshot":true}).to_string(),
                 ..Default::default()
@@ -184,12 +185,13 @@ pub(crate) async fn run_live(
     run.checkpoint.pid = Some(window.pid);
     run.checkpoint.window = Some(window);
     crate::live::wait_dispatch(app, &run.key).await?;
-    if let Err(reason) = live_window::guard(Some(window), None, &run.stop).await {
+    let active = live_window::active(window);
+    if let Err(reason) = live_window::guard(Some(active), None, &run.stop).await {
         run.checkpoint.blocked = Some(reason.clone());
         return Err(reason);
     }
     #[cfg(windows)]
-    if live_window::browser_name(&run.app).is_none() {
+    if active == window && live_window::browser_name(&run.app).is_none() {
         // Resolve the document after the bound window is brought forward.
         // COM has no general cancellation support. The worker only reads identity.
         let expected_app = run.app.clone();
@@ -268,7 +270,7 @@ mod tests {
                 .unwrap()
                 .contains("已挪动标题")
         );
-        let Outcome::Tools { calls, .. } = cp.observe("Editor") else {
+        let Outcome::Tools { calls, .. } = LiveCheckpoint::observe(cp.generation, "Editor") else {
             panic!()
         };
         assert_eq!(calls.len(), 1);

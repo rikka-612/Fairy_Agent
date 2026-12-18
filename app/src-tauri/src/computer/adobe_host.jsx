@@ -1,5 +1,5 @@
 // ES3, fixed source only. Neither scripts nor method names come from the task.
-// The only writable document is the private working copy prepared by the host.
+// Batch jobs use a private copy. Live edits the active canvas without saving.
 function (p, adapter) {
     var copy=null, original, oldLevel, changedLevel=false, index=0, appAI=p.ai;
     var start=new Date().getTime();
@@ -55,7 +55,51 @@ function (p, adapter) {
         check(app.activeDocument,p.work);
         return adapter(copy,helpers);
     }
+    // Live uses the foreground document in place. A logical
+    // fingerprint is round-tripped by the host, never by the planner.
+    function canvas(){
+        var i,doc,a,key,view,empty=!app.documents.length,names=[];
+        if(empty){
+            if(!p.steps)return pack({v:String(app.version),key:"empty",view:{empty:true}});
+            need(p.key==="empty"&&p.create,"no active document");
+            var size=p.create;
+            doc=appAI?app.documents.add(DocumentColorSpace.RGB,size.w,size.h):
+                app.documents.add(UnitValue(size.w,"px"),UnitValue(size.h,"px"),72);
+        }else{
+            need(!p.create,"document already open");
+            doc=app.activeDocument;
+        }
+        function checkCanvas(){
+            need(app.activeDocument===doc,"active document changed");
+            for(var j=0;j<app.documents.length;j++)
+                need(app.documents[j]===doc||app.documents[j].name!==doc.name,"ambiguous document name");
+        }
+        checkCanvas();
+        a=adapter(doc,helpers);a.limit();view=a.snapshot();
+        key=pack([doc.name,attempt(function(){return doc.fullName.fsName;},""),attempt(function(){return doc.id;},null),app.documents.length,view,a.verify()]);
+        if(!p.steps)return pack({v:String(app.version),key:key,view:view,caps:a.caps});
+        need(empty||p.key===key,"document changed, observe again");
+        if(appAI){
+            oldLevel=app.userInteractionLevel;
+            app.userInteractionLevel=UserInteractionLevel.DONTDISPLAYALERTS;
+        }else{
+            oldLevel=app.displayDialogs;
+            app.displayDialogs=DialogModes.NO;
+        }
+        changedLevel=true;
+        for(i=0;i<p.steps.length;i++){
+            budget();index=i+1;checkCanvas();
+            a.apply(p.steps[i]);
+            names.push(p.steps[i].op);
+        }
+        checkCanvas();a.limit();
+        if(appAI&&method(app,"redraw"))app.redraw();
+        else if(!appAI&&method(app,"refresh"))app.refresh();
+        checkCanvas();
+        return pack({v:String(app.version),steps:names,view:a.snapshot()});
+    }
     try {
+        if(p.live)return canvas();
         need(app.documents.length>0,"no active document");
         original=app.activeDocument;
         check(original,p.source);

@@ -355,6 +355,54 @@ pub(super) fn live_selection(target: WindowTarget) -> Option<String> {
     }
 }
 
+// Follow an owner chain, never just a matching PID. Multiple documents and
+// browser profiles routinely share a process. A disabled root can have several
+// levels of modal children, including one temporarily behind the Live bar.
+pub(super) fn live_dialog(root: WindowTarget) -> Option<WindowTarget> {
+    use windows::Win32::UI::WindowsAndMessaging::GetLastActivePopup;
+    let parent = HWND(root.id as *mut _);
+    let front = unsafe { GetForegroundWindow() };
+    if front == parent && !live_blocked(root) {
+        return None;
+    }
+    if window_pid(parent) as i64 != root.pid {
+        return None;
+    }
+    let owned = |h: HWND| -> Option<WindowTarget> {
+        if h == parent || h.0.is_null() || window_pid(h) as i64 != root.pid {
+            return None;
+        }
+        let mut current = h;
+        for _ in 0..16 {
+            current = unsafe { GetWindow(current, GW_OWNER) }.ok()?;
+            if current == parent {
+                let t = checked_pin(root.pid, h.0 as i64)?;
+                return live_on_screen(t).then_some(t);
+            }
+            if window_pid(current) as i64 != root.pid {
+                return None;
+            }
+        }
+        None
+    };
+    if let Some(t) = owned(front) {
+        return Some(t);
+    }
+    if live_blocked(root) {
+        let mut h = parent;
+        for _ in 0..16 {
+            let next = unsafe { GetLastActivePopup(h) };
+            if next == h || next.0.is_null() { break; }
+            if let Some(t) = owned(next) { return Some(t); }
+            h = next;
+        }
+        // Some frameworks report the disabled owner as its own last popup.
+        return enum_visible_windows().into_iter().filter(|w| w.pid as i64 == root.pid)
+            .find_map(|w| owned(HWND(w.hwnd as *mut _)));
+    }
+    None
+}
+
 pub(super) fn live_blocked(target: WindowTarget) -> bool {
     unsafe { IsWindowEnabled(target.id as *mut _) == 0 }
 }

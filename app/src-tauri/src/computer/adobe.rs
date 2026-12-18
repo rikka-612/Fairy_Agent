@@ -101,9 +101,9 @@ pub(super) fn active_path(w: super::super::WindowTarget, ai: bool) -> Res<PathBu
     let _lease = acquire(ai)?;
     available(HWND(w.id as *mut _), w.pid, ai)?;
     let app = office::Dispatch::adobe(ai)?;
-    // Read only the path of the active saved document. No file selection,
+    // Keep the binding when an open file has unsaved edits. No file selection,
     // no invocation on an unregistered instance, no fallback to a recent file.
-    let path=app.adobe_script(r#"(function(){try{if(app.documents.length && app.activeDocument.saved)return app.activeDocument.fullName.fsName;}catch(e){}return "";})()"#)?;
+    let path=app.adobe_script(r#"(function(){try{if(app.documents.length){var d=app.activeDocument;if(d.path.fsName&&d.fullName.exists)return d.fullName.fsName;}}catch(e){}return "";})()"#)?;
     require(!path.is_empty(), "当前设计文件未保存或没有可绑定的本地路径")?;
     Ok(PathBuf::from(path))
 }
@@ -141,12 +141,63 @@ fn script(ai: bool, param: &Value) -> String {
         .replace('\u{2029}', "\\u2029");
     format!("({HOST})({literal},{});", if ai { AI } else { PS })
 }
+pub(super) fn live_canvas(
+    w: super::super::WindowTarget,
+    ai: bool,
+    state: Option<(&str, &Value)>,
+    stop: &AtomicBool,
+) -> Res<Value> {
+    let _lease = acquire(ai)?;
+    let mut param = json!({"ai":ai, "live":true});
+    if let Some((key, args)) = state {
+        require(
+            args.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "steps" | "create" | "snapshot_id"))
+            }),
+            "未知绘图参数",
+        )?;
+        let steps = &args["steps"];
+        if key == "empty" {
+            let size = &args["create"];
+            require(
+                size.as_object().is_some_and(|p| p.len() == 2)
+                    && ["w", "h"]
+                        .iter()
+                        .all(|k| size[*k].as_u64().is_some_and(|v| (1..=12000).contains(&v))),
+                "新建文档需要宽高，范围 1 至 12000",
+            )?;
+            param["create"] = size.clone();
+        } else {
+            require(args.get("create").is_none(), "已有文档，请直接编辑")?;
+        }
+        if key != "empty" || !steps.as_array().is_some_and(Vec::is_empty) {
+            schema::validate(ai, &json!({"steps":steps}))?;
+        }
+        param["key"] = json!(key);
+        param["steps"] = steps.clone();
+    }
+    available(HWND(w.id as *mut _), w.pid, ai)?;
+    require(
+        !stop.load(Ordering::SeqCst) && super::super::live_window::visible(w),
+        "画板已离开前台或任务已停止",
+    )?;
+    invoke(ai, param)
+}
+
 fn invoke(ai: bool, param: Value) -> Res<Value> {
     let app = office::Dispatch::adobe(ai)?;
     let answer = app.adobe_script(&script(ai, &param))?;
     let result: Value =
         serde_json::from_str(&answer).map_err(|_| "Adobe 未返回完整结构，请使用更小的本地文档")?;
     if let Some(msg) = result["error"].as_str() {
+        if param["live"] == true {
+            return Err(format!(
+                "画板第 {} 步未完成：{}。先观察实际内容再补缺项，勿重放。",
+                result["at"],
+                msg.chars().take(140).collect::<String>()
+            ));
+        }
         return Err(format!(
             "Adobe 拒绝第 {} 步，未发布副本。{}",
             result["at"],
@@ -405,6 +456,7 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let mut s = Scope {
+            memory: false,
             pid: 10,
             id: 12,
             path: dir.join("source.ai"),
@@ -466,6 +518,7 @@ fn synthetic_document_only() {
     let id = manifest["hwnd"].as_i64().unwrap();
     let pid = manifest["pid"].as_i64().unwrap();
     let mut s = Scope {
+        memory: false,
         pid,
         id,
         path: path.clone(),

@@ -621,6 +621,7 @@ impl Session {
         j.card.result.clear();
         let mut checkpoint = std::mem::take(&mut j.history);
         checkpoint.handoff = std::mem::take(&mut j.handoff);
+        checkpoint.file_requested = !j.card.task.file_request.is_empty();
         (
             None,
             Some(Run {
@@ -733,6 +734,12 @@ impl Session {
         if plan.is_err() && !self.inbox.is_empty() {
             self.retry = lines;
             return;
+        }
+        let mut plan = plan;
+        if let Ok(p) = &mut plan {
+            for task in &mut p.tasks {
+                task.ground_file_request(&lines);
+            }
         }
         for raw in lines {
             remember(&mut self.recent, format!("你 · {raw}"));

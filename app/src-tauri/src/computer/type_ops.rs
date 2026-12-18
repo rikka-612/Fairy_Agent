@@ -3,7 +3,7 @@
 use super::{office::Dispatch, *};
 use std::collections::BTreeMap;
 pub(super) fn params() -> Value {
-    json!({"type":"object","additionalProperties":{"type":"object","properties":{"size":{"type":"number","minimum":6,"maximum":96},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"align":{"type":"string","enum":["left","center","right"]}},"additionalProperties":false}})
+    json!({"type":"object","additionalProperties":{"type":"object","properties":{"font":{"type":"string","description":"字体族名，中文字体同时应用到东亚文字"},"size":{"type":"number","minimum":6,"maximum":96},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"align":{"type":"string","enum":["left","center","right"]}},"additionalProperties":false}})
 }
 /// Snapshot the range itself, never the ribbon or the insertion point.
 /// Omit unavailable, inherited or mixed values rather than guessing them.
@@ -12,6 +12,11 @@ pub(super) fn snapshot(r: &Dispatch, ppt: bool) -> Value {
         return Value::Null;
     };
     let mut fields = json!({});
+    if let Ok(name) = font.text("NameFarEast").or_else(|_| font.text("Name"))
+        && !name.is_empty()
+    {
+        fields["font"] = json!(name);
+    }
     if let Ok(size) = font.numeric("Size")
         && size.is_finite()
         && size > 0.0
@@ -50,6 +55,7 @@ pub(super) fn snapshot(r: &Dispatch, ppt: bool) -> Value {
 
 #[derive(Default)]
 pub(super) struct Style {
+    font: Option<String>,
     size: Option<f64>,
     bold: Option<bool>,
     italic: Option<bool>,
@@ -84,6 +90,19 @@ pub(super) fn parse(
             .ok_or("需要指定至少一种格式")?
         {
             match name.as_str() {
+                "font" => {
+                    spec.font = Some(
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.chars().count() <= 120
+                                    && !s.chars().any(char::is_control)
+                            })
+                            .ok_or("无效字体名称")?
+                            .to_owned(),
+                    )
+                }
                 "bold" => spec.bold = Some(v.as_bool().ok_or("bold 需要布尔值")?),
                 "italic" => spec.italic = Some(v.as_bool().ok_or("italic 需要布尔值")?),
                 "color" => spec.color = Some(rgb(v.as_str().ok_or("颜色需为字符串")?)?),
@@ -112,6 +131,16 @@ pub(super) fn parse(
 impl Style {
     pub(super) fn apply(&self, r: &Dispatch, ppt: bool, write: bool) -> Res<()> {
         let f = r.obj("Font")?;
+        if let Some(name) = &self.font {
+            if write {
+                f.set("Name", name.as_str().into())?;
+                if f.text("NameFarEast").is_ok() {
+                    f.set("NameFarEast", name.as_str().into())?;
+                }
+            }
+            let actual = f.text("NameFarEast").or_else(|_| f.text("Name"))?;
+            require(actual.eq_ignore_ascii_case(name), "字体读回不符")?;
+        }
         if let Some(size) = self.size {
             if write {
                 f.set("Size", size.into())?;

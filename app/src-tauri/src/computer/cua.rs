@@ -973,6 +973,54 @@ impl Driver {
         image(&self.call("zoom", params, stop).await?)
     }
 
+    /// A single driver batch cannot see an owned dialog appear or disappear
+    /// between two inputs. Revalidate even the steps expanded from a hotkey.
+    pub(crate) async fn run_guarded_steps(
+        &self, obs: &Observation, args: &Value, app: &AppHandle, stop: &AtomicBool,
+        live: Option<(&str, WindowTarget)>,
+    ) -> Result<BatchOutcome, String> {
+        let Some((key, root)) = live else {
+            return self.run_steps(obs, args, Some(app), stop).await;
+        };
+        let (mut payload, foreground) = prepare_run_steps(obs, args)?;
+        let steps = payload["steps"].take();
+        let steps = steps.as_array().ok_or("缺少步骤")?;
+        let fields = payload.as_object_mut().unwrap();
+        let observe = fields.remove("observe");
+        let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
+        for (i, step) in steps.iter().enumerate() {
+            if i > 0 { tokio::time::sleep(Duration::from_millis(delay.max(55))).await; }
+            crate::live::wait_dispatch(app, key).await?;
+            if stop.load(Ordering::SeqCst)
+                || super::super::live_window::active(root) != obs.target
+                || !super::super::live_window::visible(obs.target)
+                || platform::window_geometry(obs.target)? != obs.geometry {
+                return Err(format!("窗口或对话框已变化。前 {i} 步已发送，剩余步骤未执行，请重新观察，勿重放。"));
+            }
+            let last = i+1 == steps.len();
+            payload["steps"] = json!([step]);
+            if last && let Some(request) = &observe { payload["observe"] = request.clone(); }
+            let _lease = if foreground {
+                Some(ForegroundLease::enter(Some(app), None, false).map_err(|e| e.message)?)
+            } else { None };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() { return Err(format!("批处理超时，前 {i} 步已发送，请核实。")); }
+            let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
+                .map_err(|e|format!("前 {i} 步已发送，本步结果未知，请核实：{e}"))?;
+            let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
+            let mut result = BatchOutcome::parse(obs, geometry, reply);
+            if !result.ok || last {
+                if i > 0 {
+                    result.rejected_before_execution = false;
+                    result.text = format!("前 {i} 步已发送，勿重复。第 {} 步：{}", i+1, result.text);
+                }
+                return Ok(result);
+            }
+        }
+        Err("缺少可执行步骤".into())
+    }
+
     pub(crate) async fn run_steps(
         &self,
         obs: &Observation,

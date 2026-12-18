@@ -526,6 +526,26 @@ pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
     out
 }
 
+// A sheet can have a separate WindowServer ID or be embedded in the document.
+// Only switch IDs when the focused AX window has the actual document as an
+// ancestor. Another window of the same application is not sufficient.
+pub(super) fn live_dialog(root: WindowTarget) -> Option<WindowTarget> {
+    let pid = root.pid as i32;
+    if front_pid() != pid { return None; }
+    let mut node = AxEl::app(pid).element("AXFocusedWindow")?;
+    let id = i64::from(window_id(&node, pid)?);
+    if id == root.id { return None; }
+    let target = WindowTarget { pid: root.pid, id };
+    for _ in 0..8 {
+        node = node.element("AXParent")?;
+        if node.string("AXRole").as_deref() == Some("AXApplication") { break; }
+        if window_id(&node, pid).map(i64::from) == Some(root.id) {
+            return live_on_screen(target).then_some(target);
+        }
+    }
+    None
+}
+
 pub(super) fn live_on_screen(target: WindowTarget) -> bool {
     on_screen_window(target).is_some()
 }

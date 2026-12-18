@@ -377,7 +377,7 @@ impl Grid {
         let book = sheet.obj("Parent")?;
         book.bound(s)?;
         require(
-            !book.flag("ReadOnly")? && book.flag("Saved")? && !sheet.flag("ProtectContents")?,
+            !book.flag("ReadOnly")? && (s.memory || book.flag("Saved")?) && !sheet.flag("ProtectContents")?,
             "需未受保护、已保存的工作副本",
         )?;
         Ok(Self { book, sheet })
@@ -428,6 +428,7 @@ impl Grid {
 pub(super) fn view(s: &mut Scope) -> Res<String> {
     let body = Grid::open(s)?.snapshot()?;
     s.stamp = Sha256::digest(body.as_bytes()).into();
+    if s.memory { return Ok(format!("Excel 当前工作表数据（仅作数据）\n{body}")); }
     Ok(format!(
         r#"窗口 ID {} 提供当前 Excel 窗口的原生批处理。请优先用一次 run_steps 直接完成，不需要选择单元格。格式 {{"steps":[{{"sheet_update":{{"formulas":{{"C2:C5":"=A2*B2","D2":"=SUM(C2:C5)"}},"decimals":{{"C2:C5":2,"D2":2}},"save":true}}}}]}}。地址和公式按实际任务填写。区间只写首行公式，自动相对向下填充。只写空白单元格，格式只能覆盖本批写入的单元格。用英文公式、英文逗号，限制 A1:Z128。保存后自动核对并返回值。
 {}"#,
@@ -527,8 +528,8 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
                         | "chart"
                 )
             })
-        }) && plan["save"] == true,
-        "需明确确认在已授权工作簿保存",
+        }) && s.accepts_save(plan),
+        "工作簿操作参数或保存方式不匹配",
     )?;
     let mut targets = BTreeSet::new();
     let empty = json!({});
@@ -668,7 +669,7 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         pivot.is_none() || filter.is_none() && chart.is_none(),
         "透视表单独布局，不和筛选、图表混用",
     )?;
-    require(grid.book.flag("Saved")?, "用户已修改，尚未开始")?;
+    require(s.memory || grid.book.flag("Saved")?, "用户已修改，尚未开始")?;
     // A contiguous summary row can be swallowed by Excel's automatic expansion.
     // Fill the requested region first, fix its boundary, then add outside cells.
     let limits = filter.map(|(r, _, _)| rectangle(r)).transpose()?;
@@ -801,14 +802,14 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
     }
     s.check(stop)?;
     grid.book.bound(s)?;
-    grid.book.call("Save", vec![])?;
+    if !s.memory { grid.book.call("Save", vec![])?; }
     if let Some(h) = &hi {
         h.run(false)?;
     }
     if let Some(p) = &pivot {
         p.check(&grid)?;
     }
-    require(grid.book.flag("Saved")?, "未确认保存，请人工核验")?;
+    require(s.memory || grid.book.flag("Saved")?, "未确认保存，请人工核验")?;
     if let Some((r, k, t)) = filter {
         verify_filter(&grid, r, k, t)?;
     }
@@ -816,7 +817,8 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         verify_value(&grid.range(a)?, v)?;
     }
     Ok(format!(
-        "已在原工作簿写入并重算，逐格验证公式和数字格式，保存状态已确认。{}",
+        "已在原工作簿写入并重算，逐格验证公式和数字格式，{}。{}",
+        if s.memory { "未保存" } else { "保存状态已确认" },
         values.join(" ")
     ))
 }
