@@ -98,8 +98,6 @@ class Live:
         task = next((c for c in v["tasks"] if c["id"] == v["current"]), None)
         if not task or label.lower() not in task["app"].lower():
             raise ValueError(f"expected {label} got {task}")
-        if task["phase"] == "approval":
-            self.event(approve=task["id"])
         if self.state["stopped"]:
             self.event(finish="上一版已退出。")
         if not self.state["goal"] or self.state["view"]["executing"] != task["id"]:

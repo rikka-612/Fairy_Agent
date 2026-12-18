@@ -63,8 +63,7 @@ def main():
         worker = None if recorded is not None else DirectorTransport(Path(folder))
         success = False
         try:
-            assert phase(say("在 Word 里排版这份展览手册，把主标题改成蓝色，字号 28，正文也整理一下。")) == "approval"
-            event(approve="work-1")
+            assert phase(say("在 Word 里排版这份展览手册，把主标题改成蓝色，字号 28，正文也整理一下。")) == "running"
             event(step="主标题颜色已调整为蓝色")
             assert not say("你现在做到哪了？")["stopped"]
             assert say("不，字号先定成 42。")["stopped"]
@@ -77,8 +76,8 @@ def main():
             assert not event(finish="退出工具")["view"]["executing"]
             assert say("挪完了，你接着排版。")["view"]["executing"] == "work-1"
             moved = say("先去浏览器查下周末上海的天气，查完回来再排手册，把标题改黑色，字号照旧。")
-            assert phase(moved, 1) == "approval" and moved["view"]["order"] == ["work-2","work-1"]
-            assert event(approve="work-2")["view"]["executing"] == "work-1"
+            assert phase(moved, 1) == "ready" and moved["view"]["order"] == ["work-2","work-1"]
+            assert moved["view"]["executing"] == "work-1" and moved["stopped"]
             side = event(finish="旧计划已退出")
             assert side["view"]["executing"] == "work-2" and "上海" in side["goal"]
             assert "标题" not in side["goal"]

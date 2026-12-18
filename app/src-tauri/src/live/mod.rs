@@ -526,22 +526,6 @@ fn submit(
 }
 
 #[tauri::command]
-pub(crate) fn live_approve(
-    app: AppHandle,
-    session: u64,
-    task: String,
-    allow: bool,
-) -> Result<View, String> {
-    #[cfg(any(windows, target_os = "macos"))]
-    shell::input_target(&app);
-    transact(&app, session, |s| {
-        s.approval(&task, allow)?;
-        s.interactive = false;
-        Ok(())
-    })
-}
-
-#[tauri::command]
 pub(crate) fn live_stop(app: AppHandle, session: u64) -> Result<View, String> {
     let view = transact(&app, session, |s| {
         s.stop();

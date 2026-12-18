@@ -29,7 +29,6 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const [visible, show] = useState(true);
   const [sending, setSending] = useState(false);
   const current = view.tasks.find(t=>t.id===view.current);
-  const approval = current?.phase==="approval" && !view.dispatch_held;
   const question = !view.dispatch_held && (view.question || current?.question);
   const working = view.activity==="working";
   const marks = view.board.marks;
@@ -40,10 +39,10 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   useEffect(()=>{if (voice?.error) setError(voice.error);},[voice?.error]);
   const latest = view.recent[view.recent.length-1]?.replace(/^Fairy · /,"");
   const reply = view.feedback ?? (current?.result || latest);
-  const message = approval ? current?.objective : error || notice || question || (working ? "" : reply);
+  const message = error || notice || question || (working ? "" : reply);
   const status = voice?.partial || (voice?.phase==="starting" ? "正在打开麦克风…" :
     voice?.phase==="transcribing" ? "正在定稿…" :
-    approval ? "请确认" : question ? "等你回复" :
+    question ? "等你回复" :
     listening && !working ? "正在听…" :
     view.dispatch_held ? "正在理解…" : working ? current?.objective || "正在处理…" : "Fairy Live");
 
@@ -104,10 +103,10 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   },[resize,place]);
   useEffect(()=>{
     show(true); showMore(false);
-    if (!message || approval || question || error || notice) return;
+    if (!message || question || error || notice) return;
     const timer = window.setTimeout(()=>show(false), 7000);
     return ()=>clearTimeout(timer);
-  },[message, approval, question, error, notice, view.recent.length]);
+  },[message, question, error, notice, view.recent.length]);
   const lastFocus=useRef(0);
   useEffect(()=>{
     if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }
@@ -152,7 +151,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
           }
           drag.current=null;
         }}>
-        <FairyEye size={32} state={working?"thinking":approval||question?"alert":"idle"}/>
+        <FairyEye size={32} state={working?"thinking":question?"alert":"idle"}/>
         <Icon name="drag" size={18}/>
       </button>
       {editing ? <>
@@ -209,16 +208,11 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
       {marks.length>0 && <button onClick={()=>void act({op:"edit",edit:{op:"clear"}})}><Icon name="bin"/>清空标注</button>}
       <button className="fl-exit" aria-label="退出 Live" onClick={()=>void act({op:"exit"})}><Icon name="exit"/>退出 Live</button>
     </div>}
-    {!menu && (!tool || error || notice) && (visible || approval || question || expanded) && message &&
+    {!menu && (!tool || error || notice) && (visible || question || expanded) && message &&
       <div key={message} className="fl-bubble fl-panel" role="status">
-        {approval && <><strong>允许操作 {current?.app}？</strong>{(error||notice) && <div>{error||notice}</div>}</>}
-        <div className="fl-reply" data-long={expanded||approval||!!question}>{message}
-          {approval && current && <div>{[current.target,...current.acceptance].filter(s=>s && s!==message).join(" · ")}</div>}
-        </div>
-        {!approval && !question && <Button icon="close" label="收起回复" press={()=>{show(false);showMore(false);setError("");}}/>}
-        {approval ? <div className="fl-actions">{[false,true].map(allow=><button key={String(allow)}
-          onClick={()=>void act({op:"approval",task:current!.id,allow})}>{allow?"允许":"取消"}</button>)}</div>
-          : question ? <button className="fl-link" onClick={compose}>回复</button>
+        <div className="fl-reply" data-long={expanded||!!question}>{message}</div>
+        {!question && <Button icon="close" label="收起回复" press={()=>{show(false);showMore(false);setError("");}}/>}
+        {question ? <button className="fl-link" onClick={compose}>回复</button>
           : (message.length>72 || message.includes("\n")) && <button className="fl-link" onClick={()=>showMore(!expanded)}>{expanded?"收起":"展开"}</button>}
       </div>}
   </div>;

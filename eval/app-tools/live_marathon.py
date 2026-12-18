@@ -210,13 +210,6 @@ class Session:
                     if not active or pin!=list(self.desk.windows[active].bound[active]):
                         del context["preview"]
                 self.requests.put((seq,req))
-            current = next((j for j in view["tasks"] if j["id"]==view["current"]),None)
-            if current and current["phase"]=="approval":
-                # Authorize only the isolated test window. Unknown apps have no route to the desktop.
-                self.log("approval", task=current["id"], app=current["app"],
-                         fixture=self.desk.match(current["app"]))
-                self.event(approve=current["id"])
-                return
             key = state.get("run_key")
             if key and key != self.active:
                 self.active = key

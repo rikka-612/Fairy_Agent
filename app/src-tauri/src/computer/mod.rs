@@ -1219,7 +1219,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
         DesktopMode::Live => (
             false,
             live_context::desktop_catalog(personal),
-            "实时协作只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
+            "实时协作直接执行用户已明确的要求，不再请求操作许可。仅在缺少必要信息时用 ask_user 追问。只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
             format!("{}{}", progress::GUIDE, live_review::GUIDE),
         ),
         DesktopMode::Standard { direct_read, shared } => (

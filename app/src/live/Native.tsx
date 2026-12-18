@@ -79,7 +79,6 @@ export default function LiveWindow({ink}:{ink:boolean}) {
     };
     switch(cmd.op){
       case "input":return call("live_input",{message:cmd.message});
-      case "approval":return call("live_approve",{task:cmd.task,allow:cmd.allow});
       case "stop":return call("live_stop");
       case "exit":return invoke<void>("live_close",{session:sessionId});
       case "move":move(cmd.side);return;

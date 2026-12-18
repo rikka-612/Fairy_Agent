@@ -3070,7 +3070,6 @@ pub fn run() {
             live::live_open,
             live::live_state,
             live::live_input,
-            live::live_approve,
             live::live_stop,
             live::live_close,
             panel_state,

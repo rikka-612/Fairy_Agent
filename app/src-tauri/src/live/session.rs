@@ -19,7 +19,6 @@ use std::{
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
-    Approval,
     Ready,
     Running,
     Paused,
@@ -44,7 +43,6 @@ pub(crate) struct Card {
 struct Job {
     reference: Option<(crate::computer::WindowTarget, String)>,
     card: Card,
-    approved: bool,
     history: LiveCheckpoint,
     handoff: String,
     /// The most recent revision with actual execution, never a pending proposal.
@@ -64,7 +62,6 @@ impl Job {
         Self {
             card,
             reference: None,
-            approved: false,
             history: LiveCheckpoint::default(),
             handoff: String::new(),
             previous: None,
@@ -78,10 +75,6 @@ impl Job {
                 "tool_events":c.steps.iter().rev().take(3).collect::<Vec<_>>()
             }));
         }
-        // Even an approved inspection must not silently acquire edit permission.
-        if c.task.read_only && !task.read_only {
-            self.approved = false;
-        }
         c.revision += 1;
         c.task = task;
         c.result.clear();
@@ -89,9 +82,7 @@ impl Job {
         c.question.clear();
     }
     fn activate(&mut self) {
-        self.card.phase = if !self.approved {
-            Phase::Approval
-        } else if !self.card.question.is_empty() {
+        self.card.phase = if !self.card.question.is_empty() {
             Phase::Question
         } else {
             Phase::Ready
@@ -463,8 +454,7 @@ impl Session {
             return None;
         }
         let job = &self.jobs[self.current?];
-        if !job.approved
-            || job.card.task.read_only
+        if job.card.task.read_only
             || !matches!(job.card.phase, Phase::Ready | Phase::Done)
             || !job.handoff.is_empty()
         {
@@ -491,7 +481,7 @@ impl Session {
             || self.inbox.iter().any(|u| u.address() != *address)
             || self
                 .current
-                .is_some_and(|i| matches!(self.jobs[i].card.phase, Phase::Approval | Phase::Manual))
+                .is_some_and(|i| self.jobs[i].card.phase == Phase::Manual)
         {
             return None;
         }
@@ -606,8 +596,17 @@ impl Session {
             ));
         }
         let j = &mut self.jobs[i];
-        if self.order.front() != Some(&i) || j.card.phase != Phase::Ready || !j.approved {
+        if self.order.front() != Some(&i) || j.card.phase != Phase::Ready {
             return (None, None);
+        }
+        // A queued job may outlive the mark the user pointed at. Verify its
+        // geometry at dispatch, including when resuming after an interruption.
+        if let Some((window, geometry)) = &j.reference {
+            let now = self.board.references(Some(*window), &j.card.task.marks);
+            if !matches!(now, Ok(Some((_, ref points))) if points == geometry) {
+                self.clarify("标注已改变或失效，请重新指定目标。");
+                return (None, None);
+            }
         }
         self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);
@@ -707,8 +706,7 @@ impl Session {
         let j = &self.jobs[i];
         let new = &p.tasks[0];
         let old = &j.card.task;
-        if !j.approved
-            || !matches!(j.card.phase, Phase::Ready | Phase::Done)
+        if !matches!(j.card.phase, Phase::Ready | Phase::Done)
             || new.id != old.id
             || old.read_only
             || new.read_only
@@ -903,29 +901,6 @@ impl Session {
         } else if has_updates {
             self.note("已更新工作要求。");
         }
-    }
-
-    pub fn approval(&mut self, task: &str, allow: bool) -> Result<(), String> {
-        let i = self.current.ok_or("没有待确认的工作")?;
-        let j = &mut self.jobs[i];
-        if j.card.task.id != task || j.card.phase != Phase::Approval {
-            return Err("这项确认已失效".into());
-        }
-        if allow {
-            if let Some((w, geometry)) = &j.reference {
-                let supplied = self.board.references(Some(*w), &j.card.task.marks)?;
-                if supplied.as_ref().map(|(_, g)| g) != Some(geometry) {
-                    return Err("圈选已改变，请重新指定目标。".into());
-                }
-            }
-            j.approved = true;
-            j.activate();
-        } else {
-            self.retire(i);
-            self.order.clear();
-            self.note("已取消当前工作。");
-        }
-        Ok(())
     }
 
     pub fn stop(&mut self) {

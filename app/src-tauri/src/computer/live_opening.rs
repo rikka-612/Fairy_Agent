@@ -56,7 +56,7 @@ pub(crate) struct Opening {
 }
 impl Opening {
     /// Last gate, after re-observing the bound foreground window. The
-    /// resulting call follows the same observer, approval and dispatch path.
+    /// resulting call follows the same observer and dispatch path.
     pub(super) fn consume(self, fresh: Option<&Source>, tools: &Value) -> Option<Outcome> {
         let source = fresh?;
         if !source.current()

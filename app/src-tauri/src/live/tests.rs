@@ -27,9 +27,7 @@ fn begin() -> (Session, Run) {
         "帮忙整一下那个手册",
         json!({"tasks":[doc("+doc","蓝色标题，28号")],"order":["+doc"]}),
     );
-    assert!(s.poll().1.is_none());
-    assert!(s.approval("wrong", true).is_err());
-    s.approval("work-1", true).unwrap();
+    assert_eq!(phase(&s, 0), Phase::Ready);
     let run = s.poll().1.unwrap();
     assert!(!run.goal.contains("整一下"));
     (s, run)
@@ -166,7 +164,6 @@ fn update_suspended_job_and_switch_back_in_one_request() {
         "查天气",
         json!({"tasks":[web()],"order":["+weather"]}),
     );
-    s.approval("work-2", true).unwrap();
     assert!(s.poll().1.is_none());
     s.finish(first, Ok("已中断".into()));
     let second = s.poll().1.unwrap();
@@ -195,16 +192,13 @@ fn multiple_updates_new_work_and_three_step_schedule_are_applied_atomically() {
     );
     assert_eq!(s.view().order, ["work-2", "work-3", "work-1"]);
     assert_eq!(phase(&s, 0), Phase::Paused);
-    assert_eq!(phase(&s, 1), Phase::Approval);
+    assert_eq!(phase(&s, 1), Phase::Ready);
     s.finish(run, Err("退出".into()));
     for (id, word) in [("work-2", "天气"), ("work-3", "灰色")] {
-        s.approval(id, true).unwrap();
         let r = s.poll().1.unwrap();
+        assert_eq!(s.view().executing.as_deref(), Some(id));
         assert!(r.goal.contains(word));
         s.finish(r, Ok("完成".into()));
-        if id == "work-2" {
-            assert!(s.poll().1.is_none());
-        }
     }
     assert!(s.poll().1.unwrap().goal.contains("黑色"));
 }
@@ -218,7 +212,6 @@ fn editing_only_a_suspended_brief_does_not_stop_current_execution() {
         json!({"tasks":[web()],"order":["+weather","work-1"]}),
     );
     s.finish(run, Err("退出".into()));
-    s.approval("work-2", true).unwrap();
     let side = s.poll().1.unwrap();
     send(
         &mut s,
@@ -301,8 +294,8 @@ fn late_edit_at_completion_stays_on_the_same_work() {
 }
 
 #[test]
-fn refusal_failure_or_pause_at_completion_suppresses_auto_return() {
-    for exit in ["refusal", "failure", "pause"] {
+fn cancellation_failure_or_pause_at_completion_suppresses_auto_return() {
+    for exit in ["cancel", "failure", "pause"] {
         let (mut s, run) = begin();
         send(
             &mut s,
@@ -310,8 +303,10 @@ fn refusal_failure_or_pause_at_completion_suppresses_auto_return() {
             json!({"tasks":[web()],"order":["+weather","work-1"]}),
         );
         s.finish(run, Err("退出".into()));
-        s.approval("work-2", exit != "refusal").unwrap();
-        if exit != "refusal" {
+        if exit == "cancel" {
+            send(&mut s, "取消这件事", json!({"retire":["work-2"]}));
+            assert_eq!(phase(&s, 1), Phase::Cancelled);
+        } else {
             let side = s.poll().1.unwrap();
             if exit == "pause" {
                 s.enqueue("等一下".into()).unwrap();
@@ -457,9 +452,6 @@ fn model_dialogue() {
                 event.get("draft"),
             );
         }
-        if let Some(id) = event["approve"].as_str() {
-            s.approval(id, true).unwrap();
-        }
         if let Some(step) = event["step"].as_str() {
             let key = &running.as_ref().unwrap().key;
             s.step(key, step, None);
@@ -525,7 +517,6 @@ fn only_explicit_close_ends_live_and_cancels_the_outstanding_run() {
             json!({"tasks":[doc("+doc","标题")],"order":["+doc"]}),
         );
         let id = format!("work-{}", i + 1);
-        s.approval(&id, true).unwrap();
         let run = s.poll().1.unwrap();
         assert_eq!(s.view().activity, Activity::Working);
         match *exit {
@@ -660,12 +651,11 @@ fn switch_to_another_window_drops_visuals_but_retains_the_source_result() {
 }
 
 #[test]
-fn granting_a_read_cannot_silently_grant_a_write() {
+fn read_only_inspection_and_requested_edit_both_start_without_an_extra_event() {
     let mut s = Session::new(8, "Journal".into());
     let mut read = doc("+a", "查看目录");
     read["read_only"] = json!(true);
     send(&mut s, "看看目录", json!({"tasks":[read],"order":["+a"]}));
-    s.approval("work-1", true).unwrap();
     let run = s.poll().1.unwrap();
     assert!(run.read_only);
     s.finish(run, Ok("目录有五项".into()));
@@ -674,9 +664,7 @@ fn granting_a_read_cannot_silently_grant_a_write() {
         "排一下序",
         json!({"tasks":[doc("work-1","重排目录")]}),
     );
-    assert_eq!(phase(&s, 0), Phase::Approval);
-    assert!(s.poll().1.is_none());
-    s.approval("work-1", true).unwrap();
+    assert_eq!(phase(&s, 0), Phase::Ready);
     assert!(!s.poll().1.unwrap().read_only);
 }
 
@@ -778,7 +766,6 @@ fn compact_briefs_keep_user_values_and_do_not_duplicate_the_checklist() {
     assert!(req.input["tasks"][0].get("objective").is_none());
     assert_eq!(req.input["tasks"][0]["acceptance"][1], "低温时通知");
     s.decided(req.id, Plan::parse(r#"{"reply":"等你补充"}"#));
-    s.approval("work-1", true).unwrap();
     let run = s.poll().1.unwrap();
     assert_eq!(run.goal.matches("采集间隔 8 秒").count(), 1);
     assert!(run.goal.contains("保留往期记录"));
@@ -819,7 +806,6 @@ fn revisions_keep_only_the_address_and_do_not_replay_a_replaced_value() {
         req.id,
         Plan::parse(r#"{"tasks":[{"id":"work-1","acceptance":["音量 -14dB","淡出"]}]}"#),
     );
-    s.approval("work-1", true).unwrap();
     let run = s.poll().1.unwrap();
     assert!(run.goal.contains("第二轨左声道") && run.goal.contains("-14dB"));
     assert!(!run.goal.contains("-9dB"));
@@ -1154,8 +1140,7 @@ fn user_arrow_is_bound_to_the_window_and_delivered_to_the_planner() {
     assert_eq!(r.model_input()["marks"][0]["user"], true);
     let p = json!({"tasks":[{"id":"+a","app":"Writer","marks":["m1"],"acceptance":["移动对象"]}],"order":["+a"]});
     s.decided(r.id, Plan::parse(&p.to_string()));
-    assert_eq!(phase(&s, 0), Phase::Approval);
-    s.approval("work-1", true).unwrap();
+    assert_eq!(phase(&s, 0), Phase::Ready);
     let (bound, geom) = s.poll().1.unwrap().reference.unwrap();
     assert_eq!(bound, FIRST);
     assert!(geom.contains("[90,200],[800,780]") && !geom.contains("仅作数据"));
@@ -1193,7 +1178,7 @@ fn drawing_or_composing_holds_dispatch_without_terminating_live() {
 }
 
 #[test]
-fn scroll_keeps_notes_but_an_old_arrow_cannot_authorize_a_later_edit() {
+fn dispatch_rechecks_the_arrow_after_scrolling_and_keeps_notes() {
     let mut s = Session::new(3, "Writer".into());
     let note = ink_edit(
         json!({"op":"add","shape":{"kind":"list","points":[[50,90]],"pin":true,"text":"正文"}}),
@@ -1206,8 +1191,10 @@ fn scroll_keeps_notes_but_an_old_arrow_cannot_authorize_a_later_edit() {
     let p = json!({"tasks":[{"id":"+a","app":"Writer","marks":["m1"],"acceptance":["移动对象"]}],"order":["+a"]});
     s.decided(r.id, Plan::parse(&p.to_string()));
     s.board.scrolled(FIRST);
-    assert!(s.approval("work-1", true).is_err());
     assert!(s.poll().1.is_none());
+    assert_eq!(phase(&s, 0), Phase::Question);
+    assert!(s.view().question.contains("标注"));
+    assert!(s.view().order.is_empty());
     assert_eq!(s.board.snapshot(Some(FIRST))["marks"][0]["kind"], "list");
 }
 

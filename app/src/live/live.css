@@ -7,7 +7,7 @@
 .fl-wrap[data-demo=true][data-side=left]{left:6px;transform:none}
 .fl-wrap[data-demo=true][data-side=right]{left:auto;right:6px;transform:none}
 .fl-pill, .fl-panel { pointer-events:auto; background:rgba(19,20,24,.96); border:1px solid rgba(255,255,255,.105); box-shadow: 0 4px 14px -4px #1012214d,0 1px 3px #10122135,inset 0 1px #ffffff06; }
-.fl-pill, .fl-row, .fl-wrap button,.fl-actions {display:flex;align-items:center}
+.fl-pill, .fl-row, .fl-wrap button {display:flex;align-items:center}
 .fl-pill {padding:4px 6px 4px 5px;min-height:44px;border-radius:26px;gap:1px;}
 .fl-wrap button { flex:none; justify-content:center; padding:0; width:31px; height:31px; border:0; border-radius:20px; background:transparent; color:inherit; cursor:pointer; font:inherit; transition: background .16s, color .16s; }
 .fl-wrap button:is(:hover,:focus-visible):not(:disabled){background:#ffffff20}
@@ -24,16 +24,13 @@
 .fl-wrap textarea,.fl-wrap input{font:inherit;line-height:22px; background:none; border:0; color:white; outline:none; padding:4px 6px; user-select:text; resize:none; box-shadow:none; margin:0; display:block;}
 .fl-wrap textarea{width:294px; height:32px; min-height:0; animation:fl-open .23s ease-out;}
 .fl-wrap textarea::placeholder,.fl-wrap input::placeholder{color:#b4b6bc}
-.fl-wrap button[aria-label="发送"], .fl-wrap .fl-done, .fl-wrap .fl-actions button:last-child{background:#f9fafb;color:#1c1c20;}
-.fl-wrap button[aria-label="发送"]:hover:not(:disabled),.fl-wrap .fl-done:hover:not(:disabled),.fl-wrap .fl-actions button:last-child:hover:not(:disabled){background:#d1dcff;}
+.fl-wrap button[aria-label="发送"], .fl-wrap .fl-done{background:#f9fafb;color:#1c1c20;}
+.fl-wrap button[aria-label="发送"]:hover:not(:disabled),.fl-wrap .fl-done:hover:not(:disabled){background:#d1dcff;}
 .fl-panel{border-radius:16px;animation:fl-appear .18s ease-out; padding:8px; font-size:13px;}
 .fl-bubble{position:relative;max-width:372px;min-width:100px; padding:11px 36px 11px 16px;line-height:1.65;font-size:14px;}
 .fl-bubble>button[aria-label="收起回复"]{position:absolute;top:7px;right:4px;height:28px;width:28px;color:#a7aab0}
 .fl-reply{user-select:text;overflow-wrap:anywhere;white-space:pre-wrap;max-height:4.95em;overflow:auto;}
 .fl-reply[data-long=true]{max-height:200px}
-.fl-bubble strong{display:block;margin-bottom:5px}
-.fl-actions{gap:8px;justify-content:flex-end;margin:12px -18px 2px 0}
-.fl-actions button{width:66px;background:#ffffff19}
 .fl-wrap button.fl-link{width:auto; color:#afc5ff; height:22px;font-size:13px;margin-top:5px;}
 .fl-wrap .fl-menu{align-self:flex-end;width:222px;}
 .fl-wrap .fl-menu>button{width:100%;justify-content:flex-start;gap:9px;padding:0 10px;height:35px;border-radius:10px;}

@@ -171,7 +171,7 @@ pub(crate) async fn run_live(
     }
     #[cfg(windows)]
     if live_window::browser_name(&run.app).is_none() {
-        // Resolve the document *after* the approved window is brought forward.
+        // Resolve the document after the bound window is brought forward.
         // COM has no general cancellation support. The worker only reads identity.
         let expected_app = run.app.clone();
         let fresh = tokio::time::timeout(

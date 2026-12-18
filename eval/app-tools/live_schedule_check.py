@@ -41,9 +41,9 @@ def simulate(exe, name):
 
     try:
         req = event(message="建立任务", foreground="Lab")["request"]
-        event(decision_id=req["id"], decision={"tasks":[{"id":"+a","app":"Lab",
+        first = event(decision_id=req["id"], decision={"tasks":[{"id":"+a","app":"Lab",
               "target":"样本","acceptance":["保留样本"]}],"order":["+a"]})
-        assert event(approve="work-1")["run_key"]
+        assert first["run_key"] and first["view"]["executing"] == "work-1"
         queue = [(t, "input", i) for i,t in enumerate(times)]
         heapq.heapify(queue)
         start = time.monotonic()

@@ -42,10 +42,14 @@ it("Live shows the executor's question and hides the old reply while handling th
   assert.match(pending,/>回复<\/button>/);
   assert.doesNotMatch(render({tasks, dispatch_held:true}),/用哪个账号？|>回复<\/button>/);
 });
-it("Live suppresses superseded approvals while handling a correction",()=>{
-  const tasks=[{id:"work-1",app:"Writer",objective:"写字",acceptance:["正文"],phase:"approval"}];
-  assert.match(render({tasks}),/允许操作 Writer/);
-  assert.doesNotMatch(render({tasks,dispatch_held:true}),/允许操作 Writer/);
+it("Live shows progress and stop without prompting for task permission",()=>{
+  for (const phase of ["ready","running"]) {
+    const tasks=[{id:"work-1",app:"Writer",objective:"修改标题",acceptance:["正文"],phase}];
+    const html=render({tasks,activity:"working"});
+    assert.match(html,/修改标题/);
+    assert.match(html,/停止任务/);
+    assert.doesNotMatch(html,/允许操作|请确认|>允许<|>取消</);
+  }
 });
 it("stroke decimation preserves endpoints and positions snap to the three anchors",()=>{
   const points=Array.from({length:741},(_,i)=>[i,999-i]);
