@@ -383,12 +383,16 @@ mod tests {
         let tools = listed["tools"].as_array().unwrap();
         let public = tool_list(&backend, true);
         assert_eq!(public.len(), 4);
+        assert!(public.iter().all(|t| t["inputSchema"]["properties"]["required_for"]["type"] == "string"));
+        assert!(tools.iter().all(|t| t["inputSchema"]["properties"].get("required_for").is_none()));
         assert!(tools.iter().all(|t| !super::super::reads::is_public(t["name"].as_str().unwrap())));
         assert!(codex_overrides(1).iter().filter(|c|c.contains("supports_parallel_tool_calls")).eq(["mcp_servers.fairy_read.supports_parallel_tool_calls=true"]));
         for definition in crate::web::tools() {
             let name = &definition["function"]["name"];
             let entry = public.iter().find(|t| t["name"] == *name).unwrap();
-            assert_eq!(entry["inputSchema"], definition["function"]["parameters"]);
+            let mut schema = entry["inputSchema"].clone();
+            schema["properties"].as_object_mut().unwrap().remove("required_for");
+            assert_eq!(schema, definition["function"]["parameters"]);
             let denied = request("tools/call", json!({"name":name,"arguments":{}}));
             assert_eq!(denied["isError"], true);
         }

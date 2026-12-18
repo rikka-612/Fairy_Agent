@@ -56,6 +56,14 @@ pub(super) fn definitions() -> Vec<Value> {
         json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
     ));
     defs.push(super::f(CONNECTOR,"调用 mcp_search_tools 找到的已连接工具。只传用户授权且必要的参数。",json!({"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name","arguments"]})));
+    for tool in &mut defs {
+        if super::reads::is_public(name_of(tool)) {
+            tool["function"]["parameters"]["properties"]["required_for"] = json!({
+                "type":"string",
+                "description":"仅必查项填写尚缺的具体事实或用户明确指定的来源。普通检索省略。仅供本地调度，不含私人信息。批量时填在顶层。"
+            });
+        }
+    }
     defs
 }
 
