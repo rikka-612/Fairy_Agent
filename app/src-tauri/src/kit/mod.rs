@@ -3,6 +3,7 @@
 //! markup, screen recording, QR codes, printing, tools Fairy writes for itself, and the
 //! log of what it could not do.
 
+mod agent;
 pub mod clip;
 pub mod convert;
 pub mod files;
@@ -101,7 +102,7 @@ fn name_of(t: &Value) -> &str {
 /// Fairy made, and `more_tools` itself while anything is left to load.
 pub fn tools(app: &AppHandle, loaded: &[String]) -> Vec<Value> {
     let (mut on, rest): (Vec<Value>, Vec<Value>) =
-        all(app).into_iter().partition(|t| CORE.contains(&name_of(t)) || loaded.iter().any(|l| l == name_of(t)));
+        builtin_tools().into_iter().partition(|t| CORE.contains(&name_of(t)) || loaded.iter().any(|l| l == name_of(t)));
     if !rest.is_empty() {
         let list: Vec<String> = rest.iter().map(|t| {
             let d = t["function"]["description"].as_str().unwrap_or_default();
@@ -117,8 +118,8 @@ pub fn tools(app: &AppHandle, loaded: &[String]) -> Vec<Value> {
 }
 
 /// `more_tools`: the names it can load (unknown ones dropped).
-pub fn load(app: &AppHandle, args: &Value) -> Vec<String> {
-    let all = all(app);
+pub fn load(_app: &AppHandle, args: &Value) -> Vec<String> {
+    let all = builtin_tools();
     args["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str())
         .filter(|n| all.iter().any(|t| name_of(t) == *n))
         .map(str::to_owned).collect()
@@ -126,13 +127,12 @@ pub fn load(app: &AppHandle, args: &Value) -> Vec<String> {
 
 /// For background executors: the shared tools and the tools Fairy made.
 pub fn shared_tools(app: &AppHandle) -> Vec<Value> {
-    let mut t: Vec<Value> = all(app).into_iter().filter(|t| SHARED.contains(&name_of(t))).collect();
+    let mut t: Vec<Value> = builtin_tools().into_iter().filter(|t| SHARED.contains(&name_of(t))).collect();
     t.extend(usertools::definitions(app));
     t
 }
 
-fn all(app: &AppHandle) -> Vec<Value> {
-    let _ = app;
+fn builtin_tools() -> Vec<Value> {
     let path = json!({"type": "string", "description": "完整路径（可用 ~/ 开头）"});
     let t = vec![
         gaps::report_tool_def(),

@@ -1576,13 +1576,7 @@ fn tools_for(
             "parameters": {"type": "object", "properties": {}}
         }}));
     }
-    t.push(json!({"type": "function", "function": {
-        "name": "read_document",
-        "description": "打开用户本机的 PDF 或图片文件（发票、收据、票据等），页面会作为图片放进对话供你阅读。用户给出文件路径、要你看文件或从文件里取值时调用。",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string", "description": "用户给出的完整文件路径（可用 ~/ 开头）"}
-        }, "required": ["path"]}
-    }}));
+    t.push(crate::docpages::tool_def());
     if tainted {
         t.retain(|x| x["function"]["name"].as_str().is_some_and(|n| TAINTED_OK.contains(&n) || (holdable && ACTING.contains(&n))));
     }

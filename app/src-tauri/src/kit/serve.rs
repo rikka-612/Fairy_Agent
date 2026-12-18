@@ -27,6 +27,8 @@ pub(crate) struct Client {
 }
 
 struct Turn {
+    task_id: Option<String>,
+    approval: tokio::sync::Mutex<()>,
     preview: Arc<Preview>,
     cancelled: watch::Sender<bool>,
 }
@@ -44,8 +46,8 @@ impl Client {
         &self.token
     }
 
-    pub(crate) fn start_turn(self: &Arc<Self>, workspace: &Path) -> TurnGuard {
-        let turn = Turn { preview: Preview::new(workspace, token()), cancelled: watch::Sender::new(false) };
+    pub(crate) fn start_turn(self: &Arc<Self>, workspace: &Path, task_id: Option<&str>) -> TurnGuard {
+        let turn = Turn { task_id: task_id.map(str::to_owned), approval: Default::default(), preview: Preview::new(workspace, token()), cancelled: watch::Sender::new(false) };
         *self.turn.lock().unwrap() = Some(Arc::new(turn));
         TurnGuard(self.clone())
     }
@@ -227,7 +229,7 @@ async fn respond(s: &mut tokio::net::TcpStream, status: &str, body: &str, close:
 fn tool_list(backend: &Backend) -> Vec<Value> {
     let mut defs = match backend {
         Backend::App(app) => {
-            let mut defs = super::shared_tools(app);
+            let mut defs = super::usertools::definitions(app);
             defs.push(super::gaps::report_tool_def());
             defs.push(crate::manual::tool_def());
             defs
@@ -238,6 +240,7 @@ fn tool_list(backend: &Backend) -> Vec<Value> {
             "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
         }})],
     };
+    defs.extend(super::agent::definitions());
     defs.extend(super::mcp_computer_tools());
     defs.into_iter()
         .map(|t| {
@@ -277,6 +280,13 @@ async fn call(backend: &Backend, turn: Option<&Turn>, name: &str, args: &Value) 
         let result = call_computer(backend, turn, name, args).await;
         return Ok(result.unwrap_or_else(|error| tool_result(error, true)));
     }
+    let Some(turn) = turn else {
+        return Ok(tool_result("This tool requires an active Codex turn".into(), true));
+    };
+    let mut cancelled = turn.cancelled.subscribe();
+    if *cancelled.borrow() {
+        return Ok(tool_result("The Codex turn has ended".into(), true));
+    }
     let app = match backend {
         Backend::App(app) => app,
         #[cfg(test)]
@@ -294,11 +304,16 @@ async fn call(backend: &Backend, turn: Option<&Turn>, name: &str, args: &Value) 
         let text = crate::manual::run(app, args).await;
         return Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}));
     }
-    if !super::is_shared(name) {
-        return Err(format!("没有这个工具：{name}"));
-    }
-    crate::log!("kit serve: codex calls {name}");
-    let out = super::run(app, name, args).await;
+    let started = std::time::Instant::now();
+    let out = tokio::select! {
+        biased;
+        _ = cancelled.changed() => return Ok(tool_result("The Codex turn has ended".into(), true)),
+        result = super::agent::run(app, turn.task_id.as_deref(), &turn.approval, name, args) => match result {
+            Ok(out) => out,
+            Err(error) => return Ok(tool_result(error, true)),
+        }
+    };
+    crate::log!("kit serve: {name} elapsed_ms={}", started.elapsed().as_millis());
     let mut content = vec![json!({"type": "text", "text": out.text})];
     for url in out.images {
         if let Some((head, data)) = url.strip_prefix("data:").and_then(|u| u.split_once(";base64,")) {
@@ -317,7 +332,7 @@ async fn handle(app: &Backend, turn: Option<&Turn>, m: Value) -> Option<Value> {
             "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fairy", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "用 cdp_browser 在 Fairy 的独立后台浏览器预览网页和本地 HTML、截图。用户指定使用自己的 Chrome 或 Edge 时用 computer_use 并传 browser_mode=personal。用 computer_use 请求操作桌面应用，等待用户授权。Fairy 也提供找文件、整理、格式转换、发文件到用户手机（send_to_phone，用户手机发来的消息中 发给我 指发到手机）和 x_ 工具。手机发送规则可用 fairy_manual(topic=mobile) 查看。",
+            "instructions": "公开检索优先 web_search，读原文用 web_fetch，论文先用 paper_search。动态网页再用 cdp_browser 在 Fairy 的独立后台浏览器预览网页和本地 HTML、截图。用户指定使用自己的 Chrome 或 Edge 时用 computer_use 并传 browser_mode=personal。用 computer_use 请求操作桌面应用，等待用户授权。Fairy 也提供找文件、整理、格式转换、发文件到用户手机（send_to_phone，用户手机发来的消息中 发给我 指发到手机）和 x_ 工具。手机发送规则可用 fairy_manual(topic=mobile) 查看。",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_list(app)})),
@@ -350,6 +365,13 @@ mod tests {
         };
         let listed = request("tools/list", json!({}));
         let tools = listed["tools"].as_array().unwrap();
+        for definition in crate::web::tools() {
+            let name = &definition["function"]["name"];
+            let entry = tools.iter().find(|t| t["name"] == *name).unwrap();
+            assert_eq!(entry["inputSchema"], definition["function"]["parameters"]);
+            let denied = request("tools/call", json!({"name":name,"arguments":{}}));
+            assert_eq!(denied["isError"], true);
+        }
         let browser = tools.iter().find(|t| t["name"] == "cdp_browser").unwrap();
         assert_eq!(browser["inputSchema"]["properties"]["action"]["enum"],
             json!(["open", "navigate", "screenshot", "eval", "read_text", "click", "type", "close"]));
@@ -377,15 +399,21 @@ mod tests {
         let second = Client::register();
         let header = format!("Bearer {}", first.token());
         assert!(Arc::ptr_eq(&authenticate(&header).unwrap(), &first));
-        let guard = first.start_turn(Path::new("first-workspace"));
+        let guard = first.start_turn(Path::new("first-workspace"), Some("first"));
         let old_turn = first.turn.lock().unwrap().clone().unwrap();
         assert!(second.turn.lock().unwrap().is_none());
         drop(guard);
         assert!(*old_turn.cancelled.borrow());
-        let guard = first.start_turn(Path::new("next-workspace"));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fake = Backend::Fake(calls.clone());
+        let denied = tauri::async_runtime::block_on(call(&fake, Some(&old_turn), "web_search", &json!({}))).unwrap();
+        assert_eq!(denied["isError"], true);
+        assert!(calls.lock().unwrap().is_empty());
+        let guard = first.start_turn(Path::new("next-workspace"), Some("next"));
         let new_turn = first.turn.lock().unwrap().clone().unwrap();
         assert!(!Arc::ptr_eq(&old_turn.preview, &new_turn.preview));
         assert!(!*new_turn.cancelled.borrow());
+        assert_eq!(new_turn.task_id.as_deref(), Some("next"));
         drop(guard);
         drop(first);
         assert!(authenticate(&header).is_none());

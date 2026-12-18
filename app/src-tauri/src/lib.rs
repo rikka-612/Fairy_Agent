@@ -1663,6 +1663,8 @@ struct TaskSink {
 }
 
 impl dsh::TurnSink for TaskSink {
+    fn task_id(&self) -> Option<&str> { Some(&self.task_id) }
+
     fn is_active(&self) -> bool {
         self.app.state::<App>().tasks.get(&self.task_id).is_some_and(|t| t.state.active())
     }

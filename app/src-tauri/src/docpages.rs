@@ -270,3 +270,14 @@ mod tests {
         assert!(resolve(&missing.to_string_lossy()).unwrap_err().contains("找不到"));
     }
 }
+
+
+pub(crate) fn tool_def() -> serde_json::Value {
+    serde_json::json!({"type": "function", "function": {
+        "name": "read_document",
+        "description": "打开用户本机的 PDF 或图片文件（发票、收据、票据等），页面会作为图片放进对话供你阅读。用户给出文件路径、要你看文件或从文件里取值时调用。",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "用户给出的完整文件路径（可用 ~/ 开头）"}
+        }, "required": ["path"]}
+    }})
+}
