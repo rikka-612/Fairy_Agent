@@ -104,7 +104,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = Prefs(application)
     private val api = FairyApi()
     private val recorder = VoiceRecorder()
-    private var shortPollJob: Job? = null
+    private var sendVersion = 0L
+    private var acceptingUntil = 0L
     private var fgSseJob: Job? = null
     private var fgSseCall: okhttp3.Call? = null
     private val fairyDeltaLock = Any()
@@ -125,7 +126,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(ChatUiState(settings = prefs.load()))
     val ui: StateFlow<ChatUiState> = _ui.asStateFlow()
 
+    private val shortSync = ShortSync(
+        ui = _ui,
+        fetch = api::fetchShortDetail,
+        accepting = { android.os.SystemClock.elapsedRealtime() < acceptingUntil },
+        onTurnsChanged = ::refreshShortList
+    )
+
     init {
+        viewModelScope.launch { shortSync.run() }
         val initial = prefs.load()
         _ui.update { it.copy(settings = initial, showSettings = initial.token.isBlank(), deliveries = DeliveryStore.load(getApplication())) }
 
@@ -179,6 +188,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         backoff = 1500L
                         val source = resp.body?.source() ?: return@use
+                        if (FairyEventBus.connection.value != ConnectionState.CONNECTED) {
+                            withContext(Dispatchers.Main) {
+                                if (shortSync.foreground) refreshAll(silent = true)
+                            }
+                        }
                         var currentEvent = "message"
                         val dataBuilder = StringBuilder()
                         while (isActive) {
@@ -220,6 +234,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(newSettings: AppSettings) {
+        resetShortSync()
         prefs.save(newSettings)
         _ui.update { it.copy(settings = newSettings) }
         startSyncIfNeeded(newSettings, reconnect = true)
@@ -285,6 +300,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAll(silent: Boolean = false) {
         val settings = _ui.value.settings
         if (settings.token.isBlank()) return
+        if (_ui.value.shortId != null) shortSync.refresh()
         viewModelScope.launch {
             api.bootstrap(settings, limit = 40).onSuccess { data ->
                 val settled = data.fairyPage.messages.lastOrNull()?.role == "fairy"
@@ -314,9 +330,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (settled && isFairyReplySettled(_ui.value.fairyMessages)) clearFairyAwaiting()
                 receiveDeliveries(data.deliveries)
                 val target = _ui.value.target
-                if (target is ChatTarget.Short) {
-                    loadShortDetail(target.id)
-                }
                 refreshModelCatalog(short = target is ChatTarget.Short)
             }.onFailure { err ->
                 _ui.update {
@@ -391,10 +404,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectFairy() {
+        resetShortSync()
         _ui.update {
-            it.copy(
+            it.clearShortActivity().copy(
+                activeShort = null,
                 target = ChatTarget.Fairy,
-                liveTask = null,
                 inChatSearchOpen = false,
                 inChatSearchQuery = ""
             )
@@ -419,16 +433,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectShort(summary: ShortSummary) {
+        resetShortSync()
         _ui.update {
-            it.copy(
+            it.clearShortActivity().copy(
+                activeShort = it.activeShort?.takeIf { detail -> detail.id == summary.id },
                 target = ChatTarget.Short(summary.id, summary.title),
-                liveTask = null,
-                pendingShortQuestion = null,
                 inChatSearchOpen = false,
                 inChatSearchQuery = ""
             )
         }
-        loadShortDetail(summary.id)
+        shortSync.refresh()
         refreshModelCatalog(short = true)
     }
 
@@ -440,6 +454,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             api.createShort(settings).onSuccess { detail ->
+                resetShortSync()
                 _ui.update {
                     it.copy(
                         target = ChatTarget.Short(detail.id, detail.title),
@@ -464,6 +479,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val settings = _ui.value.settings
         viewModelScope.launch {
             api.deleteShort(settings, convId).onSuccess {
+                if (_ui.value.shortId == convId) {
+                    resetShortSync()
+                    _ui.update { it.clearShortActivity() }
+                }
                 _ui.update { state ->
                     val nextList = state.shorts.filterNot { it.id == convId }
                     val resetTarget = if (state.target is ChatTarget.Short && state.target.id == convId) {
@@ -482,88 +501,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun loadShortDetail(convId: String, clearStreamIfTurnsGrewFrom: Int? = null) {
-        val settings = _ui.value.settings
-        viewModelScope.launch {
-            api.fetchShortDetail(settings, convId).onSuccess { detail ->
-                _ui.update { state ->
-                    val updatedTarget = if (state.target is ChatTarget.Short && state.target.id == convId) {
-                        ChatTarget.Short(detail.id, detail.title)
-                    } else state.target
-                    val task = detail.activeTask
-                    if (task != null && task.isActive) {
-                        // A Codex / Agent task is actively running in this short conversation:
-                        // keep user's question and show live task progress!
-                        state.copy(
-                            activeShort = detail,
-                            target = updatedTarget,
-                            streamingShortId = convId,
-                            liveTask = task,
-                            pendingShortQuestion = null,
-                            shortStream = StreamingState(active = true)
-                        )
-                    } else if (task != null) {
-                        // A stopped / failed task is kept visible with its messages and steps.
-                        state.copy(
-                            activeShort = detail,
-                            target = updatedTarget,
-                            liveTask = task,
-                            pendingShortQuestion = null,
-                            shortStream = StreamingState()
-                        )
-                    } else {
-                        val turnsGrew = clearStreamIfTurnsGrewFrom != null && detail.turns.size > clearStreamIfTurnsGrewFrom
-                        val shouldClear = turnsGrew || (!state.shortStream.active && state.streamingShortId == convId)
-                        state.copy(
-                            activeShort = detail,
-                            target = updatedTarget,
-                            liveTask = null,
-                            shortStream = if (shouldClear) StreamingState() else state.shortStream,
-                            pendingShortQuestion = if (shouldClear) null else state.pendingShortQuestion
-                        )
-                    }
-                }
-            }
-        }
+    fun setForeground(visible: Boolean) {
+        shortSync.onVisibility(visible)
     }
 
-    private fun startShortSyncFallback(convId: String, previousTurns: Int) {
-        shortPollJob?.cancel()
-        shortPollJob = viewModelScope.launch {
-            // Safety-net polling for both quick LLM turns and longer Codex/Agent tasks
-            repeat(120) {
-                delay(1500)
-                val cur = _ui.value
-                if (cur.target !is ChatTarget.Short || cur.target.id != convId) return@launch
-                if (!cur.shortStream.active && cur.pendingShortQuestion == null) return@launch
-                api.fetchShortDetail(cur.settings, convId).onSuccess { detail ->
-                    val task = detail.activeTask
-                    if (task != null && task.isActive) {
-                        _ui.update { st ->
-                            st.copy(
-                                activeShort = detail,
-                                streamingShortId = convId,
-                                liveTask = task,
-                                pendingShortQuestion = null,
-                                shortStream = StreamingState(active = true)
-                            )
-                        }
-                    } else if (detail.turns.size > previousTurns) {
-                        _ui.update { st ->
-                            st.copy(
-                                activeShort = detail,
-                                target = ChatTarget.Short(detail.id, detail.title),
-                                liveTask = null,
-                                shortStream = StreamingState(),
-                                pendingShortQuestion = null
-                            )
-                        }
-                        refreshShortList()
-                        return@launch
-                    }
-                }
-            }
-        }
+    private fun resetShortSync() {
+        shortSync.invalidate()
+        sendVersion++
+        acceptingUntil = 0L
     }
 
     private fun refreshShortList() {
@@ -628,6 +573,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(inputText = "", replyingTo = null) }
             viewModelScope.launch {
                 api.resumeTask(settings, stoppedTask.id, text).onSuccess {
+                    if (_ui.value.shortId != stoppedTask.convId) return@onSuccess
+                    shortSync.invalidate()
+                    shortSync.refresh()
                     _ui.update { st ->
                         val task = st.liveTask
                         if (task != null && task.id == stoppedTask.id) {
@@ -719,7 +667,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             is ChatTarget.Short -> {
-                val prevTurns = _ui.value.activeShort?.takeIf { it.id == target.id }?.turns?.size ?: 0
+                resetShortSync()
+                val version = sendVersion
+                acceptingUntil = Long.MAX_VALUE
                 _ui.update {
                     it.copy(
                         liveTask = null,
@@ -739,23 +689,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         images = images,
                         files = files
                     ).onSuccess { resolvedConvId ->
-                        _ui.update { st ->
-                            st.copy(
+                        if (version != sendVersion || _ui.value.shortId != target.id) return@onSuccess
+                        shortSync.invalidate()
+                        acceptingUntil = android.os.SystemClock.elapsedRealtime() + 3_000L
+                        if (resolvedConvId != target.id) {
+                            _ui.update { it.copy(
                                 streamingShortId = resolvedConvId,
-                                target = if (st.target is ChatTarget.Short && st.target.id == target.id) {
-                                    ChatTarget.Short(resolvedConvId, st.target.title)
-                                } else st.target
-                            )
+                                target = ChatTarget.Short(resolvedConvId, target.title),
+                                activeShort = null
+                            ) }
                         }
-                        startShortSyncFallback(resolvedConvId, prevTurns)
+                        shortSync.refresh()
                     }.onFailure { err ->
-                        _ui.update {
-                            it.copy(
-                                shortStream = StreamingState(active = false, error = err.message),
-                                pendingShortQuestion = null,
-                                toast = err.message ?: "Send failed"
-                            )
-                        }
+                        if (version != sendVersion || _ui.value.shortId != target.id) return@onFailure
+                        resetShortSync()
+                        _ui.update { it.clearShortActivity().copy(toast = err.message ?: "Send failed") }
+                        shortSync.refresh()
                     }
                 }
             }
@@ -764,7 +713,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopStreaming() {
         val settings = _ui.value.settings
-        shortPollJob?.cancel()
         viewModelScope.launch {
             when (val target = _ui.value.target) {
                 is ChatTarget.Fairy -> {
@@ -781,18 +729,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 is ChatTarget.Short -> {
-                    api.stopShort(settings, target.id)
-                    _ui.update { st ->
-                        val task = st.liveTask?.takeIf { it.convId == target.id }
-                        if (task != null) {
-                            st.copy(shortStream = StreamingState())
-                        } else {
-                            val s = st.shortStream
-                            st.copy(
-                                shortStream = if (s.text.isNotBlank()) s.copy(active = false, statusHint = null) else StreamingState()
-                            )
-                        }
+                    val version = sendVersion
+                    val result = api.stopShort(settings, target.id)
+                    if (version != sendVersion || _ui.value.shortId != target.id) return@launch
+                    if (result.isSuccess) {
+                        resetShortSync()
+                        _ui.update { it.clearShortActivity() }
+                    } else {
+                        _ui.update { it.copy(toast = result.exceptionOrNull()?.message ?: "Stop failed") }
                     }
+                    shortSync.refresh()
                 }
             }
         }
@@ -1139,11 +1085,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     "done" -> {
                         clearPendingFairyDelta()
+                        val awaiting = fairyAwaitingSinceMs
                         viewModelScope.launch {
                             val page = api.fetchFairyMessages(_ui.value.settings, limit = 40).getOrNull()
+                            if (awaiting != fairyAwaitingSinceMs) return@launch
                             if (page != null) {
                                 applyFairyPage(page.messages)
-                                if (isFairyReplySettled(page.messages)) {
+                                if (!fairyReplyAwaiting || isFairyReplySettled(page.messages)) {
                                     clearFairyAwaiting()
                                     return@launch
                                 }
@@ -1184,127 +1132,63 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
             "short_stream" -> {
                 val convId = obj.optString("convId", "")
+                if (_ui.value.shortId != convId) return
                 val ev = obj.optJSONObject("event") ?: return
-                when (ev.optString("kind")) {
-                    "delta" -> {
-                        val delta = ev.optString("text", "")
-                        _ui.update {
-                            it.copy(
-                                streamingShortId = convId,
-                                shortStream = it.shortStream.copy(
-                                    active = true,
-                                    text = it.shortStream.text + delta,
-                                    statusHint = null
-                                )
-                            )
-                        }
-                    }
-                    "reasoning" -> {
-                        val r = ev.optString("text", "")
-                        _ui.update {
-                            it.copy(
-                                streamingShortId = convId,
-                                shortStream = it.shortStream.copy(
-                                    active = true,
-                                    reasoning = it.shortStream.reasoning + r,
-                                    statusHint = "Thinking..."
-                                )
-                            )
-                        }
-                    }
-                    "step" -> {
-                        val label = ev.optJSONObject("step")?.optString("label").orEmpty()
-                        _ui.update {
-                            it.copy(
-                                streamingShortId = convId,
-                                shortStream = it.shortStream.copy(
-                                    active = true,
-                                    statusHint = label.ifBlank { "Working..." }
-                                )
-                            )
-                        }
-                    }
-                    "delegate" -> {
-                        _ui.update {
-                            it.copy(
-                                streamingShortId = convId,
-                                shortStream = it.shortStream.copy(
-                                    active = true,
-                                    statusHint = "Handed off to agent..."
-                                )
-                            )
-                        }
-                    }
-                    "done" -> {
-                        val prevTurns = _ui.value.activeShort?.takeIf { it.id == convId }?.turns?.size ?: 0
-                        // Keep streamed text on screen until the saved Turn is fetched so there is zero blank flash
-                        _ui.update {
-                            it.copy(shortStream = it.shortStream.copy(active = false, statusHint = null))
-                        }
-                        viewModelScope.launch {
-                            delay(180)
-                            refreshShortList()
-                            val target = _ui.value.target
-                            if (target is ChatTarget.Short && target.id == convId) {
-                                loadShortDetail(convId, clearStreamIfTurnsGrewFrom = prevTurns)
-                            }
-                        }
-                    }
-                    "error" -> {
-                        val msg = ev.optString("message", "Reply error")
-                        _ui.update {
-                            it.copy(
-                                shortStream = StreamingState(active = false, error = msg),
+                val kind = ev.optString("kind")
+                if (kind == "done" || kind == "error") {
+                    shortSync.invalidate()
+                    acceptingUntil = 0L
+                    _ui.update { state ->
+                        if (kind == "error") {
+                            state.copy(
+                                shortStream = StreamingState(), streamingShortId = null,
                                 pendingShortQuestion = null,
-                                toast = msg
+                                toast = ev.optString("message", "Reply error")
                             )
-                        }
+                        } else state.copy(shortStream = state.shortStream.copy(active = false, statusHint = null))
                     }
+                    shortSync.refresh()
+                    refreshShortList()
+                    return
+                }
+                // Stream fragments have no task id. Only append to a pending
+                // mobile send, never recreate a task from a late fragment.
+                _ui.update { state ->
+                    if (state.streamingShortId != convId || !state.shortStream.active) return@update state
+                    val stream = state.shortStream
+                    val next = when (kind) {
+                        "delta" -> stream.copy(text = stream.text + ev.optString("text", ""), statusHint = null)
+                        "reasoning" -> stream.copy(
+                            reasoning = stream.reasoning + ev.optString("text", ""), statusHint = "Thinking..."
+                        )
+                        "step" -> stream.copy(statusHint = ev.optJSONObject("step")?.optString("label").orEmpty().ifBlank { "Working..." })
+                        "delegate" -> stream.copy(statusHint = "Handed off to agent...")
+                        else -> stream
+                    }
+                    state.copy(shortStream = next)
                 }
             }
 
             "task_update" -> {
-                val convId = obj.optString("convId", "")
-                val taskObj = obj.optJSONObject("task") ?: return
-                val task = api.parseTask(taskObj)
-                val target = _ui.value.target
-                if (target is ChatTarget.Short && target.id == convId) {
-                    if (task.isActive) {
-                        _ui.update { st ->
-                            st.copy(
-                                streamingShortId = convId,
-                                liveTask = task,
-                                pendingShortQuestion = null,
-                                shortStream = StreamingState(active = true)
-                            )
-                        }
-                    } else {
-                        // Task finished (done / failed / stopped)
-                        val keepTask = task.state == "stopped" || task.state == "failed"
-                        val prevTurns = _ui.value.activeShort?.takeIf { it.id == convId }?.turns?.size ?: 0
-                        _ui.update { st ->
-                            st.copy(
-                                liveTask = if (keepTask) task else null,
-                                shortStream = StreamingState(),
-                                toast = if (task.state == "failed") (task.error ?: "Task failed") else st.toast
-                            )
-                        }
-                        refreshShortList()
-                        loadShortDetail(convId, clearStreamIfTurnsGrewFrom = prevTurns)
-                    }
+                val task = api.parseTask(obj.optJSONObject("task") ?: return)
+                if (task.convId != obj.optString("convId", "")) return
+                if (!task.isActive) refreshShortList()
+                val state = _ui.value
+                if (state.shortId != task.convId) return
+                val next = state.applyShortTask(task)
+                if (next === state) return
+                _ui.value = if (task.state == "failed") next.copy(toast = task.error ?: "Task failed") else next
+                if (!task.isActive || state.liveTask?.id != task.id || state.liveTask.state != task.state) {
+                    shortSync.invalidate()
+                    acceptingUntil = 0L
+                    shortSync.refresh()
                 }
             }
 
             "short_changed" -> {
                 val convId = obj.optString("convId", "")
                 refreshShortList()
-                val target = _ui.value.target
-                if (target is ChatTarget.Short && (convId.isEmpty() || target.id == convId)) {
-                    val prevTurns = _ui.value.activeShort?.takeIf { it.id == target.id }?.turns?.size ?: 0
-                    // Do NOT blindly clear shortStream/pendingShortQuestion here!
-                    // loadShortDetail checks whether a Codex/Agent task is still active or if turns actually grew.
-                    loadShortDetail(target.id, clearStreamIfTurnsGrewFrom = prevTurns)
-                }
+                if (convId.isEmpty() || _ui.value.shortId == convId) shortSync.refresh()
             }
 
             "mobile_delivery" -> {

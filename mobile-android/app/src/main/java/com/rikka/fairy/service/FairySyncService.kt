@@ -41,8 +41,9 @@ object FairyEventBus {
     @Volatile
     var isAppForeground: Boolean = false
 
-    fun emitEvent(event: SseEvent) {
-        _events.tryEmit(event)
+    suspend fun emitEvent(event: SseEvent) {
+        // Backpressure the socket reader instead of dropping the terminal event.
+        _events.emit(event)
     }
 
     fun setConnection(state: ConnectionState) {

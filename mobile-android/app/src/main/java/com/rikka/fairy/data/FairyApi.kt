@@ -14,6 +14,8 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+class ShortUnavailableException : IOException("Conversation not found")
+
 class FairyApi {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -30,7 +32,8 @@ class FairyApi {
 
     val sseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
+        // The desktop sends a ping every 20 seconds. Reconnect a half-open socket.
+        .readTimeout(55, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
@@ -330,8 +333,12 @@ class FairyApi {
                     .withAuth(settings)
                     .get()
                     .build()
-                client.newCall(req).execute().use { resp ->
+                // Bound a stalled detail fetch so it cannot hold the next selection for a minute.
+                val call = client.newCall(req)
+                call.timeout().timeout(12, TimeUnit.SECONDS)
+                call.execute().use { resp ->
                     if (resp.code == 401) throw UnauthorizedException()
+                    if (resp.code == 404) throw ShortUnavailableException()
                     if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
                     val obj = JSONObject(resp.body?.string().orEmpty())
                     val turnsArr = obj.optJSONArray("turns") ?: JSONArray()
@@ -476,7 +483,9 @@ class FairyApi {
                 .withAuth(settings)
                 .post(payload.toString().toRequestBody(jsonMedia))
                 .build()
-            client.newCall(req).execute().close()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            }
         }
     }
 

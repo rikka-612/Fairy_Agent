@@ -76,11 +76,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         FairyEventBus.isAppForeground = true
+        viewModel.setForeground(true)
         viewModel.refreshAll(silent = true)
     }
 
     override fun onPause() {
         super.onPause()
         FairyEventBus.isAppForeground = false
+        viewModel.setForeground(false)
     }
 }

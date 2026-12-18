@@ -332,7 +332,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                             }
                             is ChatTarget.Short -> {
                                 ShortMessageList(
-                                    turns = ui.activeShort?.turns.orEmpty(),
+                                    turns = ui.activeShort?.takeIf { it.id == target.id }?.turns.orEmpty(),
                                     pendingQuestion = ui.pendingShortQuestion,
                                     stream = if (ui.streamingShortId == target.id) ui.shortStream else StreamingState(),
                                     liveTask = ui.liveTask?.takeIf { it.convId == target.id },
@@ -1349,11 +1349,7 @@ private fun LiveTaskTimeline(
     val messageSegments = segments.first
     val currentSteps = segments.second
     val summaryText = task.summary?.trim().orEmpty()
-    val terminalLabel = when (task.state) {
-        "stopped" -> "已停止"
-        "failed" -> "已失败"
-        else -> null
-    }
+    val terminalLabel = task.terminalLabel
     val canExpand = currentSteps.isNotEmpty() && (summaryText.isNotEmpty() || terminalLabel != null)
 
     Column(
@@ -1420,7 +1416,7 @@ private fun TaskSummaryRow(
     onToggle: () -> Unit
 ) {
     val palette = LocalFairyPalette.current
-    val label = summary?.trim().takeUnless { it.isNullOrEmpty() } ?: terminalLabel ?: "Thinking..."
+    val label = terminalLabel ?: summary?.trim().takeUnless { it.isNullOrEmpty() } ?: "Thinking..."
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2054,7 +2050,7 @@ private fun StreamingMessageRow(stream: StreamingState, useBubble: Boolean) {
             modifier = contentModifier,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (!useBubble && (stream.text.isEmpty() || stream.statusHint != null)) {
+            if (stream.active && !useBubble && (stream.text.isEmpty() || stream.statusHint != null)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
