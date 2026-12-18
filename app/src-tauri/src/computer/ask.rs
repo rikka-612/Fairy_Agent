@@ -25,7 +25,13 @@ pub(super) async fn ask_user(app: &AppHandle, task_id: &str, stop: &Arc<AtomicBo
         return Ok(Reply { ok: false, text: "question 是空的".into() });
     }
     let st = app.state::<super::App>();
-    let title = st.tasks.get(task_id).map(|t| t.title).unwrap_or_default();
+    let task = st.tasks.get(task_id).ok_or("任务已结束")?;
+    if task.origin == "user" {
+        // Return missing information to the caller instead of posting a card
+        // in an unrelated conversation or waiting there for twenty minutes.
+        return Err(format!("需要用户补充信息，请在当前对话询问：{question}"));
+    }
+    let title = task.title;
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     st.computer.asks.lock().unwrap().insert(task_id.to_string(), tx);
     crate::log!("computer: ask_user {task_id}: {question}");

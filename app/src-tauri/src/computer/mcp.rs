@@ -1,6 +1,6 @@
-//! Direct browser previews and consent-gated desktop tasks for Codex MCP calls.
+//! Direct browser previews and desktop operations owned by the calling task.
 
-use super::{cdp, RequestResult};
+use super::cdp;
 use crate::{tasks::TaskState, App};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde::Deserialize;
@@ -260,41 +260,89 @@ impl DesktopRequest {
         Ok(request)
     }
 
-    pub(crate) async fn run(self, app: &AppHandle, mut cancelled: watch::Receiver<bool>, auto_approve: bool) -> Result<Value, String> {
-        if *cancelled.borrow() {
-            return Err("The Codex turn has ended".into());
-        }
+    pub(crate) async fn run(
+        self, app: &AppHandle, task_id: &str, mut cancelled: watch::Receiver<bool>,
+    ) -> Result<Value, String> {
         let route = super::Route::choose(&self.target_app, self.browser_mode, &self.goal)?;
-        let title = format!("Computer Use · {}", route.target(&self.target_app));
-        let (result, worker) = super::request_task(app, &title, &self.target_app, &self.goal, "", !auto_approve, route);
-        let task = match result {
-            RequestResult::AutoStarted(task) => task,
-            RequestResult::NeedsConsent(task, consent) => {
-                crate::fairy::publish_computer_consent(app, consent);
-                task
+        let target = route.target(&self.target_app).to_owned();
+        let goal = self.goal;
+        let app = app.clone();
+        let id = task_id.to_owned();
+        // Keep cleanup alive if the MCP HTTP client disappears. A dropped turn
+        // signals cancellation, including while waiting for another desktop run.
+        tauri::async_runtime::spawn(async move {
+            let st = app.state::<App>();
+            let check = || {
+                let task = st.tasks.get(&id).ok_or("没有绑定的任务")?;
+                if task.state != TaskState::Running { return Err("任务已停止"); }
+                if task.mail_source.is_some() { return Err("邮件附件任务不能操作桌面"); }
+                Ok(())
+            };
+            check()?;
+            let _guard = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|v| *v) => return Err("任务已停止".to_string()),
+                lock = st.computer.run_lock.lock() => lock,
+            };
+            let stop = st.computer.register_stop(&id);
+            if let Err(reason) = check() {
+                st.computer.unregister_stop(&id);
+                return Err(reason.into());
             }
-        };
-        tokio::select! {
-            _ = cancelled.wait_for(|ended| *ended) => {
-                crate::stop_task_now(app, &task.id);
-                return Err("The Codex turn ended and the desktop task was stopped".into());
+            crate::log!("computer: inline start task={id} target={target}");
+            let result = {
+                let work = super::execute_authorized(&app, &id, &target, &goal, &stop, route);
+                tokio::pin!(work);
+                tokio::select! {
+                    biased;
+                    _ = async { let _ = cancelled.wait_for(|v| *v).await; } => {
+                        stop.store(true, Ordering::SeqCst);
+                        work.await
+                    }
+                    out = &mut work => out,
+                }
+            };
+            st.computer.unregister_stop(&id);
+            if stop.load(Ordering::SeqCst) { return Err("任务已停止".to_string()); }
+            match result {
+                Ok(answer) => Ok(json!({"task_id":id,"state":"done","answer":answer,"error":null})),
+                Err(error) => Ok(json!({"task_id":id,"state":"failed","answer":"","error":error})),
             }
-            result = worker => result.map_err(|e| e.to_string())?,
-        }
-        let task = app.state::<App>().tasks.get(&task.id).ok_or("Desktop task outcome unavailable")?;
-        let state = match task.state {
-            TaskState::Done => "done",
-            TaskState::Failed => "failed",
-            TaskState::Stopped => "stopped",
-            _ => return Err("Desktop task ended without an outcome".into()),
-        };
-        Ok(json!({"task_id": task.id, "state": state, "answer": task.answer, "error": task.error}))
+        }).await.map_err(|e| e.to_string())?
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "calls the configured short-chat model to verify tool selection"]
+    async fn live_short_desktop_routing() {
+        use crate::llm::{self, Llm, Outcome, Slot};
+        let dir = std::path::PathBuf::from(std::env::var_os("SCOUT_LIVE_CONFIG_DIR").unwrap());
+        let cfg = crate::config::Config::load(&dir);
+        let client = Llm::new(&cfg);
+        let channel = tauri::ipc::Channel::new(|_| Ok(()));
+        for text in ["打开我的chrome，然后打开一个2048，我看看你能玩到多少分",
+                     "用我的 Edge 打开 Rust 官网，读一下入口标题"] {
+            let messages = vec![json!({"role":"system","content":crate::session::SYSTEM_PROMPT}),
+                json!({"role":"user","content":text})];
+            let out = client.stream_slot(&cfg, Slot::Agent, &cfg.agent_effort, messages,
+                llm::quick_tools(true, true, true), &channel).await;
+            let Outcome::Tools { calls, .. } = out else { panic!("missing desktop call") };
+            println!("proposed={:?}", calls.iter().map(|c| &c.name).collect::<Vec<_>>());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(llm::quick_desktop_index(&calls), Some(0));
+            assert_eq!(calls[0].name, "computer_use");
+            let req = DesktopRequest::parse(&calls[0].json()).unwrap();
+            let route = super::super::Route::choose(&req.target_app, req.browser_mode, &req.goal).unwrap();
+            assert!(matches!(route, super::super::Route::Personal(_)));
+            assert_eq!(route.target(&req.target_app), if text.contains("Edge") { "Microsoft Edge" } else { "Google Chrome" });
+            println!("model={} tool={} target={}", cfg.agent_model, calls[0].name, route.target(&req.target_app));
+        }
+    }
 
     #[test]
     #[ignore = "requires installed Chromium and permission to launch an isolated headless process"]

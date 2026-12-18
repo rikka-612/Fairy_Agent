@@ -536,10 +536,15 @@ pub(crate) fn tools_to_responses(tools: &Value) -> Value {
     )
 }
 
-/// Tools offered on the quick path: routing to the agent, looking at the screenshot,
-/// and memory. Answering directly costs nothing extra.
+/// Select one foreground action. Reply to all other call IDs without running
+/// them on a stale view or delegating the same action a second time.
+pub(crate) fn quick_desktop_index(calls: &[ToolCall]) -> Option<usize> {
+    calls.iter().position(|c| c.name == crate::kit::COMPUTER_USE)
+}
+
+/// The short chat can run desktop operations with or without a Codex session.
 pub fn quick_tools(delegate: bool, look: bool, memory: bool) -> Option<Value> {
-    let mut tools = Vec::new();
+    let mut tools = vec![crate::kit::desktop_tool()];
     if memory {
         tools.extend(crate::memory::tools());
         tools.push(crate::kit::reader::tool_def());
@@ -1926,6 +1931,27 @@ fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn desktop_is_selected_once_even_with_parallel_delegation() {
+        let calls = ["delegate_to_agent", "computer_use", "computer_use", "look_at_screen"]
+            .map(|name| ToolCall { name:name.into(), ..Default::default() });
+        assert_eq!(quick_desktop_index(&calls), Some(1));
+        assert_eq!(quick_desktop_index(&calls[..1]), None);
+    }
+
+    #[test]
+    fn short_chat_can_operate_the_desktop_without_an_agent() {
+        for delegate in [false, true] {
+            for memory in [false, true] {
+                let menu = super::quick_tools(delegate, true, memory).unwrap();
+                let list = menu.as_array().unwrap();
+                assert_eq!(list.iter().filter(|t| t["function"]["name"] == "computer_use").count(), 1);
+                let mut names = std::collections::HashSet::new();
+                assert!(list.iter().all(|t| names.insert(t["function"]["name"].as_str().unwrap())));
+            }
+        }
+    }
 
     #[test]
     fn tool_menu_keeps_first_schema_and_non_function_entries() {

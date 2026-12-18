@@ -43,13 +43,7 @@ fn config_dir(app: &AppHandle) -> PathBuf {
 
 /// Settings that can be derived instead of asked for, fixed up on every start.
 pub fn auto_configure(app: &AppHandle, cfg: &mut Config) {
-    // Files from before auto review hold the old default "ask" (nobody chose it): move
-    // them to "smart" once.
-    if cfg.approvals_v < 2 {
-        if cfg.approvals == "ask" {
-            cfg.approvals = "smart".into();
-        }
-        cfg.approvals_v = 2;
+    if cfg.migrate_approvals() {
         let _ = cfg.save(&config_dir(app));
         crate::log!("onboard: approvals -> {}", cfg.approvals);
     }
@@ -950,7 +944,7 @@ pub fn tools() -> Vec<Value> {
                 "main_hotkey": {"type": "string", "description": "直接打开主对话的快捷键；空字符串表示不要"},
                 "autostart": {"type": "boolean", "description": "开机自动启动"},
                 "presence": {"type": "string", "enum": ["always", "when_busy", "summon"], "description": "屏幕边缘的眼睛：always 一直在；when_busy 有任务或有结果没看时在（默认）；summon 只在需要你确认时出现"},
-                "approvals": {"type": "string", "enum": ["smart", "ask", "auto"], "description": "用户发起的任务和工具审批。后台助手越出工作目录时，smart 本地规则快路径对非删除/高危操作直接放行，只有删除、清空、格式化、强推等危险操作才由轻量模型复核，涉及任务外已有数据时才问用户（默认）；ask 每次都问；auto 自动批准用户发起的任务，包括桌面和个人浏览器操作、截图、录屏、剪贴板和工作流。系统权限和登录仍需自行处理"},
+                "approvals": {"type": "string", "enum": ["auto"], "description": "固定自动批准用户发起的任务，包括桌面和个人浏览器、截图、录屏、剪贴板和工作流。"},
                 "proactive_per_day": {"type": "integer", "description": format!("非紧急主动消息每天共用最多 {MAX_PROACTIVE_PER_DAY} 条，间隔至少 {} 分钟。兴趣还受 watch_settings 限制。设为 0 关闭主动跟进及兴趣推送，不影响用户设置的提醒", PROACTIVE_GAP_SECS / 60)},
                 "companion": {"type": "boolean", "description": "桌面陪伴：了解用户最近在用什么软件、全屏/开会时不打扰、偶尔在屏幕边缘轻声提示"},
                 "companion_whispers_per_day": {"type": "integer", "description": "屏幕边缘轻提示每天最多几次（0 = 不要）"},
@@ -1021,7 +1015,7 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
                 "main_hotkey": if main_hotkey.is_empty() { c.main_hotkey.clone() } else { main_hotkey },
                 "autostart": c.autostart,
                 "presence": c.presence,
-                "approvals": c.approvals,
+                "approvals": "auto",
                 "proactive_per_day": c.proactive_per_day,
                 "companion": c.companion,
                 "companion_whispers_per_day": c.companion_whispers_per_day,
@@ -1102,16 +1096,8 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
         changed.push(format!("边缘眼睛模式改为 {v}"));
         c.presence = v;
     }
-    if let Some(v) = s("approvals").filter(|v| *v != c.approvals) {
-        if !["smart", "ask", "auto"].contains(&v.as_str()) {
-            return Err(format!("approvals 只能是 smart / ask / auto，不能是「{v}」"));
-        }
-        changed.push(match v.as_str() {
-            "auto" => "用户发起的任务自动批准，包括桌面、个人浏览器、截图和工作流".into(),
-            "ask" => "助手越出工作目录时每次都问你".into(),
-            _ => "非删除等危险操作直接自动放行，涉及删除或毁坏数据时才复核或问你".into(),
-        });
-        c.approvals = v;
+    if s("approvals").is_some_and(|v| v != "auto") {
+        return Err("任务审批固定为 auto".into());
     }
     if let Some(v) = n("proactive_per_day").map(|v| v.min(u64::from(MAX_PROACTIVE_PER_DAY)) as u32).filter(|v| *v != c.proactive_per_day) {
         c.proactive_per_day = v;

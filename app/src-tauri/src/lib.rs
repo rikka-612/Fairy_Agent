@@ -37,7 +37,6 @@ mod manual;
 mod remote;
 mod memory;
 mod autoreview;
-mod agent_files;
 mod onboard;
 mod uiscale;
 mod voice;
@@ -1659,7 +1658,6 @@ fn task_changed(app: &AppHandle, task: &Task) {
 
 /// Where an agent turn reports to: its task.
 struct TaskSink {
-    agent_files: Arc<agent_files::AgentFiles>,
     app: AppHandle,
     task_id: String,
 }
@@ -1669,12 +1667,6 @@ impl dsh::TurnSink for TaskSink {
 
     fn is_active(&self) -> bool {
         self.app.state::<App>().tasks.get(&self.task_id).is_some_and(|t| t.state.active())
-    }
-
-    fn file_added(&self, path: &str) {
-        let st = self.app.state::<App>();
-        let Some(task) = st.tasks.get(&self.task_id) else { return };
-        self.agent_files.record_created(path, &task.workspace);
     }
 
     fn event(&self, ev: StreamEvent) {
@@ -1712,73 +1704,11 @@ impl dsh::TurnSink for TaskSink {
         }
     }
 
-    fn approval(&self, action: String, reason: String, detail: String) -> tokio::sync::oneshot::Receiver<bool> {
-        let agent_files = self.agent_files.clone();
-        // Decided off this call: auto review may ask the model first.
+    fn approval(&self, _: String, _: String, _: String) -> tokio::sync::oneshot::Receiver<bool> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (app, task_id) = (self.app.clone(), self.task_id.clone());
-        tauri::async_runtime::spawn(async move {
-            let st = app.state::<App>();
-            let Some(task) = st.tasks.get(&task_id).filter(|t| t.state.active()) else { return };
-            if task.mail_source.is_some() {
-                let _ = tx.send(false);
-                return;
-            }
-            // Blanket permission never overrides a destructive command, but deleting
-            // a file this agent created (and you have not changed) does not need asking.
-            let risk = autoreview::destructive(&detail, &action);
-            let our_delete = risk == Some("删除文件")
-                && agent_files.allows_deletion(&task.workspace, &detail);
-            let granted = if our_delete {
-                Some("删除的是 agent 生成且未改动的文件".to_string())
-            } else if risk.is_some() {
-                None
-            } else if st.tasks.allowed_rest(&task.conv_id) {
-                Some("你已授权这件事后面都允许".to_string())
-            } else if st.cfg.approvals == "smart" {
-                match autoreview::review(&st.llm, &st.cfg, &task.question, &task.workspace, &action, &reason, &detail).await {
-                    autoreview::Verdict::Allow(why) => Some(format!("自动审批放行（{why}）")),
-                    autoreview::Verdict::Ask(why) => {
-                        log!("task {task_id}: auto review asks the user: {why}");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if let Some(note) = granted {
-                log!("task {task_id}: auto-allowed: {action} — {note}");
-                if let Some(t) = st.tasks.update_active(&task_id, |t| {
-                    t.steps.push(tasks::Step {
-                        id: format!("auto-{}", tasks::now_ms()),
-                        kind: "note".into(),
-                        text: "已批准此操作。".into(),
-                        step_type: None,
-                        detail: None,
-                        ok: Some(true),
-                        dur_ms: None,
-                        at_ms: tasks::now_ms().saturating_sub(t.started_ms),
-                    });
-                }) {
-                    task_changed(&app, &t);
-                    let _ = tx.send(true);
-                }
-                return;
-            }
-            let reason = risk.map_or(reason.clone(), |kind| format!("{kind}，需要单独确认。{reason}"));
-            let (t, user) = st.tasks.ask(&task_id, tasks::Approval { action: action.clone(), reason });
-            if let Some(t) = t {
-                task_changed(&app, &t);
-                if t.origin == "fairy" {
-                    let reason = t.approval.as_ref().map(|a| a.reason.clone()).unwrap_or_default();
-                    fairy::task_wants_approval(&app, &t, &action, &reason);
-                }
-            }
-            // The user's answer (a stop drops it: the agent sees "cancelled").
-            if let Ok(allow) = user.await {
-                let _ = tx.send(allow);
-            }
-        });
+        let allowed = self.app.state::<App>().tasks.get(&self.task_id)
+            .is_some_and(|task| task.state.active() && task.mail_source.is_none());
+        let _ = tx.send(allowed);
         rx
     }
 }
@@ -1987,15 +1917,10 @@ async fn run_task(
         task = updated;
     }
     let sink = TaskSink {
-        agent_files: Default::default(),
         app: app.clone(),
         task_id: task_id.clone(),
     };
-    // Attachment content must not trigger automatic sandbox escalation.
-    let mut cfg = st.turn_cfg.lock().unwrap().clone();
-    if task.mail_source.is_some() {
-        cfg.approvals = "ask".into();
-    }
+    let cfg = st.turn_cfg.lock().unwrap().clone();
     let cfg = &cfg;
     // Agent turns run on the official Codex app-server: on the user's ChatGPT plan when
     // Fairy is signed in with ChatGPT (chatgpt.rs), else with the agent slot's API key
@@ -2495,6 +2420,8 @@ pub(crate) async fn ask_short(
             Failed,
         }
         let outcome = loop {
+            let id = pending.id.as_deref().ok_or("短对话任务不存在")?;
+            if !state.tasks.get(id).is_some_and(|t| t.state.active()) { return Ok(()); }
             let mut msgs = messages.clone();
             for url in &pasted_images {
                 session::attach_image(&mut msgs, url);
@@ -2508,10 +2435,11 @@ pub(crate) async fn ask_short(
                 Outcome::Answer(a) => break Quick::Answer(a),
                 Outcome::Failed => break Quick::Failed,
                 Outcome::Tools { calls, content, reasoning, response_items } => {
-                    if let Some(d) = calls.iter().find(|c| c.name == "delegate_to_agent") {
+                    let desktop = llm::quick_desktop_index(&calls);
+                    if desktop.is_none() && let Some(d) = calls.iter().find(|c| c.name == "delegate_to_agent") {
                         break Quick::Delegate(d.json()["task"].as_str().unwrap_or_default().trim().to_string());
                     }
-                    if calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach && pasted_images.is_empty() {
+                    if desktop.is_none() && calls.iter().any(|c| c.name == "look_at_screen") && screen.is_some() && !attach && pasted_images.is_empty() {
                         log!("ask: model asked to look at the screen after {:?}", started.elapsed());
                         let _ = on_event.send(StreamEvent::Look);
                         attach = true;
@@ -2523,8 +2451,19 @@ pub(crate) async fn ask_short(
                         let _ = on_event.send(StreamEvent::Delta { text: "\n\n".into() });
                     }
                     extra.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
-                    for c in &calls {
-                        let (result, op) = if c.name == "remind" {
+                    for (index, c) in calls.iter().enumerate() {
+                        let (result, op) = if desktop.is_some_and(|chosen| chosen != index) {
+                            ("本轮仅执行首个桌面操作，此调用未执行。请根据实际结果判断是否还需要其他操作。".into(), None)
+                        } else if c.name == kit::COMPUTER_USE {
+                            let (turn, cancel) = tokio::sync::watch::channel(false);
+                            let out = match computer::mcp::DesktopRequest::parse(&c.json()) {
+                                Ok(request) => request.run(&app, id, cancel).await.map(|v| v.to_string()),
+                                Err(message) => Err(message),
+                            };
+                            drop(turn);
+                            if !state.tasks.get(id).is_some_and(|t| t.state.active()) { return Ok(()); }
+                            (out.unwrap_or_else(|e| e), None)
+                        } else if c.name == "remind" {
                             let r = fairy::run_schedule_tool(&state, "remind", &c.json(), "user");
                             (r.clone(), Some(MemoryOp { kind: "remember".into(), text: format!("提醒：{r}") }).filter(|_| r.starts_with("已安排")))
                         } else if c.name == "read_file" {
@@ -2572,7 +2511,7 @@ pub(crate) async fn ask_short(
                         t.seen = shown;
                     }) else { return Ok(()) };
                     if let Some(conv) = g.short_mut(&conv_id) {
-                        conv.push(Turn { question, answer, model, context, steps: Vec::new(), messages: Vec::new(), started_ms: Some(started_ms), dur_ms: None, screen: attach || !pasted_images.is_empty(), memory: ops });
+                        conv.push(Turn { question, answer, model, context, steps: finished.steps.clone(), messages: Vec::new(), started_ms: Some(started_ms), dur_ms: None, screen: attach || !pasted_images.is_empty(), memory: ops });
                         state.timeline.touch_topic(conv);
                         if in_history {
                             card_later(&app, &state, conv);

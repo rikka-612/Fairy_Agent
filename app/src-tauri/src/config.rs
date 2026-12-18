@@ -77,9 +77,9 @@ pub struct Config {
     /// Empty means auto-detect from env / system proxy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_proxy: String,
-    /// User-directed agent, desktop and workflow approvals: smart, ask or auto.
+    /// Compatibility with existing settings files. User tasks always run automatically.
     pub approvals: String,
-    /// Version of the `approvals` default this file was written with (2: "smart").
+    /// Last migration of the legacy approval setting.
     pub approvals_v: u32,
     /// When the eye stays at the screen edge: "always", "when_busy" (while a task runs
     /// or a result waits to be seen), or "summon" (only briefly after dismissing).
@@ -140,8 +140,8 @@ impl Default for Config {
             agent_fallback_key: true,
             prefer_api_key: false,
             codex_proxy: String::new(),
-            approvals: "smart".into(),
-            approvals_v: 2,
+            approvals: "auto".into(),
+            approvals_v: 3,
             presence: "when_busy".into(),
             proactive_per_day: MAX_PROACTIVE_PER_DAY,
             scout_custom_search: false,
@@ -207,6 +207,13 @@ pub fn set_pacing(p: &Pacing) {
 }
 
 impl Config {
+    pub(crate) fn migrate_approvals(&mut self) -> bool {
+        if self.approvals == "auto" && self.approvals_v >= 3 { return false; }
+        self.approvals = "auto".into();
+        self.approvals_v = self.approvals_v.max(3);
+        true
+    }
+
     /// High-intelligence model for main chat, Computer Use, and deep mode.
     /// Falls back to `model` if `deep_model` is empty.
     pub fn deep_model(&self) -> &str {
@@ -345,6 +352,20 @@ pub fn is_domestic_base_url(base_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_settings_converge_on_auto() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.approvals, "auto");
+        assert!(!cfg.migrate_approvals());
+        for mode in ["smart", "ask", "", "unknown"] {
+            cfg.approvals = mode.to_owned();
+            cfg.approvals_v = 2;
+            assert!(cfg.migrate_approvals());
+            assert_eq!(cfg.approvals, "auto");
+            assert!(!cfg.migrate_approvals());
+        }
+    }
 
     #[test]
     fn old_config_routes_every_slot_and_model_to_primary() {

@@ -1,8 +1,7 @@
-//! Cross-platform, consent-gated Computer Use engine (macOS + Windows).
+//! Cross-platform Computer Use engine (macOS + Windows).
 //!
 //! Architecture:
-//! - The caller checks the concrete task. A task requiring confirmation stays
-//!   in NeedsApproval until the user accepts its app-specific card.
+//! - The caller verifies the task source. User tasks run immediately.
 //! - Resolution / DPI / multi-monitor independent coordinates:
 //!   Every `observe` captures the target window's OS screen rect `(x, y, w, h)` and maps
 //!   both Accessibility/UIA element frames and visual screenshot actions into a single
@@ -65,11 +64,13 @@ pub(crate) use platform::{foreground_window as live_front,window_geometry as liv
 use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};
 use crate::session::{self, Conversation, Turn};
-use crate::tasks::{self, Approval, Step, Task, TaskState};
+use crate::tasks::{self, Step, Task, TaskState};
 use crate::{fairy, task_changed, App};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+#[cfg(all(test, windows))]
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
@@ -151,8 +152,6 @@ impl ModelErrors {
 /// cached prefix never got past it; folding in batches keeps it the same for a while.
 const FOLD_SLACK: usize = 4;
 const KEEP_TREES: usize = 4;
-/// An unanswered consent card expires after this long.
-const CONSENT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// In-chat consent card metadata attached to Fairy's message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -327,9 +326,6 @@ pub struct ComputerUse {
     run_lock: tokio::sync::Mutex<()>,
     /// Per-task cancellation flags (`stop_task` sets this to true).
     stops: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Tasks whose pending approval is a Computer Use consent: only the user's click on
-    /// the card may answer those, never Fairy's `answer_approval`.
-    consents: Mutex<HashSet<String>>,
     /// Live headless CDP session (exposed to the built-in Fairy Browser window).
     active_cdp: Mutex<Option<Arc<Mutex<cdp::CdpSession>>>>,
     /// Pending user hand-off (reason + resume signal) when CDP pauses for login/CAPTCHA.
@@ -344,7 +340,6 @@ impl ComputerUse {
         Self {
             run_lock: tokio::sync::Mutex::new(()),
             stops: Mutex::default(),
-            consents: Mutex::default(),
             active_cdp: Mutex::default(),
             cdp_handoff: Mutex::default(),
             asks: Mutex::default(),
@@ -369,7 +364,7 @@ impl ComputerUse {
         self.stops.lock().unwrap().remove(task_id);
     }
 
-    /// Whether `task_id` is waiting on a Computer Use consent card.
+    /// Whether a desktop task needs an answer to a question.
     pub fn is_asking(&self, task_id: &str) -> bool {
         self.asks.lock().unwrap().contains_key(task_id)
     }
@@ -382,25 +377,12 @@ impl ComputerUse {
         }
     }
 
-    pub fn is_consent(&self, task_id: &str) -> bool {
-        self.consents.lock().unwrap().contains(task_id)
-    }
 }
 
-/// Both desktop and isolated browser tasks use the same decision.
-pub enum RequestResult {
-    AutoStarted(Task),
-    NeedsConsent(Task, ComputerConsent),
-}
-
-/// The caller has already verified scope. Never infer authority from the app name.
-pub(crate) fn request(app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool, route: Route) -> RequestResult {
-    request_task(app, title, target_app, goal, reason, confirm, route).0
-}
-
-fn request_task(
-    app: &AppHandle, title: &str, target_app: &str, goal: &str, reason: &str, confirm: bool, route: Route,
-) -> (RequestResult, tauri::async_runtime::JoinHandle<()>) {
+/// Start a main-chat desktop task. Short chats run the same executor inline.
+pub(crate) fn request(
+    app: &AppHandle, title: &str, target_app: &str, goal: &str, route: Route,
+) -> Task {
     let target_app = route.target(target_app);
     let use_cdp = route == Route::Isolated;
     let personal = matches!(route,Route::Personal(_));
@@ -431,68 +413,23 @@ fn request_task(
         })
         .unwrap_or(t);
 
-    if !confirm {
-        let stop = st.computer.register_stop(&t.id);
-        task_changed(app, &t);
-        let worker = tauri::async_runtime::spawn(run_authorized(
-            app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop, route,
-        ));
-        return (RequestResult::AutoStarted(t), worker);
-    }
-
-    let approval = Approval {
-        action: if personal {format!("操作你的 {target_app} 窗口（使用现有登录态）")} else {format!("使用 Computer Use 操作「{target_app}」")},
-        reason: if reason.trim().is_empty() { goal.to_string() } else { reason.to_string() },
-    };
-    let stop_flag = st.computer.register_stop(&t.id);
-    st.computer.consents.lock().unwrap().insert(t.id.clone());
-    let (maybe_t, rx) = st.tasks.ask(&t.id, approval);
-    let t = maybe_t.unwrap_or(t);
+    let stop = st.computer.register_stop(&t.id);
     task_changed(app, &t);
-
-    let consent = ComputerConsent {
-        task_id: t.id.clone(),
-        app: if personal {format!("个人浏览器 · {target_app}")} else {target_app.to_string()},
-        goal: goal.to_string(),
-        decision: None,
-    };
-
-    let worker = tauri::async_runtime::spawn(run_after_consent(
-        app.clone(),
-        t.id.clone(),
-        conv.id.clone(),
-        target_app.to_string(),
-        goal.to_string(),
-        rx,
-        stop_flag,
-        route,
+    tauri::async_runtime::spawn(run_authorized(
+        app.clone(), t.id.clone(), conv.id.clone(), target_app.to_string(), goal.to_string(), stop, route,
     ));
-
-    (RequestResult::NeedsConsent(t, consent), worker)
+    t
 }
 
-async fn run_cdp_task(
-    app: AppHandle,
-    task_id: String,
-    conv_id: String,
-    target_app: String,
-    goal: String,
-    stop_flag: Arc<AtomicBool>,
+async fn run_authorized(
+    app: AppHandle, task_id: String, conv_id: String, target_app: String,
+    goal: String, stop_flag: Arc<AtomicBool>, route: Route,
 ) {
     let st = app.state::<App>();
     let _guard = st.computer.run_lock.lock().await;
-    if stop_flag.load(Ordering::SeqCst) {
-        st.computer.unregister_stop(&task_id);
-        finish_task(&app, &task_id, &conv_id, TaskState::Stopped, String::new(), Some("已停止".into()));
-        return;
-    }
-
-    // CDP runs silently in the background: show status in Dock, no full-screen blue border.
-    crate::cu_overlay::start(&app, &task_id, &target_app, false);
-    let outcome = execute_cdp_loop(&app, &task_id, &target_app, &goal, &stop_flag).await;
-    crate::cu_overlay::end(&app);
+    let result = execute_authorized(&app, &task_id, &target_app, &goal, &stop_flag, route).await;
     st.computer.unregister_stop(&task_id);
-    match outcome {
+    match result {
         Ok(summary) => finish_task(&app, &task_id, &conv_id, TaskState::Done, summary, None),
         Err(err) if stop_flag.load(Ordering::SeqCst) => {
             finish_task(&app, &task_id, &conv_id, TaskState::Stopped, String::new(), Some(err))
@@ -501,118 +438,48 @@ async fn run_cdp_task(
     }
 }
 
-async fn run_after_consent(
-    app: AppHandle,
-    task_id: String,
-    conv_id: String,
-    target_app: String,
-    goal: String,
-    consent_rx: oneshot::Receiver<bool>,
-    stop_flag: Arc<AtomicBool>,
-    route: Route,
-) {
-    let st = app.state::<App>();
-
-    // Mandatory consent gate: nothing touches the OS until the user says yes. A card left
-    // unanswered expires, so the eye does not stay amber (and the task pending) forever.
-    let answer = tokio::time::timeout(CONSENT_TTL, consent_rx).await;
-    let expired = answer.is_err();
-    if expired {
-        st.tasks.drop_approval(&task_id);
+/// The caller owns the desktop lock and task lifetime. Inline calls return to
+/// the original short conversation without settling it or publishing to Fairy.
+async fn execute_authorized(
+    app: &AppHandle, task_id: &str, target_app: &str, goal: &str,
+    stop: &Arc<AtomicBool>, route: Route,
+) -> Result<String, String> {
+    if stop.load(Ordering::SeqCst) {
+        return Err("已停止".into());
     }
-    let allowed = matches!(answer, Ok(Ok(true)));
-    st.computer.consents.lock().unwrap().remove(&task_id);
-
-    let stopped = stop_flag.load(Ordering::SeqCst);
-    let decision = match (allowed && !stopped, expired) {
-        (true, _) => "allowed",
-        (false, true) => "expired",
-        _ => "refused",
-    };
-    st.fairy.set_computer_decision(&task_id, decision);
-    let _ = app.emit("main:changed", ());
-
-    if !allowed || stopped {
-        st.computer.unregister_stop(&task_id);
-        let why = if expired {
-            "授权请求超时未确认，已取消"
-        } else if allowed || stopped {
-            "已停止"
-        } else {
-            "用户拒绝了 Computer Use 授权"
-        };
-        if let Some(t) = st.tasks.update(&task_id, |t| {
-            t.state = TaskState::Stopped;
-            t.approval = None;
-            t.error = Some(why.into());
-            t.ended_ms = Some(tasks::now_ms());
-            t.seen = true;
-            t.settled = true;
-        }) {
-            // Leave a line in its conversation, or the history keeps an empty "进行中" entry.
-            append_turn(&app, &conv_id, &t, why.to_string());
-            task_changed(&app, &t);
-        }
-        return;
-    }
-
-    run_authorized(app, task_id, conv_id, target_app, goal, stop_flag, route).await;
-}
-
-async fn run_authorized(
-    app: AppHandle, task_id: String, conv_id: String, target_app: String,
-    goal: String, stop_flag: Arc<AtomicBool>, route: Route,
-) {
     if route == Route::Isolated {
-        return run_cdp_task(app, task_id, conv_id, target_app, goal, stop_flag).await;
+        crate::cu_overlay::start(app, task_id, target_app, false);
+        let result = execute_cdp_loop(app, task_id, target_app, goal, stop).await;
+        crate::cu_overlay::end(app);
+        return result;
     }
-    let st = app.state::<App>();
-    let _guard = st.computer.run_lock.lock().await;
-    if stop_flag.load(Ordering::SeqCst) {
-        st.computer.unregister_stop(&task_id);
-        finish_task(&app, &task_id, &conv_id, TaskState::Stopped, String::new(), Some("已停止".into()));
-        return;
-    }
-
     #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        st.computer.unregister_stop(&task_id);
-        finish_task(&app, &task_id, &conv_id, TaskState::Failed, String::new(), Some("Computer Use 目前仅支持 macOS 与 Windows。".into()));
-        return;
-    }
+    return Err("Computer Use 目前仅支持 macOS 与 Windows。".into());
 
     #[cfg(any(target_os = "macos", windows))]
     {
-        if let Err(msg) = platform::check_permission() {
-            st.computer.unregister_stop(&task_id);
-            finish_task(&app, &task_id, &conv_id, TaskState::Failed, String::new(), Some(msg));
-            return;
-        }
-
-        // Desktop Computer Use: show surrounding blue glow + "Fairy is using" banner + Esc stop.
-        crate::cu_overlay::start(&app, &task_id, &target_app, true);
-        let outcome = async {
+        platform::check_permission()?;
+        crate::cu_overlay::start(app, task_id, target_app, true);
+        let result = async {
             if matches!(route, Route::Personal(_)) {
-                let name = target_app.clone();
-                let (ok, msg) = actions::launch(&app, &stop_flag, move || platform::open_app(&name)).await;
-                if !ok {
-                    return Err(msg);
-                }
+                let name = target_app.to_owned();
+                let (ok, msg) = actions::launch(app, stop, move || platform::open_app(&name)).await;
+                if !ok { return Err(msg); }
             }
-            execute_loop(&app, &task_id, &target_app, &goal, &stop_flag, None).await
+            execute_loop(app, task_id, target_app, goal, stop, None).await
         }.await;
-        crate::cu_overlay::end(&app);
+        crate::cu_overlay::end(app);
         #[cfg(windows)]
         let _ = tokio::task::spawn_blocking(platform::release).await;
-        st.computer.unregister_stop(&task_id);
-        match outcome {
-            Ok(summary) => finish_task(&app, &task_id, &conv_id, TaskState::Done, summary, None),
-            Err(err) if stop_flag.load(Ordering::SeqCst) => {
-                finish_task(&app, &task_id, &conv_id, TaskState::Stopped, String::new(), Some(err))
-            }
-            Err(err) => finish_task(&app, &task_id, &conv_id, TaskState::Failed, String::new(), Some(err)),
-        }
+        result
     }
+}
+
+// A single short-chat task may invoke the executor repeatedly. Model call IDs
+// can restart from zero each time, so timeline IDs must be unique independently.
+fn execution_step(prefix: &str, round: impl std::fmt::Display, call: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!("{prefix}-{round}-{call}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
 fn finish_task(app: &AppHandle, task_id: &str, conv_id: &str, state: TaskState, answer: String, error: Option<String>) {
@@ -1526,7 +1393,7 @@ async fn execute_loop(
                     }
                     steps += 1;
                     checkpoint.steps = steps;
-                    let id = format!("cu-{round}-recovery");
+                    let id = execution_step("cu", round, "recovery");
                     push_step(app, task_id, &id, "核对并撤销最近一次本地编辑");
                     let t = std::time::Instant::now();
                     let result = undo.apply(control, &desktop, &mut last_obs, &mut snapshot_id, stop).await;
@@ -1594,7 +1461,7 @@ async fn execute_loop(
                     }
                     let args = c.json();
                     observer.before_tool();
-                    let step_id = format!("cu-{round}-{}", c.id);
+                    let step_id = execution_step("cu", round, &c.id);
                     let step_label = format_step(&c.name, &args);
                     let started = std::time::Instant::now();
                     push_step(app, task_id, &step_id, &step_label);
@@ -2469,7 +2336,7 @@ async fn execute_cdp_loop(
                     }
                     let args = c.json();
                     observer.before_tool();
-                    let step_id = format!("cdp-{round}-{}", c.id);
+                    let step_id = execution_step("cdp", round, &c.id);
                     let label = format_step(&c.name, &args);
                     let t0 = std::time::Instant::now();
                     if let Some(t) = st.tasks.update_active(task_id, |t| {
@@ -3342,6 +3209,12 @@ fn end_step(app: &AppHandle, task_id: &str, step_id: &str, ok: bool, dur_ms: u64
 #[cfg(test)]
 mod tests {
     use super::{is_browser_name, names_match, norm_to_screen, screen_rect_to_norm, StallGuard};
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn repeated_desktop_calls_have_distinct_step_ids() {
+        assert_ne!(super::execution_step("cu", 1, "call_0"), super::execution_step("cu", 1, "call_0"));
+    }
 
     #[cfg(any(target_os = "macos", windows))]
     #[test]

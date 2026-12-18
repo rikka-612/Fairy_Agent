@@ -18,16 +18,16 @@ It's a personal project. I use it every day, but expect rough edges.
 
 - **Answer questions about what's on screen.** It reads the window title, the selection and the current path. It only takes a screenshot when the question needs one, or when you paste an image.
 - **Inline diagrams and charts.** Ask how something works and Fairy draws clean diagrams (`svg`) and charts (`plot`) directly in chat, styled automatically for dark and light themes.
-- **Background tasks (Codex).** Organizing files, running commands, researching web pages, or reading through a repo in the background while you keep chatting. Non-destructive requests are auto-approved via a local fast path; destructive operations (deletions, formatting, force-pushes, etc.) are reviewed or sent to you for confirmation. Interrupted tasks resume automatically after sleep or restart.
+- **Background tasks (Codex).** Organizing files, running commands, researching web pages, or reading through a repo in the background while you keep chatting. Fairy automatically approves requests from your tasks, including file changes and commands outside the workspace. Interrupted tasks resume automatically after sleep or restart.
 - **Background browser & extension.** Web tasks that need clicking, form-filling or downloading run silently in Fairy's own isolated Chrome/Edge profile (CDP) without touching your daily browser, saving downloads to `Downloads/Fairy` and pausing for you whenever login or a CAPTCHA appears. An optional browser extension (`browser-extension/`) also lets Fairy read your active tab or run saved workflows in your own browser.
-- **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Desktop sessions ask for confirmation by default. With automatic approvals, user-requested tasks start directly. `Esc` stops it at any time.
+- **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Short chats run desktop actions directly and keep the steps in the same conversation. `Esc` stops it at any time.
 - **Built-in local toolkit (Fairy Kit) & custom tools.** File search, reversible batch organization, compression, format conversion (including Office/PDF), printing, QR codes, screenshots/recording/annotation, OCR, clipboard history, folder watching, and academic paper lookup—all shared with Codex tasks over a local MCP server. Fairy can also write and install reusable `x_*` script tools (auto-audited before installation).
 - **WeChat, QQ, mail and calendar.** Chat with Fairy and dispatch tasks from personal WeChat (including sending files back to your phone) or your own official QQ bot. Connect an IMAP account (QQ, 163, Gmail, iCloud, etc.) to surface important mail and add calendar invites in the right time zone.
 - **Voice input.** Type `/key voice` to [configure Doubao](docs/fairy-live.md#配置) for cloud transcription. The new key takes effect on the next recording. With the Live mic on, finalized sentences become commands. Chat dictation stays editable and uses local Whisper when no speech key is configured.
 - **Memory.** Conversations and facts it learns about you go into a local SQLite database, searched by full text plus vectors. Every so often it reviews them and drops what's out of date.
 - **Keep track of things you're interested in.** Mention a band's tour or a game's redeem codes and it checks every 12 to 72 hours. When something new turns up, it tells you with the source link.
 - **Stay out of the way.** While you're full screen or focused, non-urgent notices wait until you're back.
-- **Change its own settings.** There's no settings page. To change the hotkey, model, approval policy, or install skills, just ask Fairy.
+- **Change its own settings.** There's no settings page. To change the hotkey or model, or to install skills, just ask Fairy.
 
 ## Download
 
@@ -73,7 +73,7 @@ app/src-tauri/
   src/
     fairy.rs          main conversation, persona (soul.md), and tool permissions
     dsh.rs            Codex app-server background tasks
-    autoreview.rs     local fast-path + model review for agent approvals
+    autoreview.rs     command classification for unattended events and browser routing
     chatgpt.rs        ChatGPT plan sign-in (SIWC) and Responses API routing
     computer/         Desktop Computer Use (macOS AX / Windows UIA) & background CDP browser
     kit/              built-in local tools, local MCP server, and custom x_* tools
@@ -90,7 +90,7 @@ app/src-tauri/
 
 ## Privacy and safety
 
-Chats, memory and cached mail are all stored locally. Mail passwords and tokens go in the system keychain. Content from email and web pages is treated as untrusted: interest tracking has no tools and can't put links in its own text, and acting on external content needs a click from you. Automatic approvals apply to user-requested desktop actions, including screenshots, screen recording and personal browser control.
+Chats, memory and cached mail are all stored locally. Mail passwords and tokens go in the system keychain. Content from email and web pages is treated as untrusted: interest tracking has no tools and can't put links in its own text, and acting on external content needs a click from you. User tasks run with automatic approval, including screenshots, screen recording and personal browser control. System permissions and sign-in still apply.
 
 ## Credits
 

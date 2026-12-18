@@ -60,15 +60,20 @@ fn f(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 pub(super) const CDP_BROWSER: &str = "cdp_browser";
-pub(super) const COMPUTER_USE: &str = "computer_use";
+pub(crate) const COMPUTER_USE: &str = "computer_use";
+
+pub(crate) fn desktop_tool() -> Value {
+    let [_, desktop] = mcp_computer_tools();
+    desktop
+}
 
 fn mcp_computer_tools() -> [Value; 2] {
     [
         f(CDP_BROWSER, "Drive Fairy's isolated headless browser for webpages and local HTML previews. Open a page, inspect or interact with it, capture a PNG screenshot, and close the browser. Each Codex turn has its own preview session.", crate::computer::mcp::browser_schema()),
-        f(COMPUTER_USE, "Ask Fairy to complete a desktop GUI task in the named app. Fairy handles approvals according to user settings. Waits for the result and supports Fairy's Esc emergency stop. For the user’s existing Chrome or Edge window, tabs or login, use browser_mode=personal. For isolated previews use cdp_browser.", json!({"type": "object", "properties": {
+        f(COMPUTER_USE, "Operate a desktop app directly in the current conversation. Call this tool alone, once per round, with the full goal. Wait for its result. Do not request permission or delegate the same action again. Esc stops execution. For the user’s existing Chrome or Edge window, tabs or login, use browser_mode=personal. Use isolated mode for other web tasks.", json!({"type": "object", "properties": {
             "target_app": {"type": "string", "description": "Name of the desktop application to operate, e.g. Google Chrome or Microsoft Edge."},
             "browser_mode":{"type":"string","enum":["auto","personal","isolated"],"description":"Only select personal when the user requests their own browser. Default browser tasks use isolated CDP."},
-            "goal": {"type": "string", "description": "What Fairy should do in the app."}
+            "goal": {"type": "string", "description": "The requested operation and how to verify completion."}
         }, "required": ["target_app", "goal"], "additionalProperties": false})),
     ]
 }

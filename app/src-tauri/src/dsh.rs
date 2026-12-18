@@ -7,9 +7,7 @@
 //! - Each conversation maps to a Codex thread persisted under Fairy's own `CODEX_HOME`,
 //!   resumed with `thread/resume` on follow-ups.
 //! - Codex runs in its `workspace-write` sandbox and asks for approval only when leaving
-//!   it. Under `approvals: "smart"`, non-destructive requests are accepted synchronously
-//!   inline without spawning a review task or writing to SQLite; destructive-looking
-//!   requests go through `TurnSink::approval` (model check, then the user).
+//!   it. The active task answers inline without a separate reviewer or approval UI.
 
 use crate::config::Config;
 use crate::llm::StreamEvent;
@@ -37,7 +35,7 @@ const DEVELOPER_INSTRUCTIONS: &str = "Use Fairy's public research tools on fairy
     Close the preview when finished. If the tool is unavailable, verify statically. \
     You also have Fairy's `computer_use` MCP tool for desktop GUI tasks in a named app. \
     When the user asks for their own Chrome or Edge, existing tabs or login, use computer_use with browser_mode=personal and target_app set to Google Chrome, Microsoft Edge, or browser if unspecified. \
-    Fairy handles approvals according to the user's setting. Do not request duplicate approval. Esc stops desktop actions. \
+    Run computer_use directly in this conversation. Return the result here without asking Fairy for permission. Esc stops desktop actions. \
     Never invoke /Applications/Google Chrome.app, Google Chrome, or any system desktop browser binary \
     from shell, Python, or Node scripts, even in headless mode or with --user-data-dir. \
     Never kill or quit a user browser from these scripts. \
@@ -53,12 +51,7 @@ pub trait TurnSink: Send + Sync {
     fn event(&self, ev: StreamEvent);
     fn is_active(&self) -> bool;
     fn task_id(&self) -> Option<&str> { None }
-    /// A file was created by the agent (fileChange kind `add`).
-    fn file_added(&self, _path: &str) {}
-
-    /// The runtime wants to do something outside its sandbox: ask the user. The
-    /// receiver yields the answer, or an error if the task is stopped meanwhile.
-    /// `detail`: the full command / arguments, for auto review.
+    /// Resolve sandbox requests against the active task and its source.
     fn approval(&self, action: String, reason: String, detail: String) -> oneshot::Receiver<bool>;
 }
 
@@ -435,7 +428,7 @@ impl Dsh {
 
         let thread_params = |extra: Value| {
             // "never" makes Codex reject sandbox exceptions. Let it ask Fairy,
-            // which answers inline in auto mode without opening an approval card.
+            // which answers inline without opening an approval card.
             let mut p = json!({
                 "cwd": ws.to_string_lossy(),
                 "sandbox": "workspace-write",
@@ -491,7 +484,7 @@ impl Dsh {
             remove_temp_images();
             return Err(e);
         }
-        let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws, sink.task_id(), &cfg.approvals));
+        let kit_turn = proc.kit_client.as_ref().map(|client| client.start_turn(ws, sink.task_id()));
         crate::log!("dsh/codex-app: starting turn in {} (resume={}, warm={})", ws.display(), resume.is_some(), warm);
 
         let send_steer = |proc: &mut WarmCodex, tid: &str, expected_turn: &str, msg: &str, steer_ids: &mut HashSet<u64>| {
@@ -619,8 +612,8 @@ impl Dsh {
                 }
                 continue;
             }
-            // A request from Codex: fast-allow safe requests inline; destructive or `ask`
-            // requests go through the sink; anything else is declined.
+            // The active task answers Codex permission requests inline.
+            // Desktop browser operations must use the dedicated browser tools.
             if let Some(req_id) = msg.get("id").cloned() {
                 let p = &msg["params"];
                 let ask = match method.as_str() {
@@ -649,10 +642,6 @@ impl Dsh {
                     _ if browser_risk.is_some() => {
                         crate::log!("dsh/codex-app: declined desktop browser command");
                         json!({"id": req_id, "result": approval_result(&method, false, p)})
-                    }
-                    Some((action, _reason, detail)) if inline_fast_allow(cfg, &action, &detail) => {
-                        crate::log!("dsh/codex-app: inline fast-allow: {action}");
-                        json!({"id": req_id, "result": approval_result(&method, true, p)})
                     }
                     Some((action, reason, detail)) => {
                         let answer_rx = sink.approval(action, reason, detail);
@@ -687,14 +676,6 @@ impl Dsh {
                     }
                     let item = &params["item"];
                     let completed = method == "item/completed";
-                    if completed && item["type"].as_str() == Some("fileChange")
-                        && item["status"].as_str() == Some("completed") && item_succeeded(item) {
-                        for (path, kind) in file_change_entries(item) {
-                            if kind.eq_ignore_ascii_case("add") || kind.eq_ignore_ascii_case("create") {
-                                sink.file_added(&path);
-                            }
-                        }
-                    }
                     let id = match item["id"].as_str().filter(|id| !id.is_empty()) {
                         Some(id) => id.to_string(),
                         None if completed => format!("item-{}", steps.len()),
@@ -941,32 +922,6 @@ fn file_paths(item: &Value) -> Vec<String> {
     item["changes"].as_array().map(|changes| {
         changes.iter().filter_map(|change| change["path"].as_str().map(str::to_string)).collect()
     }).unwrap_or_default()
-}
-
-/// Paths and change kinds from a `fileChange` item.
-fn file_change_entries(item: &Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let kind_of = |info: &Value| -> String {
-        info["kind"].as_str()
-            .or_else(|| info["kind"]["type"].as_str())
-            .or_else(|| info["type"].as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
-    for key in ["changes", "fileChanges"] {
-        if let Some(arr) = item[key].as_array() {
-            for info in arr {
-                if let Some(path) = info["path"].as_str() {
-                    out.push((path.to_string(), kind_of(info)));
-                }
-            }
-        } else if let Some(obj) = item[key].as_object() {
-            for (path, info) in obj {
-                out.push((path.clone(), kind_of(info)));
-            }
-        }
-    }
-    out
 }
 
 fn clip_text(text: &str, max: usize) -> String {
@@ -1324,13 +1279,6 @@ const APP_SERVER_PLAN_PROVIDER: &[&str] = &[
     "features.multi_agent=false",
     "features.multi_agent_v2=false",
 ];
-
-/// Non-destructive requests under `approvals: "smart"` are allowed synchronously inline
-/// right inside the Codex RPC loop — no `spawn`, no `oneshot`, and no per-step DB write.
-fn inline_fast_allow(cfg: &Config, action: &str, detail: &str) -> bool {
-    crate::policy::automatic(&cfg.approvals)
-        || (cfg.approvals == "smart" && crate::autoreview::destructive(detail, action).is_none())
-}
 
 fn approval_command(command: &Value) -> String {
     if let Some(text) = command.as_str() {
@@ -1819,26 +1767,6 @@ mod tests {
         assert_eq!(crate::autoreview::destructive(&arr_detail, "修改沙盒外的文件"), None);
     }
 
-    #[test]
-    fn inline_fast_allow_only_passes_safe_requests_in_smart_mode() {
-        let mut cfg = Config::default();
-        cfg.approvals = "smart".into();
-        assert!(inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
-        assert!(inline_fast_allow(&cfg, "修改沙盒外的文件", "update: /Users/u/Desktop/out.pptx"));
-        let browser = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-        let naked = approval_command(&json!([browser, "--headless"]));
-        assert!(!inline_fast_allow(&cfg, "运行 Chrome", &naked));
-        let isolated = approval_command(&json!([browser, "--headless", "--user-data-dir=/tmp/my profile"]));
-        assert!(!inline_fast_allow(&cfg, "运行 Chrome", &isolated));
-        assert!(!inline_fast_allow(&cfg, "运行 rm -rf tmp", "rm -rf /Users/u/Desktop/tmp"));
-        assert!(!inline_fast_allow(&cfg, "修改沙盒外的文件", "delete-file: /Users/u/Desktop/old.pptx"));
-        cfg.approvals = "auto".into();
-        assert!(inline_fast_allow(&cfg, "文件修改", "delete-file: /tmp/test.txt"));
-        assert!(inline_fast_allow(&cfg, "额外权限", "network"));
-        cfg.approvals = "ask".into();
-        assert!(!inline_fast_allow(&cfg, "运行 ls -la", "ls -la /Users/u/Desktop"));
-    }
-
     struct RecordingSink {
         events: Mutex<Vec<String>>,
         approvals: Mutex<Vec<String>>,
@@ -1894,8 +1822,7 @@ mod tests {
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let dsh = Dsh::new(dir.join("dsh-home"), ws.clone());
-        let mut cfg = Config::default();
-        cfg.approvals = "ask".into();
+        let cfg = Config::default();
         let sink = RecordingSink { events: Mutex::default(), approvals: Mutex::default() };
         let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
         tauri::async_runtime::block_on(async {

@@ -2,7 +2,7 @@
 use super::{name_of, Outcome};
 use crate::{
     mcp,
-    tasks::{Approval, TaskState},
+    tasks::TaskState,
     App,
 };
 use serde_json::{json, Value};
@@ -95,39 +95,10 @@ fn private(name: &str, args: &Value) -> bool {
             }))
 }
 
-fn needs_approval(auto_approve: bool, name: &str, args: &Value) -> bool {
-    !auto_approve && private(name, args)
-}
-
-async fn confirm(app: &AppHandle, id: &str, name: &str, args: &Value) -> Result<(), String> {
-    let st = app.state::<App>();
-    let action = format!("后台任务请求使用 {name}");
-    let reason = format!("仅本次操作，参数为 {args}");
-    let (task, rx) = st.tasks.ask(
-        id,
-        Approval {
-            action: action.clone(),
-            reason: reason.clone(),
-        },
-    );
-    let task = task.ok_or("任务已停止")?;
-    crate::task_changed(app, &task);
-    if task.origin == "fairy" {
-        crate::fairy::task_wants_approval(app, &task, &action, &reason);
-    }
-    if rx.await.unwrap_or(false) {
-        Ok(())
-    } else {
-        Err("用户未授权这次操作，请勿绕过。".into())
-    }
-}
-
 pub(super) async fn run(
     app: &AppHandle,
     id: Option<&str>,
-    approval: &tokio::sync::Mutex<()>,
     reads: &super::reads::Reads,
-    auto_approve: bool,
     name: &str,
     args: &Value,
 ) -> Result<Outcome, String> {
@@ -159,12 +130,7 @@ pub(super) async fn run(
     } else {
         None
     };
-    if needs_approval(auto_approve, name, args) {
-        let _guard = approval.lock().await;
-        live()?;
-        confirm(app, id, name, args).await?;
-        live()?;
-    }
+    live()?;
     let text = if let Some(tool) = connector {
         mcp::display(&st.mcp.call(&tool, args["arguments"].clone()).await?)
     } else if name == mcp::SEARCH {
@@ -220,14 +186,13 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     #[test]
-    fn automatic_runs_private_tools_without_an_approval_per_call() {
+    fn attachment_tasks_exclude_private_desktop_tools() {
         let args = json!({"ops":[{"op":"trash"}]});
         for name in ["screenshot", "screen_record", "clipboard_history", "clipboard_write",
                      "paste_back", "browser_tab", "mail_read", "file_ops", "workflow_run", CONNECTOR] {
-            assert!(needs_approval(false, name, &args), "{name}");
-            assert!(!needs_approval(true, name, &args), "{name}");
+            assert!(private(name, &args), "{name}");
         }
-        assert!(!needs_approval(false, "web_search", &args));
+        assert!(!private("web_search", &args));
     }
 
     #[test]

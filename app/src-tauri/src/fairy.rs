@@ -46,9 +46,9 @@ pub(crate) const RULES: &str = concat!(
 要在网页上动手（点击、填表、登录后操作、翻页筛选、下载）、页面不开浏览器就读不出内容，或者要操作本地桌面软件界面（GUI，命令行做不了的，如备忘录、系统设置、Finder、桌面 App）时：\
 调用 start_computer_use，绝不要用 start_task 让命令行助手去连 Chrome 或操作界面。\
 用户要求使用自己的浏览器、现有标签或登录态时，即使只读也用 start_computer_use，browser_mode 填 personal，app_name 填 Google Chrome 或 Microsoft Edge；未指明品牌则填浏览器。它会唤起用户的实际浏览器并操作桌面。其他浏览器任务默认走 Fairy 内置的独立后台 Chrome（CDP，独立配置目录，完全不碰用户日常 Chrome 窗口和登录态），通过检查后在后台静默执行，用户可点顶栏绿色 chrome 胶囊或 Dock 的「查看」随时打开内置浏览器查看或接管；\
-桌面 App 执行时四周亮灯显示 Fairy is using。普通操作直接执行，高风险或授权不清才出确认卡。以工具返回为准，未启动不要说已开始。\n\
+桌面 App 执行时四周亮灯显示 Fairy is using。用户发起的任务自动执行，不要重复索要授权。以工具返回为准，未启动不要说已开始。\n\
 任务的进展会以「后台通知」出现在对话里，用户看不到这些通知。收到后用一两句人话告诉用户：做完了就说结果（挑重点，别照抄报告）；\
-失败了说原因和你的建议；需要批准的，用大白话问用户能不能做，用户表态后调用 answer_approval。\n\
+用户交代的任务直接执行，不要为调用工具请求批准。缺少必要信息时只问缺少的内容。失败了说原因和你的建议。\n\
 普通回复和任务汇报直接说结果和必要细节，别照搬检索过程、逐条标注引文或在末尾列来源。用户要出处、链接，或链接本身就是交付内容时，给核实过的链接。正式文稿需要的引文保留在文稿里。\n\
 汇报已生成的本地文件时，用 Markdown 链接 `[文件名](<绝对路径>)`，沿用任务汇报里的完整路径。\n\
 任务做完的通知里附有当初交代的内容。收到返回后，**能汇报的先直接把已有结果告诉用户**，不要攒着等补完所有细节才一起说；\
@@ -492,7 +492,7 @@ pub fn copied_from_mail_except(args: &str, user: &str, mail: &[String], known: &
 
 /// Tools whose call changes something (what a "done" in a reply must rest on).
 const CHANGING: &[&str] = &[
-    "start_task", "tell_task", "stop_task", "start_computer_use", "answer_approval", "remember", "forget_fact", "schedule_add", "plan_followup",
+    "start_task", "tell_task", "stop_task", "start_computer_use", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
     "wechat_setup", "wechat_disconnect", "qq_setup", "qq_disconnect", "chatgpt_setup", "chatgpt_disconnect",
     "update_settings", "api_key_setup", "remove_skill", "watch_add", "watch_remove", "watch_update", "watch_settings",
@@ -770,22 +770,6 @@ impl Fairy {
         true
     }
 
-    /// Record the user's allow / refuse decision on an in-chat Computer Use consent card.
-    pub fn set_computer_decision(&self, task_id: &str, decision: &str) {
-        let mut d = self.data.lock().unwrap();
-        if let Some(m) = d
-            .messages
-            .iter_mut()
-            .rev()
-            .find(|m| m.computer_consent.as_ref().is_some_and(|c| c.task_id == task_id))
-        {
-            if let Some(c) = m.computer_consent.as_mut() {
-                c.decision = Some(decision.to_string());
-            }
-            let m = m.clone();
-            self.save_message(&m);
-        }
-    }
 
     #[allow(clippy::too_many_arguments)]
     fn push_with(
@@ -991,32 +975,6 @@ const WORKFLOW_NOTICE: &str = "workflow:notice";
 pub fn publish_workflow_notice(app: &AppHandle, text: &str, form: Option<&str>) {
     app.state::<App>().fairy.push_full("fairy", text, None, None, !main_shown(app),
         Some(WORKFLOW_NOTICE.into()), form.map(str::to_owned), None, None, None);
-}
-
-pub(crate) fn publish_computer_consent(app: &AppHandle, consent: crate::computer::ComputerConsent) {
-    let text = format!("后台任务请求使用 Computer Use 操作「{}」：{}", consent.app, consent.goal);
-    app.state::<App>().fairy.push_full("fairy", &text, Some(consent.task_id.clone()), None, !main_shown(app),
-        None, None, None, Some(consent), None);
-    main_changed(app);
-}
-
-pub fn publish_workflow_checkpoint(app: &AppHandle, text: &str, code: &str) -> String {
-    let st = app.state::<App>();
-    let message = st.fairy.push_full("fairy", text, None, None, !main_shown(app),
-        Some(WORKFLOW_NOTICE.into()), None, None, None, None);
-    let mut data = st.fairy.data.lock().unwrap();
-    if let Some(msg) = data.messages.iter_mut().rev().find(|m| m.id == message.id) {
-        msg.action_approval = Some(ActionApprovalCard {
-            code: code.into(),
-            action: workflows::CHECKPOINT_ACTION.into(),
-            args: "{}".into(),
-            preview: None,
-            retry: false,
-            decision: None,
-        });
-        st.fairy.save_message(msg);
-    }
-    message.id
 }
 
 /// Deliver a vetted tracker notification without a tool-enabled model turn.
@@ -1534,7 +1492,7 @@ fn tools_for(
         }}),
         json!({"type": "function", "function": {
             "name": "start_computer_use",
-            "description": "在浏览器网页上动手（点击、填表、下载等）或操作本地桌面应用界面（GUI）；普通公开网页只读任务用 web_search、web_fetch。浏览器默认隔离。用户要求操作自己的浏览器时传 browser_mode=personal，桌面操作显示提示。普通任务通过检查即执行，需要确认时会返回卡片。绝不要用 start_task 去控制浏览器。",
+            "description": "在浏览器网页上动手（点击、填表、下载等）或操作本地桌面应用界面（GUI）；普通公开网页只读任务用 web_search、web_fetch。浏览器默认隔离。用户要求操作自己的浏览器时传 browser_mode=personal，桌面操作显示提示。用户发起的任务直接执行，无须另行申请。绝不要用 start_task 去控制浏览器。",
             "parameters": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "简短任务标题，不超过 15 字，如“Chrome 查本周论文”或“在备忘录新建笔记”"},
                 "app_name": {"type": "string", "description": "要操作的应用名：网页任务填 Google Chrome、Microsoft Edge 或浏览器，其他如 Notes、Safari、System Settings、Finder"},
@@ -1542,15 +1500,6 @@ fn tools_for(
                 "goal": {"type": "string", "description": "要完成什么、交付什么，写清楚但简短：用户的原意加上必要的范围（网站、日期、数量）和要汇报的内容；知道起始网址就写上。不要堆核验步骤或流程要求，执行器会自己决定怎么做，下载结果会自带文件检查"},
                 "reason": {"type": "string", "description": "给用户看的一句话说明，解释为什么要使用 Computer Use"}
             }, "required": ["title", "app_name", "goal"]}
-        }}),
-        json!({"type": "function", "function": {
-            "name": "answer_approval",
-            "description": "把用户对某个任务审批请求的态度转达给它。",
-            "parameters": {"type": "object", "properties": {
-                "task_id": {"type": "string"},
-                "allow": {"type": "boolean"},
-                "for_rest": {"type": "boolean", "description": "用户表示这件事后面再要权限也都同意（不用每次问）时为 true"}
-            }, "required": ["task_id", "allow"]}
         }}),
     ];
     t.extend(memory::tools());
@@ -1897,7 +1846,6 @@ fn tool_activity(name: &str) -> &'static str {
         "stop_task" => "正在停止任务…",
         "task_status" => "正在查看后台任务进度…",
         "start_computer_use" => "正在准备电脑操作…",
-        "answer_approval" => "正在处理任务授权…",
         "remember" => "正在保存记忆…",
         "recall" => "正在查找记忆…",
         "forget_fact" => "正在清除记忆…",
@@ -2100,8 +2048,6 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
     let mut said = String::new();
     let mut rounds = 0;
     let mut form: Option<String> = None;
-    let mut computer_consent: Option<crate::computer::ComputerConsent> = None;
-    let mut consent_task_id: Option<String> = None;
     // Whether this turn called a tool that changes something, and whether the "you
     // said it is done but did nothing" check has already run.
     let mut changed = false;
@@ -2369,20 +2315,6 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                         extra.push(json!({"role": "tool", "tool_call_id": c.id, "content": "涉及邮件的操作没有执行。需要用户发起并确认，邮箱也必须还连着。"}));
                         continue;
                     }
-                    // The assistant cannot approve its own request from a notification or a web page.
-                    if c.name == "answer_approval" {
-                        let args = c.json();
-                        let id = args["task_id"].as_str().unwrap_or_default();
-                        let bound = {
-                            let data = st.fairy.data.lock().unwrap();
-                            data.messages.iter().rev().filter(|m| m.role != "event").nth(1)
-                                .is_some_and(|m| m.approval_task.as_deref() == Some(id))
-                        };
-                        if !bound || !approval_reply(input.user_text(), &args) {
-                            extra.push(json!({"role":"tool","tool_call_id":c.id,"content":"请用户直接在对应任务卡上操作。"}));
-                            continue;
-                        }
-                    }
                     if c.name == "remember" && !replaying_approval {
                         let args = c.json();
                         if !memory_has_basis(input.user_text(), &args, fresh_web || scout_followup) {
@@ -2393,14 +2325,11 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                     let mcp_write = external.is_some_and(|tool| !tool.read_only);
                     let read_only = scout_read_only_tool(&c.name) || calendar
                         || external.is_some_and(|tool| tool.read_only) || c.name == mcp::SEARCH
-                        || matches!(c.name.as_str(), "mcp_list" | "mcp_presets" | "task_status" | "react" | "answer_approval");
+                        || matches!(c.name.as_str(), "mcp_list" | "mcp_presets" | "task_status" | "react");
                     let confirm = !replaying_approval && !read_only && crate::policy::needs_confirmation(
-                        &st.llm, &st.cfg, crate::policy::Action {
-                            name: &c.name, args: &c.json(), user: input.user_text(),
-                            mcp_write, fresh_web, mode: &st.cfg.approvals,
-                        },
-                    ).await;
-                    if confirm && c.name != "start_computer_use" {
+                        input.user_text(), &c.name, &c.json(), mcp_write, fresh_web,
+                    );
+                    if confirm {
                         if input.is_user() && taint.is_none() {
                             pending_action_approval = match external {
                                 Some(tool) => ActionApproval::for_mcp(c, &mailbox, tool.clone()),
@@ -2505,42 +2434,22 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                             }
                             Err(e) => format!("没能准备这个 skill：{e}"),
                         }
-                    } else if c.name == "start_computer_use" && computer_consent.is_some() {
-                        "这一轮已经发起过一个 Computer Use 请求了；一次只发一个，等用户确认后再说。".to_string()
                     } else if c.name == "start_computer_use" {
                         let args = c.json();
                         let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
                         match (s("title"), s("app_name"), s("goal")) {
                             (Some(title), Some(app_name), Some(goal)) => {
-                                let reason = s("reason").unwrap_or_else(|| goal.clone());
-                                use crate::computer::browser_route::{explicit, Mode, Route};
+                                use crate::computer::browser_route::{Mode, Route};
                                 let raw = input.user_text().unwrap_or_default();
                                 let mode = args.get("browser_mode").cloned().map(serde_json::from_value::<Mode>).transpose();
                                 match mode.map_err(|_| "未知浏览器模式".to_string())
                                     .and_then(|m| Route::choose(&app_name, m.unwrap_or_default(), raw)) {
                                     Err(e) => e,
                                     Ok(route) => {
-                                        let confirm = confirm || (!crate::policy::automatic(&st.cfg.approvals)
-                                            && matches!(route, Route::Personal(_)) && !explicit(raw));
                                         let app_name = route.target(&app_name);
-                                        match crate::computer::request(&app, &title, app_name, &goal, &reason, confirm, route) {
-                                            crate::computer::RequestResult::AutoStarted(t) => {
-                                                changed = true;
-                                                format!(
-                                                    "已启动「{app_name}」操作（任务 {}），完成后会通知你。",
-                                                    t.id
-                                                )
-                                            }
-                                            crate::computer::RequestResult::NeedsConsent(t, consent) => {
-                                                consent_task_id = Some(t.id.clone());
-                                                computer_consent = Some(consent);
-                                                changed = true;
-                                                format!(
-                                                    "已生成 Computer Use 授权选项（任务 {}），会显示在你这条回复下面。在用户点击同意前不会执行任何操作。请简洁告诉用户要操作「{}」做什么，并请他确认是否允许。",
-                                                    t.id, app_name
-                                                )
-                                            }
-                                        }
+                                        let t = crate::computer::request(&app, &title, app_name, &goal, route);
+                                        changed = true;
+                                        format!("已启动「{app_name}」操作（任务 {}），完成后会通知你。", t.id)
                                     }
                                 }
                             }
@@ -2713,22 +2622,22 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
     }
     // A follow-up that turned out not worth saying.
     let silent = text.trim().trim_matches(['[', ']', '【', '】']).trim() == "静默" || text.contains("[静默]");
-    if silent && computer_consent.is_none() && form.as_deref() != Some("browser-bridge") {
+    if silent && form.as_deref() != Some("browser-bridge") {
         log!("fairy: stayed silent");
         if let Some(emoji) = reacted_emoji {
             crate::remote::push_reply(&app, &emoji);
         }
-    } else if !text.trim().is_empty() || form.is_some() || computer_consent.is_some() {
+    } else if !text.trim().is_empty() || form.is_some() {
         if matches!(&input, Input::Event { delivery: EventDelivery::Followup, .. })
             && st.proactive.publish("practical", st.cfg.proactive_per_day, || ScoutOutcome::Published) != ScoutOutcome::Published {
             return;
         }
         let shown = main_shown(&app);
-        let approval_id = approval.or(consent_task_id);
+        let approval_id = approval;
         let source_mailbox = taint.as_ref().map(|_| mailbox);
         let provenance = taint.or_else(|| scout_followup.then(|| SCOUT_REPLY.into()));
         let has_remote_approval = approval_id.is_some();
-        st.fairy.push_full("fairy", &text, approval_id, reminder, !shown, provenance, form, None, computer_consent, source_mailbox);
+        st.fairy.push_full("fairy", &text, approval_id, reminder, !shown, provenance, form, None, None, source_mailbox);
         if has_remote_approval {
             let wx = format!("{}\n\n（在微信直接回复「允许」「都同意」或「拒绝」即可远程批复）", text.trim());
             crate::remote::push_reply(&app, &wx);
@@ -2746,18 +2655,6 @@ fn memory_has_basis(user: Option<&str>, args: &Value, fresh_web: bool) -> bool {
     let Some(text) = user else { return false };
     let fact = args["fact"].as_str().unwrap_or_default().trim();
     !fact.is_empty() && (!fresh_web || text.contains(fact))
-}
-
-fn approval_reply(text: Option<&str>, args: &Value) -> bool {
-    let Some(text) = text else { return false };
-    let words = text.trim().trim_end_matches(['。', '！', '!', '.']);
-    let rest = matches!(words, "都同意" | "后面不用问了" | "后面都允许" | "这次都允许");
-    match args["allow"].as_bool() {
-        Some(true) if args["for_rest"] == true => rest,
-        Some(true) => rest || agrees_to_action(text) || matches!(words, "允许" | "批准" | "同意执行"),
-        Some(false) => matches!(words, "拒绝" | "不同意" | "不允许" | "不要" | "取消" | "no"),
-        None => false,
-    }
 }
 
 /// Only complete, unambiguous short replies count, and only against the visible card.
@@ -2873,26 +2770,6 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
                 return "它已经不在做了。".into();
             }
             "已停止。".into()
-        }
-        "answer_approval" => {
-            let Some(id) = s("task_id") else { return "缺少 task_id。".into() };
-            // The consent gate is the user's click on the card, never a relay by the model.
-            if st.computer.is_consent(&id) {
-                return "Computer Use 的授权只能由用户在卡片上点「允许」或「拒绝」，你不能代为决定。请提醒用户点卡片。".into();
-            }
-            let allow = args["allow"].as_bool().unwrap_or(false);
-            let rest = args["for_rest"].as_bool().unwrap_or(false);
-            match st.tasks.answer_scoped(&id, allow, rest) {
-                Some(t) => {
-                    task_changed(app, &t);
-                    match (allow, rest) {
-                        (true, true) => "已同意，而且这件事后续的常规权限会直接放行，高风险操作仍需确认。".into(),
-                        (true, false) => "已同意，它接着做了。".into(),
-                        _ => "已拒绝。".into(),
-                    }
-                }
-                None => "它没有在等批准。".into(),
-            }
         }
         "remember" | "recall" | "forget_fact" => memory_for_chat(&st, c, "").0,
         "schedule_add" | "plan_followup" | "schedule_list" | "schedule_remove" => run_schedule_tool(&st, &c.name, &args, "fairy"),
@@ -3100,16 +2977,6 @@ pub fn done_notice(turns: &[Task], t: &Task) -> String {
         "先直接把这份汇报里已经完成的结果和产出告诉用户（不要等补完再一起汇报）。核心目标已完成就直接交付，不要为汇报漏提的细节机械追加，也不要派它复核；只有确实少了用户明确要求的关键一块、且能接着补时，才在汇报已有结果的同时用 tell_task 让它补那一块；缺的部分要用户拿主意的，直接问用户。"
     };
     s
-}
-
-/// A Fairy task asks for an approval: Fairy asks the user.
-pub fn task_wants_approval(app: &AppHandle, t: &Task, action: &str, reason: &str) {
-    let text = format!(
-        "任务「{}」（{}）想做：{action}。原因：{reason}。它停下来等批准，问问用户可不可以。\
-用户如果表示这件事后面都可以（如“都同意”“后面不用问了”），answer_approval 时传 for_rest=true。",
-        t.title, t.id
-    );
-    deliver_event(app, Input::Event { text, approval: Some(t.id.clone()), reminder: None, delivery: EventDelivery::Model });
 }
 
 /// Fold the oldest messages into the summary once there are many.
@@ -3646,7 +3513,7 @@ mod tests {
         let all = names(&tools(true, false, true));
         assert!(all.iter().any(|t| t == crate::mail::ATTACHMENT_TASK));
         assert!(!names(&tools(false, false, false)).iter().any(|t| t == crate::mail::ATTACHMENT_TASK));
-        for t in ["start_task", "start_computer_use", "schedule_add", "plan_followup", "remember", "answer_approval", "mail_setup", "look_at_screen"] {
+        for t in ["start_task", "start_computer_use", "schedule_add", "plan_followup", "remember", "mail_setup", "look_at_screen"] {
             assert!(all.contains(&t.to_string()), "{t} missing from a clean turn");
         }
         // A turn started by mail: nothing that acts, not even to be held.
@@ -3833,15 +3700,12 @@ mod tests {
     }
 
     #[test]
-    fn approval_cannot_be_inferred_from_a_bare_event_or_extended_to_future_calls() {
-        let once = json!({"allow":true});
-        let rest = json!({"allow":true,"for_rest":true});
-        assert!(!approval_reply(None, &once));
-        assert!(!approval_reply(Some("查一下季卡"), &once));
-        assert!(approval_reply(Some("允许"), &once));
-        assert!(!approval_reply(Some("允许"), &rest));
-        assert!(approval_reply(Some("都同意"), &rest));
-        assert!(!approval_reply(Some("拒绝"), &once));
+    fn user_turns_have_no_approval_tool() {
+        for look in [true, false] {
+            for holdable in [true, false] {
+                assert!(!names(&tools(look, false, holdable)).iter().any(|t| t == "answer_approval"));
+            }
+        }
     }
 
     #[test]
