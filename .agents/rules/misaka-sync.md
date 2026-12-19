@@ -4,6 +4,8 @@ trigger: always_on
 
 # Syncing & Building RikkaAgent on `misaka` (Windows)
 
+Follow the completion workflow in [AGENTS.md](../../AGENTS.md) after each task. Check the remote HEAD, working tree, build processes, executable and running Fairy before deploying. Reuse any steps the user has already completed. If the current build is already running, leave it running. Preserve unrelated local files and remote edits. If the histories diverge or an update would overwrite work, report the conflict and keep the existing app running.
+
 `app/src-tauri/Cargo.toml` sets `[profile.dev.package."*"] opt-level = 3`. Any action that invalidates Cargo's dependency fingerprint on `misaka` (`D:\RikkaAgent`) triggers a 15+ minute full `-O3` rebuild of all ~400 crates (`candle`, `windows`, `rusqlite`, `tauri`, etc.). Always preserve Cargo's incremental cache:
 
 1. **Never rewind `git` back and forth on `misaka`**:
@@ -15,6 +17,7 @@ trigger: always_on
 3. **Frontend updates & restarting `Fairy.exe`**:
    - When `app/src/` or `app/src/assets/` changes, run `pnpm exec vite build` in `D:\RikkaAgent\app` first so `dist/` is updated before `cargo build` embeds it into `Fairy.exe`.
    - Stop the old `Fairy.exe` before linking the new one, then launch `D:\RikkaAgent\app\src-tauri\target\debug\Fairy.exe` in **Console Session 1** (via an interactive scheduled task `/IT`, never directly in SSH Session 0).
+   - Verify the deployed commit, process path, interactive session and fresh startup log. Report the commit and deployment status. If the build or launch fails, restore the previous working executable when possible and report the failure.
 
 ## Fairy Live and Computer Use acceptance on misaka
 
