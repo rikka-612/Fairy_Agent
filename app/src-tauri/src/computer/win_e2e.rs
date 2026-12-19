@@ -428,14 +428,11 @@ fn win_bench11_one() -> Result<(), String> {
         round += 1;
         rounds = round;
         let mut round_tools = all_tools.clone();
-        if let Err(e) = progress.prepare_round(&mut round_tools) {
+        if review.is_none() && let Err(e) = progress.prepare_round(&mut round_tools) {
             println!("  [WIN T{task_id:02} r{round:02}] prepare_round: {e}");
         }
         native.expose(&mut round_tools);
         if let Some(r)=&review {r.restrict(&mut round_tools);}
-        if review.is_some() && round==2 {
-            super::live_context::opening_tools(&mut round_tools, |name| native.direct(name));
-        }
         let outcome = if bridge {
             let candidate=if round==2 && let Some(proposal)=opening.take(){
                 let outcome=proposal.consume(native.source.as_ref(),&round_tools);

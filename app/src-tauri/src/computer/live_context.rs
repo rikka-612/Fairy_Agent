@@ -27,39 +27,6 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
     msgs
 }
 
-/// Only narrow the first proposal, only with an actual bound capability.
-/// A second observation, error or follow-up sees the full permitted set.
-/// The host always retains the full schema and enforces all permissions.
-#[cfg(windows)]
-pub(super) fn opening_tools(tools: &mut Value, direct: impl Fn(&str) -> bool) {
-    let Some(list) = tools.as_array_mut() else {
-        return;
-    };
-    if !list
-        .iter()
-        .any(|t| t["function"]["name"].as_str().is_some_and(&direct))
-        || !list.iter().any(|t| t["function"]["name"] == "observe")
-    {
-        return;
-    }
-    list.retain(|t| {
-        t["function"]["name"].as_str().is_some_and(|name| {
-            direct(name)
-                || matches!(
-                    name,
-                    "observe"
-                        | "app_command"
-                        | "finish"
-                        | "ask_user"
-                        | "note"
-                        | "verify_state"
-                        | "read_text"
-                        | "wait"
-                )
-        })
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,20 +74,10 @@ mod tests {
                 assert_eq!(names.iter().filter(|&&n| n == "ask_user").count(), 1);
                 assert_eq!(names.contains(&"browser_tab"), browser && !read_only);
                 assert!(names.contains(&"live_draw"));
+                for name in ["click", "ax_press", "type_text", "send_hotkey", "run_steps"] {
+                    assert_eq!(names.contains(&name), !read_only, "{name}");
+                }
             }
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn any_bound_tool_can_defer_but_never_invent_actions() {
-        let full = json!([{"function":{"name":"observe"}},{"function":{"name":"calibrate"}},
-            {"function":{"name":"click"}},{"function":{"name":"finish"}},{"function":{"name":"ask_user"}}]);
-        let mut view = full.clone();
-        opening_tools(&mut view, |n| n == "absent");
-        assert_eq!(view, full);
-        opening_tools(&mut view, |n| n == "calibrate");
-        assert_eq!(view, json!([full[0], full[1], full[3], full[4]]));
-        assert_eq!(full[2]["function"]["name"], "click");
     }
 }

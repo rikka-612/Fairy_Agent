@@ -1223,7 +1223,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
         DesktopMode::Live => (
             false,
             live_context::desktop_catalog(personal),
-            "实时协作的目标软件已由执行器打开并置前。触发下载、打开、另存等可能弹窗的操作用一次前台 click 或 ax_press 单独执行，等新窗口观察后再操作，不要批量连点。遇到对话框先判断它与目标的关系，完成必要设置后继续；误开的对话框用取消或 Esc 退回，不保存、不丢弃已有修改。不因出现弹窗就交还用户。仅缺少决定所必需的信息时追问。窗口内的弹层、菜单也要按当前画面核对。若只需打开或切换软件，观察确认应用窗口后即可汇报，不创建或编辑文件。文档工具可用时优先直接调用。画图、排版和编辑完成后保留当前窗口和文档，直接展示结果。只有用户明确要求时才能保存、另存、导出或关闭，不能把这些操作作为默认收尾。canvas_update 用于当前画布的真实绘制，live_draw 仅用于屏幕标注。只改排版优先 word_format，严禁往正文输入格式值。不要向输入法或文本区试打单字母工具快捷键。直接执行用户已明确的要求，不再请求操作许可。仅在缺少必要信息时用 ask_user 追问。只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
+            "实时协作的目标软件已由执行器打开并置前。触发下载、打开、另存等可能弹窗的操作用一次前台 click 或 ax_press 单独执行，等新窗口观察后再操作，不要批量连点。遇到对话框先判断它与目标的关系，完成必要设置后继续；误开的对话框用取消或 Esc 退回，不保存、不丢弃已有修改。不因出现弹窗就交还用户。仅缺少决定所必需的信息时追问。窗口内的弹层、菜单也要按当前画面核对。若只需打开或切换软件，观察确认应用窗口后即可汇报，不创建或编辑文件。文档工具能完成当前步骤时优先使用。否则使用当前窗口提供的点击、输入、菜单或快捷键。画图、排版和编辑完成后保留当前窗口和文档，直接展示结果。只有用户明确要求时才能保存、另存、导出或关闭，不能把这些操作作为默认收尾。canvas_update 用于当前画布的真实绘制，live_draw 仅用于屏幕标注。只改排版优先 word_format，严禁往正文输入格式值。不要向输入法或文本区试打单字母工具快捷键。直接执行用户已明确的要求，不再请求操作许可。仅在缺少必要信息时用 ask_user 追问。只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
             format!("{}{}", progress::GUIDE, live_review::GUIDE),
         ),
         DesktopMode::Standard { direct_read, shared } => (
@@ -1389,7 +1389,11 @@ async fn execute_loop(
         }
         let dialog = surface != root;
         let mut round_tools = tools.clone();
-        progress.prepare_round(&mut round_tools)?;
+        // Live keeps the available actions so the agent can recover from an
+        // inconclusive check. Completion is still verified by the Live review.
+        if !is_live {
+            progress.prepare_round(&mut round_tools)?;
+        }
         #[cfg(windows)]
         if !dialog {
             native.expose(&mut round_tools);
@@ -1407,10 +1411,6 @@ async fn execute_loop(
             list.push(crate::live::ink::tool());
         }
         if let Some(review) = &checkpoint.review { review.restrict(&mut round_tools); }
-        #[cfg(windows)]
-        if is_live && !dialog && round==1 {
-            live_context::opening_tools(&mut round_tools, |name| native.direct(name) || window_ops::LiveDoc::handles(name));
-        }
         compact_history(&mut msgs);
 
         let errors = ModelErrors::default();
