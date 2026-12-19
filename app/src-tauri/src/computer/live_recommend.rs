@@ -229,15 +229,29 @@ fn terms(text: &str) -> BTreeSet<String> {
 
 #[derive(Default)]
 pub(super) struct Recent {
+    confirmed: Vec<&'static str>,
     successes: VecDeque<String>,
     failure: Option<(String, String)>,
 }
 impl Recent {
-    pub(super) fn observe(&mut self, tool: &str, ok: bool, receipt: &str) {
+    pub(super) fn observe(&mut self, tool: &str, ok: bool, receipt: &str, fields: &Value) {
         if matches!(tool, "observe" | "update_plan") {
             return;
         }
+        self.confirmed.clear();
         if ok {
+            for (field, fact) in [
+                (
+                    "clipboard_rgba_match",
+                    "已从系统剪贴板读回图片，逐像素核对 RGBA 和透明度。再读剪贴板无法提供更强的像素证据。",
+                ),
+                ("file_bytes_match", "已从目标文件读回并逐字节比对。"),
+                ("saved", "应用已确认保存。"),
+            ] {
+                if fields[field] == true {
+                    self.confirmed.push(fact);
+                }
+            }
             if self.successes.len() == 4 {
                 self.successes.pop_front();
             }
@@ -273,6 +287,15 @@ pub(super) fn suggest(
     let Some(list) = tools.as_array_mut() else {
         return Default::default();
     };
+    if !recent.confirmed.is_empty() && list.iter().any(|t| name(t) == "finish") {
+        return (
+            vec!["finish".into()],
+            format!(
+                "\n最近一次操作的回读结果：{} 对照目标，交付齐全可直接 finish；仍有待办就继续处理。",
+                recent.confirmed.join("")
+            ),
+        );
+    }
     let query = terms(&focus.chars().take(4000).collect::<String>());
     let context = terms(app);
     let mut ranks = Vec::new();
@@ -439,6 +462,24 @@ mod tests {
         );
         assert_eq!(top[0], "insert_picture");
     }
+    #[test]
+    fn live_readback_is_evidence_not_a_completion_decision() {
+        let mut recent = Recent::default();
+        let mut tools = json!([{"function":{"name":"finish"}},{"function":{"name":"image_asset"}}]);
+        recent.observe(
+            "image_asset",
+            true,
+            "",
+            &json!({"clipboard_rgba_match":true}),
+        );
+        let (top, text) = suggest(&mut tools, "原图剪贴板", "", false, true, &recent);
+        assert_eq!(top, ["finish"]);
+        assert!(text.contains("逐像素"));
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        recent.observe("switch_app", true, "", &Value::Null);
+        assert!(recent.confirmed.is_empty());
+    }
+
     #[test]
     fn live_cost_accounts_only_for_followups_in_the_same_run() {
         let mut u = Usage::default();

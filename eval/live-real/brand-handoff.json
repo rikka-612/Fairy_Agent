@@ -68,6 +68,14 @@
     {
       "expect": "cancel",
       "message": "这项导出取消，不用做了。"
+    },
+    {
+      "expect": "task",
+      "message": "Fairy，我需要你帮我读桌面《咖啡素材交接》演示稿的一部分原文。先问我选标题还是正文，等我答复了再读，不要修改文件。"
+    },
+    {
+      "expect": "answer",
+      "message": "标题就行。"
     }
   ]
 }

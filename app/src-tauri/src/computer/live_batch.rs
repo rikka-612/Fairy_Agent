@@ -180,6 +180,30 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
     let Some(steps) = args["steps"].as_array() else {
         return Ok(None);
     };
+    // The UI driver also advertises {name:{...}}. Models generalize this
+    // notation to application tools. Normalize against the live catalog
+    // before choosing a dispatcher so the UI driver never rejects them.
+    let canonical = steps
+        .iter()
+        .map(|step| {
+            let Some(fields) = step.as_object().filter(|m| m.len() == 1) else {
+                return Cow::Borrowed(step);
+            };
+            let (name, params) = fields.iter().next().unwrap();
+            if !ui_action(name)
+                && tools
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t["function"]["name"].as_str() == Some(name.as_str()))
+            {
+                Cow::Owned(json!({"tool": name, "args": params}))
+            } else {
+                Cow::Borrowed(step)
+            }
+        })
+        .collect::<Vec<_>>();
+    let steps = &canonical;
     let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
     if !steps
         .iter()
@@ -458,6 +482,41 @@ mod tests {
             batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"],
             "img2"
         );
+    }
+
+    #[test]
+    fn live_desktop_shorthand_reaches_native_tools_with_original_arguments() {
+        let tools = json!([{"function":{"name":"web_image"}},{"function":{"name":"slide_action"}},
+            {"function":{"name":"insert_picture"}},{"function":{"name":"office_save"}}]);
+        let calls = [
+            ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"web_image":{"index":1,"action":"stage","preview":true}}]})
+                    .to_string(),
+                ..Default::default()
+            },
+            ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[
+                {"slide_action":{"slide":1,"action":"background","color":"#163C83"}},
+                {"insert_picture":{"source":"img1","width":480}},
+                {"office_save":{}}]})
+                .to_string(),
+                ..Default::default()
+            },
+        ];
+        let result = dispatch(&calls, &tools, true);
+        assert_eq!(
+            result
+                .iter()
+                .map(|s| s.call.name.as_str())
+                .collect::<Vec<_>>(),
+            ["web_image", "slide_action", "insert_picture", "office_save"]
+        );
+        assert_eq!(result[0].args(&[]).unwrap()["index"], 1);
+        assert_eq!(result[1].args(&[]).unwrap()["color"], "#163C83");
+        assert_eq!(result[3].number, 3);
+        assert_eq!(dispatch(&calls, &tools, false).len(), 2);
     }
 
     #[test]

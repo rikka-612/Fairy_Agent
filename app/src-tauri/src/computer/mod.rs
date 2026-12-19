@@ -1518,8 +1518,11 @@ async fn execute_loop(
                     target_app, personal && !dialog, available, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
                 resources.push_str(&hints);
-                #[cfg(windows)]
                 if checkpoint.feedback.requests == 0 {
+                    if let Ok(desktop) = app.path().desktop_dir() {
+                        resources.push_str(&format!("\n本机桌面路径（系统读取）：{}。",desktop.display()));
+                    }
+                    #[cfg(windows)]
                     resources.push_str(&platform::window_choices(&checkpoint.todo.focus()));
                 }
                 checkpoint.feedback.requests += 1;
@@ -2573,7 +2576,7 @@ async fn execute_loop(
                         tool_out = browser_route::compact_preview(tool_out);
                     }
                     if direct {
-                        checkpoint.recent.observe(&c.name,ok,&tool_out);
+                        checkpoint.recent.observe(&c.name,ok,&tool_out,&fields);
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
                         #[cfg(not(windows))]
                         let native_receipt = false;
