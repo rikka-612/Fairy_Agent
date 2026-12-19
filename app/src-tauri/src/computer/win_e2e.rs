@@ -1045,7 +1045,7 @@ fn win_bench11_one() -> Result<(), String> {
                     let readback = if observer.needs_readback(&calls, idx, ok) {
                         rt.block_on(observer.readback(&session, &mut last_obs, &mut snapshot_id, &stop))
                     } else { String::new() };
-                    native.after(&c.name,ok);
+                    native.after(&c.name,ok,None);
                     let citations = if let Some(r) = &mut review {
                         if ok && r.is_read_only() && c.name=="observe" {out.push_str("\n只读权限，未开放写入工具");}
                         r.record(&c.name, ok, &out, &readback, false)

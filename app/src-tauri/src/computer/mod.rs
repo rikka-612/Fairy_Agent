@@ -2478,7 +2478,10 @@ async fn execute_loop(
                     }
                     #[cfg(windows)]
                     {
-                        native.after(&c.name,ok);
+                        let current = last_obs.as_ref()
+                            .filter(|o| direct && !switched && !dialog && refresh.is_none() && surface == Some(o.target))
+                            .map(|o| (o.target.pid, o.target.id, o.snapshot_id));
+                        native.after(&c.name,ok,current);
                         // In direct mode the document is tied to the observed
                         // window and snapshot, not a classification of the last tool.
                         // Native operations independently check that state at use.

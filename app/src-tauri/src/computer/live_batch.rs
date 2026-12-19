@@ -45,6 +45,12 @@ impl Step<'_> {
         // batch can contain several single-action fragments. Only its tail
         // needs an automatic frame. Respect explicit observation settings.
         if self.request_frame && args.is_object() {
+            // The native one-step shorthand uses a document snapshot and
+            // supplies its own readback. Driver options do not belong there.
+            #[cfg(windows)]
+            if super::window_ops::Channel::intended(&args) {
+                return Ok(args);
+            }
             if args.get("observe").is_none() || args["observe"] == true {
                 args["observe"] = json!({});
             }
@@ -303,6 +309,19 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn native_shorthand_never_inherits_driver_options() {
+        let args = json!({"snapshot_id":7,"steps":[{"sheet_update":{"values":{"C1":"官网"}}}]});
+        let calls = [ToolCall {
+            name: "run_steps".into(),
+            args: args.to_string(),
+            ..Default::default()
+        }];
+        let batch = dispatch(&calls, &json!([]), true);
+        assert_eq!(batch[0].args(&[]).unwrap(), args);
+    }
 
     #[test]
     fn frame_defaults_to_end_of_live_batch_and_respects_explicit_choice() {

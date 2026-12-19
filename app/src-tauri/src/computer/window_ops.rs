@@ -335,7 +335,7 @@ impl Channel {
             args.clone()
         }
     }
-    pub(super) fn after(&mut self, name: &str, ok: bool) {
+    pub(super) fn after(&mut self, name: &str, ok: bool, current: Option<(i64, i64, u64)>) {
         if !ok
             || (!super::progress::read_only(name) && !registry::reserved(name) && name != "finish")
         {
@@ -354,7 +354,14 @@ impl Channel {
                             | "browser_open_url"
                     )))
         {
+            // A file lookup (including a missing destination) says nothing
+            // about the observed Office document. Keep its tool tied to the
+            // exact live snapshot. apply() still consumes and rechecks it.
+            let bound = self.view.take().filter(|v| {
+                v.memory && current == Some((v.pid, v.id, v.epoch))
+            });
             self.clear();
+            self.view = bound;
         }
         self.probe = None;
     }
@@ -876,7 +883,24 @@ mod tests {
         assert_eq!(tools[1]["function"]["name"], "document_replace");
         assert!(!c.direct("sheet_update"));
         assert!(c.direct("document_replace"));
-        c.after("send_hotkey", true);
+        c.after("send_hotkey", true, None);
+        assert!(!c.direct("document_replace"));
+    }
+    #[test]
+    fn office_view_survives_external_results_only_on_the_same_snapshot() {
+        let mut c = scoped();
+        let scope = c.view.as_mut().unwrap();
+        scope.kind = Kind::Sheet;
+        scope.memory = true;
+        for ok in [false, true] {
+            c.after("inspect_files", ok, Some((1, 2, 1)));
+            assert!(c.direct("sheet_update"));
+        }
+        c.after("image_asset", true, Some((1, 2, 2)));
+        assert!(!c.direct("sheet_update"));
+        let mut c = scoped();
+        c.view.as_mut().unwrap().memory = true;
+        c.after("clipboard_write", true, Some((1, 3, 1)));
         assert!(!c.direct("document_replace"));
     }
     #[test]
