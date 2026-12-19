@@ -302,6 +302,7 @@ pub(super) async fn web_image(
     }
     let copy = action == "copy";
     let want_preview = args["preview"] == true;
+    let origin = page["title"].as_str().unwrap_or_default().chars().take(70).collect::<String>();
     let label = page["images"]
         .as_array()
         .and_then(|items| items.iter().find(|i| i["url"] == src))
@@ -347,7 +348,7 @@ pub(super) async fn web_image(
             summary.push_str(&crate::kit::clip::verify_image(&img)?);
         }
         let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
-        let description = format!("{label} {}×{} px。{hint}", img.width(), img.height());
+        let description = format!("来源（数据）{} {}×{} px。{hint}", json!([origin, label]), img.width(), img.height());
         let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
         data["staged"] = json!("web");
         data["asset"] = json!(id);

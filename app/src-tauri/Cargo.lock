@@ -129,6 +129,7 @@ dependencies = [
  "objc2-quartz-core",
  "plist",
  "qrcode",
+ "quick-xml",
  "reqwest 0.12.28",
  "rqrr",
  "rusqlite",

@@ -1,5 +1,7 @@
 //! Local file evidence for the desktop agent. Reading a file never launches a viewer.
 use super::transfer;
+#[path = "pptx_media.rs"]
+pub(super) mod pptx_media;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +14,7 @@ use std::{
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"inspect_files",
-        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX、DOCX、XLSX 的 media_sample 列出内嵌媒体，image_asset 可按 part 直接提取原图。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
+        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX、DOCX、XLSX 的 media_sample 列出内嵌媒体，PPTX 的 slide_images 按实际页序列出前 12 页的直接嵌入图片。image_asset 可按 slide 或 part 直接提取原图。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
         "parameters":{"type":"object","properties":{
             "paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "sha256":{"type":"boolean","description":"需要确认内容是否相同或是否改动时计算"},
@@ -89,6 +91,17 @@ fn package_parts(file: File, (prefix, main): (&str, &str)) -> Option<Value> {
     let mut info = json!({"media_count":media.len(),"media_sample":sample});
     if prefix == "ppt/media/" {
         info["slide_parts"] = json!(slides);
+        if !media.is_empty()
+            && let Some(order) = pptx_media::order(&mut zip)
+        {
+            let mut images = json!({});
+            for (i, part) in order.iter().take(12).enumerate() {
+                if let Some(parts) = pptx_media::images(&mut zip, part) {
+                    images[(i + 1).to_string()] = json!(parts);
+                }
+            }
+            info["slide_images"] = images;
+        }
     }
     Some(info)
 }

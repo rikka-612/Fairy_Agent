@@ -1027,10 +1027,21 @@ pub(crate) fn verify_image(img: &image::DynamicImage) -> Result<String, String> 
         && found.width() == img.width()
         && found.height() == img.height()
     {
+        let pixels = found.into_rgba8();
+        let same = match img.as_rgba8() {
+            Some(original) => original == &pixels,
+            None => img.to_rgba8() == pixels,
+        };
+        if !same {
+            return Err("剪贴板图片尺寸相同，但读回的颜色或透明度有变化。".into());
+        }
+        let (lo, hi) = pixels.pixels().fold((255u8, 0u8), |(lo, hi), p| {
+            (lo.min(p[3]), hi.max(p[3]))
+        });
         return Ok(format!(
-            "已复制到剪贴板并读回核对图片尺寸 {}×{} 像素。",
-            found.width(),
-            found.height()
+            "已复制到剪贴板并读回核对图片尺寸 {}×{} 像素。RGBA 像素逐一相同，透明度范围 {lo} 到 {hi}。",
+            pixels.width(),
+            pixels.height()
         ));
     }
     Err("已写入图片，但未能读回相同尺寸，请检查剪贴板。".into())

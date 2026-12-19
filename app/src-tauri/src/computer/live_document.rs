@@ -626,6 +626,19 @@ impl LiveDoc {
             && self.snapshot == obs.snapshot_id
             && args["snapshot_id"].as_u64() == Some(self.snapshot)
     }
+
+    // A successful UI step can advance the driver's snapshot even when it
+    // only selected a slide. Keep the original Office state for the COM
+    // comparison in apply_with_fields. Never rebind to a different document.
+    pub(in crate::computer) fn follows_ui(
+        &self, before: u64, target: WindowTarget, after: u64, args: &Value,
+    ) -> bool {
+        matches!(self.kind, Kind::Deck | Kind::Sheet | Kind::Word)
+            && self.target == target
+            && self.snapshot == before
+            && after > before
+            && args["snapshot_id"].as_u64().is_some_and(|s| s == before || s == after)
+    }
     #[cfg(test)]
     pub(in crate::computer) async fn apply(self, op: String, args: Value, stop: Arc<AtomicBool>) -> Res<String> {
         self.apply_with_fields(op, args, stop, false).await.map(|(text, _, _)| text)
@@ -813,6 +826,18 @@ mod tests {
     }
 
     #[test]
+    fn mixed_batch_accepts_only_its_own_window_and_snapshots() {
+        let doc = test_doc(Kind::Deck, json!({}));
+        let other = WindowTarget { pid: 1, id: 3 };
+        let args = json!({"snapshot_id":1});
+        assert!(doc.follows_ui(1, doc.target, 2, &args));
+        assert!(doc.follows_ui(1, doc.target, 2, &json!({"snapshot_id":2})));
+        assert!(!doc.follows_ui(1, other, 2, &args));
+        assert!(!doc.follows_ui(2, doc.target, 3, &args));
+        assert!(!doc.follows_ui(1, doc.target, 2, &json!({"snapshot_id":8})));
+    }
+
+    #[test]
     fn file_tools_are_available_without_a_plan_label() {
         for kind in [
             Kind::Illustrator,
@@ -841,7 +866,7 @@ mod tests {
                 assert_eq!(names.contains(&"capture_chart"), kind == Kind::Sheet);
                 assert_eq!(
                     names.contains(&"insert_picture"),
-                    matches!(kind, Kind::Deck | Kind::Word)
+                    matches!(kind, Kind::Deck | Kind::Word | Kind::Sheet)
                 );
                 let save = tools.as_array().unwrap().iter().any(|t| {
                     t["function"]["name"] == "office_save"

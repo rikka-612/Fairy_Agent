@@ -231,6 +231,7 @@ impl LiveDoc {
             Arc::new(read(&self.media_root()?.join(source))?)
         };
         let (mut pic, mut mask) = prepare(&data, args, stop)?;
+        mask.insert_str(0, &format!("源图 {}×{} 像素。", pic.width(), pic.height()));
         if let Some(color) = args["backdrop"].as_str() {
             let [r, g, b, _] = typography::rgb(color)?.to_le_bytes();
             let (w, h) = pic.dimensions();
@@ -393,7 +394,7 @@ impl LiveDoc {
                 "Excel 图片位置或尺寸未确认，勿重复",
             )?;
             Ok(format!(
-                "已核对 Excel 第 {pos} 行第 {column} 列嵌入 {source}，{mask}尺寸 {width:.2}×{height:.2} 磅。未保存"
+                "已核对 Excel 第 {pos} 行第 {column} 列嵌入 {source}，{mask}显示尺寸 {width:.2}×{height:.2} 磅。未保存。Excel 可能在保存时压缩图片，实际像素见保存回执 media_sample。"
             ))
         } else if self.kind == Kind::Word {
             require(

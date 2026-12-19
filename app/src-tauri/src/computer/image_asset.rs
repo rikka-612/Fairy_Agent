@@ -79,10 +79,11 @@ impl Images {
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"image_asset",
-        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、已保存 Office 文档内嵌图片、剪贴板、当前窗口截图和已有编号。可同时预览、裁剪、复制或另存 PNG。获取网页原图用 web_image。无需脚本解包或临时文件。",
+        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。获取网页原图用 web_image。无需脚本解包或临时文件。",
         "parameters":{"type":"object","properties":{
             "source":{"type":"string","description":"file、clipboard、window、已暂存图片编号如 img1，或 web、chart"},
-            "path":{"type":"string","description":"file 的本地文件绝对路径"},
+            "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},
+            "slide":{"type":"integer","minimum":1,"description":"PowerPoint 页码，从 1 开始。多图时返回可选 part。"},
             "part":{"type":"string","description":"文档有多张图时从 inspect_files 的 media_sample 选择 part，如 ppt/media/image1.png"},
             "snapshot_id":{"type":"integer","description":"截取 window 时用最新截图的编号"},
             "region":{"type":"object","description":"仅在需要裁剪时指定，按原图或窗口 0..1000 归一化","properties":{
@@ -91,19 +92,23 @@ pub(super) fn schema() -> Value {
             "preview":{"type":"boolean","description":"默认返回图片预览，仅传递时传 false"},
             "copy":{"type":"boolean","description":"同时将图片复制到剪贴板并读回"},
             "save_as":{"type":"string","description":"需要落盘时指定新 PNG 文件的完整路径"}
-        },"required":["source"]}
+        }}
     }})
 }
 
-fn read_file(path: &Path, part: Option<&str>) -> Result<(DynamicImage, String), String> {
+fn read_file(
+    path: &Path,
+    part: Option<&str>,
+    slide: Option<usize>,
+) -> Result<(DynamicImage, String), String> {
     if !path.is_absolute() || !path.is_file() {
         return Err("需要普通本地文件的完整路径".into());
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let Some((prefix, main)) = super::file_info::office_parts(path) else {
-        if part.is_some() {
-            return Err("只有 Office 文件使用 part".into());
+        if part.is_some() || slide.is_some() {
+            return Err("只有 Office 文件使用 part 或 slide".into());
         }
         return Ok((transfer::decode(file)?, name.into_owned()));
     };
@@ -113,7 +118,26 @@ fn read_file(path: &Path, part: Option<&str>) -> Result<(DynamicImage, String), 
         s.strip_prefix(prefix)
             .is_some_and(|f| !f.is_empty() && !f.contains(['/', '\\']))
     };
-    let key = if let Some(key) = part.filter(|p| valid(p)) {
+    let key = if let Some(n) = slide {
+        use super::file_info::pptx_media;
+        if prefix != "ppt/media/" {
+            return Err("只有 PowerPoint 文稿支持 slide".into());
+        }
+        let order =
+            pptx_media::order(&mut zip).ok_or("无法读取页序，请用 inspect_files 查看媒体清单")?;
+        let slide_part = n
+            .checked_sub(1)
+            .and_then(|i| order.get(i))
+            .ok_or("页码超出范围")?;
+        let parts = pptx_media::images(&mut zip, slide_part)
+            .ok_or("未能确认本页内嵌图片，请检查媒体清单")?;
+        match (part, parts.as_slice()) {
+            (None, [only]) => only.clone(),
+            (_, []) => return Err(format!("第 {n} 页没有直接嵌入的图片")),
+            (Some(key), _) if parts.iter().any(|p| p == key) => key.to_owned(),
+            _ => return Err(format!("请指定第 {n} 页的 part，可选 {}", parts.join("、"))),
+        }
+    } else if let Some(key) = part.filter(|p| valid(p)) {
         key.to_owned()
     } else {
         let mut names = zip
@@ -186,12 +210,23 @@ pub(super) async fn acquire(
         None
     };
     tokio::task::spawn_blocking(move || {
-        let src = a["source"].as_str().ok_or("缺少图片来源")?;
+        let src = a["source"]
+            .as_str()
+            .or_else(|| a["path"].is_string().then_some("file"))
+            .ok_or("需要指定 source 或本地文件 path")?;
         let (mut img, label, origin) = match src {
             "file" => {
                 let (img, name) = read_file(
                     Path::new(a["path"].as_str().ok_or("请指定本地图片或文档路径")?),
                     a["part"].as_str(),
+                    a.get("slide")
+                        .filter(|s| !s.is_null())
+                        .map(|n| {
+                            n.as_u64()
+                                .and_then(|v| usize::try_from(v).ok())
+                                .ok_or("页码需为从 1 开始的整数")
+                        })
+                        .transpose()?,
                 )?;
                 (img, name, "file")
             }
@@ -289,6 +324,24 @@ pub(super) async fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Requires a saved presentation and the original PNG of its single picture on the requested slide"]
+    fn read_real_slide_picture() {
+        let file = std::env::var("FAIRY_REAL_PPTX").unwrap();
+        let slide = std::env::var("FAIRY_REAL_SLIDE")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let png = std::env::var("FAIRY_REAL_PNG").unwrap();
+        let (picture, label) = read_file(Path::new(&file), None, Some(slide)).unwrap();
+        let reference = transfer::decode(File::open(png).unwrap()).unwrap();
+        assert!(picture.into_rgba8() == reference.into_rgba8());
+        let saved = super::super::file_info::details(Path::new(&file), false).unwrap();
+        let parts = &saved["pptx"]["slide_images"][slide.to_string()];
+        assert!(label.ends_with(parts[0].as_str().unwrap()));
+        assert!(read_file(Path::new(&file), None, Some(0)).is_err());
+    }
+
     #[test]
     fn named_sources_follow_latest_without_rebinding_previous_ids() {
         let mut a = Images::default();

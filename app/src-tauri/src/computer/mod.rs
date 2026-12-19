@@ -1493,6 +1493,9 @@ async fn execute_loop(
             if direct {
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 resources.push_str(&checkpoint.deliveries.describe());
+                if let Some(obs) = &last_obs && Some(obs.target) == surface && obs.snapshot_id != 0 {
+                    resources.push_str(&format!("\n当前窗口 snapshot_id={}。", obs.snapshot_id));
+                }
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
             if is_live {
@@ -1618,10 +1621,14 @@ async fn execute_loop(
                 let mut outputs = Vec::new();
                 #[cfg(windows)]
                 let mut chained_doc: Option<window_ops::LiveDoc> = None;
+                #[cfg(windows)]
+                let mut batch_ui_snapshot: Option<u64> = None;
                 let mut pending = live_batch::dispatch(&calls, &round_tools, direct).into_iter().peekable();
                 while let Some(step) = pending.next() {
                     let idx = step.index;
                     let c = step.call.as_ref();
+                    #[cfg(windows)]
+                    let prior_ui = batch_ui_snapshot.take().filter(|_| step.number > 1);
                     if step.number <= 1 { outputs.clear(); }
                     let mut fields = json!({});
                     let skipped = |reason: &str, detail: Option<&str>| {
@@ -1973,7 +1980,10 @@ async fn execute_loop(
                             let doc=if let Some(next)=chained_doc.take() {
                                 next.continues(surface,&args).then_some(next)
                             }else{
-                                live_doc.take().filter(|doc|last_obs.as_ref().is_some_and(|o|doc.matches(o,&args)))
+                                live_doc.take().filter(|doc| last_obs.as_ref().is_some_and(|o| {
+                                    doc.matches(o, &args) || prior_ui.is_some_and(|before|
+                                        doc.follows_ui(before, o.target, o.snapshot_id, &args))
+                                }))
                             };
                             if let Some(doc)=doc {
                                 last_obs = None;
@@ -2028,6 +2038,10 @@ async fn execute_loop(
                                     let before = snapshot_id;
                                     let result = batch.apply(&mut progress, &mut last_obs, &mut snapshot_id);
                                     if result.0 && before != snapshot_id && let Some(obs) = &last_obs {
+                                        #[cfg(windows)]
+                                        if step.number > 0 && Some(obs.target) == surface && live_doc.is_some() {
+                                            batch_ui_snapshot = Some(prior_ui.unwrap_or(before));
+                                        }
                                         observer.window(obs);
                                     }
                                     if result.0 && checked { observer.checked_batch(&args); }
@@ -2247,6 +2261,7 @@ async fn execute_loop(
                                 } else { Err(String::new()) };
                                 if let Ok(page) = page {
                                     if let Some(listed)=&listed_page {
+                                        if direct { checkpoint.deliveries.page(&obs.app_name, listed); }
                                         for key in ["text","title","url"] {
                                             if let Some(s)=listed[key].as_str().filter(|s|!s.is_empty()) { fields[key]=json!(s); }
                                         }
@@ -2400,6 +2415,12 @@ async fn execute_loop(
                     {
                         let page = browser_route::read_extension_page(&st.workflows, obs, true, goal, &mut listed_page, trace).await;
                         if let Ok(page) = page {
+                            if let Some(listed) = &listed_page {
+                                if direct { checkpoint.deliveries.page(&obs.app_name, listed); }
+                                for key in ["title","url"] {
+                                    if let Some(s) = listed[key].as_str() { fields[key] = json!(s); }
+                                }
+                            }
                             trace.event("browser_page_read", json!({"source": "extension", "tool": c.name}));
                             tool_out.push_str(&format!("\n{page}"));
                         } else {
