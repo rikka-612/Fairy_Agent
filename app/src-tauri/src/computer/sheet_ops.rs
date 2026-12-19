@@ -80,11 +80,47 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
         "row_height" | "column_width" => {
             let rows = op=="row_height";
             let (property, bound) = if rows { ("RowHeight", 409.) } else { ("ColumnWidth", 255.) };
-            let value = args["size"].as_f64().filter(|v|*v>0. && *v<=bound).ok_or("请提供有效的 size")?;
-            r.set(property, value.into())?;
-            let actual = r.numeric(property)?;
-            require((actual-value).abs() < 1., "Excel 行高或列宽未确认")?;
+            let value = args["size"].as_f64().filter(|v|*v>0.).ok_or("请提供有效的 size")?;
             let cell = r.obj("Cells")?.result("Item", vec![1i32.into(),1i32.into()])?;
+            let target = match (rows, args["unit"].as_str()) {
+                (_, None) | (true, Some("pt")) | (false, Some("characters")) => None,
+                (false, Some("cm")) => Some(value * 72. / 2.54),
+                (false, Some("pt")) => Some(value),
+                _ => return Err("行高用磅，列宽可用 characters、cm 或 pt".into()),
+            };
+            if let Some(pt) = target {
+                // Character width depends on the workbook font and zoom. Calibrate
+                // on the first column, then set the whole range just once.
+                let original = cell.numeric(property)?;
+                let fit = || -> Res<f64> {
+                    let mut width = original;
+                    for _ in 0..5 {
+                        let points = cell.numeric("Width")?;
+                        if (pt..=pt + 1.5).contains(&points) {
+                            return Ok(width);
+                        }
+                        let ratio = if width > 0. && points > 0. { width / points } else { 0.18 };
+                        width = ((pt + 0.65) * ratio).clamp(0.1, bound);
+                        cell.set(property, width.into())?;
+                        width = cell.numeric(property)?;
+                    }
+                    require(cell.numeric("Width")? >= pt, "目标宽度超出可用范围")?;
+                    Ok(width)
+                };
+                match fit() {
+                    Ok(width) => r.set(property, width.into())?,
+                    Err(e) => {
+                        cell.set(property, original.into())?;
+                        return Err(e);
+                    }
+                }
+                require(cell.numeric("Width")? >= pt, "列宽不足")?;
+            } else {
+                require(value <= bound, "尺寸超限")?;
+                r.set(property, value.into())?;
+                require((r.numeric(property)?-value).abs() < 1., "Excel 行高或列宽未确认")?;
+            }
+            let actual = r.numeric(property)?;
             let points = cell.numeric(if rows {"Height"} else {"Width"})?;
             let cm = points * 2.54 / 72.;
             return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅（{cm:.2} 厘米），未保存"));

@@ -34,6 +34,7 @@ mod live_context;
 mod live_prompt;
 #[cfg(any(target_os = "macos", windows))]
 mod live_batch;
+pub(crate) mod live_recommend;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
 #[cfg(any(windows, test))]
@@ -1504,6 +1505,11 @@ async fn execute_loop(
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
                 resources.push_str(&checkpoint.feedback.describe(elapsed));
+                let available = checkpoint.edits.lock().is_ok_and(|e| e.images.available());
+                let (recommended, hints) = live_recommend::suggest(&mut round_tools, &checkpoint.todo.focus(),
+                    target_app, personal && !dialog, available, &checkpoint.recent);
+                trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
+                resources.push_str(&hints);
                 checkpoint.feedback.requests += 1;
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
@@ -2551,6 +2557,7 @@ async fn execute_loop(
                         tool_out = browser_route::compact_preview(tool_out);
                     }
                     if direct {
+                        checkpoint.recent.observe(&c.name,ok,&tool_out);
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
                         #[cfg(not(windows))]
                         let native_receipt = false;

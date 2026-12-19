@@ -44,6 +44,13 @@ impl Todo {
         self.requests.extend_from_slice(lines);
     }
 
+    pub(super) fn focus(&self) -> String {
+        let next = self.items.iter().find(|i| i.status == Status::InProgress)
+            .or_else(|| self.items.iter().find(|i| i.status == Status::Pending));
+        format!("{} {} {}", self.goal, next.map_or("", |i| &i.task),
+            self.requests.last().map_or("", |s| s.as_str()))
+    }
+
     pub(super) fn update(&mut self, args: &Value) -> Result<String, String> {
         let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();

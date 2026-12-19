@@ -70,13 +70,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
-        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。作为本批最后一步。下一轮可编辑、插图或用 document_output 保存为 PPTX。已有演示稿用 switch_app。",
+        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。作为本批最后一步。下一轮可编辑、插图或用 document_output 保存为 PPTX（桌面 location=desktop，无需先查路径）。已有演示稿用 switch_app。",
         "parameters":{"type":"object","properties":{}}
     }}));
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_workbook",
-        "description":"新建 Excel 工作簿。可从任何应用直接使用，启动并切到新工作簿，保留原窗口。下一轮可用 sheet_update、sheet_format（含行高、列宽、底色）、insert_picture 和 document_output 保存 XLSX。",
+        "description":"新建 Excel 工作簿。可从任何应用直接使用，启动并切到新工作簿，保留原窗口。下一轮可用 sheet_update、sheet_format（含行高、列宽、底色）、insert_picture 和 document_output 保存 XLSX（桌面 location=desktop，无需先查路径）。",
         "parameters":{"type":"object","properties":{}}
     }}));
     tools.push(json!({"type":"function","function":{
@@ -116,7 +116,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             #[cfg(windows)]
             Some("switch_app") => {
-                "可直接指定 PowerPoint、Word、Excel 等应用。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），可放在 run_steps 最后一步，沿用已获取的素材。"
+                "可直接指定 PowerPoint、Word、Excel 等应用。同一浏览器有多个窗口时，已知站点或文档标题片段可直接传 title，按标题选择。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），可放在 run_steps 最后一步，沿用已获取的素材。"
             }
             #[cfg(not(windows))]
             Some("app_dictionary" | "run_command") => "其他应用的专用工具在 switch_app 之后出现。",

@@ -193,6 +193,22 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value) -> Res<String> {
     let id = slide.int("SlideID")?;
     let op = args["action"].as_str().unwrap_or("");
     match op {
+        "background" => {
+            let color = args["color"].as_str().ok_or("请提供 color=#RRGGBB")?;
+            let rgb = typography::rgb(color)?;
+            slide.set("FollowMasterBackground", 0i32.into())?;
+            let fill = slide.obj("Background")?.obj("Fill")?;
+            fill.call("Solid", vec![])?;
+            fill.obj("ForeColor")?.set("RGB", rgb.into())?;
+            fill.set("Transparency", 0f64.into())?;
+            require(
+                slide.int("FollowMasterBackground")? == 0
+                    && fill.obj("ForeColor")?.int("RGB")? == rgb
+                    && fill.numeric("Transparency")? == 0.,
+                "幻灯片背景色未确认",
+            )?;
+            return Ok(format!("已读回第 {i} 页纯色背景 {color}，未添加形状，未保存"));
+        }
         "move" => {
             let dest = index("to")?;
             slide.call("MoveTo", vec![dest.into()])?;
@@ -555,7 +571,7 @@ impl LiveDoc {
         if let Some(props) = self.output_schema() {
             add(
                 "document_output",
-                "仅用户要求文件输出时使用。save_as 首次保存或另存并切换到新文件，原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。beside 为原文件所在目录。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
+                "仅用户要求文件输出时使用。save_as 首次保存或另存并切换到新文件，原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。location 可直接用 desktop、documents、pictures、downloads 或 beside（原文件所在目录）。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
                 props,
                 vec!["mode", "stem", "location"],
             );
@@ -618,8 +634,8 @@ impl LiveDoc {
             );
             add(
                 "slide_action",
-                "按从 1 开始的页号插入空白页 blank、复制、移动、隐藏或恢复放映。move 的 to 是最终页号。",
-                json!({"action":{"type":"string","enum":["blank","duplicate","move","hide","show"]},"slide":{"type":"integer"},"to":{"type":"integer"}}),
+                "按从 1 开始的页号插入空白页 blank、复制、移动、隐藏或恢复放映。move 的 to 是最终页号。background 加 color=#RRGGBB 设置该页纯色背景并读回，不遮挡已有对象。",
+                json!({"action":{"type":"string","enum":["blank","duplicate","move","hide","show","background"]},"color":{"type":"string"},"slide":{"type":"integer"},"to":{"type":"integer"}}),
                 vec!["action", "slide"],
             );
         }
@@ -632,8 +648,8 @@ impl LiveDoc {
             );
             add(
                 "sheet_format",
-                "对当前工作表指定区域执行格式操作，可连续设置插图所需的列宽、行高和底色。row_height 用磅，column_width 用 Excel 字符数，列宽可指定 B1 或 B:B，均返回实际磅数和厘米。A1:Z128 内最多 512 格。",
-                json!({"range":{"type":"string"},"action":{"type":"string","enum":["autofit_columns","autofit_rows","row_height","column_width","fill","wrap","nowrap","bold","unbold","italic","unitalic","left","center","right"]},"size":{"type":"number","description":"行高或列宽"},"color":{"type":"string","description":"fill 使用 #RRGGBB"}}),
+                "对当前工作表指定区域执行格式操作，可连续设置插图所需的列宽、行高和底色。row_height 用磅，column_width 默认用 Excel 字符数，也可用 unit=cm 或 pt 给出最小宽度，自动换算，列宽可指定 B1 或 B:B，均返回实际磅数和厘米。A1:Z128 内最多 512 格。",
+                json!({"range":{"type":"string"},"action":{"type":"string","enum":["autofit_columns","autofit_rows","row_height","column_width","fill","wrap","nowrap","bold","unbold","italic","unitalic","left","center","right"]},"size":{"type":"number","description":"行高或列宽"},"unit":{"type":"string","enum":["cm","pt","characters"],"description":"仅 column_width 使用"},"color":{"type":"string","description":"fill 使用 #RRGGBB"}}),
                 vec!["range", "action"],
             );
         }
