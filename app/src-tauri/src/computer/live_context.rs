@@ -48,6 +48,7 @@ pub(super) fn opening_tools(tools: &mut Value, direct: impl Fn(&str) -> bool) {
                 || matches!(
                     name,
                     "observe"
+                        | "app_command"
                         | "finish"
                         | "ask_user"
                         | "note"

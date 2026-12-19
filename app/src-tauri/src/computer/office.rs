@@ -98,6 +98,11 @@ impl Dispatch {
     }
     pub(super) fn active_slides(s: &Scope) -> Res<Self> {
         use windows::Win32::System::Ole::GetActiveObject;
+        if s.memory {
+            let deck = Self::foreground_deck(super::super::WindowTarget { id:s.id, pid:s.pid })?;
+            deck.bound(s)?;
+            return Ok(deck);
+        }
         if s.adaptive {
             return Self::registered_slides(s);
         }

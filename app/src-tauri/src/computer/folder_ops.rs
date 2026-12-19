@@ -42,7 +42,7 @@ pub(super) fn location(id: i64) -> Res<PathBuf> {
 fn active(s: &Scope) -> Res<()> {
     require(location(s.id)? == s.path, "当前文件夹已经改变，请重新观察")
 }
-fn simple(n: &str) -> bool {
+pub(super) fn simple(n: &str) -> bool {
     let stem = n
         .split('.')
         .next()

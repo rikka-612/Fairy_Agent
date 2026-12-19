@@ -19,10 +19,14 @@ mod ask;
 pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
+#[cfg(windows)]
+pub(crate) use live_adapter::SharedEdits;
 mod live_review;
 pub(crate) mod live_opening;
 #[cfg(any(target_os = "macos", windows))]
 mod live_context;
+#[cfg(windows)]
+mod live_commands;
 #[cfg(any(target_os = "macos", windows))]
 mod live_window;
 #[cfg(any(target_os = "macos", windows))]
@@ -1371,6 +1375,9 @@ async fn execute_loop(
         #[cfg(windows)]
         if !dialog {
             native.expose(&mut round_tools);
+            if is_live && let Some(w) = root && last_obs.as_ref().is_some_and(|o| o.target == w) {
+                live_commands::expose(&mut round_tools,w,checkpoint.file_requested);
+            }
             if let Some(doc) = &live_doc && last_obs.is_some() { doc.expose(&mut round_tools); }
         }
         if dialog { live_window::dialog_tools(&mut round_tools); }
@@ -1380,7 +1387,7 @@ async fn execute_loop(
         if let Some(review) = &checkpoint.review { review.restrict(&mut round_tools); }
         #[cfg(windows)]
         if is_live && round==1 {
-            live_context::opening_tools(&mut round_tools, |name| native.direct(name) || matches!(name,"word_format"|"canvas_update"));
+            live_context::opening_tools(&mut round_tools, |name| native.direct(name) || window_ops::LiveDoc::handles(name));
         }
         compact_history(&mut msgs);
 
@@ -1638,8 +1645,13 @@ async fn execute_loop(
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, checkpoint.review.as_mut(), is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
-                                        live_doc = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,stop).await;
-                                        if let Some(doc) = &mut live_doc { format!("{}\n{text}",doc.hint(&mut native)) } else { text }
+                                        live_doc = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.file_requested,checkpoint.edits.clone(),stop).await;
+                                        if let Some(doc) = &mut live_doc {
+                                            if let (Some(review),Some(facts))=(checkpoint.review.as_mut(),doc.facts()){
+                                                review.append_observed(&facts);
+                                            }
+                                            format!("{}\n{text}",doc.hint(&mut native))
+                                        } else { text }
                                     } else { text };
                                     #[cfg(windows)]
                                     let text = if personal && !dialog && args["query"].is_null()
@@ -1660,7 +1672,25 @@ async fn execute_loop(
                             }
                         }
                         #[cfg(windows)]
-                        "canvas_update" | "word_format" if is_live && !dialog => {
+                        "app_command" if is_live && !dialog => {
+                            match actions::snapshot(last_obs.as_ref(), &args) {
+                                Ok(obs) if Some(obs.target)==root => {
+                                    match live_commands::keys(obs.target,checkpoint.file_requested,&args) {
+                                        Ok(keys) => {
+                                            live_doc=None;
+                                            native.window_changed();
+                                            let result=actions::run(&desktop,Some(app.clone()),stop,"send_hotkey",&keys,obs).await;
+                                            last_obs=None;
+                                            result
+                                        }
+                                        Err(e)=>(false,e),
+                                    }
+                                }
+                                _ => (false,"请重新观察当前应用并使用最新快照".into()),
+                            }
+                        }
+                        #[cfg(windows)]
+                        name if is_live && !dialog && window_ops::LiveDoc::handles(name) => {
                             undo.clear();
                             if let Some(doc)=live_doc.take()
                                 && last_obs.as_ref().is_some_and(|o|doc.matches(o,&args)) {
@@ -2901,6 +2931,12 @@ fn format_step(name: &str, args: &Value) -> String {
             args["path"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" › ")).unwrap_or_default()
         ),
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
+        "capture_chart" => "读取 Excel 图表".into(),
+        "insert_picture" => "插入图片".into(),
+        "replace_picture" => "更换图片".into(),
+        "image_batch" => "批量处理图片".into(),
+        "slide_cards" => "自动排列卡片".into(),
+        "restore_edit" => "恢复 Fairy 修改前的内容".into(),
         "app_dictionary" => "查应用的脚本接口".into(),
         "browser_tab" => format!("操作浏览器标签页 {}",short("action")),
         "open_app" => format!("打开 {}", args["app_name"].as_str().unwrap_or("应用")),

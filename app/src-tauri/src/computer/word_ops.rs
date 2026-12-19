@@ -629,3 +629,96 @@ mod tests {
         assert!(style("user supplied formatting code").is_err());
     }
 }
+
+// Replace only the exact span. Never rewrite surrounding runs or paragraph marks.
+fn span(text: &str, needle: &str) -> Res<(i32, i32)> {
+    let start = text.find(needle).ok_or("段落中找不到原文")?;
+    require(
+        !needle.trim().is_empty() && text.rfind(needle) == Some(start),
+        "原文不唯一，请增加上下文",
+    )?;
+    let offset = text[..start].encode_utf16().count() as i32;
+    Ok((offset, offset + needle.encode_utf16().count() as i32))
+}
+pub(super) fn live_patch(doc: &Dispatch, args: &Value) -> Res<String> {
+    require(
+        !doc.flag("ReadOnly")? && doc.int("ProtectionType")? == -1,
+        "文档只读或受保护",
+    )?;
+    let i = args["paragraph"]
+        .as_u64()
+        .filter(|i| (1..=100000).contains(i))
+        .ok_or("需要有效段号")?;
+    let key = i.to_string();
+    let r = range(doc, &key)?;
+    require(
+        r.obj("Tables")?.int("Count")? == 0
+            && r.obj("Footnotes")?.int("Count")? == 0
+            && r.obj("Revisions")?.int("Count")? == 0,
+        "需要没有修订、表格和脚注的普通段落",
+    )?;
+    let text = safe(&r)?;
+    let value = args["text"]
+        .as_str()
+        .filter(|v| v.len() <= 4096 && !v.chars().any(char::is_control) && !sensitive(v))
+        .ok_or("新文字过长或含不支持的内容")?;
+    let action = args["action"].as_str().ok_or("缺少修改方式")?;
+    let before = doc.obj("Content")?.text("Text")?;
+    let start = r.int("Start")?;
+    let end = r.int("End")?;
+    let mut all: Vec<u16> = before.encode_utf16().collect();
+    require(
+        start >= 0
+            && end >= start
+            && all
+                .get(start as usize..end as usize)
+                .is_some_and(|original| text.encode_utf16().eq(original.iter().copied())),
+        "正文与段落位置不一致，未修改",
+    )?;
+    match action {
+        "replace" => {
+            let needle = args["find"].as_str().ok_or("请提供替换前的原文")?;
+            let (a, b) = span(&text, needle)?;
+            r.call("SetRange", vec![(start + a).into(), (start + b).into()])?;
+            require(r.text("Text")? == needle, "定位有偏差，未修改")?;
+            r.set("Text", value.into())?;
+        }
+        "before" | "after" => {
+            require(
+                !value.trim().is_empty() && args.get("find").is_none(),
+                "需要新段落文字",
+            )?;
+            let (at, insert) = if action == "before" {
+                (start, format!("{value}\r"))
+            } else {
+                (end, format!("\r{value}"))
+            };
+            r.call("SetRange", vec![at.into(), at.into()])?;
+            r.set("Text", insert.as_str().into())?;
+        }
+        _ => return Err("修改方式无效".into()),
+    }
+    let expected = match action {
+        "replace" => text.replacen(args["find"].as_str().unwrap(), value, 1),
+        "before" => format!("{value}\r{text}"),
+        _ => format!("{text}\r{value}"),
+    };
+    let after = doc.obj("Content")?.text("Text")?;
+    all.splice(start as usize..end as usize, expected.encode_utf16());
+    require(
+        after.encode_utf16().eq(all),
+        "文字变化与预期不符，请核对，不要重试",
+    )?;
+    Ok(format!(
+        "已核对第 {i} 段 {action}，其余正文未变，未保存。目标内容 {}",
+        json!(expected)
+    ))
+}
+
+#[test]
+fn live_span_requires_unique_text() {
+    assert_eq!(span("A😀周三交付", "周三").unwrap(), (3, 5));
+    assert!(span("aaa", "aa").is_err());
+    assert!(span("abc", "").is_err());
+    assert!(span("abc", "d").is_err());
+}

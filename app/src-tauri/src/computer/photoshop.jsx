@@ -29,6 +29,7 @@ function(d,h){
                 x.push([verify?txt.contents:txt.contents.slice(0,100),h.attempt(function(){return txt.font;},null),
                     h.attempt(function(){return txt.size.as("pt");},null),h.attempt(function(){return txt.color.rgb.hexValue;},null)]);
             }
+            if(h.live&&!verify&&it===d.activeLayer)x.push("selected");
             a.push(x);
         }
         return {pixels:[val(d.width),val(d.height)],dpi:d.resolution,mode:String(d.mode),count:layers.length,layers:a};
@@ -56,6 +57,40 @@ function(d,h){
         }
         if(o.w)need(o.w*o.h<=16000000,"pixel limit");
         switch(o.op){
+        case "layer":
+            free(o.name);it=parent.artLayers.add();it.name=o.name;break;
+        case "select":
+            d.activeLayer=get(o.name);return;
+        case "delete":
+            it=get(o.name);
+            need(!it.isBackgroundLayer&&it.typename==="ArtLayer","only ordinary layers can be deleted");
+            need(it.parent!==d||d.layers.length>1,"last layer");
+            it.remove();return;
+        case "crop":
+            need(o.x>=0&&o.y>=0&&o.x+o.w<=val(d.width)&&o.y+o.h<=val(d.height),"crop outside canvas");
+            d.crop([px(o.x),px(o.y),px(o.x+o.w),px(o.y+o.h)]);return;
+        case "flip_horizontal":case "flip_vertical":
+            it=get(o.name);
+            it.resize(o.op==="flip_horizontal"?-100:100,o.op==="flip_vertical"?-100:100,AnchorPosition.MIDDLECENTER);return;
+        case "rotate_canvas":
+            need(o.rotate===90||o.rotate===-90||o.rotate===180,"expected 90, -90 or 180 degrees");
+            d.rotateCanvas(o.rotate);return;
+        case "move_above":case "move_below":
+            it=get(o.name);var ref=get(o.source);
+            need(it!==ref&&it.parent===ref.parent&&!it.isBackgroundLayer,"expected different sibling layers");
+            need(o.op!=="move_below"||!ref.isBackgroundLayer,"cannot move below background");
+            it.move(ref,o.op==="move_above"?ElementPlacement.PLACEBEFORE:ElementPlacement.PLACEAFTER);return;
+        case "gaussian_blur":case "desaturate":case "invert":case "brightness_contrast":case "sharpen":
+            it=get(o.name);
+            need(it.typename==="ArtLayer"&&it.kind===LayerKind.NORMAL,"expected a pixel layer");
+            need(!h.attempt(function(){return d.selection.bounds;},null),"clear selection first");
+            d.activeLayer=it;
+            if(o.op==="gaussian_blur")it.applyGaussianBlur(o.radius);
+            else if(o.op==="desaturate")it.desaturate();
+            else if(o.op==="sharpen")it.applySharpen();
+            else if(o.op==="brightness_contrast")it.adjustBrightnessContrast(o.brightness,o.contrast);
+            else it.invert();
+            return;
         case "canvas":
             need(caps.canvas,"canvas unavailable");
             d.resizeCanvas(px(o.w),px(o.h),AnchorPosition.MIDDLECENTER);return;

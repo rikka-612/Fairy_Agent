@@ -301,9 +301,9 @@ pub(super) fn dialog_tools(tools: &mut Value) {
                 v["function"]["name"].as_str(),
                 Some(
                     "menu_select"
+                        | "app_dictionary"
                         | "browser_tab"
                         | "browser_open_url"
-                        | "app_dictionary"
                         | "file_dialog"
                 )
             )
@@ -324,6 +324,7 @@ pub(super) fn tools(list: &mut Vec<Value>) {
                 | "open_file"
                 | "file_dialog"
                 | "run_command"
+                | "app_dictionary"
                 | "run_script"
                 | "focus_window"
                 | "quit_app"

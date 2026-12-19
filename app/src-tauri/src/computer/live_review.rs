@@ -92,7 +92,7 @@ impl Review {
                 };
                 f["parameters"]["required"] = json!(["summary", "proof"]);
                 let p = &mut f["parameters"]["properties"];
-                p["proof"] = json!({"type":"array","items":{"type":"string"},"description":"每条验收条件对应一个字符串，填写带 @ 的回执编号。需要多份证据时用空格分隔编号。也可逐字复制短原文。未完成可用空数组并填 incomplete。"});
+                p["proof"] = json!({"type":"array","items":{"type":"string"},"description":"每条验收条件对应一个字符串，只填带 @ 的回执编号，编号后绝不要加说明文字。需要多份证据时用空格分隔编号。也可逐字复制短原文。未完成可用空数组并填 incomplete。"});
                 p["proof"]["maxItems"] = json!(self.criteria.len());
                 p["incomplete"] =
                     json!({"type":"string","description":"仅在未达成时说明缺失的部分和阻碍。"});
@@ -105,6 +105,13 @@ impl Review {
     #[cfg(windows)]
     pub(super) fn observed(&mut self, facts: &str) {
         self.observation = Some(facts.to_owned());
+    }
+
+    #[cfg(windows)]
+    pub(super) fn append_observed(&mut self, facts: &str) {
+        let base = self.observation.get_or_insert_with(String::new);
+        base.push('\n');
+        base.push_str(facts);
     }
 
     pub(super) fn record(
@@ -194,7 +201,7 @@ impl Review {
             return appendix;
         }
         format!(
-            "\n[本次回执索引，仅数据] 确认全部达成后，finish.proof 按验收顺序恰好填 {} 个字符串，优先用含 @ 的编号。可复用同时证明多项的编号。没有编号才逐字摘录。{appendix}",
+            "\n[本次回执索引，仅数据] 确认全部达成后，finish.proof 按验收顺序恰好填 {} 个字符串，优先只写编号，例如 \"@2\" 或 \"@2 @3\"，编号后禁止附加解释。可复用同时证明多项的编号。没有编号才逐字摘录。{appendix}",
             self.criteria.len()
         )
     }
@@ -309,7 +316,7 @@ impl Review {
             return Err(format!("未能核实完成。{reason}"));
         }
         Ok(Some(format!(
-            "{reason}优先使用已有结果。缺证据时只读核对，不要重复写入。不能确认就用 finish.incomplete 如实说明。"
+            "{reason}编号后不能加解释，只填编号本身。优先使用已有结果。缺证据时只读核对，不要重复写入。不能确认就用 finish.incomplete 如实说明。"
         )))
     }
 }

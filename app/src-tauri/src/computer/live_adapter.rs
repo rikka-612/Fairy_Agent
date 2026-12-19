@@ -4,6 +4,16 @@
 use super::*;
 use std::time::Duration;
 
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct LiveEdits {
+    pub(super) blank_slide: Option<(String, i32, i32)>,
+    pub(super) chart: Option<Vec<u8>>,
+    pub(super) undo: Vec<(String, Value)>,
+}
+#[cfg(windows)]
+pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
+
 #[derive(Default)]
 pub(crate) struct LiveCheckpoint {
     pub(crate) source: Option<super::live_opening::Source>,
@@ -23,6 +33,8 @@ pub(crate) struct LiveCheckpoint {
     pub(super) published: window_ops::Published,
     pub handoff: String,
     pub(crate) file_requested: bool,
+    #[cfg(windows)]
+    pub(crate) edits: SharedEdits,
 }
 
 impl LiveCheckpoint {

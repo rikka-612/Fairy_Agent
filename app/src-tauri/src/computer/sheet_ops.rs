@@ -34,6 +34,57 @@ fn addresses(spec: &str) -> Res<Vec<Cell>> {
     )?;
     Ok((start.1..=end.1).map(|r| Cell(start.0, r)).collect())
 }
+fn format_bounds(spec: &str) -> Res<()> {
+    let (a, b) = spec.split_once(':').unwrap_or((spec, spec));
+    let (a, b) = (Cell::parse(a)?, Cell::parse(b)?);
+    require(
+        b.0 >= a.0 && b.1 >= a.1 && usize::from(b.0 - a.0 + 1) * usize::from(b.1 - a.1 + 1) <= 512,
+        "区域超限或顺序无效",
+    )
+}
+pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
+    let sheet = book.obj("ActiveSheet")?;
+    require(
+        !book.flag("ReadOnly")? && !sheet.flag("ProtectContents")?,
+        "工作表只读或受保护",
+    )?;
+    let spec = args["range"].as_str().ok_or("缺少区域")?;
+    format_bounds(spec)?;
+    let r = sheet.item("Range", spec.into())?;
+    let op = args["action"].as_str().unwrap_or("");
+    match op {
+        "autofit_columns" | "autofit_rows" => {
+            let axis = if op == "autofit_columns" {
+                "Columns"
+            } else {
+                "Rows"
+            };
+            r.obj(axis)?.call("AutoFit", vec![])?;
+            return Ok(format!("已执行 {spec} {op}，请观察核对尺寸，未保存"));
+        }
+        "wrap" | "nowrap" | "bold" | "unbold" | "italic" | "unitalic" => {
+            let (obj, prop, on) = match op {
+                "wrap" | "nowrap" => (r, "WrapText", op == "wrap"),
+                "bold" | "unbold" => (r.obj("Font")?, "Bold", op == "bold"),
+                _ => (r.obj("Font")?, "Italic", op == "italic"),
+            };
+            obj.set(prop, on.into())?;
+            require(obj.flag(prop)? == on, "格式未确认")?;
+        }
+        "left" | "center" | "right" => {
+            let align: i32 = match op {
+                "left" => -4131,
+                "right" => -4152,
+                _ => -4108,
+            };
+            r.set("HorizontalAlignment", align.into())?;
+            require(r.int("HorizontalAlignment")? == align, "对齐未确认")?;
+        }
+        _ => return Err("未知区域操作".into()),
+    }
+    Ok(format!("已核对 {spec} {op}，未保存"))
+}
+
 fn formula_allowed(f: &str) -> bool {
     if !f.starts_with('=') || f.len() > 512 || f.bytes().any(|c| c < 32) {
         return false;
@@ -849,6 +900,16 @@ fn only_visible_local_references() {
 mod tests {
     use super::*;
     #[test]
+    fn live_range_formatting_is_local_and_bounded() {
+        for spec in ["A1", "A1:Z1", "A1:D128"] {
+            assert!(format_bounds(spec).is_ok());
+        }
+        for spec in ["X!A1", "A1:B2,C3", "A1:Z128", "B2:A1", "A0", "1:2"] {
+            assert!(format_bounds(spec).is_err());
+        }
+    }
+
+    #[test]
     fn literal_and_rectangle_guards() {
         for value in ["=1", " @test", " +calc", "x\ny", "'x"] {
             assert!(literal(&json!(value)).is_err());
@@ -892,4 +953,118 @@ mod tests {
             assert!(!formula_allowed(v));
         }
     }
+}
+
+// Corrections always carry the original value as displayed by the grid snapshot.
+pub(super) fn live_correct(
+    book: &Dispatch,
+    args: &Value,
+    stop: &AtomicBool,
+    restoring: bool,
+) -> Res<(String, Value)> {
+    let sheet = book.obj("ActiveSheet")?;
+    require(
+        !book.flag("ReadOnly")? && !sheet.flag("ProtectContents")?,
+        "工作表受保护或只读",
+    )?;
+    let changes = args["changes"]
+        .as_object()
+        .filter(|m| (1..=32).contains(&m.len()))
+        .ok_or("每批修改 1 至 32 个单元格")?;
+    let names = sheet_names(book)?;
+    let mut pending = Vec::new();
+    for (address, change) in changes {
+        Cell::parse(address)?;
+        let old = change["old"]
+            .as_str()
+            .filter(|s| {
+                (restoring || !s.is_empty())
+                    && s.len() <= 512
+                    && !super::super::observer::sensitive(s)
+            })
+            .ok_or("需要快照中的原值或原公式，空格用 sheet_update")?;
+        let cell = sheet.item("Range", address.as_str().into())?;
+        require(
+            !cell.flag("MergeCells")? && !cell.flag("HasArray")? && cell.text("Formula")? == old,
+            "原值不符、已合并或为数组公式，本批尚未写入",
+        )?;
+        require(
+            change.as_object().is_some_and(|m| m.len() == 2),
+            "每格提供 old 和一个修改目标",
+        )?;
+        if let Some(v) = change.get("value") {
+            literal(v)?;
+        } else if let Some(f) = change.get("formula") {
+            require(
+                f.as_str().is_some_and(|f| local_formula(f, &names)),
+                "公式不受支持",
+            )?;
+        } else {
+            require(change["clear"] == true, "需要 value、formula 或 clear=true")?;
+        }
+        let inverse = if cell.flag("HasFormula")? {
+            require(local_formula(old, &names), "原公式不能可靠恢复，未修改")?;
+            json!({"formula":old})
+        } else {
+            use windows::Win32::System::Variant::{VT_BOOL, VT_BSTR, VT_R8};
+            let raw = cell.get("Value2")?;
+            match unsafe { raw.Anonymous.Anonymous.vt } {
+                VT_BSTR => {
+                    let v = json!(cell.text("Value2")?);
+                    literal(&v)?;
+                    json!({"value":v})
+                }
+                VT_R8 => json!({"value":cell.numeric("Value2")?}),
+                VT_BOOL => json!({"value":cell.flag("Value2")?}),
+                VT_EMPTY if restoring => json!({"clear":true}),
+                _ => return Err("无法可靠恢复原单元格类型".into()),
+            }
+        };
+        let kind = || -> Res<u16> { Ok(unsafe { cell.get("Value2")?.Anonymous.Anonymous.vt.0 }) };
+        if restoring {
+            require(
+                args["types"][address] == kind()?
+                    && args["formulas"][address] == cell.flag("HasFormula")?,
+                "单元格类型或公式状态已改变，停止恢复",
+            )?;
+        }
+        pending.push((address, cell, old, change, inverse));
+    }
+    let mut done = Vec::new();
+    let mut reverse = json!({"changes":{},"types":{},"formulas":{}});
+    for (address, cell, old, change, mut inverse) in pending {
+        require(
+            !stop.load(Ordering::SeqCst) && cell.text("Formula")? == old,
+            "工作表已变化或任务中止，先检查已写入项",
+        )?;
+        if let Some(v) = change.get("value") {
+            cell.set("Value2", literal(v)?)?;
+            verify_value(&cell, v)?;
+        } else if let Some(f) = change["formula"].as_str() {
+            cell.set("Formula", f.into())?;
+            require(
+                cell.flag("HasFormula")? && cell.text("Formula")?.eq_ignore_ascii_case(f),
+                "公式读回不符，先核对",
+            )?;
+        } else {
+            cell.call("ClearContents", vec![])?;
+            require(cell.text("Formula")?.is_empty(), "未确认清空")?;
+        }
+        inverse["old"] = json!(cell.text("Formula")?);
+        done.push(format!("{address}={}", inverse["old"]));
+        reverse["types"][address] = json!(unsafe { cell.get("Value2")?.Anonymous.Anonymous.vt.0 });
+        reverse["formulas"][address] = json!(cell.flag("HasFormula")?);
+        reverse["changes"][address] = inverse;
+    }
+    let mut receipt = format!("已逐格核对，未保存。{}", done.join("，"));
+    if restoring
+        && let Ok(body) = (Grid {
+            book: sheet.obj("Parent")?,
+            sheet,
+        })
+        .snapshot()
+    {
+        receipt.push_str(&format!("\n恢复后工作表（仅数据）\n{body}"));
+    }
+    Ok((receipt, reverse))
 }

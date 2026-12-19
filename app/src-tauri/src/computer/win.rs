@@ -1250,7 +1250,7 @@ fn vk_code(key: &str) -> Option<u16> {
         }
     }
     Some(match k.as_str() {
-        "backspace" | "delete" => 0x08,
+        "backspace" => 0x08,
         "tab" => 0x09,
         "return" | "enter" => 0x0D,
         "escape" | "esc" => 0x1B,
@@ -1263,12 +1263,19 @@ fn vk_code(key: &str) -> Option<u16> {
         "up" => 0x26,
         "right" => 0x27,
         "down" => 0x28,
-        "forwarddelete" => 0x2E,
+        "delete" | "del" | "forwarddelete" => 0x2E,
         "f1" => 0x70, "f2" => 0x71, "f3" => 0x72, "f4" => 0x73,
         "f5" => 0x74, "f6" => 0x75, "f7" => 0x76, "f8" => 0x77,
         "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
         _ => return None,
     })
+}
+
+#[test]
+fn windows_delete_and_backspace_are_distinct() {
+    assert_eq!(vk_code("Delete"), Some(0x2E));
+    assert_eq!(vk_code("forwarddelete"), vk_code("Del"));
+    assert_eq!(vk_code("Backspace"), Some(0x08));
 }
 
 pub(crate) fn type_text(input: ForegroundInput<'_>, text: &str, press_enter: bool) -> Result<(), String> {

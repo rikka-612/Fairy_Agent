@@ -578,3 +578,171 @@ mod tests {
         }
     }
 }
+
+pub(super) fn draw_params() -> Value {
+    json!({"slide":{"type":"integer","minimum":1},"objects":{"type":"array","minItems":1,"maxItems":24,
+        "items":{"type":"object","properties":{
+            "kind":{"type":"string","enum":["text","rect","rounded","ellipse","triangle","arrow"]},
+            "left":{"type":"number"},"top":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},
+            "fill":{"type":"string"},"stroke":{"type":"string"},"text":{"type":"string"},
+            "style": typography::params()["additionalProperties"]
+        },"additionalProperties":false,"required":["kind","left","top","width","height"]}}})
+}
+struct Drawing {
+    kind: i32,
+    rect: [f64; 4],
+    fill: Option<i32>,
+    stroke: Option<i32>,
+    text: Option<String>,
+    style: Option<typography::Style>,
+}
+impl Drawing {
+    fn parse(v: &Value, bounds: [f64; 2]) -> Res<Self> {
+        let kind = match v["kind"].as_str() {
+            Some("text") => 0,
+            Some("rect") => 1,
+            Some("rounded") => 5,
+            Some("ellipse") => 9,
+            Some("triangle") => 7,
+            Some("arrow") => 33,
+            _ => return Err("未知图形".into()),
+        };
+        let mut rect = [0.; 4];
+        for (i, k) in ["left", "top", "width", "height"].iter().enumerate() {
+            rect[i] = v[*k]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.)
+                .ok_or("图形位置和尺寸必须是非负数")?;
+        }
+        require(
+            rect[2] >= 1.
+                && rect[3] >= 1.
+                && rect[0] + rect[2] <= bounds[0]
+                && rect[1] + rect[3] <= bounds[1],
+            "图形越出幻灯片",
+        )?;
+        let color = |k: &str| {
+            v.get(k)
+                .map(|x| typography::rgb(x.as_str().ok_or("颜色无效")?))
+                .transpose()
+        };
+        let fill = color("fill")?;
+        let stroke = color("stroke")?;
+        let text = v.get("text").map(new_text).transpose()?;
+        require(
+            if kind == 0 {
+                text.is_some()
+            } else {
+                fill.is_some() || stroke.is_some()
+            },
+            "文本框需提供文字，图形需有填充或描边",
+        )?;
+        let style = if let Some(style) = v.get("style") {
+            require(text.is_some(), "样式需要文字")?;
+            typography::parse(
+                &json!({"format":{"shape":style}}),
+                &BTreeMap::from([("shape".into(), "text".into())]),
+            )?
+            .remove("shape")
+        } else {
+            None
+        };
+        Ok(Self {
+            kind,
+            rect,
+            fill,
+            stroke,
+            text,
+            style,
+        })
+    }
+    fn add(&self, shapes: &Dispatch) -> Res<i32> {
+        let [x, y, w, h] = self.rect;
+        let (method, ty) = if self.kind == 0 {
+            ("AddTextbox", 1)
+        } else {
+            ("AddShape", self.kind)
+        };
+        let item = shapes.result(
+            method,
+            vec![ty.into(), x.into(), y.into(), w.into(), h.into()],
+        )?;
+        for (key, color) in [("Fill", self.fill), ("Line", self.stroke)] {
+            let paint = item.obj(key)?;
+            if let Some(rgb) = color {
+                if key == "Fill" {
+                    paint.call("Solid", vec![])?;
+                }
+                paint.set("Visible", (-1i32).into())?;
+                let c = paint.obj("ForeColor")?;
+                c.set("RGB", rgb.into())?;
+                require(c.int("RGB")? == rgb, "颜色读回不符")?;
+            } else {
+                paint.set("Visible", 0i32.into())?;
+            }
+        }
+        if let Some(text) = &self.text {
+            item.obj("TextFrame")?.set("AutoSize", 0i32.into())?;
+            let range = text_range(&item)?;
+            write(&range, text)?;
+            if let Some(style) = &self.style {
+                style.apply(&range, true, true)?;
+            }
+        }
+        for (k, v) in ["Left", "Top", "Width", "Height"].iter().zip(self.rect) {
+            require((item.numeric(k)? - v).abs() < 0.6, "图形位置或尺寸读回不符")?;
+        }
+        item.int("Id")
+    }
+}
+pub(super) fn draw(doc: &Dispatch, args: &Value, stop: &AtomicBool) -> Res<String> {
+    require(doc.int("ReadOnly")? == 0, "文稿只读")?;
+    let slides = doc.obj("Slides")?;
+    let n = slides.int("Count")?;
+    let i = args["slide"]
+        .as_i64()
+        .filter(|v| (1..=i64::from(n)).contains(v))
+        .ok_or("页号无效")? as i32;
+    let shapes = nth(&slides, i)?.obj("Shapes")?;
+    let count = shapes.int("Count")?;
+    let setup = doc.obj("PageSetup")?;
+    let bounds = [setup.numeric("SlideWidth")?, setup.numeric("SlideHeight")?];
+    let objects = args["objects"]
+        .as_array()
+        .filter(|a| (1..=24).contains(&a.len()))
+        .ok_or("每批 1 到 24 个图形")?;
+    let plan = objects
+        .iter()
+        .map(|v| Drawing::parse(v, bounds))
+        .collect::<Res<Vec<_>>>()?;
+    let mut ids = Vec::new();
+    for shape in plan {
+        require(
+            !stop.load(Ordering::SeqCst) && shapes.int("Count")? == count + ids.len() as i32,
+            "已中止或对象数变化，请重新观察",
+        )?;
+        ids.push(
+            shape
+                .add(&shapes)
+                .map_err(|e| format!("{e}。本批可能已部分绘制，重新观察，勿整批重放"))?,
+        );
+    }
+    require(
+        shapes.int("Count")? == count + ids.len() as i32,
+        "新增数量不符",
+    )?;
+    Ok(format!(
+        "已在第 {i} 页核对 {} 个新增对象，编号 {ids:?}，未保存。位置、尺寸和指定样式已读回。绘制内容（仅数据）{}",
+        ids.len(), json!(objects)
+    ))
+}
+#[test]
+fn draw_preflight_rejects_invisible_or_clipped_shapes() {
+    let mut v = json!({"kind":"rect","left":0,"top":0,"width":30,"height":20});
+    let bounds = [100., 100.];
+    assert!(Drawing::parse(&v, bounds).is_err());
+    v["fill"] = json!("#223355");
+    assert!(Drawing::parse(&v, bounds).is_ok());
+    v["top"] = json!(90);
+    assert!(Drawing::parse(&v, bounds).is_err());
+}

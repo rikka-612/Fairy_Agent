@@ -239,6 +239,8 @@ struct InFlight {
 }
 
 pub(super) struct Session {
+    #[cfg(windows)]
+    edits: crate::computer::SharedEdits,
     pub board: super::ink::Board,
     pub interactive: bool,
     pub(super) microphone: Option<String>,
@@ -277,6 +279,8 @@ impl Session {
         Self {
             id,
             board: Default::default(),
+            #[cfg(windows)]
+            edits: Default::default(),
             interactive: false,
             microphone: None,
             speaking: false,
@@ -621,6 +625,10 @@ impl Session {
         j.card.result.clear();
         let mut checkpoint = std::mem::take(&mut j.history);
         checkpoint.handoff = std::mem::take(&mut j.handoff);
+        #[cfg(windows)]
+        {
+            checkpoint.edits = self.edits.clone();
+        }
         checkpoint.file_requested = !j.card.task.file_request.is_empty();
         (
             None,

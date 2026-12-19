@@ -62,7 +62,7 @@ pub(super) struct Style {
     color: Option<i32>,
     align: Option<i32>,
 }
-fn rgb(s: &str) -> Res<i32> {
+pub(super) fn rgb(s: &str) -> Res<i32> {
     require(
         s.len() == 7 && s.starts_with('#') && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit),
         "颜色请用 #RRGGBB",

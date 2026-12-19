@@ -73,14 +73,65 @@ const PS: &[Op] = &[
     Op("canvas", "w h", ""),
     Op("resize", "w h", ""),
 ];
-fn table(ai: bool) -> &'static [Op] {
-    if ai { AI } else { PS }
+fn table(ai: bool, live: bool) -> impl Iterator<Item = &'static Op> {
+    const LIVE_AI: &[Op] = &[
+        Op("delete", "uuid", ""),
+        Op("select", "uuid", ""),
+        Op("deselect", "", ""),
+        Op(
+            "edit_id",
+            "uuid",
+            "rename layer x y board dx dy rotate scale z text font size tracking align fill stroke weight dash gradient radial opacity w h",
+        ),
+        Op(
+            "duplicate_id",
+            "uuid name",
+            "layer x y board dx dy rotate scale z opacity",
+        ),
+        Op("ungroup", "uuid", ""),
+        Op("active_board", "board", ""),
+        Op("select_ids", "ids", ""),
+        Op("group_ids", "name ids", "layer opacity"),
+        Op("clip_ids", "name ids", "layer opacity"),
+        Op("align_ids", "ids edge", ""),
+        Op("grid_ids", "ids x y", "columns gap gapY board"),
+        Op("space_x", "ids gap", ""),
+        Op("space_y", "ids gap", ""),
+        Op("center_on_board", "uuid", "board"),
+        Op("outline_text", "uuid", ""),
+        Op("flip_horizontal", "uuid", ""),
+        Op("flip_vertical", "uuid", ""),
+    ];
+    const LIVE_PS: &[Op] = &[
+        Op("delete", "name", ""),
+        Op("select", "name", ""),
+        Op("layer", "name", "layer visible opacity blend"),
+        Op("crop", "x y w h", ""),
+        Op("flip_horizontal", "name", ""),
+        Op("flip_vertical", "name", ""),
+        Op("gaussian_blur", "name radius", ""),
+        Op("desaturate", "name", ""),
+        Op("invert", "name", ""),
+        Op("brightness_contrast", "name brightness contrast", ""),
+        Op("sharpen", "name", ""),
+        Op("move_above", "name source", ""),
+        Op("move_below", "name source", ""),
+        Op("rotate_canvas", "rotate", ""),
+    ];
+    let extra = if !live {
+        &[][..]
+    } else if ai {
+        LIVE_AI
+    } else {
+        LIVE_PS
+    };
+    (if ai { AI } else { PS }).iter().chain(extra)
 }
-pub(super) fn params(ai: bool) -> Value {
+pub(super) fn params(ai: bool, live: bool) -> Value {
     let mut fields =
-        json!({"op":{"type":"string","enum":table(ai).iter().map(|x|x.0).collect::<Vec<_>>()}});
+        json!({"op":{"type":"string","enum":table(ai, live).map(|x|x.0).collect::<Vec<_>>()}});
     let mut lines = Vec::new();
-    for Op(op, req, maybe) in table(ai) {
+    for Op(op, req, maybe) in table(ai, live) {
         lines.push(if maybe.is_empty() {
             format!("{op}({req})")
         } else {
@@ -88,13 +139,13 @@ pub(super) fn params(ai: bool) -> Value {
         });
         for k in req.split_whitespace().chain(maybe.split_whitespace()) {
             fields[k] = match k {
-                "name" | "source" | "rename" | "layer" | "font" | "text" | "stroke" | "fill"
-                | "align" | "z" | "edge" | "blend" => json!({"type":"string"}),
+                "uuid" | "name" | "source" | "rename" | "layer" | "font" | "text" | "stroke"
+                | "fill" | "align" | "z" | "edge" | "blend" => json!({"type":"string"}),
                 "closed" | "visible" | "radial" => json!({"type":"boolean"}),
                 "points" => {
                     json!({"type":"array","items":{"type":"array","items":{"type":"number"}}})
                 }
-                "gradient" | "members" => json!({"type":"array","items":{"type":"string"}}),
+                "gradient" | "members" | "ids" => json!({"type":"array","items":{"type":"string"}}),
                 "dash" => json!({"type":"array","items":{"type":"number"}}),
                 _ => json!({"type":"number"}),
             };
@@ -130,7 +181,7 @@ fn num(x: &Value, lo: f64, hi: f64) -> bool {
 }
 fn valid(k: &str, x: &Value, ai: bool) -> bool {
     match k {
-        "name" | "source" | "rename" | "layer" | "font" => text(x, 120),
+        "uuid" | "name" | "source" | "rename" | "layer" | "font" => text(x, 120),
         "text" => text(x, 2500),
         "stroke" | "fill" => rgb(x) || (ai && x == "none"),
         "closed" | "visible" | "radial" | "png" => x.is_boolean(),
@@ -159,7 +210,8 @@ fn valid(k: &str, x: &Value, ai: bool) -> bool {
             x.as_str(),
             Some("normal" | "screen" | "multiply" | "overlay")
         ),
-        "members" => x.as_array().is_some_and(|a| {
+        "brightness" | "contrast" => num(x, -100., 100.),
+        "members" | "ids" => x.as_array().is_some_and(|a| {
             (2..=64).contains(&a.len())
                 && a.iter()
                     .enumerate()
@@ -183,6 +235,9 @@ fn valid(k: &str, x: &Value, ai: bool) -> bool {
     }
 }
 pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
+    validate_steps(ai, false, v)
+}
+pub(super) fn validate_steps(ai: bool, live: bool, v: &Value) -> Res<()> {
     require(v.to_string().len() <= 48 * 1024, "请求太长")?;
     let obj = v.as_object().ok_or("需要结构化操作")?;
     for (k, x) in obj {
@@ -208,8 +263,7 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
         "需要有效步骤或导出",
     )?;
     for (i, s) in steps.iter().enumerate() {
-        let Op(op, req, opts) = table(ai)
-            .iter()
+        let Op(op, req, opts) = table(ai, live)
             .find(|r| s["op"] == r.0)
             .ok_or("当前应用没有这种操作")?;
         let data = s.as_object().ok_or("步骤格式错误")?;
@@ -227,6 +281,12 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
                 return Err(format!("第 {} 步 {op} 的字段或范围无效", i + 1));
             }
         }
+        if *op == "rotate_canvas" {
+            require(
+                matches!(s["rotate"].as_f64(), Some(-90.0 | 90.0 | 180.0)),
+                "画布仅支持旋转 90、-90 或 180 度",
+            )?;
+        }
         require(
             data.contains_key("x") == data.contains_key("y")
                 && data.contains_key("w") == data.contains_key("h"),
@@ -238,7 +298,7 @@ pub(super) fn validate(ai: bool, v: &Value) -> Res<()> {
             "填充方式冲突",
         )?;
         require(
-            !matches!(*op, "edit" | "board_edit" | "layer_edit") || data.len() > 2,
+            !matches!(*op, "edit" | "edit_id" | "board_edit" | "layer_edit") || data.len() > 2,
             "未指定更改",
         )?;
     }
@@ -260,6 +320,45 @@ mod tests {
                 assert!(validate(ai, &v).is_err());
             }
         }
+    }
+
+    #[test]
+    fn live_targets_are_host_specific() {
+        for (ai, step) in [
+            (true, json!({"op":"delete","uuid":"473"})),
+            (false, json!({"op":"delete","name":"layer"})),
+        ] {
+            let plan = json!({"steps":[step]});
+            assert!(validate_steps(ai, true, &plan).is_ok());
+            assert!(validate_steps(!ai, true, &plan).is_err());
+            assert!(validate(ai, &plan).is_err());
+            let ops = params(ai, true)["properties"]["steps"]["items"]["properties"]["op"]["enum"]
+                .clone();
+            assert!(ops.as_array().unwrap().contains(&json!("delete")));
+        }
+        for step in [
+            json!({"op":"delete"}),
+            json!({"op":"delete","uuid":""}),
+            json!({"op":"edit_id","uuid":"42"}),
+        ] {
+            assert!(validate_steps(true, true, &json!({"steps":[step]})).is_err());
+        }
+    }
+
+    #[test]
+    fn multi_object_edits_and_filters_validate_before_dispatch() {
+        let check = |ai, step: Value| validate_steps(ai, true, &json!({"steps":[step]}));
+        assert!(check(true, json!({"op":"space_x","ids":["1","2"],"gap":12})).is_ok());
+        assert!(check(true, json!({"op":"group_ids","ids":["1","1"],"name":"g"})).is_err());
+        assert!(
+            check(
+                false,
+                json!({"op":"brightness_contrast","name":"A","brightness":-20,"contrast":20})
+            )
+            .is_ok()
+        );
+        assert!(check(false, json!({"op":"rotate_canvas","rotate":45})).is_err());
+        assert!(check(false, json!({"op":"rotate_canvas","rotate":90})).is_ok());
     }
 
     #[test]

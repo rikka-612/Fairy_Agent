@@ -127,12 +127,25 @@ async fn understand(app: &AppHandle, request: &Request) -> Result<Plan, String> 
         let cfg = &cfg;
         async move {
             let quiet = Channel::new(|_| Ok(()));
-            match director
-                .stream_slot(cfg, llm::Slot::Fast, "low", messages, None, &quiet)
-                .await
-            {
-                llm::Outcome::Answer(raw) => Plan::parse(&raw),
-                _ => Err("暂时无法整理这次要求，请重新发一次。".into()),
+            // Retry malformed JSON once within the original deadline, before any
+            // job is scheduled. Never replay an action or loosen the plan schema.
+            let mut messages = messages;
+            let mut retried = false;
+            loop {
+                match director
+                    .stream_slot(cfg, llm::Slot::Fast, "low", messages.clone(), None, &quiet)
+                    .await
+                {
+                    llm::Outcome::Answer(raw) => {
+                        let plan = Plan::parse(&raw);
+                        if plan.is_ok() || retried {
+                            return plan;
+                        }
+                        retried = true;
+                        messages.push(json!({"role":"user","content":"上次 JSON 结构不正确。重新根据同一输入输出有效 JSON，order 和 tasks 是同级字段，不得在任务内写 order。"}));
+                    }
+                    _ => return Err("暂时无法整理这次要求，请重新发一次。".into()),
+                }
             }
         }
     };

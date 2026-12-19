@@ -1,5 +1,5 @@
 // ES3, fixed source only. Neither scripts nor method names come from the task.
-// Batch jobs use a private copy. Live edits the active canvas without saving.
+// Batch jobs use a private copy. Live edits the active canvas and saves only on explicit request.
 function (p, adapter) {
     var copy=null, original, oldLevel, changedLevel=false, index=0, appAI=p.ai;
     var start=new Date().getTime();
@@ -75,10 +75,19 @@ function (p, adapter) {
                 need(app.documents[j]===doc||app.documents[j].name!==doc.name,"ambiguous document name");
         }
         checkCanvas();
+        helpers.live=true;
         a=adapter(doc,helpers);a.limit();view=a.snapshot();
+        function canSave(){
+            return attempt(function(){
+                var file=doc.fullName;
+                return (appAI?/\.ai$/i:/\.ps[db]$/i).test(file.name)&&file.exists&&!file.alias&&!!doc.path.fsName;
+            },false);
+        }
+        view.canSave=canSave();view.saved=doc.saved;
         key=pack([doc.name,attempt(function(){return doc.fullName.fsName;},""),attempt(function(){return doc.id;},null),app.documents.length,view,a.verify()]);
         if(!p.steps)return pack({v:String(app.version),key:key,view:view,caps:a.caps});
         need(empty||p.key===key,"document changed, observe again");
+        if(p.save)need(view.canSave,"use Save As for a new document");
         if(appAI){
             oldLevel=app.userInteractionLevel;
             app.userInteractionLevel=UserInteractionLevel.DONTDISPLAYALERTS;
@@ -96,7 +105,29 @@ function (p, adapter) {
         if(appAI&&method(app,"redraw"))app.redraw();
         else if(!appAI&&method(app,"refresh"))app.refresh();
         checkCanvas();
-        return pack({v:String(app.version),steps:names,view:a.snapshot()});
+        if(p.output){
+            budget();
+            var dest=new File(p.output);
+            need(eq(dest.fsName,p.output)&&!dest.exists&&!dest.alias,"invalid output or file already exists");
+            if(p.mode==="png"){
+                var current=appAI?doc.artboards.getActiveArtboardIndex():0;
+                try{a.png(p.output,p.board,p.scale);}
+                finally{if(appAI)doc.artboards.setActiveArtboardIndex(current);}
+            }else{
+                need(p.mode==="save_as","unsupported output");
+                if(appAI)doc.saveAs(dest,new IllustratorSaveOptions());
+                else doc.saveAs(dest,new PhotoshopSaveOptions(),false,Extension.LOWERCASE);
+                check(doc,p.output);need(doc.saved,"save as not confirmed");
+            }
+            checkCanvas();need(new File(p.output).exists,"missing output");
+            return pack({v:String(app.version),view:a.snapshot(),published:true});
+        }
+        if(p.save){
+            budget();need(canSave(),"original file unavailable");
+            doc.save();checkCanvas();
+            need(doc.saved&&canSave(),"save not confirmed");
+        }
+        return pack({v:String(app.version),steps:names,view:a.snapshot(),saved:!!p.save});
     }
     try {
         if(p.live)return canvas();
