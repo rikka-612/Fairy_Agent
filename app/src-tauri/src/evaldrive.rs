@@ -134,6 +134,22 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
                 Err(error) => json!({"error":error}),
             }
         }
+        // Replay an ASR final through the normal Live speech queue. This does
+        // not open an audio device or replace an active microphone.
+        "live_speech" => {
+            let session = crate::live::live_open(app.clone()).session;
+            let id = format!("final-{session}");
+            let result = crate::live::voice_open(app, session, &id).and_then(|()| {
+                let result = crate::live::speech_started(app, session, &id)
+                    .and_then(|()| crate::live::speech_final(app, session, &id, s("message"), false));
+                crate::live::voice_end(app, session, &id);
+                result
+            });
+            match result {
+                Ok(()) => json!({"session": session}),
+                Err(error) => json!({"error": error}),
+            }
+        }
         "live_state" => json!(crate::live::live_state(app.clone())),
         "live_stop" => json!(crate::live::live_stop(app.clone(), cmd["session"].as_u64().unwrap_or_default())) ,
         "connect" => {

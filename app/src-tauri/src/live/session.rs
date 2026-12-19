@@ -143,6 +143,7 @@ pub(super) struct Refresh {
 }
 
 struct Utterance {
+    supplement: bool,
     board: super::ink::Board,
     at: Instant,
     window: Option<crate::computer::WindowTarget>,
@@ -230,6 +231,9 @@ pub(crate) struct Run {
     pub checkpoint: LiveCheckpoint,
 }
 
+#[path = "speech.rs"]
+pub(super) mod speech;
+
 struct InFlight {
     key: String,
     job: usize,
@@ -245,6 +249,7 @@ pub(super) struct Session {
     pub interactive: bool,
     pub(super) microphone: Option<String>,
     pub(super) speaking: bool,
+    pub(super) dialogue: speech::Dialogue,
     pub id: u64,
     foreground: String,
     source: &'static str,
@@ -285,6 +290,7 @@ impl Session {
             interactive: false,
             microphone: None,
             speaking: false,
+            dialogue: Default::default(),
             foreground,
             source: "opening",
             last_output: None,
@@ -339,8 +345,8 @@ impl Session {
             pending: self.inbox.len()
                 + self.retry.len()
                 + self.deciding.as_ref().map_or(0, |b| b.lines.len()),
-            dispatch_held: self.speaking
-                || !self.inbox.is_empty()
+            dispatch_held: self.voice_busy()
+                || self.inbox.iter().any(|u| !u.supplement)
                 || self.deciding.is_some()
                 || !self.retry.is_empty(),
             executing: self.running.as_ref().map(|r| self.key(r.job)),
@@ -373,8 +379,20 @@ impl Session {
             self.question.clear();
             self.feedback.clear();
         }
+        self.dialogue.engaged();
+        self.queue_line(text, window, false);
+        Ok(())
+    }
+
+    fn queue_line(
+        &mut self,
+        text: &str,
+        window: Option<crate::computer::WindowTarget>,
+        supplement: bool,
+    ) {
         self.board.expire();
         self.inbox.push_back(Utterance {
+            supplement,
             board: self.board.clone(),
             at: Instant::now(),
             window,
@@ -388,7 +406,6 @@ impl Session {
             foreground: self.foreground.clone(),
             source: self.source,
         });
-        Ok(())
     }
 
     pub fn sample_focus(&mut self, app: String, target: Option<crate::computer::WindowTarget>) {
@@ -583,7 +600,8 @@ impl Session {
     /// Keep one conversation and one card. A new dispatch key cancels stale
     /// actions without replacing the conversation or waiting for another LLM.
     fn direct_run(&mut self) -> Option<Run> {
-        if self.interactive || self.speaking || self.running.is_some() || self.inbox.is_empty() {
+        if self.interactive || self.voice_busy() || self.running.is_some() || self.inbox.is_empty()
+        {
             return None;
         }
         let last = self.inbox.back()?;
@@ -612,7 +630,8 @@ impl Session {
         self.order = VecDeque::from([0]);
         let j = &mut self.jobs[0];
         let mut checkpoint = std::mem::take(&mut j.history);
-        let continuing = j.card.phase == Phase::Running;
+        let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
+            && !j.card.task.objective.is_empty();
         if j.card.phase == Phase::Done {
             checkpoint.todo = Default::default();
         }
@@ -627,7 +646,11 @@ impl Session {
         self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        j.card.task.objective = goal.clone();
+        if continuing {
+            j.card.task.objective.push_str(&format!("\n{goal}"));
+        } else {
+            j.card.task.objective = goal.clone();
+        }
         j.card.task.app = self.foreground.clone();
         j.card.phase = Phase::Running;
         j.card.result.clear();
@@ -663,7 +686,7 @@ impl Session {
         if !self.inbox.is_empty() {
             return (Some(self.issue(None)), None);
         }
-        if self.interactive || self.speaking || self.running.is_some() {
+        if self.interactive || self.voice_busy() || self.running.is_some() {
             return (None, None);
         }
         let Some(mut i) = self.current else {
@@ -1032,6 +1055,7 @@ impl Session {
         self.interactive = false;
         self.microphone = None;
         self.speaking = false;
+        self.dialogue.reset_queue();
         self.feedback = "已停止，等你继续。".into();
         self.deciding = None;
         self.retry.clear();
@@ -1093,8 +1117,8 @@ impl Session {
             return Err("执行计划已失效".into());
         }
         Ok(!self.interactive
-            && !self.speaking
-            && self.inbox.is_empty()
+            && !self.voice_busy()
+            && self.inbox.iter().all(|u| u.supplement)
             && self.deciding.is_none()
             && self.retry.is_empty())
     }

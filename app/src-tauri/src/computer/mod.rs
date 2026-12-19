@@ -1492,6 +1492,14 @@ async fn execute_loop(
                 trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
+            if direct {
+                let additions = crate::live::take_additions(app, task_id);
+                if !additions.is_empty() {
+                    trace.event("voice_supplement_applied", json!({"count":additions.len()}));
+                    checkpoint.todo.receive(&additions);
+                    msgs.push(json!({"role":"user","content":additions.join("\n")}));
+                }
+            }
             let mut input = if direct {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
@@ -1510,6 +1518,10 @@ async fn execute_loop(
                     target_app, personal && !dialog, available, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
                 resources.push_str(&hints);
+                #[cfg(windows)]
+                if checkpoint.feedback.requests == 0 {
+                    resources.push_str(&platform::window_choices(&checkpoint.todo.focus()));
+                }
                 checkpoint.feedback.requests += 1;
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
@@ -1825,12 +1837,16 @@ async fn execute_loop(
                                 trace.record("finish_reported", json!({"id": c.id, "incomplete": !incomplete.is_empty()}),
                                     || json!({"summary": summary, "incomplete": incomplete, "todo":checkpoint.todo}));
                                 terminal(ok, if !incomplete.is_empty() { incomplete } else if text.is_empty() { "缺少任务结果说明" } else { text });
+                                if text.is_empty() {
+                                    step.reply(msgs, "没有收到有效的结果说明。根据已有回执重新提交 finish，summary 和 plan 为同级字段，不用重做。");
+                                    interrupted = true;
+                                    continue;
+                                }
                                 step.reply(msgs, "本轮已结束。");
                                 if !incomplete.is_empty() && !summary.is_empty() && summary != incomplete {
                                     return Err(format!("{summary} {incomplete}"));
                                 }
                                 if !incomplete.is_empty() { return Err(incomplete.to_owned()); }
-                                if text.is_empty() { return Err("缺少任务结果说明".into()); }
                                 return Ok(text.to_owned());
                             }
                             let verdict = progress.review(summary);

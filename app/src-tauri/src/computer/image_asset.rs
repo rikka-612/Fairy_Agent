@@ -179,6 +179,16 @@ fn crop(img: &DynamicImage, region: &Value) -> Result<DynamicImage, String> {
     Ok(img.crop_imm(x, y, w, h))
 }
 
+pub(super) fn zoom_frame(frame: &[u8], args: &Value) -> Result<String, String> {
+    let mut region = json!({});
+    for (coordinate, size) in [("x", "w"), ("y", "h")] {
+        let start = args[coordinate].as_f64().unwrap_or(0.);
+        region[coordinate] = json!(start);
+        region[size] = json!(args[size].as_f64().unwrap_or(300.).min(1000. - start));
+    }
+    preview(&crop(&transfer::decode(frame)?, &region)?)
+}
+
 pub(super) fn preview(img: &DynamicImage) -> Result<String, String> {
     let mut png = Cursor::new(vec![]);
     if img.width().max(img.height()) > 1024 {
@@ -351,6 +361,11 @@ mod tests {
         let (picture, label, original) = read_file(Path::new(&file), None, Some(slide)).unwrap();
         let original = original.unwrap();
         let reference = transfer::decode(File::open(png).unwrap()).unwrap();
+        let zoom = zoom_frame(&original, &json!({"x":500,"y":500,"w":600,"h":500})).unwrap();
+        let bytes = STANDARD.decode(zoom.split_once(',').unwrap().1).unwrap();
+        let actual = transfer::decode(bytes.as_slice()).unwrap();
+        let expected = crop(&picture, &json!({"x":500,"y":500,"w":500,"h":500})).unwrap();
+        assert_eq!(preview(&actual).unwrap(), preview(&expected).unwrap());
         let mut zip = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
         let mut embedded = Vec::new();
         use std::io::Read;

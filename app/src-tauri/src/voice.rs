@@ -747,7 +747,7 @@ fn cancel(app: &AppHandle, owns: impl FnOnce(&Recording) -> bool) {
     let _ = rec.stop.send(());
     let _ = rec.cancel.send(());
     if let Some(session) = rec.live {
-        crate::live::voice_end(app, session, &rec.id);
+        crate::live::voice_cancel(app, session, &rec.id);
     }
 }
 

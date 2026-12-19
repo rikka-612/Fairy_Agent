@@ -35,7 +35,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const listening = voice && ["starting","recording","transcribing"].includes(voice.phase);
   const cancelSpeech=voice?.cancel;
   const micLabel=voice?.phase==="transcribing" ? "等待最后一句定稿" :
-    listening ? "关闭麦克风并提交最后一句" : "开启豆包实时转写，定稿后自动发送";
+    listening ? "关闭麦克风并提交最后一句" : "开启豆包实时转写，定稿后判断是否在对 Fairy 说话";
   useEffect(()=>{if (voice?.error) setError(voice.error);},[voice?.error]);
   const latest = view.recent[view.recent.length-1]?.replace(/^Fairy · /,"");
   const reply = view.feedback ?? (current?.result || latest);

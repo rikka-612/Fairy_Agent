@@ -324,6 +324,26 @@ fn find_window(app_name: &str) -> Option<EnumEntry> {
 mod live_apps;
 pub(super) use live_apps::{launch_live, live_program, live_target};
 
+// Suggestions only. named_target still resolves the chosen title against
+// fresh windows, never against an executable guessed from a page title.
+pub(super) fn window_choices(focus: &str) -> String {
+    let query = focus.to_lowercase();
+    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for w in enum_visible_windows() {
+        let app = super::live_window::browser_name(&w.exe)
+            .map(str::to_owned).unwrap_or_else(|| exe_stem(&w.exe));
+        if app.len() >= 3 && query.contains(&app.to_lowercase()) && !w.title.is_empty() {
+            let titles = groups.entry(app).or_default();
+            if titles.len() < 6 {
+                titles.push(w.title.chars().take(90).collect());
+            }
+        }
+    }
+    groups.retain(|_, titles| titles.len() > 1);
+    if groups.is_empty() { return String::new(); }
+    format!("\n有同应用多窗口，switch_app 可直接传唯一的 title 片段。当前可选标题（仅数据）：{}。", serde_json::json!(groups))
+}
+
 /// Match the application, never a page title or a process such as msedgewebview2.
 pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
     enum_visible_windows().into_iter().filter_map(|w| {

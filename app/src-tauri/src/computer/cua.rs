@@ -1082,7 +1082,15 @@ impl Driver {
             params[format!("{k}1")] = json!((start * dim as f64 / 1000.).floor() as u64);
             params[format!("{k}2")] = json!((end.min(1000.) * dim as f64 / 1000.).ceil() as u64);
         }
-        image(&self.call("zoom", params, stop).await?)
+        let reply = self.call("zoom", params, stop).await?;
+        if let Ok(data) = image(&reply) { return Ok(data); }
+        // Some drivers return only text for zoom. Use the exact frame that
+        // owns these normalized coordinates, never a fresh unrelated window.
+        if stop.load(Ordering::SeqCst) { return Err("已停止".into()); }
+        let frame = obs.capture.png.clone();
+        let region = args.clone();
+        tokio::task::spawn_blocking(move || crate::computer::image_asset::zoom_frame(&frame, &region))
+            .await.map_err(|e| e.to_string())?
     }
 
     /// A single driver batch cannot see an owned dialog appear or disappear

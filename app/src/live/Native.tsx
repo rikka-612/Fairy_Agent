@@ -37,7 +37,7 @@ export default function LiveWindow({ink}:{ink:boolean}) {
 
   useEffect(()=>{
     let mounted=true;
-    let timer=0;
+    let timer=0, voiceTimer=0;
     async function tick() {
       if (!mounted) return;
       try {await sync({op:"tick"});}
@@ -52,6 +52,12 @@ export default function LiveWindow({ink}:{ink:boolean}) {
       listen("live:escape",()=>esc(n=>n+1)),
       listen("live:collapse",()=>esc(n=>n+1)),
       listen<string>("live:notice",e=>warn(e.payload)),
+      listen<{session:number;message:string}>("live:voice_reply",({payload})=>{
+        if (session.current!==payload.session) return;
+        clearTimeout(voiceTimer);
+        warn(payload.message);
+        voiceTimer=window.setTimeout(()=>warn(old=>old===payload.message ? "" : old),5500);
+      }),
     ];
     async function start(){
       await Promise.all(events);
@@ -62,7 +68,7 @@ export default function LiveWindow({ink}:{ink:boolean}) {
       if(!ink) void tick();
     }
     void start().catch(e=>warn(String(e)));
-    return ()=>{mounted=false;clearTimeout(timer);events.forEach(e=>void e.then(un=>un()));};
+    return ()=>{mounted=false;clearTimeout(timer);clearTimeout(voiceTimer);events.forEach(e=>void e.then(un=>un()));};
   },[ink,current,display,sync]);
   useEffect(()=>{
     if (ink || !state || state.board_version===surface.board.version) return;

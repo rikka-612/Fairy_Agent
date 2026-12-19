@@ -14,6 +14,24 @@ pub(super) struct Step<'a> {
     error: Option<String>,
 }
 
+// Some models put the final report inside plan and close that object
+// without closing the envelope. Only recover completed reporting fields.
+// Never repair an executable call or infer success from a checklist.
+fn report(call: &ToolCall) -> Value {
+    let mut value = call.json();
+    if call.name == "finish" {
+        if value.is_null() && call.args.trim_end().ends_with('}') {
+            value = serde_json::from_str(&format!("{}}}", call.args)).unwrap_or(Value::Null);
+        }
+        for key in ["summary", "incomplete"] {
+            if value.get(key).is_none() && value["plan"][key].is_string() {
+                value[key] = value["plan"][key].clone();
+            }
+        }
+    }
+    value
+}
+
 impl Step<'_> {
     /// Inline bookkeeping belongs to the parent. It does not shift $ref
     /// indices, split a UI batch, or run twice for expanded tool sequences.
@@ -21,8 +39,7 @@ impl Step<'_> {
         if self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
             return None;
         }
-        self.parent
-            .json()
+        report(self.parent)
             .get("plan")
             .filter(|v| !v.is_null())
             .cloned()
@@ -32,7 +49,7 @@ impl Step<'_> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let mut args = self.call.json();
+        let mut args = report(&self.call);
         if matches!(self.call.name.as_str(), "run_steps" | "finish")
             && let Some(params) = args.as_object_mut()
         {
@@ -407,6 +424,23 @@ mod tests {
             .collect();
         assert_eq!(&names[..3], &["switch_app", "run_steps", "insert_picture"]);
         assert!(names.contains(&"run_command") && names.contains(&"web_image"));
+    }
+
+    #[test]
+    fn live_finish_recovers_nested_report_without_repairing_operations() {
+        let mut call = ToolCall {
+            name: "finish".into(),
+            args: r#"{"plan":{"items":[],"summary":"已保存","incomplete":"尚未导出"}"#.into(),
+            ..Default::default()
+        };
+        let result = report(&call);
+        assert_eq!(result["summary"], "已保存");
+        assert_eq!(result["incomplete"], "尚未导出");
+        call.name = "run_steps".into();
+        assert_eq!(report(&call), Value::Null);
+        call.name = "finish".into();
+        call.args = r#"{"plan":{"items":[],"summary":"已保"#.into();
+        assert_eq!(report(&call), Value::Null);
     }
 
     #[test]

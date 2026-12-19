@@ -64,7 +64,7 @@ it("Live does not listen by default and makes continuous dictation explicit",()=
     view:{session:1,activity:"waiting",tasks:[],recent:[],question:"",board:{version:0,marks:[]}},
     tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
   }));
-  assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后自动发送/);
+  assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后判断是否在对 Fairy 说话/);
   const speaking=renderSpeech({phase:"recording",level:.65,partial:"请调整字号"});
   assert.match(speaking,/请调整字号/);
   assert.match(speaking,/关闭麦克风/);

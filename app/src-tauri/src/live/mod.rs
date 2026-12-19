@@ -29,6 +29,7 @@ pub(crate) struct Service(
     std::sync::OnceLock<llm::Llm>,
     [std::sync::OnceLock<llm::Llm>; 3],
     Mutex<shell::Surface>,
+    std::sync::OnceLock<llm::Llm>,
 );
 
 impl Service {
@@ -529,15 +530,15 @@ pub(crate) fn live_state(app: AppHandle) -> Option<View> {
 
 #[tauri::command]
 pub(crate) fn live_input(app: AppHandle, session: u64, message: String) -> Result<View, String> {
-    submit(&app, session, message, None)
+    submit(&app, session, message)
 }
 
 pub(crate) fn voice_open(app: &AppHandle, session: u64, id: &str) -> Result<(), String> {
     #[cfg(any(windows, target_os = "macos"))]
     shell::input_target(app);
     transact(app, session, |s| {
-        if s.interactive {
-            return Err("请先完成输入或标注。".into());
+        if s.interactive || s.microphone.is_some() {
+            return Err("请先完成输入、标注或录音。".into());
         }
         s.microphone = Some(id.to_owned());
         s.speaking = false;
@@ -565,61 +566,129 @@ pub(crate) fn speech_final(
     text: String,
     more: bool,
 ) -> Result<(), String> {
-    submit(app, session, text, Some((id, more))).map(|_| ())
+    #[cfg(any(windows, target_os = "macos"))]
+    let target = computer::live_front().filter(|w| w.pid != std::process::id() as i64);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let target = None;
+    let mut first = None;
+    transact(app, session, |s| {
+        if s.microphone.as_deref() != Some(id) {
+            return Err("语音会话已结束".into());
+        }
+        s.speaking = more;
+        if !text.trim().is_empty() {
+            first = s.hear(id, text, target);
+        }
+        Ok(())
+    })?;
+    if let Some(turn) = first {
+        tauri::async_runtime::spawn(route_speech(app.clone(), session, turn));
+    }
+    Ok(())
 }
+
+async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::Input) {
+    let service = app.state::<Service>();
+    loop {
+        let id = input.id;
+        let cfg = app.state::<App>().turn_cfg.lock().unwrap().clone();
+        let model = service.5.get_or_init(|| llm::Llm::new(&cfg));
+        let messages = vec![
+            json!({"role":"system","content":session::speech::PROMPT}),
+            json!({"role":"user","content":input.context.to_string()}),
+        ];
+        let quiet = Channel::new(|_| Ok(()));
+        let obsolete = async {
+            loop {
+                let changed = service.1.notified();
+                if !service
+                    .0
+                    .lock()
+                    .unwrap()
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == session && s.has_turn(id))
+                {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _=obsolete=>return,
+            _=tokio::time::sleep(Duration::from_secs(8))=>Err("timeout"),
+            r=model.stream_slot(&cfg,llm::Slot::Fast,"low",messages,None,&quiet)=>match r{
+                llm::Outcome::Answer(raw)=>Ok(raw),
+                _=>Err("provider")
+            }
+        };
+        let mut outcome = (None, None);
+        if transact(&app, session, |s| {
+            outcome = s.resolve_voice(id, result.as_deref().map_err(|e| *e));
+            Ok(())
+        })
+        .is_err()
+        {
+            return;
+        }
+        if let Some(notice) = outcome.1 {
+            let _ = app.emit("live:voice_reply", json!({"session": session, "message":notice}));
+        }
+        let Some(next) = outcome.0 else { return };
+        input = next;
+    }
+}
+
+pub(crate) fn take_additions(app: &AppHandle, key: &str) -> Vec<String> {
+    let service = app.state::<Service>();
+    let mut host = service.0.lock().unwrap();
+    let Some(s) = host.session.as_mut() else {
+        return vec![];
+    };
+    let additions = s.additions(key);
+    if !additions.is_empty() {
+        let _ = app.emit("live:state", s.view());
+    }
+    additions
+}
+
 pub(crate) fn voice_end(app: &AppHandle, session: u64, id: &str) {
+    close_mic(app, session, id, false);
+}
+
+pub(crate) fn voice_cancel(app: &AppHandle, session: u64, id: &str) {
+    close_mic(app, session, id, true);
+}
+
+fn close_mic(app: &AppHandle, session: u64, id: &str, cancel: bool) {
     let _ = transact(app, session, |s| {
         if s.microphone.as_deref() != Some(id) {
             return Err("语音会话已结束".into());
         }
         s.microphone = None;
         s.speaking = false;
-        Trace::session(session).event("voice_closed", json!({"recording": id}));
+        if cancel {
+            s.dialogue.reset_queue();
+        }
+        Trace::session(session).event("voice_closed", json!({"recording": id,"cancelled":cancel}));
         Ok(())
     });
 }
 
-// A finalized spoken sentence takes exactly the same scheduling path as
-// keyboard input. Partial hypotheses may change, so they remain UI-only.
-fn submit(
-    app: &AppHandle,
-    session: u64,
-    message: String,
-    speech: Option<(&str, bool)>,
-) -> Result<View, String> {
+fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String> {
     #[cfg(any(target_os = "macos", windows))]
-    let target = if speech.is_some() {
-        computer::live_front().filter(|w| w.pid != std::process::id() as i64)
-    } else {
-        shell::input_target(app).or_else(computer::LiveBrowsers::input_target)
-    };
+    let target = shell::input_target(app).or_else(computer::LiveBrowsers::input_target);
     #[cfg(not(any(target_os = "macos", windows)))]
     let target = None;
     let mut refresh = None;
     let view = transact(app, session, |s| {
-        if let Some((id, more)) = speech {
-            if s.microphone.as_deref() != Some(id) {
-                return Err("语音会话已结束".into());
-            }
-            s.speaking = more;
-            if message.trim().is_empty() {
-                Trace::session(session).event(
-                    "voice_empty_final",
-                    json!({"recording": id, "more_speech": more}),
-                );
-                return Ok(());
-            }
-        } else {
-            s.interactive = false;
-        }
-        let trace = Trace::session(session);
-        trace.record(
+        s.interactive = false;
+        s.dialogue.reset_queue();
+        s.speaking = false;
+        Trace::session(session).record(
             "input_received",
-            json!({
-                "source": if speech.is_some() { "voice" } else { "keyboard" },
-                "bytes": message.len(), "target": trace::window(target),
-                "recording": speech.map(|(id, _)| id), "more_speech": speech.map(|(_, more)| more),
-            }),
+            json!({"source":"keyboard","bytes":message.len(),"target":trace::window(target)}),
             || json!({"text": message}),
         );
         s.enqueue_at(message, target)?;
