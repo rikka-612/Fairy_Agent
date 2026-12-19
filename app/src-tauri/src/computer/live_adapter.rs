@@ -145,7 +145,11 @@ pub(crate) async fn run_live(
     app: &AppHandle,
     run: &mut crate::live::Run,
 ) -> Result<String, String> {
+    use crate::live::trace::{Trace, window as trace_window};
     let st = app.state::<App>();
+    let trace = Trace::run(Some(&run.key));
+    let waiting = std::time::Instant::now();
+    trace.event("desktop_lease_wait", json!({}));
     let _lease = tokio::select! {
         guard=st.computer.run_lock.lock()=>guard,
         _=until_stopped(&run.stop)=>return Err("已中断".into()),
@@ -153,6 +157,10 @@ pub(crate) async fn run_live(
     if run.stop.load(Ordering::SeqCst) {
         return Err("已中断".into());
     }
+    trace.event(
+        "desktop_lease_acquired",
+        json!({"wait_ms": waiting.elapsed().as_millis()}),
+    );
     platform::check_permission()?;
     crate::live::wait_dispatch(app, &run.key).await?;
     let saved = run
@@ -168,6 +176,7 @@ pub(crate) async fn run_live(
         Ok(live_window::Binding::Launch { program, identity }) => {
             // Discovery may have overlapped a correction or a task switch.
             crate::live::wait_dispatch(app, &run.key).await?;
+            trace.event("window_launch_requested", json!({"app": run.app}));
             let label = format!("打开 {}", run.app);
             crate::live::step(app, &run.key, &label, None);
             let stop = run.stop.clone();
@@ -202,6 +211,7 @@ pub(crate) async fn run_live(
     run.checkpoint.window = Some(window);
     crate::live::wait_dispatch(app, &run.key).await?;
     let active = live_window::active(window);
+    trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
     if let Err(reason) = live_window::guard(Some(active), None, &run.stop).await {
         run.checkpoint.blocked = Some(reason.clone());
         return Err(reason);
@@ -225,6 +235,11 @@ pub(crate) async fn run_live(
             return Err(why);
         }
         run.checkpoint.document = fresh;
+        trace.record(
+            "document_bound",
+            json!({"identified": run.checkpoint.document.is_some()}),
+            || json!({"path": run.checkpoint.document}),
+        );
         crate::live::wait_dispatch(app, &run.key).await?;
     }
     crate::cu_overlay::start(app, &run.key, &run.app, true);

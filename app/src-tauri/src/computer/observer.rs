@@ -1146,6 +1146,7 @@ pub(super) async fn step(
     messages: Vec<Value>,
     tools: Value,
     sink: &Channel<crate::StreamEvent>,
+    trace: crate::live::trace::Trace<'_>,
 ) -> Result<Outcome, String> {
     if lane.mode == Mode::Lean
         && lane.replicas.is_none()
@@ -1156,6 +1157,7 @@ pub(super) async fn step(
     }
     let Some(mut frame) = lane.take(&tools) else {
         lane.ahead.discard("no_evidence");
+        trace.event("observer_route", json!({"route": "unguided", "reason": "no_evidence_frame", "parallel": lane.replicas.is_some()}));
         let result = branches::plan(st, messages, tools, sink, lane.replicas.as_ref()).await;
         return lane.unguided(result);
     };
@@ -1170,6 +1172,7 @@ pub(super) async fn step(
             || fast.api_key.is_empty())
     {
         lane.ahead.discard("route");
+        trace.event("observer_route", json!({"route": "unguided", "reason": "side_model_route_mismatch", "parallel": lane.replicas.is_some()}));
         let result = branches::plan(st, messages, tools, sink, lane.replicas.as_ref()).await;
         return lane.unguided(result);
     }
@@ -1185,6 +1188,8 @@ pub(super) async fn step(
         frame.attach_answer(&answer);
         Some(answer)
     }else{None};
+    trace.event("observer_route", json!({"route": "evidence_review", "answer_review": frame.answer_review(),
+        "review_model": cfg.model, "parallel": lane.replicas.is_some()}));
     let request = lane.prompt(&frame);
     let draft = lane.draft(&tools);
     let side_llm = lane.transport.get_or_insert_with(|| Llm::new(&cfg));
@@ -1218,6 +1223,8 @@ pub(super) async fn step(
         }
     });
     let result = lane.judged(&frame, &j, out);
+    trace.record("observer_verdict", json!({"reconsider": result.is_err()}),
+        || json!({"metrics": j.metrics, "hint": result.as_ref().err()}));
     crate::log!(
         "computer postcondition: {} reconsider={}",
         j.metrics,

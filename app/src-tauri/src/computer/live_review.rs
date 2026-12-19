@@ -59,6 +59,19 @@ impl Review {
     pub(super) fn is_read_only(&self) -> bool {
         self.read_only
     }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn trace_state(&self) -> Value {
+        json!({
+            "criteria": self.criteria.len(),
+            "receipts": self.evidence.len(),
+            "observation": self.observation.is_some(),
+            "image_evidence": self.image,
+            "confirmed_action": self.changed,
+            "verified_state": self.checked,
+            "retries": self.retries,
+        })
+    }
     pub(super) fn restrict(&self, tools: &mut Value) {
         let Some(list) = tools.as_array_mut() else {
             return;

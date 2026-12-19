@@ -624,6 +624,11 @@ impl Session {
         j.card.phase = Phase::Running;
         j.card.result.clear();
         let mut checkpoint = std::mem::take(&mut j.history);
+        super::Trace::run(Some(&key)).record("run_scheduled", json!({
+            "task": j.card.task.id, "revision": j.card.revision, "app": j.card.task.app,
+            "read_only": j.card.task.read_only, "file_authorized": !j.card.task.file_request.is_empty(),
+            "picker_authorized": !j.card.task.picker_request.is_empty(),
+        }), || json!({"brief": j.card.task}));
         checkpoint.handoff = std::mem::take(&mut j.handoff);
         #[cfg(windows)]
         {
@@ -741,16 +746,28 @@ impl Session {
         }
         let pending = self.deciding.take().unwrap();
         let lines = pending.lines;
+        let trace = super::Trace::session(self.id).request(id);
         // Only combine with speech already queued at the point of failure.
         // No timer, background retry or replay after a later user takeover.
         if plan.is_err() && !self.inbox.is_empty() {
+            trace.event(
+                "plan_deferred",
+                json!({"reason": "queued_input", "queued": self.inbox.len()}),
+            );
             self.retry = lines;
             return;
         }
         let mut plan = plan;
         if let Ok(p) = &mut plan {
             for task in &mut p.tasks {
+                let file_proposed = !task.file_request.is_empty();
+                let picker_proposed = !task.picker_request.is_empty();
                 task.ground_file_request(&lines);
+                trace.event("authorization_grounded", json!({
+                    "task": task.id, "file_proposed": file_proposed,
+                    "file_authorized": !task.file_request.is_empty(), "picker_proposed": picker_proposed,
+                    "picker_authorized": !task.picker_request.is_empty(),
+                }));
             }
         }
         for raw in lines {
@@ -813,6 +830,12 @@ impl Session {
                     }
                 }
                 self.apply(p);
+                trace.event("plan_applied", json!({
+                    "current": self.current.map(|i| self.key(i)), "order": self.order_ids(),
+                    "tasks": self.jobs.iter().map(|job| json!({
+                        "task": job.card.task.id, "revision": job.card.revision, "phase": job.card.phase,
+                    })).collect::<Vec<_>>(),
+                }));
                 if only_ink {
                     self.feedback = "屏幕标注已更新。".into();
                     self.question.clear();
@@ -828,7 +851,10 @@ impl Session {
                     self.jobs[i].history.opening = Some(proposal);
                 }
             }
-            Err(q) => self.clarify(&q),
+            Err(q) => {
+                trace.record("plan_clarified", json!({}), || json!({"message": q}));
+                self.clarify(&q);
+            }
         }
     }
 

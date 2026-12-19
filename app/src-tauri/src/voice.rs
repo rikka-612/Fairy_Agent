@@ -708,6 +708,9 @@ pub fn voice_start(
             result=capture(app.clone(),session,id.clone(),cloud,rx,on_event.clone())=>result,
         };
         if let Some(s) = session {
+            crate::live::trace::Trace::session(s).record("voice_capture_result",
+                serde_json::json!({"recording": id, "ok": result.is_ok()}),
+                || serde_json::json!({"error": result.as_ref().err()}));
             crate::live::voice_end(&app, s, &id);
         }
         let st = app.state::<crate::App>();

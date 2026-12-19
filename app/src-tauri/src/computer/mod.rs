@@ -1324,6 +1324,8 @@ async fn execute_loop(
     };
     let (initial, tools) = desktop_request(target_app, goal, mode);
     if is_live { checkpoint.prepare(initial); } else { checkpoint.messages = initial; }
+    let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
+    use crate::live::trace::window as trace_window;
     let root = checkpoint.window.filter(|_| is_live);
     let mut surface = root;
     #[cfg(windows)]
@@ -1342,8 +1344,16 @@ async fn execute_loop(
     let mut failures: u32 = 0;
     let mut steps = checkpoint.steps;
     let started_at = std::time::Instant::now();
+    if is_live {
+        trace.record("executor_started", json!({
+            "generation": checkpoint.generation, "app": target_app, "root": trace_window(root),
+            "file_authorized": checkpoint.file_requested, "observer_mode": format!("{:?}", observer.mode),
+            "resumed_steps": steps, "elapsed_ms": checkpoint.elapsed.as_millis(),
+        }), || json!({"goal": goal}));
+    }
 
     loop {
+        let trace = trace.round(checkpoint.generation, round);
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
@@ -1352,6 +1362,9 @@ async fn execute_loop(
         }
         let current = root.map(live_window::active);
         if current != surface {
+            trace.event("window_transition", json!({
+                "from": trace_window(surface), "to": trace_window(current), "dialog": current != root,
+            }));
             #[cfg(windows)]
             if surface==root {dialog_trail.enter();}
             surface = current;
@@ -1370,7 +1383,6 @@ async fn execute_loop(
             } else {
                 "当前目标是已绑定应用的对话框。先观察并按任务处理，误开的取消。不能用它证明主窗口内容已修改。"
             };
-            crate::log!("live: window transition dialog={} round={}",surface!=root,round);
             msgs.push(json!({"role":"user","content":format!("{reason} 旧坐标、控件、快照及验证均已失效。finish 只引用切换后新回执的编号。")}));
             snapshot_id += 1;
             refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
@@ -1403,8 +1415,20 @@ async fn execute_loop(
 
         let errors = ModelErrors::default();
         let sink = errors.channel();
+        if is_live {
+            let tools = round_tools.as_array().into_iter().flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str()).collect::<Vec<_>>();
+            trace.event("executor_round", json!({
+                "target": trace_window(surface), "dialog": dialog, "steps": steps, "snapshot": snapshot_id,
+                "available_tools": tools,
+            }));
+        }
+        let started = std::time::Instant::now();
         let stream = async {
-            if let Some(read) = refresh.take() { return Ok(read); }
+            if let Some(read) = refresh.take() {
+                trace.event("forced_observation", json!({"snapshot": snapshot_id}));
+                return Ok(read);
+            }
             #[cfg(windows)]
             if direct_read && round==0 && msgs.len()==2
                 && let Some(read)=observer::initial_read(target_app,&round_tools) {
@@ -1413,20 +1437,60 @@ async fn execute_loop(
             #[cfg(windows)]
             if is_live && round==1 && let Some(opening)=checkpoint.opening.take() {
                 let outcome=opening.consume(native.source.as_ref(),&round_tools);
-                crate::log!("live: parallel proposal accepted={}",outcome.is_some());
+                trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
             let input = if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
-            observer::step(&mut observer, &st, input, round_tools.clone(), &sink).await
+            if is_live {
+                let cfg = st.turn_cfg.lock().unwrap().clone();
+                let chatgpt = llm::Llm::chatgpt_ready();
+                let effort = if chatgpt || cfg.agent_effort.trim().is_empty() {
+                    &cfg.computer_effort
+                } else {
+                    &cfg.agent_effort
+                };
+                trace.record("executor_model_started", json!({
+                    "slot": "agent", "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
+                    "requested_effort": effort, "message_count": input.len(),
+                }), || json!({"messages": crate::live::trace::model_messages(&input)}));
+            }
+            observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace).await
         };
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((result, _)) => result,
-            futures_util::future::Either::Right(_) => return Err("已停止".into()),
+            futures_util::future::Either::Right(_) => {
+                trace.event("executor_round_cancelled", json!({"duration_ms": started.elapsed().as_millis()}));
+                return Err("已停止".into());
+            }
         };
+        if is_live {
+            let status = match &result {
+                Ok(Outcome::Answer(_)) => "answer",
+                Ok(Outcome::Tools { .. }) => "tools",
+                Ok(Outcome::Failed) => "failed",
+                Err(_) => "reconsider",
+            };
+            trace.record("executor_round_result", json!({
+                "outcome": status, "duration_ms": started.elapsed().as_millis(),
+                "calls": match &result {
+                    Ok(Outcome::Tools { calls, .. }) => calls.iter().map(|call| json!({"id": call.id, "tool": call.name})).collect::<Vec<_>>(),
+                    _ => vec![],
+                },
+            }), || match &result {
+                Ok(Outcome::Answer(text)) => json!({"answer": text}),
+                Ok(Outcome::Tools { calls, content, .. }) => json!({"text": content, "calls": calls.iter()
+                    .map(|call| json!({"id": call.id, "tool": call.name, "args": call.json()})).collect::<Vec<_>>()}),
+                Ok(Outcome::Failed) => json!({"error": *errors.0.lock().unwrap()}),
+                Err(hint) => json!({"hint": hint}),
+            });
+        }
         if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
         // A modal may have appeared while the model was thinking, even
         // before a finish or undo proposal. Never replay it on the new window.
-        if root.map(live_window::active) != surface { continue; }
+        if root.map(live_window::active) != surface {
+            trace.event("executor_round_discarded", json!({"reason": "window_changed"}));
+            continue;
+        }
         let outcome = match result {
             Ok(o) => o,
             Err(mut hint) => {
@@ -1450,6 +1514,9 @@ async fn execute_loop(
                     let t = std::time::Instant::now();
                     let result = undo.apply(control, &desktop, &mut last_obs, &mut snapshot_id, stop).await;
                     end_step(app, task_id, &id, matches!(&result, Ok(restore::Effect::Restored)), t.elapsed().as_millis() as u64);
+                    trace.record("recovery_undo", json!({
+                        "restored": matches!(&result, Ok(restore::Effect::Restored)),
+                    }), || json!({"error": result.as_ref().err()}));
                     hint.push_str(result?.message());
                     observer.ahead.discard("undo");
                 }
@@ -1460,11 +1527,22 @@ async fn execute_loop(
             }
         };
 
-        if let Some(review) = &mut checkpoint.review
-            && let Some(hint) = review.review(&outcome)? {
-            msgs.push(json!({"role":"user","content":hint}));
-            round += 1;
-            continue;
+        if let Some(review) = &mut checkpoint.review {
+            let verdict = review.review(&outcome);
+            let closing = matches!(&outcome, Outcome::Answer(_))
+                || matches!(&outcome, Outcome::Tools { calls, .. } if calls.iter().any(|call| call.name == "finish"));
+            if closing || !matches!(&verdict, Ok(None)) {
+                trace.record("acceptance_review", json!({
+                    "closing": closing, "evidence": review.trace_state(), "verdict": match &verdict {
+                        Ok(None) => "passed", Ok(Some(_)) => "retry", Err(_) => "blocked",
+                    },
+                }), || json!({"hint": verdict.as_ref().ok().and_then(|hint| hint.as_ref()), "error": verdict.as_ref().err()}));
+            }
+            if let Some(hint) = verdict? {
+                msgs.push(json!({"role":"user","content":hint}));
+                round += 1;
+                continue;
+            }
         }
         match outcome {
             Outcome::Answer(a) => {
@@ -1480,6 +1558,7 @@ async fn execute_loop(
             Outcome::Failed => {
                 let wait = errors.failure(failures)?;
                 failures += 1;
+                trace.event("executor_model_retry", json!({"attempt": failures, "delay_secs": wait}));
                 crate::log!("computer: model call failed, retrying in {wait}s ({failures}/{})", RETRY_WAITS.len());
                 let sleep = tokio::time::sleep(std::time::Duration::from_secs(wait));
                 if let futures_util::future::Either::Right(_) = futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await {
@@ -1495,16 +1574,22 @@ async fn execute_loop(
                 let mut images = Vec::new();
                 let mut interrupted = false;
                 for (idx, c) in calls.iter().enumerate() {
+                    let skipped = |reason: &str, detail: Option<&str>| {
+                        trace.record("tool_skipped", json!({"id": c.id, "tool": c.name, "reason": reason}),
+                            || json!({"message": detail}));
+                    };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
                     if root.map(live_window::active) != surface {
                         interrupted = true;
+                        skipped("window_changed", None);
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"窗口已切换，本步未执行。等待新快照。"}));
                         continue;
                     }
                     if observer.hold(&c.name,idx) {
                         interrupted = true;
                         observer.ahead.discard("checkpoint");
+                        skipped("observer_checkpoint", None);
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"未执行，先等待独立核对，再根据真实状态规划。"}));
                         continue;
                     }
@@ -1537,6 +1622,7 @@ async fn execute_loop(
                     if interrupted || !round_tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == c.name) {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
+                        skipped("tool_unavailable_or_batch_interrupted", None);
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"未执行。该工具当前不可用或前一步需要核对，请按当前工具列表和实际状态继续。"}));
                         continue;
                     }
@@ -1544,6 +1630,7 @@ async fn execute_loop(
                     if is_live && !matches!(c.name.as_str(), "ask_user" | "note" | "wait" | "finish" | "report_missing_tool")
                         && let Err(e) = live_window::before_tool(app, task_id, surface, last_obs.as_ref().map(|o|o.target), stop).await {
                         end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
+                        skipped("window_guard", Some(&e));
                         if root.map(live_window::active) != surface && !stop.load(Ordering::SeqCst) {
                             interrupted = true;
                             msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"对话框已切换，丢弃旧动作，重新观察。"}));
@@ -1555,6 +1642,7 @@ async fn execute_loop(
                     if root.map(live_window::active) != surface {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
+                        skipped("dialog_changed_during_focus", None);
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"焦点切换时出现或关闭了对话框，未执行。"}));
                         continue;
                     }
@@ -1563,6 +1651,7 @@ async fn execute_loop(
                         && let Some(reason) = window_ops::LiveDoc::input_error(w, checkpoint.file_requested, &c.name, &args) {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
+                        skipped("document_input_guard", Some(&reason));
                         msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":reason}));
                         continue;
                     }
@@ -1570,10 +1659,15 @@ async fn execute_loop(
                         crate::live::invalidate_view(app, task_id);
                     }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
+                    trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
+                        "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     let (ok, mut tool_out) = match c.name.as_str() {
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             let verdict = progress.review(summary);
+                            trace.record("finish_verdict", json!({"id": c.id,
+                                "verified": matches!(&verdict, Ok(None)),
+                            }), || json!({"hint": verdict.as_ref().ok().and_then(|hint| *hint), "error": verdict.as_ref().err()}));
                             end_step(app, task_id, &step_id, matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
                             let Some(hint) = verdict? else {
                                 if is_live { msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"本轮已结束。"})); }
@@ -1828,6 +1922,8 @@ async fn execute_loop(
                         "ask_user" if is_live => {
                             let question = args["question"].as_str().unwrap_or("").trim();
                             if !question.is_empty() {
+                                trace.record("tool_awaiting_user", json!({"id": c.id, "tool": c.name}),
+                                    || json!({"question": question}));
                                 checkpoint.question = Some(question.to_owned());
                                 msgs.push(json!({"role":"tool","tool_call_id":c.id,"content":"等待用户回答，后面的操作尚未执行。"}));
                                 end_step(app, task_id, &step_id, true, 0);
@@ -2035,6 +2131,8 @@ async fn execute_loop(
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
                     checkpoint.pid = scope.pid;
                     if is_live && last_obs.as_ref().is_some_and(|o|Some(o.target) != surface) {
+                        trace.record("tool_result_discarded", json!({"id": c.id, "tool": c.name,
+                            "reason": "observation_target_changed", "ok": ok}), || json!({"result": tool_out}));
                         let reason = "目标窗口发生变化，已暂停，请切回原窗口后继续。".to_owned();
                         checkpoint.blocked = Some(reason.clone());
                         return Err(reason);
@@ -2084,6 +2182,18 @@ async fn execute_loop(
                     tool_out.push_str(&readback);
                     observer.annotate(&c.name, &mut tool_out);
                     tool_out.push_str(&citations);
+                    if is_live {
+                        let observed = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot || c.name == "observe");
+                        trace.record("tool_result", json!({
+                            "id": c.id, "tool": c.name, "ok": ok, "duration_ms": started.elapsed().as_millis(),
+                            "window_switched": switched, "snapshot": snapshot_id, "screenshot": next_image.is_some(),
+                            "control_count": observed.map(|obs| obs.elements.len()),
+                            "driver_snapshot": observed.and_then(|obs| obs.driver_snapshot_id.as_deref()),
+                            "geometry": observed.map(|obs| json!({"rect": obs.geometry.rect, "scale": obs.geometry.scale})),
+                            "readback": !readback.is_empty(), "evidence": !citations.is_empty(),
+                            "result_bytes": tool_out.len(),
+                        }), || json!({"result": tool_out, "window_title": observed.map(|obs| &obs.window_title)}));
+                    }
                     msgs.push(json!({"role": "tool", "tool_call_id": c.id, "content": tool_out}));
                     if let Some(url) = next_image {
                         images.push(json!({
@@ -2119,6 +2229,7 @@ async fn execute_loop(
                 msgs.extend(images);
                 if let Some(hint) = nudge {
                     observer.ahead.discard("guard");
+                    trace.record("stall_guard_nudge", json!({}), || json!({"hint": hint}));
                     msgs.push(json!({"role": "user", "content": hint}));
                 }
                 round += 1;
@@ -2454,7 +2565,7 @@ async fn execute_cdp_loop(
 
         let errors = ModelErrors::default();
         let sink = errors.channel();
-        let stream = observer::step(&mut observer, &st, msgs.clone(), tools.clone(), &sink);
+        let stream = observer::step(&mut observer, &st, msgs.clone(), tools.clone(), &sink, Default::default());
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((result, _)) => result,
             futures_util::future::Either::Right(_) => return Err("已停止".into()),

@@ -9,10 +9,12 @@ pub(crate) mod shell;
 mod smoke;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trace;
 mod visual;
 use plan::Plan;
 pub(crate) use session::Run;
 use session::{Request, Session, View};
+use trace::Trace;
 
 use crate::{App, computer, llm};
 use serde_json::json;
@@ -90,6 +92,8 @@ impl Host {
     fn open(&mut self, foreground: String) -> View {
         if self.session.is_none() {
             self.next += 1;
+            Trace::session(self.next)
+                .event("session_opened", json!({"foreground_app": foreground}));
             self.session = Some(Session::new(self.next, foreground));
         }
         self.session.as_ref().unwrap().view()
@@ -103,7 +107,7 @@ impl Host {
     }
 }
 
-async fn understand(app: &AppHandle, request: &Request) -> Result<Plan, String> {
+async fn understand(app: &AppHandle, request: &Request, trace: Trace<'_>) -> Result<Plan, String> {
     let cfg = app.state::<App>().turn_cfg.lock().unwrap().clone();
     let service = app.state::<Service>();
     let director = service.2.get_or_init(|| llm::Llm::new(&cfg));
@@ -116,7 +120,7 @@ async fn understand(app: &AppHandle, request: &Request) -> Result<Plan, String> 
     } else {
         include_str!("director.txt")
     };
-    let call = |content: serde_json::Value| {
+    let call = |content: serde_json::Value, phase: &'static str| {
         let messages = vec![
             json!({"role":"system","content":system}),
             // Responses transport hashes the first input for its cache/session
@@ -132,30 +136,42 @@ async fn understand(app: &AppHandle, request: &Request) -> Result<Plan, String> 
             let mut messages = messages;
             let mut retried = false;
             loop {
+                let started = std::time::Instant::now();
+                trace.record("director_model_started",
+                    json!({"phase": phase, "retry": retried, "slot": "fast", "configured_model": cfg.model, "requested_effort": "low"}),
+                    || json!({"messages": trace::model_messages(&messages)}));
                 match director
                     .stream_slot(cfg, llm::Slot::Fast, "low", messages.clone(), None, &quiet)
                     .await
                 {
                     llm::Outcome::Answer(raw) => {
                         let plan = Plan::parse(&raw);
+                        trace.record("director_model_result",
+                            json!({"phase": phase, "retry": retried, "duration_ms": started.elapsed().as_millis(), "parsed": plan.is_ok()}),
+                            || json!({"answer": raw, "parse_error": plan.as_ref().err()}));
                         if plan.is_ok() || retried {
                             return plan;
                         }
                         retried = true;
                         messages.push(json!({"role":"user","content":"上次 JSON 结构不正确。重新根据同一输入输出有效 JSON，order 和 tasks 是同级字段，不得在任务内写 order。"}));
                     }
-                    _ => return Err("暂时无法整理这次要求，请重新发一次。".into()),
+                    other => {
+                        trace.event("director_model_result", json!({"phase": phase, "retry": retried,
+                            "duration_ms": started.elapsed().as_millis(),
+                            "outcome": if matches!(other, llm::Outcome::Failed) { "failed" } else { "unexpected_tool_calls" }}));
+                        return Err("暂时无法整理这次要求，请重新发一次。".into());
+                    }
                 }
             }
         }
     };
     let plan = async {
         let payload = request.model_input();
-        let first = call(json!(payload.to_string())).await?;
+        let first = call(json!(payload.to_string()), "plan").await?;
         if !first.inspect.trim().is_empty()
             && let Some(views) = &request.views
         {
-            return call(views.content(&payload, &first.inspect)).await;
+            return call(views.content(&payload, &first.inspect), "inspect").await;
         }
         Ok(first)
     };
@@ -232,9 +248,10 @@ where
 async fn route(
     app: &AppHandle,
     request: &Request,
+    trace: Trace<'_>,
 ) -> (Result<Plan, String>, Option<serde_json::Value>) {
     if request.preview_window.is_none() {
-        return (understand(app, request).await, None);
+        return (understand(app, request, trace).await, None);
     }
     let cfg = app.state::<App>().turn_cfg.lock().unwrap().clone();
     let service = app.state::<Service>();
@@ -256,6 +273,9 @@ async fn route(
             } else {
                 &cfg.agent_effort
             };
+            let started = std::time::Instant::now();
+            trace.event("opening_model_started", json!({"lane": index, "slot": "agent",
+                "configured_model": cfg.agent_model, "requested_effort": effort}));
             let raw = planner
                 .stream_slot(cfg, llm::Slot::Agent, effort, messages, None, &sink)
                 .await;
@@ -263,14 +283,16 @@ async fn route(
                 llm::Outcome::Answer(answer) => parse_args(&answer),
                 _ => None,
             };
+            trace.record("opening_model_result",
+                json!({"lane": index, "proposal": args.is_some(), "duration_ms": started.elapsed().as_millis()}),
+                || json!({"args": args}));
             (index, args)
         });
     }
-    let (plan, winner) = select_opening(understand(app, request), &mut requests).await;
-    crate::log!(
-        "live: parallel width={} matched_lane={:?}",
-        width,
-        winner.as_ref().map(|(idx, _)| idx)
+    let (plan, winner) = select_opening(understand(app, request, trace), &mut requests).await;
+    trace.event(
+        "opening_selected",
+        json!({"lanes": width, "selected_lane": winner.as_ref().map(|(idx, _)| idx)}),
     );
     (plan, winner.map(|(_, args)| args))
 }
@@ -367,10 +389,23 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
                 }
             }
             let service = app.state::<Service>();
+            let trace = Trace::session(session).request(request.id);
+            trace.record(
+                "planning_started",
+                json!({
+                    "replaces": request.replaces, "preview": request.preview_window.is_some(),
+                    "has_views": request.views.is_some(), "canvas": request.canvas_window.is_some(),
+                }),
+                || request.model_input(),
+            );
+            let started = std::time::Instant::now();
             let (decision, draft) = tokio::select! {
                 biased;
-                _ = service.decision_cancelled(session, request.id) => return,
-                result = route(&app, &request) => result,
+                _ = service.decision_cancelled(session, request.id) => {
+                    trace.event("planning_cancelled", json!({"duration_ms": started.elapsed().as_millis()}));
+                    return;
+                },
+                result = route(&app, &request, trace) => result,
             };
             // A stale visual answer must not paint a different foreground
             // document, even when both windows belong to the same process.
@@ -385,6 +420,14 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
                 }
                 other => other,
             };
+            trace.record(
+                "planning_finished",
+                json!({
+                    "duration_ms": started.elapsed().as_millis(), "ok": decision.is_ok(),
+                    "tasks": decision.as_ref().ok().map(|plan| plan.tasks.len()),
+                }),
+                || json!({"error": decision.as_ref().err()}),
+            );
             let _ = transact(&app, session, |s| {
                 if s.awaiting(request.id) {
                     #[cfg(any(target_os = "macos", windows))]
@@ -392,6 +435,8 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
                     s.decided_with(request.id, decision, draft.as_ref());
                     #[cfg(any(target_os = "macos", windows))]
                     s.bind_browsers(&browsers);
+                } else {
+                    trace.event("plan_stale", json!({}));
                 }
                 Ok(())
             });
@@ -400,7 +445,15 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
     if let Some(mut run) = run {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
+            let started = std::time::Instant::now();
             let result = computer::run_live(&app, &mut run).await;
+            let trace = Trace::run(Some(&run.key));
+            trace.record("run_finished", json!({
+                "duration_ms": started.elapsed().as_millis(), "ok": result.is_ok(),
+                "stopped": run.stop.load(std::sync::atomic::Ordering::SeqCst),
+                "question": run.checkpoint.question.is_some(), "blocked": run.checkpoint.blocked.is_some(),
+            }), || json!({"summary": result.as_ref().ok(), "error": result.as_ref().err(),
+                "question": run.checkpoint.question, "blocked": run.checkpoint.blocked}));
             let _ = transact(&app, session, |s| {
                 s.finish(run, result);
                 Ok(())
@@ -447,6 +500,7 @@ pub(crate) fn voice_open(app: &AppHandle, session: u64, id: &str) -> Result<(), 
         }
         s.microphone = Some(id.to_owned());
         s.speaking = false;
+        Trace::session(session).event("voice_opened", json!({"recording": id}));
         Ok(())
     })
     .map(|_| ())
@@ -458,6 +512,7 @@ pub(crate) fn speech_started(app: &AppHandle, session: u64, id: &str) -> Result<
             return Err("语音会话已结束".into());
         }
         s.speaking = true;
+        Trace::session(session).event("voice_speech_started", json!({"recording": id}));
         Ok(())
     })
     .map(|_| ())
@@ -478,6 +533,7 @@ pub(crate) fn voice_end(app: &AppHandle, session: u64, id: &str) {
         }
         s.microphone = None;
         s.speaking = false;
+        Trace::session(session).event("voice_closed", json!({"recording": id}));
         Ok(())
     });
 }
@@ -506,11 +562,25 @@ fn submit(
             }
             s.speaking = more;
             if message.trim().is_empty() {
+                Trace::session(session).event(
+                    "voice_empty_final",
+                    json!({"recording": id, "more_speech": more}),
+                );
                 return Ok(());
             }
         } else {
             s.interactive = false;
         }
+        let trace = Trace::session(session);
+        trace.record(
+            "input_received",
+            json!({
+                "source": if speech.is_some() { "voice" } else { "keyboard" },
+                "bytes": message.len(), "target": trace::window(target),
+                "recording": speech.map(|(id, _)| id), "more_speech": speech.map(|(_, more)| more),
+            }),
+            || json!({"text": message}),
+        );
         s.enqueue_at(message, target)?;
         refresh = s.refresh_ticket();
         Ok(())
@@ -526,11 +596,9 @@ fn submit(
             // Wake the obsolete Director and candidate before the replacement.
             service.1.notify_waiters();
             let _ = app.emit("live:state", &view);
-            crate::log!(
-                "live: refresh {:?} -> {} queued={}",
-                request.replaces,
-                request.id,
-                ticket.queued
+            Trace::session(session).request(request.id).event(
+                "planning_refreshed",
+                json!({"replaces": request.replaces, "queued": ticket.queued}),
             );
             dispatch(&app, session, Some(request), None);
         });
@@ -541,6 +609,7 @@ fn submit(
 #[tauri::command]
 pub(crate) fn live_stop(app: AppHandle, session: u64) -> Result<View, String> {
     let view = transact(&app, session, |s| {
+        Trace::session(session).event("stop_requested", json!({}));
         s.stop();
         Ok(())
     })?;
@@ -552,6 +621,7 @@ pub(crate) fn live_stop(app: AppHandle, session: u64) -> Result<View, String> {
 pub(crate) fn live_close(app: AppHandle, session: u64) -> Result<(), String> {
     let service = app.state::<Service>();
     service.0.lock().unwrap().close(session)?;
+    Trace::session(session).event("session_closed", json!({}));
     crate::voice::cancel_live(&app, session);
     service.1.notify_waiters();
     let _ = app.emit("live:closed", session);

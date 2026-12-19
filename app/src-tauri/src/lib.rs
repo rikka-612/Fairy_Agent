@@ -2793,7 +2793,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            log::init(app.path().app_log_dir()?);
+            let log_dir = app.path().app_log_dir()?;
+            log::init(log_dir.clone());
+            live::trace::init(&log_dir);
             log!("starting, pid {}", std::process::id());
             let config_dir = app.path().app_config_dir()?;
             let mut cfg = Config::load(&config_dir);
