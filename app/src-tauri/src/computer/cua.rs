@@ -33,6 +33,12 @@ impl BatchOutcome {
         let state = &reply["structuredContent"];
         if text.is_empty() {
             text = state.to_string();
+        } else if let Some(steps) = state["steps"].as_array().filter(|steps| !steps.is_empty()) {
+            use std::fmt::Write;
+            text.push_str("\n驱动返回的逐步明细");
+            for (i, step) in steps.iter().enumerate() {
+                let _ = write!(text, "\n第 {} 步：{step}", i + 1);
+            }
         }
         let ok = reply["isError"] != true && state["ok"] == true && state["failed_step"].is_null();
         let rejected_before_execution = state["code"] == "invalid_batch" && state["executed"] == 0;
@@ -67,6 +73,73 @@ impl BatchOutcome {
             text.push_str("\n没有可用的新快照，请先 observe 确认现状，勿重放已执行步骤。");
         }
         (self.ok, text)
+    }
+}
+
+struct GuardedBatchReceipts {
+    total: usize,
+    reported: usize,
+    text: String,
+}
+
+impl GuardedBatchReceipts {
+    fn new(total: usize) -> Self {
+        Self { total, reported: 0, text: String::new() }
+    }
+
+    fn record(&mut self, tool: &str, status: &str, detail: &str) {
+        use std::fmt::Write;
+        if self.reported > 0 {
+            self.text.push('\n');
+        }
+        self.reported += 1;
+        let _ = writeln!(self.text, "第 {}/{} 步（{tool}，{status}）", self.reported, self.total);
+        self.text.push_str(detail);
+    }
+
+    fn record_reply(&mut self, tool: &str, result: &BatchOutcome) {
+        let status = if result.expect_passed {
+            "驱动返回成功，状态核对通过"
+        } else if result.ok {
+            "驱动返回成功"
+        } else if result.rejected_before_execution {
+            "驱动拒绝，未执行"
+        } else {
+            "驱动返回失败"
+        };
+        self.record(tool, status, &result.text);
+    }
+
+    fn stop_message(&self, tool: &str, status: &str, detail: &str) -> String {
+        let mut report = Self {
+            total: self.total,
+            reported: self.reported,
+            text: self.text.clone(),
+        };
+        report.record(tool, status, detail);
+        report.into_text()
+    }
+
+    fn into_text(mut self) -> String {
+        if self.reported < self.total {
+            use std::fmt::Write;
+            let next = self.reported + 1;
+            if next == self.total {
+                let _ = write!(self.text, "\n第 {next} 步未发送。");
+            } else {
+                let _ = write!(self.text, "\n第 {next} 至 {} 步未发送。", self.total);
+            }
+        }
+        self.text
+    }
+
+    fn finish(mut self, tool: &str, mut result: BatchOutcome) -> BatchOutcome {
+        let had_prior_input = self.reported > 0;
+        self.record_reply(tool, &result);
+        result.text = self.into_text();
+        // Rejection of a later call does not undo the preceding inputs.
+        result.rejected_before_execution &= !had_prior_input;
+        result
     }
 }
 
@@ -296,15 +369,10 @@ fn normalize_step_tool(fields: &mut serde_json::Map<String, Value>) -> Result<()
     Ok(())
 }
 
-pub(in crate::computer) fn step_tool_and_params(
-    step: &mut Value,
-) -> Result<Option<(String, &mut serde_json::Map<String, Value>)>, String> {
-    let fields = step.as_object_mut().ok_or("批次单步必须是对象")?;
-    normalize_step_tool(fields)?;
-    let tool = fields
+fn step_tool(fields: &serde_json::Map<String, Value>) -> Option<&str> {
+    fields
         .get("tool")
         .and_then(Value::as_str)
-        .map(str::to_string)
         .or_else(|| {
             fields
                 .iter()
@@ -312,8 +380,16 @@ pub(in crate::computer) fn step_tool_and_params(
                     !matches!(key.as_str(), "tool" | "args" | "expect" | "wait_for")
                         && value.is_object()
                 })
-                .map(|(key, _)| key.clone())
-        });
+                .map(|(key, _)| key.as_str())
+        })
+}
+
+pub(in crate::computer) fn step_tool_and_params(
+    step: &mut Value,
+) -> Result<Option<(String, &mut serde_json::Map<String, Value>)>, String> {
+    let fields = step.as_object_mut().ok_or("批次单步必须是对象")?;
+    normalize_step_tool(fields)?;
+    let tool = step_tool(fields).map(str::to_owned);
     let Some(tool) = tool else {
         return Ok(None);
     };
@@ -989,34 +1065,36 @@ impl Driver {
         let observe = fields.remove("observe");
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
+        let mut receipts = GuardedBatchReceipts::new(steps.len());
         for (i, step) in steps.iter().enumerate() {
             if i > 0 { tokio::time::sleep(Duration::from_millis(delay.max(55))).await; }
-            crate::live::wait_dispatch(app, key).await?;
-            if stop.load(Ordering::SeqCst)
-                || super::super::live_window::active(root) != obs.target
+            let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
+            let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
+            crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
+            if stop.load(Ordering::SeqCst) {
+                return Err(not_sent("任务已停止。"));
+            }
+            if super::super::live_window::active(root) != obs.target
                 || !super::super::live_window::visible(obs.target)
-                || platform::window_geometry(obs.target)? != obs.geometry {
-                return Err(format!("窗口或对话框已变化。前 {i} 步已发送，剩余步骤未执行，请重新观察，勿重放。"));
+                || platform::window_geometry(obs.target).map_err(|e| not_sent(&e))? != obs.geometry {
+                return Err(not_sent("窗口或对话框已变化，请重新观察当前状态。"));
             }
             let last = i+1 == steps.len();
             payload["steps"] = json!([step]);
             if last && let Some(request) = &observe { payload["observe"] = request.clone(); }
             let _lease = if foreground {
-                Some(ForegroundLease::enter(Some(app), None, false).map_err(|e| e.message)?)
+                Some(ForegroundLease::enter(Some(app), None, false).map_err(|e| not_sent(&e.message))?)
             } else { None };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() { return Err(format!("批处理超时，前 {i} 步已发送，请核实。")); }
+            if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
-                .map_err(|e|format!("前 {i} 步已发送，本步结果未知，请核实：{e}"))?;
+                .map_err(|e| receipts.stop_message(tool, "结果未知，先核对再决定是否重试", &e))?;
             let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
-            let mut result = BatchOutcome::parse(obs, geometry, reply);
+            let result = BatchOutcome::parse(obs, geometry, reply);
             if !result.ok || last {
-                if i > 0 {
-                    result.rejected_before_execution = false;
-                    result.text = format!("前 {i} 步已发送，勿重复。第 {} 步：{}", i+1, result.text);
-                }
-                return Ok(result);
+                return Ok(receipts.finish(tool, result));
             }
+            receipts.record_reply(tool, &result);
         }
         Err("缺少可执行步骤".into())
     }
@@ -1610,6 +1688,25 @@ mod tests {
     }
 
     #[test]
+    fn desktop_batch_preserves_structured_step_receipts_alongside_driver_summary() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let result = BatchOutcome::parse(&obs, obs.geometry, json!({
+            "content":[{"type":"text","text":"summary of the last action"}],
+            "structuredContent":{
+                "ok":false,"failed_step":1,"steps":[
+                    {"ok":true,"message":"first action delivered"},
+                    {"ok":false,"message":"second action failed"}
+                ]
+            }
+        }));
+        assert!(!result.ok);
+        assert!(result.text.contains("summary of the last action"));
+        assert!(result.text.contains("第 1 步"));
+        assert!(result.text.contains("第 2 步"));
+        assert!(result.text.find("first action delivered").unwrap() < result.text.find("second action failed").unwrap());
+    }
+
+    #[test]
     fn rejected_batch_preserves_snapshot_and_ax_names_map_to_driver_tools() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         let (payload, _) = prepare_run_steps(&obs, &json!({"steps":[
@@ -1624,6 +1721,59 @@ mod tests {
         let mut id = 1;
         assert!(!batch.apply(&mut Default::default(), &mut last, &mut id).0);
         assert_eq!(last.unwrap().snapshot_id, id);
+    }
+
+    #[test]
+    fn guarded_batch_keeps_each_receipt_and_the_final_observation() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let first = BatchOutcome::parse(&obs, obs.geometry, json!({
+            "content": [{"type":"text","text":"focused the address bar"}],
+            "structuredContent": {"ok":true,"steps":[{"expect":[{"ok":true}]}]}
+        }));
+        let last = BatchOutcome::parse(&obs, obs.geometry, json!({
+            "content": [{"type":"text","text":"sent the search text"}],
+            "structuredContent": {"ok":true,"steps":[{"ok":true}],
+                "observation":{"ok":true,"state":{"pid":7,"window_id":42,"snapshot_id":"s2","tree_diff":"changed"}}}
+        }));
+        let mut report = GuardedBatchReceipts::new(2);
+        report.record_reply("hotkey", &first);
+        let result = report.finish("type_text", last);
+        assert!(result.ok);
+        assert!(result.text.contains("第 1/2 步（hotkey"));
+        assert!(result.text.contains("第 2/2 步（type_text"));
+        assert!(result.text.find("focused the address bar").unwrap() < result.text.find("sent the search text").unwrap());
+        assert!(!result.expect_passed);
+        assert_eq!(result.observation.unwrap().driver_snapshot_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn guarded_batch_reports_rejection_and_unattempted_steps() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let first = BatchOutcome::parse(&obs, obs.geometry, json!({
+            "content": [{"type":"text","text":"first action delivered"}],
+            "structuredContent":{"ok":true}
+        }));
+        let rejection = || BatchOutcome::parse(&obs, obs.geometry, json!({
+            "content": [{"type":"text","text":"invalid selector"}],
+            "isError":true, "structuredContent":{"code":"invalid_batch","executed":0,"ok":false}
+        }));
+        assert!(GuardedBatchReceipts::new(3).finish("click", rejection()).rejected_before_execution);
+
+        let mut report = GuardedBatchReceipts::new(3);
+        report.record_reply("hotkey", &first);
+        let stopped = report.stop_message("click", "未发送", "窗口已切换。");
+        assert!(stopped.contains("first action delivered"));
+        assert!(stopped.contains("第 2/3 步（click，未发送）"));
+        assert!(stopped.contains("第 3 步未发送。"));
+        let unknown = report.stop_message("click", "结果未知", "驱动断开。");
+        assert!(unknown.contains("第 2/3 步（click，结果未知）"));
+        assert!(unknown.contains("第 3 步未发送。"));
+
+        let result = report.finish("click", rejection());
+        assert!(!result.ok && !result.rejected_before_execution);
+        assert!(result.text.contains("first action delivered"));
+        assert!(result.text.contains("invalid selector"));
+        assert!(result.text.contains("第 3 步未发送。"));
     }
 
     #[test]

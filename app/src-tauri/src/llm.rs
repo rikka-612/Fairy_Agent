@@ -12,6 +12,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::ipc::Channel;
 
+tokio::task_local! {
+    pub(crate) static COMPUTER_MODEL_RETRIES: ();
+}
+
+fn request_retry_delay(attempt: u8) -> std::time::Duration {
+    let interactive = COMPUTER_MODEL_RETRIES.try_with(|_| ()).is_ok();
+    std::time::Duration::from_millis(match (interactive, attempt) {
+        (true, 0) => 100,
+        (true, _) => 200,
+        (false, 0) => 300,
+        (false, _) => 500,
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StreamEvent {
@@ -1403,7 +1417,7 @@ impl Llm {
                     crate::log!("llm: send attempt {attempt} failed for {url}: {e:?}");
                     last_err = Some(e);
                     if !main && attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 500 })).await;
+                        tokio::time::sleep(request_retry_delay(attempt)).await;
                     }
                 }
             }
@@ -1629,7 +1643,7 @@ impl Llm {
                     crate::log!("llm responses: send attempt {attempt} failed for {url}: {e:?}");
                     last_err = Some(e);
                     if !main && attempt == 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        tokio::time::sleep(request_retry_delay(attempt)).await;
                     }
                 }
             }
@@ -1931,6 +1945,20 @@ fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn computer_request_retry_delay_is_scoped_to_computer_use() {
+        let (live, standard) = tokio::join!(
+            COMPUTER_MODEL_RETRIES.scope((), async {
+                tokio::task::yield_now().await;
+                [request_retry_delay(0).as_millis(), request_retry_delay(1).as_millis()]
+            }),
+            async { [request_retry_delay(0).as_millis(), request_retry_delay(1).as_millis()] },
+        );
+        assert_eq!(live, [100, 200]);
+        assert_eq!(standard, [300, 500]);
+        assert_eq!(request_retry_delay(0).as_millis(), 300);
+    }
 
     #[test]
     fn desktop_is_selected_once_even_with_parallel_delegation() {

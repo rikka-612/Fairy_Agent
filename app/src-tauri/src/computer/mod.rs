@@ -117,8 +117,8 @@ fn computer_step<'a>(
     })
 }
 
-/// Waits before retrying a failed model call (a dropped stream, a hiccup), in seconds.
-const RETRY_WAITS: [u64; 2] = [2, 5];
+/// Waits before retrying a failed model call, in milliseconds.
+const RETRY_WAITS_MS: [u64; 2] = [250, 750];
 
 #[derive(Default, Clone)]
 struct ModelErrors(Arc<Mutex<Option<String>>>);
@@ -147,7 +147,7 @@ impl ModelErrors {
         if invalid {
             return Err(message);
         }
-        RETRY_WAITS.get(failures as usize).copied().ok_or(message)
+        RETRY_WAITS_MS.get(failures as usize).copied().ok_or(message)
     }
 }
 
@@ -431,7 +431,9 @@ async fn run_authorized(
 ) {
     let st = app.state::<App>();
     let _guard = st.computer.run_lock.lock().await;
-    let result = execute_authorized(&app, &task_id, &target_app, &goal, &stop_flag, route).await;
+    let result = llm::COMPUTER_MODEL_RETRIES
+        .scope((), execute_authorized(&app, &task_id, &target_app, &goal, &stop_flag, route))
+        .await;
     st.computer.unregister_stop(&task_id);
     match result {
         Ok(summary) => finish_task(&app, &task_id, &conv_id, TaskState::Done, summary, None),
@@ -1538,11 +1540,11 @@ async fn execute_loop(
             // A dropped stream or a hiccup: try the same step again before giving up
             // (a single "error decoding response body" used to end the whole task).
             Outcome::Failed => {
-                let wait = errors.failure(failures)?;
+                let wait_ms = errors.failure(failures)?;
                 failures += 1;
-                trace.event("executor_model_retry", json!({"attempt": failures, "delay_secs": wait}));
-                crate::log!("computer: model call failed, retrying in {wait}s ({failures}/{})", RETRY_WAITS.len());
-                let sleep = tokio::time::sleep(std::time::Duration::from_secs(wait));
+                trace.event("executor_model_retry", json!({"attempt": failures, "delay_ms": wait_ms}));
+                crate::log!("computer: model call failed, retrying in {wait_ms}ms ({failures}/{})", RETRY_WAITS_MS.len());
+                let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
                 if let futures_util::future::Either::Right(_) = futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await {
                     return Err("已停止".into());
                 }
@@ -2563,10 +2565,10 @@ async fn execute_cdp_loop(
             // A dropped stream or a hiccup: try the same step again before giving up
             // (a single "error decoding response body" used to end the whole task).
             Outcome::Failed => {
-                let wait = errors.failure(failures)?;
+                let wait_ms = errors.failure(failures)?;
                 failures += 1;
-                crate::log!("computer: model call failed, retrying in {wait}s ({failures}/{})", RETRY_WAITS.len());
-                let sleep = tokio::time::sleep(std::time::Duration::from_secs(wait));
+                crate::log!("computer: model call failed, retrying in {wait_ms}ms ({failures}/{})", RETRY_WAITS_MS.len());
+                let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
                 if let futures_util::future::Either::Right(_) = futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await {
                     return Err("已停止".into());
                 }
@@ -3517,17 +3519,14 @@ mod tests {
             errors.channel().send(crate::StreamEvent::Error { message: msg.into() }).unwrap();
             assert_eq!(errors.failure(0).unwrap_err(), msg);
         }
-        for msg in ["API 返回 429 Too Many Requests","API 返回 503 Service Unavailable","connection reset"] {
+        for msg in ["API 返回 429 Too Many Requests", "API 返回 503 Service Unavailable", "connection reset"] {
             let errors = super::ModelErrors::default();
-            for n in 0..=super::RETRY_WAITS.len() {
+            for (n, delay) in [250, 750].into_iter().enumerate() {
                 errors.channel().send(crate::StreamEvent::Error { message: msg.into() }).unwrap();
-                let result = errors.failure(n as u32);
-                if n == super::RETRY_WAITS.len() {
-                    assert_eq!(result.unwrap_err(), msg);
-                } else {
-                    assert!(result.is_ok());
-                }
+                assert_eq!(errors.failure(n as u32), Ok(delay));
             }
+            errors.channel().send(crate::StreamEvent::Error { message: msg.into() }).unwrap();
+            assert_eq!(errors.failure(2).unwrap_err(), msg);
         }
     }
 

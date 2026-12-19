@@ -405,7 +405,7 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
                     trace.event("planning_cancelled", json!({"duration_ms": started.elapsed().as_millis()}));
                     return;
                 },
-                result = route(&app, &request, trace) => result,
+                result = llm::COMPUTER_MODEL_RETRIES.scope((), route(&app, &request, trace)) => result,
             };
             // A stale visual answer must not paint a different foreground
             // document, even when both windows belong to the same process.
@@ -446,7 +446,9 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let started = std::time::Instant::now();
-            let result = computer::run_live(&app, &mut run).await;
+            let result = llm::COMPUTER_MODEL_RETRIES
+                .scope((), computer::run_live(&app, &mut run))
+                .await;
             let trace = Trace::run(Some(&run.key));
             trace.record("run_finished", json!({
                 "duration_ms": started.elapsed().as_millis(), "ok": result.is_ok(),

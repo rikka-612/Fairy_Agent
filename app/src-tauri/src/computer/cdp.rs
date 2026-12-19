@@ -1051,10 +1051,12 @@ impl CdpSession {
         let mut executed = 0usize;
 
         for (idx, step) in steps.iter().enumerate() {
-            if stop.load(Ordering::SeqCst) {
-                return Err("已停止".into());
-            }
             let num = idx + 1;
+            if stop.load(Ordering::SeqCst) {
+                all_ok = false;
+                lines.push(format!("{num}. 已停止，本步及后续步骤未执行。"));
+                break;
+            }
             if let Some(wf) = step.get("wait_for") {
                 if let Err(e) = self.wait_condition(wf, 3000, stop) {
                     all_ok = false;
@@ -1149,7 +1151,11 @@ impl CdpSession {
         }
 
         *snapshot_id += 1;
-        let obs = self.observe_text(*snapshot_id, None).ok();
+        let obs = if stop.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.observe_text(*snapshot_id, None).ok()
+        };
         let header = format!(
             "browser_run_steps: {executed}/{} 步完成（{}）",
             steps.len(),
