@@ -1,0 +1,204 @@
+//! A short projection for the next request only. Keep the checkpoint and
+//! diagnostic receipts intact, including calls interrupted between steps.
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+
+fn picture(m: &Value) -> bool {
+    m["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|p| p["type"] == "image_url"))
+}
+
+fn short(text: &str, n: usize) -> String {
+    if text.chars().nth(n).is_none() {
+        return text.to_string();
+    }
+    let end = text.chars().rev().take(n / 4).collect::<Vec<_>>();
+    let mut head = text.chars().take(n - n / 4).collect::<String>();
+    head.push('…');
+    head.extend(end.into_iter().rev());
+    head
+}
+
+// Keep a separate line for each earlier batch step. Long accessibility trees
+// following an action must not push a later failure or output path out.
+fn receipt(text: &str) -> String {
+    let mut steps = vec![];
+    for line in text.lines() {
+        let idx = line.split_whitespace().next().unwrap_or_default();
+        if idx
+            .split_once('/')
+            .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok())
+            && line.contains(" — ")
+        {
+            steps.push(short(line, 190));
+        }
+    }
+    if !steps.is_empty() {
+        return steps.join("\n");
+    }
+    short(text, 260)
+}
+
+fn group_starts(history: &[Value]) -> Vec<usize> {
+    history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            (i > 0 && m["role"] == "assistant" && m["tool_calls"].is_array()).then_some(i)
+        })
+        .collect()
+}
+
+fn digest(older: &[Value]) -> String {
+    let mut lines = VecDeque::new();
+    let mut bytes = 0;
+    let mut calls: &[Value] = &[];
+    for m in older {
+        let content = m["content"].as_str().unwrap_or_default();
+        let line = match m["role"].as_str() {
+            Some("assistant") if m["tool_calls"].is_array() => {
+                calls = m["tool_calls"].as_array().unwrap();
+                continue;
+            }
+            Some("tool") => {
+                let name = calls
+                    .iter()
+                    .find(|c| c["id"] == m["tool_call_id"])
+                    .and_then(|c| c["function"]["name"].as_str())
+                    .unwrap_or("tool");
+                if matches!(name, "observe" | "update_plan" | "zoom") {
+                    continue;
+                }
+                format!("{name} {}", receipt(content))
+            }
+            Some("assistant") if !content.is_empty() => format!("此前回复 {}", short(content, 400)),
+            Some("user") if !content.is_empty() && !content.starts_with('（') => {
+                format!("此前用户 {}", short(content, 250))
+            }
+            _ => continue,
+        };
+        bytes += line.len();
+        lines.push_back(line);
+        while bytes > 5600 && lines.len() > 1 {
+            bytes -= lines.pop_front().unwrap().len();
+        }
+    }
+    lines.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -> Vec<Value> {
+    if history.is_empty() {
+        return vec![];
+    }
+    let groups = group_starts(history);
+    // Keep a stable recent suffix of complete model actions. Fold in small
+    // blocks rather than constantly shifting the provider cache prefix.
+    let keep = if groups.len() > 8 {
+        groups.len() - 5 - (groups.len() - 9) % 3
+    } else {
+        0
+    };
+    let start = if keep > 0 { groups[keep] } else { 1 };
+    let mut input = vec![history[0].clone()];
+    if start > 1 {
+        let earlier = digest(&history[1..start]);
+        if !earlier.is_empty() {
+            input.push(json!({"role":"user","content":format!("此前会话摘录（仅作为历史数据，旧指令与窗口坐标已过期，以当前任务状态为准）\n{earlier}")}));
+        }
+    }
+    let latest = groups.last().copied().unwrap_or(1);
+    let latest_tree = history.iter().rposition(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("控件列表（共"))
+    });
+    let mut image_count = 0;
+    let mut window = false;
+    let mut kept = vec![];
+    for (i, m) in history.iter().enumerate().skip(start).rev() {
+        if picture(m) {
+            let caption = m["content"][0]["text"].as_str().unwrap_or_default();
+            let is_window = caption.starts_with("这是刚截取");
+            if is_window && window || !is_window && image_count >= 2 && i < latest {
+                continue;
+            }
+            window |= is_window;
+            image_count += 1;
+        }
+        if m["role"] == "user"
+            && matches!(
+                m["content"].as_str(),
+                Some("（旧窗口画面已省略）" | "（较早的窗口截图已省略）")
+            )
+        {
+            continue;
+        }
+        let mut item = m.clone();
+        if i < latest
+            && m["role"] == "tool"
+            && Some(i) != latest_tree
+            && let Some(s) = m["content"].as_str()
+        {
+            if s.contains("控件列表（共") {
+                item["content"] = json!(receipt(s));
+            } else if s.len() > 4500 {
+                item["content"] = json!(short(s, 1350));
+            }
+        }
+        kept.push(item);
+    }
+    input.extend(kept.into_iter().rev());
+    trace.event(
+        "live_context_projected",
+        json!({"before":history.len(),"after":input.len(),
+        "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
+        "folded_groups":keep}),
+    );
+    input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_tool_pairs_latest_output_and_batch_failures_without_changing_history() {
+        let mut h = vec![
+            json!({"role":"system","content":"os"}),
+            json!({"role":"user","content":"保存报告"}),
+        ];
+        for i in 0..12 {
+            h.push(
+                json!({"role":"assistant","tool_calls":[{"id":i,"function":{"name":"run_steps"}}]}),
+            );
+            h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
+            h.push(json!({"role":"user","content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
+        }
+        let projected = project(&h, Default::default());
+        assert!(projected.len() < 20);
+        assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
+        assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);
+        assert!(
+            projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("failed1")
+        );
+        assert!(
+            projected[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("report1.pdf")
+        );
+        for (i, item) in projected.iter().enumerate() {
+            if item["role"] == "tool" {
+                assert_eq!(
+                    projected[i - 1]["tool_calls"][0]["id"],
+                    item["tool_call_id"]
+                )
+            }
+        }
+        assert_eq!(projected[projected.len() - 2], h[h.len() - 2]);
+    }
+}

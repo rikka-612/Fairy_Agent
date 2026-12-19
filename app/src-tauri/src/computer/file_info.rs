@@ -12,7 +12,7 @@ use std::{
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"inspect_files",
-        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX 返回磁盘中的幻灯片部件数及内嵌媒体信息。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
+        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX、DOCX、XLSX 的 media_sample 列出内嵌媒体，image_asset 可按 part 直接提取原图。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
         "parameters":{"type":"object","properties":{
             "paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "sha256":{"type":"boolean","description":"需要确认内容是否相同或是否改动时计算"},
@@ -41,9 +41,17 @@ fn digest(path: &Path, stop: &AtomicBool) -> Result<String, String> {
 // Inspect the saved package without launching Office or extracting files.
 // Slide parts and media are evidence about the file, not presentation order
 // or the number of times a shared picture appears on a particular slide.
-fn presentation_parts(file: File) -> Option<Value> {
+pub(super) fn office_parts(path: &Path) -> Option<(&'static str, &'static str)> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "pptx" | "pptm" | "ppsx" => Some(("ppt/media/", "ppt/presentation.xml")),
+        "docx" | "docm" => Some(("word/media/", "word/document.xml")),
+        "xlsx" | "xlsm" => Some(("xl/media/", "xl/workbook.xml")),
+        _ => None,
+    }
+}
+fn package_parts(file: File, (prefix, main): (&str, &str)) -> Option<Value> {
     let mut zip = zip::ZipArchive::new(file).ok()?;
-    zip.by_name("ppt/presentation.xml").ok()?;
+    zip.by_name(main).ok()?;
     let mut slides = 0;
     let mut media = vec![];
     for name in zip.file_names() {
@@ -54,7 +62,7 @@ fn presentation_parts(file: File) -> Option<Value> {
         {
             slides += 1;
         }
-        if let Some(file) = name.strip_prefix("ppt/media/")
+        if let Some(file) = name.strip_prefix(prefix)
             && !file.is_empty()
             && !file.contains('/')
         {
@@ -78,7 +86,11 @@ fn presentation_parts(file: File) -> Option<Value> {
         }
         sample.push(item);
     }
-    Some(json!({"slide_parts":slides,"media_count":media.len(),"media_sample":sample}))
+    let mut info = json!({"media_count":media.len(),"media_sample":sample});
+    if prefix == "ppt/media/" {
+        info["slide_parts"] = json!(slides);
+    }
+    Some(info)
 }
 
 pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
@@ -99,13 +111,16 @@ pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
     }
     if header.starts_with(b"PK\x03\x04") {
         facts["container"] = json!("ZIP");
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
-            && let Some(parts) = presentation_parts(file)
+        if let Some(labels) = office_parts(path)
+            && let Some(parts) = package_parts(file, labels)
         {
-            facts["format"] = json!("PPTX");
-            facts["pptx"] = parts;
+            let ext = path
+                .extension()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            facts["format"] = json!(ext.to_ascii_uppercase());
+            facts[&ext] = parts;
         }
     }
     if let Ok(fmt) = image::guess_format(header) {

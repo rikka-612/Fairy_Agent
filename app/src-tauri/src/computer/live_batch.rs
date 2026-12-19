@@ -14,11 +14,29 @@ pub(super) struct Step<'a> {
 }
 
 impl Step<'_> {
+    /// Inline bookkeeping belongs to the parent. It does not shift $ref
+    /// indices, split a UI batch, or run twice for expanded tool sequences.
+    pub fn plan(&self) -> Option<Value> {
+        if self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
+            return None;
+        }
+        self.parent
+            .json()
+            .get("plan")
+            .filter(|v| !v.is_null())
+            .cloned()
+    }
+
     pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
         let mut args = self.call.json();
+        if matches!(self.call.name.as_str(), "run_steps" | "finish")
+            && let Some(params) = args.as_object_mut()
+        {
+            params.remove("plan");
+        }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
         }
@@ -219,7 +237,9 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     }
     list.sort_by_key(|t| {
         let name = t["function"]["name"].as_str().unwrap_or_default();
-        if name == "run_steps" || (handoff && matches!(name, "switch_app" | "insert_picture")) {
+        if name == "run_steps"
+            || (handoff && matches!(name, "switch_app" | "insert_picture" | "image_asset"))
+        {
             0
         } else if contextual.iter().any(|n| n == name) {
             1
@@ -252,12 +272,12 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可把 update_plan 和实际操作合批。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档多步沿用本轮 snapshot_id，逐步自动核对。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
     ));
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
-        r#"跨工具示例（查看已有文件并复制）：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。下载、导出也返回 path，直接引用即可。纯界面步骤还可用以下简写。{ui}"#
+        r#"任意工具格式为 {{"tool":"工具名","args":{{...}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。网页取图+切换、文档编辑+保存可合批。纯界面步骤还可用以下简写。{ui}"#
     ));
 }
 
@@ -286,6 +306,23 @@ mod tests {
             .collect();
         assert_eq!(&names[..3], &["switch_app", "run_steps", "insert_picture"]);
         assert!(names.contains(&"run_command") && names.contains(&"web_image"));
+    }
+
+    #[test]
+    fn inline_plan_does_not_take_a_step_or_change_references() {
+        let tools =
+            json!([{"function":{"name":"image_asset"}},{"function":{"name":"insert_picture"}}]);
+        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"plan":{"goal":"g","items":["i"]},"steps":[
+            {"tool":"image_asset","args":{"source":"file"}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
+        ]}).to_string(),..Default::default()}];
+        let batch = dispatch(&calls, &tools, true);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].plan().unwrap()["goal"], "g");
+        assert!(batch[1].plan().is_none());
+        assert_eq!(
+            batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"],
+            "img2"
+        );
     }
 
     #[test]

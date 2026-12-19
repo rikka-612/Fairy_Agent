@@ -239,7 +239,7 @@ struct InFlight {
 
 pub(super) struct Session {
     pub(super) direct: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     edits: crate::computer::SharedEdits,
     pub board: super::ink::Board,
     pub interactive: bool,
@@ -280,7 +280,7 @@ impl Session {
             id,
             direct: false,
             board: Default::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             edits: Default::default(),
             interactive: false,
             microphone: None,
@@ -620,7 +620,7 @@ impl Session {
             j.card.steps.clear();
         }
         checkpoint.receive(lines, window, continuing);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
         }
@@ -718,7 +718,7 @@ impl Session {
             || json!({"brief": j.card.task}),
         );
         checkpoint.handoff = std::mem::take(&mut j.handoff);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
         }

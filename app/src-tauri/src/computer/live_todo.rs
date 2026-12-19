@@ -101,15 +101,54 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("清单是你的工作记录。根据已核对的回执更新进度，继续尚未交付的部分。证据充分即可与 finish 一起收尾，无需换工具重复验证。");
+        body.push_str("按回执更新进度。把计划随 run_steps 或 finish 的 plan 一起提交，继续交付，已有明确回执时可直接汇报。");
         input.push(json!({"role":"user","content":body}));
+    }
+}
+
+// Keep recently confirmed handles outside the rolling message history. A
+// clipboard receipt is a past event, not a promise about current contents.
+#[derive(Default)]
+pub(super) struct Deliveries {
+    paths: std::collections::VecDeque<String>,
+    clipboard: Option<String>,
+}
+impl Deliveries {
+    pub(super) fn record(&mut self, tool: &str, args: &Value, fields: &Value) {
+        if let Some(path) = fields["path"].as_str().filter(|s| !s.is_empty()) {
+            self.paths.retain(|p| p != path);
+            self.paths.push_back(path.to_owned());
+            if self.paths.len() > 6 {
+                self.paths.pop_front();
+            }
+        }
+        if tool == "clipboard_write" {
+            self.clipboard = ["image_path", "files", "html", "rtf", "text"]
+                .iter()
+                .find(|k| args.get(**k).is_some())
+                .map(|k| k.to_string());
+        } else if tool == "web_image" && args["action"] == "copy"
+            || tool == "image_asset" && args["copy"] == true
+        {
+            self.clipboard = Some("image".to_string());
+        }
+    }
+    pub(super) fn describe(&self) -> String {
+        let mut note = String::new();
+        if !self.paths.is_empty() {
+            note.push_str(&format!("\n最近核对过的路径（数据）{}", json!(self.paths)));
+        }
+        if let Some(kind) = &self.clipboard {
+            note.push_str(&format!("\n此前已写入剪贴板 {kind}，后续可能变化。图片可用 insert_picture(source=clipboard)，文件、富文本和文字可在目标软件粘贴。"));
+        }
+        note
     }
 }
 
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
-        "description":"维护本轮最终交付目标和完整待办，跨窗口和用户补充持续可见。可在 run_steps 内和实际动作一起调用。根据回执更新进度，改口时修订目标并移除被取消的项。",
+        "description":"维护任务目标和完整进度。优先随本轮实际工具一起调用，或改用 run_steps/finish 的 plan 参数。只需记录计划时可单独用。",
         "parameters":{"type":"object","properties":{
             "goal":{"type":"string","description":"最终交付内容，保留位置、格式、用户限制等要求"},
             "items":{"type":"array","items":{"type":"object","properties":{

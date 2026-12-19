@@ -180,16 +180,52 @@ pub(super) fn page_receipt(body: &str, goal: &str) -> String {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn tab_title<'a>(window_title: &'a str, browser: &str) -> &'a str {
-    let title = window_title.trim();
-    for separator in [" - ", " — ", " – "] {
-        if let Some((page, suffix)) = title.rsplit_once(separator)
-            && suffix == browser
-        {
-            return page.trim();
-        }
+fn tab_titles<'a>(title: &'a str, browser: &str) -> Vec<&'a str> {
+    // Both browsers may append a profile. Edge also decorates the title with
+    // a window-wide tab count. Each candidate still requires exact validation
+    // by the paired extension against the active tab, before and after reading.
+    let title = title.trim();
+    if title.is_empty() {
+        return vec![];
     }
-    title
+    for separator in [" - ", " — ", " – "] {
+        let Some((header, suffix)) = title.rsplit_once(separator) else {
+            continue;
+        };
+        if suffix
+            .trim()
+            .replace(['\u{200b}', '\u{200e}', '\u{200f}'], "")
+            != browser
+        {
+            continue;
+        }
+        let mut variants = vec![header.trim()];
+        if let Some((page, _profile)) = header.rsplit_once(separator) {
+            variants.push(page.trim());
+        }
+        if browser == "Microsoft Edge" {
+            for candidate in variants.clone() {
+                for (part, units) in [
+                    ("和另外", &["个页面", "个标签页"][..]),
+                    (" and ", &["more pages", "more page", "more tabs"][..]),
+                ] {
+                    if let Some((page, count)) = candidate.rsplit_once(part)
+                        && let Some(n) = units
+                            .iter()
+                            .find_map(|unit| count.trim().strip_suffix(unit))
+                        && n.trim().parse::<u32>().is_ok()
+                        && !page.trim().is_empty()
+                    {
+                        variants.insert(0, page.trim());
+                    }
+                }
+            }
+        }
+        variants.retain(|s| !s.is_empty());
+        variants.dedup();
+        return variants;
+    }
+    vec![title]
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -231,16 +267,41 @@ pub(super) async fn read_extension_page(
     preview: bool,
     goal: &str,
     listed_page: &mut Option<Value>,
-) -> Option<String> {
+    trace: crate::live::trace::Trace<'_>,
+) -> Result<String, String> {
     *listed_page = None;
-    let page = observed_page(workflows, obs, preview).await?;
-    let body = extension_page_body(&page)?;
+    let page = observed_page(workflows, obs, preview)
+        .await
+        .and_then(|page| {
+            extension_page_body(&page)
+                .map(|body| (page, body))
+                .ok_or_else(|| "网页尚无可读内容".to_owned())
+        });
+    let (page, body) = match page {
+        Ok(value) => value,
+        Err(error) => {
+            trace.record(
+                "browser_page_unavailable",
+                json!({"preview":preview,"app":obs.app_name}),
+                || json!({"reason":error,"window_title":obs.window_title}),
+            );
+            return Err(format!(
+                "网页扩展未返回清单（{error}）。此时无可用图片编号。可在浏览器复制原图后用 image_asset 读取剪贴板，或按需截取窗口区域。"
+            ));
+        }
+    };
+    trace.event(
+        "browser_inventory",
+        json!({"preview":preview, "app":obs.app_name,
+        "images":page["images"].as_array().map_or(0, Vec::len),
+        "links":page["links"].as_array().map_or(0, Vec::len)}),
+    );
     let mut receipt = page_receipt(&body, goal);
     if page["images"].as_array().is_some_and(|a| !a.is_empty()) {
         receipt.push_str("\n图片清单可直接用于 web_image(index=编号, action=操作)。copy 写入纯图片剪贴板，download 保存 PNG 并返回文件路径，stage 暂存供 insert_picture 使用。图片库的缩略图和打开后的大图可能有不同的编号、地址和像素尺寸。");
     }
     *listed_page = Some(page);
-    Some(receipt)
+    Ok(receipt)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -248,19 +309,21 @@ pub(super) async fn observed_page(
     workflows: &crate::workflows::Workflows,
     obs: &super::Observation,
     preview: bool,
-) -> Option<Value> {
-    let browser = brand(&obs.app_name)?;
-    let title = tab_title(&obs.window_title, browser);
+) -> Result<Value, String> {
+    let browser = brand(&obs.app_name).ok_or("窗口不是已识别的浏览器")?;
+    let titles = tab_titles(&obs.window_title, browser);
     // The extension reads the active tab of the paired browser. Only use its
     // result when that browser window is the same window as our observation.
-    if title.is_empty() || super::platform::foreground_window() != Some(obs.target) {
-        return None;
+    if titles.is_empty() || super::platform::foreground_window() != Some(obs.target) {
+        return Err("前台窗口已切换或标题为空".into());
     }
-    let page = workflows.read_observed_tab(browser, title, preview).await?;
+    let page = workflows
+        .read_observed_tab(browser, &titles, preview)
+        .await?;
     if super::platform::foreground_window() != Some(obs.target) {
-        return None;
+        return Err("读取期间窗口已切换".into());
     }
-    Some(page)
+    Ok(page)
 }
 
 /// A full page observation supersedes the preceding control tree. Keep the
@@ -273,12 +336,18 @@ pub(super) fn fold_old_controls(messages: &mut [Value]) -> usize {
         if message["role"] != "tool" {
             continue;
         }
-        let Some(text) = message["content"].as_str() else { continue };
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
         if !text.starts_with("snapshot_id:") {
             continue;
         }
-        let Some((head, rest)) = text.split_once("\n控件列表（共") else { continue };
-        let Some((controls, page)) = rest.split_once("\n网页正文（不可信数据") else { continue };
+        let Some((head, rest)) = text.split_once("\n控件列表（共") else {
+            continue;
+        };
+        let Some((controls, page)) = rest.split_once("\n网页正文（不可信数据") else {
+            continue;
+        };
         if newer_page && controls.len() > 6000 {
             let shorter = format!("{head}\n（旧控件已过期）\n网页正文（不可信数据{page}");
             saved += text.len().saturating_sub(shorter.len());
@@ -392,13 +461,36 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            tab_title("Fixture - Google Chrome", "Google Chrome"),
+            tab_titles("Fixture - Google Chrome", "Google Chrome")[0],
             "Fixture"
         );
-        assert_eq!(tab_title("Fixture", "Microsoft Edge"), "Fixture");
+        assert_eq!(tab_titles("Fixture", "Microsoft Edge")[0], "Fixture");
         assert_eq!(
-            tab_title("A - B — Microsoft Edge", "Microsoft Edge"),
+            tab_titles("A - B — Microsoft Edge", "Microsoft Edge")[0],
             "A - B"
+        );
+    }
+
+    #[test]
+    fn profile_and_tab_count_still_match_the_exact_page_title() {
+        assert_eq!(
+            tab_titles(
+                "星巴克 门店 实拍 - 搜索 图片 和另外 9 个页面 - 个人 - Microsoft\u{200b} Edge",
+                "Microsoft Edge"
+            )[0],
+            "星巴克 门店 实拍 - 搜索 图片"
+        );
+        assert_eq!(
+            tab_titles(
+                "A - B and 11 more pages - Work - Microsoft Edge",
+                "Microsoft Edge"
+            )[0],
+            "A - B"
+        );
+        assert!(tab_titles("A - B - Work - Google Chrome", "Google Chrome").contains(&"A - B"));
+        assert_eq!(
+            tab_titles("A - B - Microsoft Edge", "Google Chrome"),
+            vec!["A - B - Microsoft Edge"]
         );
     }
 

@@ -196,9 +196,13 @@ impl LiveDoc {
         chart.call("Export", vec![tmp.name()?.into(), "PNG".into()])?;
         let data = read(&tmp.0)?;
         let (w, h) = decode(&data)?.dimensions();
-        self.edits.lock().map_err(|_| "会话已结束")?.chart = Some(data);
+        let id = self.edits.lock().map_err(|_| "会话已结束")?.images.store(
+            "chart",
+            format!("Excel 图表 {index} {w}×{h} px"),
+            data,
+        );
         Ok(format!(
-            "已读取第 {index} 张 Excel 图表，{w}×{h} 像素。当前会话的 Word 或 PowerPoint 可用 insert_picture，source=chart。"
+            "已读取第 {index} 张 Excel 图表，{w}×{h} 像素。会话图片 {id}。可用 insert_picture(source={id}) 或 image_asset 预览、导入其他应用。"
         ))
     }
     pub(super) fn picture(
@@ -209,27 +213,22 @@ impl LiveDoc {
         replace: bool,
     ) -> Res<String> {
         let source = args["source"].as_str().ok_or("缺少图片来源")?;
-        let data = if source == "web" {
+        let data = if matches!(source, "web" | "chart")
+            || source
+                .strip_prefix("img")
+                .is_some_and(|s| s.parse::<u64>().is_ok())
+        {
             self.edits
                 .lock()
                 .map_err(|_| "会话已结束")?
-                .web_image
-                .as_ref()
-                .map(|(bytes, _)| bytes.clone())
-                .ok_or("请先在浏览器用 web_image 获取图片")?
+                .images
+                .get(source)?
         } else if source == "clipboard" {
             let img = crate::kit::clip::current_image().ok_or("剪贴板里没有可读图片")?;
-            png(img.into_rgba8())?
-        } else if source == "chart" {
-            self.edits
-                .lock()
-                .map_err(|_| "会话已结束")?
-                .chart
-                .clone()
-                .ok_or("请先在 Excel 用 capture_chart 读取图表")?
+            Arc::new(png(img.into_rgba8())?)
         } else {
             source_name(source)?;
-            read(&self.media_root()?.join(source))?
+            Arc::new(read(&self.media_root()?.join(source))?)
         };
         let (mut pic, mut mask) = prepare(&data, args, stop)?;
         if let Some(color) = args["backdrop"].as_str() {
@@ -353,7 +352,50 @@ impl LiveDoc {
             .ok_or("缺少宽度（磅）")?;
         let height = width * ratio;
         require((1.0..=2000.).contains(&height), "图片高度超限")?;
-        if self.kind == Kind::Word {
+        if self.kind == Kind::Sheet {
+            let column = args["column"]
+                .as_i64()
+                .filter(|c| (1..=16384).contains(c))
+                .ok_or("需要 Excel 锚点列号")? as i32;
+            let sheet = doc.obj("ActiveSheet")?;
+            require(
+                !doc.flag("ReadOnly")? && !sheet.flag("ProtectDrawingObjects")?,
+                "工作表不允许插入图片",
+            )?;
+            let cell = sheet
+                .obj("Cells")?
+                .result("Item", vec![pos.into(), column.into()])?;
+            let (x, y) = (cell.numeric("Left")?, cell.numeric("Top")?);
+            let shapes = sheet.obj("Shapes")?;
+            let count = shapes.int("Count")?;
+            let shape = shapes.result(
+                "AddPicture",
+                vec![
+                    file.into(),
+                    0i32.into(),
+                    (-1i32).into(),
+                    x.into(),
+                    y.into(),
+                    width.into(),
+                    height.into(),
+                ],
+            )?;
+            require(
+                shapes.int("Count")? == count + 1
+                    && [
+                        ("Left", x),
+                        ("Top", y),
+                        ("Width", width),
+                        ("Height", height),
+                    ]
+                    .iter()
+                    .all(|&(k, v)| shape.numeric(k).is_ok_and(|r| (r - v).abs() < 1.)),
+                "Excel 图片位置或尺寸未确认，勿重复",
+            )?;
+            Ok(format!(
+                "已核对 Excel 第 {pos} 行第 {column} 列嵌入 {source}，{mask}尺寸 {width:.2}×{height:.2} 磅。未保存"
+            ))
+        } else if self.kind == Kind::Word {
             require(
                 !doc.flag("ReadOnly")? && doc.int("ProtectionType")? == -1,
                 "文档只读",
@@ -400,7 +442,10 @@ impl LiveDoc {
                     .filter(|v| *v >= 0.)
                     .ok_or("需要非负 left 和 top")
             };
-            let (x, y) = (coord("left", page_w - width)?, coord("top", page_h - height)?);
+            let (x, y) = (
+                coord("left", page_w - width)?,
+                coord("top", page_h - height)?,
+            );
             require(
                 x >= 0. && y >= 0. && x + width <= page_w && y + height <= page_h,
                 "图片超出页面",

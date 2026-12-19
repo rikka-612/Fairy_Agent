@@ -415,14 +415,8 @@ impl LiveDoc {
             ),
             _ => {
                 let mut text = location;
-                if let Ok(log) = self.edits.lock()
-                    && let Some((_, hint)) = &log.web_image
-                {
-                    text.push_str("当前会话有网页图片，可用 insert_picture，source=web。");
-                    text.push_str(hint);
-                }
-                if self.edits.lock().is_ok_and(|log| log.chart.is_some()) {
-                    text.push_str("当前会话已有 Excel 图表可用 insert_picture 插入。");
+                if self.edits.lock().is_ok_and(|log| log.images.available()) {
+                    text.push_str("已有会话图片。可直接 insert_picture(source=图片编号)。");
                 }
                 if self.can_restore() {
                     text.push_str("若要求撤销 Fairy 的修改，使用 restore_edit，避免撤销用户输入。");
@@ -488,10 +482,15 @@ impl LiveDoc {
                 vec!["chart"],
             );
         }
-        if matches!(self.kind, Kind::Word | Kind::Deck) {
-            let mut props = json!({"source":{"type":"string","description":"web（最近暂存网页图片）、clipboard（剪贴板图片）、chart 或与文档同目录的图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
+        if matches!(self.kind, Kind::Word | Kind::Deck | Kind::Sheet) {
+            let mut props = json!({"source":{"type":"string","description":"图片编号（如 img1）、web、clipboard、chart 或同目录图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
             props["backdrop"] = json!({"type":"string","description":"透明图案与页面同色时给嵌入副本加对比衬底 #RRGGBB 和留白，保留剪贴板原图。用户要求透明时省略。"});
-            let req = vec!["source", "index", "width"];
+            let mut req = vec!["source", "index", "width"];
+            if self.kind==Kind::Sheet {
+                props["index"]["description"]=json!("锚点行号，从 1 开始");
+                props["column"]=json!({"type":"integer","description":"锚点列号，从 1 开始"});
+                req.push("column");
+            }
             if self.kind == Kind::Deck {
                 add(
                     "replace_picture",
@@ -504,7 +503,11 @@ impl LiveDoc {
             }
             add(
                 "insert_picture",
-                "嵌入图片并按 width 等比缩放，单位磅。Word 插在第 index 段后。PPT 插到第 index 页，省略 left、top 即自动居中，返回已读回核对的位置和尺寸。source=web 使用已暂存网页图片，chart 使用最近捕获的 Excel 图表。",
+                match self.kind {
+                    Kind::Sheet => "按 width 磅等比嵌入图片，左上角放在当前 Excel 工作表第 index 行、第 column 列。可用图片编号或 clipboard。",
+                    Kind::Word => "在 Word 第 index 段后按 width 磅等比嵌入图片。可用图片编号或 clipboard。",
+                    _ => "按 width 磅等比嵌入 PPT 第 index 页，省略 left、top 即自动居中，读回核对位置和尺寸。优先用图片编号或 clipboard，不必切回来源窗口。",
+                },
                 props,
                 req,
             );
@@ -625,7 +628,11 @@ impl LiveDoc {
     }
     #[cfg(test)]
     pub(in crate::computer) async fn apply(self, op: String, args: Value, stop: Arc<AtomicBool>) -> Res<String> {
-        self.apply_with_fields(op, args, stop).await.map(|(text, _)| text)
+        self.apply_with_fields(op, args, stop, false).await.map(|(text, _, _)| text)
+    }
+
+    pub(in crate::computer) fn continues(&self, target: Option<WindowTarget>, args:&Value) -> bool {
+        target==Some(self.target) && args["snapshot_id"].as_u64()==Some(self.snapshot)
     }
 
     pub(in crate::computer) async fn apply_with_fields(
@@ -633,7 +640,8 @@ impl LiveDoc {
         op: String,
         args: Value,
         stop: Arc<AtomicBool>,
-    ) -> Res<(String, Value)> {
+        followed_by_edit: bool,
+    ) -> Res<(String, Value, Option<Self>)> {
         let timeout = if op == "image_batch" {
             120
         } else if matches!(
@@ -656,7 +664,7 @@ impl LiveDoc {
             };
             guard()?;
             if op == "document_output" {
-                return self.output(&args, &stop);
+                return self.output(&args, &stop).map(|(text,fields)|(text,fields,None));
             }
             let edit = || -> Res<String> {
                 if op == "image_batch" {
@@ -727,7 +735,7 @@ impl LiveDoc {
                 match op.as_str() {
                     "restore_edit" if self.can_restore() => self.restore(&doc, &stop),
                     "capture_chart" if self.kind == Kind::Sheet => self.chart(&doc, &args),
-                    "insert_picture" if matches!(self.kind, Kind::Word | Kind::Deck) => {
+                    "insert_picture" if matches!(self.kind, Kind::Word | Kind::Deck | Kind::Sheet) => {
                         self.picture(&doc, &args, &stop, false)
                     }
                     "replace_picture" if self.kind == Kind::Deck => {
@@ -768,7 +776,19 @@ impl LiveDoc {
                     Err(e) => text.push_str(&format!("\n文件属性未读到：{e}")),
                 }
             }
-            Ok((text, fields))
+            // A batch names the original snapshot once. After each successful
+            // edit, read its new state in the same COM job. The next operation
+            // will recheck this state and window before it can change anything.
+            let next = if followed_by_edit && matches!(self.kind, Kind::Deck|Kind::Sheet|Kind::Word) {
+                let state = guard().and_then(|_|office_state(&document(w,self.kind)?,self.kind));
+                match state {
+                    Ok(state) if state["full"]==self.state["full"] && state["sheet"]==self.state["sheet"] => {
+                        Some(Self { state, office: None, ..self })
+                    },
+                    _ => None
+                }
+            } else { None };
+            Ok((text, fields, next))
         });
         tokio::time::timeout(Duration::from_secs(timeout), job)
             .await

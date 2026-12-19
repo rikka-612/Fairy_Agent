@@ -951,32 +951,76 @@ async function readObservedTab(message) {
         if (links.length >= (preview ? 10 : 50)) break;
       }
       const images = [];
-      const seenImages = new Set();
-      // A selected full-size photo can be hundreds of thumbnails into a
-      // gallery. Include the largest visible, loaded images in both lists.
+      const seenImages = new Map();
+      // A reference lives only in this tab's isolated extension world. Reuse
+      // it while the element still displays the same resource. Never put data
+      // URLs or blob contents into page text, tool parameters or history.
+      const refs = globalThis.fairyImageRefs ||= new WeakMap();
       const visible = [];
-      for (const image of document.images) {
-        const url = webAddress(image.currentSrc || image.src);
-        const alt = clean(image.alt || image.title, 180);
-        if ((!url && !alt) || seenImages.has(url || alt)) continue;
-        seenImages.add(url || alt);
-        const item = { alt, url, width: image.naturalWidth, height: image.naturalHeight };
-        if (images.length < 30) images.push(item);
-        if (!url || !image.complete || !item.width || !item.height) continue;
-        const r = image.getBoundingClientRect();
+      const add = (element, src, alt, kind) => {
+        if (!src) return;
+        const r = element.getBoundingClientRect();
         const width = Math.min(innerWidth, r.right) - Math.max(0, r.left);
         const height = Math.min(innerHeight, r.bottom) - Math.max(0, r.top);
-        if (width > 96 && height > 80) visible.push({ item, area: width * height });
+        const area = width > 0 && height > 0 ? width * height : 0;
+        const loaded = kind === "image" && element.complete && element.naturalWidth > 0;
+        let url = webAddress(src);
+        if (!url && loaded && /^(data:image\/|blob:)/i.test(src)) {
+          let ref = refs.get(element);
+          if (ref?.src !== src) {
+            ref = { src, key: "inline-image:" + crypto.getRandomValues(new Uint32Array(4)).join("-") };
+            refs.set(element, ref);
+          }
+          url = ref.key;
+        }
+        if (!url) return;
+        const prev = seenImages.get(url);
+        if (prev) {
+          prev.area = Math.max(area, prev.area);
+          if (!prev.item.alt && alt) prev.item.alt = alt;
+          return;
+        }
+        const item = { alt, url, width: loaded ? element.naturalWidth : 0,
+          height: loaded ? element.naturalHeight : 0, kind };
+        const entry = { item, area };
+        seenImages.set(url, entry);
+        if (images.length < 30) images.push(item);
+        if (area > 0) visible.push(entry);
+      };
+      for (const image of document.images) {
+        const alt = clean(image.alt || image.title || image.getAttribute("aria-label"), 180);
+        add(image, image.currentSrc || image.src, alt, "image");
+        if (!image.naturalWidth || image.naturalWidth < 32) {
+          add(image, image.dataset.original || image.dataset.src || image.dataset.lazySrc, alt, "lazy");
+        }
+      }
+      for (const video of document.querySelectorAll("video[poster]")) {
+        add(video, video.poster, clean(video.title, 180), "poster");
+      }
+      // Sample painted layers rather than walking every node of a long page.
+      const layers = new Set(document.querySelectorAll('[role="img"],[style*="background"]'));
+      for (let y = 0.05; y < 1; y += 0.2) {
+        for (let x = 0.05; x < 1; x += 0.15) {
+          for (const el of document.elementsFromPoint(x * innerWidth, y * innerHeight)) layers.add(el);
+        }
+      }
+      for (const el of layers) {
+        const r = el.getBoundingClientRect();
+        if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+        const alt = clean(el.getAttribute("aria-label") || el.title, 180);
+        for (const match of getComputedStyle(el).backgroundImage.matchAll(/url\("([^"]+)"\)/g)) {
+          add(el, match[1], alt, "background");
+        }
       }
       visible.sort((a, b) => b.area - a.area);
-      const featured = visible.slice(0, 4).map(entry => entry.item);
-      const ordered = [...featured, ...images.filter(item => !featured.includes(item))];
+      const featured = visible.slice(0, 12).map(entry => entry.item);
+      const ordered = [...new Set([...featured.slice(0, 5), ...images.slice(0, 3), ...featured, ...images])];
       return {
         url: location.href,
         title: document.title,
         text: (document.body?.innerText || "").slice(0, preview ? 4000 : 20000),
         links,
-        images: ordered.slice(0, preview ? 8 : 30)
+        images: ordered.slice(0, preview ? 12 : 30)
       };
     }
   });
@@ -998,33 +1042,54 @@ async function readObservedImage(message) {
   if (!message.transfer) {
     const page = await readObservedTab({ title: message.title });
     const image = page.images.find(i => i.url === message.src);
-    if (!image || page.url !== tab.url || !webUrl(image.url) || !await hasAccess(webUrl(image.url))) {
+    const inline = image?.url?.startsWith("inline-image:");
+    if (!image || page.url !== tab.url || (!inline && (!webUrl(image.url) || !await hasAccess(webUrl(image.url))))) {
       throw new Error("找不到当前网页图片");
     }
     if ([...runs.values()].some(run => run.tabId === tab.id)) throw new Error("标签页正在运行工作流");
     const target = { tabId: tab.id };
-    await chrome.debugger.attach(target, "1.3");
     let data;
-    try {
-      const { frameTree } = await chrome.debugger.sendCommand(target, "Page.getResourceTree");
-      const resource = frameTree.resources?.find(r => r.type === "Image" && r.url === image.url);
-      if (!resource || frameTree.frame.url !== page.url || resource.contentSize > 32 * 1024 * 1024) {
-        throw new Error("当前页面没有缓存该图片");
-      }
-      const result = await chrome.debugger.sendCommand(target, "Page.getResourceContent",
-        { frameId: frameTree.frame.id, url: resource.url });
-      if (result.base64Encoded) {
-        data = result.content;
-      } else {
-        const bytes = new TextEncoder().encode(result.content);
-        let binary = "";
-        for (let i = 0; i < bytes.length; i += 32768) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    if (inline) {
+      const [pixels] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, args: [image.url],
+        func: key => {
+          const refs = globalThis.fairyImageRefs;
+          const img = [...document.images].find(el => {
+            const ref = refs?.get(el);
+            return ref?.key === key && ref.src === (el.currentSrc || el.src);
+          });
+          if (!img?.complete || !img.naturalWidth || img.naturalWidth * img.naturalHeight > 16000000) return;
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          canvas.getContext("2d").drawImage(img, 0, 0);
+          return canvas.toDataURL("image/png").split(",")[1];
         }
-        data = btoa(binary);
+      });
+      data = pixels?.result;
+    } else {
+      await chrome.debugger.attach(target, "1.3");
+      try {
+        const { frameTree } = await chrome.debugger.sendCommand(target, "Page.getResourceTree");
+        const resource = frameTree.resources?.find(r => r.type === "Image" && r.url === image.url);
+        if (!resource || frameTree.frame.url !== page.url || resource.contentSize > 32 * 1024 * 1024) {
+          throw new Error("当前页面没有缓存该图片");
+        }
+        const result = await chrome.debugger.sendCommand(target, "Page.getResourceContent",
+          { frameId: frameTree.frame.id, url: resource.url });
+        if (result.base64Encoded) {
+          data = result.content;
+        } else {
+          const bytes = new TextEncoder().encode(result.content);
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 32768) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+          }
+          data = btoa(binary);
+        }
+      } finally {
+        await chrome.debugger.detach(target).catch(() => {});
       }
-    } finally {
-      await chrome.debugger.detach(target).catch(() => {});
     }
     if (!data || data.length > 45 * 1024 * 1024 ||
         !matches((await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0])) {

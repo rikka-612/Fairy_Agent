@@ -4,15 +4,16 @@
 use super::*;
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Default)]
 pub(crate) struct LiveEdits {
+    pub(super) images: image_asset::Images,
+    #[cfg(windows)]
     pub(super) blank_slide: Option<(String, i32, i32)>,
-    pub(super) web_image: Option<(Vec<u8>, String)>,
-    pub(super) chart: Option<Vec<u8>>,
+    #[cfg(windows)]
     pub(super) undo: Vec<(String, Value)>,
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
 
 #[derive(Default)]
@@ -26,6 +27,7 @@ pub(super) struct DirectState {
 pub(crate) struct LiveCheckpoint {
     pub(super) direct: Option<DirectState>,
     pub(crate) todo: super::live_todo::Todo,
+    pub(super) deliveries: super::live_todo::Deliveries,
     pub(crate) source: Option<super::live_opening::Source>,
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
@@ -47,7 +49,7 @@ pub(crate) struct LiveCheckpoint {
     pub handoff: String,
     #[cfg(windows)]
     pub(super) dialog_result: Option<window_ops::dialog::Submission>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) edits: SharedEdits,
 }
 

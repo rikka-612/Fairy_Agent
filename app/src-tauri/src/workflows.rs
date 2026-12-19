@@ -39,7 +39,7 @@ pub const USER_ONLY: &[&str] = &[
     "workflow_delete",
 ];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Browser {
     Chrome,
@@ -346,6 +346,7 @@ struct TraceEvent {
 }
 
 struct Recording {
+    owner: Option<Browser>,
     id: String,
     name: String,
     goal: String,
@@ -357,7 +358,7 @@ struct Recording {
 
 impl Recording {
     fn new(id: String, name: String, goal: String) -> Self {
-        Self { id, name, goal, events: Vec::new(), too_long: false, started: false }
+        Self { owner: None, id, name, goal, events: Vec::new(), too_long: false, started: false }
     }
 
     fn add(&mut self, mut event: TraceEvent) {
@@ -473,6 +474,29 @@ struct BridgeIdentity {
     paired: bool,
 }
 
+// Keep the original on-disk fields for existing installations. Pairing the
+// other browser never invalidates the first or redirects a recording.
+#[derive(Clone, Serialize, Deserialize)]
+struct Bindings {
+    #[serde(flatten)]
+    primary: BridgeIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other: Option<BridgeIdentity>,
+}
+
+impl Bindings {
+    fn get(&self, browser: Browser) -> Option<&BridgeIdentity> {
+        std::iter::once(&self.primary).chain(&self.other).find(|id| id.browser == browser)
+    }
+    fn with(old: Option<&Self>, identity: BridgeIdentity) -> Self {
+        match old {
+            Some(b) if b.primary.browser != identity.browser =>
+                Self { primary: b.primary.clone(), other: Some(identity) },
+            _ => Self { primary: identity, other: old.and_then(|b| b.other.clone()) },
+        }
+    }
+}
+
 struct PairingCode {
     code: String,
     expires: Instant,
@@ -493,15 +517,35 @@ impl PairingCode {
 
 #[derive(Default)]
 struct Runtime {
-    identity: Option<BridgeIdentity>,
+    identity: Option<Bindings>,
     code: Option<PairingCode>,
-    peer: Option<Arc<Peer>>,
+    peers: HashMap<Browser, Arc<Peer>>,
     recording: Option<Recording>,
     running: Option<String>,
     checkpoint: Option<PendingCheckpoint>,
     /// What became of the last finished recording (being organized, saved as …,
     /// failed), so Fairy can say so when asked to stop one that already ended.
     last_recording: Option<String>,
+}
+
+impl Runtime {
+    fn preferred(&self) -> Option<Browser> {
+        let primary = self.identity.as_ref()?.primary.browser;
+        if self.peers.is_empty() || self.peers.contains_key(&primary) { Some(primary) }
+        else { self.peers.keys().next().copied() }
+    }
+
+    fn browser_of(&self, peer: &Arc<Peer>) -> Option<Browser> {
+        self.peers.iter().find(|(_, p)| Arc::ptr_eq(p, peer)).map(|(b, _)| *b)
+    }
+
+    fn abandon(&mut self, browser: Browser) -> bool {
+        if self.recording.as_ref().and_then(|r| r.owner) == Some(browser) {
+            self.recording = None;
+            return true;
+        }
+        false
+    }
 }
 
 struct PendingCheckpoint {
@@ -528,16 +572,19 @@ struct BridgeStatus {
     connected: bool,
     paired: bool,
     browser: Option<Browser>,
+    connected_browsers: Vec<Browser>,
     pair_code: Option<String>,
     extension_dir: PathBuf,
 }
 
 impl Workflows {
     pub fn new(root: PathBuf, bridge: DocStore) -> Self {
-        let identity = bridge.load::<BridgeIdentity>(None).filter(|identity| {
-            identity.paired && identity.bridge_token.len() == 64
-                && identity.bridge_token.bytes().all(|b| b.is_ascii_hexdigit())
-        });
+        let valid = |identity: &BridgeIdentity| identity.paired && identity.bridge_token.len() == 64
+            && identity.bridge_token.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut identity = bridge.load::<Bindings>(None).filter(|b| valid(&b.primary));
+        if let Some(b) = &mut identity {
+            b.other = b.other.take().filter(|other| other.browser != b.primary.browser && valid(other));
+        }
         Self {
             root, bridge, port: AtomicU16::new(0),
             runtime: Mutex::new(Runtime { identity, ..Runtime::default() }),
@@ -574,9 +621,10 @@ impl Workflows {
         let runtime = self.runtime.lock().unwrap();
         BridgeStatus {
             port: self.port.load(Ordering::Relaxed),
-            connected: runtime.peer.is_some(),
+            connected: !runtime.peers.is_empty(),
+            connected_browsers: [Browser::Chrome, Browser::Edge].into_iter().filter(|b| runtime.peers.contains_key(b)).collect(),
             paired: runtime.identity.is_some(),
-            browser: runtime.identity.as_ref().map(|p| p.browser),
+            browser: runtime.preferred(),
             pair_code: runtime.code.as_ref().filter(|c| c.active(Instant::now())).map(|c| c.code.clone()),
             extension_dir: extension_dir(app),
         }
@@ -595,16 +643,17 @@ impl Workflows {
                 }
                 let bridge_token = random_hex::<32>()?;
                 let identity = BridgeIdentity { bridge_token, browser, paired: true };
-                self.bridge.try_save(&identity)?;
                 let response = json!({"type":"paired","token":identity.bridge_token});
-                runtime.identity = Some(identity);
+                let bindings = Bindings::with(runtime.identity.as_ref(), identity);
+                self.bridge.try_save(&bindings)?;
+                runtime.identity = Some(bindings);
                 runtime.code = None;
                 response
             }
             Some("hello") => {
                 let candidate = message["token"].as_str().unwrap_or_default();
-                if !runtime.identity.as_ref().is_some_and(|identity| {
-                    identity.browser == browser && secure_eq(&identity.bridge_token, candidate)
+                if !runtime.identity.as_ref().and_then(|b| b.get(browser)).is_some_and(|identity| {
+                    secure_eq(&identity.bridge_token, candidate)
                 }) {
                     return Err("浏览器配对已失效，请重新配对".into());
                 }
@@ -612,13 +661,14 @@ impl Workflows {
             }
             _ => return Err("请先配对浏览器".into()),
         };
-        let previous = runtime.peer.replace(peer);
-        let abandoned = previous.is_some() && runtime.recording.take().is_some();
+        let previous = runtime.peers.insert(browser, peer);
+        let abandoned = previous.is_some() && runtime.abandon(browser);
         Ok((response, previous, abandoned))
     }
 
     fn peer(&self) -> Option<Arc<Peer>> {
-        self.runtime.lock().unwrap().peer.clone()
+        let runtime = self.runtime.lock().unwrap();
+        runtime.peers.get(&runtime.preferred()?).cloned()
     }
 
     /// The browser extension is connected right now.
@@ -648,22 +698,30 @@ impl Workflows {
     pub(crate) async fn read_observed_tab(
         &self,
         app: &str,
-        title: &str,
+        titles: &[&str],
         preview: bool,
-    ) -> Option<Value> {
-        let peer = self.observed_peer(app)?;
-        let page = peer
-            .request(
-                json!({"type":"read_observed_tab", "title":title, "preview":preview}),
-                Duration::from_secs(2),
-            )
-            .await
-            .ok()?;
-        if page["title"].as_str()?.trim() != title {
-            return None;
+    ) -> Result<Value, String> {
+        let peer = self.observed_peer(app).ok_or_else(|| {
+            let rt = self.runtime.lock().unwrap();
+            let browser = if app == "Google Chrome" { Browser::Chrome } else { Browser::Edge };
+            if rt.identity.as_ref().and_then(|b| b.get(browser)).is_some() {
+                format!("{app} 扩展未连接")
+            } else {
+                format!("{app} 扩展未配对")
+            }
+        })?;
+        let mut error = "活动标签与窗口标题不符".to_owned();
+        for &title in titles {
+            let page = peer.request(json!({"type":"read_observed_tab","title":title,"preview":preview}),
+                Duration::from_secs(2)).await?;
+            if let Some(reason) = page["error"].as_str() {
+                error = reason.chars().take(140).collect();
+                continue;
+            }
+            if page["title"].as_str().map(str::trim) == Some(title)
+                && page["url"].as_str().and_then(web_url).is_some() { return Ok(page) }
         }
-        web_url(page["url"].as_str()?)?;
-        Some(page)
+        Err(error)
     }
 
     fn observed_peer(&self, app: &str) -> Option<Arc<Peer>> {
@@ -672,12 +730,7 @@ impl Workflows {
             "Microsoft Edge" => Browser::Edge,
             _ => return None,
         };
-        {
-            let runtime = self.runtime.lock().unwrap();
-            (runtime.identity.as_ref()?.browser == browser)
-                .then(|| runtime.peer.clone())
-                .flatten()
-        }
+        self.runtime.lock().unwrap().peers.get(&browser).cloned()
     }
 
     pub(crate) async fn observed_image(&self, app: &str, page: &Value, src: &str) -> Option<Vec<u8>> {
@@ -710,9 +763,9 @@ impl Workflows {
         let _wake = self.wake.lock().await;
         let browser = {
             let runtime = self.runtime.lock().unwrap();
-            if let Some(peer) = &runtime.peer { return Ok(peer.clone()) }
-            runtime.identity.as_ref().map(|identity| identity.browser)
-                .ok_or("请先在 Fairy 中配对 Chrome 或 Edge")?
+            let preferred = runtime.preferred().ok_or("请先在 Fairy 中配对 Chrome 或 Edge")?;
+            if let Some(peer) = runtime.peers.get(&preferred) { return Ok(peer.clone()) }
+            preferred
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         let launch = tokio::task::spawn_blocking(move || wake_browser(browser));
@@ -737,8 +790,8 @@ impl Workflows {
         let dropped = {
             let mut runtime = self.runtime.lock().unwrap();
             if !runtime.recording.as_ref().is_some_and(|r| !r.started) { return }
-            let id = runtime.recording.take().unwrap().id;
-            runtime.peer.clone().map(|peer| (peer, id))
+            let rec = runtime.recording.take().unwrap();
+            rec.owner.and_then(|b|runtime.peers.get(&b)).cloned().map(|peer| (peer, rec.id))
         };
         if let Some((peer, id)) = dropped { peer.send(json!({"type":"stop_record","recordingId":id})); }
         sync_learning(app);
@@ -1184,9 +1237,9 @@ async fn serve_socket(app: &AppHandle, mut stream: tokio::net::TcpStream) -> io:
     peer.close();
     let (changed, abandoned) = {
         let mut runtime = workflows.runtime.lock().unwrap();
-        if runtime.peer.as_ref().is_some_and(|active| Arc::ptr_eq(active, &peer)) {
-            runtime.peer = None;
-            (true, runtime.recording.take().is_some())
+        if let Some(browser) = runtime.browser_of(&peer) {
+            runtime.peers.remove(&browser);
+            (true, runtime.abandon(browser))
         } else {
             (false, false)
         }
@@ -1215,7 +1268,9 @@ fn handle_bridge_message(app: &AppHandle, peer: &Arc<Peer>, message: Value) {
     let workflows = &app.state::<App>().workflows;
     let recording_id = message["recordingId"].as_str().unwrap_or_default();
     let mut runtime = workflows.runtime.lock().unwrap();
-    if !runtime.peer.as_ref().is_some_and(|p| Arc::ptr_eq(p, peer)) { return }
+    let Some(browser) = runtime.browser_of(peer) else { return };
+    if message["type"].as_str().is_some_and(|t| t.starts_with("record_") || t.starts_with("mark_"))
+        && runtime.recording.as_ref().is_some_and(|r| r.owner != Some(browser)) { return }
     match message["type"].as_str() {
         Some("response") => {
             if let Some(tx) = message["requestId"].as_u64().and_then(|id| peer.pending.lock().unwrap().remove(&id)) {
@@ -1225,7 +1280,7 @@ fn handle_bridge_message(app: &AppHandle, peer: &Arc<Peer>, message: Value) {
         Some("ping") => peer.send(json!({"type":"pong"})),
         Some("record_started") if valid_id(recording_id) && runtime.running.is_none() => {
             if runtime.recording.is_none() {
-                runtime.recording = Some(Recording::new(recording_id.into(), String::new(), String::new()));
+                runtime.recording = Some(Recording { owner: Some(browser), ..Recording::new(recording_id.into(), String::new(), String::new()) });
             }
             if let Some(recording) = runtime.recording.as_mut().filter(|r| r.id == recording_id) {
                 recording.started = true;
@@ -2422,7 +2477,7 @@ fn notice(app: &AppHandle, text: &str, form: Option<&str>) {
 pub fn tools() -> Vec<Value> {
     let id = json!({"id":{"type":"string","description":"已保存工作流的 ID"}});
     [
-        ("workflow_browser_setup", "在 Fairy 中显示浏览器扩展文件夹、配对码和端口。", json!({}), vec![]),
+        ("workflow_browser_setup", "显示扩展文件夹、配对码和端口。Chrome 和 Edge 可分别配对。", json!({"browser":{"type":"string","enum":["chrome","edge"]}}), vec![]),
         ("workflow_record_start", "在用户自己的 Chrome 或 Edge 中开始示范录制。", json!({
             "name":{"type":"string","description":"工作流名称"},
             "goal":{"type":"string","description":"用户想达到的目标，包括提取或发送下载文件等要求"}
@@ -2456,7 +2511,8 @@ pub async fn run_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
     match name {
         "workflow_browser_setup" => {
             let status = workflows.status(app);
-            if status.paired && status.connected {
+            let target = args.get("browser").and_then(|b| serde_json::from_value::<Browser>(b.clone()).ok());
+            if status.paired && status.connected && target.is_none_or(|b| status.connected_browsers.contains(&b)) {
                 return Ok(json!("浏览器已配对并连接，不用再配对；要录制就直接 workflow_record_start。"));
             }
             workflows.renew_code()?;
@@ -2491,10 +2547,11 @@ pub async fn run_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
                 let mut runtime = workflows.runtime.lock().unwrap();
                 if runtime.running.is_some() || runtime.recording.is_some() { return Err("已有工作流正在录制或执行".into()) }
                 runtime.last_recording = None;
-                runtime.recording = Some(Recording::new(
+                let owner = runtime.browser_of(&peer).ok_or("浏览器扩展已断开")?;
+                runtime.recording = Some(Recording { owner: Some(owner), ..Recording::new(
                     recording_id.clone(), bounded(args["name"].as_str().unwrap_or_default(), 100),
                     bounded(args["goal"].as_str().unwrap_or_default(), 500),
-                ));
+                ) });
             }
             let result = peer.request(json!({"type":"start_record","recordingId":recording_id}), Duration::from_secs(12))
                 .await.and_then(|result| { check_response(&result)?; Ok(result) });
@@ -2516,7 +2573,7 @@ pub async fn run_tool(app: &AppHandle, name: &str, args: &Value) -> Result<Value
             let current = {
                 let runtime = workflows.runtime.lock().unwrap();
                 match runtime.recording.as_ref() {
-                    Some(recording) => Some((runtime.peer.clone().ok_or("Fairy 浏览器扩展已断开连接")?, recording.id.clone())),
+                    Some(recording) => Some((recording.owner.and_then(|b| runtime.peers.get(&b)).cloned().ok_or("Fairy 浏览器扩展已断开连接")?, recording.id.clone())),
                     None if runtime.last_recording.is_none() => return Err("当前没有示范录制".into()),
                     None => None,
                 }
@@ -2672,6 +2729,37 @@ mod tests {
             assert!(auth(json!({"type":"pair","browser":"edge","code":"invalid"}), now).is_err());
         }
         assert!(auth(json!({"type":"pair","browser":"edge","code":fresh}), now).is_err());
+    }
+
+    #[test]
+    fn both_browsers_stay_paired_and_own_their_responses() {
+        let db = crate::db::temp("workflow-browsers");
+        let doc = || DocStore::new(db.clone(), "workflows_bridge");
+        let legacy = BridgeIdentity { browser:Browser::Chrome, bridge_token:random_hex::<32>().unwrap(), paired:true };
+        doc().try_save(&legacy).unwrap();
+        let w = Workflows::new(PathBuf::new(), doc());
+        let now = Instant::now();
+        let chrome = Peer::new().0;
+        let hello = json!({"type":"hello","browser":"chrome","token":legacy.bridge_token});
+        w.auth(&hello, now, chrome.clone()).unwrap();
+        w.port.store(PORT, Ordering::Relaxed);
+        let pair_edge = || {
+            w.renew_code().unwrap();
+            let code = w.runtime.lock().unwrap().code.as_ref().unwrap().code.clone();
+            w.auth(&json!({"type":"pair","browser":"edge","code":code}), now, Peer::new().0).unwrap()
+        };
+        let (first, old, _) = pair_edge();
+        assert!(old.is_none());
+        let edge = w.observed_peer("Microsoft Edge").unwrap();
+        let (second, old, _) = pair_edge();
+        assert!(Arc::ptr_eq(&old.unwrap(), &edge));
+        assert!(Arc::ptr_eq(&w.observed_peer("Google Chrome").unwrap(), &chrome));
+        let restored = Workflows::new(PathBuf::new(), doc());
+        let login = |token:&Value| restored.auth(&json!({"type":"hello","browser":"edge","token":token}), now, Peer::new().0);
+        assert!(login(&first["token"]).is_err());
+        assert!(login(&second["token"]).is_ok());
+        assert!(restored.auth(&hello, now, Peer::new().0).is_ok());
+        assert_eq!(restored.runtime.lock().unwrap().peers.len(), 2);
     }
 
     #[test]

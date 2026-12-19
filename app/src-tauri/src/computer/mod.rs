@@ -22,12 +22,16 @@ pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
 mod live_todo;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+mod image_asset;
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use live_adapter::SharedEdits;
 mod live_review;
 pub(crate) mod live_opening;
 #[cfg(any(target_os = "macos", windows))]
 mod live_context;
+#[cfg(any(target_os = "macos", windows))]
+mod live_prompt;
 #[cfg(any(target_os = "macos", windows))]
 mod live_batch;
 #[cfg(any(target_os = "macos", windows))]
@@ -563,6 +567,7 @@ fn desktop_tool_list(personal: bool, shared: Vec<Value>) -> Value {
     }
     // desktop_tools already includes ask_user on both platforms.
     list.push(file_info::schema());
+    list.push(image_asset::schema());
     list.extend(extra::desktop_tools());
     list.extend(shared);
     tools
@@ -1446,10 +1451,7 @@ async fn execute_loop(
             list.push(crate::live::ink::tool());
         }
         if direct {
-            #[cfg(windows)]
-            let handoff = checkpoint.edits.lock().is_ok_and(|e| e.web_image.is_some() || e.chart.is_some());
-            #[cfg(not(windows))]
-            let handoff = false;
+            let handoff = checkpoint.edits.lock().is_ok_and(|e| e.images.available());
             live_batch::prioritize(&mut round_tools, tools.as_array().map_or(0, Vec::len), personal && !dialog, handoff);
             if personal {
                 let saved = browser_route::fold_old_controls(msgs);
@@ -1487,12 +1489,10 @@ async fn execute_loop(
                 trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
-            let mut input = if is_live && !direct {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            let mut input = if direct {live_prompt::project(msgs,trace)} else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
             if direct {
-                #[cfg(windows)]
-                let resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
-                #[cfg(not(windows))]
-                let resources = "";
+                let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                resources.push_str(&checkpoint.deliveries.describe());
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
             if is_live {
@@ -1616,7 +1616,10 @@ async fn execute_loop(
                 let mut obstacle=None;
                 let mut interrupted = false;
                 let mut outputs = Vec::new();
-                for step in live_batch::dispatch(&calls, &round_tools, direct) {
+                #[cfg(windows)]
+                let mut chained_doc: Option<window_ops::LiveDoc> = None;
+                let mut pending = live_batch::dispatch(&calls, &round_tools, direct).into_iter().peekable();
+                while let Some(step) = pending.next() {
                     let idx = step.index;
                     let c = step.call.as_ref();
                     if step.number <= 1 { outputs.clear(); }
@@ -1631,7 +1634,8 @@ async fn execute_loop(
                     // Focus belongs to actions on a specific window. A file preview, for
                     // example, can take focus without invalidating a clipboard operation.
                     let window_bound = is_live && surface.is_some() && tool.is_some_and(|t| {
-                        t["function"]["parameters"]["properties"].get("snapshot_id").is_some()
+                        (t["function"]["parameters"]["properties"].get("snapshot_id").is_some()
+                            && (c.name!="image_asset" || c.json()["source"]=="window"))
                             || matches!(c.name.as_str(), "observe" | "run_steps" | "verify_state" | "open_url"
                                 | "menu_select" | "file_dialog" | "wait_for" | "run_script" | "app_command")
                     });
@@ -1688,6 +1692,11 @@ async fn execute_loop(
                         skipped("tool_unavailable_or_batch_interrupted", None);
                         step.reply(msgs, "未执行。该工具当前不可用或前一步需要核对，请按当前工具列表和实际状态继续。");
                         continue;
+                    }
+                    if direct && let Some(plan)=step.plan() {
+                        let change=checkpoint.todo.update(&plan);
+                        trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
+                            json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                     }
                     let prior_snapshot = snapshot_id;
                     if window_bound && !live_window::wants_switch(&c.name,&args,target_app)
@@ -1961,8 +1970,12 @@ async fn execute_loop(
                         #[cfg(windows)]
                         name if is_live && !dialog && window_ops::LiveDoc::handles(name) => {
                             undo.clear();
-                            if let Some(doc)=live_doc.take()
-                                && last_obs.as_ref().is_some_and(|o|doc.matches(o,&args)) {
+                            let doc=if let Some(next)=chained_doc.take() {
+                                next.continues(surface,&args).then_some(next)
+                            }else{
+                                live_doc.take().filter(|doc|last_obs.as_ref().is_some_and(|o|doc.matches(o,&args)))
+                            };
+                            if let Some(doc)=doc {
                                 last_obs = None;
                                 if direct {
                                     // A native change consumes the document snapshot.
@@ -1971,9 +1984,12 @@ async fn execute_loop(
                                     refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                 }
                                 native.window_changed();
-                                match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone()).await {
-                                    Ok((text, data)) => {
+                                let follow = direct && pending.peek().is_some_and(|s|window_ops::LiveDoc::handles(&s.call.name));
+                                match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
+                                    Ok((text, data, next)) => {
+                                        chained_doc=next;
                                         fields = data;
+                                        if chained_doc.is_some() { fields["snapshot_id"]=args["snapshot_id"].clone(); }
                                         observer.native_verified(&text);
                                         progress.record_batch(true,true,true);
                                         progress_recorded = true;
@@ -2098,6 +2114,16 @@ async fn execute_loop(
                                 Err(error) => error.tool_output(),
                             }
                         }
+                        "image_asset" => {
+                            match image_asset::acquire(&args, last_obs.as_ref(), checkpoint.edits.clone(), stop.clone()).await {
+                                Ok((text, data, preview)) => {
+                                    fields = data;
+                                    next_image = preview;
+                                    (true,text)
+                                }
+                                Err(e) => (false,e),
+                            }
+                        }
                         "web_image" => {
                             match transfer::web_image(
                                 app,
@@ -2106,12 +2132,11 @@ async fn execute_loop(
                                 &args,
                                 goal,
                                 stop,
-                                #[cfg(windows)]
-                                is_live.then(|| checkpoint.edits.clone()),
+                                checkpoint.edits.clone(),
                             )
                             .await
                             {
-                                Ok((s, data)) => { fields = data; (true, s) },
+                                Ok((s, data, preview)) => { fields = data; next_image = preview; (true, s) },
                                 Err(e) => (false, e),
                             }
                         }
@@ -2218,22 +2243,28 @@ async fn execute_loop(
                             #[cfg(any(target_os = "macos", windows))]
                             Ok(obs) => {
                                 let page = if personal && !dialog {
-                                    browser_route::read_extension_page(&st.workflows, obs, false, goal, &mut listed_page).await
-                                } else { None };
-                                if let Some(page) = page {
+                                    browser_route::read_extension_page(&st.workflows, obs, false, goal, &mut listed_page, trace).await
+                                } else { Err(String::new()) };
+                                if let Ok(page) = page {
+                                    if let Some(listed)=&listed_page {
+                                        for key in ["text","title","url"] {
+                                            if let Some(s)=listed[key].as_str().filter(|s|!s.is_empty()) { fields[key]=json!(s); }
+                                        }
+                                    }
                                     trace.event("browser_page_read", json!({"source": "extension", "tool": "read_text"}));
                                     (true, page)
                                 } else {
+                                    let warning = page.unwrap_err();
                                     let result = desktop.read_text(obs, stop).await;
                                     #[cfg(windows)]
                                     let page = if personal && !dialog {
                                         let target = result.as_ref().map_or(obs, |(fresh, _)| fresh);
                                         platform::browser_text(target, 20000).await
-                                            .map(|body| browser_route::page_receipt(&body, goal))
                                     } else { None };
                                     #[cfg(not(windows))]
                                     let page: Option<String> = None;
-                                    if page.is_some() {
+                                    if let Some(body)=&page {
+                                        fields["text"]=json!(body);
                                         trace.event("browser_page_read", json!({"source": "uia", "tool": "read_text"}));
                                     }
                                     // A fresh tree invalidates previous driver element tokens.
@@ -2242,15 +2273,16 @@ async fn execute_loop(
                                         Ok((mut fresh, text)) => {
                                             snapshot_id += 1;
                                             fresh.snapshot_id = snapshot_id;
-                                            let text = page.unwrap_or(text);
+                                            if page.is_none() && !text.is_empty() { fields["text"]=json!(text); }
+                                            let text = page.map(|body| browser_route::page_receipt(&body, goal)).unwrap_or(text);
                                             let controls = format_observation(&fresh);
                                             observer.window(&fresh);
                                             next_image = fresh.image_data_url.take();
                                             last_obs = Some(fresh);
-                                            (true, format!("窗口文字\n{text}\n最新快照（旧编号已失效）\n{controls}"))
+                                            (true, format!("窗口文字\n{text}\n{warning}\n最新快照（旧编号已失效）\n{controls}"))
                                         }
                                         Err(e) => match page {
-                                            Some(page) => (true, format!("{page}\n没有可用的新控件快照。点击前请重新 observe。")),
+                                            Some(page) => (true, format!("{}\n{warning}\n没有可用的新控件快照。点击前请重新 observe。", browser_route::page_receipt(&page,goal))),
                                             None => (false, e),
                                         },
                                     }
@@ -2363,13 +2395,15 @@ async fn execute_loop(
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
                     if personal && !dialog && !switched && ok && !stop.load(Ordering::SeqCst)
-                        && (c.name == "run_steps" || c.name == "observe" && args["query"].is_null())
+                        && (matches!(c.name.as_str(), "run_steps"|"open_url") || c.name == "observe" && args["query"].is_null())
                         && let Some(obs) = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot)
                     {
-                        if let Some(page) = browser_route::read_extension_page(&st.workflows, obs, true, goal, &mut listed_page).await {
+                        let page = browser_route::read_extension_page(&st.workflows, obs, true, goal, &mut listed_page, trace).await;
+                        if let Ok(page) = page {
                             trace.event("browser_page_read", json!({"source": "extension", "tool": c.name}));
                             tool_out.push_str(&format!("\n{page}"));
                         } else {
+                            tool_out.push_str(&format!("\n{}",page.unwrap_err()));
                             #[cfg(windows)]
                             if c.name == "observe" && let Some(body) = platform::browser_text(obs, 4000).await {
                                 trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
@@ -2442,18 +2476,26 @@ async fn execute_loop(
                     if personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
                         tool_out = browser_route::compact_preview(tool_out);
                     }
+                    if direct && ok {
+                        checkpoint.deliveries.record(&c.name, &args, &fields);
+                    }
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
                             fields["snapshot_id"] = json!(obs.snapshot_id);
                         }
-                        outputs.push(fields);
+                        outputs.push(fields.clone());
                     }
                     step.reply(msgs, tool_out);
                     if let Some(url) = next_image {
+                        let caption = match c.name.as_str() {
+                            "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),
+                            "zoom" => "局部放大图，输入仍用完整窗口的坐标。".to_owned(),
+                            _ => "这是刚截取的目标窗口画面（坐标系为窗口相对 0..1000，左上角 0,0，右下角 1000,1000）：".to_owned(),
+                        };
                         images.push(json!({
                             "role": "user",
                             "content": [
-                                {"type": "text", "text": "这是刚截取的目标窗口画面（坐标系为窗口相对 0..1000，左上角 0,0，右下角 1000,1000）："},
+                                {"type": "text", "text": caption},
                                 {"type": "image_url", "image_url": {"url": url}}
                             ]
                         }));
@@ -3399,6 +3441,7 @@ fn format_step(name: &str, args: &Value) -> String {
         "dialog_button" => "处理当前弹窗".into(),
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
         "web_image" => "获取网页图片".into(),
+        "image_asset" => "读取或转交图片".into(),
         "switch_app" => format!("切换到 {}", args["app_name"].as_str().unwrap_or("")),
         "new_presentation" => "新建 PowerPoint 演示文稿".into(),
         "capture_chart" => "读取 Excel 图表".into(),

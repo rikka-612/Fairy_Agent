@@ -39,26 +39,17 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 }
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。对照原话、补充要求、已有回执和当前画面，找出尚未交付的结果。保留已完成部分，用户改口时调整冲突部分。
-多步、跨应用任务开始时用 update_plan 写清最终交付目标和待办。取得素材、完成阶段或用户补充后及时更新，已核对的步骤标 done。可在同一次 run_steps 中更新清单并执行下一步，减少单独规划的往返。简单操作直接做。切换窗口不改变交付目标，已有素材可直接带去目标应用。
-先看当前窗口提供的工具和参数。能直接交付时优先用对应工具，通用工具也可用。已有观察和读回核对可以直接作为证据。只补足缺少的信息，避免无关探查、重复查验、额外下载或打开文件。处理遮挡时核实具体窗口，不影响无关窗口。
-选好下一步时，顺便想一想后面哪些动作已能确定。连续工具优先合成一次 run_steps，直到需要你判断的分支。只差上一步的返回值也能合批，例如路径参数可写 {"$ref":"1.path"}。界面动作优先用可重定位的控件。跨应用时可将 switch_app 放在批末，切换后自动观察并提供目标窗口的编辑、插入、导出等可用工具。保留已有素材和操作结果。根据每步回执从未完成处继续，按需记录计划、求助或询问用户。交付证据足够时用 finish 简短汇报，未完成的部分写入 incomplete。"#;
+先决定有哪些可以立即做的动作。用 run_steps 一次提交已确定的连续操作，直到有真正需要判断的结果。每步可调用任意当前工具，参数引用如 {"$ref":"1.path"}。跨软件时把获取资料和 switch_app 放在同一批，换窗后自动观察并加载目标工具。同一文档可合批编辑、插入和保存，按实际回执核对。
+多步任务将目标和待办随 run_steps 的 plan 参数提交，或在同轮并列调用 update_plan 和动作。改口时修订冲突项，保留其他要求，已核对的成果才标 done。简单任务直接做。已有充分证据就 finish 汇报，收尾进度可一起传 plan。避免只更新清单而让用户等下一轮、反复观察或额外写脚本核对已知结果。
+优先选能直接交付的应用工具。网页取图用 web_image，图片文件和文档内嵌图用 image_asset，图片编号可跨窗口复用。目标提供 insert_picture 时可直接传编号。其他应用按需要传剪贴板图片、富文本、文件列表或保存路径。优先使用原始素材，截取画面时说明是截图。处理弹窗时核对具体窗口，保留无关窗口。"#;
 
-#[cfg(windows)]
 pub(super) fn handoff(
     edits: &super::SharedEdits,
     visited: &std::collections::HashMap<String, super::WindowTarget>,
 ) -> String {
     let mut note = String::new();
     if let Ok(edits) = edits.lock() {
-        if let Some((_, description)) = &edits.web_image {
-            note.push_str(
-                "会话已暂存网页图片，Word 或 PowerPoint 可直接 insert_picture(source=web)。",
-            );
-            note.push_str(description);
-        }
-        if edits.chart.is_some() {
-            note.push_str("已有 Excel 图表，可用 insert_picture(source=chart)。");
-        }
+        note.push_str(&edits.images.describe());
     }
     let mut names: Vec<_> = visited.keys().map(String::as_str).collect();
     names.sort_unstable();
@@ -72,7 +63,9 @@ pub(super) fn handoff(
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
-    tools.push(super::live_todo::tool());
+    let todo = super::live_todo::tool();
+    let plan = todo["function"]["parameters"].clone();
+    tools.push(todo);
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
@@ -89,7 +82,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     }}));
     for tool in tools {
         let f = &mut tool["function"];
+        if matches!(f["name"].as_str(), Some("run_steps" | "finish")) {
+            f["parameters"]["properties"]["plan"] = plan.clone();
+            f["parameters"]["properties"]["plan"]["description"] =
+                json!("可选。根据已有回执更新清单，不计入步骤编号。");
+        }
         let hint = match f["name"].as_str() {
+            Some("read_text") => "返回的正文可用本批的 $ref 引用 text，已配对网页还提供 title 和 url，复制时可连用 clipboard_write。",
             Some("clipboard_write") => {
                 r#"写入后会读回核对。若输入来自前一步，放在同一次 run_steps 中，例如 files=[{"$ref":"1.path"}]。"#
             }
@@ -122,12 +121,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("finish") => {
-                f["description"] = json!("报告本轮结果，未完成时写明原因。");
+                f["description"] =
+                    json!("报告本轮结果，未完成时写明原因，最终进度可在 plan 中一起更新。");
                 f["parameters"]["properties"]["incomplete"] = json!({"type":"string"});
             }
             Some("open_url") => {
                 f["description"] = json!(
-                    "在当前已观察的浏览器窗口新建标签打开 HTTP(S) 地址，随后重新观察。在其他软件中请先 switch_app 到浏览器。"
+                    "在当前已观察的浏览器窗口新建标签打开 HTTP(S) 地址，返回的页面信息足够时可直接使用。其他软件中请先 switch_app 到浏览器。"
                 )
             }
             _ => {}

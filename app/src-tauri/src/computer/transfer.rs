@@ -49,6 +49,9 @@ fn browser_decode(
     if stop.load(Ordering::SeqCst) {
         return Err("已停止".into());
     }
+    if src.starts_with("inline-image:") {
+        return Err("无法解码内嵌图片".into());
+    }
     let dir = std::env::temp_dir().join(format!(
         "fairy-image-{}-{}",
         std::process::id(),
@@ -131,8 +134,8 @@ pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
 }
 
 pub(super) fn schema() -> Value {
-    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG，返回 path、bytes、width、height。Windows Live 三者均暂存为 web，可 switch_app 后直接 insert_picture(source=web)，不必操作右键菜单或再读剪贴板。","parameters":{"type":"object","properties":{
-        "index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
+    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG，返回 path、bytes、width、height。均返回可跨应用复用的 asset 编号，支持内嵌图、背景图。Office 可直接 insert_picture(source=编号)。","parameters":{"type":"object","properties":{
+        "preview":{"type":"boolean","description":"同时查看所选原图的等比预览"},"index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
         "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"存到系统下载文件夹只传文件名（含 .png），无需推测用户名。其他位置传 PNG 绝对路径。不覆盖"}
     },"required":["action"]}}})
 }
@@ -171,6 +174,9 @@ fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
             .is_some_and(|a| a.iter().any(|i| i["url"] == src))
     {
         return Err("当前页面没有找到该图片地址，请先读页面或重新选择".into());
+    }
+    if src.starts_with("inline-image:") && images.iter().any(|i| i["url"] == src) {
+        return Ok(src.into());
     }
     let url = reqwest::Url::parse(src).map_err(|_| "无效图片网址")?;
     if !matches!(url.scheme(), "http" | "https")
@@ -246,8 +252,8 @@ pub(super) async fn web_image(
     args: &Value,
     goal: &str,
     stop: &Arc<AtomicBool>,
-    #[cfg(windows)] edits: Option<SharedEdits>,
-) -> Result<(String, Value), String> {
+    edits: SharedEdits,
+) -> Result<(String, Value, Option<String>), String> {
     let obs = obs.ok_or("请先观察浏览器窗口")?;
     let action = args["action"].as_str().unwrap_or("copy");
     let save = match action {
@@ -279,6 +285,8 @@ pub(super) async fn web_image(
     let read = async {
         if let Some(bytes) = workflows.observed_image(browser, &page, &src).await {
             Ok(bytes)
+        } else if src.starts_with("inline-image:") {
+            Err("页面内嵌图片已变化或无法读取，请重新选择图片。".into())
         } else {
             fetch(&src).await
         }
@@ -287,17 +295,21 @@ pub(super) async fn web_image(
     if platform::foreground_window() != Some(obs.target) {
         return Err("浏览器窗口已切换，请重新观察".into());
     }
-    let copy = action == "copy"
-        || (action == "stage" && {
-            #[cfg(windows)]
-            {
-                edits.is_none()
-            }
-            #[cfg(not(windows))]
-            {
-                true
-            }
-        });
+    if src.starts_with("inline-image:")
+        && let Err(e) = &data
+    {
+        return Err(e.clone());
+    }
+    let copy = action == "copy";
+    let want_preview = args["preview"] == true;
+    let label = page["images"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["url"] == src))
+        .and_then(|i| i["alt"].as_str())
+        .unwrap_or("")
+        .chars()
+        .take(50)
+        .collect::<String>();
     let flag = stop.clone();
     tokio::task::spawn_blocking(move || {
         let img = browser_decode(&src, data, &flag)?;
@@ -334,17 +346,13 @@ pub(super) async fn web_image(
             crate::kit::clip::write_image(&img)?;
             summary.push_str(&crate::kit::clip::verify_image(&img)?);
         }
-        #[cfg(windows)]
-        if let Some(edits) = edits {
-            let description = format!("已读取原图 {}×{} 像素。{hint}", img.width(), img.height());
-            edits.lock().map_err(|_| "会话已结束")?.web_image = Some((png.into_inner(), description));
-            data["staged"] = json!("web");
-            summary.push_str(
-                "已暂存。插入 Office 请直接 switch_app 后调用 insert_picture(source=web)。",
-            );
-        }
-        summary.push_str(hint);
-        Ok((summary, data))
+        let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
+        let description = format!("{label} {}×{} px。{hint}", img.width(), img.height());
+        let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
+        data["staged"] = json!("web");
+        data["asset"] = json!(id);
+        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存、预览。{hint}"));
+        Ok((summary, data, preview))
     })
     .await
     .map_err(|e| e.to_string())?

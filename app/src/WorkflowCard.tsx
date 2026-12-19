@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 type BridgeStatus = {
   connected: boolean;
   browser: "edge" | "chrome" | null;
+  connectedBrowsers: ("chrome" | "edge")[];
   port: number;
   pairCode: string | null;
   extensionDir: string;
@@ -59,7 +60,7 @@ export function BrowserBridgeCard() {
       <div className="workflow-card-heading">
         <strong>浏览器扩展</strong>
         <span role="status" data-connected={status?.connected}>
-          {status?.connected ? "已连接 " + (status.browser === "edge" ? "Edge" : "Chrome") : "未连接"}
+          {status?.connected ? "已连接 " + status.connectedBrowsers.map(b => b === "edge" ? "Edge" : "Chrome").join("、") : "未连接"}
         </span>
       </div>
       {status && <>
@@ -74,7 +75,7 @@ export function BrowserBridgeCard() {
         <button onClick={() => void refresh()} disabled={busy}>刷新配对码</button>
         <button className="primary" onClick={() => void copyCode()} disabled={!status?.pairCode}>复制配对码</button>
       </div>
-      {!status?.connected && <small>在 Chrome 或 Edge 的扩展页面开启开发者模式，选择「加载已解压的扩展程序」，再填写端口和配对码。</small>}
+      {(status?.connectedBrowsers.length ?? 0) < 2 && <small>Chrome 和 Edge 可同时连接。在浏览器中加载此扩展，每个浏览器使用单独的配对码。</small>}
       {message && <small role="status">{message}</small>}
     </section>
   );

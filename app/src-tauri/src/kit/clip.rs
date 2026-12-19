@@ -1038,6 +1038,7 @@ pub(crate) fn verify_image(img: &image::DynamicImage) -> Result<String, String> 
 
 /// The image on the clipboard right now, for tools that work on "the picture I copied".
 pub fn current_image() -> Option<image::DynamicImage> {
+    if platform::concealed() { return None }
     platform::read_image()
 }
 
