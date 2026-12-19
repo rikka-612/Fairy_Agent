@@ -598,14 +598,14 @@ struct Drawing {
 }
 impl Drawing {
     fn parse(v: &Value, bounds: [f64; 2]) -> Res<Self> {
-        let kind = match v["kind"].as_str() {
+        let kind = match v.get("kind").unwrap_or(&v["type"]).as_str() {
             Some("text") => 0,
             Some("rect") => 1,
             Some("rounded") => 5,
             Some("ellipse") => 9,
             Some("triangle") => 7,
             Some("arrow") => 33,
-            _ => return Err("未知图形".into()),
+            _ => return Err("请用 kind 指定图形，支持 text、rect、rounded、ellipse、triangle、arrow".into()),
         };
         let mut rect = [0.; 4];
         for (i, k) in ["left", "top", "width", "height"].iter().enumerate() {
@@ -743,6 +743,10 @@ fn draw_preflight_rejects_invisible_or_clipped_shapes() {
     assert!(Drawing::parse(&v, bounds).is_err());
     v["fill"] = json!("#223355");
     assert!(Drawing::parse(&v, bounds).is_ok());
+    let mut alternate = v.clone();
+    alternate["type"] = alternate["kind"].take();
+    alternate.as_object_mut().unwrap().remove("kind");
+    assert!(Drawing::parse(&alternate, bounds).is_ok());
     v["top"] = json!(90);
     assert!(Drawing::parse(&v, bounds).is_err());
 }

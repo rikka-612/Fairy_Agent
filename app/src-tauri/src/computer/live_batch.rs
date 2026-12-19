@@ -61,6 +61,21 @@ impl Step<'_> {
         Ok(args)
     }
 
+    // Optional shorthand for a document step inside run_steps only. Keep
+    // explicit IDs, including stale ones, for the normal document checks.
+    #[cfg(any(windows, test))]
+    pub fn inherit_snapshot(&self, args: &mut Value, original: Option<u64>) -> bool {
+        if self.number != 0
+            && let Some(id) = original.filter(|&id| id != 0)
+            && args.is_object()
+            && args.get("snapshot_id").is_none()
+        {
+            args["snapshot_id"] = json!(id);
+            return true;
+        }
+        false
+    }
+
     pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
         let id = &self.parent.id;
         let text = content.as_ref();
@@ -294,7 +309,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档多步沿用本轮 snapshot_id，逐步自动核对。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
     ));
     f["parameters"]["properties"]["observe"]["description"] = json!(
         "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
@@ -309,6 +324,29 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherits_only_a_missing_id_inside_the_original_batch() {
+        let tools = json!([{"function":{"name":"sheet_format"}}]);
+        let calls = [
+            ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"tool":"sheet_format","args":{"range":"B2"}}]}).to_string(),
+                ..Default::default()
+            },
+            ToolCall {
+                name: "sheet_format".into(),
+                ..Default::default()
+            },
+        ];
+        let batch = dispatch(&calls, &tools, true);
+        let mut args = batch[0].args(&[]).unwrap();
+        assert!(!batch[1].inherit_snapshot(&mut args, Some(9)));
+        assert!(!batch[0].inherit_snapshot(&mut args, None));
+        assert!(batch[0].inherit_snapshot(&mut args, Some(9)));
+        assert!(!batch[0].inherit_snapshot(&mut args, Some(10)));
+        assert_eq!(args, json!({"range":"B2","snapshot_id":9}));
+    }
 
     #[test]
     #[cfg(windows)]

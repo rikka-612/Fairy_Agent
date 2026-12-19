@@ -1630,6 +1630,12 @@ async fn execute_loop(
                 let mut outputs = Vec::new();
                 #[cfg(windows)]
                 let mut chained_doc: Option<window_ops::LiveDoc> = None;
+                // Pin the original observation before dispatch, never a newer
+                // window opened by a previous action in this response.
+                #[cfg(windows)]
+                let document_snapshot = last_obs.as_ref()
+                    .filter(|o| direct && !dialog && live_doc.is_some() && Some(o.target) == surface)
+                    .map(|o| o.snapshot_id);
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
                 let mut pending = live_batch::dispatch(&calls, &round_tools, direct).into_iter().peekable();
@@ -1685,6 +1691,11 @@ async fn execute_loop(
                             continue;
                         }
                     };
+                    #[cfg(windows)]
+                    if window_ops::LiveDoc::handles(&c.name)
+                        && step.inherit_snapshot(&mut args, document_snapshot) {
+                        trace.event("batch_snapshot_inherited", json!({"id":c.id,"tool":c.name,"snapshot":document_snapshot}));
+                    }
                     #[cfg(windows)]
                     let modal_input=dialog || live_browser;
                     #[cfg(not(windows))]
