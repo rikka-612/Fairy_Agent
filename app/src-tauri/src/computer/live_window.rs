@@ -24,10 +24,17 @@ impl Browsers {
     }
 
     pub(crate) fn capture() -> Self {
-        Self {
-            front: platform::foreground_window(),
-            windows: platform::live_browsers(),
-        }
+        let windows = platform::live_browsers();
+        let front = platform::foreground_window();
+        #[cfg(windows)]
+        let front = front.map(|f| {
+            windows
+                .iter()
+                .map(|(_, w)| *w)
+                .find(|&w| w == f || platform::live_blocked(w) && active(w) == f)
+                .unwrap_or(f)
+        });
+        Self { front, windows }
     }
 
     // Typing into Fairy can put the panel itself in front. Only use the
@@ -264,6 +271,18 @@ pub(super) async fn guard(
     let w = window.ok_or("请将目标窗口切到前台后告诉我继续。")?;
     if observed.is_some_and(|o| o != w) {
         return Err("画面与已绑定的目标窗口不一致，请切回原窗口后告诉我继续。".into());
+    }
+    // A common dialog can disappear before its owner is enabled again.
+    // Give Windows time to restore the original surface, or open a nested
+    // modal. Never send old actions to the replacement window.
+    #[cfg(windows)]
+    if platform::live_blocked(w) {
+        for _ in 0..30 {
+            if stop.load(Ordering::SeqCst) || !platform::live_blocked(w) || active(w) != w {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
     if visible(w) && !stop.load(Ordering::SeqCst) {
         return Ok(());

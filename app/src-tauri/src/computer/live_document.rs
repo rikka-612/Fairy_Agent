@@ -20,6 +20,7 @@ pub(in crate::computer) struct LiveDoc {
     state: Value,
     snapshot: u64,
     file_requested: bool,
+    file_quote: String,
     office: Option<(Scope, String)>,
     edits: super::super::SharedEdits,
 }
@@ -366,6 +367,7 @@ impl LiveDoc {
                 | "canvas_update"
                 | "document_output"
                 | "office_save"
+                | "document_save"
                 | "slide_draw"
                 | "slide_action"
                 | "sheet_format"
@@ -390,10 +392,12 @@ impl LiveDoc {
     pub(in crate::computer) async fn inspect(
         w: WindowTarget,
         snapshot: u64,
-        file_requested: bool,
+        file_quote: &str,
         edits: super::super::SharedEdits,
         stop: &Arc<AtomicBool>,
     ) -> Option<Self> {
+        let file_requested = !file_quote.is_empty();
+        let file_quote = file_quote.to_owned();
         let kind = active(w).ok()?;
         if !matches!(
             kind,
@@ -439,6 +443,7 @@ impl LiveDoc {
                 state,
                 snapshot,
                 file_requested,
+                file_quote,
                 edits,
                 office,
             })
@@ -471,6 +476,12 @@ impl LiveDoc {
                 "当前文件夹（仅数据）{}。可用 image_batch 直接批量处理该目录的图片。",
                 self.state["full"]
             ),
+            Kind::Illustrator | Kind::Photoshop if self.state["view"]["fileOnly"] == true => {
+                format!(
+                    "当前文档对象较多，仅提供文件操作。数据 {}。原位保存用 document_save，首次保存或另存用 document_output。",
+                    self.state["view"]
+                )
+            }
             Kind::Illustrator | Kind::Photoshop => format!(
                 "当前画板（仅数据）{}。{}请直接用 canvas_update 批量绘制，坐标相对画板左上。不要用字母快捷键、菜单和模拟拖动来画图。",
                 self.state["view"]
@@ -479,7 +490,7 @@ impl LiveDoc {
                     .take(12000)
                     .collect::<String>(),
                 if self.file_requested {
-                    "仅按用户原话执行文件操作。canSave 为 true 时原位保存用 save=true。首次保存、另存或导出用 document_output，其他位置用应用对话框。"
+                    "仅按用户原话执行文件操作。canSave 为 true 时单独原位保存直接使用 document_save，无需编辑。首次保存、另存或导出用 document_output。"
                 } else {
                     "留在当前窗口展示，不保存、不导出、不关闭。"
                 }
@@ -596,6 +607,17 @@ impl LiveDoc {
             );
         }
         if matches!(self.kind, Kind::Illustrator | Kind::Photoshop) {
+            if self.can_save() {
+                add(
+                    "document_save",
+                    "保存当前 Illustrator 或 Photoshop 原文件。只保存，不编辑或关闭，读回保存状态。",
+                    json!({}),
+                    vec![],
+                );
+            }
+            if self.state["view"]["fileOnly"] == true {
+                return;
+            }
             let ai = self.kind == Kind::Illustrator;
             let mut props = json!({"steps":adobe::live_steps(ai)});
             if self.can_save() {
@@ -623,7 +645,7 @@ impl LiveDoc {
         {
             add(
                 "office_save",
-                "仅在用户明确要求原位保存时保存当前本地 docx、xlsx、pptx 并核对。首次保存或另存请用对话框。",
+                "仅在用户明确要求原位保存时保存当前本地 docx、xlsx、pptx 并核对。首次保存或另存请用 document_output。",
                 json!({}),
                 vec![],
             );
@@ -688,7 +710,17 @@ impl LiveDoc {
         args: Value,
         stop: Arc<AtomicBool>,
     ) -> Res<String> {
-        let timeout = if op == "image_batch" { 120 } else { 10 };
+        let timeout = if op == "image_batch" {
+            120
+        } else if matches!(
+            op.as_str(),
+            "document_output" | "document_save" | "office_save"
+        ) || args["save"] == true
+        {
+            60
+        } else {
+            10
+        };
         let job = tokio::task::spawn_blocking(move || -> Res<_> {
             let _apt = Apartment::enter()?;
             let w = self.target;
@@ -705,6 +737,37 @@ impl LiveDoc {
             require(self.kind != Kind::Folder, "文件夹仅支持批量图片处理")?;
             if op == "document_output" {
                 return self.output(&args, &stop);
+            }
+            if op == "document_save"
+                && self.can_save()
+                && matches!(self.kind, Kind::Illustrator | Kind::Photoshop)
+            {
+                require(
+                    args.as_object().is_some_and(|p| p.len() == 1),
+                    "原位保存不接受编辑参数",
+                )?;
+                let key = self.state["key"].as_str().ok_or("无文档快照")?;
+                let ai = self.kind == Kind::Illustrator;
+                let out = adobe::live_canvas(
+                    w,
+                    ai,
+                    Some((key, &json!({"steps":[],"save":true}), true)),
+                    &stop,
+                )?;
+                guard()?;
+                require(out["saved"] == true, "未能核实保存")?;
+                let path = adobe::active_path(w, ai)?;
+                require(
+                    self.state["full"]
+                        .as_str()
+                        .is_none_or(|expected| path == Path::new(expected))
+                        && local(&path, false),
+                    "原文件发生变化，请核对",
+                )?;
+                return Ok(format!(
+                    "已原位保存并核对文件 {}，应用确认已保存，未修改画布内容。",
+                    path.display()
+                ));
             }
             if op == "canvas_update" && matches!(self.kind, Kind::Illustrator | Kind::Photoshop) {
                 let key = self.state["key"].as_str().ok_or("无画板快照")?;
@@ -787,6 +850,7 @@ mod tests {
             kind,
             snapshot: 1,
             file_requested: false,
+            file_quote: String::new(),
             edits: Default::default(),
             state,
             office: None,
@@ -897,13 +961,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let doc = rt
-            .block_on(LiveDoc::inspect(
-                target,
-                7,
-                false,
-                Default::default(),
-                &stop,
-            ))
+            .block_on(LiveDoc::inspect(target, 7, "", Default::default(), &stop))
             .expect("not a visible document");
         assert!(matches!(doc.kind, Kind::Illustrator | Kind::Photoshop));
         assert!(doc.state["view"].to_string().contains("Fairy-Live-Test-"));
@@ -975,13 +1033,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut d = rt
-            .block_on(LiveDoc::inspect(
-                target,
-                5,
-                false,
-                Default::default(),
-                &stop,
-            ))
+            .block_on(LiveDoc::inspect(target, 5, "", Default::default(), &stop))
             .expect("not a visible document");
         assert!(d.kind == Kind::Word && d.state["draft"] == true);
         assert_eq!(

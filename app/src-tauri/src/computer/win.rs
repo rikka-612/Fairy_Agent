@@ -209,7 +209,7 @@ fn enum_visible_windows() -> Vec<EnumEntry> {
     list
 }
 
-pub(super) fn exe_name(pid: u32) -> Option<String> {
+fn process_path(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
@@ -218,7 +218,11 @@ pub(super) fn exe_name(pid: u32) -> Option<String> {
         let _ = CloseHandle(handle);
     }
     ok.ok()?;
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    String::from_utf16(&buf[..len as usize]).ok()
+}
+
+pub(super) fn exe_name(pid: u32) -> Option<String> {
+    let path=process_path(pid)?;
     path.rsplit('\\').next().map(str::to_string)
 }
 
@@ -369,19 +373,29 @@ pub(super) fn live_dialog(root: WindowTarget) -> Option<WindowTarget> {
         return None;
     }
     let owned = |h: HWND| -> Option<WindowTarget> {
-        if h == parent || h.0.is_null() || window_pid(h) as i64 != root.pid {
-            return None;
-        }
+        if h == parent || h.0.is_null() { return None; }
+        let pid=window_pid(h);
         let mut current = h;
         for _ in 0..16 {
-            current = unsafe { GetWindow(current, GW_OWNER) }.ok()?;
-            if current == parent {
-                let t = checked_pin(root.pid, h.0 as i64)?;
+            let owner = unsafe { GetWindow(current, GW_OWNER) }.ok()?;
+            let child_pid=window_pid(current);
+            let owner_pid=window_pid(owner);
+            // Chromium hosts common dialogs in another instance of the same
+            // executable. Never grant access based on process name alone.
+            if child_pid != owner_pid {
+                let mut class=[0u16;32];
+                let n=unsafe {GetClassNameW(current,&mut class)}.max(0) as usize;
+                if String::from_utf16_lossy(&class[..n])!="#32770"
+                    || unsafe{IsWindowEnabled(owner.0)}!=0
+                    || !process_path(child_pid)?.eq_ignore_ascii_case(&process_path(owner_pid)?) {
+                    return None;
+                }
+            }
+            if owner == parent {
+                let t = checked_pin(i64::from(pid), h.0 as i64)?;
                 return live_on_screen(t).then_some(t);
             }
-            if window_pid(current) as i64 != root.pid {
-                return None;
-            }
+            current=owner;
         }
         None
     };
@@ -397,7 +411,7 @@ pub(super) fn live_dialog(root: WindowTarget) -> Option<WindowTarget> {
             h = next;
         }
         // Some frameworks report the disabled owner as its own last popup.
-        return enum_visible_windows().into_iter().filter(|w| w.pid as i64 == root.pid)
+        return enum_visible_windows().into_iter()
             .find_map(|w| owned(HWND(w.hwnd as *mut _)));
     }
     None

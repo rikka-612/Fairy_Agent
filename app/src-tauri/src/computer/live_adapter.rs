@@ -34,6 +34,10 @@ pub(crate) struct LiveCheckpoint {
     pub handoff: String,
     pub(crate) file_requested: bool,
     #[cfg(windows)]
+    pub(crate) dialog_requests: [String; 2],
+    #[cfg(windows)]
+    pub(super) dialog_result: Option<window_ops::dialog::Submission>,
+    #[cfg(windows)]
     pub(crate) edits: SharedEdits,
 }
 

@@ -628,6 +628,10 @@ impl Session {
         #[cfg(windows)]
         {
             checkpoint.edits = self.edits.clone();
+            checkpoint.dialog_requests = [
+                j.card.task.file_request.clone(),
+                j.card.task.picker_request.clone(),
+            ];
         }
         checkpoint.file_requested = !j.card.task.file_request.is_empty();
         (

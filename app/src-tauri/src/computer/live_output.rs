@@ -2,29 +2,15 @@
 //! Never accept a full path or let the caller choose a COM method or extension.
 use super::*;
 use std::io::Read;
-use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-};
-
-fn directory(location: &str, source: Option<&Path>) -> Res<PathBuf> {
-    let id = match location {
-        "desktop" => FOLDERID_Desktop,
-        "documents" => FOLDERID_Documents,
-        "beside" => {
-            return source
-                .filter(|p| local(p, false))
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-                .ok_or("原文件没有可用的本地目录".into());
-        }
-        _ => return Err("请选择桌面、文档或原文件所在目录".into()),
-    };
-    unsafe {
-        let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).map_err(err)?;
-        let dir = p.to_string().map_err(|_| "目录名无效");
-        CoTaskMemFree(Some(p.0.cast()));
-        Ok(PathBuf::from(dir?))
+fn directory(location: &str, source: Option<&Path>, quote: &str) -> Res<PathBuf> {
+    if location == "beside" {
+        return source
+            .filter(|p| local(p, false))
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or("原文件没有可用的本地目录".into());
     }
+    super::super::dialog::folder_path(location, quote)
 }
 
 fn format(kind: Kind, mode: &str) -> Res<&'static str> {
@@ -79,9 +65,11 @@ impl LiveDoc {
         let mut props = json!({
             "mode":{"type":"string","enum":["save_as",if adobe{"png"}else{"pdf"}]},
             "stem":{"type":"string","description":"新文件名，不带路径和扩展名"},
-            "location":{"type":"string","enum":["beside","desktop","documents"]}
+            "location":{"type":"string","description":"beside、desktop、documents、downloads、pictures 或用户原话中的现有完整本地目录"}
         });
-        if ai {
+        if self.state["view"]["fileOnly"] == true {
+            props["mode"]["enum"] = json!(["save_as"]);
+        } else if ai {
             props["board"] =
                 json!({"type":"integer","description":"仅 PNG，画板号从 1 起，默认当前画板"});
             props["scale"] =
@@ -110,7 +98,7 @@ impl LiveDoc {
         } else {
             self.state["full"].as_str().map(PathBuf::from)
         };
-        let dir = directory(location, source.as_deref())?;
+        let dir = directory(location, source.as_deref(), &self.file_quote)?;
         require(local(&dir, true), "输出目录必须是常规本地目录")?;
         let dest = dir.join(name);
         let path = dest.to_str().ok_or("文件名无效")?;

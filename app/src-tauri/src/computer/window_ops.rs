@@ -22,6 +22,8 @@ mod document;
 pub(super) mod editor;
 #[path = "folder_ops.rs"]
 mod folder;
+#[path = "live_dialog.rs"]
+pub(super) mod dialog;
 #[path = "form_ops.rs"]
 mod form;
 #[path = "office.rs"]

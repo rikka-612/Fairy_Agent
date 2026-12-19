@@ -80,11 +80,19 @@ console.log('Verified '+cases+' simulated interface and guard cases.');
   assert.equal(saves,0);
   assert.equal(run({key:run().key,steps:[],save:true}).saved,true);
   assert.equal(saves,1);
+  doc.pageItems.push(...Array(320).fill(circle));
+  doc.saved=false;
+  const large=run();
+  assert.equal(large.view.fileOnly,true);
+  assert.match(run({key:large.key,steps:[{op:'delete',uuid:'2'}]}).error,/complex document/);
+  assert.equal(run({key:large.key,steps:[],save:true}).saved,true);
+  assert.equal(saves,2);
+  assert.equal(doc.pageItems.length,321);
   doc.fullName.exists=false;
   assert.match(run({key:run().key,steps:[],save:true}).error,/Save As/);
-  assert.equal(saves,1);
+  assert.equal(saves,2);
   assert.equal(app.userInteractionLevel,undefined);
-  console.log('Verified Live object identity, stale and locked selections, draft and save-only handling.');
+  console.log('Verified Live object identity, stale and locked selections, draft and large-document save-only handling.');
 }
 
 // Output works on a fresh draft. Restore the active board even on failed export.

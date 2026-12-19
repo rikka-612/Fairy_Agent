@@ -159,7 +159,7 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
             ];
         }
         "sldworks" => {
-            return vec![
+            let mut commands = vec![
                 ("zoom_to_fit", "f"),
                 ("front_view", "ctrl+1"),
                 ("back_view", "ctrl+2"),
@@ -170,9 +170,13 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
                 ("isometric_view", "ctrl+7"),
                 ("normal_to", "ctrl+8"),
             ];
+            if file_requested {
+                commands.push(("save", "ctrl+s"));
+            }
+            return commands;
         }
         "acrord32" | "acrobat" => {
-            return vec![
+            let mut commands = vec![
                 ("find", "ctrl+f"),
                 ("advanced_search", "ctrl+shift+f"),
                 ("go_to_page", "ctrl+shift+n"),
@@ -182,6 +186,10 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
                 ("previous_page", "pageup"),
                 ("next_page", "pagedown"),
             ];
+            if file_requested {
+                commands.extend([("save", "ctrl+s"), ("save_as_dialog", "ctrl+shift+s")]);
+            }
+            return commands;
         }
         _ => return out,
     };

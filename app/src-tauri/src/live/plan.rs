@@ -22,6 +22,9 @@ pub(crate) struct Brief {
     /// the current UI or an earlier job on the same document.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file_request: String,
+    /// A choice of local input is not permission to save or overwrite.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub picker_request: String,
     #[serde(default)]
     pub requirements: Vec<String>,
     #[serde(default)]
@@ -42,6 +45,10 @@ impl Brief {
         }
     }
     pub(super) fn ground_file_request(&mut self, lines: &[String]) {
+        let picker = self.picker_request.trim();
+        if self.read_only || picker.is_empty() || !lines.iter().any(|l| l.contains(picker)) {
+            self.picker_request.clear();
+        }
         let quote = self.file_request.trim();
         if self.read_only || quote.is_empty() || !lines.iter().any(|l| l.contains(quote)) {
             self.file_request.clear();
@@ -55,10 +62,19 @@ impl Brief {
         };
         if !self.read_only {
             text.insert_str(0, "实际落实以下全部验收条件，保留无关内容。");
+            if !self.picker_request.is_empty() {
+                text.push_str(&format!(
+                    "\n打开文件或选择文件夹仅按用户原话「{}」执行。",
+                    self.picker_request
+                ));
+            }
             if self.file_request.is_empty() {
                 text.push_str("\n文档编辑后留在当前窗口展示。不要保存、导出、另存副本或关闭。");
             } else {
-                text.push_str(&format!("\n文件操作仅按用户原话「{}」执行。", self.file_request));
+                text.push_str(&format!(
+                    "\n文件操作仅按用户原话「{}」执行。",
+                    self.file_request
+                ));
             }
         }
         if let Some(target) = &self.target {
@@ -223,10 +239,24 @@ impl Plan {
 fn file_operations_need_a_current_user_quote() {
     let mut brief: Brief = serde_json::from_value(serde_json::json!({
         "id":"+1","app":"test","file_request":"保存到桌面","acceptance":["画图"]
-    })).unwrap();
+    }))
+    .unwrap();
     brief.ground_file_request(&["画好后保存到桌面".into()]);
     assert_eq!(brief.file_request, "保存到桌面");
     brief.ground_file_request(&["再加个图形".into()]);
     assert!(brief.file_request.is_empty());
     assert!(brief.render().contains("不要保存"));
+}
+
+#[test]
+fn choosing_an_input_does_not_grant_file_output() {
+    let mut brief: Brief = serde_json::from_value(serde_json::json!({
+        "id":"+1","app":"Word","picker_request":"打开 Note.txt","acceptance":["选择 Note.txt"]
+    }))
+    .unwrap();
+    brief.ground_file_request(&["打开 Note.txt".into()]);
+    assert!(!brief.picker_request.is_empty());
+    assert!(brief.file_request.is_empty());
+    brief.ground_file_request(&["查看内容".into()]);
+    assert!(brief.picker_request.is_empty());
 }

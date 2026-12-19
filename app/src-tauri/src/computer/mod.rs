@@ -1223,7 +1223,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
         DesktopMode::Live => (
             false,
             live_context::desktop_catalog(personal),
-            "实时协作的目标软件已由执行器打开并置前。遇到对话框先判断它与目标的关系，完成必要设置后继续；误开的对话框用取消或 Esc 退回，不保存、不丢弃已有修改。不因出现弹窗就交还用户。仅缺少决定所必需的信息时追问。窗口内的弹层、菜单也要按当前画面核对。若只需打开或切换软件，观察确认应用窗口后即可汇报，不创建或编辑文件。文档工具可用时优先直接调用。画图、排版和编辑完成后保留当前窗口和文档，直接展示结果。只有用户明确要求时才能保存、另存、导出或关闭，不能把这些操作作为默认收尾。canvas_update 用于当前画布的真实绘制，live_draw 仅用于屏幕标注。只改排版优先 word_format，严禁往正文输入格式值。不要向输入法或文本区试打单字母工具快捷键。直接执行用户已明确的要求，不再请求操作许可。仅在缺少必要信息时用 ask_user 追问。只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
+            "实时协作的目标软件已由执行器打开并置前。触发下载、打开、另存等可能弹窗的操作用一次前台 click 或 ax_press 单独执行，等新窗口观察后再操作，不要批量连点。遇到对话框先判断它与目标的关系，完成必要设置后继续；误开的对话框用取消或 Esc 退回，不保存、不丢弃已有修改。不因出现弹窗就交还用户。仅缺少决定所必需的信息时追问。窗口内的弹层、菜单也要按当前画面核对。若只需打开或切换软件，观察确认应用窗口后即可汇报，不创建或编辑文件。文档工具可用时优先直接调用。画图、排版和编辑完成后保留当前窗口和文档，直接展示结果。只有用户明确要求时才能保存、另存、导出或关闭，不能把这些操作作为默认收尾。canvas_update 用于当前画布的真实绘制，live_draw 仅用于屏幕标注。只改排版优先 word_format，严禁往正文输入格式值。不要向输入法或文本区试打单字母工具快捷键。直接执行用户已明确的要求，不再请求操作许可。仅在缺少必要信息时用 ask_user 追问。只操作已绑定、用户能看到的前台窗口。浏览器使用用户的 Chrome 或 Edge 当前页面，必要时在同一窗口开新标签，用地址栏导航，先核实页面再修改。不要切换到其他窗口或配置文件。",
             format!("{}{}", progress::GUIDE, live_review::GUIDE),
         ),
         DesktopMode::Standard { direct_read, shared } => (
@@ -1326,6 +1326,10 @@ async fn execute_loop(
     if is_live { checkpoint.prepare(initial); } else { checkpoint.messages = initial; }
     let root = checkpoint.window.filter(|_| is_live);
     let mut surface = root;
+    #[cfg(windows)]
+    let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
+    #[cfg(windows)]
+    let mut dialog_trail=window_ops::dialog::Trail::default();
     let mut refresh = is_live.then(|| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
     let mut last_obs: Option<Observation> = None;
@@ -1348,6 +1352,8 @@ async fn execute_loop(
         }
         let current = root.map(live_window::active);
         if current != surface {
+            #[cfg(windows)]
+            if surface==root {dialog_trail.enter();}
             surface = current;
             last_obs = None;
             undo.clear();
@@ -1358,14 +1364,14 @@ async fn execute_loop(
             checkpoint.opening = None;
             if let Some(review) = &mut checkpoint.review { review.window_changed(); }
             #[cfg(windows)]
-            { native.window_changed(); live_doc = None; }
+            { native.window_changed(); live_doc = None; live_dialog=None; }
             let reason = if surface == root {
                 "对话框已关闭，已回到原窗口。核实现状后继续，不重复之前的操作。"
             } else {
                 "当前目标是已绑定应用的对话框。先观察并按任务处理，误开的取消。不能用它证明主窗口内容已修改。"
             };
             crate::log!("live: window transition dialog={} round={}",surface!=root,round);
-            msgs.push(json!({"role":"user","content":format!("{reason} 旧坐标、控件、快照及验证均已失效。")}));
+            msgs.push(json!({"role":"user","content":format!("{reason} 旧坐标、控件、快照及验证均已失效。finish 只引用切换后新回执的编号。")}));
             snapshot_id += 1;
             refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
         }
@@ -1380,13 +1386,17 @@ async fn execute_loop(
             }
             if let Some(doc) = &live_doc && last_obs.is_some() { doc.expose(&mut round_tools); }
         }
-        if dialog { live_window::dialog_tools(&mut round_tools); }
+        if dialog {
+            live_window::dialog_tools(&mut round_tools);
+            #[cfg(windows)]
+            if let Some(d)=&live_dialog && last_obs.is_some(){d.expose(&mut round_tools,&checkpoint.dialog_requests);}
+        }
         if is_live && let Some(list)=round_tools.as_array_mut() {
             list.push(crate::live::ink::tool());
         }
         if let Some(review) = &checkpoint.review { review.restrict(&mut round_tools); }
         #[cfg(windows)]
-        if is_live && round==1 {
+        if is_live && !dialog && round==1 {
             live_context::opening_tools(&mut round_tools, |name| native.direct(name) || window_ops::LiveDoc::handles(name));
         }
         compact_history(&mut msgs);
@@ -1507,10 +1517,14 @@ async fn execute_loop(
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
                     }
                     let mut args = c.json();
-                    if dialog && actions::uses_mode(&c.name) {
+                    #[cfg(windows)]
+                    let modal_input=dialog || (live_browser && checkpoint.file_requested);
+                    #[cfg(not(windows))]
+                    let modal_input=dialog;
+                    if modal_input && actions::uses_mode(&c.name) {
                         args["mode"] = json!("foreground");
                     }
-                    if dialog && c.name=="run_steps" { args["delivery_mode"] = json!("foreground"); }
+                    if modal_input && c.name=="run_steps" { args["delivery_mode"] = json!("foreground"); }
                     observer.before_tool();
                     let step_id = execution_step("cu", round, &c.id);
                     let step_label = format_step(&c.name, &args);
@@ -1630,14 +1644,21 @@ async fn execute_loop(
                                                     since,include_screenshot,last_obs.as_ref(),stop).await
                                             }
                                         };
-                                        result.and_then(|obs| scope.pin(obs.target.pid).map(|_| obs))
+                                        result.and_then(|obs| {
+                                            // A pinned modal can belong to a separate helper. Keep the
+                                            // application scope and checkpoint bound to the original PID.
+                                            if dialog {
+                                                if Some(obs.target)==surface && root.map(live_window::active)==surface {Ok(obs)}
+                                                else {Err("对话框已切换，重新观察".into())}
+                                            } else {scope.pin(obs.target.pid).map(|_| obs)}
+                                        })
                                     }
                                 }
                             };
                             match res {
                                 Ok(mut obs) => {
                                     #[cfg(windows)]
-                                    if native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
+                                    if !dialog && native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
                                     let text = format_observation(&obs);
@@ -1645,7 +1666,7 @@ async fn execute_loop(
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, checkpoint.review.as_mut(), is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
-                                        live_doc = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.file_requested,checkpoint.edits.clone(),stop).await;
+                                        live_doc = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,&checkpoint.dialog_requests[0],checkpoint.edits.clone(),stop).await;
                                         if let Some(doc) = &mut live_doc {
                                             if let (Some(review),Some(facts))=(checkpoint.review.as_mut(),doc.facts()){
                                                 review.append_observed(&facts);
@@ -1659,6 +1680,17 @@ async fn execute_loop(
                                     {
                                         format!("{text}\n{}", browser_route::page_receipt(&body, goal))
                                     } else { text };
+                                    #[cfg(windows)]
+                                    let text=if dialog{
+                                        live_dialog=window_ops::dialog::Dialog::inspect(obs.target,obs.snapshot_id).await;
+                                        if let Some(d)=&live_dialog {format!("{}\n{text}",d.hint())}else{text}
+                                    }else if is_live && let Some(submission)=checkpoint.dialog_result.as_ref(){
+                                        if let Some(receipt)=submission.receipt(){
+                                            if let Some(review)=checkpoint.review.as_mut(){review.dialog_receipt(&receipt);}
+                                            observer.native_verified(&receipt);
+                                            format!("{receipt}\n{text}")
+                                        }else{format!("已提交保存，文件尚未写完。请等待后重新观察，禁止重复下载。\n{text}")}
+                                    }else{text};
                                     observer.window(&obs);
                                     obs_hash = Some(ui_fingerprint(&obs));
                                     next_image = obs.image_data_url.take();
@@ -1670,6 +1702,23 @@ async fn execute_loop(
                                     (false, e)
                                 }
                             }
+                        }
+                        #[cfg(windows)]
+                        "dialog_file"|"dialog_button" if is_live && dialog => {
+                            if let (Some(d),Some(w),Ok(_))=(live_dialog.take(),root,actions::snapshot(last_obs.as_ref(),&args)){
+                                last_obs=None;
+                                let declined=matches!(checkpoint.dialog_result,Some(window_ops::dialog::Submission::Declined(owner)) if surface.is_some_and(|s|s.id==owner));
+                                let result=d.apply(w,c.name.clone(),args.clone(),checkpoint.dialog_requests.clone(),declined,dialog_trail.opening(),stop.clone()).await;
+                                snapshot_id+=1;
+                                refresh=Some(LiveCheckpoint::observe(snapshot_id,target_app));
+                                match result{
+                                    Ok((msg,file))=>{
+                                        checkpoint.dialog_result=file;
+                                        (true,msg)
+                                    }
+                                    Err(e)=>(false,e)
+                                }
+                            }else{(false,"弹窗快照已过期，重新观察".into())}
                         }
                         #[cfg(windows)]
                         "app_command" if is_live && !dialog => {
@@ -1991,12 +2040,17 @@ async fn execute_loop(
                         return Err(reason);
                     }
                     if observer.supervised() && !ok { undo.clear(); }
+                    #[cfg(windows)]
+                    if is_live && !dialog && !progress::read_only(&c.name){
+                        dialog_trail.action(last_obs.as_ref().filter(|_|ok),&c.name,&args);
+                        checkpoint.dialog_result=None;
+                    }
                     let switched = root.map(live_window::active) != surface;
                     let readback = if !switched && (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
-                        && scope.pid == Some(obs.target.pid) && !obs.target.is_desktop() {
+                        && surface==Some(obs.target) && !obs.target.is_desktop() {
                         let image = if readback.is_empty() { next_image.as_deref() } else { None };
                         crate::live::observed(app, task_id, obs, image);
                     }
@@ -2930,6 +2984,9 @@ fn format_step(name: &str, args: &Value) -> String {
             "点菜单 {}",
             args["path"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" › ")).unwrap_or_default()
         ),
+        "document_save" => "保存并核对当前原文件".into(),
+        "dialog_file" => "在文件对话框中选择位置".into(),
+        "dialog_button" => "处理当前弹窗".into(),
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
         "capture_chart" => "读取 Excel 图表".into(),
         "insert_picture" => "插入图片".into(),

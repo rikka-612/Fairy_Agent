@@ -114,6 +114,12 @@ impl Review {
         base.push_str(facts);
     }
 
+    #[cfg(windows)]
+    pub(super) fn dialog_receipt(&mut self, facts: &str) {
+        let old = self.observation.take().unwrap_or_default();
+        self.observation = Some(format!("{facts}\n{old}"));
+    }
+
     pub(super) fn record(
         &mut self,
         name: &str,
@@ -134,7 +140,9 @@ impl Review {
             self.checked = false;
         }
         let observation = self.observation.take();
-        if !ok {
+        // A button dispatch is not a result. Only the new surface and its
+        // readback are citable, including when a second modal follows.
+        if !ok || matches!(name, "dialog_file" | "dialog_button") {
             return String::new();
         }
         if name == "verify_state" {

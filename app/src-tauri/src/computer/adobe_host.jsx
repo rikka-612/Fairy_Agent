@@ -76,7 +76,18 @@ function (p, adapter) {
         }
         checkCanvas();
         helpers.live=true;
-        a=adapter(doc,helpers);a.limit();view=a.snapshot();
+        a=adapter(doc,helpers);
+        // Saving a complex document does not require editable object addresses.
+        // Never use a reduced fingerprint to authorize an object edit or PNG.
+        var fileOnly=false,structure;
+        try{a.limit();view=a.snapshot();structure=a.verify();}
+        catch(unreadable){
+            if(empty || (p.steps && (p.steps.length || !(p.save || p.mode==="save_as"))))throw unreadable;
+            fileOnly=true;
+            view={fileOnly:true,name:doc.name};
+            structure=appAI?[doc.pageItems.length,doc.artboards.length,doc.layers.length]:
+                [String(doc.width),String(doc.height),doc.layers.length];
+        }
         function canSave(){
             return attempt(function(){
                 var file=doc.fullName;
@@ -84,7 +95,7 @@ function (p, adapter) {
             },false);
         }
         view.canSave=canSave();view.saved=doc.saved;
-        key=pack([doc.name,attempt(function(){return doc.fullName.fsName;},""),attempt(function(){return doc.id;},null),app.documents.length,view,a.verify()]);
+        key=pack([doc.name,attempt(function(){return doc.fullName.fsName;},""),attempt(function(){return doc.id;},null),app.documents.length,view,structure]);
         if(!p.steps)return pack({v:String(app.version),key:key,view:view,caps:a.caps});
         need(empty||p.key===key,"document changed, observe again");
         if(p.save)need(view.canSave,"use Save As for a new document");
@@ -101,9 +112,9 @@ function (p, adapter) {
             a.apply(p.steps[i]);
             names.push(p.steps[i].op);
         }
-        checkCanvas();a.limit();
-        if(appAI&&method(app,"redraw"))app.redraw();
-        else if(!appAI&&method(app,"refresh"))app.refresh();
+        checkCanvas();if(!fileOnly)a.limit();
+        if(!fileOnly&&appAI&&method(app,"redraw"))app.redraw();
+        else if(!fileOnly&&!appAI&&method(app,"refresh"))app.refresh();
         checkCanvas();
         if(p.output){
             budget();
@@ -120,14 +131,14 @@ function (p, adapter) {
                 check(doc,p.output);need(doc.saved,"save as not confirmed");
             }
             checkCanvas();need(new File(p.output).exists,"missing output");
-            return pack({v:String(app.version),view:a.snapshot(),published:true});
+            return pack({v:String(app.version),view:fileOnly?{fileOnly:true,saved:doc.saved}:a.snapshot(),published:true});
         }
         if(p.save){
             budget();need(canSave(),"original file unavailable");
             doc.save();checkCanvas();
             need(doc.saved&&canSave(),"save not confirmed");
         }
-        return pack({v:String(app.version),steps:names,view:a.snapshot(),saved:!!p.save});
+        return pack({v:String(app.version),steps:names,view:fileOnly?{fileOnly:true,saved:doc.saved}:a.snapshot(),saved:!!p.save});
     }
     try {
         if(p.live)return canvas();
