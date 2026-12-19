@@ -771,6 +771,14 @@ pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), St
     Ok(())
 }
 
+pub(super) fn open_with(path: &str, name: &str) -> Result<String, String> {
+    let out = Command::new("/usr/bin/open").args(["-a", name, path]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("已请求 {name} 打开 {path}，尚未确认显示。"))
+}
+
 /// Open a document with its default app (`open <path>`).
 pub(crate) fn open_file(path: &str) -> Result<String, String> {
     let out = Command::new("/usr/bin/open").arg(path).output().map_err(|e| format!("打开失败：{e}"))?;

@@ -165,7 +165,12 @@ pub fn start(app: &AppHandle, task_id: &str, app_name: &str, full_overlay: bool)
         ..Default::default()
     });
     let _ = publish(app, None, full_overlay);
-    crate::presence::refresh(app);
+    // Serialize the dock with overlay creation. Neither the executor nor its
+    // desktop lease should wait for a synchronous round trip to the UI thread.
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || crate::presence::refresh(&handle)) {
+        crate::log!("cu overlay: cannot queue presence refresh: {e}");
+    }
 }
 
 /// The screen glow while the user demonstrates a workflow. It takes no Esc (the

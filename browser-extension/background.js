@@ -952,20 +952,31 @@ async function readObservedTab(message) {
       }
       const images = [];
       const seenImages = new Set();
+      // A selected full-size photo can be hundreds of thumbnails into a
+      // gallery. Include the largest visible, loaded images in both lists.
+      const visible = [];
       for (const image of document.images) {
         const url = webAddress(image.currentSrc || image.src);
         const alt = clean(image.alt || image.title, 180);
         if ((!url && !alt) || seenImages.has(url || alt)) continue;
         seenImages.add(url || alt);
-        images.push({ alt, url, width: image.naturalWidth, height: image.naturalHeight });
-        if (images.length >= (preview ? 8 : 30)) break;
+        const item = { alt, url, width: image.naturalWidth, height: image.naturalHeight };
+        if (images.length < 30) images.push(item);
+        if (!url || !image.complete || !item.width || !item.height) continue;
+        const r = image.getBoundingClientRect();
+        const width = Math.min(innerWidth, r.right) - Math.max(0, r.left);
+        const height = Math.min(innerHeight, r.bottom) - Math.max(0, r.top);
+        if (width > 96 && height > 80) visible.push({ item, area: width * height });
       }
+      visible.sort((a, b) => b.area - a.area);
+      const featured = visible.slice(0, 4).map(entry => entry.item);
+      const ordered = [...featured, ...images.filter(item => !featured.includes(item))];
       return {
         url: location.href,
         title: document.title,
         text: (document.body?.innerText || "").slice(0, preview ? 4000 : 20000),
         links,
-        images
+        images: ordered.slice(0, preview ? 8 : 30)
       };
     }
   });

@@ -896,10 +896,11 @@ pub(crate) fn describe() -> Result<String, String> {
         return Err("剪贴板内容已标记为私密".into());
     }
     let mut parts = Vec::new();
-    if let Some(img) = current_image() {
+    let image = current_image();
+    if let Some(img) = &image {
         let hint = crate::computer::transfer::contrast_hint(&img.to_rgba8());
         parts.push(format!(
-            "图片 {}×{} 像素，可直接粘贴或用 insert_picture(source=clipboard)。{hint}",
+            "图片 {}×{} 像素，可用 insert_picture(source=clipboard)。{hint}",
             img.width(),
             img.height()
         ));
@@ -909,6 +910,7 @@ pub(crate) fn describe() -> Result<String, String> {
         parts.push("含图片，无法解码，可尝试直接粘贴".into());
     }
     let files = platform::read_files();
+    let mut mixed = !files.is_empty();
     if !files.is_empty() {
         parts.push(format!(
             "文件 {}",
@@ -916,15 +918,20 @@ pub(crate) fn describe() -> Result<String, String> {
         ));
     }
     if let Some(s) = platform::read_text().filter(|s| !s.is_empty()) {
+        mixed = true;
         parts.push(s.chars().take(4000).collect());
     }
     for kind in ["html", "rtf"] {
         if let Some(s) = platform::read_rich(kind) {
+            mixed = true;
             parts.push(format!(
                 "{kind} {}",
                 s.chars().take(4000).collect::<String>()
             ));
         }
+    }
+    if image.is_some() && mixed {
+        parts.insert(0, "混合格式。目标应用可能会粘贴链接或网页对象。clipboard_write(image_only=true) 可只保留图片像素。".into());
     }
     Ok(if parts.is_empty() {
         "剪贴板无可读的文字、文件、图片或富文本".into()
@@ -935,9 +942,9 @@ pub(crate) fn describe() -> Result<String, String> {
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> {
-    let values = ["files", "image_path", "html", "rtf"]
+    let values = ["files", "image_path", "html", "rtf", "image_only"]
         .into_iter()
-        .filter(|k| !args[*k].is_null())
+        .filter(|k| !args[*k].is_null() && (*k != "image_only" || args[*k] != false))
         .collect::<Vec<_>>();
     let plain = args["text"].as_str();
     let local = |p: &str| {
@@ -946,7 +953,17 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
             && std::path::Path::new(p).exists()
     };
     match values.as_slice() {
-        [] => write_text(plain.filter(|s| !s.is_empty()).ok_or("缺少剪贴板内容")?)?,
+        [] => {
+            let text = plain.filter(|s| !s.is_empty()).ok_or("缺少剪贴板内容")?;
+            write_text(text)?;
+            if platform::read_text().as_deref() == Some(text) {
+                return Ok(format!(
+                    "已写入并读回核对剪贴板文字，{} 个字符，内容一致。",
+                    text.chars().count()
+                ));
+            }
+            return Err("已写入，但剪贴板读回的文字不一致，请核对，不要盲目重试。".into());
+        }
         ["files"] if plain.is_none() => {
             let files: Vec<String> =
                 serde_json::from_value(args["files"].clone()).map_err(|_| "需要文件路径数组")?;
@@ -954,6 +971,27 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
                 return Err("需要已存在文件或目录的完整路径".into());
             }
             platform::write_files(&files)?;
+            let found = platform::read_files();
+            if found != files {
+                return Err("已写入，但无法确认文件列表，请核对剪贴板。".into());
+            }
+            return Ok(format!(
+                "已写入并读回核对 {} 个文件：{}",
+                files.len(),
+                files.join("\n").chars().take(4000).collect::<String>()
+            ));
+        }
+        ["image_only"] if plain.is_none() && args["image_only"] == true => {
+            if platform::concealed() {
+                return Err("剪贴板内容已标记为私密".into());
+            }
+            let before = platform::change_count();
+            let img = current_image().ok_or("剪贴板没有可读取的图片")?;
+            if before != platform::change_count() {
+                return Err("读取期间剪贴板已更新，请重新核对".into());
+            }
+            write_image(&img)?;
+            return verify_image(&img);
         }
         ["image_path"] if plain.is_none() => {
             let path = args["image_path"]
@@ -963,7 +1001,7 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
             let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let img = crate::computer::transfer::decode(file)?;
             write_image(&img)?;
-            return Ok(format!("已复制图片 {}×{} 像素", img.width(), img.height()));
+            return verify_image(&img);
         }
         [kind @ ("html" | "rtf")] => {
             let value = args[*kind]
@@ -982,6 +1020,21 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
 
 #[cfg(windows)]
 pub(crate) use platform::has_image;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn verify_image(img: &image::DynamicImage) -> Result<String, String> {
+    if let Some(found) = current_image()
+        && found.width() == img.width()
+        && found.height() == img.height()
+    {
+        return Ok(format!(
+            "已复制到剪贴板并读回核对图片尺寸 {}×{} 像素。",
+            found.width(),
+            found.height()
+        ));
+    }
+    Err("已写入图片，但未能读回相同尺寸，请检查剪贴板。".into())
+}
 
 /// The image on the clipboard right now, for tools that work on "the picture I copied".
 pub fn current_image() -> Option<image::DynamicImage> {

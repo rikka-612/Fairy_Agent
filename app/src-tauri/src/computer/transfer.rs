@@ -131,9 +131,9 @@ pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
 }
 
 pub(super) fn schema() -> Value {
-    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG。Windows Live 三者均暂存为 web，可 switch_app 后直接 insert_picture(source=web)，不必操作右键菜单或再读剪贴板。","parameters":{"type":"object","properties":{
+    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG，返回 path、bytes、width、height。Windows Live 三者均暂存为 web，可 switch_app 后直接 insert_picture(source=web)，不必操作右键菜单或再读剪贴板。","parameters":{"type":"object","properties":{
         "index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
-        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"下载目标 PNG 绝对路径或下载目录下的文件名，默认自动命名，不覆盖"}
+        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"存到系统下载文件夹只传文件名（含 .png），无需推测用户名。其他位置传 PNG 绝对路径。不覆盖"}
     },"required":["action"]}}})
 }
 
@@ -242,11 +242,12 @@ fn destination(app: &AppHandle, args: &Value) -> Result<PathBuf, String> {
 pub(super) async fn web_image(
     app: &AppHandle,
     obs: Option<&Observation>,
+    listed_page: Option<&Value>,
     args: &Value,
     goal: &str,
     stop: &Arc<AtomicBool>,
     #[cfg(windows)] edits: Option<SharedEdits>,
-) -> Result<String, String> {
+) -> Result<(String, Value), String> {
     let obs = obs.ok_or("请先观察浏览器窗口")?;
     let action = args["action"].as_str().unwrap_or("copy");
     let save = match action {
@@ -258,7 +259,22 @@ pub(super) async fn web_image(
     let page = browser_route::observed_page(workflows, obs, false)
         .await
         .unwrap_or_default();
-    let src = select(&page, args, goal)?;
+    // A gallery may insert its preview before the thumbnails while the model
+    // is deciding. Never resolve an old index against the new ordering.
+    let src = if args.get("index").is_some() {
+        let listed = listed_page.ok_or("没有网页图片清单，请先观察或读取网页")?;
+        let url = select(listed, args, goal)?;
+        if listed["url"] != page["url"]
+            || !page["images"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["url"] == url))
+        {
+            return Err("网页或所选图片已变化，请重新观察".into());
+        }
+        url
+    } else {
+        select(&page, args, goal)?
+    };
     let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
     let read = async {
         if let Some(bytes) = workflows.observed_image(browser, &page, &src).await {
@@ -286,7 +302,8 @@ pub(super) async fn web_image(
     tokio::task::spawn_blocking(move || {
         let img = browser_decode(&src, data, &flag)?;
         let hint = contrast_hint(&img.to_rgba8());
-        let mut summary = format!("已获取图片 {}×{} 像素", img.width(), img.height());
+        let mut data = json!({"width": img.width(), "height": img.height()});
+        let mut summary = format!("已获取图片 {}×{} 像素。", img.width(), img.height());
         let mut png = Cursor::new(Vec::new());
         img.write_to(&mut png, ImageFormat::Png)
             .map_err(|e| e.to_string())?;
@@ -301,24 +318,31 @@ pub(super) async fn web_image(
                 let _ = std::fs::remove_file(&path);
                 return Err(e.to_string());
             }
+            let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+            if bytes != png.get_ref().len() as u64 {
+                return Err("保存后的字节数不符，请核对文件".into());
+            }
+            data["path"] = json!(path);
+            data["bytes"] = json!(bytes);
+            summary.push_str(&format!("已核对落盘 PNG，{bytes} 字节。"));
             summary.push_str(&format!(
-                "，已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
+                "已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
                 path.display()
             ));
         }
         if copy {
             crate::kit::clip::write_image(&img)?;
-            summary.push_str("，已复制到剪贴板");
+            summary.push_str(&crate::kit::clip::verify_image(&img)?);
         }
         #[cfg(windows)]
         if let Some(edits) = edits {
             edits.lock().map_err(|_| "会话已结束")?.web_image = Some((png.into_inner(), hint));
             summary.push_str(
-                "，已暂存。插入 Office 请直接 switch_app 后调用 insert_picture(source=web)。",
+                "已暂存。插入 Office 请直接 switch_app 后调用 insert_picture(source=web)。",
             );
         }
         summary.push_str(hint);
-        Ok(summary)
+        Ok((summary, data))
     })
     .await
     .map_err(|e| e.to_string())?

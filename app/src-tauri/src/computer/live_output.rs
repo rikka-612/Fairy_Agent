@@ -20,7 +20,7 @@ fn format(kind: Kind, mode: &str) -> Res<&'static str> {
         (Kind::Word, "save_as") => Ok("docx"),
         (Kind::Sheet, "save_as") => Ok("xlsx"),
         (Kind::Deck, "save_as") => Ok("pptx"),
-        (Kind::Illustrator | Kind::Photoshop, "png") => Ok("png"),
+        (Kind::Illustrator | Kind::Photoshop | Kind::Deck, "png") => Ok("png"),
         (Kind::Word | Kind::Sheet | Kind::Deck, "pdf") => Ok("pdf"),
         _ => Err("当前应用不支持这种输出".into()),
     }
@@ -69,6 +69,9 @@ impl LiveDoc {
         });
         if self.state["view"]["fileOnly"] == true {
             props["mode"]["enum"] = json!(["save_as"]);
+        } else if self.kind == Kind::Deck {
+            props["mode"]["enum"] = json!(["save_as", "pdf", "png"]);
+            props["slide"] = json!({"type":"integer","minimum":1,"description":"PowerPoint 单页导出 PNG 时必填，页号从 1 起。其他模式不传。"});
         } else if ai {
             props["board"] =
                 json!({"type":"integer","description":"仅 PNG，画板号从 1 起，默认当前画板"});
@@ -78,7 +81,7 @@ impl LiveDoc {
         Some(props)
     }
 
-    pub(super) fn output(&self, args: &Value, stop: &AtomicBool) -> Res<String> {
+    pub(super) fn output(&self, args: &Value, stop: &AtomicBool) -> Res<(String,Value)> {
         let props = self.output_schema().ok_or("当前文档无法输出文件")?;
         require(
             args.as_object().is_some_and(|m| {
@@ -110,6 +113,8 @@ impl LiveDoc {
             !stop.load(Ordering::SeqCst) && active(self.target)? == self.kind,
             "窗口已切换或任务已停止",
         )?;
+        let original = source.as_ref().and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok().map(|time| (m.len(),time)));
         let detail = if adobe {
             require(
                 mode == "png" || (args.get("board").is_none() && args.get("scale").is_none()),
@@ -150,23 +155,59 @@ impl LiveDoc {
                     "跨格式另存请使用应用对话框以确认兼容性",
                 )?;
             }
-            office_output(&doc, self.kind, path, mode == "pdf")?;
-            let mut header = [0u8; 5];
+            let signature: &[u8] = if mode == "png" {
+                // Export the slide itself. Presentation.SaveAs(PNG) may produce
+                // an entire directory and display a second modal.
+                let slides = doc.obj("Slides")?;
+                let count = slides.int("Count")?;
+                let page = args["slide"]
+                    .as_i64()
+                    .filter(|&p| (1..=i64::from(count)).contains(&p))
+                    .ok_or("导出 PNG 需要指定有效的幻灯片页号 slide，从 1 开始")?;
+                let slide = slides.result("Item", vec![(page as i32).into()])?;
+                require(!stop.load(Ordering::SeqCst), "任务已停止")?;
+                slide.call("Export", vec![path.into(), "PNG".into()])?;
+                require(
+                    office_state(&doc, self.kind)? == self.state,
+                    "导出后文稿有变化，请核对",
+                )?;
+                b"\x89PNG\r\n\x1a\n"
+            } else {
+                require(
+                    args.get("slide").is_none(),
+                    "slide 只适用于 PowerPoint 单页 PNG",
+                )?;
+                office_output(&doc, self.kind, path, mode == "pdf")?;
+                if mode == "pdf" {
+                    b"%PDF-"
+                } else {
+                    b"PK\x03\x04"
+                }
+            };
+            let mut header = [0u8; 8];
             require(
                 local(&dest, false)
                     && std::fs::File::open(&dest)
                         .and_then(|mut f| f.read_exact(&mut header))
                         .is_ok()
-                    && if mode == "pdf" {
-                        &header == b"%PDF-"
-                    } else {
-                        header.starts_with(b"PK\x03\x04")
-                    },
+                    && header.starts_with(signature),
                 "无法核对输出文件格式",
             )?;
-            String::new()
+            if mode == "png" {
+                format!("已导出第 {} 页，原稿未切换。", args["slide"])
+            } else {
+                String::new()
+            }
         };
-        Ok(format!("已核对 {mode} 输出文件 {path} {detail}"))
+        let mut info = crate::computer::file_info::details(&dest, false)
+            .unwrap_or_else(|_| json!({"path": path}));
+        if let (Some(source),Some(before)) = (source,original)
+            && let Ok(meta) = std::fs::metadata(source)
+            && let Ok(time) = meta.modified()
+        {
+            info["source_size_and_time_unchanged"] = json!(before == (meta.len(), time));
+        }
+        Ok((format!("已核对 {mode} 输出文件 {path} {detail}\n{info}"), info))
     }
 }
 #[cfg(test)]

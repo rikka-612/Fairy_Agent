@@ -333,7 +333,7 @@ pub(super) fn key(app: &str) -> String {
 }
 
 pub(super) fn wants_switch(tool: &str, args: &Value, current: &str) -> bool {
-    tool == "switch_app"
+    matches!(tool, "switch_app" | "open_app" | "focus_window")
         || tool == "observe"
             && (args["app_name"].as_str().is_some_and(|a| {
                 !a.trim().is_empty() && !is_desktop_name(a) && key(a) != key(current)
@@ -408,7 +408,11 @@ pub(super) fn tools(list: &mut Vec<Value>) {
                 | "wait_for"
         )
     });
-    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载专用工具。单独调用，下一轮再操作。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
+    add_live_tools(list);
+}
+
+pub(super) fn add_live_tools(list: &mut Vec<Value>) {
+    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载专用工具，下一轮操作新窗口。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
     for t in list {
         if t["function"]["name"] == "observe" {
             t["function"]["description"] = json!(

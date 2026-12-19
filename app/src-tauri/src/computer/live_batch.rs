@@ -1,0 +1,260 @@
+//! Expand a Live run_steps tool sequence into the normal dispatcher. The
+//! provider still sees its original call and a single, ordered tool reply.
+use crate::llm::ToolCall;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+
+pub(super) struct Step<'a> {
+    pub index: usize,
+    pub call: Cow<'a, ToolCall>,
+    parent: &'a ToolCall,
+    pub number: usize,
+    pub total: usize,
+    error: Option<String>,
+}
+
+impl Step<'_> {
+    pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        let mut args = self.call.json();
+        if self.number != 0 {
+            resolve(&mut args, outputs)?;
+        }
+        Ok(args)
+    }
+
+    pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
+        let id = &self.parent.id;
+        let text = content.as_ref();
+        if self.number == 0 {
+            messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
+            return;
+        }
+        let line = format!(
+            "{}/{} {} — {}",
+            self.number, self.total, self.call.name, text
+        );
+        if self.number > 1
+            && let Some(last) = messages.last_mut()
+            && last["role"] == "tool"
+            && last["tool_call_id"].as_str() == Some(id)
+        {
+            if let Value::String(s) = &mut last["content"] {
+                s.push('\n');
+                s.push_str(&line);
+                return;
+            }
+        }
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":line}));
+    }
+}
+
+// References are entire JSON values, scoped to this call. Never interpolate
+// output into code or use free-form model/tool prose as a field source.
+fn resolve(v: &mut Value, outputs: &[Value]) -> Result<(), String> {
+    match v {
+        Value::Object(m) if m.len() == 1 && m.contains_key("$ref") => {
+            let key = m["$ref"].as_str().ok_or("引用格式如 1.path")?;
+            let (step, field) = key.split_once('.').ok_or("引用格式如 1.path")?;
+            let result = step
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| outputs.get(i))
+                .and_then(|output| output.get(field))
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| format!("前一步未返回 {key}，已保留之前的结果。"))?;
+            *v = result.clone();
+        }
+        Value::Object(m) => {
+            for child in m.values_mut() {
+                resolve(child, outputs)?;
+            }
+        }
+        Value::Array(a) => {
+            for child in a {
+                resolve(child, outputs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// UI-only batches keep the driver's selectors, waits, assertions and diff.
+// Explicit tool calls can also use the same ordered list as ordinary actions.
+fn ui_action(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "set_value"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+            | "scroll"
+            | "drag"
+            | "move_cursor"
+            | "ax_press"
+            | "ax_set_value"
+            | "send_hotkey"
+    )
+}
+
+fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
+    if call.name != "run_steps" {
+        return Ok(None);
+    }
+    let args = call.json();
+    let Some(steps) = args["steps"].as_array() else {
+        return Ok(None);
+    };
+    let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
+    if !steps
+        .iter()
+        .any(|s| name(s).is_some_and(|n| !ui_action(&n)))
+    {
+        return Ok(None);
+    }
+    if steps.len() > 64 {
+        return Err("单批最多 64 步。".into());
+    }
+    let mut calls = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let (tool, params) = match name(step) {
+            Some(n) if !ui_action(&n) => {
+                if !tools
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t["function"]["name"] == n)
+                {
+                    return Err(format!(
+                        "第 {} 步工具 {n} 当前不可用，整批尚未执行。",
+                        i + 1
+                    ));
+                }
+                let params = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !params.is_object()
+                    || step
+                        .as_object()
+                        .is_some_and(|s| s.keys().any(|k| k != "tool" && k != "args"))
+                {
+                    return Err(format!(
+                        "第 {} 步请把 {n} 参数放入 args，整批尚未执行。",
+                        i + 1
+                    ));
+                }
+                (n, params)
+            }
+            _ => {
+                let mut ui = args.clone();
+                ui["steps"] = json!([step]);
+                ("run_steps".into(), ui)
+            }
+        };
+        calls.push(ToolCall {
+            id: format!("{}-{}", call.id, i + 1),
+            name: tool,
+            args: params.to_string(),
+            ..Default::default()
+        });
+    }
+    Ok(Some(calls))
+}
+
+pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -> Vec<Step<'a>> {
+    let mut out = Vec::with_capacity(calls.len());
+    for (index, parent) in calls.iter().enumerate() {
+        let batch = if direct {
+            parts(parent, tools)
+        } else {
+            Ok(None)
+        };
+        match batch {
+            Ok(Some(children)) => {
+                let total = children.len();
+                for (i, child) in children.into_iter().enumerate() {
+                    out.push(Step {
+                        index,
+                        parent,
+                        call: Cow::Owned(child),
+                        number: i + 1,
+                        total,
+                        error: None,
+                    });
+                }
+            }
+            other => out.push(Step {
+                index,
+                parent,
+                call: Cow::Borrowed(parent),
+                number: 0,
+                total: 1,
+                error: other.err(),
+            }),
+        }
+    }
+    out
+}
+
+/// Surface tools supplied by the observed window first. Stable order within
+/// each group keeps the catalog deterministic without inferring task intent.
+pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool) {
+    let Some(list) = tools.as_array_mut() else {
+        return;
+    };
+    let mut contextual = list
+        .iter()
+        .skip(base)
+        .filter_map(|t| t["function"]["name"].as_str())
+        .filter(|n| *n != "live_draw")
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if browser {
+        contextual.extend(["web_image", "read_text", "browser_tab", "open_url"].map(String::from));
+    }
+    list.sort_by_key(|t| {
+        let name = t["function"]["name"].as_str().unwrap_or_default();
+        if name == "run_steps" {
+            0
+        } else if contextual.iter().any(|n| n == name) {
+            1
+        } else if matches!(
+            name,
+            "observe"
+                | "switch_app"
+                | "clipboard_read"
+                | "clipboard_write"
+                | "inspect_files"
+                | "finish"
+        ) {
+            2
+        } else {
+            3
+        }
+    });
+    let Some(batch) = list
+        .iter_mut()
+        .find(|t| t["function"]["name"] == "run_steps")
+    else {
+        return;
+    };
+    let f = &mut batch["function"];
+    let index = if contextual.is_empty() {
+        String::new()
+    } else {
+        format!("当前窗口还提供 {}。", contextual.join("、"))
+    };
+    f["description"] = json!(format!(
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}后续参数可引用本批已成功步骤的字段。界面动作自动返回变化。遇失败、换窗或用户打断时保留已执行结果。"
+    ));
+    let steps = &mut f["parameters"]["properties"]["steps"];
+    let ui = steps["description"].as_str().unwrap_or_default();
+    steps["description"] = json!(format!(
+        r#"跨工具示例（查看已有文件并复制）：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。下载、导出也返回 path，直接引用即可。纯界面步骤还可用以下简写。{ui}"#
+    ));
+}

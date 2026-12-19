@@ -371,6 +371,18 @@ impl LiveDoc {
             .ok()
     }
     pub(in crate::computer) fn hint(&mut self, channel: &mut Channel) -> String {
+        let mut location = self.state["full"]
+            .as_str()
+            .map(|path| format!("当前文件（数据）{path}。\n"))
+            .unwrap_or_default();
+        if self.kind != Kind::Folder
+            && let Some(schema) = self.output_schema()
+        {
+            location.push_str(&format!(
+                "document_output 可用模式 {}，location=beside 表示同目录，stem 是不含扩展名的文件名。\n",
+                schema["mode"]["enum"]
+            ));
+        }
         match self.kind {
             Kind::Folder => format!(
                 "当前文件夹（仅数据）{}。可用 image_batch 直接批量处理该目录的图片。",
@@ -378,12 +390,12 @@ impl LiveDoc {
             ),
             Kind::Illustrator | Kind::Photoshop if self.state["view"]["fileOnly"] == true => {
                 format!(
-                    "当前文档对象较多，仅提供文件操作。数据 {}。原位保存用 document_save，首次保存或另存用 document_output。",
+                    "{location}当前文档对象较多，仅提供文件操作。数据 {}。原位保存用 document_save，首次保存或另存用 document_output。",
                     self.state["view"]
                 )
             }
             Kind::Illustrator | Kind::Photoshop => format!(
-                "当前画板（仅数据）{}。{}请直接用 canvas_update 批量绘制，坐标相对画板左上。不要用字母快捷键、菜单和模拟拖动来画图。",
+                "{location}当前画板（仅数据）{}。{}canvas_update 支持批量编辑，坐标相对画板左上。",
                 self.state["view"]
                     .to_string()
                     .chars()
@@ -392,7 +404,7 @@ impl LiveDoc {
                 "canSave 为 true 时可用 document_save 原位保存。首次保存、另存或导出用 document_output。"
             ),
             _ => {
-                let mut text = String::new();
+                let mut text = location;
                 if let Ok(log) = self.edits.lock()
                     && let Some((_, hint)) = &log.web_image
                 {
@@ -413,7 +425,7 @@ impl LiveDoc {
                     ));
                 }
                 text.push_str(
-                    "批量处理同目录图片用 image_batch。原位保存用 office_save，首次保存、另存或导出 PDF 用 document_output。",
+                    "可用 image_batch 批量处理同目录图片，office_save 原位保存，document_output 首次保存、另存或导出。",
                 );
                 if self.kind == Kind::Word {
                     text.push_str(
@@ -500,7 +512,7 @@ impl LiveDoc {
         if let Some(props) = self.output_schema() {
             add(
                 "document_output",
-                "仅用户要求文件输出时使用。save_as 首次保存或另存并切换到新文件，原文件不覆盖。png 导出画板或合成图，pdf 导出整个 Office 文档，均不切换文件。beside 为原文件所在目录。只输出当前状态，先完成编辑并重新观察。",
+                "仅用户要求文件输出时使用。save_as 首次保存或另存并切换到新文件，原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。beside 为原文件所在目录。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
                 props,
                 vec!["mode", "stem", "location"],
             );
@@ -602,12 +614,17 @@ impl LiveDoc {
             && self.snapshot == obs.snapshot_id
             && args["snapshot_id"].as_u64() == Some(self.snapshot)
     }
-    pub(in crate::computer) async fn apply(
+    #[cfg(test)]
+    pub(in crate::computer) async fn apply(self, op: String, args: Value, stop: Arc<AtomicBool>) -> Res<String> {
+        self.apply_with_fields(op, args, stop).await.map(|(text, _)| text)
+    }
+
+    pub(in crate::computer) async fn apply_with_fields(
         self,
         op: String,
         args: Value,
         stop: Arc<AtomicBool>,
-    ) -> Res<String> {
+    ) -> Res<(String, Value)> {
         let timeout = if op == "image_batch" {
             120
         } else if matches!(
@@ -629,106 +646,109 @@ impl LiveDoc {
                 )
             };
             guard()?;
-            if op == "image_batch" {
-                return self.batch(&args, &stop);
-            }
-            require(self.kind != Kind::Folder, "文件夹仅支持批量图片处理")?;
             if op == "document_output" {
                 return self.output(&args, &stop);
             }
-            if op == "document_save"
-                && self.can_save()
-                && matches!(self.kind, Kind::Illustrator | Kind::Photoshop)
-            {
-                require(
-                    args.as_object().is_some_and(|p| p.len() == 1),
-                    "原位保存不接受编辑参数",
-                )?;
-                let key = self.state["key"].as_str().ok_or("无文档快照")?;
-                let ai = self.kind == Kind::Illustrator;
-                let out = adobe::live_canvas(
-                    w,
-                    ai,
-                    Some((key, &json!({"steps":[],"save":true}), true)),
-                    &stop,
-                )?;
-                guard()?;
-                require(out["saved"] == true, "未能核实保存")?;
-                let path = adobe::active_path(w, ai)?;
-                require(
-                    self.state["full"]
-                        .as_str()
-                        .is_none_or(|expected| path == Path::new(expected))
-                        && local(&path, false),
-                    "原文件发生变化，请核对",
-                )?;
-                return Ok(format!(
-                    "已原位保存并核对文件 {}，应用确认已保存，未修改画布内容。",
-                    path.display()
-                ));
-            }
-            if op == "canvas_update" && matches!(self.kind, Kind::Illustrator | Kind::Photoshop) {
-                let key = self.state["key"].as_str().ok_or("无画板快照")?;
-                let out = adobe::live_canvas(
-                    w,
-                    self.kind == Kind::Illustrator,
-                    Some((key, &args, self.can_save())),
-                    &stop,
-                )?;
-                guard()?;
-                return Ok(format!(
-                    "已在当前画板执行 {}，{}。读回结构 {}",
-                    out["steps"],
-                    if out["saved"] == true {
-                        "已核对原文件保存状态"
-                    } else {
-                        "未执行保存"
-                    },
-                    out["view"]
-                        .to_string()
-                        .chars()
-                        .take(6500)
-                        .collect::<String>()
-                ));
-            }
-            let doc = document(w, self.kind)?;
-            require(
-                office_state(&doc, self.kind)? == self.state,
-                "当前文档或选区已变，先重新观察",
-            )?;
-            guard()?;
-            match op.as_str() {
-                "restore_edit" if self.can_restore() => self.restore(&doc, &stop),
-                "capture_chart" if self.kind == Kind::Sheet => self.chart(&doc, &args),
-                "insert_picture" if matches!(self.kind, Kind::Word | Kind::Deck) => {
-                    self.picture(&doc, &args, &stop, false)
+            let edit = || -> Res<String> {
+                if op == "image_batch" {
+                    return self.batch(&args, &stop);
                 }
-                "replace_picture" if self.kind == Kind::Deck => {
-                    self.picture(&doc, &args, &stop, true)
-                }
-                "slide_cards" if self.kind == Kind::Deck => live_layout::cards(&doc, &args, &stop),
-                "office_save"
-                    if self.state["draft"] == false
-                        && args.as_object().is_some_and(|a| a.len() == 1) =>
+                require(self.kind != Kind::Folder, "文件夹仅支持批量图片处理")?;
+                if op == "document_save"
+                    && self.can_save()
+                    && matches!(self.kind, Kind::Illustrator | Kind::Photoshop)
                 {
-                    office_save(&doc, self.kind)
+                    require(
+                        args.as_object().is_some_and(|p| p.len() == 1),
+                        "原位保存不接受编辑参数",
+                    )?;
+                    let key = self.state["key"].as_str().ok_or("无文档快照")?;
+                    let ai = self.kind == Kind::Illustrator;
+                    let out = adobe::live_canvas(
+                        w,
+                        ai,
+                        Some((key, &json!({"steps":[],"save":true}), true)),
+                        &stop,
+                    )?;
+                    guard()?;
+                    require(out["saved"] == true, "未能核实保存")?;
+                    let path = adobe::active_path(w, ai)?;
+                    require(
+                        self.state["full"]
+                            .as_str()
+                            .is_none_or(|expected| path == Path::new(expected))
+                            && local(&path, false),
+                        "原文件发生变化，请核对",
+                    )?;
+                    return Ok(format!(
+                        "已原位保存并核对文件 {}，应用确认已保存，未修改画布内容。",
+                        path.display()
+                    ));
                 }
-                "slide_draw" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
-                    slides::draw(&doc, &args, &stop)
+                if op == "canvas_update" && matches!(self.kind, Kind::Illustrator | Kind::Photoshop) {
+                    let key = self.state["key"].as_str().ok_or("无画板快照")?;
+                    let out = adobe::live_canvas(
+                        w,
+                        self.kind == Kind::Illustrator,
+                        Some((key, &args, self.can_save())),
+                        &stop,
+                    )?;
+                    guard()?;
+                    return Ok(format!(
+                        "已在当前画板执行 {}，{}。读回结构 {}",
+                        out["steps"],
+                        if out["saved"] == true {
+                            "已核对原文件保存状态"
+                        } else {
+                            "未执行保存"
+                        },
+                        out["view"]
+                            .to_string()
+                            .chars()
+                            .take(6500)
+                            .collect::<String>()
+                    ));
                 }
-                "slide_action" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
-                    slide_action(&self, &doc, &args)
+                let doc = document(w, self.kind)?;
+                require(
+                    office_state(&doc, self.kind)? == self.state,
+                    "当前文档或选区已变，先重新观察",
+                )?;
+                guard()?;
+                match op.as_str() {
+                    "restore_edit" if self.can_restore() => self.restore(&doc, &stop),
+                    "capture_chart" if self.kind == Kind::Sheet => self.chart(&doc, &args),
+                    "insert_picture" if matches!(self.kind, Kind::Word | Kind::Deck) => {
+                        self.picture(&doc, &args, &stop, false)
+                    }
+                    "replace_picture" if self.kind == Kind::Deck => {
+                        self.picture(&doc, &args, &stop, true)
+                    }
+                    "slide_cards" if self.kind == Kind::Deck => live_layout::cards(&doc, &args, &stop),
+                    "office_save"
+                        if self.state["draft"] == false
+                            && args.as_object().is_some_and(|a| a.len() == 1) =>
+                    {
+                        office_save(&doc, self.kind)
+                    }
+                    "slide_draw" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
+                        slides::draw(&doc, &args, &stop)
+                    }
+                    "slide_action" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
+                        slide_action(&self, &doc, &args)
+                    }
+                    "sheet_correct" if self.kind == Kind::Sheet => {
+                        let (receipt, inverse) = sheet::live_correct(&doc, &args, &stop, false)?;
+                        self.remember(inverse);
+                        Ok(receipt)
+                    }
+                    "word_patch" if self.kind == Kind::Word => self.patch(&doc, &args),
+                    "sheet_format" if self.kind == Kind::Sheet => sheet::live_format(&doc, &args),
+                    "word_format" if self.kind == Kind::Word => word_format(&doc, &args),
+                    _ => Err("该操作不适用于当前文档".into()),
                 }
-                "sheet_correct" if self.kind == Kind::Sheet => {
-                    let (receipt, inverse) = sheet::live_correct(&doc, &args, &stop, false)?;
-                    self.remember(inverse);
-                    Ok(receipt)
-                }
-                "word_patch" if self.kind == Kind::Word => self.patch(&doc, &args),
-                "sheet_format" if self.kind == Kind::Sheet => sheet::live_format(&doc, &args),
-                "word_format" if self.kind == Kind::Word => word_format(&doc, &args),
-                _ => Err("该操作不适用于当前文档".into()),
-            }
+            };
+            edit().map(|text| (text, json!({})))
         });
         tokio::time::timeout(Duration::from_secs(timeout), job)
             .await

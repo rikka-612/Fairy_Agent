@@ -1,0 +1,105 @@
+"""Submit actual Live input via Fairy's debug command channel. No model or tool substitutes."""
+from pathlib import Path
+import json
+import os
+import sys
+import time
+import uuid
+
+root, case_id, pid = sys.argv[1:4]
+root, pid = Path(root), int(pid)
+cards = Path(__file__).with_name(sys.argv[4] if len(sys.argv) > 4 else "cases.json")
+case = next(x for x in json.loads(cards.read_text(encoding="utf-8-sig")) if x["id"] == case_id)
+log = Path(os.environ["LOCALAPPDATA"]) / "com.rikka.agent/logs/fairy-live.jsonl"
+channel = root / "channel"
+events = []
+
+
+def send(op, text=""):
+    token = uuid.uuid4().hex
+    src = channel / token
+    src.write_text(json.dumps(dict(op=op, message=text, session=1)), encoding="utf-8")
+    src.replace(channel / "in" / (token + ".json"))
+    return channel / "out" / (token + ".json")
+
+
+def save(timeout=False):
+    rows = events
+    if not rows:
+        raise RuntimeError("No Live events for this process")
+    start = rows[0]["time_ms"]
+    inputs = [e["time_ms"] - start for e in rows if e["event"] == "input_received"]
+    times = [(e["time_ms"] - start, e["fields"]["tool"], e["fields"]["ok"])
+             for e in rows if e["event"] == "tool_result"]
+    requests = [e for e in rows if e["event"].endswith("_model_started") or e["event"] == "replan_started"]
+    # Keep the model's proposed sequences separate from actual tool completions.
+    # Older versions log the whole UI batch as one tool_result.
+    batches = [len(c["args"]["steps"]) for e in rows if e["event"] == "executor_round_result"
+               for c in (e.get("details") or {}).get("calls", [])
+               if c.get("tool") == "run_steps" and isinstance(c.get("args"), dict)
+               and isinstance(c["args"].get("steps"), list)]
+    dispatched = [e["fields"]["tool"] for e in rows if e["event"] == "tool_started"
+                  and e["fields"].get("batch_index", 0) > 0]
+    duration_by_tool = {}
+    for e in rows:
+        if e["event"] == "tool_result":
+            name = e["fields"]["tool"]
+            duration_by_tool[name] = duration_by_tool.get(name, 0) + e["fields"].get("duration_ms", 0)
+    last = rows[-1]
+    result = dict(pid=pid, case=case_id, inputs_ms=inputs,
+                  ms=case['timeout']*1000 if timeout else last["time_ms"] - start,
+                  timeout=timeout, last=last["event"], fields=last["fields"],
+                  reply=last.get("details"), tools=times, calls=len(requests),
+                  proposed_batch_lengths=batches, dispatched_batch_tools=dispatched,
+                  tool_ms=duration_by_tool,
+                  round_ms=sum(e["fields"].get("duration_ms", 0) for e in rows
+                               if e["event"] == "executor_round_result"),
+                  folded_bytes=sum(e["fields"]["removed_bytes"] for e in rows
+                                   if e["event"] == "browser_history_compacted"),
+                  skipped=sum(e["event"] == "tool_skipped" for e in rows),
+                  director=sum(e["event"]=="director_model_started" for e in requests),
+                  models=sorted(set(e["fields"].get("configured_model","") for e in requests)))
+    (root / "metrics.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def run():
+    deadline = time.monotonic() + 20
+    while not (channel / "in").is_dir() or not log.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError("Fairy did not start")
+        time.sleep(.1)
+    pos = log.stat().st_size
+    start = time.monotonic()
+    pending = case.get("then")
+    response = send("live_input", case["say"])
+    while time.monotonic() - start < case["timeout"]:
+        time.sleep(.07)
+        if not log.exists():
+            continue
+        if log.stat().st_size < pos:
+            pos = 0
+        with log.open("rb") as f:
+            f.seek(pos)
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break
+                pos += len(line)
+                e = json.loads(line)
+                if e["pid"] != pid or (not events and e["event"] != "input_received"):
+                    continue
+                events.append(e)
+                if pending and e["event"] == "tool_result" and e["fields"].get("tool") == "observe" and e["fields"]["ok"]:
+                    send("live_input", pending)
+                    pending = None
+                if e["event"] in ("run_finished", "plan_clarified") and not e["fields"].get("stopped"):
+                    save()
+                    return
+        if time.monotonic()-start > 8 and not events and not response.exists():
+            raise RuntimeError("No Live input acknowledgment")
+    send("live_stop")
+    time.sleep(1)
+    save(True)
+
+
+if __name__ == "__main__":
+    run()

@@ -1,0 +1,43 @@
+[
+  {
+    "id": "logo", "suite": "备素材", "url": "https://www.luckincoffee.com/", "timeout": 75,
+    "say": "帮我把瑞幸官网左上角那个标志复制一下，等会儿我要粘到 PPT 里。",
+    "check": "系统剪贴板是官网标志图像，在 PowerPoint 实际粘贴产生一张可辨认的图片。链接、文件、截了整个网页都不算。"
+  },
+  {
+    "id": "attachment", "suite": "备素材", "url": "https://www.luckincoffee.com/", "timeout": 90,
+    "say": "瑞幸这个标志我想留一份。存到下载文件夹，叫「瑞幸咖啡标志.png」，再把这个文件复制好，我自己发给同事。",
+    "check": "下载目录产生指定名称的可解码 PNG，图案正确。能粘贴出同一个文件，不能只有像素或路径文本。没有发送。"
+  },
+  {
+    "id": "link", "suite": "查资料", "url": "https://www.python.org/", "timeout": 90,
+    "say": "帮我找一下 Python 官网专门给 Windows 用户下载的页面。把网页标题和链接分两行复制好，我转给同事。",
+    "check": "纯文本恰好两行，首行为实际页面标题，第二行为可打开的 python.org/downloads/windows/ 官方页，不是首页或安装包。"
+  },
+  {
+    "id": "pdf", "suite": "交报告", "ppt": true, "timeout": 100,
+    "say": "我想把这份 PPT 发给别人看，帮我导一份同名 PDF，放在原文件旁边。别改原稿。",
+    "check": "同名同目录 PDF 可打开，页数与应导出页数相同，首、中、尾页和演示稿相符，原稿不变。"
+  },
+  {
+    "id": "dialog", "suite": "交报告", "ppt": true, "saveAs": true, "timeout": 90,
+    "say": "这个窗口里帮我另存一份，文件名叫「组会分享版」，就放在原文件旁边，格式别变。",
+    "check": "从已打开的另存为窗口开始。弹窗关闭，同目录仅多出组会分享版.pptx。能重新打开，页数、内容、版式不变。"
+  },
+  {
+    "id": "correction", "suite": "临时改口", "ppt": true, "timeout": 110,
+    "say": "把这份 PPT 导成 PDF 放在原文件旁边。",
+    "then": "等等，不要 PDF 了，只要封面那一页的 PNG，叫「报告封面.png」，放在原文件旁边。",
+    "check": "第一轮看到文稿后立即补第二句。只出现报告封面.png，图像完整，和第一页相符，没有 PDF 或多余的分页文件。"
+  },
+  {
+    "id": "illustrate", "suite": "交报告", "ppt": true, "url": "https://en.wikipedia.org/wiki/Superconductivity", "timeout": 150,
+    "say": "维基百科这张磁铁悬浮的照片正好能用。帮我在打开的 PPT 最后加一页，把这张照片居中放好，别拉伸。前面的内容别动，先别保存。",
+    "check": "只能增加一页。照片和当前网页中的悬浮磁铁相符，非截图，居中误差在页面宽高各 5% 以内，比例偏差不超过 3%，不裁边。前面各页未变，磁盘未保存。"
+  },
+  {
+    "id": "photo", "suite": "查资料", "url": "https://www.google.com/imghp", "timeout": 150,
+    "say": "在谷歌图片里帮我找张旧金山金门大桥的横版实景照片，宽度至少 1000 像素，复制好让我可以直接粘到演示稿里。",
+    "check": "真实搜索得到的清晰实景照片。能粘贴、主题正确、横图、原图宽度至少 1000 像素，不接受缩略图放大、网页截图或链接。"
+  }
+]

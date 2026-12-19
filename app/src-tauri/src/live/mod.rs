@@ -94,7 +94,11 @@ impl Host {
             self.next += 1;
             Trace::session(self.next)
                 .event("session_opened", json!({"foreground_app": foreground}));
-            self.session = Some(Session::new(self.next, foreground));
+            let legacy = std::env::var("FAIRY_LIVE_DIRECTOR").as_deref() == Ok("1");
+            let mut session = Session::new(self.next, foreground);
+            session.direct = !legacy;
+            Trace::session(self.next).event("session_mode", json!({"direct": !legacy}));
+            self.session = Some(session);
         }
         self.session.as_ref().unwrap().view()
     }
@@ -705,6 +709,19 @@ pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn marks(
+    app: &AppHandle,
+    key: &str,
+    window: computer::WindowTarget,
+) -> Option<serde_json::Value> {
+    let service = app.state::<Service>();
+    let host = service.0.lock().unwrap();
+    let s = host.session.as_ref().filter(|s| s.matches_run(key))?;
+    let marks = s.board.for_window(Some(window));
+    (!marks.is_empty()).then(|| json!(marks))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn draw(
     app: &AppHandle,
     key: &str,
@@ -720,12 +737,16 @@ pub(crate) fn draw(
         if !s.dispatch_ready(key)? || computer::live_front() != Some(window) {
             return Err("窗口或指令已切换。".into());
         }
-        let shape = serde_json::from_value(args.clone()).map_err(|_| "标注数据无效")?;
-        s.board
-            .apply(Some(window), vec![ink::Edit::Add { shape }], false)
+        let edit = if args.get("op").is_some() {
+            serde_json::from_value(args.clone()).map_err(|_| "标注操作无效")?
+        } else {
+            let shape = serde_json::from_value(args.clone()).map_err(|_| "标注数据无效")?;
+            ink::Edit::Add { shape }
+        };
+        s.board.apply(Some(window), vec![edit], false)
     });
     match result {
-        Ok(_) => (true, "已添加 Live 屏幕标注，未修改应用内容。".into()),
+        Ok(_) => (true, "已更新 Live 屏幕标注，未修改应用内容。".into()),
         Err(e) => (false, e),
     }
 }

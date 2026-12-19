@@ -182,11 +182,10 @@ fn enum_visible_windows() -> Vec<EnumEntry> {
         }
         let mut buf = [0u16; 256];
         let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-        if n <= 0 {
-            return BOOL(1);
-        }
-        let title = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
-        if title.is_empty() {
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+        let active = hwnd == unsafe { GetForegroundWindow() };
+        // Some foreground flyouts have an accessible name but no Win32 caption.
+        if title.is_empty() && !active {
             return BOOL(1);
         }
         let mut pid = 0u32;
@@ -196,17 +195,47 @@ fn enum_visible_windows() -> Vec<EnumEntry> {
             return BOOL(1);
         }
         let exe = exe_name(pid).unwrap_or_default();
-        let fg = unsafe { GetForegroundWindow() }.0 as isize;
         let out = unsafe { &mut *(lparam.0 as *mut Vec<EnumEntry>) };
-        out.push(EnumEntry { hwnd: hwnd.0 as isize, pid, title, exe, active: hwnd.0 as isize == fg });
+        out.push(EnumEntry { hwnd: hwnd.0 as isize, pid, title, exe, active });
         BOOL(1)
     }
 
     let mut list: Vec<EnumEntry> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut list as *mut _ as isize));
+        let data = LPARAM(&mut list as *mut _ as isize);
+        let _ = EnumWindows(Some(cb), data);
+        // EnumWindows can omit a foreground shell surface. Query that handle
+        // directly and use a single foreground sample for the whole result.
+        let front = GetForegroundWindow();
+        if !front.0.is_null() && !list.iter().any(|w| w.hwnd == front.0 as isize) {
+            let _ = cb(front, data);
+        }
+        for w in &mut list {
+            w.active = w.hwnd == front.0 as isize;
+        }
     }
     list
+}
+
+// Query UI Automation only when presenting an untitled foreground window to
+// the model. Keep COM calls out of EnumWindows and focus/geometry checks.
+fn display_title(w: &EnumEntry) -> String {
+    if !w.title.is_empty() {
+        return w.title.clone();
+    }
+    let name = unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let result = (|| -> windows::core::Result<String> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let element = uia.ElementFromHandle(HWND(w.hwnd as *mut _))?;
+            Ok(element_label(&element))
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result.unwrap_or_default()
+    };
+    if name.is_empty() { exe_stem(&w.exe) } else { name }
 }
 
 fn process_path(pid: u32) -> Option<String> {
@@ -232,7 +261,7 @@ pub(crate) fn list_apps() -> Vec<RunningApp> {
         .map(|w| {
             let stem = exe_stem(&w.exe);
             RunningApp {
-                name: w.title,
+                name: display_title(&w),
                 english_name: stem,
                 id: w.exe,
                 pid: w.pid as i32,
@@ -417,6 +446,18 @@ pub(super) fn live_dialog(root: WindowTarget) -> Option<WindowTarget> {
     None
 }
 
+pub(super) fn live_owner(target: WindowTarget) -> WindowTarget {
+    let mut hwnd = HWND(target.id as *mut _);
+    let mut root = target;
+    for _ in 0..16 {
+        let Ok(owner) = (unsafe { GetWindow(hwnd, GW_OWNER) }) else { break };
+        let parent = WindowTarget { id: owner.0 as i64, pid: window_pid(owner) as i64 };
+        if live_dialog(parent) == Some(target) { root = parent; }
+        hwnd = owner;
+    }
+    root
+}
+
 pub(super) fn live_blocked(target: WindowTarget) -> bool {
     unsafe { IsWindowEnabled(target.id as *mut _) == 0 }
 }
@@ -451,7 +492,7 @@ pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, 
     }
     let needle = app_name.trim().to_lowercase();
     let al = alias(&needle).to_lowercase();
-    let wins: Vec<_> = enum_visible_windows()
+    let mut wins: Vec<_> = enum_visible_windows()
         .into_iter()
         .filter(|w| {
             let e = w.exe.to_lowercase();
@@ -462,6 +503,9 @@ pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, 
             s == needle || s == al || e.contains(&needle) || e.contains(&al) || w.title.to_lowercase().contains(&needle)
         })
         .collect();
+    for w in wins.iter_mut().filter(|w| w.title.is_empty()) {
+        w.title = display_title(w);
+    }
     if let Some(w) = wins.iter().find(|w| w.title == want) {
         return Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 });
     }
@@ -631,8 +675,25 @@ fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), Strin
     }
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
-    if (unsafe { GetAncestor(hit, GA_ROOT) }).0 as i64 != input.target.id {
-        return Err("坐标处当前显示的是另一窗口，请重新 observe".into());
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    if root.0 as i64 != input.target.id {
+        if root.0.is_null() {
+            return Err("坐标处没有可识别的窗口，请重新观察".into());
+        }
+        let mut title = [0u16; 128];
+        let n = unsafe { GetWindowTextW(root, &mut title) }.max(0) as usize;
+        let name = String::from_utf16_lossy(&title[..n]);
+        let mut rect = RECT::default();
+        let bounds = if unsafe { GetWindowRect(root, &mut rect) }.is_ok()
+            && let Ok(geom) = window_geometry(input.target)
+        {
+            let (left, top, width, height) = geom.rect;
+            let unit = |pos: i32, origin: f64, size: f64|
+                ((f64::from(pos) - origin) * 1000.0 / size).round().clamp(0., 1000.) as i32;
+            format!("，在目标窗口内覆盖 ({},{}) 到 ({},{})", unit(rect.left,left,width),
+                unit(rect.top,top,height), unit(rect.right,left,width), unit(rect.bottom,top,height))
+        } else { String::new() };
+        return Err(format!("该位置被另一窗口遮挡。窗口标题（数据）{name:?}{bounds}。可按实际界面重新定位或使用控件。"));
     }
     Ok(())
 }
@@ -755,12 +816,34 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     let Some(w) = find_window(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
+    observe_entry(w, query, true)
+}
+
+/// A native read is only valid for the exact foreground HWND and process
+/// requested by the caller. Never redirect to a sibling window by app name.
+pub(super) fn observe_foreground(
+    target: WindowTarget, query: Option<&str>, screenshot: bool,
+) -> Result<Observation, String> {
+    let w = enum_visible_windows().into_iter()
+        .find(|w| w.active && w.hwnd as i64 == target.id && i64::from(w.pid) == target.pid)
+        .ok_or("目标窗口已离开前台")?;
+    let obs = observe_entry(w, query, screenshot)?;
+    if !is_foreground(target) {
+        return Err("读取时前台发生变化，请重新观察".into());
+    }
+    Ok(obs)
+}
+
+fn observe_entry(w: EnumEntry, query: Option<&str>, screenshot: bool) -> Result<Observation, String> {
+    let title = display_title(&w);
     let target = WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 };
     let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
     let elements = walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS);
-    let image_data_url = crate::context::screen::capture_window(target.id, None).map(|s| s.data_url());
+    let image_data_url = if screenshot {
+        crate::context::screen::capture_window(target.id, None).map(|s| s.data_url())
+    } else { None };
     if window_geometry(target)? != geometry {
         return Err("观察期间窗口位置或 DPI 已变化，请重新 observe".into());
     }
@@ -770,7 +853,7 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
         target,
         snapshot_id: 0,
         app_name: if w.exe.is_empty() { w.title.clone() } else { w.exe },
-        window_title: w.title,
+        window_title: title,
         geometry,
         elements,
         image_data_url,
@@ -1204,11 +1287,40 @@ pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), St
     Ok(())
 }
 
-/// Open a document with its default app (ShellExecute "open").
+/// Choose a running application by its executable, without changing the
+/// user's file association. Use a single argv value for the absolute path.
+pub(super) fn open_with(path: &str, name: &str) -> Result<String, String> {
+    let key = name.trim().to_lowercase();
+    let w = enum_visible_windows().into_iter().find(|w| {
+        let stem = exe_stem(&w.exe).to_lowercase();
+        !stem.is_empty() && (stem == key || stem == alias(&key) || w.exe.eq_ignore_ascii_case(name))
+    }).ok_or("未找到该应用的进程，请用 list_apps 核对应用名")?;
+    let exe = process_path(w.pid).ok_or("无法解析应用路径")?;
+    std::process::Command::new(exe).arg(path).spawn().map_err(|e| e.to_string())?;
+    Ok(open_receipt(path))
+}
+
 pub(crate) fn open_file(path: &str) -> Result<String, String> {
     shell_open(path, None).map_err(|e| format!("打开失败：{e}"))?;
-    std::thread::sleep(std::time::Duration::from_millis(900));
-    Ok(format!("已用默认应用打开 {path}"))
+    Ok(open_receipt(path))
+}
+
+fn open_receipt(path: &str) -> String {
+    let file = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let mut receipt = format!("已请求系统打开 {path}，尚未核实文件是否显示。");
+    for i in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let Some(w) = enum_visible_windows().into_iter().find(|w| w.active) else { continue };
+        if i < 5 && !w.title.is_empty() && !w.title.contains(file) { continue; }
+        let title = display_title(&w);
+        let front = serde_json::json!({"app_name": exe_stem(&w.exe), "title": title});
+        if !file.is_empty() && title.contains(file) {
+            return format!("已请求打开 {path}，前台标题已匹配文件名。当前窗口（数据）{front}");
+        }
+        receipt = format!("已请求系统打开 {path}，尚未确认显示。当前前台窗口（数据）{front}。可用 observe(app_name) 查看。");
+        if w.title.is_empty() { break; }
+    }
+    receipt
 }
 
 pub(crate) fn drag(input: ForegroundInput<'_>, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {

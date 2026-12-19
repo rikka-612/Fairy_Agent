@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Fairy 工作流",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Fairy 的浏览器助手：示范并重放工作流，读取你正在看的网页。",
   "minimum_chrome_version": "120",
   "permissions": [

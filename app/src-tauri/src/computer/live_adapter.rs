@@ -16,7 +16,15 @@ pub(crate) struct LiveEdits {
 pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
 
 #[derive(Default)]
+pub(super) struct DirectState {
+    input: Vec<String>,
+    starts: VecDeque<usize>,
+    focus: Option<WindowTarget>,
+    interrupted: bool,
+}
+#[derive(Default)]
 pub(crate) struct LiveCheckpoint {
+    pub(super) direct: Option<DirectState>,
     pub(crate) source: Option<super::live_opening::Source>,
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
@@ -43,6 +51,77 @@ pub(crate) struct LiveCheckpoint {
 }
 
 impl LiveCheckpoint {
+    pub(crate) fn receive(
+        &mut self,
+        lines: Vec<String>,
+        target: Option<WindowTarget>,
+        interrupted: bool,
+    ) {
+        if !interrupted {
+            self.steps = 0;
+            self.elapsed = Duration::ZERO;
+            self.replans = 0;
+        }
+        let turn = self.direct.get_or_insert_with(DirectState::default);
+        turn.input.extend(lines);
+        turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
+        turn.interrupted = interrupted;
+        self.source = None;
+        self.opening = None;
+        self.question = None;
+        self.blocked = None;
+    }
+
+    pub(crate) fn record_reply(&mut self, text: &str) {
+        self.close_open_calls();
+        self.messages
+            .push(json!({"role":"assistant","content": text}));
+    }
+
+    fn prepare_direct(&mut self, initial: Vec<Value>) {
+        self.close_open_calls();
+        let state = self.direct.as_mut().unwrap();
+        // Keep only complete turns, never split function calls from their results.
+        if self.messages.is_empty() {
+            self.messages.push(initial[0].clone());
+        } else {
+            self.messages[0] = initial[0].clone();
+        }
+        if !state.input.is_empty() {
+            state.starts.push_back(self.messages.len());
+            while state.starts.len() > 12 || (state.starts.len() > 2 && self.messages.len() > 128) {
+                state.starts.pop_front();
+                let trim = state.starts[0] - 1;
+                self.messages.drain(1..1 + trim);
+                for start in &mut state.starts {
+                    *start -= trim;
+                }
+            }
+            if state.interrupted {
+                self.messages.push(json!({"role":"user","content":"（系统）用户在执行中补充了要求。以新要求为准，保留已产生的结果，先核对未确认的操作。"}));
+            }
+            for line in state.input.drain(..) {
+                self.messages.push(json!({"role":"user","content":line}));
+            }
+        }
+        self.drop_old_images();
+        if let Some(name) = self.switching_to.take() {
+            self.messages.push(json!({"role":"user","content":format!("（系统）已切换到 {name}。原窗口的坐标和引用已失效。继续使用已取得的素材和回执。")}));
+        }
+    }
+
+    fn drop_old_images(&mut self) {
+        for message in &mut self.messages {
+            if message["role"] == "user"
+                && message["content"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))
+            {
+                message["content"] = json!("（旧窗口画面已省略）");
+            }
+        }
+    }
+
     fn clear_surface(&mut self) {
         self.source = None;
         self.opening = None;
@@ -61,19 +140,14 @@ impl LiveCheckpoint {
 
     pub(super) fn prepare(&mut self, initial: Vec<Value>) {
         self.generation += 1;
+        if self.direct.is_some() {
+            return self.prepare_direct(initial);
+        }
         // A window change is not a new revision. Keep the original goal and
         // complete call/reply pairs so a successful transfer is not replayed.
         if let Some(name) = self.switching_to.take() {
             self.close_open_calls();
-            for message in &mut self.messages {
-                if message["role"] == "user"
-                    && message["content"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))
-                {
-                    message["content"] = json!("（上个窗口的画面已省略）");
-                }
-            }
+            self.drop_old_images();
             self.messages.push(json!({"role":"user","content":format!(
                 "同一任务已切换到 {name}。上面成功的步骤和暂存数据仍有效，直接完成剩余部分。旧窗口的坐标和控件失效，以下是新窗口的观察。"
             )}));
@@ -168,6 +242,36 @@ impl LiveCheckpoint {
     }
 }
 
+/// At input time Live remembers the actual window, including an owned save
+/// dialog. The application is a starting observation, never a task constraint.
+#[cfg(any(target_os = "macos", windows))]
+fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
+    let w = target.or_else(platform::foreground_window)?;
+    if w.is_desktop() || w.pid == i64::from(std::process::id()) {
+        return None;
+    }
+    platform::window_geometry(w).ok()?;
+    #[cfg(windows)]
+    let w = platform::live_owner(w);
+    let app = platform::list_apps()
+        .into_iter()
+        .find(|a| i64::from(a.pid) == w.pid)?;
+    let name = if app.english_name.is_empty() {
+        app.name
+    } else {
+        app.english_name
+    };
+    let name = match live_window::key(&name).as_str() {
+        "powerpoint" => "PowerPoint".to_owned(),
+        "word" => "Word".to_owned(),
+        "excel" => "Excel".to_owned(),
+        "chrome" => "Chrome".to_owned(),
+        "edge" => "Edge".to_owned(),
+        _ => name,
+    };
+    Some((name, w))
+}
+
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) async fn run_live(
     app: &AppHandle,
@@ -192,14 +296,54 @@ pub(crate) async fn run_live(
     );
     platform::check_permission()?;
     crate::live::wait_dispatch(app, &run.key).await?;
-    let saved = run
-        .checkpoint
-        .resume_window(|t| platform::window_geometry(t).is_ok());
+    let direct = run.checkpoint.direct.is_some();
+    let saved = if let Some(state) = &run.checkpoint.direct {
+        let target = state.focus.or(run.checkpoint.window);
+        let binding = tokio::task::spawn_blocking(move || front_binding(target))
+            .await
+            .map_err(|e| e.to_string())?;
+        run.checkpoint.clear_surface();
+        match binding {
+            Some((name, w)) => {
+                run.app = name;
+                Ok(Some(w))
+            }
+            None => {
+                // Start with the normal catalog. The agent can answer, inspect
+                // applications or switch to one even when no window is focused.
+                run.checkpoint.window = None;
+                run.checkpoint.pid = None;
+                let result = execute_loop(
+                    app,
+                    &run.key,
+                    "桌面",
+                    &run.goal,
+                    &run.stop,
+                    Some(&mut run.checkpoint),
+                )
+                .await;
+                let Some((name, w)) = run.checkpoint.next_window.take() else {
+                    return result;
+                };
+                run.app = name.clone();
+                run.checkpoint.switching_to = Some(name);
+                Ok(Some(w))
+            }
+        }
+    } else {
+        run.checkpoint
+            .resume_window(|t| platform::window_geometry(t).is_ok())
+    };
     let name = run.app.clone();
     let marked = run.reference.is_some();
-    let binding = tokio::task::spawn_blocking(move || live_window::prepare(&name, saved?, marked))
-        .await
-        .map_err(|e| e.to_string())?;
+    let binding = tokio::task::spawn_blocking(move || {
+        if direct && let Some(w) = saved.clone()? {
+            return Ok(live_window::Binding::Window(w));
+        }
+        live_window::prepare(&name, saved?, marked)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let resolved = match binding {
         Ok(live_window::Binding::Window(w)) => Ok(w),
         Ok(live_window::Binding::Launch { program, identity }) => {
@@ -259,8 +403,9 @@ pub(crate) async fn run_live(
         crate::live::invalidate_view(app, &run.key);
     };
     // Session resumption and mark references are relative to the original job.
-    run.checkpoint.window = Some(home);
-    run.checkpoint.pid = Some(home.pid);
+    let resume = if direct { window } else { home };
+    run.checkpoint.window = Some(resume);
+    run.checkpoint.pid = Some(resume.pid);
     run.checkpoint.next_window = None;
     run.checkpoint.switching_to = None;
     if window != home {
@@ -313,7 +458,9 @@ async fn run_segment(
         );
         crate::live::wait_dispatch(app, &run.key).await?;
     }
+    trace.event("overlay_starting", json!({}));
     crate::cu_overlay::start(app, &run.key, current, true);
+    trace.event("overlay_scheduled", json!({}));
     let started = std::time::Instant::now();
     let result = execute_loop(
         app,

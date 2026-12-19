@@ -337,8 +337,12 @@ pub fn show_standalone(app: &AppHandle) {
     let Some(dock) = dock_window(app) else { return };
     let main = panel(app);
     let k = crate::uiscale::k(dock.scale_factor().unwrap_or(1.0));
-    let spot = LAST_SPOT.lock().unwrap().or_else(|| {
-        let anchor = state.inner.lock().unwrap().anchor.or_else(|| default_anchor(app))?;
+    // Monitor and cursor queries may synchronously wait for the UI thread.
+    // Do not hold either mutex while it handles overlay/window events.
+    let last_spot = *LAST_SPOT.lock().unwrap();
+    let spot = last_spot.or_else(|| {
+        let anchor = state.inner.lock().unwrap().anchor;
+        let anchor = anchor.or_else(|| default_anchor(app))?;
         let home = (anchor.0 + (LAUNCHER_EYE_CX * k).round() as i32, anchor.1 + (LAUNCHER_EYE_CY * k).round() as i32);
         Some(edge_spot(&main, home, k))
     });

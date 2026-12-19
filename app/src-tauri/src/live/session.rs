@@ -1,5 +1,5 @@
-//! Live's session owns actual state. The Director proposes a desired state.
-//! Only one pending model request and one desktop run may overlap.
+//! One serial desktop writer per session. Direct mode forwards original utterances.
+//! The Director scheduler is retained for opt-in comparisons.
 use super::{
     plan::{Brief, Plan, Resolved},
     visual::{Frame, Views},
@@ -238,6 +238,7 @@ struct InFlight {
 }
 
 pub(super) struct Session {
+    pub(super) direct: bool,
     #[cfg(windows)]
     edits: crate::computer::SharedEdits,
     pub board: super::ink::Board,
@@ -277,6 +278,7 @@ impl Session {
     pub fn new(id: u64, foreground: String) -> Self {
         Self {
             id,
+            direct: false,
             board: Default::default(),
             #[cfg(windows)]
             edits: Default::default(),
@@ -362,6 +364,15 @@ impl Session {
         if let Some(i) = self.current {
             self.jobs[i].history.opening = None;
         }
+        // Never dispatch a speculative action after a correction. The old
+        // writer owns the checkpoint until it returns, including late receipts.
+        if self.direct {
+            if let Some(active) = &self.running {
+                active.stop.store(true, Ordering::SeqCst);
+            }
+            self.question.clear();
+            self.feedback.clear();
+        }
         self.board.expire();
         self.inbox.push_back(Utterance {
             board: self.board.clone(),
@@ -369,7 +380,11 @@ impl Session {
             window,
             text: text.to_owned(),
             current: self.current,
-            views: self.views.snapshot(),
+            views: if self.direct {
+                None
+            } else {
+                self.views.snapshot()
+            },
             foreground: self.foreground.clone(),
             source: self.source,
         });
@@ -565,8 +580,80 @@ impl Session {
         }
     }
 
+    /// Keep one conversation and one card. A new dispatch key cancels stale
+    /// actions without replacing the conversation or waiting for another LLM.
+    fn direct_run(&mut self) -> Option<Run> {
+        if self.interactive || self.speaking || self.running.is_some() || self.inbox.is_empty() {
+            return None;
+        }
+        let last = self.inbox.back()?;
+        let window = last.window;
+        let mut lines = Vec::new();
+        for input in self.inbox.drain(..) {
+            remember(&mut self.recent, format!("你 · {}", input.text));
+            lines.push(input.text);
+        }
+        let goal = lines.join("\n");
+        if self.current.is_none() {
+            let task = Brief {
+                id: "live".into(),
+                app: String::new(),
+                objective: String::new(),
+                target: None,
+                acceptance: vec![],
+                requirements: vec![],
+                preserve: vec![],
+                marks: vec![],
+            };
+            self.jobs.clear();
+            self.jobs.push(Job::new(task));
+            self.current = Some(0);
+        }
+        self.order = VecDeque::from([0]);
+        let j = &mut self.jobs[0];
+        let mut checkpoint = std::mem::take(&mut j.history);
+        let continuing = j.card.phase == Phase::Running;
+        if !continuing {
+            j.card.steps.clear();
+        }
+        checkpoint.receive(lines, window, continuing);
+        #[cfg(windows)]
+        {
+            checkpoint.edits = self.edits.clone();
+        }
+        self.serial += 1;
+        let key = format!("live:{}:{}", self.id, self.serial);
+        let stop = Arc::new(AtomicBool::new(false));
+        j.card.task.objective = goal.clone();
+        j.card.task.app = self.foreground.clone();
+        j.card.phase = Phase::Running;
+        j.card.result.clear();
+        j.card.question.clear();
+        self.running = Some(InFlight {
+            key: key.clone(),
+            job: 0,
+            revision: j.card.revision,
+            stop: stop.clone(),
+        });
+        super::Trace::run(Some(&key)).record("run_scheduled",
+            json!({"direct":true,"interrupted_previous":continuing,"target":super::trace::window(window)}),
+            || json!({"input":goal}));
+        Some(Run {
+            key,
+            app: self.foreground.clone(),
+            reference: None,
+            goal,
+            acceptance: vec![],
+            stop,
+            checkpoint,
+        })
+    }
+
     pub fn poll(&mut self) -> (Option<Request>, Option<Run>) {
         self.sequence += 1;
+        if self.direct {
+            return (None, self.direct_run());
+        }
         if self.deciding.is_some() {
             return (None, None);
         }
@@ -972,6 +1059,12 @@ impl Session {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.jobs[i].card.task.app)
                 .to_owned();
+            if self.direct {
+                if let Some(i) = self.current {
+                    self.jobs[i].card.task.app.clone_from(&self.foreground);
+                }
+                return;
+            }
             self.source = "observed";
             self.views.record(frame);
         }
@@ -1077,6 +1170,17 @@ impl Session {
         // Keep real tool receipts even from an interrupted run, but never its conclusion.
         if active.stop.load(Ordering::SeqCst) {
             return;
+        }
+        if self.direct {
+            self.order.clear();
+            let text = blocked
+                .as_ref()
+                .or(question.as_ref())
+                .unwrap_or_else(|| match &outcome {
+                    Ok(s) | Err(s) => s,
+                });
+            remember(&mut self.recent, format!("Fairy · {text}"));
+            j.history.record_reply(text);
         }
         if let Some(reason) = blocked {
             j.card.phase = Phase::Paused;
