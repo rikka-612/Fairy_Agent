@@ -65,6 +65,8 @@ impl Brief {
 pub(super) struct Plan {
     pub confirm_args: serde_json::Value,
     pub tasks: Vec<Brief>,
+    preserve: Vec<String>,
+    requirements: Vec<String>,
     pub order: Option<Vec<String>>,
     pub retire: Vec<String>,
     pub handoff: String,
@@ -109,7 +111,14 @@ impl Plan {
                     }
                 }
             }
-            serde_json::from_value(plan)
+            // Some Director responses put shared constraints beside "tasks".
+            // Keep them on every affected brief, including through revisions.
+            let mut plan: Self = serde_json::from_value(plan)?;
+            for task in &mut plan.tasks {
+                task.preserve.extend_from_slice(&plan.preserve);
+                task.requirements.extend_from_slice(&plan.requirements);
+            }
+            Ok::<_, serde_json::Error>(plan)
         };
         parse().map_err(|_| "没有得到完整的任务安排，请重新说一次。".into())
     }
@@ -156,8 +165,13 @@ impl Plan {
                 if task.target.is_none() {
                     task.target.clone_from(target);
                 }
-                if !task.app.is_empty() && !task.app.eq_ignore_ascii_case(app) {
-                    return Err("目标应用和原工作不一致，请确认要切到哪项工作。".into());
+                // Keep the checkpoint bound to the original document. The executor
+                // can visit a new application without rebinding that window.
+                let destination = task.app.trim();
+                if !destination.is_empty() && !destination.eq_ignore_ascii_case(app) {
+                    task.requirements.push(format!(
+                        "本次调整指定的应用为 {destination}，需要操作它时用 switch_app 切换。"
+                    ));
                 }
                 task.app = app.clone();
                 i

@@ -351,6 +351,24 @@ fn bind_batch(value: &mut Value, obs: &Observation, foreground: &mut bool) -> Re
     object.values_mut().try_for_each(|item| bind_batch(item, obs, foreground))
 }
 
+fn sends_escape(step: &Value) -> bool {
+    let Some(tool) = step.as_object().and_then(step_tool) else {
+        return false;
+    };
+    if !matches!(tool, "press_key" | "hotkey" | "send_hotkey") {
+        return false;
+    }
+    let args = step.get(tool).or_else(|| step.get("args")).unwrap_or(step);
+    let is_escape = |v: &Value| {
+        v.as_str()
+            .is_some_and(|k| k.eq_ignore_ascii_case("escape") || k.eq_ignore_ascii_case("esc"))
+    };
+    is_escape(&args["key"])
+        || args["keys"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(is_escape))
+}
+
 fn normalize_step_tool(fields: &mut serde_json::Map<String, Value>) -> Result<(), String> {
     for (alias, tool) in [
         ("ax_set_value", "set_value"),
@@ -1083,7 +1101,7 @@ impl Driver {
             payload["steps"] = json!([step]);
             if last && let Some(request) = &observe { payload["observe"] = request.clone(); }
             let _lease = if foreground {
-                Some(ForegroundLease::enter(Some(app), None, false).map_err(|e| not_sent(&e.message))?)
+                Some(ForegroundLease::enter(Some(app), None, sends_escape(step)).map_err(|e| not_sent(&e.message))?)
             } else { None };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
@@ -1111,7 +1129,8 @@ impl Driver {
         }
         let (payload, needs_foreground) = prepare_run_steps(obs, args)?;
         let _lease = if needs_foreground {
-            Some(ForegroundLease::enter(app, None, false).map_err(|e| e.message)?)
+            let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));
+            Some(ForegroundLease::enter(app, None, escape).map_err(|e| e.message)?)
         } else {
             None
         };
@@ -1480,7 +1499,7 @@ async fn execute(
         _ => return Err(invalid("未知投递模式")),
     };
     let mut lease = if foreground {
-        Some(ForegroundLease::enter(app, None, matches!(args["key"].as_str(), Some("esc" | "escape")))?)
+        Some(ForegroundLease::enter(app, None, args["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape")))?)
     } else {
         None
     };

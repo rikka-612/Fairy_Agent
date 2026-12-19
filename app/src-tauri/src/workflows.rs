@@ -651,17 +651,7 @@ impl Workflows {
         title: &str,
         preview: bool,
     ) -> Option<Value> {
-        let browser = match app {
-            "Google Chrome" => Browser::Chrome,
-            "Microsoft Edge" => Browser::Edge,
-            _ => return None,
-        };
-        let peer = {
-            let runtime = self.runtime.lock().unwrap();
-            (runtime.identity.as_ref()?.browser == browser)
-                .then(|| runtime.peer.clone())
-                .flatten()?
-        };
+        let peer = self.observed_peer(app)?;
         let page = peer
             .request(
                 json!({"type":"read_observed_tab", "title":title, "preview":preview}),
@@ -674,6 +664,46 @@ impl Workflows {
         }
         web_url(page["url"].as_str()?)?;
         Some(page)
+    }
+
+    fn observed_peer(&self, app: &str) -> Option<Arc<Peer>> {
+        let browser = match app {
+            "Google Chrome" => Browser::Chrome,
+            "Microsoft Edge" => Browser::Edge,
+            _ => return None,
+        };
+        {
+            let runtime = self.runtime.lock().unwrap();
+            (runtime.identity.as_ref()?.browser == browser)
+                .then(|| runtime.peer.clone())
+                .flatten()
+        }
+    }
+
+    pub(crate) async fn observed_image(&self, app: &str, page: &Value, src: &str) -> Option<Vec<u8>> {
+        let peer = self.observed_peer(app)?;
+        let mut transfer = None::<String>;
+        let mut offset = 0;
+        let mut bytes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = peer.request(json!({"type":"read_observed_image","title":page["title"],"page":page["url"],"src":src,
+                "transfer":transfer,"offset":offset}), deadline.checked_duration_since(Instant::now())?).await.ok()?;
+            let id = reply["transfer"].as_str()?;
+            if transfer.as_ref().is_some_and(|t| t != id) {
+                return None;
+            }
+            transfer = Some(id.to_owned());
+            let part = reply["part"].as_str().filter(|s| !s.is_empty())?;
+            offset += part.len();
+            bytes.extend(STANDARD.decode(part).ok()?);
+            if bytes.len() > 32 * 1024 * 1024 {
+                return None;
+            }
+            if reply["done"].as_bool()? {
+                return Some(bytes);
+            }
+        }
     }
 
     async fn connected_peer(&self) -> Result<Arc<Peer>, String> {

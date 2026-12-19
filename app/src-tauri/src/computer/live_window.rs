@@ -131,6 +131,18 @@ impl Browsers {
         if Some(first) == self.front || matches.clone().next().is_none() {
             return Ok(first);
         }
+        // The Live panel can take focus before the first input. In that case
+        // use the topmost on-screen window of the requested browser, just as
+        // activating the browser would. A saved binding still wins in resolve.
+        if self
+            .front
+            .is_some_and(|w| w.pid == i64::from(std::process::id()))
+            && let Some(w) = std::iter::once(first)
+                .chain(matches.clone())
+                .find(|&w| platform::live_on_screen(w))
+        {
+            return Ok(w);
+        }
         matches
             .find(|w| Some(*w) == self.front)
             .ok_or_else(|| format!("有多个 {name} 窗口。请把要操作的窗口切到前台后告诉我继续。"))
@@ -311,6 +323,70 @@ pub(super) async fn before_tool(
     Ok(())
 }
 
+pub(super) fn key(app: &str) -> String {
+    match norm_app(browser_name(app).unwrap_or(app)).as_str() {
+        "microsoftpowerpoint" | "powerpnt" | "ppt" => "powerpoint".into(),
+        "microsoftword" | "winword" => "word".into(),
+        "microsoftexcel" => "excel".into(),
+        other => other.into(),
+    }
+}
+
+pub(super) fn wants_switch(tool: &str, args: &Value, current: &str) -> bool {
+    tool == "switch_app"
+        || tool == "observe"
+            && (args["app_name"].as_str().is_some_and(|a| {
+                !a.trim().is_empty() && !is_desktop_name(a) && key(a) != key(current)
+            }) || args["title"].as_str().is_some_and(|t| !t.trim().is_empty()))
+}
+
+pub(super) async fn destination(
+    app: &AppHandle,
+    task: &str,
+    args: &Value,
+    visited: &std::collections::HashMap<String, WindowTarget>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(String, WindowTarget), String> {
+    let mut name = args["app_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if key(&name) == "powerpoint" {
+        name = "PowerPoint".into();
+    }
+    let saved = visited.get(&key(&name)).copied();
+    let title = args["title"].as_str().unwrap_or("").trim().to_owned();
+    let label = name.clone();
+    let binding = tokio::task::spawn_blocking(move || {
+        if !title.is_empty() {
+            if label.is_empty() || is_desktop_name(&label) {
+                return Err("需要应用名称".into());
+            }
+            return platform::named_target(&label, &title).map(Binding::Window);
+        }
+        if let Some(w) = saved {
+            platform::window_geometry(w)
+                .map_err(|_| "上次操作的窗口已关闭，请用 list_windows 选择目标标题")?;
+        }
+        prepare(&label, saved, false)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    crate::live::wait_dispatch(app, task).await?;
+    let w = match binding {
+        Binding::Window(w) => w,
+        Binding::Launch { program, identity } => {
+            let flag = stop.clone();
+            tokio::task::spawn_blocking(move || launch(&program, &identity, &flag))
+                .await
+                .map_err(|e| e.to_string())??
+        }
+    };
+    guard(Some(active(w)), None, stop).await?;
+    Ok((name, w))
+}
+
 // Live does not hand a URL to the OS default handler or open an isolated
 // browser. Use the address bar of the bound window. Remove cross-window
 // launchers, scripts and implicit re-resolution by name for the same reason.
@@ -330,10 +406,20 @@ pub(super) fn tools(list: &mut Vec<Value>) {
                 | "quit_app"
                 | "window_control"
                 | "wait_for"
-                | "list_apps"
-                | "list_windows"
         )
     });
+    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载专用工具。单独调用，下一轮再操作。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
+    for t in list {
+        if t["function"]["name"] == "observe" {
+            t["function"]["description"] = json!(
+                "观察当前窗口并获取最新快照，query 可过滤控件。传其他应用或窗口标题可直接切换，切换会自动重新观察。"
+            );
+            t["function"]["parameters"]["properties"]["app_name"] =
+                json!({"type":"string","description":"当前应用或任务需要的其他应用"});
+            t["function"]["parameters"]["properties"]["title"] =
+                json!({"type":"string","description":"切换到已有窗口时填唯一标题，通常省略"});
+        }
+    }
 }
 
 #[cfg(test)]
@@ -485,7 +571,41 @@ mod tests {
     }
 
     #[test]
-    fn planner_cannot_launch_another_app_or_run_an_unbound_script() {
+    fn switch_is_explicit_or_a_new_observation_target() {
+        assert!(wants_switch(
+            "switch_app",
+            &json!({"app_name":"Word"}),
+            "Chrome"
+        ));
+        assert!(wants_switch(
+            "observe",
+            &json!({"app_name":"PowerPoint"}),
+            "Chrome"
+        ));
+        assert!(wants_switch(
+            "observe",
+            &json!({"app_name":"PowerPoint","title":"second"}),
+            "PowerPoint"
+        ));
+        assert!(!wants_switch(
+            "observe",
+            &json!({"app_name":"Google Chrome"}),
+            "Chrome"
+        ));
+        assert!(!wants_switch(
+            "observe",
+            &json!({"app_name":"PowerPnt.exe"}),
+            "Microsoft PowerPoint"
+        ));
+        assert!(!wants_switch(
+            "click",
+            &json!({"app_name":"Word"}),
+            "Chrome"
+        ));
+    }
+
+    #[test]
+    fn switching_apps_uses_the_live_binder() {
         let mut tools = computer_tools();
         super::tools(tools.as_array_mut().unwrap());
         let has = |name: &str| {
@@ -495,7 +615,7 @@ mod tests {
                 .iter()
                 .any(|t| t["function"]["name"] == name)
         };
-        assert!(has("observe") && has("send_hotkey") && has("type_text"));
+        assert!(has("switch_app") && has("observe") && has("send_hotkey") && has("type_text"));
         assert!(!has("open_app") && !has("open_url") && !has("run_script"));
         assert!(ensure(WindowTarget::DESKTOP, &AtomicBool::new(false)).is_err());
     }

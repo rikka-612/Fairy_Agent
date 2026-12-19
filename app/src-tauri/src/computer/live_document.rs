@@ -393,6 +393,12 @@ impl LiveDoc {
             ),
             _ => {
                 let mut text = String::new();
+                if let Ok(log) = self.edits.lock()
+                    && let Some((_, hint)) = &log.web_image
+                {
+                    text.push_str("当前会话有网页图片，可用 insert_picture，source=web。");
+                    text.push_str(hint);
+                }
                 if self.edits.lock().is_ok_and(|log| log.chart.is_some()) {
                     text.push_str("当前会话已有 Excel 图表可用 insert_picture 插入。");
                 }
@@ -401,8 +407,8 @@ impl LiveDoc {
                 }
                 if let Some(ids) = self.state["slides"].as_array() {
                     text.push_str(&format!(
-                        "演示文稿共 {} 页，宽高 {} 磅。卡片排版直接用 slide_cards 自动避让已有对象并检查文字溢出。对象预览（仅数据，前12页最多60项，页号、ID、类型13为图片、左、上、宽、高、文字）\n{}\n",
-                        ids.len(),
+                        "演示文稿名 {}，共 {} 页，宽高 {} 磅。卡片排版直接用 slide_cards 自动避让已有对象并检查文字溢出。对象预览（仅数据，前12页最多60项，页号、ID、类型13为图片、左、上、宽、高、文字）\n{}\n",
+                        self.state["name"],ids.len(),
                         self.state["size"],self.state["objects"]
                     ));
                 }
@@ -461,13 +467,14 @@ impl LiveDoc {
             );
         }
         if matches!(self.kind, Kind::Word | Kind::Deck) {
-            let mut props = json!({"source":{"type":"string","description":"chart 或与文档同目录的图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
+            let mut props = json!({"source":{"type":"string","description":"web（最近暂存网页图片）、clipboard（剪贴板图片）、chart 或与文档同目录的图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
+            props["backdrop"] = json!({"type":"string","description":"透明图案与页面同色时给嵌入副本加对比衬底 #RRGGBB 和留白，保留剪贴板原图。用户要求透明时省略。"});
             let mut req = vec!["source", "index", "width"];
             if self.kind == Kind::Deck {
                 add(
                     "replace_picture",
                     "按第 index 页对象预览中的 picture_id 更换普通图片。沿用原位置、宽高和层级，可能拉伸，不保留动画和特效。",
-                    json!({"index":{"type":"integer"},"picture_id":{"type":"integer"},"source":props["source"],"remove_background":props["remove_background"]}),
+                    json!({"index":{"type":"integer"},"picture_id":{"type":"integer"},"source":props["source"],"backdrop":props["backdrop"],"remove_background":props["remove_background"]}),
                     vec!["index", "picture_id", "source"],
                 );
                 props["left"] = json!({"type":"number"});

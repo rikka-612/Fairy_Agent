@@ -465,6 +465,38 @@ impl CdpSession {
         Ok(())
     }
 
+    // Chromium can reach CDNs that reject the OS TLS stack. Read only the
+    // requested resource, without navigating or executing server content.
+    pub(super) fn image_bytes(&mut self, url: &str, max: usize, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let frame = self.call("Page.getFrameTree", json!({}))?;
+        let response = self.call("Network.loadNetworkResource", json!({
+            "frameId":frame["frameTree"]["frame"]["id"], "url":url,
+            "options":{"disableCache":false,"includeCredentials":false}
+        }))?;
+        let resource = &response["resource"];
+        let Some(handle) = resource["stream"].as_str() else {
+            return Err(format!("浏览器取图失败 {} {}",resource["httpStatusCode"],resource["netErrorName"]));
+        };
+        let mut bytes = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            let chunk = self.call("IO.read",json!({"handle":handle,"size":262144}))?;
+            let data = chunk["data"].as_str().ok_or("无图片数据")?;
+            if chunk["base64Encoded"] == true {
+                bytes.extend(STANDARD.decode(data).map_err(|_|"浏览器返回图片数据损坏")?);
+            } else {
+                bytes.extend_from_slice(data.as_bytes());
+            }
+            if bytes.len()>max {return Err("图片过大".into());}
+            if chunk["eof"] == true {
+                let _ = self.call("IO.close",json!({"handle":handle}));
+                return Ok(bytes);
+            }
+            if data.is_empty() {break;}
+        }
+        Err("图片读取被中断".into())
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;

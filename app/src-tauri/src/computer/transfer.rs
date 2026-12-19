@@ -1,0 +1,347 @@
+//! One browser image can be staged for Office, copied or saved without driving a context menu.
+use super::*;
+use image::{DynamicImage, ImageFormat, ImageReader};
+use std::{
+    io::{Cursor, Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) fn decode(input: impl Read) -> Result<DynamicImage, String> {
+    let mut data = Vec::new();
+    input
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > MAX_BYTES {
+        return Err("图片超过 32 MB".into());
+    }
+    let mut reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_height = Some(16384);
+    limits.max_image_width = Some(16384);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|_| "无法解码图片，可能需要使用浏览器复制图片或选择其他来源")?;
+    if image.width() as u64 * image.height() as u64 > 16_000_000 {
+        return Err("图片超过 1600 万像素".into());
+    }
+    Ok(image)
+}
+// Treat SVG strictly as an image (no document navigation or inline markup).
+// Chromium's image decoder also handles modern browser formats such as AVIF.
+fn browser_decode(
+    src: &str,
+    direct: Result<Vec<u8>, String>,
+    stop: &AtomicBool,
+) -> Result<DynamicImage, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if let Ok(data) = &direct
+        && let Ok(img) = decode(&data[..])
+    {
+        return Ok(img);
+    }
+    if stop.load(Ordering::SeqCst) {
+        return Err("已停止".into());
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "fairy-image-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let mut renderer = cdp::CdpSession::launch_preview(&dir, stop)?;
+        let data = match direct {
+            Ok(bytes) => bytes,
+            Err(e) => renderer
+                .image_bytes(src, MAX_BYTES, stop)
+                .map_err(|err| format!("{e}。{err}"))?,
+        };
+        let head = String::from_utf8_lossy(&data[..data.len().min(4096)]);
+        let mime = if head.contains("<svg") {
+            "image/svg+xml"
+        } else if data.get(4..12) == Some(b"ftypavif") {
+            "image/avif"
+        } else {
+            return decode(&data[..]);
+        };
+        let expression=r#"(async()=>{
+            const img=new Image();
+            img.src="data:MIME;base64,BYTES";
+            await img.decode();
+            const w=img.naturalWidth,h=img.naturalHeight;
+            if (!w||!h) throw Error("图片没有尺寸");
+            const canvas=document.createElement("canvas");
+            const scale=Math.min(4096/Math.max(w,h),img.src.startsWith("data:image/svg")?Math.max(1,1280/Math.max(w,h)):1);
+            canvas.width=Math.max(1,Math.round(w*scale));
+            canvas.height=Math.max(1,Math.round(h*scale));
+            canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);
+            return canvas.toDataURL("image/png").split(",")[1];
+        })()"#.replace("MIME",mime).replace("BYTES",&STANDARD.encode(data));
+        let value = renderer.evaluate(&expression, true)?;
+        let png = STANDARD
+            .decode(value.as_str().ok_or("浏览器未返回图片")?)
+            .map_err(|_| "图片解码失败")?;
+        decode(&png[..])
+    })();
+    let _ = std::fs::remove_dir_all(dir);
+    result
+}
+
+/// Transparent one-colour artwork is easily mistaken for an empty image
+/// on a background of the same colour. Keep the source pixels intact.
+pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
+    let mut clear = 0u64;
+    let mut visible = 0u64;
+    let mut light = 0u64;
+    let mut dark = 0u64;
+    for p in pic.pixels() {
+        let [r, g, b, a] = p.0;
+        if a < 16 {
+            clear += 1;
+            continue;
+        }
+        visible += 1;
+        if r.min(g).min(b) > 225 {
+            light += 1;
+        }
+        if r.max(g).max(b) < 40 {
+            dark += 1;
+        }
+    }
+    if visible == 0 {
+        return "图片没有可见像素，请改选其他图片。";
+    }
+    if clear * 20 < visible {
+        return "";
+    }
+    if light * 100 >= visible * 98 {
+        "透明底白色图案。在白色页面上不可见，插入浅色页面请用 backdrop 指定深色衬底（如 #163C83），无需再次复制。"
+    } else if dark * 100 >= visible * 98 {
+        "透明底深色图案。插入深色页面请用 backdrop 指定浅色衬底。"
+    } else {
+        ""
+    }
+}
+
+pub(super) fn schema() -> Value {
+    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG。Windows Live 三者均暂存为 web，可 switch_app 后直接 insert_picture(source=web)，不必操作右键菜单或再读剪贴板。","parameters":{"type":"object","properties":{
+        "index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
+        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"下载目标 PNG 绝对路径或下载目录下的文件名，默认自动命名，不覆盖"}
+    },"required":["action"]}}})
+}
+
+fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
+    let images = page["images"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let selected = if let Some(i) = args["index"].as_u64() {
+        let item = i
+            .checked_sub(1)
+            .and_then(|i| images.get(i as usize))
+            .ok_or("图片编号不在当前网页清单内，请重新观察")?;
+        Some(
+            item["url"]
+                .as_str()
+                .ok_or("这张图没有可下载的地址，请用浏览器复制图片")?,
+        )
+    } else {
+        None
+    };
+    let src = args["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(selected)
+        .ok_or("需要图片编号或图片地址")?;
+    if selected.is_some_and(|s| s != src) {
+        return Err("图片清单已变化，请重新观察".into());
+    }
+    if !images.iter().any(|i| i["url"] == src)
+        && page["url"] != src
+        && !goal.contains(src)
+        && !page["links"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| i["url"] == src))
+    {
+        return Err("当前页面没有找到该图片地址，请先读页面或重新选择".into());
+    }
+    let url = reqwest::Url::parse(src).map_err(|_| "无效图片网址")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("需要 HTTP(S) 图片地址".into());
+    }
+    Ok(src.into())
+}
+
+async fn fetch(src: &str) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(src)
+        .header("Accept", "image/png,image/jpeg,image/webp,image/*")
+        .send()
+        .await
+        .map_err(|_| "系统网络请求失败")?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "图片请求返回 {}，请改用浏览器复制图片",
+            resp.status()
+        ));
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取图片失败")? {
+        if chunk.len() + data.len() > MAX_BYTES {
+            return Err("图片超过 32 MB".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+fn destination(app: &AppHandle, args: &Value) -> Result<PathBuf, String> {
+    let path = args["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "Fairy-{}.png",
+            chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
+        ))
+    });
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("请提供 PNG 文件名或完整路径".into());
+    }
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    if path.components().count() != 1 {
+        return Err("请提供完整路径".into());
+    }
+    Ok(app
+        .path()
+        .download_dir()
+        .map_err(|e| e.to_string())?
+        .join(path))
+}
+
+pub(super) async fn web_image(
+    app: &AppHandle,
+    obs: Option<&Observation>,
+    args: &Value,
+    goal: &str,
+    stop: &Arc<AtomicBool>,
+    #[cfg(windows)] edits: Option<SharedEdits>,
+) -> Result<String, String> {
+    let obs = obs.ok_or("请先观察浏览器窗口")?;
+    let action = args["action"].as_str().unwrap_or("copy");
+    let save = match action {
+        "download" => Some(destination(app, args)?),
+        "copy" | "stage" => None,
+        _ => return Err("未知图片操作".into()),
+    };
+    let workflows = &app.state::<App>().workflows;
+    let page = browser_route::observed_page(workflows, obs, false)
+        .await
+        .unwrap_or_default();
+    let src = select(&page, args, goal)?;
+    let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
+    let read = async {
+        if let Some(bytes) = workflows.observed_image(browser, &page, &src).await {
+            Ok(bytes)
+        } else {
+            fetch(&src).await
+        }
+    };
+    let data = tokio::select! {r=read=>r,_=until_stopped(stop)=>return Err("已停止".into())};
+    if platform::foreground_window() != Some(obs.target) {
+        return Err("浏览器窗口已切换，请重新观察".into());
+    }
+    let copy = action == "copy"
+        || (action == "stage" && {
+            #[cfg(windows)]
+            {
+                edits.is_none()
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
+        });
+    let flag = stop.clone();
+    tokio::task::spawn_blocking(move || {
+        let img = browser_decode(&src, data, &flag)?;
+        let hint = contrast_hint(&img.to_rgba8());
+        let mut summary = format!("已获取图片 {}×{} 像素", img.width(), img.height());
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        if flag.load(Ordering::SeqCst) {
+            return Err("已停止".into());
+        }
+        if let Some(path) = save {
+            let mut file =
+                std::fs::File::create_new(&path).map_err(|e| format!("未创建文件 {e}"))?;
+            if let Err(e) = file.write_all(png.get_ref()).and_then(|_| file.flush()) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e.to_string());
+            }
+            summary.push_str(&format!(
+                "，已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
+                path.display()
+            ));
+        }
+        if copy {
+            crate::kit::clip::write_image(&img)?;
+            summary.push_str("，已复制到剪贴板");
+        }
+        #[cfg(windows)]
+        if let Some(edits) = edits {
+            edits.lock().map_err(|_| "会话已结束")?.web_image = Some((png.into_inner(), hint));
+            summary.push_str(
+                "，已暂存。插入 Office 请直接 switch_app 后调用 insert_picture(source=web)。",
+            );
+        }
+        summary.push_str(hint);
+        Ok(summary)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn picks_exact_page_image_and_detects_changes() {
+        let page = json!({"images":[{"url":"https://example.org/logo.png"}]});
+        assert_eq!(
+            select(&page, &json!({"index":1}), "").unwrap(),
+            "https://example.org/logo.png"
+        );
+        for args in [
+            json!({"index":0}),
+            json!({"index":2}),
+            json!({"index":1,"url":"https://example.org/other"}),
+            json!({"url":"file:///tmp/a"}),
+        ] {
+            assert!(select(&page, &args, "").is_err());
+        }
+        assert!(decode(&b"<html>error</html>"[..]).is_err());
+    }
+}

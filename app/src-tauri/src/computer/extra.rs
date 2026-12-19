@@ -197,7 +197,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
-fn format_windows(app: &str, list: &[(String, bool, bool)]) -> String {
+pub(super) fn format_windows(app: &str, list: &[(String, bool, bool)]) -> String {
     if list.is_empty() {
         return format!("「{app}」现在没有窗口");
     }

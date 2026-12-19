@@ -1,4 +1,4 @@
-//! Session-local chart handoff and raster processing. No system clipboard,
+//! Session-local image handoff and raster processing. No
 //! absolute filenames from the planner, or changes to source image files.
 use super::*;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage, imageops::FilterType};
@@ -209,7 +209,18 @@ impl LiveDoc {
         replace: bool,
     ) -> Res<String> {
         let source = args["source"].as_str().ok_or("缺少图片来源")?;
-        let data = if source == "chart" {
+        let data = if source == "web" {
+            self.edits
+                .lock()
+                .map_err(|_| "会话已结束")?
+                .web_image
+                .as_ref()
+                .map(|(bytes, _)| bytes.clone())
+                .ok_or("请先在浏览器用 web_image 获取图片")?
+        } else if source == "clipboard" {
+            let img = crate::kit::clip::current_image().ok_or("剪贴板里没有可读图片")?;
+            png(img.into_rgba8())?
+        } else if source == "chart" {
             self.edits
                 .lock()
                 .map_err(|_| "会话已结束")?
@@ -220,7 +231,23 @@ impl LiveDoc {
             source_name(source)?;
             read(&self.media_root()?.join(source))?
         };
-        let (pic, mask) = prepare(&data, args, stop)?;
+        let (mut pic, mut mask) = prepare(&data, args, stop)?;
+        if let Some(color) = args["backdrop"].as_str() {
+            let [r, g, b, _] = typography::rgb(color)?.to_le_bytes();
+            let (w, h) = pic.dimensions();
+            let pad = (w.min(h) / 6).max(1);
+            require(
+                u64::from(w + pad * 2) * u64::from(h + pad * 2) <= MAX_PIXELS,
+                "带衬底的图片尺寸过大",
+            )?;
+            let mut surface =
+                RgbaImage::from_pixel(w + pad * 2, h + pad * 2, image::Rgba([r, g, b, 255]));
+            image::imageops::overlay(&mut surface, &pic, pad.into(), pad.into());
+            pic = surface;
+            mask.push_str(&format!("已为嵌入副本添加 {color} 衬底，"));
+        } else {
+            mask.push_str(crate::computer::transfer::contrast_hint(&pic));
+        }
         let ratio = f64::from(pic.height()) / f64::from(pic.width());
         let tmp = Scratch::new()?;
         fs::write(&tmp.0, png(pic)?).map_err(|_| "无法生成嵌入图")?;

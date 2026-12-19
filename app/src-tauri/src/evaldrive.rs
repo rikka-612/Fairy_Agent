@@ -127,6 +127,15 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
     let s = |k: &str| cmd[k].as_str().unwrap_or_default().to_string();
     log!("evaldrive: {}", cmd["op"]);
     match s("op").as_str() {
+        "live_input" => {
+            let session = crate::live::live_open(app.clone()).session;
+            match crate::live::live_input(app.clone(), session, s("message")) {
+                Ok(view) => json!(view),
+                Err(error) => json!({"error":error}),
+            }
+        }
+        "live_state" => json!(crate::live::live_state(app.clone())),
+        "live_stop" => json!(crate::live::live_stop(app.clone(), cmd["session"].as_u64().unwrap_or_default())) ,
         "connect" => {
             let r = tauri::async_runtime::block_on(crate::mail::mail_connect(app.clone(), s("address"), s("password"), Some(s("server")), None));
             json!({"ok": r.ok, "error": r.error})

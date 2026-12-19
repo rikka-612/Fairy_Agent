@@ -8,6 +8,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct LiveEdits {
     pub(super) blank_slide: Option<(String, i32, i32)>,
+    pub(super) web_image: Option<(Vec<u8>, &'static str)>,
     pub(super) chart: Option<Vec<u8>>,
     pub(super) undo: Vec<(String, Value)>,
 }
@@ -20,9 +21,13 @@ pub(crate) struct LiveCheckpoint {
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
     pub blocked: Option<String>,
+    pub(super) next_window: Option<(String, WindowTarget)>,
+    switching_to: Option<String>,
+    pub(super) visited: std::collections::HashMap<String, WindowTarget>,
     pub(super) messages: Vec<Value>,
     pub(super) generation: u64,
     pub(super) steps: usize,
+    pub(super) replans: usize,
     pub(super) elapsed: Duration,
     pub(super) pid: Option<i64>,
     pub(super) window: Option<WindowTarget>,
@@ -38,6 +43,15 @@ pub(crate) struct LiveCheckpoint {
 }
 
 impl LiveCheckpoint {
+    fn clear_surface(&mut self) {
+        self.source = None;
+        self.opening = None;
+        #[cfg(windows)]
+        {
+            self.document = None;
+            self.dialog_result = None;
+        }
+    }
     pub(crate) fn bind_if_empty(&mut self, window: WindowTarget) {
         if self.window.is_none() {
             self.pid = Some(window.pid);
@@ -47,6 +61,24 @@ impl LiveCheckpoint {
 
     pub(super) fn prepare(&mut self, initial: Vec<Value>) {
         self.generation += 1;
+        // A window change is not a new revision. Keep the original goal and
+        // complete call/reply pairs so a successful transfer is not replayed.
+        if let Some(name) = self.switching_to.take() {
+            self.close_open_calls();
+            for message in &mut self.messages {
+                if message["role"] == "user"
+                    && message["content"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))
+                {
+                    message["content"] = json!("（上个窗口的画面已省略）");
+                }
+            }
+            self.messages.push(json!({"role":"user","content":format!(
+                "同一任务已切换到 {name}。上面成功的步骤和暂存数据仍有效，直接完成剩余部分。旧窗口的坐标和控件失效，以下是新窗口的观察。"
+            )}));
+            return;
+        }
         let changed = self.messages.get(1) != initial.get(1);
         if self.messages.is_empty() {
             self.messages = initial;
@@ -143,7 +175,8 @@ pub(crate) async fn run_live(
 ) -> Result<String, String> {
     use crate::live::trace::{Trace, window as trace_window};
     let st = app.state::<App>();
-    let trace = Trace::run(Some(&run.key));
+    let key = run.key.clone();
+    let trace = Trace::run(Some(&key));
     let waiting = std::time::Instant::now();
     trace.event("desktop_lease_wait", json!({}));
     let _lease = tokio::select! {
@@ -186,7 +219,7 @@ pub(crate) async fn run_live(
         }
         Err(e) => Err(e),
     };
-    let window = match resolved {
+    let home = match resolved {
         Ok(w) => w,
         Err(reason) => {
             // Keep a previous binding across retries. A closed document must not
@@ -196,13 +229,60 @@ pub(crate) async fn run_live(
         }
     };
     if let Some((bound, marks)) = &run.reference {
-        if *bound != window {
+        if *bound != home {
             let reason = "圈选所在的窗口与任务窗口不一致，请切回原窗口重新圈选。".to_owned();
             run.checkpoint.blocked = Some(reason.clone());
             return Err(reason);
         }
         run.goal.push_str(&format!("\n用户指代的窗口标注（左上 0,0，右下 1000,1000，箭头从起点到终点）为 {marks}。先用当前观察核实标注所指的对象，不能据此直接点击。位置不明或内容已变化须先询问。"));
     }
+    // Keep the desktop lease and cumulative budgets through every handoff.
+    // Recreate all window-local adapters, snapshot IDs and tools on each hop.
+    let mut window = home;
+    let mut current = run.app.clone();
+    let result = loop {
+        let summary = run_segment(app, run, window, &current).await;
+        if summary.is_err() {
+            break summary;
+        }
+        let Some((name, target)) = run.checkpoint.next_window.take() else {
+            break summary;
+        };
+        trace.event(
+            "app_switch",
+            json!({"from":current,"to":name,"window":trace_window(Some(target))}),
+        );
+        current = name;
+        run.checkpoint.switching_to = Some(current.clone());
+        window = target;
+        run.checkpoint.clear_surface();
+        crate::live::invalidate_view(app, &run.key);
+    };
+    // Session resumption and mark references are relative to the original job.
+    run.checkpoint.window = Some(home);
+    run.checkpoint.pid = Some(home.pid);
+    run.checkpoint.next_window = None;
+    run.checkpoint.switching_to = None;
+    if window != home {
+        run.checkpoint.clear_surface();
+    }
+    #[cfg(windows)]
+    let _ = tokio::task::spawn_blocking(platform::release).await;
+    result
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn run_segment(
+    app: &AppHandle,
+    run: &mut crate::live::Run,
+    window: WindowTarget,
+    current: &str,
+) -> Result<String, String> {
+    use crate::live::trace::{Trace, window as trace_window};
+    let trace = Trace::run(Some(&run.key));
+    run.checkpoint
+        .visited
+        .insert(live_window::key(current), window);
     run.checkpoint.pid = Some(window.pid);
     run.checkpoint.window = Some(window);
     crate::live::wait_dispatch(app, &run.key).await?;
@@ -213,10 +293,10 @@ pub(crate) async fn run_live(
         return Err(reason);
     }
     #[cfg(windows)]
-    if active == window && live_window::browser_name(&run.app).is_none() {
+    if active == window && live_window::browser_name(current).is_none() {
         // Resolve the document after the bound window is brought forward.
         // COM has no general cancellation support. The worker only reads identity.
-        let expected_app = run.app.clone();
+        let expected_app = current.to_owned();
         let fresh = tokio::time::timeout(
             Duration::from_secs(3),
             tokio::task::spawn_blocking(move || window_ops::live_object(window, &expected_app)),
@@ -233,12 +313,12 @@ pub(crate) async fn run_live(
         );
         crate::live::wait_dispatch(app, &run.key).await?;
     }
-    crate::cu_overlay::start(app, &run.key, &run.app, true);
+    crate::cu_overlay::start(app, &run.key, current, true);
     let started = std::time::Instant::now();
     let result = execute_loop(
         app,
         &run.key,
-        &run.app,
+        current,
         &run.goal,
         &run.stop,
         Some(&mut run.checkpoint),
@@ -246,8 +326,6 @@ pub(crate) async fn run_live(
     .await;
     run.checkpoint.elapsed += started.elapsed();
     crate::cu_overlay::end(app);
-    #[cfg(windows)]
-    let _ = tokio::task::spawn_blocking(platform::release).await;
     result
 }
 

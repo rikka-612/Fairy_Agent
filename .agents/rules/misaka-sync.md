@@ -15,3 +15,7 @@ trigger: always_on
 3. **Frontend updates & restarting `Fairy.exe`**:
    - When `app/src/` or `app/src/assets/` changes, run `pnpm exec vite build` in `D:\RikkaAgent\app` first so `dist/` is updated before `cargo build` embeds it into `Fairy.exe`.
    - Stop the old `Fairy.exe` before linking the new one, then launch `D:\RikkaAgent\app\src-tauri\target\debug\Fairy.exe` in **Console Session 1** (via an interactive scheduled task `/IT`, never directly in SSH Session 0).
+
+## Fairy Live and Computer Use acceptance on misaka
+
+Use the actual installed application, its configured model, the user's everyday browser and real websites and documents. Submit a normal natural-language request and verify the visible result independently. For browser-to-document image transfer, use a real source such as the Luckin Coffee website or Google Images. Check the clipboard image, the target document's objects, and the rendered slide. Do not use localhost pages, simulated sites, dummy documents or a mock executor for these tasks.

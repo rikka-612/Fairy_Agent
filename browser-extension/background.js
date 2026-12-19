@@ -976,10 +976,72 @@ async function readObservedTab(message) {
   return page;
 }
 
+// Read the bytes Chrome already loaded. A CDN may require this browser's
+// session or reject a second request from the desktop HTTP stack.
+let imageTransfer;
+async function readObservedImage(message) {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const matches = t => t && t.id === tab.id && t.windowId === tab.windowId &&
+    !t.pendingUrl && t.url === message.page && t.title?.trim() === message.title;
+  if (!matches(tab) || !webUrl(tab.url) || !await hasAccess(webUrl(tab.url))) throw new Error("当前网页已变化");
+  if (!message.transfer) {
+    const page = await readObservedTab({ title: message.title });
+    const image = page.images.find(i => i.url === message.src);
+    if (!image || page.url !== tab.url || !webUrl(image.url) || !await hasAccess(webUrl(image.url))) {
+      throw new Error("找不到当前网页图片");
+    }
+    if ([...runs.values()].some(run => run.tabId === tab.id)) throw new Error("标签页正在运行工作流");
+    const target = { tabId: tab.id };
+    await chrome.debugger.attach(target, "1.3");
+    let data;
+    try {
+      const { frameTree } = await chrome.debugger.sendCommand(target, "Page.getResourceTree");
+      const resource = frameTree.resources?.find(r => r.type === "Image" && r.url === image.url);
+      if (!resource || frameTree.frame.url !== page.url || resource.contentSize > 32 * 1024 * 1024) {
+        throw new Error("当前页面没有缓存该图片");
+      }
+      const result = await chrome.debugger.sendCommand(target, "Page.getResourceContent",
+        { frameId: frameTree.frame.id, url: resource.url });
+      if (result.base64Encoded) {
+        data = result.content;
+      } else {
+        const bytes = new TextEncoder().encode(result.content);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 32768) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+        }
+        data = btoa(binary);
+      }
+    } finally {
+      await chrome.debugger.detach(target).catch(() => {});
+    }
+    if (!data || data.length > 45 * 1024 * 1024 ||
+        !matches((await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0])) {
+      throw new Error("图片过大或当前网页已变化");
+    }
+    const id = crypto.randomUUID();
+    imageTransfer = { id, tab: tab.id, page: tab.url, data, offset: 0 };
+    setTimeout(() => { if (imageTransfer?.id === id) imageTransfer = undefined; }, 20000);
+  }
+  const item = imageTransfer;
+  if (!item || item.tab !== tab.id || item.page !== tab.url ||
+      message.transfer && message.transfer !== item.id || message.offset !== item.offset) {
+    throw new Error("图片传输已过期");
+  }
+  // A bridge frame is at most 512 KiB. Split at a base64 quartet boundary.
+  const part = item.data.slice(item.offset, item.offset + 384 * 1024);
+  item.offset += part.length;
+  const done = item.offset === item.data.length;
+  if (done) imageTransfer = undefined;
+  return { transfer: item.id, part, done };
+}
+
 async function command(message, ws) {
   switch (message.type) {
     case "read_tab":
       return readTab(message);
+    case "read_observed_image":
+      return readObservedImage(message);
     case "read_observed_tab":
       return readObservedTab(message);
     case "start_record":

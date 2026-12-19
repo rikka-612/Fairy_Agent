@@ -339,6 +339,65 @@ mod platform {
         }
     }
 
+    pub(super) fn read_rich(kind: &str) -> Option<String> {
+        let pb = pb();
+        if pb.is_null() {
+            return None;
+        }
+        let ty = if kind == "html" {
+            "public.html"
+        } else {
+            "public.rtf"
+        };
+        unsafe { data_bytes(msg_send![pb, dataForType: ns_string(ty)]) }
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+    pub(super) fn write_rich(kind: &str, value: &str, plain: Option<&str>) -> Result<(), String> {
+        let pb = pb();
+        if pb.is_null() {
+            return Err("打不开剪贴板".into());
+        }
+        let ty = if kind == "html" {
+            "public.html"
+        } else {
+            "public.rtf"
+        };
+        unsafe {
+            let _: isize = msg_send![pb, clearContents];
+        }
+        if !set_data(pb, ty, value.as_bytes())
+            || plain.is_some_and(|s| !set_data(pb, "public.utf8-plain-text", s.as_bytes()))
+        {
+            return Err("写入富文本失败".into());
+        }
+        Ok(())
+    }
+    pub(super) fn write_files(files: &[String]) -> Result<(), String> {
+        let pb = pb();
+        let array = AnyClass::get(c"NSMutableArray").ok_or("无法创建文件列表")?;
+        let url = AnyClass::get(c"NSURL").ok_or("无法创建文件 URL")?;
+        if pb.is_null() {
+            return Err("打不开剪贴板".into());
+        }
+        unsafe {
+            let items: *mut AnyObject = msg_send![array,arrayWithCapacity: files.len()];
+            for file in files {
+                let item: *mut AnyObject = msg_send![url,fileURLWithPath: ns_string(file)];
+                if item.is_null() {
+                    return Err("无效文件路径".into());
+                }
+                let _: () = msg_send![items,addObject:item];
+            }
+            let _: isize = msg_send![pb, clearContents];
+            let ok: bool = msg_send![pb,writeObjects:items];
+            if ok {
+                Ok(())
+            } else {
+                Err("复制文件失败".into())
+            }
+        }
+    }
+
     pub fn write_image(img: &image::DynamicImage) -> Result<(), String> {
         let mut png = std::io::Cursor::new(Vec::new());
         img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
@@ -572,6 +631,75 @@ mod platform {
         out
     }
 
+    fn rich_format(kind: &str) -> u32 {
+        register(if kind == "html" {
+            "HTML Format"
+        } else {
+            "Rich Text Format"
+        })
+    }
+    pub(super) fn read_rich(kind: &str) -> Option<String> {
+        let id = rich_format(kind);
+        if id == 0 || unsafe { IsClipboardFormatAvailable(id) } == 0 || !open() {
+            return None;
+        }
+        let bytes = unsafe { bytes_of(id) };
+        unsafe { CloseClipboard() };
+        let bytes = bytes?;
+        let value = String::from_utf8_lossy(bytes.split(|c| *c == 0).next()?);
+        if kind == "html"
+            && let Some((_, tail)) = value.split_once("<!--StartFragment-->")
+            && let Some((html, _)) = tail.split_once("<!--EndFragment-->")
+        {
+            return Some(html.to_owned());
+        }
+        Some(value.into_owned())
+    }
+    fn publish(format: u32, bytes: &[u8], plain: Option<&str>) -> Result<(), String> {
+        if format == 0 || !open() {
+            return Err("打不开剪贴板".into());
+        }
+        let ok = unsafe {
+            let ok = EmptyClipboard() != 0
+                && put(format, bytes)
+                && plain.is_none_or(|text| {
+                    let data: Vec<_> = text
+                        .encode_utf16()
+                        .chain([0])
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    put(CF_UNICODETEXT, &data)
+                });
+            CloseClipboard();
+            ok
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("剪贴板写入失败".into())
+        }
+    }
+    pub(super) fn write_rich(kind: &str, value: &str, plain: Option<&str>) -> Result<(), String> {
+        let mut data = if kind == "html" {
+            super::html_clipboard(value)
+        } else {
+            value.to_owned()
+        };
+        data.push(char::from(0));
+        publish(rich_format(kind), data.as_bytes(), plain)
+    }
+    pub(super) fn write_files(files: &[String]) -> Result<(), String> {
+        // DROPFILES, pFiles = 20, fWide = TRUE, followed by a double-NUL list.
+        let mut data = vec![0; 20];
+        data[0] = 20;
+        data[16] = 1;
+        for file in files {
+            data.extend(file.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        data.extend([0, 0]);
+        publish(CF_HDROP, &data, None)
+    }
+
     pub fn has_image() -> bool {
         // Check formats without fetching the user's pixels.
         [CF_DIB, 17 /* CF_DIBV5 */, 2 /* CF_BITMAP */, register("PNG")]
@@ -730,6 +858,126 @@ mod platform {
     pub fn save() -> Option<Saved> { None }
     pub fn restore(_: &Saved) {}
     pub fn paste() -> Result<(), String> { Err("当前平台不支持".into()) }
+}
+
+#[cfg(any(windows, test))]
+fn html_clipboard(fragment: &str) -> String {
+    let before = "<html><body><!--StartFragment-->";
+    let after = "<!--EndFragment--></body></html>";
+    let header = |start: usize, end: usize, a: usize, b: usize| {
+        format!(
+            "Version:1.0\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\nStartFragment:{a:010}\r\nEndFragment:{b:010}\r\n"
+        )
+    };
+    let start = header(0, 0, 0, 0).len();
+    let a = start + before.len();
+    let b = a + fragment.len();
+    format!(
+        "{}{before}{fragment}{after}",
+        header(start, b + after.len(), a, b)
+    )
+}
+#[test]
+fn clipboard_offsets_count_utf8_bytes() {
+    let fragment = "<strong>瑞幸☕</strong>";
+    let data = html_clipboard(fragment);
+    let offsets: Vec<usize> = data
+        .lines()
+        .skip(1)
+        .take(4)
+        .map(|l| l.split_once(':').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(&data[offsets[2]..offsets[3]], fragment);
+    assert_eq!(offsets[1], data.len());
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn describe() -> Result<String, String> {
+    if platform::concealed() {
+        return Err("剪贴板内容已标记为私密".into());
+    }
+    let mut parts = Vec::new();
+    if let Some(img) = current_image() {
+        let hint = crate::computer::transfer::contrast_hint(&img.to_rgba8());
+        parts.push(format!(
+            "图片 {}×{} 像素，可直接粘贴或用 insert_picture(source=clipboard)。{hint}",
+            img.width(),
+            img.height()
+        ));
+    }
+    #[cfg(windows)]
+    if parts.is_empty() && platform::has_image() {
+        parts.push("含图片，无法解码，可尝试直接粘贴".into());
+    }
+    let files = platform::read_files();
+    if !files.is_empty() {
+        parts.push(format!(
+            "文件 {}",
+            files.join("\n").chars().take(4000).collect::<String>()
+        ));
+    }
+    if let Some(s) = platform::read_text().filter(|s| !s.is_empty()) {
+        parts.push(s.chars().take(4000).collect());
+    }
+    for kind in ["html", "rtf"] {
+        if let Some(s) = platform::read_rich(kind) {
+            parts.push(format!(
+                "{kind} {}",
+                s.chars().take(4000).collect::<String>()
+            ));
+        }
+    }
+    Ok(if parts.is_empty() {
+        "剪贴板无可读的文字、文件、图片或富文本".into()
+    } else {
+        parts.join("\n")
+    })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> {
+    let values = ["files", "image_path", "html", "rtf"]
+        .into_iter()
+        .filter(|k| !args[*k].is_null())
+        .collect::<Vec<_>>();
+    let plain = args["text"].as_str();
+    let local = |p: &str| {
+        std::path::Path::new(p).is_absolute()
+            && !p.contains('\0')
+            && std::path::Path::new(p).exists()
+    };
+    match values.as_slice() {
+        [] => write_text(plain.filter(|s| !s.is_empty()).ok_or("缺少剪贴板内容")?)?,
+        ["files"] if plain.is_none() => {
+            let files: Vec<String> =
+                serde_json::from_value(args["files"].clone()).map_err(|_| "需要文件路径数组")?;
+            if files.is_empty() || !files.iter().all(|s| local(s)) {
+                return Err("需要已存在文件或目录的完整路径".into());
+            }
+            platform::write_files(&files)?;
+        }
+        ["image_path"] if plain.is_none() => {
+            let path = args["image_path"]
+                .as_str()
+                .filter(|s| local(s))
+                .ok_or("需要本地图片完整路径")?;
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let img = crate::computer::transfer::decode(file)?;
+            write_image(&img)?;
+            return Ok(format!("已复制图片 {}×{} 像素", img.width(), img.height()));
+        }
+        [kind @ ("html" | "rtf")] => {
+            let value = args[*kind]
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or("缺少富文本内容")?;
+            platform::write_rich(kind, value, plain)?;
+        }
+        _ => return Err("请选择一种剪贴板内容，只有富文本可附带纯文本".into()),
+    }
+    Ok(format!(
+        "已写入剪贴板 {}",
+        values.first().unwrap_or(&"text")
+    ))
 }
 
 #[cfg(windows)]

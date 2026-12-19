@@ -86,10 +86,14 @@ mod tests {
                 "send_hotkey",
                 "run_steps",
                 "ask_user",
+                "switch_app",
+                "list_windows",
+                "list_apps",
             ] {
                 assert!(names.contains(&name), "{name}");
             }
             assert_eq!(names.contains(&"browser_tab"), browser);
+            assert_eq!(names.contains(&"web_image"), browser);
         }
     }
 }

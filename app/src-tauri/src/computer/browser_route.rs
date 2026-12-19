@@ -217,8 +217,8 @@ fn extension_page_body(page: &Value) -> Option<String> {
     }
     if let Some(images) = images {
         body.push_str("\n\n图片信息（替代文字、地址、像素尺寸）");
-        for image in images {
-            let _ = write!(body, "\n{image}");
+        for (i, image) in images.iter().enumerate() {
+            let _ = write!(body, "\n[{}] {image}", i + 1);
         }
     }
     Some(body)
@@ -231,6 +231,16 @@ pub(super) async fn read_extension_page(
     preview: bool,
     goal: &str,
 ) -> Option<String> {
+    let page = observed_page(workflows, obs, preview).await?;
+    Some(page_receipt(&extension_page_body(&page)?, goal))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) async fn observed_page(
+    workflows: &crate::workflows::Workflows,
+    obs: &super::Observation,
+    preview: bool,
+) -> Option<Value> {
     let browser = brand(&obs.app_name)?;
     let title = tab_title(&obs.window_title, browser);
     // The extension reads the active tab of the paired browser. Only use its
@@ -242,7 +252,7 @@ pub(super) async fn read_extension_page(
     if super::platform::foreground_window() != Some(obs.target) {
         return None;
     }
-    Some(page_receipt(&extension_page_body(&page)?, goal))
+    Some(page)
 }
 
 pub(super) const GUIDE: &str = "本次明确使用用户日常浏览器及其现有登录态。仅操作目标窗口和用户指定内容。用户要求打开新网址且地址已知时，第一步直接用 open_url，在指定浏览器新开 HTTP(S) 页面，无需先查窗口或 open_app。已有页面用 observe、read_text 和控件操作；找不到窗口时 open_app。browser_tab 可切换标签、后退、前进、刷新或新建标签。每次导航后重新 observe。读取网页内容时优先使用正文；节选不够时使用 read_text 获取完整文字，避免重复观察。证据齐全后立即 finish。不要改动其他标签、浏览器设置、登录信息或读取密码。遇到登录、验证码用 ask_user 请求用户接手。不要打开内置浏览器或调试端口。";
