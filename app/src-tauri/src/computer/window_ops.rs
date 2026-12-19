@@ -324,7 +324,13 @@ impl Channel {
     // The host mints capabilities. Tool data never supplies a PID, path or function name.
     pub(super) fn batch(&self, name: &str, args: &Value) -> Value {
         if self.direct(name) {
-            json!({"steps":[{(name):args}]})
+            // snapshot_id belongs to the envelope checked by apply(), not
+            // to the adapter's cell, slide or paragraph mutation payload.
+            let mut params = args.clone();
+            let snapshot = params.as_object_mut().and_then(|m|m.remove("snapshot_id"));
+            let mut batch = json!({"steps":[{(name):params}]});
+            if let Some(id) = snapshot { batch["snapshot_id"] = id; }
+            batch
         } else {
             args.clone()
         }
@@ -872,6 +878,13 @@ mod tests {
         assert!(c.direct("document_replace"));
         c.after("send_hotkey", true);
         assert!(!c.direct("document_replace"));
+    }
+    #[test]
+    fn direct_sheet_snapshot_is_checked_on_the_envelope() {
+        let mut c = scoped();
+        c.view.as_mut().unwrap().kind = Kind::Sheet;
+        let batch = c.batch("sheet_update", &json!({"snapshot_id":7,"values":{"C1":"中国官网"}}));
+        assert_eq!(batch,json!({"snapshot_id":7,"steps":[{"sheet_update":{"values":{"C1":"中国官网"}}}]}));
     }
     #[test]
     fn pdf_must_match_user_named_sibling() {

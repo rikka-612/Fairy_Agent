@@ -53,6 +53,25 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
     let r = sheet.item("Range", spec.into())?;
     let op = args["action"].as_str().unwrap_or("");
     match op {
+        "fill" => {
+            let color = args["color"].as_str().ok_or("填充色请用 #RRGGBB")?;
+            let rgb = typography::rgb(color)?;
+            let interior = r.obj("Interior")?;
+            interior.set("Color", rgb.into())?;
+            require(interior.numeric("Color")? == f64::from(rgb), "单元格底色未确认")?;
+            return Ok(format!("已读回 {spec} 填充色 {color}，未保存"));
+        }
+        "row_height" | "column_width" => {
+            let rows = op=="row_height";
+            let (property, bound) = if rows { ("RowHeight", 409.) } else { ("ColumnWidth", 255.) };
+            let value = args["size"].as_f64().filter(|v|*v>0. && *v<=bound).ok_or("请提供有效的 size")?;
+            r.set(property, value.into())?;
+            let actual = r.numeric(property)?;
+            require((actual-value).abs() < 1., "Excel 行高或列宽未确认")?;
+            let cell = r.obj("Cells")?.result("Item", vec![1i32.into(),1i32.into()])?;
+            let points = cell.numeric(if rows {"Height"} else {"Width"})?;
+            return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅，未保存"));
+        }
         "autofit_columns" | "autofit_rows" => {
             let axis = if op == "autofit_columns" {
                 "Columns"

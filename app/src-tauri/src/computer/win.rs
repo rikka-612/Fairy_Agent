@@ -1287,15 +1287,21 @@ pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), St
     Ok(())
 }
 
-/// Choose a running application by its executable, without changing the
+/// Prefer a running application, then resolve an installed one without changing the
 /// user's file association. Use a single argv value for the absolute path.
 pub(super) fn open_with(path: &str, name: &str) -> Result<String, String> {
     let key = name.trim().to_lowercase();
-    let w = enum_visible_windows().into_iter().find(|w| {
+    let running = enum_visible_windows().into_iter().find(|w| {
         let stem = exe_stem(&w.exe).to_lowercase();
         !stem.is_empty() && (stem == key || stem == alias(&key) || w.exe.eq_ignore_ascii_case(name))
-    }).ok_or("未找到该应用的进程，请用 list_apps 核对应用名")?;
-    let exe = process_path(w.pid).ok_or("无法解析应用路径")?;
+    }).and_then(|w| process_path(w.pid));
+    // Resolve the installed application just like switch_app. An explicit
+    // request must not depend on a running window or a default file handler.
+    let exe = match running {
+        Some(path) => path,
+        None if !name.contains(['/', ':', '\\']) => live_program(name)?.0,
+        None => return Err("app_name 请使用已安装的应用名称".into()),
+    };
     std::process::Command::new(exe).arg(path).spawn().map_err(|e| e.to_string())?;
     Ok(open_receipt(path))
 }

@@ -286,6 +286,17 @@ fn office_view(
 }
 
 impl LiveDoc {
+    pub(in crate::computer) async fn new_workbook(
+        stop: Arc<AtomicBool>,
+    ) -> Res<(WindowTarget, String)> {
+        tokio::task::spawn_blocking(move || {
+            let _apt = Apartment::enter()?;
+            Dispatch::new_workbook(&stop)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     pub(in crate::computer) async fn new_presentation(
         stop: Arc<AtomicBool>,
     ) -> Res<(WindowTarget, String)> {
@@ -601,8 +612,8 @@ impl LiveDoc {
             );
             add(
                 "sheet_format",
-                "对当前工作表指定区域执行格式操作，允许已有数据。A1:Z128 内最多 512 格。",
-                json!({"range":{"type":"string"},"action":{"type":"string","enum":["autofit_columns","autofit_rows","wrap","nowrap","bold","unbold","italic","unitalic","left","center","right"]}}),
+                "对当前工作表指定区域执行格式操作，可连续设置插图所需的列宽、行高和底色。row_height 用磅，column_width 用 Excel 字符数，均返回实际磅数。A1:Z128 内最多 512 格。",
+                json!({"range":{"type":"string"},"action":{"type":"string","enum":["autofit_columns","autofit_rows","row_height","column_width","fill","wrap","nowrap","bold","unbold","italic","unitalic","left","center","right"]},"size":{"type":"number","description":"行高或列宽"},"color":{"type":"string","description":"fill 使用 #RRGGBB"}}),
                 vec!["range", "action"],
             );
         }

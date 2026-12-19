@@ -176,6 +176,33 @@ impl Dispatch {
     pub(super) fn result(&self, n: &'static str, args: Vec<VARIANT>) -> Res<Self> {
         Self::from(self.invoke(n, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)?)
     }
+    pub(super) fn new_workbook(stop: &AtomicBool) -> Res<(super::super::WindowTarget, String)> {
+        use super::super::platform;
+        require(!stop.load(Ordering::SeqCst), "已停止")?;
+        let app = unsafe {
+            let cls = CLSIDFromProgID(w!("Excel.Application")).map_err(err)?;
+            Self(CoCreateInstance(&cls, None, CLSCTX_LOCAL_SERVER).map_err(err)?)
+        };
+        let books = app.obj("Workbooks")?;
+        require(!stop.load(Ordering::SeqCst), "已停止")?;
+        let book = books.result("Add", vec![])?;
+        let verify = || -> Res<_> {
+            app.set("Visible", true.into())?;
+            let name = book.text("Name")?;
+            require(
+                book.text("Path")?.is_empty() && book.obj("Worksheets")?.int("Count")? > 0
+                    && app.obj("ActiveWorkbook")?.text("Name")? == name,
+                "新工作簿尚未激活",
+            )?;
+            let id = app.handle()?;
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(HWND(id as *mut _), Some(&mut pid)) };
+            let w = platform::checked_pin(i64::from(pid), id).ok_or("新窗口尚未就绪")?;
+            require(platform::exe_name(pid).is_some_and(|s| s.eq_ignore_ascii_case("excel.exe")), "窗口不是 Excel")?;
+            Ok((w, name))
+        };
+        verify().map_err(|e|format!("已新建工作簿，窗口核对未完成（{e}）。请先检查 Excel 中的草稿，避免重复新建。"))
+    }
     /// Explicit creation is the only path that starts PowerPoint. Use late
     /// binding throughout, including when the Office interop type library is
     /// broken. Work on the returned object, never an existing ActivePresentation.

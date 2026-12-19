@@ -9,6 +9,7 @@ enum Status {
     #[default]
     Pending,
     InProgress,
+    #[serde(alias = "completed")]
     Done,
 }
 
@@ -240,6 +241,14 @@ mod tests {
         assert!(text.contains("只在末页加入标志，不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("可能已过时") && !text.contains("[待办] 保存"));
         assert_eq!(todo.requests.len(), 2);
+    }
+
+    #[test]
+    fn completed_is_retained_as_done() {
+        let mut todo = Todo::default();
+        todo.update(&json!({"items":[{"task":"提取图片","status":"completed"}]}))
+            .unwrap();
+        assert_eq!(json!(todo)["items"][0]["status"], "done");
     }
 
     #[test]

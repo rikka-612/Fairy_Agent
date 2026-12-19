@@ -621,10 +621,10 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "open_file",
-            "description": "向用户展示或继续编辑本地文件，可选 app_name 指定已运行且能打开此文件的应用，否则交给系统。仅核对文件可用 inspect_files。",
+            "description": "向用户展示或继续编辑本地文件。已知目标应用时传 app_name，应用未启动也可以。打开后可 switch_app 选择目标文档。仅核对文件可用 inspect_files。",
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "文件或文件夹的完整路径"},
-                "app_name": {"type":"string","description":"可指定已运行的应用打开文件，避免系统弹出打开方式选择器，不改默认设置"}
+                "app_name": {"type":"string","description":"指定已安装的应用（如 Excel），避免系统弹出打开方式选择器，不改默认设置"}
             }, "required": ["path"]}
         }},
         {"type": "function", "function": {
@@ -1753,6 +1753,17 @@ async fn execute_loop(
                             }
                         }
                         #[cfg(windows)]
+                        "new_workbook" if direct => {
+                            match window_ops::LiveDoc::new_workbook(stop.clone()).await {
+                                Ok((window, name)) => {
+                                    checkpoint.next_window = Some(("Excel".into(), window));
+                                    fields = json!({"name":name,"saved":false});
+                                    (true,format!("已新建 Excel 工作簿「{name}」，将自动切换并核对。用 sheet_update 写入数据，sheet_format 设置行高、列宽和填充色，首次保存用 document_output(mode=save_as)。"))
+                                }
+                                Err(e) => (false,e),
+                            }
+                        }
+                        #[cfg(windows)]
                         "new_presentation" if direct => {
                             match window_ops::LiveDoc::new_presentation(stop.clone()).await {
                                 Ok((window, name)) => {
@@ -2026,7 +2037,14 @@ async fn execute_loop(
                             progress_recorded=true;
                             undo.clear();
                             let batch=native.batch(n,&args);
-                            native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress)
+                            let result=native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress);
+                            // Cell edits change the grid stamp but not the identity
+                            // of the workbook and sheet checked by LiveDoc.
+                            if direct && n=="sheet_update" && result.0
+                                && pending.peek().is_some_and(|s|window_ops::LiveDoc::handles(&s.call.name)) {
+                                chained_doc=live_doc.clone();
+                            }
+                            result
                         }
                         #[cfg(any(target_os = "macos", windows))]
                         "run_steps" => match last_obs.as_ref() {
@@ -3465,6 +3483,7 @@ fn format_step(name: &str, args: &Value) -> String {
         "image_asset" => "读取或转交图片".into(),
         "switch_app" => format!("切换到 {}", args["app_name"].as_str().unwrap_or("")),
         "new_presentation" => "新建 PowerPoint 演示文稿".into(),
+        "new_workbook" => "新建 Excel 工作簿".into(),
         "capture_chart" => "读取 Excel 图表".into(),
         "insert_picture" => "插入图片".into(),
         "replace_picture" => "更换图片".into(),

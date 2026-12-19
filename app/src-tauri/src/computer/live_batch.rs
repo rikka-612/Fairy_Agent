@@ -247,6 +247,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
             name,
             "update_plan"
                 | "new_presentation"
+                | "new_workbook"
                 | "observe"
                 | "switch_app"
                 | "clipboard_read"
