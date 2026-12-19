@@ -19,8 +19,6 @@ pub(in crate::computer) struct LiveDoc {
     kind: Kind,
     state: Value,
     snapshot: u64,
-    file_requested: bool,
-    file_quote: String,
     office: Option<(Scope, String)>,
     edits: super::super::SharedEdits,
 }
@@ -287,73 +285,6 @@ fn office_view(
     Some((scope, data))
 }
 
-// Check the complete batch before sending its first key. Use the same step
-// decoder as the driver, including aliases and both supported argument shapes.
-fn check_input(kind: Kind, file_requested: bool, name: &str, args: &Value) -> Res<()> {
-    let canvas = matches!(kind, Kind::Illustrator | Kind::Photoshop);
-    if !canvas && !matches!(kind, Kind::Word | Kind::Sheet | Kind::Deck) {
-        return Ok(());
-    }
-    let mut selected_all = false;
-    let mut check = |op: &str, p: &serde_json::Map<String, Value>| -> Res<()> {
-        match op {
-            "send_hotkey" | "hotkey" | "press_key" => {
-                let keys = p.get("keys").and_then(Value::as_array);
-                let key = keys
-                    .and_then(|v| v.last())
-                    .or_else(|| p.get("key"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mods = keys
-                    .map(|v| &v[..v.len().saturating_sub(1)])
-                    .or_else(|| {
-                        p.get("modifiers")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
-                    })
-                    .unwrap_or_default();
-                let ctrl = mods.iter().filter_map(Value::as_str).any(|m| {
-                    matches!(
-                        m.to_ascii_lowercase().as_str(),
-                        "ctrl" | "control" | "mod" | "cmd" | "command"
-                    )
-                });
-                require(
-                    file_requested || !(ctrl && key == "s" || key == "f12" && !canvas),
-                    "用户未要求保存。留在当前文档展示结果，不要发送保存快捷键。",
-                )?;
-                require(
-                    !(canvas
-                        && mods.is_empty()
-                        && key.len() == 1
-                        && key.as_bytes()[0].is_ascii_alphabetic()),
-                    "绘图快捷键可能落入输入法。请重新观察，使用 canvas_update 直接编辑。",
-                )?;
-                selected_all = ctrl && key == "a";
-            }
-            "type_text" if kind == Kind::Word => {
-                require(
-                    !selected_all && p.get("replace") != Some(&Value::Bool(true)),
-                    "不要用全选输入覆盖 Word 正文。排版请用 word_format，改正文请按范围使用 word_update。",
-                )?;
-            }
-            _ => selected_all = false,
-        }
-        Ok(())
-    };
-    if name == "run_steps" {
-        for mut step in args["steps"].as_array().into_iter().flatten().cloned() {
-            if let Some((op, params)) = super::super::actions::step_tool_and_params(&mut step)? {
-                check(&op, params)?;
-            }
-        }
-    } else if let Some(p) = args.as_object() {
-        check(name, p)?;
-    }
-    Ok(())
-}
-
 impl LiveDoc {
     pub(in crate::computer) fn handles(name: &str) -> bool {
         matches!(
@@ -377,33 +308,22 @@ impl LiveDoc {
         )
     }
 
-    pub(in crate::computer) fn input_error(
-        target: WindowTarget,
-        file_requested: bool,
-        name: &str,
-        args: &Value,
-    ) -> Option<String> {
-        if !matches!(name, "run_steps" | "send_hotkey" | "type_text") {
-            return None;
-        }
-        check_input(active(target).ok()?, file_requested, name, args).err()
-    }
-
     pub(in crate::computer) async fn inspect(
         w: WindowTarget,
         snapshot: u64,
-        file_quote: &str,
         edits: super::super::SharedEdits,
         stop: &Arc<AtomicBool>,
     ) -> Option<Self> {
-        let file_requested = !file_quote.is_empty();
-        let file_quote = file_quote.to_owned();
         let kind = active(w).ok()?;
         if !matches!(
             kind,
-            Kind::Word | Kind::Sheet | Kind::Deck | Kind::Illustrator | Kind::Photoshop
-        ) && !(kind == Kind::Folder && file_requested)
-        {
+            Kind::Word
+                | Kind::Sheet
+                | Kind::Deck
+                | Kind::Illustrator
+                | Kind::Photoshop
+                | Kind::Folder
+        ) {
             return None;
         }
         let stop = stop.clone();
@@ -421,9 +341,7 @@ impl LiveDoc {
                 }
                 Kind::Illustrator | Kind::Photoshop => {
                     let mut state = adobe::live_canvas(w, kind == Kind::Illustrator, None, &stop)?;
-                    if file_requested
-                        && let Ok(path) = adobe::active_path(w, kind == Kind::Illustrator)
-                    {
+                    if let Ok(path) = adobe::active_path(w, kind == Kind::Illustrator) {
                         state["full"] = json!(path);
                     }
                     state
@@ -442,8 +360,6 @@ impl LiveDoc {
                 kind,
                 state,
                 snapshot,
-                file_requested,
-                file_quote,
                 edits,
                 office,
             })
@@ -453,22 +369,6 @@ impl LiveDoc {
             .ok()?
             .ok()?
             .ok()
-    }
-    // Only the native reader's data can serve as proof, never its usage hints.
-    pub(in crate::computer) fn facts(&self) -> Option<String> {
-        if self.office.is_some() || self.state["objects"].is_array() {
-            return Some(format!(
-                "{}\n{}",
-                self.state["objects"],
-                self.office
-                    .as_ref()
-                    .and_then(|(_, data)| data.split_once('\n').map(|(_, body)| body))
-                    .unwrap_or("")
-            ));
-        }
-        self.state
-            .get("view")
-            .map(|v| v.to_string().chars().take(12000).collect())
     }
     pub(in crate::computer) fn hint(&mut self, channel: &mut Channel) -> String {
         match self.kind {
@@ -489,11 +389,7 @@ impl LiveDoc {
                     .chars()
                     .take(12000)
                     .collect::<String>(),
-                if self.file_requested {
-                    "仅按用户原话执行文件操作。canSave 为 true 时单独原位保存直接使用 document_save，无需编辑。首次保存、另存或导出用 document_output。"
-                } else {
-                    "留在当前窗口展示，不保存、不导出、不关闭。"
-                }
+                "canSave 为 true 时可用 document_save 原位保存。首次保存、另存或导出用 document_output。"
             ),
             _ => {
                 let mut text = String::new();
@@ -510,11 +406,9 @@ impl LiveDoc {
                         self.state["size"],self.state["objects"]
                     ));
                 }
-                if self.file_requested {
-                    text.push_str(
-                        "批量处理同目录图片直接用 image_batch，无需查路径。原位保存用 office_save，首次保存、另存或导出 PDF 用 document_output。",
-                    );
-                }
+                text.push_str(
+                    "批量处理同目录图片用 image_batch。原位保存用 office_save，首次保存、另存或导出 PDF 用 document_output。",
+                );
                 if self.kind == Kind::Word {
                     text.push_str(
                         "排版首选 word_format，字体名放入 style.font，禁止把格式名输入正文。",
@@ -538,7 +432,7 @@ impl LiveDoc {
         }
     }
     fn can_save(&self) -> bool {
-        self.file_requested && self.state["view"]["canSave"] == true
+        self.state["view"]["canSave"] == true
     }
 
     pub(in crate::computer) fn expose(&self, tools: &mut Value) {
@@ -587,14 +481,12 @@ impl LiveDoc {
                 req,
             );
         }
-        if self.file_requested {
-            add(
-                "image_batch",
-                "批量将当前已保存文档同目录或当前资源管理器文件夹的 PNG/JPEG/WebP 按原名加后缀输出 PNG，保留原图。width 为像素宽度，等比缩放。remove_background 是纯色抠图容差 0 到 100，省略则保留背景。",
-                json!({"files":{"type":"array","items":{"type":"string"}},"suffix":{"type":"string"},"width":{"type":"integer"},"remove_background":{"type":"integer"}}),
-                vec!["files", "suffix"],
-            );
-        }
+        add(
+            "image_batch",
+            "批量将当前已保存文档同目录或当前资源管理器文件夹的 PNG/JPEG/WebP 按原名加后缀输出 PNG，保留原图。width 为像素宽度，等比缩放。remove_background 是纯色抠图容差 0 到 100，省略则保留背景。",
+            json!({"files":{"type":"array","items":{"type":"string"}},"suffix":{"type":"string"},"width":{"type":"integer"},"remove_background":{"type":"integer"}}),
+            vec!["files", "suffix"],
+        );
         if self.kind == Kind::Folder {
             return;
         }
@@ -640,7 +532,6 @@ impl LiveDoc {
             );
         }
         if matches!(self.kind, Kind::Word | Kind::Sheet | Kind::Deck)
-            && self.file_requested
             && self.state["draft"] == false
         {
             add(
@@ -810,8 +701,7 @@ impl LiveDoc {
                 }
                 "slide_cards" if self.kind == Kind::Deck => live_layout::cards(&doc, &args, &stop),
                 "office_save"
-                    if self.file_requested
-                        && self.state["draft"] == false
+                    if self.state["draft"] == false
                         && args.as_object().is_some_and(|a| a.len() == 1) =>
                 {
                     office_save(&doc, self.kind)
@@ -849,8 +739,6 @@ mod tests {
             target: WindowTarget { pid: 1, id: 2 },
             kind,
             snapshot: 1,
-            file_requested: false,
-            file_quote: String::new(),
             edits: Default::default(),
             state,
             office: None,
@@ -858,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn save_tools_require_file_request_and_existing_document() {
+    fn file_tools_are_available_without_a_plan_label() {
         for kind in [
             Kind::Illustrator,
             Kind::Photoshop,
@@ -866,38 +754,35 @@ mod tests {
             Kind::Sheet,
             Kind::Deck,
         ] {
-            for requested in [false, true] {
-                for existing in [false, true] {
-                    let mut doc = test_doc(
-                        kind,
-                        json!({"key":"test","draft":!existing,"view":{"canSave":existing}}),
-                    );
-                    doc.file_requested = requested;
-                    let mut tools = json!([]);
-                    doc.expose(&mut tools);
-                    let names = tools
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|t| t["function"]["name"].as_str().unwrap())
-                        .collect::<Vec<_>>();
-                    assert!(names.iter().all(|n| LiveDoc::handles(n)));
-                    assert_eq!(names.contains(&"document_output"), requested);
-                    assert_eq!(names.contains(&"image_batch"), requested);
-                    assert_eq!(names.contains(&"replace_picture"), kind == Kind::Deck);
-                    assert_eq!(names.contains(&"capture_chart"), kind == Kind::Sheet);
-                    assert_eq!(
-                        names.contains(&"insert_picture"),
-                        matches!(kind, Kind::Deck | Kind::Word)
-                    );
-                    let save = tools.as_array().unwrap().iter().any(|t| {
-                        t["function"]["name"] == "office_save"
-                            || t["function"]["parameters"]["properties"]
-                                .get("save")
-                                .is_some()
-                    });
-                    assert_eq!(save, requested && existing);
-                }
+            for existing in [false, true] {
+                let doc = test_doc(
+                    kind,
+                    json!({"key":"test","draft":!existing,"view":{"canSave":existing}}),
+                );
+                let mut tools = json!([]);
+                doc.expose(&mut tools);
+                let names = tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert!(names.iter().all(|n| LiveDoc::handles(n)));
+                assert!(names.contains(&"document_output"));
+                assert!(names.contains(&"image_batch"));
+                assert_eq!(names.contains(&"replace_picture"), kind == Kind::Deck);
+                assert_eq!(names.contains(&"capture_chart"), kind == Kind::Sheet);
+                assert_eq!(
+                    names.contains(&"insert_picture"),
+                    matches!(kind, Kind::Deck | Kind::Word)
+                );
+                let save = tools.as_array().unwrap().iter().any(|t| {
+                    t["function"]["name"] == "office_save"
+                        || t["function"]["parameters"]["properties"]
+                            .get("save")
+                            .is_some()
+                });
+                assert_eq!(save, existing);
             }
         }
     }
@@ -919,39 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn document_input_checks_precede_batch_execution() {
-        for letter in ["o", "L", "f"] {
-            let batch = json!({"steps":[{"tool":"press_key","args":{"key":letter}}]});
-            assert!(check_input(Kind::Illustrator, false, "run_steps", &batch).is_err());
-            assert!(
-                check_input(
-                    Kind::Photoshop,
-                    false,
-                    "send_hotkey",
-                    &json!({"key":letter})
-                )
-                .is_err()
-            );
-        }
-        let save = json!({"steps":[{"hotkey":{"keys":["ctrl","shift","s"]}}]});
-        assert!(check_input(Kind::Illustrator, false, "run_steps", &save).is_err());
-        assert!(check_input(Kind::Illustrator, true, "run_steps", &save).is_ok());
-        let replace = json!({"steps":[{"send_hotkey":{"key":"a","modifiers":["mod"]}},{"type_text":{"text":"x"}}]});
-        assert!(check_input(Kind::Word, false, "run_steps", &replace).is_err());
-        assert!(check_input(Kind::Word, false, "type_text", &json!({"replace":true})).is_err());
-        assert!(check_input(Kind::Word, false, "type_text", &json!({"text":"a"})).is_ok());
-        assert!(
-            check_input(
-                Kind::Illustrator,
-                false,
-                "send_hotkey",
-                &json!({"key":"n","modifiers":["ctrl"]})
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
     #[ignore = "requires a foreground Adobe test document with the synthetic marker"]
     fn native_adobe_draft() {
         let target = WindowTarget {
@@ -961,7 +813,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let doc = rt
-            .block_on(LiveDoc::inspect(target, 7, "", Default::default(), &stop))
+            .block_on(LiveDoc::inspect(target, 7, Default::default(), &stop))
             .expect("not a visible document");
         assert!(matches!(doc.kind, Kind::Illustrator | Kind::Photoshop));
         assert!(doc.state["view"].to_string().contains("Fairy-Live-Test-"));
@@ -1033,7 +885,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut d = rt
-            .block_on(LiveDoc::inspect(target, 5, "", Default::default(), &stop))
+            .block_on(LiveDoc::inspect(target, 5, Default::default(), &stop))
             .expect("not a visible document");
         assert!(d.kind == Kind::Word && d.state["draft"] == true);
         assert_eq!(

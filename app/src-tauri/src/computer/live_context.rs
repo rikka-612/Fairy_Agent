@@ -12,6 +12,14 @@ pub(super) fn desktop_catalog(browser: bool) -> Value {
             let mut tools = super::desktop_tool_list(browser, Vec::new());
             if let Some(list) = tools.as_array_mut() {
                 super::live_window::tools(list);
+                if let Some(tool) = list
+                    .iter_mut()
+                    .find(|tool| tool["function"]["name"] == "finish")
+                {
+                    tool["function"]["description"] = json!("结束本轮并汇报实际结果。");
+                    tool["function"]["parameters"]["properties"]["incomplete"] =
+                        json!({"type":"string","description":"未完成时说明未完成的部分。"});
+                }
             }
             tools
         })
@@ -22,7 +30,10 @@ pub(super) fn desktop_catalog(browser: bool) -> Value {
 /// task. Only touch the wire copy. The checkpoint still compares real goals.
 pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
     if msgs.first().is_some_and(|m| m["role"] == "system") {
-        msgs.insert(1,json!({"role":"user","content":"实时协作。下文的当前任务和最新观察决定操作对象。工具说明仅定义能力，不代表授权。"}));
+        msgs.insert(
+            1,
+            json!({"role":"user","content":"实时协作。依据当前任务和最新观察执行。"}),
+        );
     }
     msgs
 }
@@ -58,26 +69,27 @@ mod tests {
         assert!(!desktop_catalog(false).as_array().unwrap().is_empty());
     }
     #[test]
-    fn live_permissions_keep_one_question_tool_without_leaking_browser_controls() {
-        for browser in [true, false, true] {
-            for read_only in [false, true] {
-                let mut tools = desktop_catalog(browser);
-                tools.as_array_mut().unwrap().push(crate::live::ink::tool());
-                super::super::live_review::Review::new(read_only, vec!["核实对象".into()])
-                    .restrict(&mut tools);
-                let names: Vec<_> = tools
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|t| t["function"]["name"].as_str().unwrap())
-                    .collect();
-                assert_eq!(names.iter().filter(|&&n| n == "ask_user").count(), 1);
-                assert_eq!(names.contains(&"browser_tab"), browser && !read_only);
-                assert!(names.contains(&"live_draw"));
-                for name in ["click", "ax_press", "type_text", "send_hotkey", "run_steps"] {
-                    assert_eq!(names.contains(&name), !read_only, "{name}");
-                }
+    fn live_agent_has_the_full_ui_toolbox() {
+        for browser in [false, true] {
+            let tools = desktop_catalog(browser);
+            let names: Vec<_> = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .collect();
+            for name in [
+                "observe",
+                "click",
+                "ax_press",
+                "type_text",
+                "send_hotkey",
+                "run_steps",
+                "ask_user",
+            ] {
+                assert!(names.contains(&name), "{name}");
             }
+            assert_eq!(names.contains(&"browser_tab"), browser);
         }
     }
 }

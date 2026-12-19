@@ -15,20 +15,11 @@ pub(crate) struct Brief {
     /// scope, nor should a prior action or value be inherited as a target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// A capability restriction enforced by the executor, not an intent label.
-    #[serde(default)]
-    pub read_only: bool,
-    /// Verbatim request from this turn. Never inferred from the file type,
-    /// the current UI or an earlier job on the same document.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub file_request: String,
-    /// A choice of local input is not permission to save or overwrite.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub picker_request: String,
     #[serde(default)]
     pub requirements: Vec<String>,
     #[serde(default)]
     pub preserve: Vec<String>,
+    #[serde(default)]
     pub acceptance: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<String>,
@@ -44,43 +35,14 @@ impl Brief {
             None => criteria,
         }
     }
-    pub(super) fn ground_file_request(&mut self, lines: &[String]) {
-        let picker = self.picker_request.trim();
-        if self.read_only || picker.is_empty() || !lines.iter().any(|l| l.contains(picker)) {
-            self.picker_request.clear();
-        }
-        let quote = self.file_request.trim();
-        if self.read_only || quote.is_empty() || !lines.iter().any(|l| l.contains(quote)) {
-            self.file_request.clear();
-        }
-    }
     pub fn render(&self) -> String {
         let mut text = if self.objective == self.caption() {
             String::new()
         } else {
             self.objective.clone()
         };
-        if !self.read_only {
-            text.insert_str(0, "实际落实以下全部验收条件，保留无关内容。");
-            if !self.picker_request.is_empty() {
-                text.push_str(&format!(
-                    "\n打开文件或选择文件夹仅按用户原话「{}」执行。",
-                    self.picker_request
-                ));
-            }
-            if self.file_request.is_empty() {
-                text.push_str("\n文档编辑后留在当前窗口展示。不要保存、导出、另存副本或关闭。");
-            } else {
-                text.push_str(&format!(
-                    "\n文件操作仅按用户原话「{}」执行。",
-                    self.file_request
-                ));
-            }
-        }
         if let Some(target) = &self.target {
-            text.push_str(&format!(
-                "\n操作范围仅限「{target}」。不得扩大范围。无法定位时先核对或提问。"
-            ));
+            text.push_str(&format!("\n任务对象为「{target}」。"));
         }
         for (label, items) in [
             ("执行要求", &self.requirements),
@@ -93,9 +55,6 @@ impl Brief {
                 }
                 text.push_str(&format!("{label}\n- {}", items.join("\n- ")));
             }
-        }
-        if self.read_only {
-            text.push_str("\n只读委托。只回答用户所问。来源没有注明的附加信息可以说明缺失，不能猜测。用户明确要求的内容缺失时照常报告未完成。");
         }
         text
     }
@@ -134,7 +93,25 @@ impl Plan {
             .and_then(|s| s.strip_suffix("```"))
             .unwrap_or(s)
             .trim();
-        serde_json::from_str(s).map_err(|_| "没有得到完整的任务安排，请重新说一次。".into())
+        let parse = || {
+            let mut plan: serde_json::Value = serde_json::from_str(s)?;
+            // Accept responses from an older planner without applying its capability labels.
+            if let Some(tasks) = plan
+                .get_mut("tasks")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for task in tasks
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    for field in ["read_only", "file_request", "picker_request"] {
+                        task.remove(field);
+                    }
+                }
+            }
+            serde_json::from_value(plan)
+        };
+        parse().map_err(|_| "没有得到完整的任务安排，请重新说一次。".into())
     }
 
     pub fn resolve(
@@ -154,7 +131,7 @@ impl Plan {
         for mut task in self.tasks {
             if (!task.objective.is_empty() && task.objective.trim().is_empty())
                 || task.target.as_deref().is_some_and(|t| t.trim().is_empty())
-                || task.acceptance.is_empty()
+                || (task.acceptance.is_empty() && task.objective.is_empty())
                 || task
                     .requirements
                     .iter()
@@ -236,27 +213,12 @@ impl Plan {
 }
 
 #[test]
-fn file_operations_need_a_current_user_quote() {
-    let mut brief: Brief = serde_json::from_value(serde_json::json!({
-        "id":"+1","app":"test","file_request":"保存到桌面","acceptance":["画图"]
-    }))
-    .unwrap();
-    brief.ground_file_request(&["画好后保存到桌面".into()]);
-    assert_eq!(brief.file_request, "保存到桌面");
-    brief.ground_file_request(&["再加个图形".into()]);
-    assert!(brief.file_request.is_empty());
-    assert!(brief.render().contains("不要保存"));
-}
-
-#[test]
-fn choosing_an_input_does_not_grant_file_output() {
-    let mut brief: Brief = serde_json::from_value(serde_json::json!({
-        "id":"+1","app":"Word","picker_request":"打开 Note.txt","acceptance":["选择 Note.txt"]
-    }))
-    .unwrap();
-    brief.ground_file_request(&["打开 Note.txt".into()]);
-    assert!(!brief.picker_request.is_empty());
-    assert!(brief.file_request.is_empty());
-    brief.ground_file_request(&["查看内容".into()]);
-    assert!(brief.picker_request.is_empty());
+fn legacy_restrictions_do_not_change_the_task_given_to_the_agent() {
+    let plan = Plan::parse(r#"{"tasks":[{"id":"+a","app":"Chrome","read_only":true,
+        "file_request":"保存到桌面","picker_request":"打开 Note.txt","acceptance":["搜索 Rust 文档"]}],"order":["+a"]}"#).unwrap();
+    let goal = plan.tasks[0].render();
+    assert!(goal.contains("搜索 Rust 文档"));
+    for restriction in ["只读", "不要保存", "打开 Note.txt"] {
+        assert!(!goal.contains(restriction));
+    }
 }

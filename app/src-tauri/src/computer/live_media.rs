@@ -419,7 +419,6 @@ impl LiveDoc {
         }
     }
     pub(super) fn batch(&self, args: &Value, stop: &AtomicBool) -> Res<String> {
-        require(self.file_requested, "需要明确要求输出图片")?;
         let root = self.media_root()?;
         let names = args["files"]
             .as_array()

@@ -311,25 +311,6 @@ pub(super) async fn before_tool(
     Ok(())
 }
 
-// Window-scoped UI actions are still available in dialogs. Avoid tools that
-// resolve another window by app name, or act on the underlying document.
-pub(super) fn dialog_tools(tools: &mut Value) {
-    if let Some(list) = tools.as_array_mut() {
-        list.retain(|v| {
-            !matches!(
-                v["function"]["name"].as_str(),
-                Some(
-                    "menu_select"
-                        | "app_dictionary"
-                        | "browser_tab"
-                        | "browser_open_url"
-                        | "file_dialog"
-                )
-            )
-        });
-    }
-}
-
 // Live does not hand a URL to the OS default handler or open an isolated
 // browser. Use the address bar of the bound window. Remove cross-window
 // launchers, scripts and implicit re-resolution by name for the same reason.
@@ -358,30 +339,6 @@ pub(super) fn tools(list: &mut Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dialog_only_offers_pinned_actions() {
-        let mut t = serde_json::json!([
-            "observe",
-            "menu_select",
-            "file_dialog",
-            "send_hotkey",
-            "click",
-            "browser_open_url"
-        ]);
-        for v in t.as_array_mut().unwrap() {
-            *v = serde_json::json!({"function":{"name":v.clone()}});
-        }
-        dialog_tools(&mut t);
-        assert_eq!(
-            t.as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v["function"]["name"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["observe", "send_hotkey", "click"]
-        );
-    }
 
     #[test]
     fn current_window_wins_but_another_profile_is_never_guessed() {

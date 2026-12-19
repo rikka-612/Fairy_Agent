@@ -74,24 +74,7 @@ fn picker_kind(s: &str) -> Option<Picker> {
         _ => None,
     }
 }
-fn dismiss(s: &str) -> bool {
-    matches!(
-        label(s).as_str(),
-        "取消"
-            | "cancel"
-            | "返回"
-            | "back"
-            | "关闭"
-            | "close"
-            | "重试"
-            | "retry"
-            | "稍后"
-            | "later"
-            | "暂不"
-            | "not now"
-    )
-}
-pub(super) fn folder_path(location: &str, quote: &str) -> Res<PathBuf> {
+pub(super) fn folder_path(location: &str) -> Res<PathBuf> {
     let id = match location {
         "downloads" => FOLDERID_Downloads,
         "desktop" => FOLDERID_Desktop,
@@ -99,10 +82,7 @@ pub(super) fn folder_path(location: &str, quote: &str) -> Res<PathBuf> {
         "pictures" => FOLDERID_Pictures,
         custom => {
             let p = PathBuf::from(custom);
-            require(
-                p.is_absolute() && quote.contains(custom) && local(&p, true),
-                "自定义位置必须是用户原话中的已有本地目录",
-            )?;
+            require(p.is_absolute() && local(&p, true), "需要已有的本地绝对目录")?;
             return Ok(p);
         }
     };
@@ -157,13 +137,7 @@ fn safe_name(name: &str) -> bool {
             )
         })
 }
-fn destination(
-    root: &Path,
-    kind: Picker,
-    chosen: Option<&str>,
-    suggested: &str,
-    quote: &str,
-) -> Res<PathBuf> {
+fn destination(root: &Path, kind: Picker, chosen: Option<&str>, suggested: &str) -> Res<PathBuf> {
     if kind == Picker::Folder {
         require(chosen.is_none(), "选择目录不能指定文件名")?;
         return Ok(root.to_owned());
@@ -171,10 +145,7 @@ fn destination(
     let name = chosen.unwrap_or(suggested);
     require(safe_name(name), "文件名或扩展名不受支持，不会修改保存格式")?;
     if kind == Picker::Open {
-        require(
-            quote.contains(name) && local(&root.join(name), false),
-            "只能打开用户明确指定且存在的本地文件",
-        )?;
+        require(local(&root.join(name), false), "要打开的本地文件不存在")?;
         return Ok(root.join(name));
     }
     if let Some((_, ext)) = suggested.rsplit_once('.')
@@ -202,10 +173,7 @@ fn destination(
         {
             return Ok(path);
         }
-        require(
-            name == suggested && !quote.contains(name),
-            "指定名称已存在，不能覆盖。保留已有文件，询问新名称",
-        )?;
+        require(chosen.is_none(), "指定文件名已存在")?;
     }
     Err("同名文件过多，请换一个名称".into())
 }
@@ -333,10 +301,6 @@ fn overwrite(title: &str) -> bool {
     )
 }
 impl Dialog {
-    fn allowed(&self, name: &str) -> bool {
-        dismiss(name) || overwrite(&self.title) && matches!(label(name).as_str(), "否" | "no")
-    }
-
     fn read(target: WindowTarget, snapshot: u64) -> Option<Self> {
         let h = HWND(target.id as *mut _);
         if !live_window::visible(target) {
@@ -387,7 +351,7 @@ impl Dialog {
                 _ => {}
             }
         }
-        if !common && !buttons.iter().any(|(_, _, name)| dismiss(name)) {
+        if !common && buttons.is_empty() {
             return None;
         }
         let picker = if common && shell && edit.is_some() {
@@ -438,47 +402,21 @@ impl Dialog {
             "已绑定系统对话框。{mode}。当前数据{data}。文件选择优先用 dialog_file，下载未指定路径时用 downloads，默认保留建议文件名。不要重启下载或另开资源管理器。其他弹窗先读提示再操作，不能擅自覆盖、删除或放弃修改。"
         )
     }
-    fn quote<'a>(&self, requests: &'a [String; 2]) -> &'a str {
-        match self.picker {
-            Some(Picker::Save) => &requests[0],
-            Some(Picker::Folder) if requests[1].is_empty() => &requests[0],
-            _ => &requests[1],
-        }
-    }
-    pub(in crate::computer) fn expose(&self, tools: &mut Value, requests: &[String; 2]) {
+    pub(in crate::computer) fn expose(&self, tools: &mut Value) {
         let Some(list) = tools.as_array_mut() else {
             return;
         };
-        // In a recognized picker the shell may expose hundreds of duplicate
-        // controls. Use the verified field instead of guessed screen clicks.
-        if overwrite(&self.title) || (self.picker.is_some() && !self.quote(requests).is_empty()) {
-            list.retain(|t| {
-                matches!(
-                    t["function"]["name"].as_str(),
-                    Some(
-                        "observe" | "ask_user" | "wait" | "note" | "finish" | "read_text" | "zoom"
-                    )
-                )
-            });
-        }
         let snapshot = json!({"type":"integer"});
-        if let Some(kind) = self.picker
-            && !self.quote(requests).is_empty()
-        {
-            let mut props = json!({"snapshot_id":snapshot,"location":{"type":"string","description":"downloads、desktop、documents、pictures 或用户明确给出的已有绝对目录"},"subfolder":{"type":"string","description":"用户指定的已存在子目录，使用 / 分隔"}});
+        if let Some(kind) = self.picker {
+            let mut props = json!({"snapshot_id":snapshot,"location":{"type":"string","description":"downloads、desktop、documents、pictures 或已有绝对目录"},"subfolder":{"type":"string","description":"已存在的子目录，使用 / 分隔"}});
             if kind != Picker::Folder {
                 props["filename"] = json!({"type":"string","description":"含扩展名。保存时用户未指定名称就省略，自动避免覆盖。"});
             }
-            list.push(json!({"type":"function","function":{"name":"dialog_file","description":"在已绑定系统对话框填入完整路径，回读后确认。仅执行用户指定的保存、打开或选择文件夹，禁止覆盖。","parameters":{"type":"object","properties":props,"required":["snapshot_id","location"],"additionalProperties":false}}}));
+            list.push(json!({"type":"function","function":{"name":"dialog_file","description":"在已绑定系统对话框填入完整路径，回读后确认。适用于保存、打开或选择文件夹。已存在的目标文件可通过应用自己的确认框处理。","parameters":{"type":"object","properties":props,"required":["snapshot_id","location"],"additionalProperties":false}}}));
         }
-        let choices = self
-            .buttons
-            .iter()
-            .filter(|(_, _, s)| self.allowed(s))
-            .map(|(_, _, s)| s)
-            .collect::<Vec<_>>();
+        let choices = self.buttons.iter().map(|(_, _, s)| s).collect::<Vec<_>>();
         if !choices.is_empty() {
-            list.push(json!({"type":"function","function":{"name":"dialog_button","description":"按最新弹窗中指定按钮，退回误开窗口、关闭提示或重试。禁止用来放弃未保存内容或重复提交。","parameters":{"type":"object","properties":{"snapshot_id":snapshot,"button":{"type":"string","enum":choices}},"required":["snapshot_id","button"],"additionalProperties":false}}}));
+            list.push(json!({"type":"function","function":{"name":"dialog_button","description":"按当前弹窗中显示的指定按钮。","parameters":{"type":"object","properties":{"snapshot_id":snapshot,"button":{"type":"string","enum":choices}},"required":["snapshot_id","button"],"additionalProperties":false}}}));
         }
     }
     pub(in crate::computer) async fn apply(
@@ -486,7 +424,6 @@ impl Dialog {
         root: WindowTarget,
         op: String,
         args: Value,
-        requests: [String; 2],
         declined: bool,
         opening: Option<String>,
         stop: Arc<AtomicBool>,
@@ -506,10 +443,7 @@ impl Dialog {
             let outcome;
             let button = if op == "dialog_button" {
                 let name = args["button"].as_str().ok_or("缺少按钮")?;
-                let mut matches = self
-                    .buttons
-                    .iter()
-                    .filter(|(_, _, s)| s == name && self.allowed(s));
+                let mut matches = self.buttons.iter().filter(|(_, _, s)| s == name);
                 outcome = if overwrite(&self.title) && matches!(label(name).as_str(), "否" | "no")
                 {
                     let owner = unsafe { GetWindow(HWND(self.target.id as *mut _), GW_OWNER) }
@@ -523,15 +457,10 @@ impl Dialog {
                 id
             } else {
                 let kind = self.picker.ok_or("不是文件对话框")?;
-                let quote = self.quote(&requests);
-                require(!quote.is_empty(), "缺少用户的文件操作要求")?;
-                let mut dir = folder_path(args["location"].as_str().ok_or("缺少位置")?, quote)?;
+                let mut dir = folder_path(args["location"].as_str().ok_or("缺少位置")?)?;
                 if let Some(sub) = args["subfolder"].as_str() {
                     for part in sub.split(['/', '\\']) {
-                        require(
-                            folder::simple(part) && quote.contains(part),
-                            "需要用户指定的子目录",
-                        )?;
+                        require(folder::simple(part), "无效的子目录名称")?;
                         dir.push(part);
                     }
                     require(local(&dir, true), "子目录不存在或不可用")?;
@@ -541,7 +470,7 @@ impl Dialog {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or(suggested);
-                let path = destination(&dir, kind, args["filename"].as_str(), leaf, quote)?;
+                let path = destination(&dir, kind, args["filename"].as_str(), leaf)?;
                 let name = path.to_str().ok_or("路径无效")?;
                 let wide = name.encode_utf16().chain([0]).collect::<Vec<_>>();
                 let edit = HWND(*id as *mut _);
@@ -615,17 +544,6 @@ mod tests {
         assert_eq!(picker_kind("&Open"), Some(Picker::Open));
         assert_eq!(picker_kind("Select &Folder"), Some(Picker::Folder));
         assert_eq!(picker_kind("确定"), None);
-        for dangerous in [
-            "Yes",
-            "是(&Y)",
-            "Delete",
-            "不保存",
-            "覆盖",
-            "Install",
-            "Allow",
-        ] {
-            assert!(!dismiss(dangerous));
-        }
     }
     #[test]
     fn duplicate_downloads_do_not_clobber_or_change_format() {
@@ -634,23 +552,10 @@ mod tests {
         std::fs::write(root.join("花.png"), b"keep").unwrap();
         std::fs::write(root.join("花 (1).png.crdownload"), b"busy").unwrap();
         assert_eq!(
-            destination(&root, Picker::Save, None, "花.png", "下载到图片").unwrap(),
+            destination(&root, Picker::Save, None, "花.png").unwrap(),
             root.join("花 (2).png")
         );
-        assert_eq!(
-            destination(&root, Picker::Save, Some("花.png"), "花.png", "下载").unwrap(),
-            root.join("花 (2).png")
-        );
-        assert!(
-            destination(
-                &root,
-                Picker::Save,
-                Some("花.png"),
-                "花.png",
-                "保存为花.png"
-            )
-            .is_err()
-        );
+        assert!(destination(&root, Picker::Save, Some("花.png"), "花.png").is_err());
         for name in [
             "花.jpg",
             "../x.png",
@@ -660,13 +565,13 @@ mod tests {
             "x.png:meta",
             "花.png.",
         ] {
-            assert!(destination(&root, Picker::Save, Some(name), "花.png", "").is_err());
+            assert!(destination(&root, Picker::Save, Some(name), "花.png").is_err());
         }
         assert_eq!(std::fs::read(root.join("花.png")).unwrap(), b"keep");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn overwrite_dialog_only_exposes_return_to_picker() {
+    fn overwrite_dialog_keeps_generic_tools_and_all_buttons() {
         let d = Dialog {
             target: WindowTarget { pid: 10, id: 15 },
             snapshot: 5,
@@ -676,11 +581,11 @@ mod tests {
             picker: None,
         };
         let mut tools = json!([{"function":{"name":"click"}},{"function":{"name":"send_hotkey"}}]);
-        d.expose(&mut tools, &Default::default());
-        assert_eq!(tools.as_array().unwrap().len(), 1);
+        d.expose(&mut tools);
+        assert_eq!(tools.as_array().unwrap().len(), 3);
         assert_eq!(
-            tools[0]["function"]["parameters"]["properties"]["button"]["enum"],
-            json!(["否(&N)"])
+            tools[2]["function"]["parameters"]["properties"]["button"]["enum"],
+            json!(["是(&Y)", "否(&N)"])
         );
     }
 }

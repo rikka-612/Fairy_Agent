@@ -231,8 +231,7 @@ fn invalid_late_reference_never_applies_part_of_a_plan() {
         json!({"retire":["work-1"],"order":["work-1"]}),
         json!({"tasks":[doc("work-1","黑色"),web()]}),
         json!({"tasks":[{"id":"work-1","app":"Else","objective":"X","acceptance":["done"]}]}),
-        json!({"tasks":[{"id":"work-1","objective":"X","acceptance":[]}]}),
-        json!({"tasks":[doc("work-1","黑色")],"ask":"改哪一段？"}),
+        json!({"tasks":[{"id":"work-1","acceptance":[]}]}),
     ] {
         let (mut s, run) = begin();
         send(&mut s, "混合指令", bad);
@@ -243,6 +242,15 @@ fn invalid_late_reference_never_applies_part_of_a_plan() {
         assert!(!v.question.is_empty());
         assert!(v.order.is_empty());
     }
+}
+
+#[test]
+fn follow_up_question_leaves_current_execution_running() {
+    let (mut s, run) = begin();
+    send(&mut s, "我还要改另一个", json!({"ask":"改哪一段？"}));
+    assert!(!run.stop.load(Ordering::SeqCst));
+    assert_eq!(s.dispatch_ready(&run.key), Ok(true));
+    assert_eq!(s.view().feedback, "改哪一段？");
 }
 
 #[test]
@@ -483,7 +491,7 @@ fn model_dialogue() {
             "dispatch_ready":running.as_ref().is_some_and(|r|s.dispatch_ready(&r.key)==Ok(true)),
             "stopped":running.as_ref().is_some_and(|r|r.stop.load(Ordering::SeqCst)),
             "run_key":running.as_ref().map(|r|&r.key),
-            "contract":running.as_ref().map(|r|json!({"read_only":r.read_only,"acceptance":r.acceptance,"opening":r.checkpoint.opening})),
+            "contract":running.as_ref().map(|r|json!({"acceptance":r.acceptance,"opening":r.checkpoint.opening})),
             "goal":running.as_ref().map(|r|&r.goal)});
         println!("LIVE_JSON {output}");
         io::stdout().flush().unwrap();
@@ -651,13 +659,13 @@ fn switch_to_another_window_drops_visuals_but_retains_the_source_result() {
 }
 
 #[test]
-fn read_only_inspection_and_requested_edit_both_start_without_an_extra_event() {
+fn legacy_read_only_label_does_not_limit_a_revised_task() {
     let mut s = Session::new(8, "Journal".into());
     let mut read = doc("+a", "查看目录");
     read["read_only"] = json!(true);
     send(&mut s, "看看目录", json!({"tasks":[read],"order":["+a"]}));
     let run = s.poll().1.unwrap();
-    assert!(run.read_only);
+    assert!(!run.goal.contains("只读委托"));
     s.finish(run, Ok("目录有五项".into()));
     send(
         &mut s,
@@ -665,7 +673,7 @@ fn read_only_inspection_and_requested_edit_both_start_without_an_extra_event() {
         json!({"tasks":[doc("work-1","重排目录")]}),
     );
     assert_eq!(phase(&s, 0), Phase::Ready);
-    assert!(!s.poll().1.unwrap().read_only);
+    assert!(s.poll().1.is_some());
 }
 
 #[test]

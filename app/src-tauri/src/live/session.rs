@@ -225,7 +225,6 @@ pub(crate) struct Run {
     pub app: String,
     pub reference: Option<(crate::computer::WindowTarget, String)>,
     pub goal: String,
-    pub read_only: bool,
     pub acceptance: Vec<String>,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
@@ -458,10 +457,7 @@ impl Session {
             return None;
         }
         let job = &self.jobs[self.current?];
-        if job.card.task.read_only
-            || !matches!(job.card.phase, Phase::Ready | Phase::Done)
-            || !job.handoff.is_empty()
-        {
+        if !matches!(job.card.phase, Phase::Ready | Phase::Done) || !job.handoff.is_empty() {
             return None;
         }
         let src = job.history.source.as_ref().filter(|s| s.current())?;
@@ -624,21 +620,18 @@ impl Session {
         j.card.phase = Phase::Running;
         j.card.result.clear();
         let mut checkpoint = std::mem::take(&mut j.history);
-        super::Trace::run(Some(&key)).record("run_scheduled", json!({
-            "task": j.card.task.id, "revision": j.card.revision, "app": j.card.task.app,
-            "read_only": j.card.task.read_only, "file_authorized": !j.card.task.file_request.is_empty(),
-            "picker_authorized": !j.card.task.picker_request.is_empty(),
-        }), || json!({"brief": j.card.task}));
+        super::Trace::run(Some(&key)).record(
+            "run_scheduled",
+            json!({
+                "task": j.card.task.id, "revision": j.card.revision, "app": j.card.task.app,
+            }),
+            || json!({"brief": j.card.task}),
+        );
         checkpoint.handoff = std::mem::take(&mut j.handoff);
         #[cfg(windows)]
         {
             checkpoint.edits = self.edits.clone();
-            checkpoint.dialog_requests = [
-                j.card.task.file_request.clone(),
-                j.card.task.picker_request.clone(),
-            ];
         }
-        checkpoint.file_requested = !j.card.task.file_request.is_empty();
         (
             None,
             Some(Run {
@@ -646,7 +639,6 @@ impl Session {
                 app: j.card.task.app.clone(),
                 goal: j.card.task.render(),
                 reference: j.reference.clone(),
-                read_only: j.card.task.read_only,
                 acceptance: j.card.task.acceptance.clone(),
                 stop,
                 checkpoint,
@@ -726,8 +718,6 @@ impl Session {
         let old = &j.card.task;
         if !matches!(j.card.phase, Phase::Ready | Phase::Done)
             || new.id != old.id
-            || old.read_only
-            || new.read_only
             || new
                 .target
                 .as_ref()
@@ -757,21 +747,21 @@ impl Session {
             self.retry = lines;
             return;
         }
-        let mut plan = plan;
-        if let Ok(p) = &mut plan {
-            for task in &mut p.tasks {
-                let file_proposed = !task.file_request.is_empty();
-                let picker_proposed = !task.picker_request.is_empty();
-                task.ground_file_request(&lines);
-                trace.event("authorization_grounded", json!({
-                    "task": task.id, "file_proposed": file_proposed,
-                    "file_authorized": !task.file_request.is_empty(), "picker_proposed": picker_proposed,
-                    "picker_authorized": !task.picker_request.is_empty(),
-                }));
-            }
-        }
         for raw in lines {
             remember(&mut self.recent, format!("你 · {raw}"));
+        }
+        if let Ok(p) = &plan
+            && p.inspect.trim().is_empty()
+            && !p.ask.trim().is_empty()
+            && self.running.is_some()
+        {
+            trace.record(
+                "plan_question",
+                json!({"continued": true}),
+                || json!({"message": p.ask}),
+            );
+            self.note(&p.ask);
+            return;
         }
         let opening = plan.as_ref().ok().and_then(|p| self.agreed(p, draft?));
         let resolved = plan.and_then(|p| {

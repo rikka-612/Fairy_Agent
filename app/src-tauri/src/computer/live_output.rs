@@ -2,7 +2,7 @@
 //! Never accept a full path or let the caller choose a COM method or extension.
 use super::*;
 use std::io::Read;
-fn directory(location: &str, source: Option<&Path>, quote: &str) -> Res<PathBuf> {
+fn directory(location: &str, source: Option<&Path>) -> Res<PathBuf> {
     if location == "beside" {
         return source
             .filter(|p| local(p, false))
@@ -10,7 +10,7 @@ fn directory(location: &str, source: Option<&Path>, quote: &str) -> Res<PathBuf>
             .map(Path::to_path_buf)
             .ok_or("原文件没有可用的本地目录".into());
     }
-    super::super::dialog::folder_path(location, quote)
+    super::super::dialog::folder_path(location)
 }
 
 fn format(kind: Kind, mode: &str) -> Res<&'static str> {
@@ -57,7 +57,7 @@ fn office_output(doc: &Dispatch, kind: Kind, path: &str, pdf: bool) -> Res<()> {
 
 impl LiveDoc {
     pub(super) fn output_schema(&self) -> Option<Value> {
-        if !self.file_requested || self.state["key"] == "empty" {
+        if self.state["key"] == "empty" {
             return None;
         }
         let ai = self.kind == Kind::Illustrator;
@@ -65,7 +65,7 @@ impl LiveDoc {
         let mut props = json!({
             "mode":{"type":"string","enum":["save_as",if adobe{"png"}else{"pdf"}]},
             "stem":{"type":"string","description":"新文件名，不带路径和扩展名"},
-            "location":{"type":"string","description":"beside、desktop、documents、downloads、pictures 或用户原话中的现有完整本地目录"}
+            "location":{"type":"string","description":"beside、desktop、documents、downloads、pictures 或现有完整本地目录"}
         });
         if self.state["view"]["fileOnly"] == true {
             props["mode"]["enum"] = json!(["save_as"]);
@@ -79,7 +79,7 @@ impl LiveDoc {
     }
 
     pub(super) fn output(&self, args: &Value, stop: &AtomicBool) -> Res<String> {
-        let props = self.output_schema().ok_or("当前任务未请求输出文件")?;
+        let props = self.output_schema().ok_or("当前文档无法输出文件")?;
         require(
             args.as_object().is_some_and(|m| {
                 m.keys()
@@ -98,7 +98,7 @@ impl LiveDoc {
         } else {
             self.state["full"].as_str().map(PathBuf::from)
         };
-        let dir = directory(location, source.as_deref(), &self.file_quote)?;
+        let dir = directory(location, source.as_deref())?;
         require(local(&dir, true), "输出目录必须是常规本地目录")?;
         let dest = dir.join(name);
         let path = dest.to_str().ok_or("文件名无效")?;

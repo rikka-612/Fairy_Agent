@@ -20,7 +20,6 @@ pub(crate) struct LiveCheckpoint {
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
     pub blocked: Option<String>,
-    pub(super) review: Option<super::live_review::Review>,
     pub(super) messages: Vec<Value>,
     pub(super) generation: u64,
     pub(super) steps: usize,
@@ -32,9 +31,6 @@ pub(crate) struct LiveCheckpoint {
     #[cfg(windows)]
     pub(super) published: window_ops::Published,
     pub handoff: String,
-    pub(crate) file_requested: bool,
-    #[cfg(windows)]
-    pub(crate) dialog_requests: [String; 2],
     #[cfg(windows)]
     pub(super) dialog_result: Option<window_ops::dialog::Submission>,
     #[cfg(windows)]
@@ -229,11 +225,6 @@ pub(crate) async fn run_live(
         .ok()
         .and_then(Result::ok)
         .flatten();
-        if run.checkpoint.document.is_some() && run.checkpoint.document != fresh {
-            let why = "原来的文件或目录已不在绑定窗口中，请切回原对象后继续。".to_owned();
-            run.checkpoint.blocked = Some(why.clone());
-            return Err(why);
-        }
         run.checkpoint.document = fresh;
         trace.record(
             "document_bound",
@@ -244,10 +235,6 @@ pub(crate) async fn run_live(
     }
     crate::cu_overlay::start(app, &run.key, &run.app, true);
     let started = std::time::Instant::now();
-    run.checkpoint.review = Some(super::live_review::Review::new(
-        run.read_only,
-        run.acceptance.clone(),
-    ));
     let result = execute_loop(
         app,
         &run.key,
@@ -257,8 +244,6 @@ pub(crate) async fn run_live(
         Some(&mut run.checkpoint),
     )
     .await;
-    // Proof and screenshots are valid only for this invocation.
-    run.checkpoint.review = None;
     run.checkpoint.elapsed += started.elapsed();
     crate::cu_overlay::end(app);
     #[cfg(windows)]

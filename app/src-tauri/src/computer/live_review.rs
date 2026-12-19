@@ -47,31 +47,10 @@ impl Review {
         }
     }
 
-    pub(super) fn window_changed(&mut self) {
-        self.observation = None;
-        self.image = false;
-        self.evidence.clear();
-        self.checked = false;
-        // Preserve the fact of a completed action but require fresh evidence
-        // on the new window before the task can finish.
-    }
-
     pub(super) fn is_read_only(&self) -> bool {
         self.read_only
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
-    pub(super) fn trace_state(&self) -> Value {
-        json!({
-            "criteria": self.criteria.len(),
-            "receipts": self.evidence.len(),
-            "observation": self.observation.is_some(),
-            "image_evidence": self.image,
-            "confirmed_action": self.changed,
-            "verified_state": self.checked,
-            "retries": self.retries,
-        })
-    }
     pub(super) fn restrict(&self, tools: &mut Value) {
         let Some(list) = tools.as_array_mut() else {
             return;
@@ -118,19 +97,6 @@ impl Review {
     #[cfg(windows)]
     pub(super) fn observed(&mut self, facts: &str) {
         self.observation = Some(facts.to_owned());
-    }
-
-    #[cfg(windows)]
-    pub(super) fn append_observed(&mut self, facts: &str) {
-        let base = self.observation.get_or_insert_with(String::new);
-        base.push('\n');
-        base.push_str(facts);
-    }
-
-    #[cfg(windows)]
-    pub(super) fn dialog_receipt(&mut self, facts: &str) {
-        let old = self.observation.take().unwrap_or_default();
-        self.observation = Some(format!("{facts}\n{old}"));
     }
 
     pub(super) fn record(
