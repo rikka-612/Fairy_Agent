@@ -1,4 +1,4 @@
-//! Fixed-method automation on a document already opened by the host.
+//! Fixed-method automation on a document opened by the host or explicitly created.
 //! Names passed to Invoke must be constants in the executor, never model text.
 use super::*;
 use windows::Win32::System::{Ole::DISPID_PROPERTYPUT, Variant::VARIANT};
@@ -175,6 +175,43 @@ impl Dispatch {
     }
     pub(super) fn result(&self, n: &'static str, args: Vec<VARIANT>) -> Res<Self> {
         Self::from(self.invoke(n, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)?)
+    }
+    /// Explicit creation is the only path that starts PowerPoint. Use late
+    /// binding throughout, including when the Office interop type library is
+    /// broken. Work on the returned object, never an existing ActivePresentation.
+    pub(super) fn new_presentation(stop: &AtomicBool) -> Res<(super::super::WindowTarget, String)> {
+        use super::super::platform;
+        require(!stop.load(Ordering::SeqCst), "已停止")?;
+        let app = unsafe {
+            let cls = CLSIDFromProgID(w!("PowerPoint.Application")).map_err(err)?;
+            Self(CoCreateInstance(&cls, None, CLSCTX_LOCAL_SERVER).map_err(err)?)
+        };
+        let presentations = app.obj("Presentations")?;
+        require(!stop.load(Ordering::SeqCst), "已停止")?;
+        let deck = presentations.result("Add", vec![(-1i32).into()])?;
+        // After Add, a failed verification must not look like a failed launch.
+        let verify = || -> Res<_> {
+            let name = deck.text("Name")?;
+            require(deck.text("Path")?.is_empty(), "没有取得新草稿")?;
+            let slides = deck.obj("Slides")?;
+            if slides.int("Count")? == 0 {
+                require(!stop.load(Ordering::SeqCst), "已停止")?;
+                slides.result("Add", vec![1i32.into(), 12i32.into()])?;
+            }
+            require(slides.int("Count")? == 1, "初始页数不符")?;
+            let window = deck.obj("Windows")?.result("Item", vec![1i32.into()])?;
+            let target = if let Ok(id) = window.handle() {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(HWND(id as *mut _), Some(&mut pid)) };
+                platform::checked_pin(i64::from(pid), id).ok_or("新窗口尚未就绪")?
+            } else {
+                platform::named_target("powerpnt", &name)?
+            };
+            require(platform::exe_name(target.pid as u32)
+                .is_some_and(|exe| exe.eq_ignore_ascii_case("powerpnt.exe")), "窗口不是 PowerPoint")?;
+            Ok((target, name))
+        };
+        verify().map_err(|e| format!("已新建演示稿，核对时遇到问题（{e}）。请切换到 PowerPoint 检查已有草稿，避免重复新建。"))
     }
     pub(super) fn foreground_deck(w: super::super::WindowTarget) -> Res<Self> {
         use windows::Win32::System::Ole::GetActiveObject;

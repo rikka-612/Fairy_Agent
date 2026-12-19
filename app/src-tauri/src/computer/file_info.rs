@@ -12,7 +12,7 @@ use std::{
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"inspect_files",
-        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
+        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX 返回磁盘中的幻灯片部件数及内嵌媒体信息。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
         "parameters":{"type":"object","properties":{
             "paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "sha256":{"type":"boolean","description":"需要确认内容是否相同或是否改动时计算"},
@@ -38,6 +38,49 @@ fn digest(path: &Path, stop: &AtomicBool) -> Result<String, String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
+// Inspect the saved package without launching Office or extracting files.
+// Slide parts and media are evidence about the file, not presentation order
+// or the number of times a shared picture appears on a particular slide.
+fn presentation_parts(file: File) -> Option<Value> {
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+    zip.by_name("ppt/presentation.xml").ok()?;
+    let mut slides = 0;
+    let mut media = vec![];
+    for name in zip.file_names() {
+        if name
+            .strip_prefix("ppt/slides/slide")
+            .and_then(|s| s.strip_suffix(".xml"))
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            slides += 1;
+        }
+        if let Some(file) = name.strip_prefix("ppt/media/")
+            && !file.is_empty()
+            && !file.contains('/')
+        {
+            media.push(name.to_owned());
+        }
+    }
+    media.sort_unstable();
+    let mut sample = vec![];
+    for name in media.iter().take(12) {
+        let Ok(entry) = zip.by_name(name) else {
+            continue;
+        };
+        let mut item = json!({"part":name, "bytes":entry.size()});
+        let mut header = Vec::new();
+        if entry.take(65536).read_to_end(&mut header).is_ok()
+            && let Ok(reader) =
+                image::ImageReader::new(std::io::Cursor::new(header)).with_guessed_format()
+            && let Ok((w, h)) = reader.into_dimensions()
+        {
+            item["pixels"] = json!([w, h]);
+        }
+        sample.push(item);
+    }
+    Some(json!({"slide_parts":slides,"media_count":media.len(),"media_sample":sample}))
+}
+
 pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
     let meta = path.metadata().map_err(|e| e.to_string())?;
     let mut facts = json!({
@@ -56,6 +99,14 @@ pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
     }
     if header.starts_with(b"PK\x03\x04") {
         facts["container"] = json!("ZIP");
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+            && let Some(parts) = presentation_parts(file)
+        {
+            facts["format"] = json!("PPTX");
+            facts["pptx"] = parts;
+        }
     }
     if let Ok(fmt) = image::guess_format(header) {
         facts["format"] = json!(format!("{fmt:?}"));

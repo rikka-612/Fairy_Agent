@@ -1,5 +1,5 @@
-//! Local JSON Lines diagnostics for Live. The default trace records control flow.
-//! Content capture is opted into at startup and still excludes image payloads.
+//! Local Live diagnostics. Record the conversation, actions and receipts by
+//! default. FAIRY_LIVE_DEBUG=0 keeps only the event metadata.
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -9,10 +9,24 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAX_FILE: u64 = 16 * 1024 * 1024;
-const MAX_EVENT: usize = 256 * 1024;
-const MAX_TEXT: usize = 24_000;
+// Rotate whole events. Losing one oversized prompt used to make an entire
+// multi-turn trace impossible to reconstruct.
+const MAX_FILE: u64 = 64 * 1024 * 1024;
 static LOG: OnceLock<Log> = OnceLock::new();
+
+tokio::task_local! {
+    static MODEL_ROUND: (String, u64, usize);
+}
+
+/// Attach provider retries and time-to-first-token to this exact model round.
+/// Other chats can use the same provider concurrently.
+pub(crate) fn transport(event: &str, data: impl FnOnce() -> Value) {
+    let _ = MODEL_ROUND.try_with(|(run, generation, round)| {
+        Trace::run(Some(run))
+            .round(*generation, *round)
+            .event(event, data());
+    });
+}
 
 struct Log {
     dir: PathBuf,
@@ -30,7 +44,7 @@ pub(crate) fn init(dir: &Path) {
     if LOG
         .set(Log {
             dir: dir.to_owned(),
-            detailed: std::env::var("FAIRY_LIVE_DEBUG").as_deref() == Ok("1"),
+            detailed: std::env::var("FAIRY_LIVE_DEBUG").as_deref() != Ok("0"),
             writer: Mutex::default(),
         })
         .is_ok()
@@ -86,6 +100,17 @@ impl<'a> Trace<'a> {
         }
     }
 
+    pub(crate) async fn model<F: std::future::Future>(self, future: F) -> F::Output {
+        if let (Some(run), Some(generation), Some(round)) = (self.run, self.generation, self.round)
+        {
+            MODEL_ROUND
+                .scope((run.to_owned(), generation, round), future)
+                .await
+        } else {
+            future.await
+        }
+    }
+
     pub(crate) fn event(self, event: &str, fields: Value) {
         self.record(event, fields, || Value::Null);
     }
@@ -98,7 +123,7 @@ impl<'a> Trace<'a> {
             return;
         };
         let mut payload = json!({
-            "schema": 1,
+            "schema": 2,
             "pid": std::process::id(),
             "time_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
             "event": event,
@@ -193,11 +218,17 @@ fn sanitize(value: &mut Value) {
                         | "base64"
                         | "image_url"
                         | "api_key"
+                        | "apikey"
+                        | "api-key"
+                        | "x-api-key"
+                        | "proxy-authorization"
                         | "authorization"
+                        | "token"
                         | "access_token"
                         | "refresh_token"
                         | "password"
                         | "cookie"
+                        | "set-cookie"
                 )
             });
             for child in map.values_mut() {
@@ -205,27 +236,49 @@ fn sanitize(value: &mut Value) {
             }
         }
         Value::Array(array) => array.iter_mut().for_each(sanitize),
-        Value::String(text) => {
-            if text.contains("data:image/") || text.contains("data:audio/") {
-                *text = "[attachment omitted]".into();
-            } else if let Some((i, _)) = text.char_indices().nth(MAX_TEXT) {
-                text.truncate(i);
-                text.push_str("… [truncated]");
-            }
-        }
+        Value::String(text) => redact_inline(text),
         _ => {}
     }
 }
 
-fn append(dir: &Path, mut payload: Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(&payload)?;
-    if line.len() > MAX_EVENT {
-        payload["details"] = json!({"omitted": "event_size_limit", "bytes": line.len()});
-        line = serde_json::to_vec(&payload)?;
+// Keep surrounding page text and error messages even when a single selector
+// includes a large data URL. Never copy common provider keys from shell output.
+fn redact_inline(text: &mut String) {
+    for (prefix, replacement) in [
+        ("data:image/", "[attachment omitted]"),
+        ("data:audio/", "[attachment omitted]"),
+        ("Bearer ", "[credential omitted]"),
+        ("sk-", "[credential omitted]"),
+    ] {
+        let mut start = 0;
+        while let Some(i) = text[start..].find(prefix) {
+            let i = start + i;
+            let body = i + prefix.len();
+            let end = body
+                + text[body..]
+                    .bytes()
+                    .take_while(|b| {
+                        b.is_ascii_alphanumeric()
+                            || b"+/_-=.".contains(b)
+                            || (prefix.starts_with("data:") && b";,%:".contains(b))
+                    })
+                    .count();
+            if prefix == "sk-" && end - body < 16 {
+                start = body;
+                continue;
+            }
+            text.replace_range(i..end, replacement);
+            start = i + replacement.len();
+        }
     }
+}
+
+fn append(dir: &Path, payload: Value) -> io::Result<()> {
+    let mut line = serde_json::to_vec(&payload)?;
     line.push(b'\n');
     let path = dir.join("fairy-live.jsonl");
     if let Ok(metadata) = fs::metadata(&path)
+        && metadata.len() > 0
         && metadata.len() + line.len() as u64 > MAX_FILE
     {
         let previous = dir.join("fairy-live.prev.jsonl");
@@ -275,6 +328,22 @@ mod tests {
     }
 
     #[test]
+    fn inline_redaction_preserves_the_receipt_and_tool_arguments() {
+        let mut value = json!({"steps":[{"tool":"read","args":{
+            "url":"data:image/png;base64,AA==", "authorization":"secret",
+            "text":"开始 data:audio/wav;base64,QQ== 结束\nBearer secret\nsk-1234567890123456 继续"
+        }}]});
+        sanitize(&mut value);
+        assert_eq!(
+            value["steps"][0]["args"],
+            json!({
+                "url":"[attachment omitted]",
+                "text":"开始 [attachment omitted] 结束\n[credential omitted]\n[credential omitted] 继续"
+            })
+        );
+    }
+
+    #[test]
     fn appends_parseable_rows_and_rotates_at_size_limit() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "fairy-live-trace-{}-{}",
@@ -295,6 +364,16 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<Value>(log.lines().next().unwrap())?,
                 first
+            );
+            let mut large = json!({"details":{"messages":[{"content":"控件".repeat(50000)}],
+                "calls":[{"tool":"run_steps","args":{"steps":[{"tool":"switch_app","args":{"app_name":"PowerPoint"}}]}}]}});
+            let original = large.clone();
+            sanitize(&mut large);
+            append(&dir, large)?;
+            let log = fs::read_to_string(&path)?;
+            assert_eq!(
+                serde_json::from_str::<Value>(log.lines().last().unwrap())?,
+                original
             );
 
             fs::OpenOptions::new()

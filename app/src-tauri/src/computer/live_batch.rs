@@ -203,7 +203,7 @@ pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -
 
 /// Surface tools supplied by the observed window first. Stable order within
 /// each group keeps the catalog deterministic without inferring task intent.
-pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool) {
+pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff: bool) {
     let Some(list) = tools.as_array_mut() else {
         return;
     };
@@ -219,13 +219,15 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool) {
     }
     list.sort_by_key(|t| {
         let name = t["function"]["name"].as_str().unwrap_or_default();
-        if name == "run_steps" {
+        if name == "run_steps" || (handoff && matches!(name, "switch_app" | "insert_picture")) {
             0
         } else if contextual.iter().any(|n| n == name) {
             1
         } else if matches!(
             name,
-            "observe"
+            "update_plan"
+                | "new_presentation"
+                | "observe"
                 | "switch_app"
                 | "clipboard_read"
                 | "clipboard_write"
@@ -250,11 +252,54 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool) {
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}后续参数可引用本批已成功步骤的字段。界面动作自动返回变化。遇失败、换窗或用户打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可把 update_plan 和实际操作合批。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
     ));
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
         r#"跨工具示例（查看已有文件并复制）：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。下载、导出也返回 path，直接引用即可。纯界面步骤还可用以下简写。{ui}"#
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_surfaces_the_destination_and_preserves_general_tools() {
+        let mut catalog = json!(
+            [
+                "run_command",
+                "web_image",
+                "switch_app",
+                "run_steps",
+                "insert_picture"
+            ]
+            .map(|name| json!({"function":{"name":name}}))
+        );
+        prioritize(&mut catalog, 4, true, true);
+        let names: Vec<_> = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(&names[..3], &["switch_app", "run_steps", "insert_picture"]);
+        assert!(names.contains(&"run_command") && names.contains(&"web_image"));
+    }
+
+    #[test]
+    fn plan_can_share_a_batch_with_work_and_a_switch() {
+        let tools = json!([{"function":{"name":"update_plan"}},{"function":{"name":"web_image"}},
+            {"function":{"name":"switch_app"}}]);
+        let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
+            {"tool":"update_plan","args":{"goal":"交付文稿","items":[{"task":"取图","status":"in_progress"}]}},
+            {"tool":"web_image","args":{"action":"stage","index":1}},
+            {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
+        ]}).to_string(),..Default::default()}];
+        let batch = dispatch(&calls, &tools, true);
+        let names: Vec<_> = batch.iter().map(|s| s.call.name.as_str()).collect();
+        assert_eq!(names, ["update_plan", "web_image", "switch_app"]);
+        assert_eq!(batch[2].args(&[]).unwrap()["app_name"], "PowerPoint");
+    }
 }

@@ -139,7 +139,7 @@ fn office_save(doc: &Dispatch, kind: Kind) -> Res<String> {
         saved && doc.text("FullName")? == full && path.is_file(),
         "保存未确认，请重新观察",
     )?;
-    Ok(format!("已核对保存状态和原文件 {}", doc.text("Name")?))
+    Ok(format!("已保存并核对原文件 {full}，Office 已确认无未保存更改。"))
 }
 
 fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value) -> Res<String> {
@@ -286,6 +286,17 @@ fn office_view(
 }
 
 impl LiveDoc {
+    pub(in crate::computer) async fn new_presentation(
+        stop: Arc<AtomicBool>,
+    ) -> Res<(WindowTarget, String)> {
+        tokio::task::spawn_blocking(move || {
+            let _apt = Apartment::enter()?;
+            Dispatch::new_presentation(&stop)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     pub(in crate::computer) fn handles(name: &str) -> bool {
         matches!(
             name,
@@ -313,8 +324,8 @@ impl LiveDoc {
         snapshot: u64,
         edits: super::super::SharedEdits,
         stop: &Arc<AtomicBool>,
-    ) -> Option<Self> {
-        let kind = active(w).ok()?;
+    ) -> Res<Self> {
+        let kind = active(w)?;
         if !matches!(
             kind,
             Kind::Word
@@ -324,7 +335,7 @@ impl LiveDoc {
                 | Kind::Photoshop
                 | Kind::Folder
         ) {
-            return None;
+            return Err("当前窗口没有可绑定的文档工具".into());
         }
         let stop = stop.clone();
         let read = tokio::task::spawn_blocking(move || -> Res<_> {
@@ -366,9 +377,8 @@ impl LiveDoc {
         });
         tokio::time::timeout(Duration::from_secs(3), read)
             .await
-            .ok()?
-            .ok()?
-            .ok()
+            .map_err(|_| "读取文档状态超时".to_string())?
+            .map_err(|e| e.to_string())?
     }
     pub(in crate::computer) fn hint(&mut self, channel: &mut Channel) -> String {
         let mut location = self.state["full"]
@@ -481,7 +491,7 @@ impl LiveDoc {
         if matches!(self.kind, Kind::Word | Kind::Deck) {
             let mut props = json!({"source":{"type":"string","description":"web（最近暂存网页图片）、clipboard（剪贴板图片）、chart 或与文档同目录的图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
             props["backdrop"] = json!({"type":"string","description":"透明图案与页面同色时给嵌入副本加对比衬底 #RRGGBB 和留白，保留剪贴板原图。用户要求透明时省略。"});
-            let mut req = vec!["source", "index", "width"];
+            let req = vec!["source", "index", "width"];
             if self.kind == Kind::Deck {
                 add(
                     "replace_picture",
@@ -489,13 +499,12 @@ impl LiveDoc {
                     json!({"index":{"type":"integer"},"picture_id":{"type":"integer"},"source":props["source"],"backdrop":props["backdrop"],"remove_background":props["remove_background"]}),
                     vec!["index", "picture_id", "source"],
                 );
-                props["left"] = json!({"type":"number"});
-                props["top"] = json!({"type":"number"});
-                req.extend(["left", "top"]);
+                props["left"] = json!({"type":"number","description":"左边距，省略则水平居中"});
+                props["top"] = json!({"type":"number","description":"上边距，省略则垂直居中"});
             }
             add(
                 "insert_picture",
-                "嵌入图片并等比缩放，单位磅。Word 插在第 index 段后，PPT 插到第 index 页指定 left、top。source=chart 使用当前会话最近捕获的 Excel 图表。",
+                "嵌入图片并按 width 等比缩放，单位磅。Word 插在第 index 段后。PPT 插到第 index 页，省略 left、top 即自动居中，返回已读回核对的位置和尺寸。source=web 使用已暂存网页图片，chart 使用最近捕获的 Excel 图表。",
                 props,
                 req,
             );
@@ -555,7 +564,7 @@ impl LiveDoc {
         {
             add(
                 "office_save",
-                "仅在用户明确要求原位保存时保存当前本地 docx、xlsx、pptx 并核对。首次保存或另存请用 document_output。",
+                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。PPTX 还会检查幻灯片部件及嵌入媒体，结合插图位置回执即可核对交付。首次保存或另存请用 document_output。",
                 json!({}),
                 vec![],
             );
@@ -748,7 +757,18 @@ impl LiveDoc {
                     _ => Err("该操作不适用于当前文档".into()),
                 }
             };
-            edit().map(|text| (text, json!({})))
+            let mut text = edit()?;
+            let mut fields = json!({});
+            if op == "office_save" && let Some(path) = self.state["full"].as_str() {
+                match crate::computer::file_info::details(Path::new(path), false) {
+                    Ok(info) => {
+                        text.push_str(&format!("\n已读回磁盘文件（仅数据）：{info}"));
+                        fields = info;
+                    }
+                    Err(e) => text.push_str(&format!("\n文件属性未读到：{e}")),
+                }
+            }
+            Ok((text, fields))
         });
         tokio::time::timeout(Duration::from_secs(timeout), job)
             .await

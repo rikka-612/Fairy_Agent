@@ -613,6 +613,9 @@ impl Session {
         let j = &mut self.jobs[0];
         let mut checkpoint = std::mem::take(&mut j.history);
         let continuing = j.card.phase == Phase::Running;
+        if j.card.phase == Phase::Done {
+            checkpoint.todo = Default::default();
+        }
         if !continuing {
             j.card.steps.clear();
         }

@@ -37,6 +37,25 @@ fn phase(s: &Session, i: usize) -> Phase {
 }
 
 #[test]
+fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
+    let mut s = Session::new(9, "PowerPoint".into());
+    s.direct = true;
+    s.enqueue("在报告里放一张图".into()).unwrap();
+    let first = s.poll().1.unwrap();
+    s.enqueue("改到最后一页".into()).unwrap();
+    assert!(first.stop.load(Ordering::SeqCst));
+    s.finish(first, Err("interrupted".into()));
+    let second = s.poll().1.unwrap();
+    let state = json!(second.checkpoint.todo);
+    assert_eq!(state["requests"], json!(["在报告里放一张图","改到最后一页"]));
+    assert_eq!(state["needs_revision"], true);
+    s.finish(second, Ok("图片已添加到末页".into()));
+    s.enqueue("找另一份文档".into()).unwrap();
+    let third = s.poll().1.unwrap();
+    assert_eq!(json!(third.checkpoint.todo)["requests"], json!(["找另一份文档"]));
+}
+
+#[test]
 fn blocked_window_waits_and_continues_in_the_same_session() {
     let (mut s, mut run) = begin();
     run.checkpoint.blocked = Some("请切回原窗口后告诉我继续。".into());
@@ -230,7 +249,7 @@ fn invalid_late_reference_never_applies_part_of_a_plan() {
         json!({"order":["work-1","work-1"],"tasks":[doc("work-1","黑色")]}),
         json!({"retire":["work-1"],"order":["work-1"]}),
         json!({"tasks":[doc("work-1","黑色"),web()]}),
-        json!({"tasks":[{"id":"work-1","app":"Else","objective":"X","acceptance":["done"]}]}),
+        json!({"tasks":[{"id":"work-404","app":"Else","objective":"X","acceptance":["done"]}]}),
         json!({"tasks":[{"id":"work-1","acceptance":[]}]}),
     ] {
         let (mut s, run) = begin();
@@ -242,6 +261,18 @@ fn invalid_late_reference_never_applies_part_of_a_plan() {
         assert!(!v.question.is_empty());
         assert!(v.order.is_empty());
     }
+}
+
+#[test]
+fn revision_keeps_the_bound_document_and_allows_a_second_application() {
+    let (mut s, run) = begin();
+    send(&mut s, "从浏览器取图插入手册", json!({"tasks":[
+        {"id":"work-1","app":"Chrome","objective":"手册配图","acceptance":["插图"]}
+    ],"order":["work-1"]}));
+    assert!(run.stop.load(Ordering::SeqCst));
+    let view = s.view();
+    assert_eq!(view.tasks[0].task.app, "Writer");
+    assert!(view.tasks[0].task.render().contains("Chrome"));
 }
 
 #[test]
@@ -503,6 +534,9 @@ fn only_explicit_close_ends_live_and_cancels_the_outstanding_run() {
     use session::Activity;
     let mut host = Host::default();
     let initial = host.open("Writer".into());
+    // send() feeds Director responses explicitly. The interactive default now
+    // runs without the Director.
+    host.session.as_mut().unwrap().direct = false;
     assert_eq!(initial.activity, Activity::Waiting);
     for (i, exit) in [
         "done",

@@ -21,6 +21,7 @@ mod ask;
 pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
+mod live_todo;
 #[cfg(windows)]
 pub(crate) use live_adapter::SharedEdits;
 mod live_review;
@@ -1445,7 +1446,11 @@ async fn execute_loop(
             list.push(crate::live::ink::tool());
         }
         if direct {
-            live_batch::prioritize(&mut round_tools, tools.as_array().map_or(0, Vec::len), personal && !dialog);
+            #[cfg(windows)]
+            let handoff = checkpoint.edits.lock().is_ok_and(|e| e.web_image.is_some() || e.chart.is_some());
+            #[cfg(not(windows))]
+            let handoff = false;
+            live_batch::prioritize(&mut round_tools, tools.as_array().map_or(0, Vec::len), personal && !dialog, handoff);
             if personal {
                 let saved = browser_route::fold_old_controls(msgs);
                 if saved > 0 {
@@ -1482,7 +1487,14 @@ async fn execute_loop(
                 trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
-            let input = if is_live && !direct {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            let mut input = if is_live && !direct {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            if direct {
+                #[cfg(windows)]
+                let resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                #[cfg(not(windows))]
+                let resources = "";
+                checkpoint.todo.remind(&mut input, target_app, &resources);
+            }
             if is_live {
                 let cfg = st.turn_cfg.lock().unwrap().clone();
                 let chatgpt = llm::Llm::chatgpt_ready();
@@ -1494,9 +1506,10 @@ async fn execute_loop(
                 trace.record("executor_model_started", json!({
                     "slot": "agent", "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
                     "requested_effort": effort, "message_count": input.len(),
-                }), || json!({"messages": crate::live::trace::model_messages(&input)}));
+                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
+                    "todo": checkpoint.todo}));
             }
-            observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace).await
+            trace.model(observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace)).await
         };
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((result, _)) => result,
@@ -1521,7 +1534,9 @@ async fn execute_loop(
             }), || match &result {
                 Ok(Outcome::Answer(text)) => json!({"answer": text}),
                 Ok(Outcome::Tools { calls, content, .. }) => json!({"text": content, "calls": calls.iter()
-                    .map(|call| json!({"id": call.id, "tool": call.name, "args": call.json()})).collect::<Vec<_>>()}),
+                    .map(|call| json!({"id": call.id, "tool": call.name,
+                        "args": serde_json::from_str::<Value>(&call.args).unwrap_or_else(|_| json!(call.args))
+                    })).collect::<Vec<_>>()}),
                 Ok(Outcome::Failed) => json!({"error": *errors.0.lock().unwrap()}),
                 Err(hint) => json!({"hint": hint}),
             });
@@ -1608,7 +1623,7 @@ async fn execute_loop(
                     let mut fields = json!({});
                     let skipped = |reason: &str, detail: Option<&str>| {
                         trace.record("tool_skipped", json!({"id": c.id, "tool": c.name, "reason": reason}),
-                            || json!({"message": detail}));
+                            || json!({"message": detail, "args": c.json()}));
                     };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
@@ -1706,6 +1721,12 @@ async fn execute_loop(
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "batch_index": step.number, "batch_size": step.total,
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
+                    // Terminal actions return before the normal receipt path.
+                    let terminal = |ok: bool, text: &str| {
+                        trace.record("tool_result", json!({"id": c.id, "tool": c.name, "ok": ok,
+                            "duration_ms":started.elapsed().as_millis(), "snapshot":prior_snapshot,
+                            "result_bytes":text.len(),"terminal":true}), || json!({"result":text}));
+                    };
                     let (ok, mut tool_out) = match c.name.as_str() {
                         "list_windows" if is_live => {
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_owned();
@@ -1713,6 +1734,17 @@ async fn execute_loop(
                                 Ok(Ok((app, windows))) => (true, extra::format_windows(&app, &windows)),
                                 Ok(Err(e)) => (false, e),
                                 Err(e) => (false, e.to_string()),
+                            }
+                        }
+                        #[cfg(windows)]
+                        "new_presentation" if direct => {
+                            match window_ops::LiveDoc::new_presentation(stop.clone()).await {
+                                Ok((window, name)) => {
+                                    checkpoint.next_window = Some(("PowerPoint".into(), window));
+                                    fields = json!({"name":name,"slides":1,"saved":false});
+                                    (true,format!("已新建并核对 PowerPoint 草稿「{name}」，有一页空白幻灯片，尚未保存。将自动切换并读取文稿，首次保存用 document_output(mode=save_as)。"))
+                                }
+                                Err(e) => (false,e),
                             }
                         }
                         name if is_live && live_window::wants_switch(name, &args, target_app) => {
@@ -1736,7 +1768,8 @@ async fn execute_loop(
                                 let ok = !text.is_empty() && incomplete.is_empty();
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                                 trace.record("finish_reported", json!({"id": c.id, "incomplete": !incomplete.is_empty()}),
-                                    || json!({"summary": summary, "incomplete": incomplete}));
+                                    || json!({"summary": summary, "incomplete": incomplete, "todo":checkpoint.todo}));
+                                terminal(ok, if !incomplete.is_empty() { incomplete } else if text.is_empty() { "缺少任务结果说明" } else { text });
                                 step.reply(msgs, "本轮已结束。");
                                 if !incomplete.is_empty() && !summary.is_empty() && summary != incomplete {
                                     return Err(format!("{summary} {incomplete}"));
@@ -1859,7 +1892,11 @@ async fn execute_loop(
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
-                                        live_doc = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.edits.clone(),stop).await;
+                                        let inspection = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.edits.clone(),stop).await;
+                                        trace.record("document_inspected", json!({"app":target_app,
+                                            "snapshot":obs.snapshot_id,"available":inspection.is_ok()}),
+                                            || json!({"error":inspection.as_ref().err(),"window_title":obs.window_title}));
+                                        live_doc = inspection.ok();
                                         if let Some(doc) = &mut live_doc {
                                             format!("{}\n{text}",doc.hint(&mut native))
                                         } else { text }
@@ -2025,6 +2062,7 @@ async fn execute_loop(
                                 trace.record("tool_awaiting_user", json!({"id": c.id, "tool": c.name}),
                                     || json!({"question": question}));
                                 checkpoint.question = Some(question.to_owned());
+                                terminal(true, question);
                                 step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
                                 end_step(app, task_id, &step_id, true, 0);
                                 return Err("等待用户回答".into());
@@ -2243,21 +2281,26 @@ async fn execute_loop(
                             if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
                         "update_plan" if direct => {
-                            let items=args["items"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-                            (true,format!("当前进度清单（仅作记录）\n{items}"))
+                            match checkpoint.todo.update(&args) {
+                                Ok(message) => {
+                                    trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
+                                    (true, message)
+                                }
+                                Err(e) => (false,e)
+                            }
                         }
                         "request_advice" if direct => {
                             let receipts=msgs.iter().rev().filter(|m|m["role"]=="tool")
                                 .filter_map(|m|m["content"].as_str()).take(6)
                                 .map(|s|s.chars().take(450).collect::<String>()).collect::<Vec<_>>();
-                            let input=json!({"goal":goal,"app":target_app,"obstacle":args["obstacle"],"latest_first":receipts});
-                            trace.event("replan_started",json!({"requested":true}));
+                            let input=json!({"goal":goal,"todo":checkpoint.todo,"app":target_app,"obstacle":args["obstacle"],"latest_first":receipts});
+                            trace.record("replan_started",json!({"requested":true}), || input.clone());
                             tokio::select!{
                                 advice=crate::live::replan(app,input,trace)=>match advice {
                                     Some(a)=>(true,format!("备选建议，先核实可行性，不重做已完成的操作。{a}")),
                                     None=>(false,"暂时未获得建议，请根据当前进展决定下一步。".into())
                                 },
-                                _=until_stopped(stop)=>return Err("已停止".into())
+                                _=until_stopped(stop)=>{terminal(false, "已停止"); return Err("已停止".into())}
                             }
                         }
                         "live_draw" | "live_marks" if is_live => match last_obs.as_ref() {
@@ -2273,7 +2316,7 @@ async fn execute_loop(
                                     }
                                     (r.ok, r.text)
                                 }
-                                Some(Err(e)) => return Err(e),
+                                Some(Err(e)) => { terminal(false, &e); return Err(e); }
                                 None => (false, format!("未知工具 {n}")),
                             }
                         }
@@ -2284,6 +2327,7 @@ async fn execute_loop(
                             if let futures_util::future::Either::Right(_) =
                                 futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await
                             {
+                                terminal(false, "已停止");
                                 return Err("已停止".into());
                             }
                             (true, format!("已等待 {ms} ms"))
@@ -2391,7 +2435,8 @@ async fn execute_loop(
                             "geometry": observed.map(|obs| json!({"rect": obs.geometry.rect, "scale": obs.geometry.scale})),
                             "readback": !readback.is_empty(),
                             "result_bytes": tool_out.len(),
-                        }), || json!({"result": tool_out, "window_title": observed.map(|obs| &obs.window_title)}));
+                        }), || json!({"result": tool_out, "output_fields": fields,
+                            "window_title": observed.map(|obs| &obs.window_title)}));
                     }
                     // Keep the raw receipt in diagnostics and the full page in read_text.
                     if personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
@@ -3355,6 +3400,7 @@ fn format_step(name: &str, args: &Value) -> String {
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
         "web_image" => "获取网页图片".into(),
         "switch_app" => format!("切换到 {}", args["app_name"].as_str().unwrap_or("")),
+        "new_presentation" => "新建 PowerPoint 演示文稿".into(),
         "capture_chart" => "读取 Excel 图表".into(),
         "insert_picture" => "插入图片".into(),
         "replace_picture" => "更换图片".into(),

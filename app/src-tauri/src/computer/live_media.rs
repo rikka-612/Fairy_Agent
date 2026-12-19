@@ -244,7 +244,10 @@ impl LiveDoc {
                 RgbaImage::from_pixel(w + pad * 2, h + pad * 2, image::Rgba([r, g, b, 255]));
             image::imageops::overlay(&mut surface, &pic, pad.into(), pad.into());
             pic = surface;
-            mask.push_str(&format!("已为嵌入副本添加 {color} 衬底，"));
+            mask.push_str(&format!(
+                "保留 {w}×{h} 原图像素和长宽比，仅在四边各加 {pad} 像素 {color} 衬底，嵌入图为 {}×{} 像素。",
+                pic.width(), pic.height()
+            ));
         } else {
             mask.push_str(crate::computer::transfer::contrast_hint(&pic));
         }
@@ -386,16 +389,20 @@ impl LiveDoc {
                 .result("Item", vec![pos.into()])?
                 .obj("Shapes")?;
             let setup = doc.obj("PageSetup")?;
-            let coord = |k: &str| {
+            let page_w = setup.numeric("SlideWidth")?;
+            let page_h = setup.numeric("SlideHeight")?;
+            let coord = |k: &str, space: f64| {
+                if args.get(k).is_none() {
+                    return Ok(space / 2.);
+                }
                 args[k]
                     .as_f64()
                     .filter(|v| *v >= 0.)
                     .ok_or("需要非负 left 和 top")
             };
-            let (x, y) = (coord("left")?, coord("top")?);
+            let (x, y) = (coord("left", page_w - width)?, coord("top", page_h - height)?);
             require(
-                x + width <= setup.numeric("SlideWidth")?
-                    && y + height <= setup.numeric("SlideHeight")?,
+                x >= 0. && y >= 0. && x + width <= page_w && y + height <= page_h,
                 "图片超出页面",
             )?;
             let count = shapes.int("Count")?;
@@ -440,8 +447,10 @@ impl LiveDoc {
             {
                 history = format!("本会话在原有 {n} 页的文稿新建的空白页已核对为第 {pos} 页。");
             }
+            let dx = x + (width - page_w) / 2.;
+            let dy = y + (height - page_h) / 2.;
             Ok(format!(
-                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source}，{mask}位置 {x},{y} 磅，尺寸 {width}×{height:.1} 磅，未保存"
+                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source} 图片（内嵌，无外部链接）。{mask}已读回核对位置 {x:.2},{y:.2} 磅，等比尺寸 {width:.2}×{height:.2} 磅，页面 {page_w}×{page_h} 磅，图片相对页面中心偏移 ({dx:.2},{dy:.2}) 磅。未保存"
             ))
         }
     }

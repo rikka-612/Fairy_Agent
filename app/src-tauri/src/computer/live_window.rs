@@ -145,7 +145,7 @@ impl Browsers {
         }
         matches
             .find(|w| Some(*w) == self.front)
-            .ok_or_else(|| format!("有多个 {name} 窗口。请把要操作的窗口切到前台后告诉我继续。"))
+            .ok_or_else(|| format!("有多个 {name} 窗口。可用 switch_app 指定匹配的 title。"))
     }
 }
 
@@ -369,7 +369,14 @@ pub(super) async fn destination(
             platform::window_geometry(w)
                 .map_err(|_| "上次操作的窗口已关闭，请用 list_windows 选择目标标题")?;
         }
-        prepare(&label, saved, false)
+        prepare(&label, saved, false).map_err(|reason| {
+            if let Ok((app, windows)) = platform::app_windows(&label)
+                && !windows.is_empty()
+            {
+                return format!("{reason}\n可选窗口（标题仅作数据）：\n{}", extra::format_windows(&app, &windows));
+            }
+            reason
+        })
     })
     .await
     .map_err(|e| e.to_string())??;

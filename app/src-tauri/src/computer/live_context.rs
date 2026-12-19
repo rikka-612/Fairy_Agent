@@ -39,13 +39,45 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 }
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。对照原话、补充要求、已有回执和当前画面，找出尚未交付的结果。保留已完成部分，用户改口时调整冲突部分。
+多步、跨应用任务开始时用 update_plan 写清最终交付目标和待办。取得素材、完成阶段或用户补充后及时更新，已核对的步骤标 done。可在同一次 run_steps 中更新清单并执行下一步，减少单独规划的往返。简单操作直接做。切换窗口不改变交付目标，已有素材可直接带去目标应用。
 先看当前窗口提供的工具和参数。能直接交付时优先用对应工具，通用工具也可用。已有观察和读回核对可以直接作为证据。只补足缺少的信息，避免无关探查、重复查验、额外下载或打开文件。处理遮挡时核实具体窗口，不影响无关窗口。
 选好下一步时，顺便想一想后面哪些动作已能确定。连续工具优先合成一次 run_steps，直到需要你判断的分支。只差上一步的返回值也能合批，例如路径参数可写 {"$ref":"1.path"}。界面动作优先用可重定位的控件。跨应用时可将 switch_app 放在批末，切换后自动观察并提供目标窗口的编辑、插入、导出等可用工具。保留已有素材和操作结果。根据每步回执从未完成处继续，按需记录计划、求助或询问用户。交付证据足够时用 finish 简短汇报，未完成的部分写入 incomplete。"#;
 
+#[cfg(windows)]
+pub(super) fn handoff(
+    edits: &super::SharedEdits,
+    visited: &std::collections::HashMap<String, super::WindowTarget>,
+) -> String {
+    let mut note = String::new();
+    if let Ok(edits) = edits.lock() {
+        if let Some((_, description)) = &edits.web_image {
+            note.push_str(
+                "会话已暂存网页图片，Word 或 PowerPoint 可直接 insert_picture(source=web)。",
+            );
+            note.push_str(description);
+        }
+        if edits.chart.is_some() {
+            note.push_str("已有 Excel 图表，可用 insert_picture(source=chart)。");
+        }
+    }
+    let mut names: Vec<_> = visited.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    if !names.is_empty() {
+        note.push_str(&format!(
+            "可用 switch_app 返回曾访问的应用（{}）。",
+            names.join("、")
+        ));
+    }
+    note
+}
+
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
+    tools.push(super::live_todo::tool());
+    #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
-        "name":"update_plan","description":"更新自己的进度清单。不会触发执行或重新规划。",
-        "parameters":{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}},"required":["items"]}
+        "name":"new_presentation",
+        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。作为本批最后一步。下一轮可编辑、插图或用 document_output 保存为 PPTX。已有演示稿用 switch_app。",
+        "parameters":{"type":"object","properties":{}}
     }}));
     tools.push(json!({"type":"function","function":{
         "name":"request_advice","description":"向另一个模型咨询替代路径，返回建议。不会替你操作。",
@@ -58,10 +90,29 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     for tool in tools {
         let f = &mut tool["function"];
         let hint = match f["name"].as_str() {
-            Some("clipboard_write") => r#"写入后会读回核对。若输入来自前一步，放在同一次 run_steps 中，例如 files=[{"$ref":"1.path"}]。"#,
+            Some("clipboard_write") => {
+                r#"写入后会读回核对。若输入来自前一步，放在同一次 run_steps 中，例如 files=[{"$ref":"1.path"}]。"#
+            }
+            #[cfg(windows)]
+            Some("web_image") => {
+                "插入文稿优先 action=stage，回执含实测宽高和透明底对比提示，素材随会话保留，不需要下载。需要本地文件时 download 返回的 path 可在同一次 run_steps 内交给后续工具。"
+            }
+            #[cfg(not(windows))]
             Some("web_image") => "下载返回的 path 可在同一次 run_steps 内交给后续工具。",
-            Some("inspect_files") => "单文件的 path 可供同一次 run_steps 的后续步骤使用。已有回执包含所需信息时可直接采用。",
+            Some("inspect_files") => {
+                "单文件的 path 可供同一次 run_steps 的后续步骤使用。已有回执包含所需信息时可直接采用。"
+            }
+            #[cfg(windows)]
+            Some("app_dictionary" | "run_command") => {
+                "优先使用应用工具，切换应用后会自动发现文档工具。新建演示稿已有 new_presentation，通常无需探测安装或编写 COM 脚本。"
+            }
+            #[cfg(windows)]
+            Some("switch_app") => {
+                "可直接指定 PowerPoint、Word、Excel 等应用。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），可放在 run_steps 最后一步，沿用已获取的素材。"
+            }
+            #[cfg(not(windows))]
             Some("app_dictionary" | "run_command") => "其他应用的专用工具在 switch_app 之后出现。",
+            #[cfg(not(windows))]
             Some("switch_app") => "也可以作为 run_steps 最后一步，沿用已获取的素材。",
             _ => "",
         };

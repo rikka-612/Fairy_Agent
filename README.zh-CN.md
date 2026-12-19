@@ -90,9 +90,11 @@ app/src-tauri/
 
 ## Fairy Live 调试日志
 
-Fairy Live 将日志写到和 `agent.log` 相同的应用日志目录。当前文件是 `fairy-live.jsonl`，达到 16 MiB 后轮转到 `fairy-live.prev.jsonl`。macOS 默认目录是 `~/Library/Logs/com.rikka.agent`，Windows 默认目录是 `%LOCALAPPDATA%\com.rikka.agent\logs`。每行一条 JSON，按 `session`、`request` 和 `run` 关联规划与执行，按 `round` 和工具调用 ID 看每轮提供了哪些工具、为什么跳过某步、弹窗或窗口是否切换，以及验收是否通过。
+Fairy Live 默认记录本机详细日志，目录与 `agent.log` 相同。macOS 默认目录是 `~/Library/Logs/com.rikka.agent`，Windows 默认目录是 `%LOCALAPPDATA%\com.rikka.agent\logs`。当前文件为 `fairy-live.jsonl`。写入下一条会超过 64 MiB 时，先将当前文件轮转到 `fairy-live.prev.jsonl`，只保留上一份。单条较大的记录会完整写入。
 
-需要对照输入原文、模型回答、工具参数和观察回执时，从设置了 `FAIRY_LIVE_DEBUG=1` 的终端重新启动 Fairy，再复现问题。详细日志可能含文档文字、网页内容和路径，分享前请检查。日志保留截图是否可用及窗口位置等信息，省略截图和音频数据，也不记录模型推理字段或完整的模型服务配置。
+每行一条 JSON。按 `pid`、`session`、`run`、`generation`、`round` 和 `sequence` 对齐用户输入、模型请求及工具回执。查看 `executor_model_started.details` 中的待办、消息和可用工具定义，对照 `executor_round_result` 里的调用参数以及 `tool_started`、`tool_result`、`tool_skipped`，可以判断模型想做什么、实际执行了哪些步骤。工具批次的原始步骤和拆分执行的参数会分别记录。模型请求失败和首个输出的用时可查 `model_send_failed` 和 `model_stream_finished`。
+
+日志会包含语音转写、用户输入、文档文字、网页内容、命令和路径，分享前请检查。截图和音频只留占位信息，省略模型内部推理字段，并过滤常见凭据字段。若只需事件元数据，在启动前设置 `FAIRY_LIVE_DEBUG=0` 并重启 Fairy。这不会删除已有的日志。
 
 ## 隐私和安全
 

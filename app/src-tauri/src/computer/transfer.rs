@@ -336,7 +336,9 @@ pub(super) async fn web_image(
         }
         #[cfg(windows)]
         if let Some(edits) = edits {
-            edits.lock().map_err(|_| "会话已结束")?.web_image = Some((png.into_inner(), hint));
+            let description = format!("已读取原图 {}×{} 像素。{hint}", img.width(), img.height());
+            edits.lock().map_err(|_| "会话已结束")?.web_image = Some((png.into_inner(), description));
+            data["staged"] = json!("web");
             summary.push_str(
                 "已暂存。插入 Office 请直接 switch_app 后调用 insert_picture(source=web)。",
             );

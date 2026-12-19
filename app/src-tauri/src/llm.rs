@@ -1415,6 +1415,10 @@ impl Llm {
                 }
                 Err(e) => {
                     crate::log!("llm: send attempt {attempt} failed for {url}: {e:?}");
+                    crate::live::trace::transport("model_send_failed", || json!({
+                        "api":"chat","model":model,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),
+                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && attempt < 2,
+                    }));
                     last_err = Some(e);
                     if !main && attempt < 2 {
                         tokio::time::sleep(request_retry_delay(attempt)).await;
@@ -1561,6 +1565,9 @@ impl Llm {
             self.record_usage(cfg, &route.provider, model, usage, false);
         }
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
+        crate::live::trace::transport("model_stream_finished", || json!({
+            "api":"chat","model":model,"ttft_ms":ttft,"duration_ms":started.elapsed().as_millis(),
+        }));
         calls.retain(|c| !c.name.is_empty());
         if self.generation.load(Ordering::SeqCst) == my_gen && !calls.is_empty() {
             for (i, c) in calls.iter_mut().enumerate() {
@@ -1641,6 +1648,10 @@ impl Llm {
                 }
                 Err(e) => {
                     crate::log!("llm responses: send attempt {attempt} failed for {url}: {e:?}");
+                    crate::live::trace::transport("model_send_failed", || json!({
+                        "api":"responses","model":model,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),
+                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && attempt == 0,
+                    }));
                     last_err = Some(e);
                     if !main && attempt == 0 {
                         tokio::time::sleep(request_retry_delay(attempt)).await;
@@ -1764,6 +1775,9 @@ impl Llm {
             self.record_usage(cfg, provider, model, usage, is_bg_fast);
         }
         crate::log!("llm responses stream ({provider}/{model}): ttft={:?}ms total={}ms", acc.ttft, started.elapsed().as_millis());
+        crate::live::trace::transport("model_stream_finished", || json!({
+            "api":"responses","model":model,"ttft_ms":acc.ttft,"duration_ms":started.elapsed().as_millis(),
+        }));
         acc.calls.retain(|c| !c.name.is_empty());
         if self.generation.load(Ordering::SeqCst) == my_gen && !acc.calls.is_empty() {
             for (i, c) in acc.calls.iter_mut().enumerate() {

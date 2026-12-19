@@ -1682,8 +1682,9 @@ pub(crate) fn app_windows(app_name: &str) -> Result<(String, Vec<(String, bool, 
     let fg = unsafe { GetForegroundWindow() }.0 as isize;
     let list = enum_visible_windows()
         .into_iter()
-        .filter(|e| e.pid == w.pid)
-        .map(|e| (e.title, unsafe { IsIconic(e.hwnd as *mut c_void) } != 0, e.hwnd == fg))
+        // A second instance or browser profile can own a different PID.
+        .filter(|e| e.pid == w.pid || !w.exe.is_empty() && e.exe.eq_ignore_ascii_case(&w.exe))
+        .map(|e| (display_title(&e), unsafe { IsIconic(e.hwnd as *mut c_void) } != 0, e.hwnd == fg))
         .collect();
     Ok((if w.exe.is_empty() { w.title } else { w.exe }, list))
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct LiveEdits {
     pub(super) blank_slide: Option<(String, i32, i32)>,
-    pub(super) web_image: Option<(Vec<u8>, &'static str)>,
+    pub(super) web_image: Option<(Vec<u8>, String)>,
     pub(super) chart: Option<Vec<u8>>,
     pub(super) undo: Vec<(String, Value)>,
 }
@@ -25,6 +25,7 @@ pub(super) struct DirectState {
 #[derive(Default)]
 pub(crate) struct LiveCheckpoint {
     pub(super) direct: Option<DirectState>,
+    pub(crate) todo: super::live_todo::Todo,
     pub(crate) source: Option<super::live_opening::Source>,
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
@@ -62,6 +63,7 @@ impl LiveCheckpoint {
             self.elapsed = Duration::ZERO;
             self.replans = 0;
         }
+        self.todo.receive(&lines);
         let turn = self.direct.get_or_insert_with(DirectState::default);
         turn.input.extend(lines);
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
@@ -325,6 +327,7 @@ pub(crate) async fn run_live(
                 let Some((name, w)) = run.checkpoint.next_window.take() else {
                     return result;
                 };
+                trace.event("app_switch", json!({"from":"桌面","to":name,"window":trace_window(Some(w))}));
                 run.app = name.clone();
                 run.checkpoint.switching_to = Some(name);
                 Ok(Some(w))

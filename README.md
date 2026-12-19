@@ -88,6 +88,10 @@ app/src-tauri/
     voice.rs          microphone capture, Doubao streaming and offline dictation
 ```
 
+## Fairy Live diagnostics
+
+Live writes detailed local events to `fairy-live.jsonl` alongside `agent.log`. At 64 MiB it rotates whole events and keeps one previous file, `fairy-live.prev.jsonl`. Use the process, session, run, generation, round and call IDs to match requests to tool results. The trace includes transcripts, task lists, model messages, tool definitions, arguments and receipts. It omits raw screenshots, audio and private model reasoning fields. Review the files before sharing because document text, commands, paths and other sensitive content may be present. Set `FAIRY_LIVE_DEBUG=0` before starting Fairy to log only event metadata.
+
 ## Privacy and safety
 
 Chats, memory and cached mail are all stored locally. Mail passwords and tokens go in the system keychain. Content from email and web pages is treated as untrusted: interest tracking has no tools and can't put links in its own text, and acting on external content needs a click from you. User tasks run with automatic approval, including screenshots, screen recording and personal browser control. System permissions and sign-in still apply.
