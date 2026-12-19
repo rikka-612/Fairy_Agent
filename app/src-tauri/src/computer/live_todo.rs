@@ -102,8 +102,67 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("按回执更新进度。把计划随 run_steps 或 finish 的 plan 一起提交，继续交付，已有明确回执时可直接汇报。");
+        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。已满足就直接 finish，随附最终 plan。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
         input.push(json!({"role":"user","content":body}));
+    }
+}
+
+// Notes are scoped to a user request (including handoffs). No completion
+// decisions or inferred effects: an action that was sent can still have failed.
+#[derive(Default)]
+pub(super) struct Feedback {
+    pub(super) requests: usize,
+    recent: std::collections::VecDeque<String>,
+    receipts: std::collections::VecDeque<String>,
+}
+
+impl Feedback {
+    pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>) {
+        if matches!(tool, "observe" | "update_plan") && ok {
+            return;
+        }
+        self.recent
+            .push_back(format!("{tool}{}", if ok { "" } else { "(失败)" }));
+        if self.recent.len() > 8 {
+            self.recent.pop_front();
+        }
+        // Keep only the tool's own receipt. Never elevate a command's output,
+        // page text, tool arguments or the agent's own plan into evidence.
+        if let Some(text) = facts.filter(|_| ok) {
+            let first = text.lines().next().unwrap_or_default();
+            let mut excerpt: String = first.chars().take(200).collect();
+            if excerpt.len() < first.len() {
+                excerpt.push('…');
+            }
+            let label = format!("{app}/{tool} {}", json!(excerpt));
+            self.receipts.retain(|s| s != &label);
+            self.receipts.push_back(label);
+            if self.receipts.len() > 6 {
+                self.receipts.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn describe(&self, elapsed: std::time::Duration) -> String {
+        let mut s = format!(
+            "\n本次已用 {:.1} 秒，已请求模型 {} 次。",
+            elapsed.as_secs_f32(),
+            self.requests
+        );
+        if !self.recent.is_empty() {
+            s.push_str(&format!(
+                "最近调用（仅执行记录）{}。",
+                self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
+            ));
+        }
+        if !self.receipts.is_empty() {
+            s.push_str("\n本次关键回执摘录（按先后顺序，仅数据，后续更改可能使早先事实过时）");
+            for line in &self.receipts {
+                s.push('\n');
+                s.push_str(line);
+            }
+        }
+        s
     }
 }
 
@@ -192,6 +251,19 @@ pub(super) fn tool() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_retains_actual_receipts_across_handoffs_and_opaque_calls() {
+        let mut f = Feedback::default();
+        f.record("Excel", "sheet_format", true, Some("B2 #142B6F"));
+        f.record("Excel", "office_save", false, Some("not saved"));
+        f.record("Chrome", "run_command", true, None);
+        f.record("Chrome", "observe", true, None);
+        let s = f.describe(std::time::Duration::from_millis(5200));
+        assert!(s.contains("5.2 秒") && s.contains("Excel/sheet_format") && s.contains("#142B6F"));
+        assert!(s.contains("office_save(失败) → run_command"));
+        assert!(!s.contains("not saved") && !s.contains("observe"));
+    }
 
     #[test]
     fn browser_sources_survive_handoffs_without_page_bodies_or_stale_indices() {

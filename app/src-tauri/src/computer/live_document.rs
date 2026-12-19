@@ -113,6 +113,26 @@ fn office_state(doc: &Dispatch, k: Kind) -> Res<Value> {
     Ok(data)
 }
 
+// Read from the workbook bound to our observed HWND. Excel's global
+// ActiveWorkbook may point at a different document or process.
+fn sheet_picture_receipt(doc: &Dispatch) -> Res<Value> {
+    let sheet = doc.obj("ActiveSheet")?;
+    let shapes = sheet.obj("Shapes")?;
+    let count = shapes.int("Count")?;
+    let mut pictures = Vec::new();
+    for i in 1..=count.min(12) {
+        let s = shapes.result("Item", vec![i.into()])?;
+        if s.int("Type")? != 13 { continue; }
+        let cell = s.obj("TopLeftCell")?;
+        pictures.push(json!({
+            "row": cell.int("Row")?, "column":cell.int("Column")?,
+            "offset_pt":[s.numeric("Left")?-cell.numeric("Left")?,s.numeric("Top")?-cell.numeric("Top")?],
+            "size_pt":[s.numeric("Width")?,s.numeric("Height")?]
+        }));
+    }
+    Ok(json!({"sheet":sheet.text("Name")?, "shapes":count, "sample":pictures}))
+}
+
 fn office_save(doc: &Dispatch, kind: Kind) -> Res<String> {
     let full = doc.text("FullName")?;
     let path = Path::new(&full);
@@ -578,7 +598,7 @@ impl LiveDoc {
         {
             add(
                 "office_save",
-                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。PPTX 还会检查幻灯片部件及嵌入媒体，结合插图位置回执即可核对交付。首次保存或另存请用 document_output。",
+                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。XLSX 还会读回当前表图片锚点和尺寸，PPTX 检查实际页序，各文档均返回内嵌媒体像素，可结合插图位置回执核对交付。首次保存或另存请用 document_output。",
                 json!({}),
                 vec![],
             );
@@ -612,7 +632,7 @@ impl LiveDoc {
             );
             add(
                 "sheet_format",
-                "对当前工作表指定区域执行格式操作，可连续设置插图所需的列宽、行高和底色。row_height 用磅，column_width 用 Excel 字符数，均返回实际磅数。A1:Z128 内最多 512 格。",
+                "对当前工作表指定区域执行格式操作，可连续设置插图所需的列宽、行高和底色。row_height 用磅，column_width 用 Excel 字符数，列宽可指定 B1 或 B:B，均返回实际磅数和厘米。A1:Z128 内最多 512 格。",
                 json!({"range":{"type":"string"},"action":{"type":"string","enum":["autofit_columns","autofit_rows","row_height","column_width","fill","wrap","nowrap","bold","unbold","italic","unitalic","left","center","right"]},"size":{"type":"number","description":"行高或列宽"},"color":{"type":"string","description":"fill 使用 #RRGGBB"}}),
                 vec!["range", "action"],
             );
@@ -690,7 +710,8 @@ impl LiveDoc {
             if op == "document_output" {
                 return self.output(&args, &stop).map(|(text,fields)|(text,fields,None));
             }
-            let edit = || -> Res<String> {
+            let mut fields = json!({});
+            let mut edit = || -> Res<String> {
                 if op == "image_batch" {
                     return self.batch(&args, &stop);
                 }
@@ -760,17 +781,23 @@ impl LiveDoc {
                     "restore_edit" if self.can_restore() => self.restore(&doc, &stop),
                     "capture_chart" if self.kind == Kind::Sheet => self.chart(&doc, &args),
                     "insert_picture" if matches!(self.kind, Kind::Word | Kind::Deck | Kind::Sheet) => {
-                        self.picture(&doc, &args, &stop, false)
+                        self.picture(&doc, &args, &stop, false, &mut fields)
                     }
                     "replace_picture" if self.kind == Kind::Deck => {
-                        self.picture(&doc, &args, &stop, true)
+                        self.picture(&doc, &args, &stop, true, &mut fields)
                     }
                     "slide_cards" if self.kind == Kind::Deck => live_layout::cards(&doc, &args, &stop),
                     "office_save"
                         if self.state["draft"] == false
                             && args.as_object().is_some_and(|a| a.len() == 1) =>
                     {
-                        office_save(&doc, self.kind)
+                        let mut receipt = office_save(&doc, self.kind)?;
+                        fields["saved"] = json!(true);
+                        if self.kind == Kind::Sheet && let Ok(pictures) = sheet_picture_receipt(&doc) {
+                            receipt.push_str(&format!("\n保存后当前工作表图片定位（仅数据，距左上角偏移和尺寸单位为磅）{pictures}"));
+                            fields["pictures"] = pictures;
+                        }
+                        Ok(receipt)
                     }
                     "slide_draw" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
                         slides::draw(&doc, &args, &stop)
@@ -790,12 +817,13 @@ impl LiveDoc {
                 }
             };
             let mut text = edit()?;
-            let mut fields = json!({});
-            if op == "office_save" && let Some(path) = self.state["full"].as_str() {
+            if matches!(op.as_str(),"office_save" | "document_save") && let Some(path) = self.state["full"].as_str() {
                 match crate::computer::file_info::details(Path::new(path), false) {
                     Ok(info) => {
                         text.push_str(&format!("\n已读回磁盘文件（仅数据）：{info}"));
-                        fields = info;
+                        if let Some(values) = info.as_object() {
+                            fields.as_object_mut().unwrap().extend(values.clone());
+                        }
                     }
                     Err(e) => text.push_str(&format!("\n文件属性未读到：{e}")),
                 }

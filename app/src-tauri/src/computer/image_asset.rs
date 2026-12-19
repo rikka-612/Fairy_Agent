@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Cursor, Write},
+    io::Cursor,
     path::Path,
     sync::{
         Arc,
@@ -79,7 +79,7 @@ impl Images {
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"image_asset",
-        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。获取网页原图用 web_image。无需脚本解包或临时文件。",
+        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。未裁剪的 PNG 原样提取并逐字节回读，copy 会核对剪贴板全部 RGBA 像素。获取网页原图用 web_image。无需脚本解包或临时文件。",
         "parameters":{"type":"object","properties":{
             "source":{"type":"string","description":"file、clipboard、window、已暂存图片编号如 img1，或 web、chart"},
             "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},
@@ -100,7 +100,7 @@ fn read_file(
     path: &Path,
     part: Option<&str>,
     slide: Option<usize>,
-) -> Result<(DynamicImage, String), String> {
+) -> Result<(DynamicImage, String, Option<Vec<u8>>), String> {
     if !path.is_absolute() || !path.is_file() {
         return Err("需要普通本地文件的完整路径".into());
     }
@@ -110,7 +110,8 @@ fn read_file(
         if part.is_some() || slide.is_some() {
             return Err("只有 Office 文件使用 part 或 slide".into());
         }
-        return Ok((transfer::decode(file)?, name.into_owned()));
+        let (img, original) = transfer::decode_source(file)?;
+        return Ok((img, name.into_owned(), original));
     };
     let mut zip = zip::ZipArchive::new(file).map_err(|_| "文档无法读取")?;
     zip.by_name(main).map_err(|_| "文档类型不符")?;
@@ -159,7 +160,8 @@ fn read_file(
         first
     };
     let entry = zip.by_name(&key).map_err(|_| "文档中未找到该媒体")?;
-    Ok((transfer::decode(entry)?, format!("{name} {key}")))
+    let (img, original) = transfer::decode_source(entry)?;
+    Ok((img, format!("{name} {key}"), original))
 }
 
 fn crop(img: &DynamicImage, region: &Value) -> Result<DynamicImage, String> {
@@ -214,9 +216,10 @@ pub(super) async fn acquire(
             .as_str()
             .or_else(|| a["path"].is_string().then_some("file"))
             .ok_or("需要指定 source 或本地文件 path")?;
+        let mut original = None;
         let (mut img, label, origin) = match src {
             "file" => {
-                let (img, name) = read_file(
+                let (img, name, png) = read_file(
                     Path::new(a["path"].as_str().ok_or("请指定本地图片或文档路径")?),
                     a["part"].as_str(),
                     a.get("slide")
@@ -228,6 +231,7 @@ pub(super) async fn acquire(
                         })
                         .transpose()?,
                 )?;
+                original = png;
                 (img, name, "file")
             }
             "clipboard" => (
@@ -242,10 +246,13 @@ pub(super) async fn acquire(
             ),
             _ => {
                 let png = edits.lock().map_err(|_| "会话已结束")?.images.get(src)?;
-                (transfer::decode(png.as_slice())?, src.to_owned(), "asset")
+                let (img, bytes) = transfer::decode_source(png.as_slice())?;
+                original = bytes;
+                (img, src.to_owned(), "asset")
             }
         };
         if let Some(r) = a.get("region") {
+            original = None;
             img = crop(&img, r)?
         }
         if u64::from(img.width()) * u64::from(img.height()) > 16_000_000 {
@@ -257,10 +264,15 @@ pub(super) async fn acquire(
             None
         };
         let mut data = json!({"width":img.width(),"height":img.height()});
-        let mut png = Cursor::new(vec![]);
-        img.write_to(&mut png, ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-        let png = png.into_inner();
+        let retained = original.is_some();
+        let png = if let Some(png) = original {
+            png
+        } else {
+            let mut png = Cursor::new(vec![]);
+            img.write_to(&mut png, ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            png.into_inner()
+        };
         if png.len() > 32 * 1024 * 1024 {
             return Err("图片超过 32 MB".into());
         }
@@ -277,23 +289,26 @@ pub(super) async fn acquire(
             {
                 return Err("请指定新 PNG 完整路径".into());
             }
-            let mut file = File::create_new(path).map_err(|e| e.to_string())?;
-            if let Err(err) = file.write_all(&png).and_then(|_| file.flush()) {
-                drop(file);
-                let _ = std::fs::remove_file(path);
-                return Err(err.to_string());
-            }
+            transfer::save_png(path, &png)?;
+            data["file_bytes_match"] = json!(true);
+            data["original_png"] = json!(retained);
             data["path"] = json!(path);
             data["bytes"] = json!(png.len());
-            result.push_str(&format!("已写入 {dest}。"));
+            let kind = if retained {
+                "源 PNG 原始字节"
+            } else {
+                "转换后 PNG"
+            };
+            result.push_str(&format!("已写入 {dest}，逐字节回读与{kind}一致。"));
         }
         if a["copy"] == true {
             let receipt = crate::kit::clip::write_image(&img)
                 .and_then(|_| crate::kit::clip::verify_image(&img))
                 .map_err(|e| format!("{result}复制未确认。{e}"))?;
+            data["clipboard_rgba_match"] = json!(true);
             result.push_str(&receipt);
         }
-        let hint = transfer::contrast_hint(&img.to_rgba8());
+        let hint = transfer::image_facts(&img, &mut data);
         let desc = format!(
             "{}{} {}×{} px。{hint}",
             label.chars().take(100).collect::<String>(),
@@ -333,8 +348,23 @@ mod tests {
             .parse::<usize>()
             .unwrap();
         let png = std::env::var("FAIRY_REAL_PNG").unwrap();
-        let (picture, label) = read_file(Path::new(&file), None, Some(slide)).unwrap();
+        let (picture, label, original) = read_file(Path::new(&file), None, Some(slide)).unwrap();
+        let original = original.unwrap();
         let reference = transfer::decode(File::open(png).unwrap()).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
+        let mut embedded = Vec::new();
+        use std::io::Read;
+        zip.by_name(
+            label
+                .split_once("ppt/media/")
+                .map(|(_, p)| format!("ppt/media/{p}"))
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap()
+        .read_to_end(&mut embedded)
+        .unwrap();
+        assert!(original == embedded);
         assert!(picture.into_rgba8() == reference.into_rgba8());
         let saved = super::super::file_info::details(Path::new(&file), false).unwrap();
         let parts = &saved["pptx"]["slide_images"][slide.to_string()];

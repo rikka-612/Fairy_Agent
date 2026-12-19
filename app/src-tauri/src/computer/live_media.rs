@@ -211,6 +211,7 @@ impl LiveDoc {
         args: &Value,
         stop: &AtomicBool,
         replace: bool,
+        facts: &mut Value,
     ) -> Res<String> {
         let source = args["source"].as_str().ok_or("缺少图片来源")?;
         let data = if matches!(source, "web" | "chart")
@@ -253,7 +254,15 @@ impl LiveDoc {
         }
         let ratio = f64::from(pic.height()) / f64::from(pic.width());
         let tmp = Scratch::new()?;
-        fs::write(&tmp.0, png(pic)?).map_err(|_| "无法生成嵌入图")?;
+        facts["source"] = json!(source);
+        facts["pixels"] = json!([pic.width(),pic.height()]);
+        // Preserve the original PNG bytes if no pixel edit was requested.
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") && args.get("remove_background").is_none()
+            && args.get("backdrop").is_none() {
+            fs::write(&tmp.0, data.as_slice())
+        } else {
+            fs::write(&tmp.0, png(pic)?)
+        }.map_err(|_| "无法生成嵌入图")?;
         require(
             !stop.load(Ordering::SeqCst)
                 && active(self.target)? == self.kind
@@ -393,8 +402,15 @@ impl LiveDoc {
                     .all(|&(k, v)| shape.numeric(k).is_ok_and(|r| (r - v).abs() < 1.)),
                 "Excel 图片位置或尺寸未确认，勿重复",
             )?;
+            let anchor = shape.obj("TopLeftCell").and_then(|c|c.text("Address")).ok();
+            let actual_w = shape.numeric("Width").unwrap_or(width);
+            let actual_h = shape.numeric("Height").unwrap_or(height);
+            facts["anchor"] = json!(anchor);
+            facts["size_pt"] = json!([actual_w,actual_h]);
+            facts["sheet"] = self.state["sheet"].clone();
+            let cell = anchor.map(|s|format!("（左上角 {s}）")).unwrap_or_default();
             Ok(format!(
-                "已核对 Excel 第 {pos} 行第 {column} 列嵌入 {source}，{mask}显示尺寸 {width:.2}×{height:.2} 磅。未保存。Excel 可能在保存时压缩图片，实际像素见保存回执 media_sample。"
+                "已核对 Excel 第 {pos} 行第 {column} 列{cell}嵌入 {source}，显示尺寸 {actual_w:.2}×{actual_h:.2} 磅。{mask}未保存。保存回执 media_sample 可核对最终像素。"
             ))
         } else if self.kind == Kind::Word {
             require(
@@ -493,6 +509,9 @@ impl LiveDoc {
             {
                 history = format!("本会话在原有 {n} 页的文稿新建的空白页已核对为第 {pos} 页。");
             }
+            facts["slide"] = json!(pos);
+            facts["size_pt"] = json!([width,height]);
+            facts["position_pt"] = json!([x,y]);
             let dx = x + (width - page_w) / 2.;
             let dy = y + (height - page_h) / 2.;
             Ok(format!(

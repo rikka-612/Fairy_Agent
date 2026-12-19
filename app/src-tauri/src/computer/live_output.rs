@@ -195,6 +195,13 @@ impl LiveDoc {
             )?;
             if mode == "png" {
                 format!("已导出第 {} 页，原稿未切换。", args["slide"])
+            } else if mode == "save_as" {
+                let saved = if self.kind == Kind::Deck {doc.int("Saved").map(|n| n == -1)} else {doc.flag("Saved")};
+                match saved {
+                    Ok(true) => "已核对当前文档完整路径，应用确认无未保存更改。".into(),
+                    Ok(false) => "已写入文件，应用仍报告有未保存的更改。".into(),
+                    Err(_) => "已核对当前文档完整路径，应用保存状态未知。".into(),
+                }
             } else {
                 String::new()
             }

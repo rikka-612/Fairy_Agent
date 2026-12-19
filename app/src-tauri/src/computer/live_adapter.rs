@@ -27,6 +27,7 @@ pub(super) struct DirectState {
 pub(crate) struct LiveCheckpoint {
     pub(super) direct: Option<DirectState>,
     pub(crate) todo: super::live_todo::Todo,
+    pub(super) feedback: super::live_todo::Feedback,
     pub(super) deliveries: super::live_todo::Deliveries,
     pub(crate) source: Option<super::live_opening::Source>,
     pub(crate) opening: Option<super::live_opening::Opening>,
@@ -63,6 +64,7 @@ impl LiveCheckpoint {
         if !interrupted {
             self.steps = 0;
             self.elapsed = Duration::ZERO;
+            self.feedback = Default::default();
             self.replans = 0;
         }
         self.todo.receive(&lines);

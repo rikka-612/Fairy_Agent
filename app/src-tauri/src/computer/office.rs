@@ -176,6 +176,38 @@ impl Dispatch {
     pub(super) fn result(&self, n: &'static str, args: Vec<VARIANT>) -> Res<Self> {
         Self::from(self.invoke(n, DISPATCH_METHOD | DISPATCH_PROPERTYGET, args)?)
     }
+    // The reference is the new, still hidden blank document, never the
+    // active workbook of another instance. Fall back to that same blank if
+    // this Excel version cannot create an unsaved draft from a template.
+    fn picture_draft(&self, blank: &Self) -> Option<Self> {
+        use std::fs;
+        if !blank.text("Path").ok()?.is_empty() || !blank.flag("Saved").ok()? {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("Fairy-book-{}-{}", std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt()?));
+        fs::create_dir(&dir).ok()?;
+        let source = dir.join("default.xlsx");
+        let template = dir.join("Book.xlsx");
+        let result = (|| {
+            blank.call("SaveCopyAs", vec![source.to_str()?.into()]).ok()?;
+            super::super::xlsx_template::prepare(&source, &template).ok()?;
+            let draft = self.result("Add", vec![template.to_str()?.into()]).ok()?;
+            if draft.text("Path").is_ok_and(|s| s.is_empty())
+                && blank.flag("Saved").unwrap_or(false)
+                && blank.call("Close", vec![false.into()]).is_ok() {
+                Some(draft)
+            } else {
+                let _ = draft.call("Close", vec![false.into()]);
+                None
+            }
+        })();
+        let _ = fs::remove_file(source);
+        let _ = fs::remove_file(template);
+        let _ = fs::remove_dir(dir);
+        result
+    }
+
     pub(super) fn new_workbook(stop: &AtomicBool) -> Res<(super::super::WindowTarget, String)> {
         use super::super::platform;
         require(!stop.load(Ordering::SeqCst), "已停止")?;
@@ -185,7 +217,8 @@ impl Dispatch {
         };
         let books = app.obj("Workbooks")?;
         require(!stop.load(Ordering::SeqCst), "已停止")?;
-        let book = books.result("Add", vec![])?;
+        let blank = books.result("Add", vec![])?;
+        let book = books.picture_draft(&blank).unwrap_or(blank);
         let verify = || -> Res<_> {
             app.set("Visible", true.into())?;
             let name = book.text("Name")?;

@@ -106,6 +106,28 @@ fn package_parts(file: File, (prefix, main): (&str, &str)) -> Option<Value> {
     Some(info)
 }
 
+// Alpha extrema cover all pixels, even a thin transparent edge. The colour
+// histogram is sampled so high-resolution photos have bounded memory cost.
+pub(super) fn pixel_facts(img: &image::RgbaImage, facts: &mut Value) {
+    let mut counts = std::collections::HashMap::new();
+    let mut low = 255;
+    let mut high = 0;
+    let stride = ((img.len() / 4) / 150000).max(1);
+    for (i, pixel) in img.pixels().enumerate() {
+        let [r, g, b, a] = pixel.0;
+        low = low.min(a);
+        high = high.max(a);
+        if a == 255 && i % stride == 0 {
+            *counts.entry((r, g, b)).or_insert(0usize) += 1;
+        }
+    }
+    facts["sample_stride"] = json!(stride);
+    facts["alpha_range"] = json!([low, high]);
+    if let Some(((r, g, b), _)) = counts.into_iter().max_by_key(|(rgb, n)| (*n, *rgb)) {
+        facts["most_common_opaque_color"] = json!(format!("#{r:02X}{g:02X}{b:02X}"));
+    }
+}
+
 pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
     let meta = path.metadata().map_err(|e| e.to_string())?;
     let mut facts = json!({
@@ -144,23 +166,7 @@ pub(super) fn details(path: &Path, pixels: bool) -> Result<Value, String> {
         }
         if pixels {
             let img = transfer::decode(File::open(path).map_err(|e| e.to_string())?)?.into_rgba8();
-            let mut counts = std::collections::HashMap::new();
-            let mut low = 255;
-            let mut high = 0;
-            let stride = ((img.len() / 4) / 150000).max(1);
-            for pixel in img.pixels().step_by(stride) {
-                let [r, g, b, a] = pixel.0;
-                low = low.min(a);
-                high = high.max(a);
-                if a == 255 {
-                    *counts.entry((r, g, b)).or_insert(0usize) += 1;
-                }
-            }
-            facts["sample_stride"] = json!(stride);
-            facts["alpha_range"] = json!([low, high]);
-            if let Some(((r, g, b), _)) = counts.into_iter().max_by_key(|(_, n)| *n) {
-                facts["most_common_opaque_color"] = json!(format!("#{r:02X}{g:02X}{b:02X}"));
-            }
+            pixel_facts(&img, &mut facts);
         }
     }
     Ok(facts)

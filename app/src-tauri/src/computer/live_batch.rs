@@ -8,6 +8,7 @@ pub(super) struct Step<'a> {
     pub index: usize,
     pub call: Cow<'a, ToolCall>,
     parent: &'a ToolCall,
+    request_frame: bool,
     pub number: usize,
     pub total: usize,
     error: Option<String>,
@@ -39,6 +40,17 @@ impl Step<'_> {
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
+        }
+        // The driver observes only once after the last UI action. A mixed
+        // batch can contain several single-action fragments. Only its tail
+        // needs an automatic frame. Respect explicit observation settings.
+        if self.request_frame && args.is_object() {
+            if args.get("observe").is_none() || args["observe"] == true {
+                args["observe"] = json!({});
+            }
+            if let Some(obs) = args.get_mut("observe").and_then(Value::as_object_mut) {
+                obs.entry("include_screenshot").or_insert(json!(true));
+            }
         }
         Ok(args)
     }
@@ -195,10 +207,12 @@ pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -
         match batch {
             Ok(Some(children)) => {
                 let total = children.len();
+                let last_ui = children.iter().rposition(|c| c.name == "run_steps");
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
                         index,
                         parent,
+                        request_frame: last_ui == Some(i),
                         call: Cow::Owned(child),
                         number: i + 1,
                         total,
@@ -209,6 +223,7 @@ pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -
             other => out.push(Step {
                 index,
                 parent,
+                request_frame: direct && parent.name == "run_steps",
                 call: Cow::Borrowed(parent),
                 number: 0,
                 total: 1,
@@ -275,6 +290,9 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     f["description"] = json!(format!(
         "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档多步沿用本轮 snapshot_id，逐步自动核对。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
     ));
+    f["parameters"]["properties"]["observe"]["description"] = json!(
+        "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
+    );
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
@@ -285,6 +303,31 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_defaults_to_end_of_live_batch_and_respects_explicit_choice() {
+        let tools = json!([{"function":{"name":"inspect_files"}}]);
+        let call = |args: Value| ToolCall {
+            name: "run_steps".into(),
+            args: args.to_string(),
+            ..Default::default()
+        };
+        let calls = [
+            call(json!({"steps":[{"click":{}},{"tool":"inspect_files","args":{}},{"click":{}}]})),
+            call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":false}})),
+            call(json!({"steps":[{"click":{}}],"observe":false})),
+            call(json!({"steps":[{"click":{}}]})),
+        ];
+        let steps = dispatch(&calls, &tools, true);
+        let args = |n: usize| steps[n].args(&[]).unwrap();
+        assert!(args(0).get("observe").is_none());
+        assert_eq!(args(2)["observe"]["include_screenshot"], true);
+        assert_eq!(args(3)["observe"]["include_screenshot"], false);
+        assert_eq!(args(4)["observe"], false);
+        assert_eq!(args(5)["observe"]["include_screenshot"], true);
+        let standard = dispatch(&calls[3..], &tools, false);
+        assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
+    }
 
     #[test]
     fn handoff_surfaces_the_destination_and_preserves_general_tools() {

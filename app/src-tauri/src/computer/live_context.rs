@@ -40,8 +40,9 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。对照原话、补充要求、已有回执和当前画面，找出尚未交付的结果。保留已完成部分，用户改口时调整冲突部分。
 先决定有哪些可以立即做的动作。用 run_steps 一次提交已确定的连续操作，直到有真正需要判断的结果。每步可调用任意当前工具，参数引用如 {"$ref":"1.path"}。跨软件时把获取资料和 switch_app 放在同一批，换窗后自动观察并加载目标工具。同一文档可合批编辑、插入和保存，按实际回执核对。
+把核对放进动作本身。原生工具回读的值、文件落盘核对、剪贴板像素比对可直接采信。可见的布局、遮挡和弹窗看随批次返回的最新窗口图。截图不能证明文件已保存、剪贴板内容或精确尺寸。驱动仅报告已发送时看实际效果。只有仍缺事实或证据矛盾时再针对性读取，避免另外写脚本、切窗、重开或点击来证明同一件事。
 多步任务将目标和待办随 run_steps 的 plan 参数提交，或在同轮并列调用 update_plan 和动作。改口时修订冲突项，保留其他要求，已核对的成果才标 done。简单任务直接做。已有充分证据就 finish 汇报，收尾进度可一起传 plan。避免只更新清单而让用户等下一轮、反复观察或额外写脚本核对已知结果。
-优先选能直接交付的应用工具。网页取图用 web_image，图片文件和文档内嵌图用 image_asset，图片编号可跨窗口复用。目标提供 insert_picture 时可直接传编号。其他应用按需要传剪贴板图片、富文本、文件列表或保存路径。优先使用原始素材，截取画面时说明是截图。处理弹窗时核对具体窗口，保留无关窗口。"#;
+优先选能直接交付的应用工具。网页取图交给其他应用用 web_image(action=stage) 和 switch_app 合批，复用图片编号执行 insert_picture 与保存。用 image_asset 直接读取本地图片或按页提取文档内嵌原图，可一次完成复制或另存并回读，无需打开来源文档。其他应用按需要传剪贴板图片、富文本、文件列表或保存路径。优先使用原始素材，截取画面时说明是截图。处理弹窗时核对具体窗口，保留无关窗口。"#;
 
 pub(super) fn handoff(
     edits: &super::SharedEdits,
@@ -111,7 +112,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             #[cfg(windows)]
             Some("app_dictionary" | "run_command") => {
-                "新建文稿用 new_presentation 或 new_workbook，展示已有文件可直接 open_file 指定 app_name。处理应用冲突时保留用户的其他窗口、后台进程及未保存内容。"
+                "新建文稿用 new_presentation 或 new_workbook，展示已有文件可直接 open_file 指定 app_name。应用工具已绑定目标窗口，脚本的全局活动文档可能指向其他实例，优先采用目标窗口回执。保留用户其他窗口、进程及未保存内容。"
             }
             #[cfg(windows)]
             Some("switch_app") => {

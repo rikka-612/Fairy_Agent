@@ -42,6 +42,21 @@ fn format_bounds(spec: &str) -> Res<()> {
         "区域超限或顺序无效",
     )
 }
+// Excel accepts both B:B and B1 for changing the width of column B.
+// Pass a single representative cell to the same bounded format path.
+fn dimension_range<'a>(action: &str, spec: &'a str) -> std::borrow::Cow<'a,str> {
+    if let Some((a,b)) = spec.split_once(':') {
+        let column = |s:&str| s.len()==1 && s.as_bytes()[0].is_ascii_uppercase();
+        let row = |s:&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if action=="column_width" && column(a) && column(b) {
+            return format!("{a}1:{b}1").into();
+        }
+        if action=="row_height" && row(a) && row(b) {
+            return format!("A{a}:A{b}").into();
+        }
+    }
+    spec.into()
+}
 pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
     let sheet = book.obj("ActiveSheet")?;
     require(
@@ -49,9 +64,10 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
         "工作表只读或受保护",
     )?;
     let spec = args["range"].as_str().ok_or("缺少区域")?;
-    format_bounds(spec)?;
-    let r = sheet.item("Range", spec.into())?;
     let op = args["action"].as_str().unwrap_or("");
+    let range = dimension_range(op, spec);
+    format_bounds(&range)?;
+    let r = sheet.item("Range", range.as_ref().into())?;
     match op {
         "fill" => {
             let color = args["color"].as_str().ok_or("填充色请用 #RRGGBB")?;
@@ -70,7 +86,8 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
             require((actual-value).abs() < 1., "Excel 行高或列宽未确认")?;
             let cell = r.obj("Cells")?.result("Item", vec![1i32.into(),1i32.into()])?;
             let points = cell.numeric(if rows {"Height"} else {"Width"})?;
-            return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅，未保存"));
+            let cm = points * 2.54 / 72.;
+            return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅（{cm:.2} 厘米），未保存"));
         }
         "autofit_columns" | "autofit_rows" => {
             let axis = if op == "autofit_columns" {
@@ -920,6 +937,9 @@ mod tests {
     use super::*;
     #[test]
     fn live_range_formatting_is_local_and_bounded() {
+        assert_eq!(dimension_range("column_width","B:B"),"B1:B1");
+        assert_eq!(dimension_range("row_height","2:3"),"A2:A3");
+        assert_eq!(dimension_range("fill","B:B"),"B:B");
         for spec in ["A1", "A1:Z1", "A1:D128"] {
             assert!(format_bounds(spec).is_ok());
         }

@@ -87,7 +87,11 @@ fn digest(older: &[Value]) -> String {
     lines.into_iter().collect::<Vec<_>>().join("\n")
 }
 
-pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -> Vec<Value> {
+pub(super) fn project(
+    history: &[Value],
+    trace: crate::live::trace::Trace<'_>,
+    snapshot: Option<u64>,
+) -> Vec<Value> {
     if history.is_empty() {
         return vec![];
     }
@@ -119,8 +123,13 @@ pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -
     let mut kept = vec![];
     for (i, m) in history.iter().enumerate().skip(start).rev() {
         if picture(m) {
-            let caption = m["content"][0]["text"].as_str().unwrap_or_default();
-            let is_window = caption.starts_with("这是刚截取");
+            let frame = m["_live_snapshot"].as_u64();
+            let is_window = frame.is_some();
+            // A newer text-only observation or an invalidated window must
+            // not make a pre-action image look like post-action evidence.
+            if is_window && frame != snapshot {
+                continue;
+            }
             if is_window && window || !is_window && image_count >= 2 && i < latest {
                 continue;
             }
@@ -136,6 +145,9 @@ pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -
             continue;
         }
         let mut item = m.clone();
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("_live_snapshot");
+        }
         if i < latest
             && m["role"] == "tool"
             && Some(i) != latest_tree
@@ -154,6 +166,7 @@ pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -
         "live_context_projected",
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
+        "window_frame":window,"snapshot":snapshot,
         "folded_groups":keep}),
     );
     input
@@ -162,6 +175,23 @@ pub(super) fn project(history: &[Value], trace: crate::live::trace::Trace<'_>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drops_stale_frames_but_retains_the_asset_preview() {
+        let image = |title: &str| json!({"role":"user","content":[{"type":"text","text":title},{"type":"image_url"}]});
+        let mut history = vec![
+            json!({"role":"system"}),
+            image("这是刚截取的目标窗口画面 snapshot_id=41。"),
+            image("图片素材 img2"),
+        ];
+        history[1]["_live_snapshot"] = json!(41);
+        for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
+            let shown = project(&history, Default::default(), snapshot);
+            assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
+            assert_eq!(shown.last(), history.last());
+            assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
+        }
+    }
+
     #[test]
     fn keeps_tool_pairs_latest_output_and_batch_failures_without_changing_history() {
         let mut h = vec![
@@ -173,9 +203,9 @@ mod tests {
                 json!({"role":"assistant","tool_calls":[{"id":i,"function":{"name":"run_steps"}}]}),
             );
             h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
-            h.push(json!({"role":"user","content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
+            h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
         }
-        let projected = project(&h, Default::default());
+        let projected = project(&h, Default::default(), Some(11));
         assert!(projected.len() < 20);
         assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
         assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);

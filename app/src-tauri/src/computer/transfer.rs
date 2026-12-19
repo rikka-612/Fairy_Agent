@@ -9,6 +9,10 @@ use std::{
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) fn decode(input: impl Read) -> Result<DynamicImage, String> {
+    decode_source(input).map(|(img, _)| img)
+}
+
+pub(super) fn decode_source(input: impl Read) -> Result<(DynamicImage, Option<Vec<u8>>), String> {
     let mut data = Vec::new();
     input
         .take(MAX_BYTES as u64 + 1)
@@ -17,7 +21,7 @@ pub(crate) fn decode(input: impl Read) -> Result<DynamicImage, String> {
     if data.len() > MAX_BYTES {
         return Err("图片超过 32 MB".into());
     }
-    let mut reader = ImageReader::new(Cursor::new(data))
+    let mut reader = ImageReader::new(Cursor::new(data.as_slice()))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
@@ -31,7 +35,39 @@ pub(crate) fn decode(input: impl Read) -> Result<DynamicImage, String> {
     if image.width() as u64 * image.height() as u64 > 16_000_000 {
         return Err("图片超过 1600 万像素".into());
     }
-    Ok(image)
+    let original = data.starts_with(b"\x89PNG\r\n\x1a\n").then_some(data);
+    Ok((image, original))
+}
+
+// Use the same bounded readback for downloads and extractions. A matching
+// length alone is not evidence of an identical on-disk image.
+pub(super) fn save_png(path: &std::path::Path, png: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::File::create_new(path).map_err(|e| format!("未创建文件 {e}"))?;
+    if let Err(e) = file.write_all(png).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.to_string());
+    }
+    drop(file);
+    let mut check = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(png.len() as u64 + 1).read_to_end(&mut check))
+        .map_err(|e| format!("已写入但回读失败 {e}"))?;
+    if check != png {
+        return Err("保存文件回读内容不符，请核对文件".into());
+    }
+    Ok(())
+}
+
+pub(super) fn image_facts(img: &DynamicImage, facts: &mut Value) -> String {
+    let rgba = img.to_rgba8();
+    file_info::pixel_facts(&rgba, facts);
+    let mut note = format!("透明度范围 {} 到 {}。",facts["alpha_range"][0], facts["alpha_range"][1]);
+    if let Some(color) = facts["most_common_opaque_color"].as_str() {
+        note.push_str(&format!("不透明像素采样主色 {color}。"));
+    }
+    note.push_str(contrast_hint(&rgba));
+    note
 }
 // Treat SVG strictly as an image (no document navigation or inline markup).
 // Chromium's image decoder also handles modern browser formats such as AVIF.
@@ -314,9 +350,9 @@ pub(super) async fn web_image(
     let flag = stop.clone();
     tokio::task::spawn_blocking(move || {
         let img = browser_decode(&src, data, &flag)?;
-        let hint = contrast_hint(&img.to_rgba8());
         let mut data = json!({"width": img.width(), "height": img.height()});
-        let mut summary = format!("已获取图片 {}×{} 像素。", img.width(), img.height());
+        let hint = image_facts(&img, &mut data);
+        let mut summary = format!("已获取图片 {}×{} 像素。{hint}", img.width(), img.height());
         let mut png = Cursor::new(Vec::new());
         img.write_to(&mut png, ImageFormat::Png)
             .map_err(|e| e.to_string())?;
@@ -324,20 +360,11 @@ pub(super) async fn web_image(
             return Err("已停止".into());
         }
         if let Some(path) = save {
-            let mut file =
-                std::fs::File::create_new(&path).map_err(|e| format!("未创建文件 {e}"))?;
-            if let Err(e) = file.write_all(png.get_ref()).and_then(|_| file.flush()) {
-                drop(file);
-                let _ = std::fs::remove_file(&path);
-                return Err(e.to_string());
-            }
-            let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-            if bytes != png.get_ref().len() as u64 {
-                return Err("保存后的字节数不符，请核对文件".into());
-            }
+            save_png(&path, png.get_ref())?;
+            let bytes = png.get_ref().len();
             data["path"] = json!(path);
             data["bytes"] = json!(bytes);
-            summary.push_str(&format!("已核对落盘 PNG，{bytes} 字节。"));
+            summary.push_str(&format!("已逐字节核对落盘 PNG，{bytes} 字节。"));
             summary.push_str(&format!(
                 "已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
                 path.display()
@@ -346,13 +373,14 @@ pub(super) async fn web_image(
         if copy {
             crate::kit::clip::write_image(&img)?;
             summary.push_str(&crate::kit::clip::verify_image(&img)?);
+            data["clipboard_rgba_match"] = json!(true);
         }
         let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
         let description = format!("来源（数据）{} {}×{} px。{hint}", json!([origin, label]), img.width(), img.height());
         let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
         data["staged"] = json!("web");
         data["asset"] = json!(id);
-        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存、预览。{hint}"));
+        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存、预览。"));
         Ok((summary, data, preview))
     })
     .await

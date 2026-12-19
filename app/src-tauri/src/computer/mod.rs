@@ -36,6 +36,8 @@ mod live_prompt;
 mod live_batch;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
+#[cfg(any(windows, test))]
+mod xlsx_template;
 #[cfg(windows)]
 mod live_commands;
 #[cfg(any(target_os = "macos", windows))]
@@ -1489,13 +1491,20 @@ async fn execute_loop(
                 trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
-            let mut input = if direct {live_prompt::project(msgs,trace)} else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            let mut input = if direct {
+                let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
+                    .map(|o| o.snapshot_id);
+                live_prompt::project(msgs, trace, snapshot)
+            } else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
             if direct {
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 resources.push_str(&checkpoint.deliveries.describe());
                 if let Some(obs) = &last_obs && Some(obs.target) == surface && obs.snapshot_id != 0 {
                     resources.push_str(&format!("\n当前窗口 snapshot_id={}。", obs.snapshot_id));
                 }
+                let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
+                resources.push_str(&checkpoint.feedback.describe(elapsed));
+                checkpoint.feedback.requests += 1;
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
             if is_live {
@@ -1693,6 +1702,8 @@ async fn execute_loop(
                     let mut next_image: Option<String> = None;
                     let mut obs_hash: Option<u64> = None;
                     let mut progress_recorded = false;
+                    #[cfg(windows)]
+                    let mut native_receipt = false;
                     if interrupted || tool.is_none() {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
@@ -1941,6 +1952,7 @@ async fn execute_loop(
                                     observer.window(&obs);
                                     obs_hash = Some(ui_fingerprint(&obs));
                                     next_image = obs.image_data_url.take();
+                                    if direct { refresh = None; }
                                     last_obs = Some(obs);
                                     (true, text)
                                 }
@@ -2008,6 +2020,7 @@ async fn execute_loop(
                                 let follow = direct && pending.peek().is_some_and(|s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
                                     Ok((text, data, next)) => {
+                                        native_receipt = true;
                                         chained_doc=next;
                                         fields = data;
                                         if chained_doc.is_some() { fields["snapshot_id"]=args["snapshot_id"].clone(); }
@@ -2038,6 +2051,7 @@ async fn execute_loop(
                             undo.clear();
                             let batch=native.batch(n,&args);
                             let result=native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress);
+                            native_receipt = true;
                             // Cell edits change the grid stamp but not the identity
                             // of the workbook and sheet checked by LiveDoc.
                             if direct && n=="sheet_update" && result.0
@@ -2065,6 +2079,9 @@ async fn execute_loop(
                                     if result.0 && checked { observer.checked_batch(&args); }
                                     obs_hash = last_obs.as_ref().map(ui_fingerprint);
                                     next_image = last_obs.as_mut().and_then(|obs| obs.image_data_url.take());
+                                    if direct && last_obs.is_none() && args["observe"]["include_screenshot"] == true {
+                                        refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+                                    }
                                     result
                                 }
                                 Err(e) => {
@@ -2127,6 +2144,7 @@ async fn execute_loop(
                                 (Ok(obs), Ok(keys)) if !obs.target.is_desktop() && scope.pid == Some(obs.target.pid) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, "send_hotkey", &keys, obs).await;
                                     last_obs = None;
+                                    if direct { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                                     result
                                 }
                                 (_, Err(error)) => (false, error),
@@ -2138,6 +2156,9 @@ async fn execute_loop(
                             match actions::snapshot(last_obs.as_ref(), &args) {
                                 Ok(obs) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, &c.name, &args, obs).await;
+                                    // A single input has no built-in post-action frame.
+                                    // Coalesce refreshes until this model response ends.
+                                    if direct { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                                     if c.name == "window_control" || !result.0 {
                                         last_obs = None;
                                     }
@@ -2515,8 +2536,13 @@ async fn execute_loop(
                     if personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
                         tool_out = browser_route::compact_preview(tool_out);
                     }
-                    if direct && ok {
-                        checkpoint.deliveries.record(&c.name, &args, &fields);
+                    if direct {
+                        if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
+                        #[cfg(not(windows))]
+                        let native_receipt = false;
+                        let has_facts = native_receipt || matches!(c.name.as_str(),
+                            "web_image" | "image_asset" | "clipboard_write" | "new_workbook" | "new_presentation");
+                        checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()));
                     }
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
@@ -2529,15 +2555,21 @@ async fn execute_loop(
                         let caption = match c.name.as_str() {
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),
                             "zoom" => "局部放大图，输入仍用完整窗口的坐标。".to_owned(),
-                            _ => "这是刚截取的目标窗口画面（坐标系为窗口相对 0..1000，左上角 0,0，右下角 1000,1000）：".to_owned(),
+                            _ if matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") =>
+                                format!("这是刚截取的目标窗口画面 snapshot_id={snapshot_id}。与同编号快照一起核对可见结果。窗口相对坐标 0..1000，左上角 0,0，右下角 1000,1000。"),
+                            _ => format!("{} 返回的图片，仅供查看内容。", c.name),
                         };
-                        images.push(json!({
+                        let mut attachment = json!({
                             "role": "user",
                             "content": [
                                 {"type": "text", "text": caption},
                                 {"type": "image_url", "image_url": {"url": url}}
                             ]
-                        }));
+                        });
+                        if direct && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") {
+                            attachment["_live_snapshot"] = json!(snapshot_id);
+                        }
+                        images.push(attachment);
                     }
 
                     // The Live agent decides how to recover from its receipts.

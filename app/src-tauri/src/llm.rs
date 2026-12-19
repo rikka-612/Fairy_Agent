@@ -273,6 +273,16 @@ fn final_reply(raw: &str) -> Option<String> {
     (clean.is_empty() == raw.trim().is_empty()).then_some(clean)
 }
 
+// Only Live collects these counts. Never include image bytes or headers.
+fn trace_model_request(api: &str, model: &str, attempt: u8, messages: &Value) {
+    crate::live::trace::transport("model_request_sent", || {
+        let images = messages.as_array().into_iter().flatten()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|p| matches!(p["type"].as_str(), Some("image_url" | "input_image"))).count();
+        json!({"api":api,"model":model,"attempt":attempt,"images":images})
+    });
+}
+
 /// A `prompt_cache_key` for OpenAI. With `first` (the conversation's first input
 /// item) each conversation or task gets its own; without it, requests with the same
 /// instructions (one kind of background job) share one.
@@ -1408,6 +1418,7 @@ impl Llm {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return Outcome::Failed;
             }
+            trace_model_request("chat", model, attempt, &body["messages"]);
             match client.post(&url).bearer_auth(&route.api_key).json(&body).send().await {
                 Ok(r) => {
                     resp_opt = Some(r);
@@ -1641,6 +1652,7 @@ impl Llm {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return ResponsesAttempt::Ok(Outcome::Failed);
             }
+            trace_model_request("responses", model, attempt, &body["input"]);
             match with_cache_session(http.post(&url), provider, &key).bearer_auth(token).json(&body).send().await {
                 Ok(r) => {
                     resp_opt = Some(r);
