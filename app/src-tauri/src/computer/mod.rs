@@ -547,6 +547,11 @@ fn desktop_tool_list(personal: bool, shared: Vec<Value>) -> Value {
     let list = tools.as_array_mut().unwrap();
     if personal {
         list.push(browser_route::tab_tool());
+        if let Some(tool) = list.iter_mut().find(|tool| tool["function"]["name"] == "read_text") {
+            tool["function"]["description"] = json!(
+                "读取当前浏览器标签页。配对的 Fairy 扩展可提供正文、链接和图片地址及替代文字。扩展不可用时读取窗口文字。"
+            );
+        }
     }
     // desktop_tools already includes ask_user on both platforms.
     list.extend(extra::desktop_tools());
@@ -1750,12 +1755,6 @@ async fn execute_loop(
                                         } else { text }
                                     } else { text };
                                     #[cfg(windows)]
-                                    let text = if personal && !dialog && args["query"].is_null()
-                                        && let Some(body) = platform::browser_text(&obs, 4000).await
-                                    {
-                                        format!("{text}\n{}", browser_route::page_receipt(&body, goal))
-                                    } else { text };
-                                    #[cfg(windows)]
                                     let text=if dialog{
                                         live_dialog=window_ops::dialog::Dialog::inspect(obs.target,obs.snapshot_id).await;
                                         if let Some(d)=&live_dialog {format!("{}\n{text}",d.hint())}else{text}
@@ -2025,24 +2024,43 @@ async fn execute_loop(
                             Ok(obs) if obs.target.is_desktop() => (false, "桌面观察不能 read_text：先 observe 具体应用再读".into()),
                             #[cfg(any(target_os = "macos", windows))]
                             Ok(obs) => {
-                                let result = desktop.read_text(obs, stop).await;
-                                // A fresh tree invalidates previous driver element tokens.
-                                last_obs = None;
-                                match result {
-                                    Ok((mut fresh, text)) => {
-                                        snapshot_id += 1;
-                                        fresh.snapshot_id = snapshot_id;
-                                        #[cfg(windows)]
-                                        let text = if personal {
-                                            platform::browser_text(&fresh, 20000).await.map(|body| browser_route::page_receipt(&body, goal)).unwrap_or(text)
-                                        } else { text };
-                                        let controls = format_observation(&fresh);
-                                        observer.window(&fresh);
-                                        next_image = fresh.image_data_url.take();
-                                        last_obs = Some(fresh);
-                                        (true, format!("窗口文字\n{text}\n最新快照（旧编号已失效）\n{controls}"))
+                                let page = if personal && !dialog {
+                                    browser_route::read_extension_page(&st.workflows, obs, false, goal).await
+                                } else { None };
+                                if let Some(page) = page {
+                                    trace.event("browser_page_read", json!({"source": "extension", "tool": "read_text"}));
+                                    (true, page)
+                                } else {
+                                    let result = desktop.read_text(obs, stop).await;
+                                    #[cfg(windows)]
+                                    let page = if personal && !dialog {
+                                        let target = result.as_ref().map_or(obs, |(fresh, _)| fresh);
+                                        platform::browser_text(target, 20000).await
+                                            .map(|body| browser_route::page_receipt(&body, goal))
+                                    } else { None };
+                                    #[cfg(not(windows))]
+                                    let page: Option<String> = None;
+                                    if page.is_some() {
+                                        trace.event("browser_page_read", json!({"source": "uia", "tool": "read_text"}));
                                     }
-                                    Err(e) => (false, e),
+                                    // A fresh tree invalidates previous driver element tokens.
+                                    last_obs = None;
+                                    match result {
+                                        Ok((mut fresh, text)) => {
+                                            snapshot_id += 1;
+                                            fresh.snapshot_id = snapshot_id;
+                                            let text = page.unwrap_or(text);
+                                            let controls = format_observation(&fresh);
+                                            observer.window(&fresh);
+                                            next_image = fresh.image_data_url.take();
+                                            last_obs = Some(fresh);
+                                            (true, format!("窗口文字\n{text}\n最新快照（旧编号已失效）\n{controls}"))
+                                        }
+                                        Err(e) => match page {
+                                            Some(page) => (true, format!("{page}\n没有可用的新控件快照。点击前请重新 observe。")),
+                                            None => (false, e),
+                                        },
+                                    }
                                 }
                             }
                             #[cfg(not(any(target_os = "macos", windows)))]
@@ -2127,6 +2145,21 @@ async fn execute_loop(
                     let readback = if !switched && (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
+                    if personal && !dialog && !switched && ok && !stop.load(Ordering::SeqCst)
+                        && (c.name == "run_steps" || c.name == "observe" && args["query"].is_null())
+                        && let Some(obs) = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot)
+                    {
+                        if let Some(page) = browser_route::read_extension_page(&st.workflows, obs, true, goal).await {
+                            trace.event("browser_page_read", json!({"source": "extension", "tool": c.name}));
+                            tool_out.push_str(&format!("\n{page}"));
+                        } else {
+                            #[cfg(windows)]
+                            if c.name == "observe" && let Some(body) = platform::browser_text(obs, 4000).await {
+                                trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
+                                tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body, goal)));
+                            }
+                        }
+                    }
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
                         && surface==Some(obs.target) && !obs.target.is_desktop() {
                         let image = if readback.is_empty() { next_image.as_deref() } else { None };

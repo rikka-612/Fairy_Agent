@@ -915,10 +915,73 @@ async function readTab(message) {
   }
 }
 
+async function readObservedTab(message) {
+  const activeTab = async () =>
+    (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  const tab = await activeTab();
+  const url = webUrl(tab?.url);
+  const samePage = candidate =>
+    candidate && candidate.id === tab.id && candidate.windowId === tab.windowId &&
+    candidate.url === tab.url && !candidate.pendingUrl &&
+    candidate.title?.trim() === message.title;
+  if (!url || !samePage(tab)) throw new Error("当前标签页和已观察的窗口不一致");
+  if (!await hasAccess(url)) throw new Error("扩展无法读取该网站");
+
+  const [result] = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    args: [message.preview === true],
+    func: preview => {
+      const clean = (value, max) => (value || "").replace(/\s+/g, " ").trim().slice(0, max);
+      const webAddress = value => {
+        if (!value || value.length > 2048) return null;
+        try {
+          const url = new URL(value, document.baseURI);
+          if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) return url.href;
+        } catch {}
+        return null;
+      };
+      const links = [];
+      const seenLinks = new Set();
+      for (const link of document.querySelectorAll("a[href]")) {
+        const url = webAddress(link.href);
+        const label = clean(link.innerText || link.getAttribute("aria-label") || link.title, 180);
+        if (!url || !label || seenLinks.has(url)) continue;
+        seenLinks.add(url);
+        links.push({ label, url });
+        if (links.length >= (preview ? 10 : 50)) break;
+      }
+      const images = [];
+      const seenImages = new Set();
+      for (const image of document.images) {
+        const url = webAddress(image.currentSrc || image.src);
+        const alt = clean(image.alt || image.title, 180);
+        if ((!url && !alt) || seenImages.has(url || alt)) continue;
+        seenImages.add(url || alt);
+        images.push({ alt, url, width: image.naturalWidth, height: image.naturalHeight });
+        if (images.length >= (preview ? 8 : 30)) break;
+      }
+      return {
+        url: location.href,
+        title: document.title,
+        text: (document.body?.innerText || "").slice(0, preview ? 4000 : 20000),
+        links,
+        images
+      };
+    }
+  });
+  const page = result?.result;
+  if (!page || page.url !== tab.url || page.title?.trim() !== message.title || !samePage(await activeTab())) {
+    throw new Error("读取过程中标签页已变化");
+  }
+  return page;
+}
+
 async function command(message, ws) {
   switch (message.type) {
     case "read_tab":
       return readTab(message);
+    case "read_observed_tab":
+      return readObservedTab(message);
     case "start_record":
       return startRecording(message.recordingId);
     case "stop_record": {

@@ -643,6 +643,39 @@ impl Workflows {
             })
     }
 
+    /// Read through the already paired extension for the observed browser brand.
+    /// Use a distinct request so an older extension cannot return an unbound tab.
+    pub(crate) async fn read_observed_tab(
+        &self,
+        app: &str,
+        title: &str,
+        preview: bool,
+    ) -> Option<Value> {
+        let browser = match app {
+            "Google Chrome" => Browser::Chrome,
+            "Microsoft Edge" => Browser::Edge,
+            _ => return None,
+        };
+        let peer = {
+            let runtime = self.runtime.lock().unwrap();
+            (runtime.identity.as_ref()?.browser == browser)
+                .then(|| runtime.peer.clone())
+                .flatten()?
+        };
+        let page = peer
+            .request(
+                json!({"type":"read_observed_tab", "title":title, "preview":preview}),
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()?;
+        if page["title"].as_str()?.trim() != title {
+            return None;
+        }
+        web_url(page["url"].as_str()?)?;
+        Some(page)
+    }
+
     async fn connected_peer(&self) -> Result<Arc<Peer>, String> {
         let _wake = self.wake.lock().await;
         let browser = {
