@@ -283,6 +283,12 @@ pub(crate) struct Capture {
     height: u64,
 }
 
+impl Capture {
+    pub(in crate::computer) fn pixel_size(&self) -> Option<(u64, u64)> {
+        (self.width > 0 && self.height > 0 && !self.id.is_empty()).then_some((self.width, self.height))
+    }
+}
+
 fn image(reply: &Value) -> Result<String, String> {
     reply["content"]
         .as_array()
@@ -1112,6 +1118,45 @@ impl Driver {
             .await.map_err(|e| e.to_string())?
     }
 
+    // Both batch paths send the driver's native tool arguments. Bind points
+    // before sending anything, using one frame for the whole sequence.
+    async fn driver_steps(
+        &self, obs: &Observation, args: &Value, stop: &AtomicBool,
+    ) -> Result<(Value, bool), String> {
+        let (mut payload, foreground) = prepare_run_steps(obs, args)?;
+        let mut fresh = None;
+        for step in payload["steps"].as_array_mut().unwrap() {
+            let Some((tool, params)) = step_tool_and_params(step)? else { continue };
+            let prefixes: &[&str] = match tool.as_str() {
+                "drag" => &["from_", "to_"],
+                "move_cursor" => &[""],
+                "click" | "double_click" | "right_click" | "scroll"
+                    if params.contains_key("x") || params.contains_key("y") => &[""],
+                _ => continue,
+            };
+            // A text-only observation has no pixel space. A previous frame,
+            // the window's screen bounds and its DPI are not substitutes.
+            if obs.capture.pixel_size().is_none() && fresh.is_none() {
+                let (read, _) = self.capture_target(obs.target, None, false, None, true, Some(obs), stop).await?;
+                if read.geometry != obs.geometry {
+                    return Err("窗口或显示缩放已变化，请重新观察。".into());
+                }
+                fresh = Some(read.capture);
+            }
+            let frame = fresh.as_ref().unwrap_or(&obs.capture);
+            for prefix in prefixes {
+                let (x, y) = pixels(frame, params, &tool, prefix).map_err(|e| e.message)?;
+                params.insert(format!("{prefix}x"), json!(x));
+                params.insert(format!("{prefix}y"), json!(y));
+            }
+            params.remove("from_zoom");
+            if tool == "click" {
+                params.insert("capture_id".into(), json!(frame.id));
+            }
+        }
+        Ok((payload, foreground))
+    }
+
     /// A single driver batch cannot see an owned dialog appear or disappear
     /// between two inputs. Revalidate even the steps expanded from a hotkey.
     pub(crate) async fn run_guarded_steps(
@@ -1121,7 +1166,7 @@ impl Driver {
         let Some((key, root)) = live else {
             return self.run_steps(obs, args, Some(app), stop).await;
         };
-        let (mut payload, foreground) = prepare_run_steps(obs, args)?;
+        let (mut payload, foreground) = self.driver_steps(obs, args, stop).await?;
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
@@ -1197,7 +1242,7 @@ impl Driver {
         if let Some(err) = cancellation(stop) {
             return Err(err.message);
         }
-        let (payload, needs_foreground) = prepare_run_steps(obs, args)?;
+        let (payload, needs_foreground) = self.driver_steps(obs, args, stop).await?;
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));
             Some(ForegroundLease::enter(app, None, escape).map_err(|e| e.message)?)
@@ -1398,10 +1443,11 @@ fn outcome(reply: &Value) -> ActionResult {
     ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
 }
 
-fn pixels(obs: &Observation, args: &Value, name: &str, prefix: &str) -> Result<(u64, u64), ActionResult> {
-    if obs.capture.width == 0 || obs.capture.height == 0 {
-        return Err(invalid("当前快照未包含截图，按坐标操作前请先 observe(include_screenshot:true) 或改用 run_steps/控件操作"));
-    }
+fn pixels(
+    frame: &Capture, args: &serde_json::Map<String, Value>, name: &str, prefix: &str,
+) -> Result<(u64, u64), ActionResult> {
+    let (width, height) = frame.pixel_size()
+        .ok_or_else(|| invalid("当前快照未包含有效截图，请 observe(include_screenshot:true) 或改用控件操作"))?;
     let coordinate = |axis, size: u64| {
         let key = format!("{prefix}{axis}");
         let n = match args.get(&key) {
@@ -1413,7 +1459,7 @@ fn pixels(obs: &Observation, args: &Value, name: &str, prefix: &str) -> Result<(
         };
         Ok(((n * size as f64 / 1000.).floor() as u64).min(size.saturating_sub(1)))
     };
-    Ok((coordinate("x", obs.capture.width)?, coordinate("y", obs.capture.height)?))
+    Ok((coordinate("x", width)?, coordinate("y", height)?))
 }
 
 type Step = (&'static str, Value);
@@ -1447,16 +1493,17 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
             }
         }
         "click" | "scroll" | "drag" => {
+            let params = args.as_object().ok_or_else(|| invalid("缺少操作参数"))?;
             p["delivery_mode"] = json!(mode);
             if name == "drag" {
                 for prefix in ["from_", "to_"] {
-                    let (x, y) = pixels(obs, args, name, prefix)?;
+                    let (x, y) = pixels(&obs.capture, params, name, prefix)?;
                     p[format!("{prefix}x")] = json!(x);
                     p[format!("{prefix}y")] = json!(y);
                 }
                 steps.push(("drag", p));
             } else {
-                let (x, y) = pixels(obs, args, name, "")?;
+                let (x, y) = pixels(&obs.capture, params, name, "")?;
                 p["x"] = json!(x);
                 p["y"] = json!(y);
                 if name == "click" {
@@ -1951,8 +1998,57 @@ mod tests {
     #[test]
     fn pixels_rejects_empty_capture_without_panicking() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
-        assert!(pixels(&obs, &json!({"x": 500, "y": 500}), "click", "").is_err());
-        assert!(pixels(&obs, &json!({"delta_y": 400}), "scroll", "").is_err());
+        assert!(plan(&obs, "click", &json!({"x": 500, "y": 500}), false).is_err());
+        assert!(plan(&obs, "scroll", &json!({"delta_y": 400}), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_points_match_single_actions_across_capture_sizes() {
+        let driver = Driver::default();
+        let stop = AtomicBool::new(false);
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry = WindowGeometry { rect: (-13., -13., 3226., 1930.), scale: 2. };
+        let point = json!({"x":80,"y":192});
+        let args = json!({"steps":[
+            {"click":{"x":80,"y":192,"from_zoom":true,"capture_id":"old"}},
+            {"tool":"click","args":point,"expect":{"text":"Ready"}},
+            {"double_click":{"x":1000,"y":0}},
+            {"right_click":{"x":0,"y":1000}},
+            {"drag":{"from_x":80,"from_y":192,"to_x":1000,"to_y":1000}},
+            {"scroll":{"x":80,"y":192,"direction":"down","amount":2}},
+            {"move_cursor":{"x":80,"y":192}}
+        ]});
+        for (id, width, height) in [("first", 1440, 862), ("second", 1568, 938), ("small", 720, 431)] {
+            obs.capture = Capture { id: id.into(), width, height, ..Default::default() };
+            let (batch, _) = driver.driver_steps(&obs, &args, &stop).await.unwrap();
+            let single = plan(&obs, "click", &point, true).ok().unwrap();
+            let steps = &batch["steps"];
+            for p in [&steps[0]["click"], &steps[1]["args"], &steps[5]["scroll"], &steps[6]["move_cursor"]] {
+                assert_eq!(p["x"], single[0].1["x"]);
+                assert_eq!(p["y"], single[0].1["y"]);
+            }
+            assert_eq!(steps[0]["click"], json!({"x":width*80/1000,"y":height*192/1000,"capture_id":id}));
+            assert_eq!(steps[1]["args"], steps[0]["click"]);
+            assert_eq!(steps[1]["expect"], args["steps"][1]["expect"]);
+            assert_eq!(steps[2]["double_click"], json!({"x":width-1,"y":0}));
+            assert_eq!(steps[3]["right_click"], json!({"x":0,"y":height-1}));
+            assert_eq!(steps[4]["drag"], json!({"from_x":width*80/1000,"from_y":height*192/1000,"to_x":width-1,"to_y":height-1}));
+            assert_eq!(steps[5]["scroll"]["amount"], 2);
+        }
+        for bad in [json!({"click":{"x":12}}), json!({"drag":{"from_x":0,"from_y":1,"to_x":1001,"to_y":0}})] {
+            assert!(driver.driver_steps(&obs, &json!({"steps":[{"press_key":{"key":"a"}}, bad]}), &stop).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn selectors_and_untargeted_scroll_need_no_frame() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let args = json!({"steps":[{"ax_press":{"ref_id":1}},{"click":{"role":"button","name":"Ready"}},
+            {"scroll":{"direction":"down"}}]});
+        let (batch, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(batch["steps"][0], json!({"click":{"element_token":"token-1"}}));
+        assert_eq!(batch["steps"][1], args["steps"][1]);
+        assert_eq!(batch["steps"][2], args["steps"][2]);
     }
 
     #[test]

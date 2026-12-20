@@ -1883,6 +1883,7 @@ async fn execute_loop(
                     let dispatch_ready = started.elapsed();
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
+                        "frame_px":last_obs.as_ref().and_then(|o|o.capture.pixel_size()),
                         "frame_received_ago_ms":last_obs.as_ref().and_then(|o|o.capture.received).map(|t|t.elapsed().as_millis()),
                         "batch_index": step.number, "batch_size": step.total,"streaming":flight.is_some(),
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
@@ -4084,7 +4085,8 @@ fn format_controls(obs: &Observation, concise: bool) -> String {
         obs.snapshot_id,
         obs.app_name,
         obs.window_title,
-        if obs.target.is_desktop() { "0..1000 整个主屏幕相对坐标（左上角 0,0，右下角 1000,1000）；只能按坐标操作" } else { "0..1000 窗口相对归一化坐标" },
+        if obs.target.is_desktop() { "0..1000 整个主屏幕相对坐标（左上角 0,0，右下角 1000,1000）；只能按坐标操作" }
+        else { "0..1000 窗口相对归一化坐标，run_steps 同样适用。@(左,上,宽x高) 为控件框。选择单项用该项的编号或文字框中心，父容器的中心可能落在其他项上。" },
         obs.elements.len()
     );
     if let Some(driver_id) = obs.driver_snapshot_id.as_deref() {
