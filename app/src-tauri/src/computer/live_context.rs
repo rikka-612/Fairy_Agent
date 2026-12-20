@@ -124,6 +124,12 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     for tool in tools {
         let f = &mut tool["function"];
         if f["name"] == "run_steps" {
+            f["parameters"]["properties"]["watch"] = json!({"type":"object",
+                "description":"本地并行监测。默认连续采到大幅画面变化时暂停余下步骤并回读。可按预期调整，区域为窗口相对 [x,y,宽,高] 0..1000。",
+                "properties":{"expect":{"type":"string","enum":["auto","stable","change","free"],
+                    "description":"stable 区域应稳定；change 开始操作后应有变化；free 预期大幅变化，仅保留窗口检查。"},
+                    "region":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},
+                    "after_ms":{"type":"integer","minimum":1,"description":"change 检查起点，默认 600ms，不增加等待。"}}});
             f["parameters"]["properties"]["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同一窗口纯界面操作的相邻发送间隔（毫秒），本地按单调时钟调度，已含上步执行耗时，优先于 delay_ms。批次总时限 65 秒。需要重新判断时分批。"});
             f["parameters"]["properties"]["responsive"] = json!({"type":"boolean","description":"需要快速连续操作时设 true，后续决策采用轻量推理。切回常规推理设 false。省略沿用本次任务的选择。"});
         }

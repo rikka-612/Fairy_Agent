@@ -28,6 +28,7 @@ struct Key {
 #[derive(Default)]
 struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
+    scenes: VecDeque<Scene>,
     keys: VecDeque<Key>,
     input: Vec<Key>,
     anchor: Option<Instant>,
@@ -39,6 +40,9 @@ struct Timeline {
 
 impl Timeline {
     fn trim(&mut self, now: Instant) {
+        while self.scenes.len() > 60 || self.scenes.front().is_some_and(|s| now.saturating_duration_since(s.at) > HISTORY) {
+            self.scenes.pop_front();
+        }
         while self
             .keys
             .front()
@@ -170,6 +174,13 @@ impl Vision {
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
 
+    // Keep the baseline across a long model call even when history rolls off.
+    pub(super) fn watch(&self, obs: &super::Observation) -> Watch {
+        self.pulse(false);
+        let since = obs.capture.received.unwrap_or_else(Instant::now);
+        Watch::new(obs.target, obs.geometry, since, self.data.clone())
+    }
+
     pub(super) fn activity(&self, target: WindowTarget) -> String {
         let data = self.data.lock().unwrap();
         let changes = data.keys.iter()
@@ -294,6 +305,11 @@ fn changed(a: &[[u8; 4]], b: &[[u8; 4]]) -> bool {
             >= 9
 }
 
+#[path = "live_watch.rs"]
+mod watch;
+use watch::Scene;
+pub(in crate::computer) use watch::Watch;
+
 fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
     let trace = Trace::session(session);
     #[cfg(windows)]
@@ -338,12 +354,27 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                     if delta {
                         active = now + Duration::from_secs(2);
                     }
-                    let key = if (delta
+                    let save_key = (delta
                         && (grid.is_empty()
                             || last_key.is_none_or(|t| {
                                 now.duration_since(t) >= Duration::from_millis(200)
                             })))
-                        || last_key.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                        || last_key.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
+                    // The input loop consumes a small signature. Publish it before
+                    // encoding the history JPEG, which can take longer than a key burst.
+                    let img = Arc::new(img);
+                    {
+                        let mut state = data.lock().unwrap();
+                        state.samples += 1;
+                        // An epoch cannot report the old counter alongside a new frame.
+                        state.changes += usize::from(delta && save_key);
+                        state.current = Some((w, g, captured, img.clone()));
+                        if state.scenes.back().is_none_or(|s| s.at < captured) {
+                            state.scenes.push_back(Scene { window: w, geometry: g, at: captured, grid: Arc::new(next.clone()) });
+                        }
+                        state.trim(now);
+                    }
+                    let key = if save_key
                     {
                         grid = next;
                         last_key = Some(now);
@@ -357,9 +388,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                         None
                     };
                     let mut state = data.lock().unwrap();
-                    state.samples += 1;
-                    state.changes += usize::from(delta && key.is_some());
-                    state.current = Some((w, g, captured, Arc::new(img)));
                     if let Some(key) = key {
                         if state.keys.back().is_none_or(|k| k.at < key.at) {
                             state.keys.push_back(key);

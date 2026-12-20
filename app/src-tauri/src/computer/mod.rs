@@ -1525,6 +1525,10 @@ async fn execute_loop(
         let mut resume = None;
         let mut flight = None;
         let mut decision_started = None;
+        let mut watch = match (&vision, &last_obs) {
+            (Some(v), Some(obs)) if Some(obs.target) == surface && obs.snapshot_id != 0 => Some(v.watch(obs)),
+            _ => None,
+        };
         let stream = async {
             if let Some(read) = refresh.take() {
                 trace.event("forced_observation", json!({"snapshot": snapshot_id}));
@@ -1900,6 +1904,22 @@ async fn execute_loop(
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
                     }
+                    if matches!(c.name.as_str(), "click" | "drag" | "scroll" | "type_text" | "send_hotkey" | "ax_press" | "ax_set_value")
+                        && let (Some(watch), Some(w)) = (&mut watch, surface)
+                    {
+                        let verdict = watch.check(w, &Value::Null);
+                        trace.event("visual_watch", watch.stats());
+                        if let Err(reason) = verdict {
+                            interrupted = true;
+                            skipped("visual_change", Some(reason));
+                            end_step(app, task_id, &step_id, false, 0);
+                            step.reply(msgs, format!("未发送。{reason}"));
+                            refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+                            last_obs = None;
+                            continue;
+                        }
+                        watch.sent();
+                    }
                     if is_live && !direct && (!progress::read_only(&c.name) || matches!(c.name.as_str(), "browser_open_url"|"observe"|"read_text")) {
                         crate::live::invalidate_view(app, task_id);
                     }
@@ -2015,7 +2035,7 @@ async fn execute_loop(
                                 (true, Some(obs)) => {
                                     let keys = if cfg!(windows) { "ctrl" } else { "cmd" };
                                     let batch = json!({"steps":[{"hotkey":{"keys":[keys,"t"]}},{"type_text":{"text":url}},{"press_key":{"key":"return"}}],"delivery_mode":"foreground","observe":{}});
-                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w))).await {
+                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None).await {
                                         Ok(result)=>{
                                             progress_recorded = true;
                                             let result = result.apply(&mut progress,&mut last_obs,&mut snapshot_id);
@@ -2257,7 +2277,7 @@ async fn execute_loop(
                         #[cfg(any(target_os = "macos", windows))]
                         "run_steps" => match last_obs.as_ref() {
                             None => (false, "请先 observe 目标窗口后再调用 run_steps".into()),
-                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w))).await {
+                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)), watch.as_mut()).await {
                                 Ok(batch) => {
                                     progress_recorded = true;
                                     let checked = batch.expect_passed;
@@ -2731,6 +2751,12 @@ async fn execute_loop(
                     if !direct && !progress_recorded {
                         if let Some(hint) = progress.record(&c.name, ok, &tool_out) {
                             nudge = Some(hint);
+                        }
+                    }
+                    if c.name == "run_steps" && let Some(watch) = &watch {
+                        trace.event("visual_watch", watch.stats());
+                        if watch.interrupted {
+                            refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                         }
                     }
                     // An earlier failure can invalidate every dependent action in
