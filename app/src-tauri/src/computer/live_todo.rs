@@ -176,9 +176,9 @@ impl Todo {
             }
         }
         if self.responsive {
-            body.push_str("当前优先响应速度。看清就直接行动，把当前能确定的动作一次发出，随批看新状态再决定。需要深入推敲时可恢复常规节奏。\n");
+            body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整。需要继续时立即接上，判断到达停止条件要看实际证据。\n");
         }
-        body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。否则先写 steps。若本批成功后只差汇报，务必同批在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
+        body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。仍需执行时先写 steps。仅当本批成功后无需再看结果决定下一步，才在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -192,12 +192,59 @@ pub(super) struct Feedback {
     pub(super) last_batch: Option<std::time::Instant>,
     recent: std::collections::VecDeque<String>,
     receipts: std::collections::VecDeque<String>,
+    last_point: Option<(super::WindowTarget, i64, i64)>,
 }
 
 impl Feedback {
     pub(super) fn decision(&mut self, wait: std::time::Duration) {
         self.decisions_ms.push_back(wait.as_millis());
         if self.decisions_ms.len() > 8 { self.decisions_ms.pop_front(); }
+    }
+
+    // Describe what was attempted, independent of whether the app acted
+    // on it. Never echo typed text, commands, or arbitrary key strings.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn gestures(&mut self, obs: &super::Observation, args: &Value) -> String {
+        let mut names = Vec::new();
+        for mut step in args["steps"].as_array().into_iter().flatten().take(64).cloned() {
+            let Ok(Some((name,p))) = super::actions::step_tool_and_params(&mut step) else { continue };
+            let mut label = match name.as_str() {
+                "click" | "double_click" | "right_click" | "move_cursor" | "scroll" | "drag"
+                | "type_text" | "set_value" | "press_key" | "hotkey" => name.clone(),
+                _ => continue,
+            };
+            if matches!(name.as_str(), "click" | "double_click" | "right_click")
+                && let (Some(x),Some(y)) = (p.get("x").and_then(Value::as_i64),p.get("y").and_then(Value::as_i64))
+                && (0..=1000).contains(&x) && (0..=1000).contains(&y)
+            {
+                label.push_str(&format!("({x},{y})"));
+                if self.last_point.replace((obs.target,x,y)).is_some_and(|(w,a,b)|
+                    w == obs.target && (x-a).abs() <= 5 && (y-b).abs() <= 5) {
+                    label.push_str("再次点附近");
+                }
+                if let Some((_,id)) = obs.elements.iter().filter_map(|e| {
+                    let (a,b,w,h) = e.frame?;
+                    (w > 0 && h > 0 && (a..a.saturating_add(w)).contains(&(x as i32))
+                        && (b..b.saturating_add(h)).contains(&(y as i32))).then_some((i64::from(w)*i64::from(h),e.id))
+                }).min() {
+                    label.push_str(&format!("原位置覆盖控件#{id}"));
+                }
+            } else if matches!(name.as_str(), "press_key" | "hotkey") {
+                if let Some(key) = p.get("key").or_else(|| p.get("keys")?.as_array()?.last())
+                    .and_then(Value::as_str).filter(|s| s.len() > 1 && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphabetic())) {
+                    label = key.to_owned();
+                }
+                if let Some(n) = p.get("repeat").and_then(Value::as_u64).filter(|n| *n > 1) {
+                    label.push_str(&format!("×{}", n.min(30)));
+                }
+            }
+            names.push(label);
+        }
+        if names.is_empty() { return String::new(); }
+        let count = names.len();
+        let mut out = names.into_iter().take(10).collect::<Vec<_>>().join(" ");
+        if count > 10 { out.push_str(&format!("…共{count}项")); }
+        out
     }
 
     pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>) {
@@ -226,6 +273,13 @@ impl Feedback {
         }
     }
 
+    pub(super) fn timing(&mut self, gestures: &str, elapsed: std::time::Duration) {
+        if let Some(entry) = self.recent.back_mut() {
+            if !gestures.is_empty() { entry.push_str(&format!("[{gestures}]")); }
+            entry.push_str(&format!(" {}ms", elapsed.as_millis()));
+        }
+    }
+
     pub(super) fn describe(&self, elapsed: std::time::Duration) -> String {
         let mut s = format!(
             "\n本次已用 {:.1} 秒，已请求模型 {} 次。",
@@ -242,7 +296,7 @@ impl Feedback {
         }
         if !self.recent.is_empty() {
             s.push_str(&format!(
-                "最近调用（仅执行记录）{}。",
+                "最近尝试（点位和控件编号属当时快照，非效果证明）{}。",
                 self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
             ));
         }

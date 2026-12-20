@@ -360,6 +360,11 @@ fn bind_batch(value: &mut Value, obs: &Observation, foreground: &mut bool) -> Re
     object.values_mut().try_for_each(|item| bind_batch(item, obs, foreground))
 }
 
+fn bound_click(step: &Value) -> bool {
+    step.as_object().and_then(step_tool) == Some("click")
+        && step.get("click").or_else(|| step.get("args")).is_some_and(|p| p.get("capture_id").is_some())
+}
+
 fn sends_escape(step: &Value) -> bool {
     let Some(tool) = step.as_object().and_then(step_tool) else {
         return false;
@@ -433,6 +438,28 @@ pub(in crate::computer) fn step_tool_and_params(
     Ok(Some((tool, params)))
 }
 
+// Only bare foreground keys can reuse our local input path. Driver-only
+// fields (selectors, conditions, duration, modifiers) must keep their semantics.
+#[cfg(any(windows, test))]
+fn simple_key(step: &Value, mode: &Value) -> Option<String> {
+    let fields = step.as_object()?;
+    let tool = step_tool(fields)?;
+    if fields.keys().any(|k| k != tool && k != "args" && k != "tool") { return None; }
+    let p = fields.get(tool).or_else(|| fields.get("args"))?.as_object()?;
+    if p.get("delivery_mode").unwrap_or(mode) != "foreground" { return None; }
+    let field = match tool { "press_key" => "key", "hotkey" => "keys", _ => return None };
+    if p.keys().any(|k| k != field && k != "delivery_mode") { return None; }
+    let key = if field == "key" { p.get(field)? } else {
+        let [k] = p.get(field)?.as_array()?.as_slice() else { return None };
+        k
+    };
+    let key = key.as_str()?.to_ascii_lowercase();
+    Some(match key.as_str() {
+        "arrowleft" | "arrowright" | "arrowdown" | "arrowup" => key[5..].to_string(),
+        _ => key,
+    })
+}
+
 fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>) {
     if let Some(mode) = params.remove("mode") {
         if !params.contains_key("delivery_mode") {
@@ -473,6 +500,48 @@ fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>
     }
 }
 
+fn wheel(args: &Value) -> impl Iterator<Item = (&'static str, i32)> {
+    let dx = scroll_delta(args, "delta_x", 0);
+    let dy = scroll_delta(args, "delta_y", if dx == 0 { 400 } else { 0 });
+    [(dx, "left", "right"), (dy, "up", "down")].into_iter()
+        .filter(|(delta, ..)| *delta != 0)
+        .map(|(delta, negative, positive)| {
+            (if delta < 0 { negative } else { positive }, ((delta.abs() + 60) / 120).clamp(1, 50))
+        })
+}
+
+// Standalone scroll uses deltas, the batch driver takes one axis per step.
+// Conditions belong to the original gesture, not every generated axis.
+fn scroll_steps(mut step: Value) -> Result<Vec<Value>, String> {
+    let (_, p) = step_tool_and_params(&mut step)?.ok_or("缺少滚动参数")?;
+    let delta = p.contains_key("delta_x") || p.contains_key("delta_y");
+    if !delta {
+        if let Some(n) = p.get("amount").and_then(Value::as_i64) {
+            p.insert("amount".into(), json!(n.clamp(1, 50)));
+        }
+        return Ok(vec![step]);
+    }
+    let axes = wheel(&Value::Object(p.clone())).collect::<Vec<_>>();
+    if axes.is_empty() { return Err("滚动距离为零".into()); }
+    p.remove("delta_x");
+    p.remove("delta_y");
+    if !["ref_id","element_token","role","name","selector"].iter().any(|k| p.contains_key(*k)) {
+        p.entry("x").or_insert(json!(500));
+        p.entry("y").or_insert(json!(500));
+    }
+    let mut out = Vec::new();
+    for (i, (direction, amount)) in axes.iter().enumerate() {
+        let mut axis = step.clone();
+        let (_, p) = step_tool_and_params(&mut axis)?.unwrap();
+        p.insert("direction".into(), json!(direction));
+        p.insert("amount".into(), json!(amount));
+        if i > 0 { axis.as_object_mut().unwrap().remove("wait_for"); }
+        if i + 1 < axes.len() { axis.as_object_mut().unwrap().remove("expect"); }
+        out.push(axis);
+    }
+    Ok(out)
+}
+
 fn prepare_run_steps(
     obs: &Observation,
     args: &Value,
@@ -484,8 +553,9 @@ fn prepare_run_steps(
         return Err("steps 必须包含 1 到 64 个步骤".into());
     }
     let mut args = args.clone();
+    let mut cursor_foreground = false;
     let mut expanded: Vec<Value> = Vec::new();
-    for mut step in args["steps"].as_array().unwrap().iter().cloned() {
+    for mut step in args["steps"].take().as_array().unwrap().iter().cloned() {
         if let Some((tool, params)) = step_tool_and_params(&mut step)? {
             let replace = params.get("replace").and_then(Value::as_bool).unwrap_or(false);
             let press_enter = params.get("press_enter").and_then(Value::as_bool).unwrap_or(false);
@@ -497,7 +567,16 @@ fn prepare_run_steps(
             normalize_step_params(&tool, params);
             let delivery_mode = params.get("delivery_mode").cloned();
 
-            if tool == "type_text" {
+            if tool == "scroll" {
+                expanded.extend(scroll_steps(step)?);
+            } else if tool == "move_cursor" {
+                // This driver method takes no delivery_mode argument.
+                params.remove("delivery_mode");
+                if delivery_mode.as_ref().is_some_and(|v| v == "foreground") {
+                    cursor_foreground = true;
+                }
+                expanded.push(step);
+            } else if tool == "type_text" {
                 if replace {
                     let mut hotkey = json!({"hotkey": {"keys": [MOD_KEY, "a"]}});
                     if let Some(mode) = &delivery_mode {
@@ -534,7 +613,7 @@ fn prepare_run_steps(
         obj.remove("mode");
     }
     let foreground_fallback = args["foreground_fallback"] == true;
-    let mut needs_foreground = top_foreground || foreground_fallback;
+    let mut needs_foreground = top_foreground || foreground_fallback || cursor_foreground;
     bind_batch(&mut args, obs, &mut needs_foreground)?;
 
     let mut payload = json!({
@@ -1119,7 +1198,8 @@ impl Driver {
     }
 
     // Both batch paths send the driver's native tool arguments. Bind points
-    // before sending anything, using one frame for the whole sequence.
+    // before sending anything. Subsequent clicks also need a fresh binding
+    // immediately before dispatch because a driver input invalidates its ID.
     async fn driver_steps(
         &self, obs: &Observation, args: &Value, stop: &AtomicBool,
     ) -> Result<(Value, bool), String> {
@@ -1163,10 +1243,14 @@ impl Driver {
         &self, obs: &Observation, args: &Value, app: &AppHandle, stop: &AtomicBool,
         live: Option<(&str, WindowTarget)>,
     ) -> Result<BatchOutcome, String> {
-        let Some((key, root)) = live else {
-            return self.run_steps(obs, args, Some(app), stop).await;
-        };
-        let (mut payload, foreground) = self.driver_steps(obs, args, stop).await?;
+        if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
+        self.checked_steps(obs, args, Some(app), stop, live, self.driver_steps(obs, args, stop).await?).await
+    }
+
+    async fn checked_steps(
+        &self, obs: &Observation, args: &Value, app: Option<&AppHandle>, stop: &AtomicBool,
+        live: Option<(&str, WindowTarget)>, (mut payload, foreground): (Value, bool),
+    ) -> Result<BatchOutcome, String> {
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
@@ -1182,6 +1266,8 @@ impl Driver {
         let mut offsets = Vec::new();
         let mut first = None;
         let mut receipts = GuardedBatchReceipts::new(steps.len());
+        let mut lease = None;
+        let mut original = None;
         for (i, step) in steps.iter().enumerate() {
             let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
@@ -1194,27 +1280,59 @@ impl Driver {
                     }
                 }
             }
-            crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
+            payload["steps"] = json!([step]);
+            if i > 0 && bound_click(step) {
+                // Recompute from the original 0..1000 point, never rounded pixels.
+                if original.is_none() {
+                    original = Some(prepare_run_steps(obs, args).map_err(|e| not_sent(&e))?.0);
+                }
+                let src = &original.as_ref().unwrap()["steps"][i];
+                let source = src.get("click").or_else(|| src.get("args")).and_then(Value::as_object)
+                    .ok_or_else(|| not_sent("无效的坐标参数"))?;
+                let (fresh, _) = self.capture_target(obs.target, None, false, None, true, Some(obs), stop)
+                    .await.map_err(|e| not_sent(&e))?;
+                if fresh.geometry != obs.geometry { return Err(not_sent("窗口或缩放已变化。")); }
+                let (x, y) = pixels(&fresh.capture, source, "click", "").map_err(|e| not_sent(&e.message))?;
+                let dest = &mut payload["steps"][0];
+                let k = if dest.get("click").is_some() { "click" } else { "args" };
+                dest[k]["x"] = json!(x);
+                dest[k]["y"] = json!(y);
+                dest[k]["capture_id"] = json!(fresh.capture.id);
+            }
+            if let (Some(app), Some((key, _))) = (app, live) {
+                crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
+            }
             if stop.load(Ordering::SeqCst) {
                 return Err(not_sent("任务已停止。"));
             }
-            if super::super::live_window::active(root) != obs.target
-                || !super::super::live_window::visible(obs.target)
+            if live.is_some_and(|(_, root)| super::super::live_window::active(root) != obs.target
+                || !super::super::live_window::visible(obs.target))
                 || platform::window_geometry(obs.target).map_err(|e| not_sent(&e))? != obs.geometry {
                 return Err(not_sent("窗口或对话框已变化，请重新观察当前状态。"));
             }
             let last = i+1 == steps.len();
-            payload["steps"] = json!([step]);
             if last && let Some(request) = &observe { payload["observe"] = request.clone(); }
-            let _lease = if foreground {
-                Some(ForegroundLease::enter(Some(app), None, sends_escape(step)).map_err(|e| not_sent(&e.message))?)
-            } else { None };
+            // Hold the overlay across a burst, but release the Escape shortcut
+            // only for the individual action that sends it.
+            let escape = sends_escape(step);
+            if escape { lease.take(); }
+            if foreground && lease.is_none() {
+                lease = Some(ForegroundLease::enter(app, None, escape).map_err(|e| not_sent(&e.message))?);
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             let now = tokio::time::Instant::now();
             sent = Some(now);
-            if interval.is_some() {
-                offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
+            offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
+            #[cfg(windows)]
+            if live.is_some() && !last && !escape && foreground
+                && let Some(key) = simple_key(step, &payload["delivery_mode"])
+                && platform::vk_code(&key).is_some() && platform::is_foreground(obs.target)
+            {
+                platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &[])
+                    .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+                receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
+                continue;
             }
             let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
                 .map_err(|e| receipts.stop_message(tool, "结果未知，先核对再决定是否重试", &e))?;
@@ -1228,6 +1346,7 @@ impl Driver {
                 return Ok(batch);
             }
             receipts.record_reply(tool, &result);
+            if escape { lease.take(); }
         }
         Err("缺少可执行步骤".into())
     }
@@ -1243,6 +1362,9 @@ impl Driver {
             return Err(err.message);
         }
         let (payload, needs_foreground) = self.driver_steps(obs, args, stop).await?;
+        if payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
+            return self.checked_steps(obs, args, app, stop, None, (payload, needs_foreground)).await;
+        }
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));
             Some(ForegroundLease::enter(app, None, escape).map_err(|e| e.message)?)
@@ -1512,14 +1634,9 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
                     p["count"] = json!(args["count"].as_u64().unwrap_or(1).clamp(1, 3));
                     steps.push(("click", p));
                 } else {
-                    let dx = scroll_delta(args, "delta_x", 0);
-                    let dy = scroll_delta(args, "delta_y", if dx == 0 { 400 } else { 0 });
-                    for (delta, negative, positive) in [(dx, "left", "right"), (dy, "up", "down")] {
-                        if delta == 0 {
-                            continue;
-                        }
-                        p["direction"] = json!(if delta < 0 { negative } else { positive });
-                        p["amount"] = json!(((delta.abs() + 60) / 120).clamp(1, 50));
+                    for (direction, amount) in wheel(args) {
+                        p["direction"] = json!(direction);
+                        p["amount"] = json!(amount);
                         steps.push(("scroll", p.clone()));
                     }
                 }
@@ -1993,6 +2110,51 @@ mod tests {
         )
         .unwrap();
         assert!(payload.get("observe").is_none());
+    }
+
+    #[test]
+    fn feedback_tracks_points_in_their_window_and_omits_typed_content() {
+        let mut obs = sample_observation(WindowTarget {pid:7,id:42});
+        let mut f = crate::computer::live_todo::Feedback::default();
+        let a = json!({"steps":[{"tool":"click","args":{"x":342,"y":234}},
+            {"type_text":{"text":"private"}},{"press_key":{"key":"left","repeat":4}}]});
+        let description = f.gestures(&obs,&a);
+        assert!(description.contains("342,234") && description.contains("left×4") && !description.contains("private"));
+        assert!(f.gestures(&obs,&a).contains("再次点附近"));
+        obs.target.id += 1;
+        assert!(!f.gestures(&obs,&a).contains("再次点附近"));
+    }
+
+    #[test]
+    fn key_fast_path_preserves_driver_preconditions_and_background_delivery() {
+        let fg = json!("foreground");
+        let step = json!({"press_key":{"key":"ArrowRight"}});
+        assert_eq!(simple_key(&step, &fg).as_deref(), Some("right"));
+        assert!(simple_key(&step, &json!("background")).is_none());
+        assert!(simple_key(&json!({"press_key":{"key":"a"},"wait_for":{}}), &fg).is_none());
+        assert!(simple_key(&json!({"hotkey":{"keys":["ctrl","a"]}}), &fg).is_none());
+        assert!(simple_key(&json!({"hotkey":{"keys":["a"],"delivery_mode":"background"}}), &fg).is_none());
+        assert!(bound_click(&json!({"tool":"click","args":{"capture_id":"i"}})));
+        assert!(!bound_click(&json!({"click":{"element_token":"t"}})));
+    }
+
+    #[test]
+    fn normalizes_pointer_gestures_and_keeps_boundary_checks() {
+        let obs = sample_observation(WindowTarget {pid:7,id:42});
+        let (v, fg) = prepare_run_steps(&obs, &json!({"steps":[
+            {"tool":"scroll","args":{"delta_x":-120,"delta_y":720,"mode":"background"},
+                "wait_for":{"name":"open"},"expect":{"name":"done"}},
+            {"move_cursor":{"x":15,"y":99,"mode":"foreground"}},
+            {"scroll":{"direction":"down","amount":200}}
+        ]})).unwrap();
+        let s = &v["steps"];
+        assert!(fg && s[2]["move_cursor"].get("delivery_mode").is_none());
+        assert_eq!(s[0]["args"],json!({"direction":"left","amount":1,"x":500,"y":500,"delivery_mode":"background"}));
+        assert_eq!(s[1]["args"]["amount"],6);
+        assert!(s[0].get("expect").is_none() && s[1].get("wait_for").is_none());
+        assert_eq!(s[0]["wait_for"]["name"],"open");
+        assert_eq!(s[1]["expect"]["name"],"done");
+        assert_eq!(s[3]["scroll"]["amount"],50);
     }
 
     #[test]

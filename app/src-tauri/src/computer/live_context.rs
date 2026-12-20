@@ -40,7 +40,8 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。先对照原话、补充和最新回执，只做仍缺的交付。改口时保留不冲突的工作。不追加额外需求，不重复核实未变化的结果。
 已知步骤一次放入 run_steps。先输出 steps，参数引用如 {"$ref":"1.asset"}。跨窗口可同批：换窗和新建后自动观察，后续可写目标应用工具，省略旧 snapshot_id，不沿用旧坐标、控件和图号。仅在需要新信息才能决定时分批。多步任务用 plan 随动作维护清单，已核对才标 done。
-现实在你思考时继续变化。遇到催促或需要连续反应，在 run_steps 顶层附 responsive=true。权衡下一轮等待和画面时效，先做来得及的有效动作，合并到下一处依赖新信息的决策为止。画面已足够就直接操作，额外测量或自动化要值得花费的时间。按键送达后看实际变化，留意未生效的操作和停止条件。
+现实在你思考时继续变化。遇到催促或需要连续反应，在 run_steps 顶层附 responsive=true。权衡下一轮等待和画面时效，先做来得及的有效动作，合并到下一处依赖新信息的决策为止。看得清就操作。连续动作按最新反馈调整，能预判几步就一次发几步。点前按当前窗口核对位置，点后看预期变化。相同位置没有效果时检查焦点、遮挡、缩放或换用控件。暂停、等待、动作已发出都不能证明满足了用户的停止条件。
+按预计总时间选路径，计算写代码、调试、额外观察和往返决策的成本。已有操作能直接做到时，通常无需读源码、测像素或编写脚本。大量可重复工作且能核实结果时可选自动化。
 需要按固定节奏触发已知动作时，放在同一个纯界面 run_steps 内，用顶层 interval_ms 在本地计时。让批末画面核实实际结果。
 把汇报和最后的动作一起提交。预计本批成功就能交付全部要求时，在顶层附 on_success={"summary":"一句话说明结果","all_done":true}，单步保存、提取或复制也适用。无需预知实测尺寸，只概括已知目标。保存、文件比对或剪贴板核对失败会交回你处理，成功即汇报。结果需要看过才知道时，拿到充分证据就直接 finish。待办状态可能落后于回执。
 优先用应用工具直接交付，采信工具已核对的事实。看随批返回的画面核对可见布局和弹窗，画面不能证明已保存、剪贴板内容或精确尺寸。只有驱动仅报发送、证据不足或冲突时才补查缺失事实。保留无关窗口。"#;
@@ -62,6 +63,38 @@ pub(super) fn handoff(
         ));
     }
     note
+}
+
+// The experiment only changes the two free-form execution tools. Native
+// application integrations and structured run_steps stay available.
+pub(super) fn script_mode(value: Option<&str>) -> bool {
+    !value.is_some_and(|s| s.trim().eq_ignore_ascii_case("off"))
+}
+
+pub(super) fn requests_script(name: &str, args: &Value) -> bool {
+    matches!(name, "run_command" | "run_script")
+        || name == "run_steps" && args["steps"].as_array().into_iter().flatten().any(|step| {
+            matches!(step["tool"].as_str(), Some("run_command" | "run_script"))
+                || step.get("run_command").is_some() || step.get("run_script").is_some()
+        })
+}
+
+pub(super) fn without_scripts(tools: &mut Vec<Value>) {
+    tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("run_command" | "run_script")));
+}
+
+#[test]
+fn script_experiment_preserves_structured_tools_and_default() {
+    assert!(script_mode(None) && script_mode(Some("on")) && !script_mode(Some("OFF")));
+    let mut tools = ["run_script","run_steps","run_command","document_output"]
+        .map(|n| json!({"function":{"name":n}})).to_vec();
+    without_scripts(&mut tools);
+    assert!(requests_script("run_steps", &json!({"steps":[{"run_script":{}}]})));
+    assert!(requests_script("run_steps", &json!({"steps":[{"tool":"run_command","args":{}}]})));
+    assert!(!requests_script("run_steps", &json!({"steps":[{"type_text":{"text":"run_command"}}]})));
+    assert_eq!(tools.len(),2);
+    assert_eq!(tools[0]["function"]["name"],"run_steps");
+    assert_eq!(tools[1]["function"]["name"],"document_output");
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {

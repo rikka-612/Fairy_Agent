@@ -1308,6 +1308,7 @@ async fn execute_loop(
 ) -> Result<String, String> {
     let st = app.state::<App>();
     let is_live = live.is_some();
+    let scripts = !is_live || live_context::script_mode(std::env::var("FAIRY_LIVE_SCRIPTS").ok().as_deref());
     let mut local = LiveCheckpoint::default();
     let checkpoint = live.unwrap_or(&mut local);
     let direct = checkpoint.direct.is_some();
@@ -1496,6 +1497,7 @@ async fn execute_loop(
         }
         if is_live && let Some(list)=round_tools.as_array_mut() {
             list.push(crate::live::ink::tool());
+            if !scripts { live_context::without_scripts(list); }
         }
         if direct {
             let handoff = checkpoint.edits.lock().is_ok_and(|e| e.images.available());
@@ -1563,8 +1565,12 @@ async fn execute_loop(
             let mut input = if direct {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix)
+                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive)
             } else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
+            if !scripts && let Some(system) = input.first_mut()
+                && system["role"] == "system" && let Some(text) = system["content"].as_str() {
+                system["content"] = json!(format!("{text}\n本次 Live 实验关闭了自由脚本和命令执行。使用提供的结构化工具与界面操作，不通过终端、地址栏或其他界面代为执行代码。"));
+            }
             if direct {
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 resources.push_str(&checkpoint.deliveries.describe());
@@ -1603,7 +1609,7 @@ async fn execute_loop(
                     &cfg.agent_effort
                 };
                 trace.record("executor_model_started", json!({
-                    "slot": "agent", "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
+                    "slot": "agent", "scripts_enabled":scripts, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
                     "requested_effort": effort, "responsive": direct && checkpoint.todo.responsive, "message_count": input.len(),
                 }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
                     "todo": checkpoint.todo}));
@@ -1700,6 +1706,14 @@ async fn execute_loop(
             Outcome::Answer(a) => {
                 let answer = a.trim();
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
+                if direct {
+                    crate::live::wait_dispatch(app,task_id).await?;
+                    if crate::live::has_additions(app,task_id) {
+                        trace.event("answer_deferred", json!({"reason":"new_input"}));
+                        round += 1;
+                        continue;
+                    }
+                }
                 if is_live { return Ok(answer.to_owned()); }
                 let verdict = progress.review(answer)?;
                 let Some(hint) = verdict else { return Ok(answer.to_string()) };
@@ -1767,9 +1781,12 @@ async fn execute_loop(
                     };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
-                    if direct && crate::live::has_additions(app,task_id) {
+                    // Only compatible append decisions reach this queue. Corrections
+                    // invalidate the run itself. Never finish over an unheard addition.
+                    if direct && crate::live::has_additions(app,task_id)
+                        && matches!(c.name.as_str(), "finish" | "ask_user" | "replan") {
                         skipped("new_input",None);
-                        step.reply(msgs,"收到用户补充，尚未执行本步及后续步骤。");
+                        step.reply(msgs,"收到用户补充，请先合并要求再收尾。");
                         flight.take();
                         break;
                     }
@@ -1838,6 +1855,13 @@ async fn execute_loop(
                     let mut progress_recorded = false;
                     #[cfg(windows)]
                     let mut native_receipt = false;
+                    if !scripts && live_context::requests_script(&c.name, &args) {
+                        interrupted = true;
+                        skipped("live_scripts_disabled", None);
+                        end_step(app, task_id, &step_id, false, 0);
+                        step.reply(msgs, "本次实验未执行脚本或命令。请使用结构化工具或直接操作界面。");
+                        continue;
+                    }
                     if interrupted || tool.is_none() {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
@@ -1880,6 +1904,9 @@ async fn execute_loop(
                         crate::live::invalidate_view(app, task_id);
                     }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
+                    let gestures = if direct && c.name == "run_steps" {
+                        last_obs.as_ref().map(|obs| checkpoint.feedback.gestures(obs, &args)).unwrap_or_default()
+                    } else { String::new() };
                     let dispatch_ready = started.elapsed();
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
@@ -2745,6 +2772,9 @@ async fn execute_loop(
                         let has_facts = native_receipt || matches!(c.name.as_str(),
                             "web_image" | "image_asset" | "clipboard_write" | "new_workbook" | "new_presentation");
                         checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()));
+                        if !ok || !matches!(c.name.as_str(), "observe" | "update_plan") {
+                            checkpoint.feedback.timing(&gestures, started.elapsed());
+                        }
                     }
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
@@ -2844,6 +2874,9 @@ async fn execute_loop(
                         });
                         if direct && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") {
                             attachment["_live_snapshot"] = json!(snapshot_id);
+                            if let Some(obs) = &last_obs && obs.snapshot_id == snapshot_id {
+                                attachment["_live_window"] = json!([obs.target.pid, obs.target.id, obs.geometry.rect, obs.geometry.scale]);
+                            }
                         }
                         if direct && (attachment["_live_snapshot"].is_number() || c.name=="zoom") {
                             view_at = last_obs.as_ref().and_then(|obs|obs.capture.received);

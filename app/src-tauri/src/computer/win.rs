@@ -1414,7 +1414,7 @@ pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i3
     Ok(())
 }
 
-fn vk_code(key: &str) -> Option<u16> {
+pub(super) fn vk_code(key: &str) -> Option<u16> {
     let k = key.to_lowercase();
     if k.len() == 1 {
         let b = k.as_bytes()[0];

@@ -102,11 +102,37 @@ fn digest(older: &[Value]) -> String {
     lines.into_iter().collect::<Vec<_>>().join("\n")
 }
 
+// Compare two real observations of the same window. Never attach a
+// historical frame on its own or expose its old control/snapshot IDs.
+fn compare_frame(history: &[Value], i: usize, current: &mut Value, responsive: bool) -> Option<bool> {
+    let m = &history[i];
+    let window = m.get("_live_window")?.as_array()?;
+    let stamp = m["_live_frame_ms"].as_i64()?;
+    let older = history[..i].iter().rev().find(|p| p["_live_snapshot"].is_number() && picture(p))?;
+    let gap = stamp.checked_sub(older["_live_frame_ms"].as_i64()?)?;
+    if older["_live_window"].as_array()? != window || !(1..=5000).contains(&gap)
+        || tick(Instant::now()).saturating_sub(older["_live_frame_ms"].as_i64()?) > 5000 {
+        return None;
+    }
+    let prior = older["content"].as_array()?.iter().find(|p| p["type"] == "image_url")?;
+    let blocks = current["content"].as_array_mut()?;
+    let latest = blocks.iter().find(|p| p["type"] == "image_url")?;
+    if latest["image_url"]["url"].as_str()? == prior["image_url"]["url"].as_str()? {
+        blocks.push(json!({"type":"text","text":format!("与前 {gap}ms 的窗口截图完全相同。结合预期效果判断操作是否生效。")}));
+        return Some(false);
+    }
+    if !responsive { return None; }
+    blocks.insert(0, prior.clone());
+    blocks.insert(0, json!({"type":"text","text":format!("历史对照图，比下图早 {gap}ms。只用于判断变化，按下一张图决定当前操作。")}));
+    Some(true)
+}
+
 pub(super) fn project(
     history: &[Value],
     trace: crate::live::trace::Trace<'_>,
     snapshot: Option<u64>,
     completed_prefix: usize,
+    responsive: bool,
 ) -> Vec<Value> {
     if history.is_empty() {
         return vec![];
@@ -139,6 +165,7 @@ pub(super) fn project(
     let mut image_count = 0;
     let now = tick(Instant::now());
     let mut frame_ages = Vec::new();
+    let mut comparison = None;
     let mut window = false;
     let mut kept = vec![];
     for (i, m) in history.iter().enumerate().skip(start).rev() {
@@ -168,6 +195,7 @@ pub(super) fn project(
         if let Some(fields) = item.as_object_mut() {
             fields.remove("_live_snapshot");
             fields.remove("_live_reference");
+            fields.remove("_live_window");
             if let Some(ms) = fields.remove("_live_frame_ms").and_then(|v| v.as_i64())
                 && let Some(caption) = item["content"][0]["text"].as_str()
             {
@@ -187,6 +215,10 @@ pub(super) fn project(
                 item["content"] = json!(short(s, 1350));
             }
         }
+        if picture(m) && m["_live_snapshot"].is_number() {
+            comparison = compare_frame(&history[start..], i-start, &mut item, responsive);
+            if comparison == Some(true) { image_count += 1; }
+        }
         kept.push(item);
     }
     input.extend(kept.into_iter().rev());
@@ -194,7 +226,7 @@ pub(super) fn project(
         "live_context_projected",
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
-        "window_frame":window,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages,
+        "window_frame":window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages,
         "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":completed_prefix}),
     );
     input
@@ -204,11 +236,29 @@ pub(super) fn project(
 mod tests {
     use super::*;
     #[test]
+    fn compare_only_fresh_same_window_frames_in_chronological_order() {
+        let frame = |id, win, url: &str| json!({"role":"user","_live_snapshot":id,"_live_window":[7,win],
+            "_live_frame_ms":tick(Instant::now()) - (3-id)*100,
+            "content":[{"type":"text","text":"now"},{"type":"image_url","image_url":{"url":url}}]});
+        let a=frame(1i64,9,"first");
+        let b=frame(2,9,"second");
+        let mut item=b.clone();
+        assert_eq!(compare_frame(&[a.clone(),b.clone()],1,&mut item,true),Some(true));
+        assert_eq!(item["content"][1]["image_url"]["url"],"first");
+        assert_eq!(item["content"][3]["image_url"]["url"],"second");
+        let mut item=b.clone();
+        assert_eq!(compare_frame(&[a.clone(),b.clone()],1,&mut item,false),None);
+        assert_eq!(compare_frame(&[frame(1,8,"first"),b.clone()],1,&mut item,true),None);
+        assert_eq!(compare_frame(&[frame(1,9,"second"),b],1,&mut item,true),Some(false));
+        assert_eq!(item["content"].as_array().unwrap().len(),3);
+    }
+
+    #[test]
     fn projection_dates_the_original_frame_without_rewriting_history() {
         let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
         stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
         let h = vec![json!({"role":"system"}), frame];
-        let projected = project(&h, Default::default(), Some(9), 0);
+        let projected = project(&h, Default::default(), Some(9), 0, false);
         assert!(projected[1].get("_live_frame_ms").is_none());
         assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
         assert_eq!(h[1]["content"][0]["text"], "画面");
@@ -227,7 +277,7 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"id":"2","function":{"name":"observe"}}]}),
             json!({"role":"tool","tool_call_id":"2","content":"fresh"}),
         ];
-        let p = project(&h, Default::default(), None, 5);
+        let p = project(&h, Default::default(), None, 5, false);
         assert!(p[1]["content"].as_str().unwrap().contains("img2"));
         assert_eq!(p[2..], h[5..]);
         assert!(!json!(p).to_string().contains("reasoning_content"));
@@ -244,7 +294,7 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot, 0);
+            let shown = project(&history, Default::default(), snapshot, 0, false);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
@@ -264,7 +314,7 @@ mod tests {
             h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
             h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
         }
-        let projected = project(&h, Default::default(), Some(11), 0);
+        let projected = project(&h, Default::default(), Some(11), 0, false);
         assert!(projected.len() < 20);
         assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
         assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);
