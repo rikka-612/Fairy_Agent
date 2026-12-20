@@ -709,3 +709,35 @@ mod tests {
         assert!(ensure(WindowTarget::DESKTOP, &AtomicBool::new(false)).is_err());
     }
 }
+
+/// Observe a focus transfer without bringing the old window back to the front.
+/// A new foreground is a new observation boundary, never an input destination
+/// for the unfinished tail. Owned dialogs stay with the original document.
+#[cfg(windows)]
+pub(super) async fn transferred(
+    root: WindowTarget, previous: WindowTarget, stop: &AtomicBool,
+) -> Option<(String, WindowTarget)> {
+    let mut candidate = None;
+    let mut since = std::time::Instant::now();
+    for _ in 0..24 {
+        if stop.load(Ordering::SeqCst) { return None; }
+        let front = platform::foreground_window();
+        if front == Some(previous) { return None; }
+        if front != candidate {
+            candidate = front;
+            since = std::time::Instant::now();
+        }
+        if let Some(w) = front && w.pid != i64::from(std::process::id())
+            && since.elapsed().as_millis() >= 100 && visible(w)
+        {
+            if active(root) != previous || platform::live_owner(w) == root { return None; }
+            let binding = tokio::task::spawn_blocking(move || super::live_adapter::front_binding(Some(w)))
+                .await.ok().flatten()?;
+            if !stop.load(Ordering::SeqCst) && visible(w) && active(binding.1) == w {
+                return Some(binding);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    None
+}

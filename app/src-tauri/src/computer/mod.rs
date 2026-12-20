@@ -44,6 +44,7 @@ pub(crate) mod live_vision;
 pub(crate) mod live_warmup;
 pub(crate) mod live_recommend;
 mod live_attention;
+mod live_experiment;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
 #[cfg(any(windows, test))]
@@ -1403,6 +1404,8 @@ async fn execute_loop(
     }else{None};
     let mut surface = root;
     #[cfg(windows)]
+    let mut input_window = None;
+    #[cfg(windows)]
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
     #[cfg(windows)]
     let mut dialog_trail=window_ops::dialog::Trail::default();
@@ -1505,6 +1508,7 @@ async fn execute_loop(
         if is_live && let Some(list)=round_tools.as_array_mut() {
             list.push(crate::live::ink::tool());
             if !scripts { live_context::without_scripts(list); }
+            if direct { checkpoint.presentation.add(list); }
         }
         if direct {
             let handoff = checkpoint.edits.lock().is_ok_and(|e| e.images.available());
@@ -1612,6 +1616,7 @@ async fn execute_loop(
                 if let (Some(v), Some(w)) = (&vision, surface) {
                     resources.push_str(&v.activity(w));
                 }
+                checkpoint.presentation.project(&mut model_tools, &mut input);
                 let (recommended, hints) = live_recommend::suggest(&mut model_tools, &checkpoint.todo.focus(),
                     target_app, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
@@ -1648,6 +1653,7 @@ async fn execute_loop(
                 };
                 trace.record("executor_model_started", json!({
                     "slot": "agent", "scripts_enabled":scripts, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
+                    "tool_count":model_tools.as_array().map(Vec::len),
                     "requested_effort": effort, "responsive": direct && checkpoint.todo.responsive, "message_count": input.len(),
                 }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": model_tools,
                     "todo": checkpoint.todo}));
@@ -1664,9 +1670,42 @@ async fn execute_loop(
             trace.model(llm::LIVE_RESPONSIVE.scope(responsive,
                 observer::step(&mut observer, &st, input, model_tools, &sink, trace))).await
         };
-        let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
-            futures_util::future::Either::Left((result, _)) => result,
-            futures_util::future::Either::Right(_) => {
+        #[cfg(not(windows))]
+        let interrupt = until_stopped(stop);
+        #[cfg(windows)]
+        let interrupt = async {
+            if input_window == surface && let (Some(home), Some(previous)) = (root, surface) {
+                // A delayed launch can invalidate an in-flight request. Dropping
+                // the stream also drops its Flight and aborts the old model job.
+                loop {
+                    tokio::select! {
+                        _ = until_stopped(stop) => return None,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(60)) => {}
+                    }
+                    if let Some(dest) = live_window::transferred(home, previous, stop).await {
+                        return Some(dest);
+                    }
+                }
+            }
+            until_stopped(stop).await;
+            None
+        };
+        let race = tokio::select! {
+            result = Box::pin(stream) => Ok(result),
+            changed = interrupt => Err(changed),
+        };
+        let result = match race {
+            Ok(result) => result,
+            #[cfg(windows)]
+            Err(Some((name, w))) => {
+                trace.event("executor_round_discarded", json!({"reason":"foreground_changed",
+                    "in_flight":true, "duration_ms":started.elapsed().as_millis(),
+                    "from":trace_window(surface),"to":trace_window(Some(w))}));
+                checkpoint.next_window = Some((name, w));
+                checkpoint.pending_batch = None;
+                return Ok(String::new());
+            }
+            Err(_) => {
                 trace.event("executor_round_cancelled", json!({"duration_ms": started.elapsed().as_millis()}));
                 return Err("已停止".into());
             }
@@ -1703,6 +1742,18 @@ async fn execute_loop(
         if root.map(live_window::active) != surface {
             trace.event("executor_round_discarded", json!({"reason": "window_changed"}));
             continue;
+        }
+        // Window creation may finish *after* the driver receipt. Recheck
+        // before the next tool can raise the previous window over its successor.
+        #[cfg(windows)]
+        if input_window == surface && let (Some(home), Some(previous)) = (root, surface)
+            && let Some((name, w)) = live_window::transferred(home, previous, stop).await
+        {
+            trace.event("executor_round_discarded", json!({"reason":"foreground_changed",
+                "from":trace_window(surface),"to":trace_window(Some(w))}));
+            checkpoint.next_window = Some((name, w));
+            checkpoint.pending_batch = None;
+            return Ok(String::new());
         }
         let outcome = match result {
             Ok(o) => o,
@@ -1866,7 +1917,10 @@ async fn execute_loop(
                     if steps > MAX_STEPS {
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
                     }
-                    let mut args = match step.args(&outputs) {
+                    if direct && matches!(c.name.as_str(), "run_steps" | "observe") {
+                        checkpoint.presentation.choose(&c.json());
+                    }
+                    let mut args = match step.arguments(&outputs, checkpoint.presentation.automatic_image()) {
                         Ok(args) => args,
                         Err(error) => {
                             interrupted = true;
@@ -1888,6 +1942,11 @@ async fn execute_loop(
                         args["mode"] = json!("foreground");
                     }
                     if modal_input && c.name=="run_steps" { args["delivery_mode"] = json!("foreground"); }
+                    if direct && !checkpoint.presentation.automatic_image() {
+                        if c.name == "observe" && (c.id.starts_with("call_live_observe_") || c.id.starts_with("call_live_rebind_")) {
+                            args["include_screenshot"] = json!(false);
+                        }
+                    }
                     if more_ui { args["observe"] = json!(false); }
                     observer.before_tool();
                     let step_id = execution_step("cu", round, &c.id);
@@ -1926,6 +1985,18 @@ async fn execute_loop(
                     // A spoken supplement may have arrived after this window was bound.
                     let goal = checkpoint.todo.current_goal(goal).to_owned();
                     let goal = goal.as_str();
+                    #[cfg(windows)]
+                    if window_bound && input_window == surface
+                        && let (Some(home), Some(previous)) = (root, surface)
+                        && let Some((name, w)) = live_window::transferred(home, previous, stop).await
+                    {
+                        skipped("foreground_changed", None);
+                        end_step(app, task_id, &step_id, false, 0);
+                        step.reply(msgs, "前台窗口已变化，未执行后续操作，重新观察。");
+                        checkpoint.next_window = Some((name, w));
+                        checkpoint.pending_batch = None;
+                        return Ok(String::new());
+                    }
                     if window_bound && !live_window::wants_switch(&c.name,&args,target_app)
                         && let Err(e) = live_window::before_tool(app, task_id, surface, last_obs.as_ref().map(|o|o.target), stop).await {
                         end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
@@ -1987,6 +2058,8 @@ async fn execute_loop(
                             "result_bytes":text.len(),"terminal":true}), || json!({"result":text}));
                     };
                     let (ok, mut tool_out) = match c.name.as_str() {
+                        "discover" if direct => checkpoint.presentation.discover(
+                            &round_tools, args["query"].as_str().unwrap_or_default()),
                         "list_windows" if is_live => {
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_owned();
                             match tokio::task::spawn_blocking(move || platform::app_windows(&name)).await {
@@ -2793,6 +2866,25 @@ async fn execute_loop(
                         dialog_trail.action(last_obs.as_ref().filter(|_|ok),&c.name,&args);
                         checkpoint.dialog_result=None;
                     }
+                    // A launch can finish during a readback or in a later
+                    // streamed fragment. Keep tracking the input's HWND until
+                    // the foreground actually changes, including across reads.
+                    #[cfg(windows)]
+                    if direct && matches!(c.name.as_str(),
+                        "run_steps" | "send_hotkey" | "click" | "ax_press" | "type_text" | "menu_select" | "window_control")
+                    {
+                        input_window = surface;
+                    }
+                    #[cfg(windows)]
+                    if input_window == surface && checkpoint.next_window.is_none()
+                        && let (Some(home), Some(previous)) = (root, surface)
+                        && !platform::is_foreground(previous)
+                        && let Some((name, w)) = live_window::transferred(home, previous, stop).await
+                    {
+                        trace.event("focus_transferred",json!({"from":trace_window(surface),"to":trace_window(Some(w))}));
+                        tool_out.push_str(&format!("\n前台已变为 {name}，将重新观察，未发送的旧动作不再继续。"));
+                        checkpoint.next_window = Some((name, w));
+                    }
                     let switched = checkpoint.next_window.is_some() || root.map(live_window::active) != surface;
                     let readback = if !switched && (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
@@ -2955,7 +3047,7 @@ async fn execute_loop(
                     }
                     let step=updated.as_ref().unwrap_or(&step);
                     if direct && ok && !switched && pending.peek().is_none() && flight.is_none()
-                        && surface.is_some() && let Some(options) = step.after_wait() {
+                        && surface.is_some() && let Some(options) = step.after_wait(checkpoint.presentation.automatic_image()) {
                         refresh = Some(LiveCheckpoint::read_window(
                             format!("call_live_after_wait_{}_{steps}", checkpoint.generation), target_app, options));
                     }
@@ -2990,6 +3082,10 @@ async fn execute_loop(
                             }
                             Err(reason)=>trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason})),
                         }
+                    }
+                    if direct && !checkpoint.presentation.automatic_image()
+                        && matches!(c.name.as_str(),"open_url" | "read_text") {
+                        next_image = None;
                     }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {

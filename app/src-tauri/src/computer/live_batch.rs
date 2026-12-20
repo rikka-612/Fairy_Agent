@@ -35,13 +35,13 @@ fn report(call: &ToolCall) -> Value {
 impl Step {
     // Waiting changes when the batch result should be sampled. Keep the
     // driver's intermediate control refresh; defer the screen until the end.
-    pub fn after_wait(&self) -> Option<Value> {
+    pub fn after_wait(&self, image: bool) -> Option<Value> {
         if self.call.name != "wait" { return None; }
         let parent = self.parent.json();
         if matches!(parent.get("observe"), Some(Value::Bool(false) | Value::Null)) {
             return None;
         }
-        let mut read = json!({"include_screenshot":true});
+        let mut read = json!({"include_screenshot":image});
         for field in ["include_screenshot", "query"] {
             if let Some(v) = parent["observe"].get(field) { read[field] = v.clone(); }
         }
@@ -66,7 +66,11 @@ impl Step {
             .flatten()
     }
 
+    #[cfg(test)]
     pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
+        self.arguments(outputs, true)
+    }
+    pub fn arguments(&self, outputs: &[Value], image: bool) -> Result<Value, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -100,7 +104,7 @@ impl Step {
                 args["observe"] = json!({});
             }
             if let Some(obs) = args.get_mut("observe").and_then(Value::as_object_mut) {
-                obs.entry("include_screenshot").or_insert(json!(true));
+                obs.entry("include_screenshot").or_insert(json!(image));
             }
         }
         Ok(args)
@@ -648,7 +652,9 @@ mod tests {
             let args = steps[0].args(&[]).unwrap();
             assert_ne!(args["observe"]["include_screenshot"], true);
             assert!(args.get("responsive").is_none());
-            assert_eq!(steps[1].after_wait(), observe.is_object().then_some(observe));
+            for default_image in [false, true] {
+                assert_eq!(steps[1].after_wait(default_image), observe.is_object().then_some(observe.clone()));
+            }
         }
     }
 
@@ -673,6 +679,10 @@ mod tests {
         assert_eq!(args(3)["observe"]["include_screenshot"], false);
         assert_eq!(args(4)["observe"], false);
         assert_eq!(args(5)["observe"]["include_screenshot"], true);
+        assert_eq!(steps[5].arguments(&[], false).unwrap()["observe"]["include_screenshot"], false);
+        let requested = call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":true}}));
+        let explicit = dispatch(&[requested], &tools, true);
+        assert_eq!(explicit[0].arguments(&[], false).unwrap()["observe"]["include_screenshot"], true);
         let standard = dispatch(&calls[3..], &tools, false);
         assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
     }

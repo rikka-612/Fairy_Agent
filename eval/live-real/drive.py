@@ -32,6 +32,12 @@ def save(timeout=False):
     times = [(e["time_ms"] - start, e["fields"]["tool"], e["fields"]["ok"])
              for e in rows if e["event"] == "tool_result"]
     requests = [e for e in rows if e["event"].endswith("_model_started") or e["event"] == "replan_started"]
+    sent = [e["fields"] for e in rows if e["event"] == "model_request_sent"]
+    streams = [e["fields"] for e in rows if e["event"] == "model_stream_finished"]
+    billed = [s["prompt_tokens"] for s in streams if s.get("prompt_tokens") is not None]
+    # Tool dispatch is observable. It is not evidence that an operation succeeded.
+    first = next((e for e in rows if e["event"] == "tool_started"
+                  and e["fields"]["tool"] not in {"observe", "discover", "update_plan", "finish"}), None)
     # Keep the model's proposed sequences separate from actual tool completions.
     # Older versions log the whole UI batch as one tool_result.
     batches = [len(c["args"]["steps"]) for e in rows if e["event"] == "executor_round_result"
@@ -50,6 +56,14 @@ def save(timeout=False):
                   ms=case['timeout']*1000 if timeout else last["time_ms"] - start,
                   timeout=timeout, last=last["event"], fields=last["fields"],
                   reply=last.get("details"), tools=times, calls=len(requests),
+                  first_tool_ms=first["time_ms"] - start if first else None,
+                  first_tool=first["fields"]["tool"] if first else None,
+                  transport_calls=len(sent), images_sent=sum(s["images"] for s in sent),
+                  transport_models=sorted({s["model"] for s in sent}),
+                  efforts=sorted({s["effort"] for s in streams if s.get("effort")}),
+                  prompt_tokens=sum(billed) if billed else None, metered_calls=len(billed),
+                  tool_counts=[e["fields"].get("tool_count") for e in requests],
+                  failed_tools=sum(not ok for _, _, ok in times),
                   proposed_batch_lengths=batches, dispatched_batch_tools=dispatched,
                   tool_ms=duration_by_tool,
                   round_ms=sum(e["fields"].get("duration_ms", 0) for e in rows

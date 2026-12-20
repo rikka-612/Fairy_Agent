@@ -1,5 +1,9 @@
 # Fairy Live 日常任务对照
 
+### 画面与工具展示方式对照
+
+[六项真实任务](presentation.json) · [四组结果与切窗回归](presentation.md) · [逐次请求与耗时汇总](presentation.csv)
+
 ### 交互速度与脚本对照
 
 [六项交互任务](interaction.json) 单独在 Desktop 的真实界面上跑。按题面恢复起点，只向 Live 发送用户原话和定时语音补充。分别测基线、新版默认配置、同一新版进程启动时设 `FAIRY_LIVE_SCRIPTS=off`。开关只影响 Live 的 `run_command` 和 `run_script`，保留结构化工具与应用适配器。它用于比较模型路径选择，不提供系统级隔离。

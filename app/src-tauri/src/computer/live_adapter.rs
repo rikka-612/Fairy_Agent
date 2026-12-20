@@ -32,6 +32,7 @@ pub(crate) struct LiveCheckpoint {
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
     pub(crate) todo: super::live_todo::Todo,
+    pub(super) presentation: super::live_experiment::Presentation,
     pub(super) recent: super::live_recommend::Recent,
     pub(super) feedback: super::live_todo::Feedback,
     pub(super) deliveries: super::live_todo::Deliveries,
@@ -83,6 +84,7 @@ impl LiveCheckpoint {
             self.todo.responsive = false;
             self.feedback = Default::default();
             self.recent = Default::default();
+            self.presentation = super::live_experiment::Presentation::configured();
             self.replans = 0;
         }
         self.todo.receive(&lines);
@@ -275,7 +277,7 @@ impl LiveCheckpoint {
 /// At input time Live remembers the actual window, including an owned save
 /// dialog. The application is a starting observation, never a task constraint.
 #[cfg(any(target_os = "macos", windows))]
-fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
+pub(super) fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
     let w = target.or_else(platform::foreground_window)?;
     if w.is_desktop() || w.pid == i64::from(std::process::id()) {
         return None;

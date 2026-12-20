@@ -1551,8 +1551,8 @@ pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[St
             "mod" | "ctrl" | "control" => mod_vks.push(0x11u16),
             "shift" => mod_vks.push(0x10u16),
             "alt" | "option" => mod_vks.push(0x12u16),
-            "cmd" | "command" | "meta" => mod_vks.push(0x5Bu16),
-            _ => {}
+            "cmd" | "command" | "meta" | "win" | "windows" | "super" => mod_vks.push(0x5Bu16),
+            _ => return Err(format!("未识别修饰键 {m}，未发送组合键。")),
         }
     }
     let mut seq = Vec::new();

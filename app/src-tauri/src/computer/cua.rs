@@ -440,6 +440,25 @@ pub(in crate::computer) fn step_tool_and_params(
     Ok(Some((tool, params)))
 }
 
+// Window-manager key chords can change the destination asynchronously.
+// Never let a following streamed key fall through into the previous app.
+#[cfg(any(windows, test))]
+fn system_chord(step: &Value) -> Option<(String, Vec<String>)> {
+    let fields = step.as_object()?;
+    let tool = step_tool(fields)?;
+    if !matches!(tool,"hotkey" | "press_key") {return None;}
+    let p = fields.get(tool).or_else(|| fields.get("args"))?;
+    let (key, mods) = if tool == "hotkey" {
+        let (key, rest) = p["keys"].as_array()?.split_last()?;
+        (key.as_str()?, rest)
+    } else {
+        (p["key"].as_str()?, p["modifiers"].as_array()?.as_slice())
+    };
+    let mods = mods.iter().map(|v| v.as_str().map(str::to_lowercase)).collect::<Option<Vec<_>>>()?;
+    mods.iter().any(|m| matches!(m.as_str(), "cmd"|"command"|"meta"|"win"|"windows"|"super")
+        || m=="alt" && key.eq_ignore_ascii_case("tab")).then(||(key.to_owned(),mods))
+}
+
 // Only bare foreground keys can reuse our local input path. Driver-only
 // fields (selectors, conditions, duration, modifiers) must keep their semantics.
 #[cfg(any(windows, test))]
@@ -1344,6 +1363,28 @@ impl Driver {
             cadence.sent = Some(now);
             cadence.count += 1;
             offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
+            #[cfg(windows)]
+            if live.is_some() && let Some((key, mods)) = system_chord(step) {
+                if step.get("expect").is_some() || step.get("wait_for").is_some() {
+                    return Err(not_sent("跨窗口组合键不能沿用旧窗口条件，请分批观察。"));
+                }
+                if lease.is_none() {
+                    lease = Some(ForegroundLease::enter(app, None, escape).map_err(|e| not_sent(&e.message))?);
+                }
+                platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &mods)
+                    .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+                for _ in 0..32 {
+                    if stop.load(Ordering::SeqCst) || !platform::is_foreground(obs.target) {break;}
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                drop(lease);
+                receipts.record(tool, "系统组合键", "已发送，需根据前台窗口核对效果。");
+                if !last || more {
+                    return Err(format!("{}\n系统操作后的剩余步骤未发送，请核对新焦点再继续。",receipts.into_text()));
+                }
+                return Ok(BatchOutcome {ok:true,text:receipts.into_text(),
+                    rejected_before_execution:false,expect_passed:false,observation:None});
+            }
             #[cfg(windows)]
             if live.is_some() && (!last || more) && !escape && foreground
                 && let Some(key) = simple_key(step, &payload["delivery_mode"])
@@ -2284,6 +2325,14 @@ mod tests {
         assert!(foreground.contains("cross-app access"));
         assert!(foreground.contains("cross-process access"));
         assert!(foreground.contains("return 456;"));
+    }
+
+    #[test]
+    fn system_chords_distinguish_window_switching_from_ordinary_keys() {
+        assert!(system_chord(&json!({"hotkey":{"keys":["Win","x"]}})).is_some());
+        assert!(system_chord(&json!({"press_key":{"key":"Tab","modifiers":["alt"]}})).is_some());
+        assert!(system_chord(&json!({"hotkey":{"keys":["ctrl","x"]}})).is_none());
+        assert!(system_chord(&json!({"hotkey":{"keys":["alt","f"]}})).is_none());
     }
 
     #[test]
