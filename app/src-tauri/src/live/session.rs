@@ -249,7 +249,6 @@ impl Session {
         self.interrupt();
         self.question.clear();
         self.feedback.clear();
-        self.dialogue.engaged();
         self.queue_line(text, window, false);
         Ok(())
     }
