@@ -813,7 +813,8 @@ pub(crate) fn open_app(app_name: &str) -> Result<String, String> {
 fn loading_title(title: &str, host: Option<&str>) -> bool {
     let title = title.split(" - ").next().unwrap_or("").trim().to_ascii_lowercase();
     let domain = title.trim_start_matches("www.");
-    title.is_empty() || matches!(title.as_str(), "about:blank" | "new tab" | "新标签页")
+    title.is_empty() || matches!(title.as_str(), "about:blank" | "new tab" | "新标签页" | "untitled" | "无标题")
+        || super::browser_route::brand(&title).is_some()
         || host.is_some_and(|h| domain == h.trim_start_matches("www."))
 }
 
@@ -832,6 +833,10 @@ pub(super) async fn wait_navigation(w: WindowTarget, url: &reqwest::Url, stop: &
 fn browser_loading_titles_are_not_receipts() {
     assert!(loading_title("python.org - Google Chrome", Some("www.python.org")));
     assert!(loading_title("New Tab - Microsoft Edge", None));
+    assert!(loading_title("无标题 - Google Chrome", Some("example.org")));
+    assert!(loading_title("Untitled - Microsoft Edge", Some("example.org")));
+    assert!(loading_title("Google Chrome", None));
+    assert!(!loading_title("Untitled document - Microsoft Edge", None));
     assert!(!loading_title("Welcome to Python.org - Google Chrome", Some("www.python.org")));
 }
 
