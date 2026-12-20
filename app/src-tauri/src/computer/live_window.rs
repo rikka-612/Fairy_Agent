@@ -219,11 +219,15 @@ pub(super) fn launch(
     identity: &str,
     stop: &AtomicBool,
 ) -> Result<WindowTarget, String> {
-    use std::time::{Duration, Instant};
     if stop.load(Ordering::SeqCst) {
         return Err("已中断".into());
     }
-    platform::launch_live(program)?;
+    platform::launch_live(program, None)?;
+    wait_window(identity, stop)
+}
+
+fn wait_window(identity: &str, stop: &AtomicBool) -> Result<WindowTarget, String> {
+    use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(30);
     // A launcher can delegate to a running process. Wait for its actual
     // window to settle instead of binding to a transient process ID.
@@ -338,6 +342,68 @@ pub(super) fn wants_switch(tool: &str, args: &Value, current: &str) -> bool {
             && (args["app_name"].as_str().is_some_and(|a| {
                 !a.trim().is_empty() && !is_desktop_name(a) && key(a) != key(current)
             }) || args["title"].as_str().is_some_and(|t| !t.trim().is_empty()))
+}
+
+pub(super) fn web_address(raw: &str) -> Result<reqwest::Url, String> {
+    let invalid = "请指定完整的 HTTP(S) 网址。";
+    if raw.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .ok_or_else(|| invalid.into())
+}
+
+pub(super) fn tab_steps(url: &str) -> Value {
+    let modifier = if cfg!(windows) { "ctrl" } else { "cmd" };
+    json!({"steps":[{"hotkey":{"keys":[modifier,"t"]}},{"type_text":{"text":url}},{"press_key":{"key":"return"}}],
+        "delivery_mode":"foreground","observe":{}})
+}
+
+/// Launch a bound browser with its initial URL, or open one tab in the
+/// resolved existing window. Never send a URL to an arbitrary app or let
+/// a launcher pick between already-open windows or profiles.
+pub(super) async fn navigate(
+    app: &AppHandle,
+    task: &str,
+    browser: &str,
+    url: reqwest::Url,
+    visited: &std::collections::HashMap<String, WindowTarget>,
+    desktop: &actions::Session,
+    stop: &Arc<AtomicBool>,
+) -> Result<(String, WindowTarget), String> {
+    let browser = browser_route::brand(browser)
+        .ok_or("请用 app_name 指定要打开网址的浏览器。")?;
+    let saved = visited.get(&key(browser)).copied();
+    let binding = tokio::task::spawn_blocking(move || prepare(browser, saved, false))
+        .await.map_err(|e| e.to_string())??;
+    crate::live::wait_dispatch(app, task).await?;
+    let w = match binding {
+        Binding::Launch { program, identity } => {
+            let flag = stop.clone();
+            let address = url.clone();
+            tokio::task::spawn_blocking(move || {
+                if flag.load(Ordering::SeqCst) { return Err("已中断".into()); }
+                platform::launch_live(&program, Some(&address))?;
+                wait_window(&identity, &flag).map_err(|e| format!("网址已交给浏览器，勿重复打开。{e}"))
+            }).await.map_err(|e| e.to_string())??
+        }
+        Binding::Window(w) => {
+            before_tool(app, task, Some(w), None, stop).await?;
+            if active(w) != w { return Err("浏览器有待处理的对话框。".into()); }
+            let obs = desktop.observe_target(w, None, None, false, None, stop).await?;
+            before_tool(app, task, Some(w), Some(obs.target), stop).await?;
+            let result = desktop.run_guarded_steps(&obs, &tab_steps(url.as_str()), app, stop,
+                Some((task, w)), None, None).await?;
+            if !result.ok { return Err(result.text); }
+            w
+        }
+    };
+    guard(Some(active(w)), None, stop).await?;
+    #[cfg(windows)]
+    platform::wait_navigation(w, &url, stop).await;
+    Ok((browser.to_owned(), w))
 }
 
 pub(super) async fn destination(
@@ -579,6 +645,18 @@ mod tests {
             assert!(visible(w));
             println!("background window reused");
         }
+    }
+
+    #[test]
+    fn navigation_is_a_single_web_address() {
+        for bad in ["file:///test", "javascript:alert(1)", "--profile-directory=Default", "https://example.org/\r\nnext"] {
+            assert!(web_address(bad).is_err());
+        }
+        let url = web_address("https://example.org/?q=天气 &x=1").unwrap();
+        assert_eq!(url.as_str(), "https://example.org/?q=%E5%A4%A9%E6%B0%94%20&x=1");
+        let batch = tab_steps(url.as_str());
+        assert_eq!(batch["steps"][1]["type_text"]["text"], url.as_str());
+        assert_eq!(batch["steps"].as_array().unwrap().len(), 3);
     }
 
     #[test]

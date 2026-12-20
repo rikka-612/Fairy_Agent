@@ -817,6 +817,17 @@ fn loading_title(title: &str, host: Option<&str>) -> bool {
         || host.is_some_and(|h| domain == h.trim_start_matches("www."))
 }
 
+/// An early caption can still identify the blank tab or the host alone.
+/// Wait only for the transition, then rely on the normal page observation.
+pub(super) async fn wait_navigation(w: WindowTarget, url: &reqwest::Url, stop: &std::sync::atomic::AtomicBool) {
+    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
+    while tokio::time::Instant::now() < until && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if !is_foreground(w) { break; }
+        if browser_caption(w).is_some_and(|t| !loading_title(&t, url.host_str())) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+}
+
 #[test]
 fn browser_loading_titles_are_not_receipts() {
     assert!(loading_title("python.org - Google Chrome", Some("www.python.org")));

@@ -1110,6 +1110,22 @@ impl Llm {
         CHATGPT.get().is_some_and(|cg| cg.ready())
     }
 
+    /// Open the same proxy/TLS route used by the first desktop turn. No account
+    /// headers, user input or inference. A failed warmup never delays a turn.
+    pub(crate) fn warm_desktop_transport(&self, cfg: &Config) {
+        if !Self::chatgpt_ready() { return; }
+        let transport = self.plan_transport.clone();
+        let cfg = cfg.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(proxy) = tokio::task::spawn_blocking(move || crate::dsh::resolve_codex_proxy(&cfg)).await else { return };
+            let clients = transport.for_route(proxy);
+            let started = std::time::Instant::now();
+            let response = clients.stream.head(format!("{}/models", crate::chatgpt::API_BASE))
+                .timeout(std::time::Duration::from_secs(5)).send().await;
+            crate::log!("desktop plan transport: headers={} elapsed_ms={}", response.is_ok(), started.elapsed().as_millis());
+        });
+    }
+
     pub async fn complete_json_once(&self, cfg: &Config, model: &str, messages: Vec<Value>) -> Option<Value> {
         let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
@@ -1677,7 +1693,10 @@ impl Llm {
         if let Some(t) = tools {
             body["tools"] = tools_to_responses(t);
         }
-        if effort != "none" {
+        if effort == "none" && provider == "chatgpt-plan" {
+            // Omission selects the service default (potentially medium).
+            body["reasoning"] = json!({"effort": "none"});
+        } else if effort != "none" {
             body["reasoning"] = json!({"effort": effort, "summary": "auto"});
             if provider == "chatgpt-plan" || base_url.contains("api.openai.com") {
                 body["include"] = json!(["reasoning.encrypted_content"]);
@@ -1826,7 +1845,7 @@ impl Llm {
         }
         crate::log!("llm responses stream ({provider}/{model}): ttft={:?}ms total={}ms", acc.ttft, started.elapsed().as_millis());
         crate::live::trace::transport("model_stream_finished", || json!({
-            "api":"responses","model":model,"ttft_ms":acc.ttft,"duration_ms":started.elapsed().as_millis(),
+            "api":"responses","model":model,"effort":body["reasoning"]["effort"],"ttft_ms":acc.ttft,"duration_ms":started.elapsed().as_millis(),
             "prompt_tokens":acc.usage.as_ref().and_then(|v|v["input_tokens"].as_u64()),
             "cached_tokens":acc.usage.as_ref().and_then(|v|v["input_tokens_details"]["cached_tokens"].as_u64()),
             "reasoning_tokens":acc.usage.as_ref().and_then(|v|v["output_tokens_details"]["reasoning_tokens"].as_u64()),

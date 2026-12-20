@@ -364,13 +364,15 @@ pub struct ComputerUse {
 
 impl ComputerUse {
     pub fn new(cfg: &Config) -> Self {
+        let llm = Llm::new(cfg);
+        llm.warm_desktop_transport(cfg);
         Self {
             run_lock: tokio::sync::Mutex::new(()),
             stops: Mutex::default(),
             active_cdp: Mutex::default(),
             cdp_handoff: Mutex::default(),
             asks: Mutex::default(),
-            llm: Llm::new(cfg),
+            llm,
         }
     }
 
@@ -1616,6 +1618,10 @@ async fn execute_loop(
                 let attention = std::mem::take(&mut checkpoint.todo.attention);
                 let stats = attention.project(&mut model_tools, &mut input, &recommended,
                     &checkpoint.recent, checkpoint.todo.responsive);
+                if let Some(obs) = &last_obs && Some(obs.target) == surface {
+                    let saved = attention.compact_controls(&mut input, obs);
+                    if saved > 0 {trace.event("controls_projected", json!({"bytes_saved":saved,"snapshot":snapshot_id}));}
+                }
                 trace.event("attention_projected", stats);
                 resources.push_str(&hints);
                 #[cfg(windows)]
@@ -2069,16 +2075,39 @@ async fn execute_loop(
                             }
                         }
                         "open_url" if direct => {
-                            let url = args["url"].as_str().unwrap_or_default().trim();
-                            let valid = !url.chars().any(char::is_control) && reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https"|"http"));
-                            match (personal && !dialog && valid, last_obs.as_ref()) {
-                                (true, Some(obs)) => {
-                                    let keys = if cfg!(windows) { "ctrl" } else { "cmd" };
-                                    let batch = json!({"steps":[{"hotkey":{"keys":[keys,"t"]}},{"type_text":{"text":url}},{"press_key":{"key":"return"}}],"delivery_mode":"foreground","observe":{}});
+                            let requested = args["app_name"].as_str().unwrap_or_default().trim();
+                            let same = personal && (requested.is_empty() || live_window::key(requested) == live_window::key(target_app));
+                            let url = live_window::web_address(args["url"].as_str().unwrap_or_default());
+                            match (url, same, last_obs.as_ref()) {
+                                (Err(error), _, _) => (false, error),
+                                (Ok(url), false, _) if !dialog => {
+                                    match live_window::navigate(app, task_id, requested, url, &checkpoint.visited, &desktop, stop).await {
+                                        Ok((name, w)) => {
+                                            let text = format!("已交给 {name} 打开。将自动读取新页面，按回读判断是否成功。");
+                                            checkpoint.next_window = Some((name, w));
+                                            (true, text)
+                                        }
+                                        Err(e) => (false, e)
+                                    }
+                                }
+                                (Ok(url), true, Some(obs)) if !dialog => {
+                                    let batch = live_window::tab_steps(url.as_str());
                                     match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None,None).await {
                                         Ok(result)=>{
                                             progress_recorded = true;
                                             let result = result.apply(&mut progress,&mut last_obs,&mut snapshot_id);
+                                            #[cfg(windows)]
+                                            if result.0 && let Some(w) = root {
+                                                // Enter can return a snapshot of the blank tab. Read the
+                                                // destination once instead of sending that to the model.
+                                                platform::wait_navigation(w, &url, stop).await;
+                                                if last_obs.as_ref().is_none_or(|o|
+                                                    platform::browser_caption(w).as_deref() != Some(o.window_title.as_str()))
+                                                {
+                                                    last_obs = None;
+                                                    refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+                                                }
+                                            }
                                             next_image = last_obs.as_mut().and_then(|obs|obs.image_data_url.take());
                                             result
                                         }

@@ -201,8 +201,9 @@ pub(in crate::computer) fn live_program(app: &str) -> Result<(String, String), S
     ))
 }
 
-pub(in crate::computer) fn launch_live(program: &str) -> Result<(), String> {
-    shell_open(program, None)
+pub(in crate::computer) fn launch_live(program: &str, url: Option<&reqwest::Url>) -> Result<(), String> {
+    let arg = url.map(|u| format!("\"{}\"", u.as_str().replace('"', "%22")));
+    shell_open(program, arg.as_deref())
 }
 
 #[cfg(test)]

@@ -16,6 +16,31 @@ impl Attention {
         serde_json::from_value(value.clone()).ok()
     }
 
+    // For a dense automatic observation with its accompanying window
+    // image, send the element IDs, roles, labels and values. A deliberate
+    // observe or full view keeps the exact boxes and action lists.
+    pub(super) fn compact_controls(&self, input: &mut [Value], obs: &super::Observation) -> usize {
+        if self.view == "full" || obs.diff_text.is_some() || obs.target.is_desktop() {
+            return 0;
+        }
+        let Some((last, rest)) = input.iter_mut().enumerate().rev()
+            .find(|(_, m)| m["role"] == "tool") else { return 0 };
+        if !rest["tool_call_id"].as_str().is_some_and(|id| id.starts_with("call_live_observe_"))
+            || !rest["content"].as_str().is_some_and(|s| s.len() > 8192) {
+            return 0;
+        }
+        if !input[last+1..].iter().any(|m| m["role"] == "user" && m["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|p| p["type"] == "image_url")
+                && parts.iter().any(|p| p["text"].as_str().is_some_and(|s| s.starts_with("目标窗口画面")))
+        })) {return 0;}
+        let full = super::format_observation(obs);
+        let compact = super::format_controls(obs, true) + "（控件框与动作列表已折叠，需要精确位置时调用 observe。）";
+        let raw = input[last]["content"].as_str().unwrap();
+        if compact.len() >= full.len() || !raw.contains(&full) {return 0;}
+        input[last]["content"] = json!(raw.replacen(&full, &compact, 1));
+        full.len() - compact.len()
+    }
+
     pub(super) fn project(
         &self,
         tools: &mut Value,

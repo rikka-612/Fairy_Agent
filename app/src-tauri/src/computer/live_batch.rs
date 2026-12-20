@@ -334,7 +334,7 @@ fn parts(call: &ToolCall, tools: &Value, split_ui: bool) -> Result<Option<Vec<To
 pub(super) fn handoff(tool: &str) -> bool {
     matches!(
         tool,
-        "switch_app" | "open_app" | "focus_window" | "new_presentation" | "new_workbook"
+        "switch_app" | "open_app" | "focus_window" | "open_url" | "new_presentation" | "new_workbook"
     )
 }
 

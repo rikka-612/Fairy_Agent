@@ -605,9 +605,11 @@ pub(super) fn live_program(app: &str) -> Result<(String, String), String> {
     Ok((label.clone(), label))
 }
 
-pub(super) fn launch_live(program: &str) -> Result<(), String> {
-    // LaunchServices receives exactly one application name, never a file or command.
-    let out = Command::new("/usr/bin/open").args(["-a", program]).output()
+pub(super) fn launch_live(program: &str, url: Option<&reqwest::Url>) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-a", program]);
+    if let Some(url) = url { cmd.arg(url.as_str()); }
+    let out = cmd.output()
         .map_err(|e| format!("无法启动「{program}」：{e}"))?;
     if out.status.success() {
         Ok(())
