@@ -63,9 +63,9 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
-        // Preserve dialogue and unique snapshot numbering, never a previous
-        // task's targets, queued actions, receipts or execution budget.
+        // Remember where to return, never what to execute or which window to start on.
         *self = Self {
+            visited: std::mem::take(&mut self.visited),
             completed_prefix: self.messages.len(),
             messages: std::mem::take(&mut self.messages),
             generation: self.generation,
@@ -263,6 +263,7 @@ pub(crate) async fn run_live(
     );
     platform::check_permission()?;
     crate::live::wait_dispatch(app, &run.key).await?;
+    run.checkpoint.visited.retain(|_, w| platform::window_geometry(*w).is_ok());
     let target = run.checkpoint.turn.focus.or(run.checkpoint.window);
     let home = {
         let binding = tokio::task::spawn_blocking(move || front_binding(target))
@@ -412,6 +413,18 @@ pub(crate) async fn run_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_an_app_does_not_resume_the_old_task() {
+        let mut cp = LiveCheckpoint::default();
+        let w = WindowTarget { pid: 12, id: 34 };
+        cp.visited.insert(live_window::key("chrome.exe"), w);
+        cp.window = Some(w);
+        cp.next_window = Some(("Chrome".into(), w));
+        cp.release_task();
+        assert_eq!(cp.visited.get(&live_window::key("Google Chrome")), Some(&w));
+        assert!(cp.window.is_none() && cp.next_window.is_none());
+    }
 
     #[test]
     fn resumed_turn_closes_only_unanswered_calls_and_reads_fresh() {

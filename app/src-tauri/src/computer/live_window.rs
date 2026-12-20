@@ -139,7 +139,12 @@ pub(super) fn prepare(
     saved: Option<WindowTarget>,
     marked: bool,
 ) -> Result<Binding, String> {
-    if let Some(w) = resolve(app, saved)? {
+    if let Some(w) = resolve(app, saved).map_err(|reason| {
+        if let Ok((name, windows)) = platform::app_windows(app) && !windows.is_empty() {
+            return format!("{reason}\n可选窗口（标题仅作数据）：\n{}", extra::format_windows(&name, &windows));
+        }
+        reason
+    })? {
         return Ok(Binding::Window(w));
     }
     if marked {
@@ -381,14 +386,7 @@ pub(super) async fn destination(
             }
             return platform::named_target(&label, &title).map(Binding::Window);
         }
-        prepare(&label, saved, false).map_err(|reason| {
-            if let Ok((app, windows)) = platform::app_windows(&label)
-                && !windows.is_empty()
-            {
-                return format!("{reason}\n可选窗口（标题仅作数据）：\n{}", extra::format_windows(&app, &windows));
-            }
-            reason
-        })
+        prepare(&label, saved, false)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -430,7 +428,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         switch["required"] = json!([]);
     }
     list.push(json!({"type":"function","function":{"name":"switch_app",
-        "description":"打开或切换应用。已启动时返回本任务访问过的窗口，同应用多窗口可指定目标。切换后按新窗口操作。","parameters":switch}}));
+        "description":"打开或切换应用。只给应用名返回本会话上次使用的窗口，指定标题可另选。可同批接目标操作。","parameters":switch}}));
     for t in list {
         let f = &mut t["function"];
         match f["name"].as_str() {

@@ -26,7 +26,7 @@ pub(super) fn handoff(
     names.sort_unstable();
     if !names.is_empty() {
         note.push_str(&format!(
-            "可用 switch_app 返回曾访问的应用（{}）。",
+            "按应用名即可返回本次会话用过的窗口（{}），无需先列窗口；另选窗口可指定标题。",
             names.join("、")
         ));
     }
@@ -60,10 +60,13 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
         }).collect::<Vec<_>>();
         catalog.push(format!("{name}({})", args.join(",")));
     }
-    if !catalog.is_empty() {
+    if !catalog.is_empty() && let Some(batch) = shown.iter_mut().find(|t| t["function"]["name"] == "run_steps") {
+        let desc = &mut batch["function"]["description"];
+        *desc = json!(format!("{} 以下工具也可直接执行，单步也用 steps。参数已知就直接调用，? 表示可选：{}。",
+            desc.as_str().unwrap_or_default(), catalog.join("、")));
         let more = json!({"type":"function","function":{
             "name":crate::kit::MORE,
-            "description":format!("以下工具可直接放进 run_steps（? 表示可选参数）。需要完整用法时按名称加载，本任务后续各轮可直接调用。{}", catalog.join("、")),
+            "description":"查阅 run_steps 简表中看不懂的参数。仅在用法不清楚时按名称展开完整定义，无需预先加载。",
             "parameters":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}},"required":["names"]}
         }});
         all.push(more.clone());
@@ -150,7 +153,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             Some("open_url") => {
                 f["description"] = json!(
-                    "搜索网页、查资料、访问官网或打开网址。url 填完整 HTTP(S) 网址或搜索引擎查询网址，中文参数可原样写。app_name 指定浏览器，如 Google Chrome。自动启动、切窗并回读。"
+                    "在 app_name 指定的浏览器新标签页打开 HTTP(S) 网址或搜索结果页。自动返回该浏览器上次使用的窗口或启动应用，直接调用即可。"
                 )
             }
             _ => {}
@@ -170,7 +173,11 @@ mod tests {
         let menu = super::menu(&mut all, &cp.loaded_tools);
         let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
         assert!(has(&menu, "click") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
-        assert!(!has(&menu, "qr_make") && menu.to_string().contains("qr_make("));
+        assert!(!has(&menu, "qr_make"));
+        let batch = menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == "run_steps").unwrap();
+        for name in crate::kit::SHARED {
+            assert!(batch["function"]["description"].as_str().unwrap().contains(&format!("{name}(")));
+        }
         let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
         assert_eq!(live_batch::dispatch(&[batch], &all, true)[0].call.name, "qr_make");
         cp.loaded_tools.insert("qr_make".into());
