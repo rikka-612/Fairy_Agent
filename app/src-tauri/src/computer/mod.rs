@@ -1305,7 +1305,6 @@ async fn execute_loop(
 ) -> Result<String, String> {
     let st = app.state::<App>();
     let is_live = live.is_some();
-    let scripts = !is_live || live_context::script_mode(std::env::var("FAIRY_LIVE_SCRIPTS").ok().as_deref());
     let mut local = LiveCheckpoint::default();
     let checkpoint = live.unwrap_or(&mut local);
     let vision=is_live.then(||crate::live::vision(app)).flatten();
@@ -1366,7 +1365,7 @@ async fn execute_loop(
     } else {None};
     let personal = browser_route::brand(target_app).is_some();
     let mode = if is_live {
-        DesktopMode::Live { shared: crate::kit::shared_tools(app) }
+        DesktopMode::Live { shared: crate::kit::shared_builtins() }
     } else {
         DesktopMode::Standard { direct_read, shared: crate::kit::shared_tools(app) }
     };
@@ -1512,7 +1511,6 @@ async fn execute_loop(
         }
         if is_live && let Some(list)=round_tools.as_array_mut() {
             list.push(crate::live::ink::tool());
-            if !scripts { live_context::without_scripts(list); }
         }
         if is_live {
             live_batch::describe(&mut round_tools);
@@ -1591,11 +1589,6 @@ async fn execute_loop(
                 live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
-            if !scripts && let Some(system) = input.first_mut()
-                && system["role"] == "system" && let Some(text) = system["content"].as_str() {
-                system["content"] = json!(format!("{text}\n本次 Live 实验关闭了自由脚本和命令执行。使用提供的结构化工具与界面操作，不通过终端、地址栏或其他界面代为执行代码。"));
-            }
-
             if is_live {
                 // A browser can supply an actual visible page without walking
                 // its accessibility tree. Bind UI controls only if used.
@@ -1653,7 +1646,7 @@ async fn execute_loop(
                     &cfg.agent_effort
                 };
                 trace.record("executor_model_started", json!({
-                    "slot": "agent", "scripts_enabled":scripts, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
+                    "slot": "agent", "scripts_enabled":false, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
                     "tool_count":round_tools.as_array().map(Vec::len),
                     "requested_effort": effort, "responsive": is_live && checkpoint.todo.responsive, "message_count": input.len(),
                 }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
@@ -1880,7 +1873,7 @@ async fn execute_loop(
                             && (c.name!="image_asset" || c.json()["source"]=="window"))
                             || matches!(c.name.as_str(), "observe" | "run_steps" | "verify_state" | "open_url"
                                 | "web_image" | "read_text" | "live_draw" | "live_marks"
-                                | "window_control" | "menu_select" | "file_dialog" | "wait_for" | "run_script" | "app_command")
+                                | "window_control" | "menu_select" | "file_dialog" | "wait_for" | "app_command")
                     });
                     #[cfg(windows)]
                     let window_bound = window_bound || (is_live && native.direct(&c.name));
@@ -1945,13 +1938,6 @@ async fn execute_loop(
                     let mut progress_recorded = false;
                     #[cfg(windows)]
                     let mut native_receipt = false;
-                    if !scripts && live_context::requests_script(&c.name, &args) {
-                        interrupted = true;
-                        skipped("live_scripts_disabled", None);
-                        end_step(app, task_id, &step_id, false, 0);
-                        step.reply(msgs, "本次实验未执行脚本或命令。请使用结构化工具或直接操作界面。");
-                        continue;
-                    }
                     if interrupted || tool.is_none() {
                         interrupted = true;
                         end_step(app, task_id, &step_id, false, 0);
@@ -4520,7 +4506,8 @@ mod tests {
             assert_eq!(names.contains("browser_tab"), matches!(route, "personal" | "live-browser"));
             if route.starts_with("live") {
                 assert!(!names.contains("open_app") && !names.contains("focus_window"));
-                for name in ["switch_app", "open_url", "run_script", "window_control"] {
+                assert!(!names.iter().any(|name| super::live_context::script_tool(name)));
+                for name in ["switch_app", "open_url", "run_steps", "window_control"] {
                     assert!(names.contains(name), "{route} missing {name}");
                 }
             }

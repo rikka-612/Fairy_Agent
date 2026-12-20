@@ -416,7 +416,10 @@ async fn show_destination(w: WindowTarget, _args: &Value, stop: &Arc<AtomicBool>
 }
 
 pub(super) fn add_live_tools(list: &mut Vec<Value>) {
-    list.retain(|t| !matches!(t["function"]["name"].as_str(), Some("open_app" | "focus_window")));
+    list.retain(|t| {
+        let name = t["function"]["name"].as_str().unwrap_or_default();
+        !matches!(name, "open_app" | "focus_window") && !super::live_context::script_tool(name)
+    });
     let mut switch = json!({"type":"object","properties":{
         "app_name":{"type":"string","description":"应用名称"},
         "title":{"type":"string","description":"已有窗口的唯一标题或片段"}
@@ -624,7 +627,7 @@ mod tests {
         };
         assert!(has("switch_app") && has("observe") && has("send_hotkey") && has("type_text"));
         assert!(!has("open_app") && !has("focus_window"));
-        assert!(has("open_url") && has("run_script"));
+        assert!(has("open_url") && has("run_steps") && !has("run_script"));
         let observe = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "observe").unwrap();
         assert!(observe["function"]["parameters"]["properties"].get("title").is_none());
         assert!(ensure(WindowTarget::DESKTOP, &AtomicBool::new(false)).is_err());

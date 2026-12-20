@@ -12,7 +12,7 @@
 
 ### 交互速度与脚本对照
 
-[六项交互任务](interaction.json) 单独在 Desktop 的真实界面上跑。按题面恢复起点，只向 Live 发送用户原话和定时语音补充。分别测基线、新版默认配置、同一新版进程启动时设 `FAIRY_LIVE_SCRIPTS=off`。开关只影响 Live 的 `run_command` 和 `run_script`，保留结构化工具与应用适配器。它用于比较模型路径选择，不提供系统级隔离。
+[六项交互任务](interaction.json) 单独在 Desktop 的真实界面上跑。按题面恢复起点，只向 Live 发送用户原话和定时语音补充。历史对照使用过 `FAIRY_LIVE_SCRIPTS=off`。当前 Live 已移除该开关，固定关闭自由命令、脚本和自定义脚本工具，保留结构化工具与应用适配器。此限制作用于 Live 工具集，不提供系统级隔离。
 
 用 `input_received` 到 `run_finished` 的墙钟时间，达到题目时限就停止并标记超时。按进程统计 `model_request_sent`，另外记录 `voice_decision_started`，避免把语音判断混入执行请求。逐题核对真实结果、脚本是否调用和最终答复。只在共同通过的题目上计算提速。游戏保留最终截图和进度，记录随机局面和超时，不能把提前误报当成提速。
 

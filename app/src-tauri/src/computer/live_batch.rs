@@ -265,6 +265,14 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
     let Some(steps) = args["steps"].as_array() else {
         return Ok(None);
     };
+    // A switch may defer application tool lookup, never script execution.
+    for step in steps {
+        if step["tool"].as_str().is_some_and(super::live_context::script_tool)
+            || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
+        {
+            return Err("Live 不支持脚本或命令，请使用界面操作或应用工具。".into());
+        }
+    }
     // The UI driver also advertises {name:{...}}. Models generalize this
     // notation to application tools. Normalize against the live catalog
     // before choosing a dispatcher so the UI driver never rejects them.
@@ -840,35 +848,25 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_unavailable_even_after_a_handoff() {
+        for step in [json!({"tool":"run_command","args":{}}), json!({"run_script":{}}), json!({"x_custom":{}})] {
+            let call = ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"switch_app":{"app_name":"Editor"}},step]}).to_string(),
+                ..Default::default()
+            };
+            assert!(super::parts(&call, &json!([{"function":{"name":"switch_app"}}])).is_err());
+        }
+    }
+
+    #[test]
     fn handoff_surfaces_the_destination_and_preserves_general_tools() {
-        let mut catalog = json!(
-            [
-                "run_command",
-                "web_image",
-                "switch_app",
-                "run_steps",
-                "insert_picture"
-            ]
-            .map(|name| json!({"function":{"name":name}}))
-        );
+        let general = ["read_text", "web_image", "switch_app", "run_steps", "insert_picture"];
+        let mut catalog = json!(general.map(|name| json!({"function":{"name":name}})));
         describe(&mut catalog);
-        let names: Vec<_> = catalog
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["function"]["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "run_command",
-                "web_image",
-                "switch_app",
-                "run_steps",
-                "insert_picture"
-            ]
-        );
-        assert!(names.contains(&"run_command") && names.contains(&"web_image"));
+        let names: Vec<_> = catalog.as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, general);
     }
 
     #[test]
