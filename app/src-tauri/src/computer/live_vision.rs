@@ -34,6 +34,7 @@ struct Timeline {
     anchor: Option<Instant>,
     active_until: Option<Instant>,
     samples: usize,
+    preview_skips: usize,
     changes: usize,
     errors: usize,
 }
@@ -100,7 +101,22 @@ impl Vision {
             std::thread::Builder::new()
                 .name("live-vision".into())
                 .spawn(move || {
-                    sample(session, &data, &stop);
+                    // No queue: an encoder still working on a previous preview
+                    // cannot block capture or build up full-size window images.
+                    std::thread::scope(|scope| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel::<Preview>(0);
+                        let timeline = &data;
+                        let stopping = &stop;
+                        let _encoder = std::thread::Builder::new()
+                            .name("live-preview".into())
+                            .spawn_scoped(scope, move || {
+                                while let Ok(frame) = rx.recv() {
+                                    if stopping.load(Ordering::Acquire) { break; }
+                                    frame.publish(timeline);
+                                }
+                            });
+                        sample(session, &data, &stop, tx);
+                    });
                 })
                 .ok()
                 .map(|j| j.thread().clone())
@@ -169,7 +185,7 @@ impl Vision {
 
     pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
-        json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,
+        json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,"preview_skips":data.preview_skips,
             "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
@@ -310,7 +326,34 @@ mod watch;
 use watch::Scene;
 pub(in crate::computer) use watch::Watch;
 
-fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
+struct Preview {
+    window: WindowTarget,
+    at: Instant,
+    changed: bool,
+    image: Arc<DynamicImage>,
+}
+
+impl Preview {
+    fn publish(self, data: &Mutex<Timeline>) {
+        if self.at.elapsed() > HISTORY { return; }
+        let Some(bytes) = encode(&self.image, 1440) else { return };
+        let key = Key {
+            window: self.window,
+            at: self.at,
+            changed: self.changed,
+            preview: Arc::new(url(&bytes)),
+        };
+        let mut state = data.lock().unwrap();
+        // A driver read may already have supplied a newer frame.
+        if key.at.elapsed() <= HISTORY && state.keys.back().is_none_or(|k| k.at < key.at) {
+            state.keys.push_back(key);
+            state.trim(Instant::now());
+        }
+    }
+}
+
+fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
+    previews: std::sync::mpsc::SyncSender<Preview>) {
     let trace = Trace::session(session);
     #[cfg(windows)]
     let mut camera = crate::context::win_capture::Camera::new();
@@ -374,23 +417,12 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                         }
                         state.trim(now);
                     }
-                    let key = if save_key
-                    {
+                    if save_key {
                         grid = next;
                         last_key = Some(now);
-                        encode(&img, 1440).map(|preview| Key {
-                            window: w,
-                            at: captured,
-                            changed: changed_in_window,
-                            preview: Arc::new(url(&preview)),
-                        })
-                    } else {
-                        None
-                    };
-                    let mut state = data.lock().unwrap();
-                    if let Some(key) = key {
-                        if state.keys.back().is_none_or(|k| k.at < key.at) {
-                            state.keys.push_back(key);
+                        let frame = Preview { window: w, at: captured, changed: changed_in_window, image: img };
+                        if previews.try_send(frame).is_err() {
+                            data.lock().unwrap().preview_skips += 1;
                         }
                     }
                 }
@@ -441,6 +473,22 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_preview_cannot_replace_newer_readback() {
+        let data = Mutex::new(Timeline::default());
+        let now = Instant::now();
+        let image = Arc::new(DynamicImage::new_rgba8(32, 32));
+        let window = WindowTarget { pid: 3, id: 42 };
+        for age in [50,100,40] {
+            Preview { window, at: now - Duration::from_millis(age), changed: true, image: image.clone() }
+                .publish(&data);
+        }
+        let state = data.lock().unwrap();
+        assert_eq!(state.keys.len(), 2);
+        assert_eq!(state.keys[0].at, now - Duration::from_millis(50));
+        assert_eq!(state.keys[1].at, now - Duration::from_millis(40));
+    }
+
     #[test]
     fn history_is_bound_to_window_and_input_time() {
         let now = Instant::now();
