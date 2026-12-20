@@ -74,35 +74,95 @@ fn create_device(driver: windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE) ->
 }
 
 fn capture_frame(hwnd: HWND) -> Shot<DynamicImage> {
-    if !at("IsSupported", GraphicsCaptureSession::IsSupported())? {
-        return Err("WGC not supported".into());
-    }
-    let interop = at("factory", factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>())?;
-    let item: GraphicsCaptureItem = at("CreateForWindow", unsafe { interop.CreateForWindow(hwnd) })?;
-    let size = at("item.Size", item.Size())?;
-    if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 64 * 1024 * 1024 {
-        return Err(format!("invalid item size {}x{}", size.Width, size.Height));
-    }
-    let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|e| {
-        crate::log!("screenshot: WGC hardware {e}, trying WARP");
-        create_device(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)
-    })?;
-    let dxgi: IDXGIDevice = at("IDXGIDevice", device.cast())?;
-    let surface = at("CreateDirect3D11Device", unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) })?;
-    let surface_device: IDirect3DDevice = at("IDirect3DDevice", surface.cast())?;
-    let pool = at("CreateFreeThreaded", Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &surface_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size,
-    ))?;
-    let result = at("CreateCaptureSession", pool.CreateCaptureSession(&item)).and_then(|session| {
+    let stream = Stream::open(hwnd)?;
+    next_image(&stream.pool, &stream.device, &stream.context)
+}
+
+struct Stream {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    surface_device: IDirect3DDevice,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+}
+
+impl Stream {
+    fn open(hwnd: HWND) -> Shot<Self> {
+        if !at("IsSupported", GraphicsCaptureSession::IsSupported())? {
+            return Err("WGC not supported".into());
+        }
+        let interop = at("factory", factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>())?;
+        let item: GraphicsCaptureItem = at("CreateForWindow", unsafe { interop.CreateForWindow(hwnd) })?;
+        let size = at("item.Size", item.Size())?;
+        if size.Width <= 0 || size.Height <= 0 || i64::from(size.Width) * i64::from(size.Height) > 64 * 1024 * 1024 {
+            return Err(format!("invalid item size {}x{}", size.Width, size.Height));
+        }
+        let (device, context) = create_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|e| {
+            crate::log!("screenshot: WGC hardware {e}, trying WARP");
+            create_device(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP)
+        })?;
+        let dxgi: IDXGIDevice = at("IDXGIDevice", device.cast())?;
+        let surface = at("CreateDirect3D11Device", unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) })?;
+        let surface_device: IDirect3DDevice = at("IDirect3DDevice", surface.cast())?;
+        let pool = at("CreateFreeThreaded", Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &surface_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size,
+        ))?;
+        let session = at("CreateCaptureSession", pool.CreateCaptureSession(&item))?;
         let _ = session.SetIsCursorCaptureEnabled(false);
-        let result = at("StartCapture", session.StartCapture())
-            .and_then(|_| next_image(&pool, &device, &context));
-        let _ = session.Close();
-        result
-    });
-    let _ = pool.Close();
-    let _ = surface_device.Close();
-    result
+        let stream = Self { device, context, surface_device, pool, session };
+        at("StartCapture", stream.session.StartCapture())?;
+        Ok(stream)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+        let _ = self.surface_device.Close();
+    }
+}
+
+/// Owned by one Live capture thread. Recreate on a target/size change,
+/// never share an immediate D3D context or a mapped frame across threads.
+pub(crate) struct Camera {
+    stream: Option<Stream>,
+    initialized: bool,
+}
+
+impl Camera {
+    pub(crate) fn new() -> Self {
+        Self { stream: None, initialized: unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() }
+    }
+
+    pub(crate) fn reset(&mut self) { self.stream.take(); }
+
+    pub(crate) fn sample(&mut self, raw: i64, pid: i64) -> Shot<Option<DynamicImage>> {
+        let hwnd = HWND(raw as *mut _);
+        if !self.initialized || i64::from(super::win::window_pid(hwnd)) != pid || !super::win::capture_allowed(hwnd) {
+            return Err("window unavailable".into());
+        }
+        if self.stream.is_none() {
+            self.stream = Some(Stream::open(hwnd)?);
+        }
+        let stream = self.stream.as_ref().unwrap();
+        let Ok(mut frame) = stream.pool.TryGetNextFrame() else { return Ok(None) };
+        // Drop queued older frames, without spinning on a fast compositor.
+        if let Ok(newer) = stream.pool.TryGetNextFrame() {
+            let _ = frame.Close();
+            frame = newer;
+        }
+        let image = read_frame(&frame, &stream.device, &stream.context, true);
+        let _ = frame.Close();
+        image.map(|img| (!blank_viewport(&img)).then_some(img))
+    }
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        self.reset();
+        if self.initialized { unsafe { RoUninitialize() }; }
+    }
 }
 
 fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Shot<DynamicImage> {
@@ -117,7 +177,7 @@ fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context:
         match pool.TryGetNextFrame() {
             Ok(frame) => {
                 frames += 1;
-                let image = read_frame(&frame, device, context);
+                let image = read_frame(&frame, device, context, false);
                 let _ = frame.Close();
                 match image {
                     Ok(img) if !blank_viewport(&img) => return Ok(img),
@@ -140,6 +200,7 @@ fn read_frame(
     frame: &Direct3D11CaptureFrame,
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
+    keep_bgra: bool,
 ) -> Shot<DynamicImage> {
     let size = at("ContentSize", frame.ContentSize())?;
     let surface = at("Surface", frame.Surface())?;
@@ -149,7 +210,8 @@ fn read_frame(
         let src: ID3D11Texture2D = at("texture", access.GetInterface())?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut desc);
-        if w == 0 || h == 0 || w > desc.Width || h > desc.Height
+        if (keep_bgra && u64::from(w) * u64::from(h) > 12_000_000)
+            || w == 0 || h == 0 || w > desc.Width || h > desc.Height
             || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1
             || u64::from(desc.Width) * u64::from(desc.Height) > 64 * 1024 * 1024 {
             return Err(format!("content={w}x{h}, texture={}x{} format={} samples={}", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count));
@@ -171,6 +233,8 @@ fn read_frame(
             for (y, row) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
                 let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 row.copy_from_slice(std::slice::from_raw_parts(ptr, row.len()));
+                // Live samples the native byte order and swaps channels only on export.
+                if keep_bgra { continue; }
                 for px in row.chunks_exact_mut(4) {
                     px.swap(0, 2);
                     px[3] = 255;

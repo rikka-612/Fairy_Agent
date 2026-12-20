@@ -87,6 +87,8 @@ pub(crate) async fn wait_dispatch(app: &AppHandle, key: &str) -> Result<(), Stri
 struct Host {
     next: u64,
     session: Option<Session>,
+    #[cfg(any(windows, target_os="macos"))]
+    vision: Option<std::sync::Arc<computer::live_vision::Vision>>,
 }
 
 impl Host {
@@ -107,6 +109,8 @@ impl Host {
         if self.session.as_ref().map(|s| s.id) != Some(session) {
             return Err("协作会话已结束".into());
         }
+        #[cfg(any(windows, target_os="macos"))]
+        if let Some(vision)=self.vision.take() { vision.stop(); }
         self.session.take();
         Ok(())
     }
@@ -513,7 +517,18 @@ pub(crate) fn live_open(app: AppHandle) -> View {
         sample.app
     };
     let service = app.state::<Service>();
-    service.0.lock().unwrap().open(foreground)
+    let mut host=service.0.lock().unwrap();
+    let view=host.open(foreground);
+    #[cfg(any(windows, target_os="macos"))]
+    if host.vision.is_none() && host.session.as_ref().is_some_and(|s|s.direct) {
+        host.vision=Some(std::sync::Arc::new(computer::live_vision::Vision::start(host.next)));
+    }
+    view
+}
+
+#[cfg(any(windows, target_os="macos"))]
+pub(crate) fn vision(app:&AppHandle)->Option<std::sync::Arc<computer::live_vision::Vision>> {
+    app.state::<Service>().0.lock().unwrap().vision.clone()
 }
 
 /// Query the current mode without opening or resetting it.
@@ -549,6 +564,8 @@ pub(crate) fn voice_open(app: &AppHandle, session: u64, id: &str) -> Result<(), 
 }
 
 pub(crate) fn speech_started(app: &AppHandle, session: u64, id: &str) -> Result<(), String> {
+    #[cfg(any(windows, target_os="macos"))]
+    if let Some(v)=vision(app) {v.pulse(false);}
     transact(app, session, |s| {
         if s.microphone.as_deref() != Some(id) {
             return Err("语音会话已结束".into());
@@ -570,6 +587,8 @@ pub(crate) fn speech_final(
     let target = computer::live_front().filter(|w| w.pid != std::process::id() as i64);
     #[cfg(not(any(windows, target_os = "macos")))]
     let target = None;
+    #[cfg(any(windows, target_os="macos"))]
+    if !text.trim().is_empty() && let Some(v)=vision(app) {v.pulse(true);}
     let mut first = None;
     transact(app, session, |s| {
         if s.microphone.as_deref() != Some(id) {
@@ -681,6 +700,8 @@ fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String
     let target = shell::input_target(app).or_else(computer::LiveBrowsers::input_target);
     #[cfg(not(any(target_os = "macos", windows)))]
     let target = None;
+    #[cfg(any(windows, target_os="macos"))]
+    if let Some(v)=vision(app) {v.pulse(true);}
     let mut refresh = None;
     let view = transact(app, session, |s| {
         s.interactive = false;

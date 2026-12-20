@@ -187,7 +187,7 @@ fn shrink(img: &DynamicImage, edge: u32) -> DynamicImage {
     }
 }
 
-fn to_jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     img.to_rgb8().write_to(&mut out, ImageFormat::Jpeg).ok()?;
     Some(out.into_inner())

@@ -849,6 +849,16 @@ fn parse_observation(
 }
 
 impl Driver {
+    // Start the transport while Live is opening. No observation, focus change
+    // or user action is sent. An interrupted or failed launch can retry lazily.
+    pub(crate) async fn warm(&self) {
+        let Ok(mut slot) = self.0.try_lock() else { return };
+        if slot.is_none() && let Some(path) = executable()
+            && let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), Client::start(&path)).await {
+            *slot = Some(client);
+        }
+    }
+
     async fn call(&self, name: &str, args: Value, stop: &AtomicBool) -> Result<Value, String> {
         self.call_with_timeout(name, args, Duration::from_secs(15), stop).await
     }

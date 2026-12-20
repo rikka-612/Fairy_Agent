@@ -34,6 +34,8 @@ mod live_context;
 mod live_prompt;
 #[cfg(any(target_os = "macos", windows))]
 mod live_batch;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod live_vision;
 pub(crate) mod live_recommend;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
@@ -1302,8 +1304,9 @@ async fn execute_loop(
     let is_live = live.is_some();
     let mut local = LiveCheckpoint::default();
     let checkpoint = live.unwrap_or(&mut local);
-    let desktop = actions::Session::default();
     let direct = checkpoint.direct.is_some();
+    let vision=direct.then(||crate::live::vision(app)).flatten();
+    let desktop=vision.as_ref().map(|v|v.driver.clone()).unwrap_or_default();
     let mut observer = if is_live && !direct {
         observer::Lane::new(observer::Mode::Off, goal)
     } else {
@@ -1437,6 +1440,10 @@ async fn execute_loop(
         }
         let dialog = surface != root;
         let mut round_tools = tools.clone();
+        if let Some(v)=&vision && surface.is_some_and(|w|!w.is_desktop()) {
+            trace.event("vision_state",v.status(surface));
+            if let Some(list)=round_tools.as_array_mut(){list.push(live_vision::schema());}
+        }
         // The ordinary Computer Use task can enter a verification-only round.
         if !is_live {
             progress.prepare_round(&mut round_tools)?;
@@ -1933,6 +1940,8 @@ async fn execute_loop(
                             }
                         }
                         "observe" => {
+                            #[cfg(windows)]
+                            let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
                             let res = if is_live && is_desktop_name(&name) {
@@ -1955,7 +1964,15 @@ async fn execute_loop(
                                             let pinned: Option<WindowTarget>=None;
                                             let pinned = if is_live { surface } else { pinned };
                                             if let Some(t)=pinned {
-                                                let read=desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await;
+                                                let read=desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop);
+                                                #[cfg(windows)]
+                                                let read=if direct && !dialog && !native.inspection && !live_browser {
+                                                    let (result,doc)=tokio::join!(read,window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop));
+                                                    preflight=Some(doc);
+                                                    result
+                                                } else {read.await};
+                                                #[cfg(not(windows))]
+                                                let read=read.await;
                                                 #[cfg(windows)]
                                                 let read=read.or_else(|e|if !include_screenshot{native.read_fallback(t,&name,stop,e)}else{Err(e)});
                                                 read
@@ -1993,7 +2010,9 @@ async fn execute_loop(
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
-                                        let inspection = window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.edits.clone(),stop).await;
+                                        let inspection = if let Some(doc)=preflight {doc} else {
+                                            window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.edits.clone(),stop).await
+                                        };
                                         trace.record("document_inspected", json!({"app":target_app,
                                             "snapshot":obs.snapshot_id,"available":inspection.is_ok()}),
                                             || json!({"error":inspection.as_ref().err(),"window_title":obs.window_title}));
@@ -2229,6 +2248,14 @@ async fn execute_loop(
                                 }
                                 Err(error) => error.tool_output(),
                             }
+                        }
+                        "recent_view" => {
+                            if let (Some(v),Some(w))=(&vision,surface) {
+                                match v.read(w,args["before_input_ms"].as_u64()).await {
+                                    Ok((note,image))=>{next_image=Some(image);(true,note)}
+                                    Err(e)=>(false,e),
+                                }
+                            } else {(false,"没有此窗口的画面".into())}
                         }
                         "image_asset" => {
                             match image_asset::acquire(&args, last_obs.as_ref(), checkpoint.edits.clone(), stop.clone()).await {
@@ -2662,6 +2689,7 @@ async fn execute_loop(
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),
+                            "recent_view" => "本地窗口参考画面，仅供阅读，时间见回执。".to_owned(),
                             "zoom" => "局部放大图，输入仍用完整窗口的坐标。".to_owned(),
                             _ if matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") =>
                                 format!("这是刚截取的目标窗口画面 snapshot_id={snapshot_id}。与同编号快照一起核对可见结果。窗口相对坐标 0..1000，左上角 0,0，右下角 1000,1000。"),

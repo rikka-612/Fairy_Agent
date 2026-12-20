@@ -1,0 +1,383 @@
+//! Local visual timeline for an open Live session. A preview is never a
+//! driver capture, a snapshot ID, or evidence that an edit succeeded.
+use super::{WindowGeometry, WindowTarget, actions, platform};
+use crate::live::trace::Trace;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::{DynamicImage, GenericImageView};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const HISTORY: Duration = Duration::from_secs(5);
+const FRESH: Duration = Duration::from_millis(300);
+
+#[derive(Clone)]
+struct Key {
+    window: WindowTarget,
+    at: Instant,
+    preview: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Timeline {
+    current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
+    keys: VecDeque<Key>,
+    input: Vec<Key>,
+    anchor: Option<Instant>,
+    active_until: Option<Instant>,
+    samples: usize,
+    changes: usize,
+    errors: usize,
+}
+
+impl Timeline {
+    fn trim(&mut self, now: Instant) {
+        while self
+            .keys
+            .front()
+            .is_some_and(|k| now.duration_since(k.at) > HISTORY)
+            || self.keys.len() > 24
+        {
+            self.keys.pop_front();
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(_, _, at, _)| now.duration_since(*at) > FRESH)
+        {
+            self.current = None;
+        }
+    }
+
+    fn history(&self, window: WindowTarget, ms: u64) -> Option<(Key, u128)> {
+        // Prefer the frame actually visible at the requested instant. No
+        // substitution from another window or from after the user spoke.
+        let anchor = self.anchor?;
+        let key = self.input.iter().rev().find(|k| {
+            k.window == window && anchor.duration_since(k.at) >= Duration::from_millis(ms)
+        })?;
+        Some((key.clone(), anchor.duration_since(key.at).as_millis()))
+    }
+}
+
+pub(crate) struct Vision {
+    data: Arc<Mutex<Timeline>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::Thread>,
+    pub(super) driver: actions::Session,
+}
+
+impl Drop for Vision {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Vision {
+    pub(crate) fn start(session: u64) -> Self {
+        let data = Arc::<Mutex<Timeline>>::default();
+        let stop = Arc::<AtomicBool>::default();
+        let driver = actions::Session::default();
+        let warm = driver.clone();
+        tauri::async_runtime::spawn(async move {
+            warm.warm().await;
+        });
+        let worker = {
+            let data = data.clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("live-vision".into())
+                .spawn(move || {
+                    sample(session, &data, &stop);
+                })
+                .ok()
+                .map(|j| j.thread().clone())
+        };
+        Self {
+            data,
+            stop,
+            worker,
+            driver,
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
+    }
+
+    pub(crate) fn pulse(&self, anchor: bool) {
+        let mut data = self.data.lock().unwrap();
+        let now = Instant::now();
+        data.active_until = Some(now + Duration::from_secs(2));
+        if anchor {
+            data.trim(now);
+            data.anchor = Some(now);
+            data.input = data.keys.iter().cloned().collect();
+        }
+        if let Some(worker) = &self.worker {
+            worker.unpark();
+        }
+    }
+
+    pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
+        let data = self.data.lock().unwrap();
+        json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,
+            "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
+            "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
+    }
+
+    pub(super) async fn read(
+        &self,
+        w: WindowTarget,
+        ms: Option<u64>,
+    ) -> Result<(String, String), String> {
+        if let Some(ms) = ms {
+            let (key, age) = self
+                .data
+                .lock()
+                .unwrap()
+                .history(w, ms)
+                .ok_or("该时间没有此窗口的画面")?;
+            return Ok((
+                format!("输入前 {age} ms 的窗口缩略图，仅供回忆。"),
+                url(&key.preview),
+            ));
+        }
+        let (target, geometry, at, image) = self
+            .data
+            .lock()
+            .unwrap()
+            .current
+            .clone()
+            .ok_or("没有新帧，请 observe")?;
+        if target != w
+            || at.elapsed() > FRESH
+            || !platform::is_foreground(w)
+            || platform::window_geometry(w)? != geometry
+        {
+            return Err("窗口或画面已变，请 observe".into());
+        }
+        let jpeg = tokio::task::spawn_blocking(move || encode(&image, 1600))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("画面编码失败")?;
+        if !platform::is_foreground(w)
+            || platform::window_geometry(w)? != geometry
+            || at.elapsed() > FRESH
+        {
+            return Err("窗口或画面已变，请 observe".into());
+        }
+        Ok((
+            format!("{} ms 前的窗口画面，仅供阅读。", at.elapsed().as_millis()),
+            url(&jpeg),
+        ))
+    }
+}
+
+pub(super) fn schema() -> Value {
+    json!({"type":"function","function":{"name":"recent_view",
+        "description":"查看当前窗口的本地实时画面。若用户提到刚才，传 before_input_ms 回看输入前 5 秒内该窗口的关键帧，0 表示输入前最后一张。仅供阅读，操作定位用 observe。",
+        "parameters":{"type":"object","properties":{"before_input_ms":{"type":"integer","minimum":0,"maximum":5000}}}}})
+}
+
+fn url(bytes: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
+}
+
+fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
+    let view = if img.width().max(img.height()) > edge {
+        img.thumbnail(edge, edge)
+    } else {
+        img.clone()
+    };
+    #[cfg(windows)]
+    let mut view = view;
+    #[cfg(windows)]
+    for p in view.as_mut_rgba8()?.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    crate::context::screen::to_jpeg(&view)
+}
+
+fn signature(img: &DynamicImage) -> Vec<[u8; 4]> {
+    let mut grid = Vec::with_capacity(96 * 54);
+    for y in 0..54 {
+        for x in 0..96 {
+            grid.push(
+                img.get_pixel(
+                    img.width() * (2 * x + 1) / 192,
+                    img.height() * (2 * y + 1) / 108,
+                )
+                .0,
+            );
+        }
+    }
+    grid
+}
+
+fn changed(a: &[[u8; 4]], b: &[[u8; 4]]) -> bool {
+    a.len() != b.len()
+        || a.iter()
+            .zip(b)
+            .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 24))
+            .take(9)
+            .count()
+            >= 9
+}
+
+fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
+    let trace = Trace::session(session);
+    #[cfg(windows)]
+    let mut camera = crate::context::win_capture::Camera::new();
+    let mut bound = None;
+    let mut grid = Vec::new();
+    let mut last_key = None;
+    let mut active = Instant::now() + Duration::from_secs(2);
+    let mut work = Duration::ZERO;
+    let started = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let target = platform::foreground_window()
+            .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()))
+            .and_then(|w| platform::window_geometry(w).ok().map(|g| (w, g)));
+        if bound != target {
+            #[cfg(windows)]
+            camera.reset();
+            grid.clear();
+            bound = target;
+            data.lock().unwrap().current = None;
+            active = now + Duration::from_secs(2);
+        }
+        let mut failed = false;
+        if let Some((w, g)) = target {
+            #[cfg(windows)]
+            let frame = camera.sample(w.id, w.pid);
+            #[cfg(target_os = "macos")]
+            let frame = crate::context::macos::window_image_by_id(w.id as u32)
+                .map(Some)
+                .ok_or("capture unavailable");
+            match frame {
+                Ok(Some(img))
+                    if platform::is_foreground(w)
+                        && platform::window_geometry(w).ok() == Some(g)
+                        && !stop.load(Ordering::Acquire)
+                        && u64::from(img.width()) * u64::from(img.height()) <= 12_000_000 =>
+                {
+                    let next = signature(&img);
+                    let delta = changed(&grid, &next);
+                    if delta {
+                        active = now + Duration::from_secs(2);
+                    }
+                    let key = if (delta
+                        && (grid.is_empty()
+                            || last_key.is_none_or(|t| {
+                                now.duration_since(t) >= Duration::from_millis(200)
+                            })))
+                        || last_key.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                    {
+                        grid = next;
+                        last_key = Some(now);
+                        encode(&img, 640).map(|preview| Key {
+                            window: w,
+                            at: now,
+                            preview: Arc::new(preview),
+                        })
+                    } else {
+                        None
+                    };
+                    let mut state = data.lock().unwrap();
+                    state.samples += 1;
+                    state.changes += usize::from(delta && key.is_some());
+                    state.current = Some((w, g, now, Arc::new(img)));
+                    if let Some(key) = key {
+                        state.keys.push_back(key);
+                    }
+                }
+                Err(error) => {
+                    #[cfg(windows)]
+                    camera.reset();
+                    let mut state = data.lock().unwrap();
+                    state.errors += 1;
+                    state.current = None;
+                    if state.errors.is_power_of_two() {
+                        trace.event(
+                            "vision_unavailable",
+                            json!({"error":error,"count":state.errors}),
+                        );
+                    }
+                    failed = true;
+                }
+                _ => {}
+            }
+        }
+        let busy = {
+            let mut state = data.lock().unwrap();
+            state.trim(Instant::now());
+            active > now || state.active_until.is_some_and(|t| t > now)
+        };
+        let period = Duration::from_millis(if failed {
+            1000
+        } else if busy && target.is_some() {
+            100
+        } else {
+            450
+        });
+        work += now.elapsed();
+        std::thread::park_timeout(
+            period
+                .saturating_sub(now.elapsed())
+                .max(Duration::from_millis(10)),
+        );
+    }
+    let state = data.lock().unwrap();
+    trace.event(
+        "vision_closed",
+        json!({"samples":state.samples,"changes":state.changes,"errors":state.errors,
+        "busy_ms":work.as_millis(),"elapsed_ms":started.elapsed().as_millis()}),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_is_bound_to_window_and_input_time() {
+        let now = Instant::now();
+        let w = WindowTarget { pid: 7, id: 3 };
+        let other = WindowTarget { pid: 7, id: 4 };
+        let mut timeline = Timeline::default();
+        for (window, ms) in [(w, 5100), (w, 1800), (other, 1000), (w, 200)] {
+            timeline.keys.push_back(Key {
+                window,
+                at: now - Duration::from_millis(ms),
+                preview: Arc::default(),
+            });
+        }
+        timeline.trim(now);
+        timeline.anchor = Some(now);
+        timeline.input = timeline.keys.iter().cloned().collect();
+        timeline.trim(now + HISTORY);
+        assert!(timeline.keys.is_empty());
+        assert_eq!(timeline.history(w, 0).unwrap().1, 200);
+        assert_eq!(timeline.history(w, 900).unwrap().1, 1800);
+        assert!(timeline.history(w, 2000).is_none());
+    }
+    #[test]
+    fn single_pixel_noise_is_not_a_scene_change() {
+        let a = [[0u8; 4]; 32];
+        let mut b = a;
+        b[0][0] = 255;
+        assert!(!changed(&a, &b));
+        b[1..10].fill([60; 4]);
+        assert!(changed(&a, &b));
+    }
+}
