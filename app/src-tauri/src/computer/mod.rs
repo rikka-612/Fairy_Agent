@@ -1571,9 +1571,8 @@ async fn execute_loop(
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
                 resources.push_str(&checkpoint.feedback.describe(elapsed));
-                let available = checkpoint.edits.lock().is_ok_and(|e| e.images.available());
                 let (recommended, hints) = live_recommend::suggest(&mut round_tools, &checkpoint.todo.focus(),
-                    target_app, personal && !dialog, available, &checkpoint.recent);
+                    target_app, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
                 resources.push_str(&hints);
                 #[cfg(windows)]

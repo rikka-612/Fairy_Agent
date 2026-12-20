@@ -171,7 +171,7 @@ fn office_save(doc: &Dispatch, kind: Kind) -> Res<String> {
     Ok(receipt)
 }
 
-fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value) -> Res<String> {
+fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value, fields: &mut Value) -> Res<String> {
     require(doc.int("ReadOnly")? == 0, "文稿只读")?;
     let slides = doc.obj("Slides")?;
     let n = slides.int("Count")?;
@@ -183,15 +183,18 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value) -> Res<String> {
             .ok_or("页号超出范围")
     };
     if args["action"] == "blank" {
-        let i = args["slide"]
-            .as_i64()
-            .filter(|i| (1..=i64::from(n) + 1).contains(i))
-            .ok_or("新页位置无效")? as i32;
+        let end = i64::from(n) + 1;
+        let i = args.get("slide")
+            .map_or(Some(end), Value::as_i64)
+            .filter(|i| (1..=end).contains(i))
+            .and_then(|i| i32::try_from(i).ok())
+            .ok_or("新页位置无效")?;
         let new = slides.result("Add", vec![i.into(), 12i32.into()])?;
         require(
             slides.int("Count")? == n + 1 && new.int("SlideIndex")? == i,
             "新页未确认",
         )?;
+        fields["slide"] = json!(i);
         if let Ok(mut log) = live.edits.lock() {
             log.blank_slide = Some((live.identity(), new.int("SlideID")?, n));
         }
@@ -643,9 +646,9 @@ impl LiveDoc {
             );
             add(
                 "slide_action",
-                "按从 1 开始的页号插入空白页 blank、复制、移动、隐藏或恢复放映。move 的 to 是最终页号。background 加 color=#RRGGBB 设置该页纯色背景并读回，不遮挡已有对象。追加时保留原页，后接 office_save 可直接取得原页比对结果。",
-                json!({"action":{"type":"string","enum":["blank","duplicate","move","hide","show","background"]},"color":{"type":"string"},"slide":{"type":"integer"},"to":{"type":"integer"}}),
-                vec!["action", "slide"],
+                "blank 省略 slide 在末尾追加空白页，指定 slide 则插到该位置，返回实际新页号 slide。其他操作用 slide 指定已有页（从 1 起），可复制、移动到 to、隐藏、恢复放映，或用 background 和 color=#RRGGBB 设置纯色背景。",
+                json!({"action":{"type":"string","enum":["blank","duplicate","move","hide","show","background"]},"color":{"type":"string"},"slide":{"type":"integer","minimum":1},"to":{"type":"integer"}}),
+                vec!["action"],
             );
         }
         if self.kind == Kind::Sheet {
@@ -829,7 +832,7 @@ impl LiveDoc {
                         slides::draw(&doc, &args, &stop)
                     }
                     "slide_action" if self.kind == Kind::Deck && self.state["slides"].is_array() => {
-                        slide_action(&self, &doc, &args)
+                        slide_action(&self, &doc, &args, &mut fields)
                     }
                     "sheet_correct" if self.kind == Kind::Sheet => {
                         let (receipt, inverse) = sheet::live_correct(&doc, &args, &stop, false)?;

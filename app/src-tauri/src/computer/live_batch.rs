@@ -538,7 +538,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
-        r#"交付批次结构为 {{"steps":[{{"tool":"实际工具名","args":{{...}}}}],"on_success":{{"summary":"给用户的简短结果","all_done":true}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。跨窗可同批完成。例如 web_image(action=stage) → switch_app → insert_picture(source={{"$ref":"1.asset"}},index=页号或行号,width=宽度磅,Excel另传column) → office_save。PowerPoint 的 slide_action(action=blank/background,slide=页号) 添加空白页或设底色（传 color）。纯界面步骤还可用以下简写。{ui}"#
+        r#"交付批次结构为 {{"steps":[{{"tool":"实际工具名","args":{{...}}}}],"on_success":{{"summary":"给用户的简短结果","all_done":true}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。同批也可跨窗口引用实际返回的字段。纯界面步骤还可用以下简写。{ui}"#
     ));
 }
 
@@ -799,6 +799,23 @@ mod tests {
             batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"],
             "img2"
         );
+    }
+
+    #[test]
+    fn appended_slide_number_is_a_numeric_batch_reference() {
+        let tools = json!([{"function":{"name":"slide_action"}},{"function":{"name":"slide_draw"}}]);
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"slide_action":{"action":"blank"}},
+                {"slide_draw":{"slide":{"$ref":"1.slide"},"objects":[]}}
+            ]}).to_string(),
+            ..Default::default()
+        };
+        let batch = dispatch(&[call], &tools, true);
+        assert!(batch[0].args(&[]).unwrap().get("slide").is_none());
+        assert_eq!(batch[1].args(&[json!({"slide":17})]).unwrap()["slide"], 17);
+        assert!(batch[1].args(&[json!({})]).is_err());
     }
 
     #[test]

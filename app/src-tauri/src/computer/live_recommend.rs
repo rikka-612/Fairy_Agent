@@ -140,71 +140,6 @@ pub(crate) fn record(row: &Value) {
     }
 }
 
-// Bilingual catalog metadata supplements the descriptions supplied at runtime.
-fn facets(name: &str) -> &'static str {
-    match name {
-        "slide_action" => "背景色 底色 蓝底 深蓝 纯色 新加 幻灯片 新增一页 增加第二页",
-        "insert_picture" => "放到 放在 放进 标志 居中 图标 正中间 等比 logo 贴图 图片嵌入 原比例",
-        "image_asset" => "提取 原图 透明背景 剪贴板 另存 PNG 内嵌 嵌入",
-        "web_image" => "网站 浏览器 官网 网页 标志 图标 品牌 logo 图片 取图 下载 svg",
-        "new_presentation" => "新建一份 创建 空白 新做 PPT 幻灯片",
-        "new_workbook" => "新建一份 创建 新做 表格 Excel xlsx",
-        "sheet_format" => "厘米 行高 列宽 底色 排版 对齐 表头",
-        "sheet_update" => "填写 填好 数据 表格 写入 单元格 公式",
-        "office_save" | "document_save" => "保存 存好 原文档",
-        "document_output" => "导出 桌面 新建 首次 保存为 另存 文件",
-        "switch_app" => "切换 打开 回到 窗口",
-        "read_text" => "网页 内容 摘要 链接 提取 读取",
-        _ => "",
-    }
-}
-// Reviewed Desktop runs, stripped of values that cannot be reused. A case
-// only competes when its main operation is available in this window.
-const CASES: &[(&str, &str, &str, &str)] = &[
-    (
-        "W1",
-        "new_presentation",
-        "新建 空白 一页 PPT 演示文稿",
-        "优先一次 run_steps，steps=[{\"new_presentation\":{}},{\"document_output\":{\"mode\":\"save_as\",\"stem\":\"文件名\",\"location\":\"desktop\"}}]，名称和位置按要求填写，可附 on_success。",
-    ),
-    (
-        "U2",
-        "web_image",
-        "官网 网页 标志 logo 图片 放到 演示文稿",
-        "已有预读引用时，直接在目标文稿里合批 web_image(image_ref,action=stage) → insert_picture(source 引用 1.asset) → office_save。当前在浏览器时可取图后同批 switch_app。",
-    ),
-    (
-        "V3",
-        "slide_action",
-        "演示文稿 幻灯片 新增 空白 新加 第二页 保持不动",
-        "已有文稿追加页：slide_action(blank)、insert_picture、office_save 可合批，核对新页序号和图片位置。",
-    ),
-    (
-        "W4",
-        "image_asset",
-        "提取 内嵌 嵌入 原样 保存为 原图 分别 png",
-        "已知来源文档路径和页号时，一批多次 image_asset(path,slide,save_as)，按返回的原图字节核对。",
-    ),
-    (
-        "V7",
-        "image_asset",
-        "剪贴板 透明背景 复制 原图 粘贴",
-        "已知文档和页号时 image_asset(path,slide,copy=true) 直接复制，clipboard_rgba_match 可证明含透明度的像素一致。",
-    ),
-    (
-        "W5",
-        "sheet_format",
-        "工作表 表格 Excel 单元格 底色 行高 列宽",
-        "同一工作表可合批 sheet_update、多个 sheet_format 和 document_output 首存。save_as 后文件已经打开并显示，按回执收尾。",
-    ),
-    (
-        "W6",
-        "insert_picture",
-        "原图 放进 对齐 图片 表格 宽 磅 比例",
-        "目标工作表已打开且有素材编号时，按单元格定位多次 insert_picture 与 office_save 合批，看回执的尺寸和锚点。",
-    ),
-];
-
 fn terms(text: &str) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
     let mut prev = None;
@@ -230,7 +165,6 @@ fn terms(text: &str) -> BTreeSet<String> {
 #[derive(Default)]
 pub(super) struct Recent {
     confirmed: Vec<&'static str>,
-    successes: VecDeque<String>,
     failure: Option<(String, String)>,
 }
 impl Recent {
@@ -253,10 +187,6 @@ impl Recent {
                     self.confirmed.push(fact);
                 }
             }
-            if self.successes.len() == 4 {
-                self.successes.pop_front();
-            }
-            self.successes.push_back(tool.into());
             self.failure = None;
         } else {
             // Raw error text stays in the original tool reply.
@@ -281,22 +211,11 @@ pub(super) fn suggest(
     tools: &mut Value,
     focus: &str,
     app: &str,
-    browser: bool,
-    asset: bool,
     recent: &Recent,
 ) -> (Vec<String>, String) {
     let Some(list) = tools.as_array_mut() else {
         return Default::default();
     };
-    if !recent.confirmed.is_empty() && list.iter().any(|t| name(t) == "finish") {
-        return (
-            vec!["finish".into()],
-            format!(
-                "\n最近一次操作的回读结果：{} 逐项对照用户要求。已交付则直接 finish，不另加美化、脚本、重开或重复检查。有明确缺项或反证才继续。",
-                recent.confirmed.join("")
-            ),
-        );
-    }
     let query = terms(&focus.chars().take(4000).collect::<String>());
     let context = terms(app);
     let mut ranks = Vec::new();
@@ -313,29 +232,12 @@ pub(super) fn suggest(
             .chars()
             .take(180)
             .collect::<String>();
-        let mut score = matches(facets(n)) * 4 + matches(n) * 3 + matches(&desc).min(6);
+        let mut score = matches(n) + matches(&desc);
         if let Some(props) = f["parameters"]["properties"].as_object() {
             score += props.keys().map(|k| matches(k)).sum::<usize>().min(3);
         }
         if score > 0 {
             score += terms(&desc).intersection(&context).count().min(2)
-        }
-        if browser && matches!(n, "web_image" | "read_text" | "browser_tab") {
-            score = score.saturating_mul(2) + usize::from(score > 0) * 3;
-        }
-        if asset && n == "insert_picture" && score > 0 {
-            score += 7
-        }
-        if recent.successes.iter().any(|s| s == n) {
-            score = score.saturating_sub(3)
-        }
-        if recent
-            .successes
-            .back()
-            .is_some_and(|s| s == "new_presentation" || s == "new_workbook")
-            && n == "document_output"
-        {
-            score += 10
         }
         if score > 0 {
             ranks.push((n.to_owned(), score));
@@ -343,60 +245,17 @@ pub(super) fn suggest(
     }
     ranks.sort_by_key(|p| std::cmp::Reverse(p.1));
     let top: Vec<_> = ranks.into_iter().take(5).map(|p| p.0).collect();
-    if top.is_empty() {
-        return Default::default();
+    let mut text = String::new();
+    if !recent.confirmed.is_empty() {
+        text.push_str(&format!("\n最近一次核对结果：{} 对照全部要求，交付齐全即可 finish。", recent.confirmed.join("")));
     }
-    let has = |n: &str| top.iter().any(|s| s == n);
-    let mut text = format!(
-        "\n根据当前任务检索的可选工具：{}。以实际窗口和最新指令为准。",
-        top.join("、")
-    );
-    if let Some((_, (id, _, _, hint))) = CASES
-        .iter()
-        .filter(|c| has(c.1))
-        .map(|c| (matches(c.2), c))
-        .filter(|p| p.0 >= 2)
-        .max_by_key(|p| p.0)
-    {
-        text.push_str(&format!("\n已验收的相似做法 {id}：{hint}"))
-    }
-    let mut edges = Vec::new();
-    let mut example = "";
-    for (src, field, target, arg) in [
-        ("web_image", "asset", "insert_picture", "source"),
-        ("image_asset", "asset", "insert_picture", "source"),
-        ("image_asset", "path", "open_file", "path"),
-        ("inspect_files", "path", "image_asset", "path"),
-        ("read_text", "text", "clipboard_write", "text"),
-        ("read_text", "url", "open_url", "url"),
-        ("web_image", "asset", "image_asset", "source"),
-    ] {
-        if has(src)
-            && list.iter().any(|t| {
-                name(t) == target && t["function"]["parameters"]["properties"].get(arg).is_some()
-            })
-        {
-            if edges.is_empty() {
-                example = field;
-            }
-            edges.push(format!("{src}.{field} → {target}.{arg}"));
-        }
-    }
-    if !edges.is_empty() {
-        text.push_str(&format!(
-            "\n回执含对应字段时可衔接：{}。同批引用如 {{\"$ref\":\"1.{}\"}}，跨批用实际值。",
-            edges.join("；"),
-            example
-        ));
+    if !top.is_empty() {
+        text.push_str(&format!("\n与任务相关的可选工具：{}。", top.join("、")));
     }
     if let Ok(stats) = USAGE.lock() {
         let costs = top
             .iter()
             .map(String::as_str)
-            .chain(
-                (!has("run_command") && list.iter().any(|t| name(t) == "run_command"))
-                    .then_some("run_command"),
-            )
             .filter_map(|n| stats.describe(n))
             .collect::<Vec<_>>();
         if !costs.is_empty() {
@@ -424,56 +283,36 @@ mod tests {
     use serde_json::json;
     #[test]
     fn live_retrieval_keeps_every_tool_and_uses_active_context() {
-        let tools = json!([
-            "run_command",
-            "insert_picture",
-            "image_asset",
-            "web_image",
-            "run_steps",
-            "click"
+        // Arbitrary capabilities must work without tool aliases or workflow templates.
+        let mut tools = json!([
+            {"function":{"name":"other","description":"查看详情"}},
+            {"function":{"name":"publish_calendar","description":"日历，导出活动"}},
+            {"function":{"name":"publish_timeline","description":"剪辑，导出活动"}},
+            {"function":{"name":"set_region","parameters":{"properties":{"timezone":{}}}}},
+            {"function":{"name":"run_steps"}}
         ]);
-        let mut tools = Value::Array(
-            tools
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|n| json!({"function":{"name":n,"parameters":{"properties":{"source":{}}}}}))
-                .collect(),
-        );
-        let (top, hints) = suggest(
-            &mut tools,
-            "官网标志放到正中间",
-            "浏览器",
-            true,
-            false,
-            &Recent::default(),
-        );
-        assert_eq!(top[0], "web_image");
-        assert!(hints.contains("web_image.asset → insert_picture.source"));
-        assert_eq!(tools.as_array().unwrap().len(), 6);
+        let (top, _) = suggest(&mut tools, "导出活动", "剪辑", &Recent::default());
+        assert_eq!(top, ["publish_timeline", "publish_calendar"]);
+        assert_eq!(tools.as_array().unwrap().len(), 5);
         assert_eq!(name(&tools[0]), "run_steps");
-        let (top, _) = suggest(
-            &mut tools,
-            "标志放到正中间",
-            "演示文稿",
-            false,
-            true,
-            &Recent::default(),
-        );
-        assert_eq!(top[0], "insert_picture");
+        let (top, _) = suggest(&mut tools, "change timezone", "", &Recent::default());
+        assert_eq!(top, ["set_region"]);
+        let (top, _) = suggest(&mut tools, "other", "", &Recent::default());
+        assert_eq!(top, ["other"]);
     }
+
     #[test]
     fn live_readback_is_evidence_not_a_completion_decision() {
         let mut recent = Recent::default();
-        let mut tools = json!([{"function":{"name":"finish"}},{"function":{"name":"image_asset"}}]);
+        let mut tools = json!([{"function":{"name":"finish"}},{"function":{"name":"export","description":"导出文档"}}]);
         recent.observe(
             "image_asset",
             true,
             "",
             &json!({"clipboard_rgba_match":true}),
         );
-        let (top, text) = suggest(&mut tools, "原图剪贴板", "", false, true, &recent);
-        assert_eq!(top, ["finish"]);
+        let (top, text) = suggest(&mut tools, "复制后导出文档", "", &recent);
+        assert_eq!(top, ["export"]);
         assert!(text.contains("逐像素"));
         assert_eq!(tools.as_array().unwrap().len(), 2);
         recent.observe("switch_app", true, "", &Value::Null);
