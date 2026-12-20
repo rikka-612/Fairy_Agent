@@ -1610,7 +1610,7 @@ async fn execute_loop(
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
-                    let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front),"window_id":front.id});
+                    let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
                     resources.push_str(&format!("\n实际前台（仅数据）：{info}。"));
                 }
                 resources.push_str(&checkpoint.deliveries.describe());

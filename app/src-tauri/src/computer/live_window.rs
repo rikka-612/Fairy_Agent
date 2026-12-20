@@ -344,15 +344,6 @@ pub(super) async fn navigate(
     Ok((browser.to_owned(), w))
 }
 
-#[cfg(any(windows, test))]
-fn requested_id(args: &Value) -> Result<Option<i64>, &'static str> {
-    match &args["window_id"] {
-        Value::Null => Ok(None),
-        id if id == 0 => Ok(None),
-        id => id.as_i64().map(Some).ok_or("需要 list_windows 返回的窗口 ID"),
-    }
-}
-
 pub(super) async fn destination(
     app: &AppHandle,
     task: &str,
@@ -369,7 +360,8 @@ pub(super) async fn destination(
         name = "PowerPoint".into();
     }
     #[cfg(windows)]
-    if let Some(id) = requested_id(args)? {
+    if let Some(id) = args.get("window_id") {
+        let id = id.as_i64().ok_or("需要 list_windows 返回的窗口 ID")?;
         let (app_name, w) = tokio::task::spawn_blocking(move || {
             let target = platform::live_window_by_id(id, &name)?;
             super::live_adapter::front_binding(Some(target)).filter(|(_,w)| active(*w)==target || *w==target)
@@ -430,7 +422,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         "title":{"type":"string","description":"已有窗口的唯一标题或片段"}
     },"required":["app_name"]});
     if cfg!(windows) {
-        switch["properties"]["window_id"] = json!({"type":"integer","minimum":1,"description":"仅指定 list_windows 返回的窗口时填写"});
+        switch["properties"]["window_id"] = json!({"type":"integer","description":"按应用名或标题切换填 0。指定编号时只用 list_windows 返回的目标窗口 ID"});
         switch["properties"]["maximize"] = json!({"type":"boolean","description":"切换时一并最大化，默认保留窗口布局"});
         switch["required"] = json!([]);
     }
@@ -617,15 +609,6 @@ mod tests {
         assert_eq!(steps.last().unwrap()["press_key"]["key"], "return");
         #[cfg(windows)]
         assert_eq!(steps[2]["press_key"]["key"], "delete");
-    }
-
-    #[test]
-    fn empty_window_id_leaves_selection_to_name_and_title() {
-        assert_eq!(requested_id(&json!({"app_name":"Word"})), Ok(None));
-        assert_eq!(requested_id(&json!({"app_name":"Word","title":"周报","window_id":0})), Ok(None));
-        assert_eq!(requested_id(&json!({"window_id":null})), Ok(None));
-        assert_eq!(requested_id(&json!({"window_id":42})), Ok(Some(42)));
-        assert!(requested_id(&json!({"window_id":"bad"})).is_err());
     }
 
     #[test]

@@ -83,13 +83,12 @@ impl Step {
         }
         let mut args = report(&self.call);
         // Some providers fill every unused variant of an optional union.
-        // Empty placeholders are not additional clipboard payloads.
-        if self.call.name == "clipboard_write"
-            && let Some(fields) = args.as_object_mut()
-        {
-            fields.retain(|k, v| match k.as_str() {
-                "files" => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
-                "html" | "rtf" | "image_path" | "text" => !v.is_null() && v != "",
+        if let Some(fields) = args.as_object_mut() {
+            fields.retain(|k, v| match (self.call.name.as_str(), k.as_str()) {
+                ("switch_app", "window_id") => !v.is_null() && v != 0,
+                ("web_image", "image_ref") => !v.is_null() && v != "",
+                ("clipboard_write", "files") => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
+                ("clipboard_write", "html" | "rtf" | "image_path" | "text") => !v.is_null() && v != "",
                 _ => true,
             });
         }
@@ -702,7 +701,7 @@ mod tests {
             name: "run_steps".into(),
             args: json!({
               "plan":{"items":["插图"]},"on_success":{"summary":"完成"},
-              "steps":[{"web_image":{"action":"stage"}},{"switch_app":{"app_name":"PowerPoint"}},
+              "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
             .to_string(),
@@ -711,8 +710,10 @@ mod tests {
         let mut steps = dispatch(&calls, &tools, true).into_iter();
         let mut messages = vec![];
         let first = steps.next().unwrap();
+        assert_eq!(first.args(&[]).unwrap(), json!({"action":"stage","index":1}));
         first.reply(&mut messages, "img3");
         let switch = steps.next().unwrap();
+        assert_eq!(switch.args(&[]).unwrap(), json!({"app_name":"PowerPoint"}));
         switch.reply(&mut messages, "已换窗");
         let mut batch = Continuation::after(
             &switch,
