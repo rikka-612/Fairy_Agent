@@ -817,7 +817,9 @@ fn computer_tools() -> Value {
                 "delay_ms": {"type": "integer", "description": "步骤间延迟毫秒（0–2000，默认 0）"},
                 "delivery_mode": {"type": "string", "enum": ["background", "foreground"], "description": "默认 background（不抢焦点）；仅在后台明确不支持时才用 foreground"},
                 "foreground_fallback": {"type": "boolean", "description": "默认 false；为 true 时遇到不支持后台输入的控件会自动单步回退前台"},
-                "observe": {"type": "object", "description": "默认 {}：批次结束后返回 since:\"latest\" 增量观察（默认 include_screenshot:false）；传 include_screenshot:true 可同时看图"}
+                "observe": {"type": "object", "description": "默认 {}：批次结束后返回 since:\"latest\" 增量观察（默认 include_screenshot:false）；传 include_screenshot:true 可同时看图",
+                    "properties":{"include_screenshot":{"type":"boolean"},"include_accessibility_tree":{"type":"boolean"},
+                        "query":{"type":"string"},"since":{"type":"string"}}}
             }, "required": ["steps"]}
         }}));
         list.push(json!({"type": "function", "function": {

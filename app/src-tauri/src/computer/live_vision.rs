@@ -200,7 +200,10 @@ impl Vision {
 
     // Keep the baseline across a long model call even when history rolls off.
     pub(super) fn watch(&self, obs: &super::Observation, view: Option<Instant>) -> Watch {
-        self.pulse(false);
+        // Keep the sampler above the freshness rate for this decision.
+        // Once it outlives HISTORY, Watch also checks settled transitions.
+        self.data.lock().unwrap().active_until = Some(Instant::now() + HISTORY);
+        if let Some(worker) = &self.worker { worker.unpark(); }
         let since = view.or(obs.capture.received).unwrap_or_else(Instant::now);
         Watch::new(obs.target, obs.geometry, since, self.data.clone())
     }

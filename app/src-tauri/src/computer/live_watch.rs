@@ -209,7 +209,9 @@ impl Watch {
             return Ok(());
         };
         self.pairs += 1;
-        let limit = if delayed || spec["expect"] == "stable" { 80 } else { 350 };
+        // Before the first input a changed layout cannot be the effect of
+        // this batch. Afterwards allow the UI to react to our own actions.
+        let limit = if self.first_send.is_none() || spec["expect"] == "stable" { 80 } else { 350 };
         let failed = if expect_change {
             let after = Duration::from_millis(spec["after_ms"].as_u64().unwrap_or(600));
             if prior.at.saturating_duration_since(self.first_send.unwrap()) < after {
@@ -227,7 +229,7 @@ impl Watch {
             return Ok(());
         }
         self.interrupted = true;
-        Err(if delayed {
+        Err(if self.first_send.is_none() {
             "决策期间画面已改变，本批尚未发送。请根据新画面重新决定。若只依赖局部，用 watch.region 指明；若操作与变化无关，可用 watch.expect=free。"
         } else if delta == 0 {
             "监测区域未出现预期变化，余下操作已暂停。按新观察继续，勿重放已发送步骤。"
@@ -276,6 +278,15 @@ mod tests {
             scene(now, b),
         ]);
         (Watch::new(W, G, start, data), now)
+    }
+
+    #[test]
+    fn layout_shift_before_input_is_not_mistaken_for_an_action_effect() {
+        let (mut watch, now) = sample_pair(9, 10);
+        assert!(watch.check_at(W, &Value::Null, now).is_err());
+        let (mut watch, now) = sample_pair(9, 10);
+        watch.first_send = Some(watch.since);
+        assert!(watch.check_at(W, &Value::Null, now).is_ok());
     }
 
     #[test]

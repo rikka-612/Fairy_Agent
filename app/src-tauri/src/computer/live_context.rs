@@ -185,7 +185,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             Some("finish") => {
                 f["description"] =
-                    json!("报告本轮结果，未完成时写明原因，最终进度可在 plan 中一起更新。");
+                    json!("结束整个任务。报告满足用户目标或停止条件的证据。仍能推进时继续执行，受阻时用 incomplete 说明原因。");
                 f["parameters"]["properties"]["incomplete"] = json!({"type":"string"});
             }
             Some("open_url") => {

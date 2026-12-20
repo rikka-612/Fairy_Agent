@@ -638,6 +638,13 @@ fn prepare_run_steps(
             .filter(|value| value.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
+        // Normalize readback terminology before submitting any action.
+        // A rejected observation option would otherwise reject the input too.
+        if let Some(fields) = observe.as_object_mut()
+            && let Some(controls) = fields.remove("include_controls")
+        {
+            fields.entry("include_accessibility_tree").or_insert(controls);
+        }
         if observe.get("include_screenshot").is_none() {
             observe["include_screenshot"] = json!(false);
         }
@@ -2079,6 +2086,22 @@ mod tests {
         assert!(result.text.contains("first action delivered"));
         assert!(result.text.contains("invalid selector"));
         assert!(result.text.contains("第 3 步未发送。"));
+    }
+
+    #[test]
+    fn batch_readback_translates_control_option_before_input() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        for explicit in [None, Some(true)] {
+            let mut args = json!({"steps":[{"press_key":{"key":"tab"}}],
+                "observe":{"include_controls":false,"include_screenshot":true,"query":"name"}});
+            if let Some(v) = explicit { args["observe"]["include_accessibility_tree"] = json!(v); }
+            let (payload,_) = prepare_run_steps(&obs,&args).unwrap();
+            let options = &payload["observe"];
+            assert!(options.get("include_controls").is_none());
+            assert_eq!(options["include_accessibility_tree"], explicit.unwrap_or(false));
+            assert_eq!(options["query"], "name");
+            assert_eq!(options["include_screenshot"], true);
+        }
     }
 
     #[test]
