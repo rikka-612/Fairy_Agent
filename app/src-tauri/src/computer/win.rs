@@ -398,53 +398,6 @@ pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
     }).collect()
 }
 
-/// Read only a short selection in this approved foreground window. Never
-/// synthesize Copy or alter the clipboard. Reject ambiguous UIA ancestry.
-pub(super) fn live_selection(target: WindowTarget) -> Option<String> {
-    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if !is_foreground(target) || !live_on_screen(target) || BUSY.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    struct Lease;
-    impl Drop for Lease {
-        fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
-    }
-    let _lease=Lease;
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let result = (|| {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let el = uia.GetFocusedElement().ok()?;
-            if el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || super::observer::sensitive(&el.CurrentName().ok()?.to_string()) {
-                return None;
-            }
-            let root = uia.ElementFromHandle(HWND(target.id as *mut _)).ok()?;
-            let walker = uia.RawViewWalker().ok()?;
-            let mut parent = el.clone();
-            let mut inside=false;
-            for _ in 0..36 {
-                if uia.CompareElements(&root,&parent).ok()?.as_bool() { inside=true; break; }
-                parent=walker.GetParentElement(&parent).ok()?;
-            }
-            if !inside { return None; }
-            let pattern:IUIAutomationTextPattern=el.GetCurrentPattern(UIA_TextPatternId).ok()?.cast().ok()?;
-            let ranges=pattern.GetSelection().ok()?;
-            if ranges.Length().ok()? != 1 { return None; }
-            let selected=ranges.GetElement(0).ok()?.GetText(161).ok()?.to_string();
-            let text=selected.trim();
-            (!text.is_empty() && selected.encode_utf16().count()<=160 && !super::observer::sensitive(text)
-                && is_foreground(target) && live_on_screen(target)
-                && uia.CompareElements(&el,&uia.GetFocusedElement().ok()?).ok()?.as_bool())
-                .then(||text.to_owned())
-        })();
-        CoUninitialize();
-        result
-    }
-}
-
 // Follow an owner chain, never just a matching PID. Multiple documents and
 // browser profiles routinely share a process. A disabled root can have several
 // levels of modal children, including one temporarily behind the Live bar.

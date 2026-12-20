@@ -60,7 +60,6 @@ pub(crate) fn init(dir: &Path) {
         })
         .is_ok()
     {
-        crate::computer::live_recommend::warm(dir);
         Trace::session(0).event(
             "trace_started",
             json!({
@@ -146,7 +145,6 @@ impl<'a> Trace<'a> {
             "round": self.round,
             "fields": fields,
         });
-        crate::computer::live_recommend::record(&payload);
         if log.detailed {
             let mut details = details();
             if !details.is_null() {

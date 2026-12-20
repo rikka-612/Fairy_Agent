@@ -497,9 +497,6 @@ impl LiveDoc {
                 }
                 if let Some((scope, data)) = self.office.take() {
                     channel.routing = true;
-                    if channel.parallel {
-                        channel.source = scope.source(&data);
-                    }
                     text.push_str(&format!(
                         "当前文档可直接使用 {}，{}\n{}\n",
                         scope.kind.tool(),

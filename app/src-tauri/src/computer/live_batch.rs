@@ -36,14 +36,21 @@ impl Step {
     // Waiting changes when the batch result should be sampled. Keep the
     // driver's intermediate control refresh; defer the screen until the end.
     pub fn after_wait(&self, image: bool) -> Option<Value> {
-        if self.call.name != "wait" { return None; }
+        if self.call.name != "wait" {
+            return None;
+        }
         let parent = self.parent.json();
-        if matches!(parent.get("observe"), Some(Value::Bool(false) | Value::Null)) {
+        if matches!(
+            parent.get("observe"),
+            Some(Value::Bool(false) | Value::Null)
+        ) {
             return None;
         }
         let mut read = json!({"include_screenshot":image});
         for field in ["include_screenshot", "query"] {
-            if let Some(v) = parent["observe"].get(field) { read[field] = v.clone(); }
+            if let Some(v) = parent["observe"].get(field) {
+                read[field] = v.clone();
+            }
         }
         Some(read)
     }
@@ -77,8 +84,10 @@ impl Step {
         let mut args = report(&self.call);
         // Some providers fill every unused variant of an optional union.
         // Empty placeholders are not additional clipboard payloads.
-        if self.call.name == "clipboard_write" && let Some(fields) = args.as_object_mut() {
-            fields.retain(|k,v| match k.as_str() {
+        if self.call.name == "clipboard_write"
+            && let Some(fields) = args.as_object_mut()
+        {
+            fields.retain(|k, v| match k.as_str() {
                 "files" => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
                 "html" | "rtf" | "image_path" | "text" => !v.is_null() && v != "",
                 _ => true,
@@ -92,9 +101,6 @@ impl Step {
         }
         if let Some(params) = args.as_object_mut() {
             params.remove("on_success");
-            if matches!(self.call.name.as_str(), "run_steps" | "observe") {
-                params.remove("attention");
-            }
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
@@ -221,29 +227,38 @@ fn ui_action(name: &str) -> bool {
 // Keep the tail in the driver until the model closes the envelope. Only that
 // action needs a post-input capture, even if observe follows the steps array.
 pub(super) fn ui_prefix(call: &ToolCall) -> bool {
-    call.name == "run_steps" && call.json()["steps"].as_array().is_some_and(|steps|
-        !steps.is_empty() && steps.iter().all(|s| {
-            if let Some(name) = s["tool"].as_str() {
-                return ui_action(name) && s["args"].is_object();
-            }
-            s.as_object().is_some_and(|m| m.iter().any(|(k,v)| ui_action(k) && v.is_object()))
-        }))
+    call.name == "run_steps"
+        && call.json()["steps"].as_array().is_some_and(|steps| {
+            !steps.is_empty()
+                && steps.iter().all(|s| {
+                    if let Some(name) = s["tool"].as_str() {
+                        return ui_action(name) && s["args"].is_object();
+                    }
+                    s.as_object()
+                        .is_some_and(|m| m.iter().any(|(k, v)| ui_action(k) && v.is_object()))
+                })
+        })
 }
 
 pub(super) fn stream_prefix(mut call: ToolCall, tools: &Value, has_next: bool) -> Option<ToolCall> {
     if ui_prefix(&call) {
         let mut args = call.json();
         let steps = args["steps"].as_array_mut()?;
-        if !has_next { steps.pop(); }
-        if !(1..64).contains(&steps.len()) {return None;}
+        if !has_next {
+            steps.pop();
+        }
+        if !(1..64).contains(&steps.len()) {
+            return None;
+        }
         call.args = args.to_string();
         return Some(call);
     }
-    matches!(parts(&call,tools,false), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
-        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user"))).then_some(call)
+    matches!(parts(&call,tools), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
+        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user")))
+    .then_some(call)
 }
 
-fn parts(call: &ToolCall, tools: &Value, split_ui: bool) -> Result<Option<Vec<ToolCall>>, String> {
+fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
     if call.name != "run_steps" {
         return Ok(None);
     }
@@ -284,11 +299,8 @@ fn parts(call: &ToolCall, tools: &Value, split_ui: bool) -> Result<Option<Vec<To
         .collect::<Vec<_>>();
     let steps = &canonical;
     let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
-    if !split_ui && !steps
-        .iter()
-        .any(|s| name(s).is_some_and(|n| !ui_action(&n)))
-    {
-        return Ok(None);
+    if steps.is_empty() {
+        return Err("steps 不能为空".into());
     }
     if steps.len() > 64 {
         return Err("单批最多 64 步。".into());
@@ -347,7 +359,12 @@ fn parts(call: &ToolCall, tools: &Value, split_ui: bool) -> Result<Option<Vec<To
 pub(super) fn handoff(tool: &str) -> bool {
     matches!(
         tool,
-        "switch_app" | "open_app" | "focus_window" | "open_url" | "new_presentation" | "new_workbook"
+        "switch_app"
+            | "open_app"
+            | "focus_window"
+            | "open_url"
+            | "new_presentation"
+            | "new_workbook"
     )
 }
 
@@ -356,7 +373,7 @@ pub(super) fn handoff(tool: &str) -> bool {
 pub(super) struct Continuation {
     pub parent: ToolCall,
     pub outputs: Vec<Value>,
-    pub proof: Proof,
+    pub receipts: Receipts,
     tail: Vec<ToolCall>,
 }
 
@@ -365,7 +382,7 @@ impl Continuation {
         step: &Step,
         tail: impl Iterator<Item = Step>,
         outputs: Vec<Value>,
-        proof: Proof,
+        receipts: Receipts,
     ) -> Option<Self> {
         if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
             return None;
@@ -374,7 +391,7 @@ impl Continuation {
         (tail.len() + outputs.len() == step.total).then(|| Self {
             parent: (*step.parent).clone(),
             outputs,
-            proof,
+            receipts,
             tail,
         })
     }
@@ -409,84 +426,88 @@ impl Continuation {
     }
 }
 
-/// A verified effect at the end is necessary, but cannot turn earlier
-/// unverified UI input, an opaque script or a failed edit into evidence.
+/// Only the adapter doing the operation knows what it read back.
+/// A successful transport is not evidence of a successful edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) enum Effect {
+    Read,
+    Window,
+    Verified,
+    Unverified,
+}
+
+impl Effect {
+    pub fn document(fields: &Value) -> Self {
+        if fields["output_verified"] == true
+            || (fields["saved"] == true && fields["path"].is_string())
+            || fields["edit_verified"] == true
+        {
+            Self::Verified
+        } else {
+            Self::Unverified
+        }
+    }
+    pub fn asset(args: &Value, fields: &Value) -> Self {
+        let copied = fields["clipboard_rgba_match"] == true;
+        let saved = fields["file_bytes_match"] == true;
+        if (args["copy"] == true || args["action"] == "copy") && !copied
+            || args["save_as"].is_string() && !saved
+        {
+            Self::Unverified
+        } else if saved || copied {
+            Self::Verified
+        } else if fields["asset"].is_string() {
+            Self::Read
+        } else {
+            Self::Unverified
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Proof {
+pub(super) struct Receipts {
     uncertain: bool,
     delivered: bool,
     clipboard: Option<u64>,
 }
-impl Proof {
+
+impl Receipts {
     pub fn invalidate(&mut self) {
         self.uncertain = true;
     }
-    pub fn record(&mut self, tool: &str, args: &Value, fields: &Value, native: bool) {
-        // A focus-only handoff preserves prior evidence, but cannot create it.
-        // The dispatcher rechecks the destination before accepting a report.
-        if matches!(tool, "switch_app" | "focus_window") { return; }
-        // A later clipboard inspection does not supersede a verified write
-        // while the OS still reports that same clipboard generation.
-        if tool == "clipboard_read" && self.clipboard.is_some() && self.delivered {
-            self.uncertain |= fields["clipboard_generation"].as_u64() != self.clipboard;
-            return;
-        }
-        if tool != "clipboard_read"
-            && let Some(id) = fields["clipboard_generation"].as_u64()
-        {
-            self.clipboard = Some(id);
-        }
-        self.delivered = match tool {
-            "image_asset" | "web_image" => {
-                let copied = fields["clipboard_rgba_match"] == true;
-                let saved = fields["file_bytes_match"] == true;
-                (saved || copied)
-                    && (args["copy"] != true || copied)
-                    && (args.get("save_as").is_none() || saved)
+    pub fn record(&mut self, effect: Effect, fields: &Value) {
+        let generation = fields["clipboard_generation"].as_u64();
+        match effect {
+            Effect::Read => {
+                if self.clipboard.is_some() && generation.is_some() && generation != self.clipboard
+                {
+                    self.invalidate();
+                }
             }
-            "clipboard_write" => args.get("rtf").is_none() && args.get("html").is_none(),
-            "document_output" => native && fields["output_verified"] == true,
-            "office_save" | "document_save" => {
-                native && fields["saved"] == true && fields["path"].is_string()
+            Effect::Window => self.delivered = true,
+            Effect::Verified => {
+                self.delivered = true;
+                if generation.is_some() {
+                    self.clipboard = generation;
+                }
             }
-            _ => native && fields["edit_verified"] == true,
-        };
-        let intermediate = handoff(tool)
-            || matches!(
-                tool,
-                "observe" | "read_text" | "inspect_files" | "clipboard_read" | "update_plan"
-            )
-            || (matches!(tool, "web_image" | "image_asset")
-                && fields["asset"].is_string()
-                && args["copy"] != true
-                && args.get("save_as").is_none()
-                && (tool == "image_asset" || args["action"] == "stage"))
-            || (native && !matches!(tool, "document_output" | "office_save" | "document_save"));
-        self.uncertain |= !self.delivered && !intermediate;
+            Effect::Unverified => self.invalidate(),
+        }
     }
 
     pub fn verified(&self) -> bool {
         self.delivered && !self.uncertain
     }
-
     pub fn clipboard(&self) -> Option<u64> {
         self.clipboard
     }
 }
 
 pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
-    dispatch_inner(calls, tools, direct, false)
-}
-
-pub(super) fn streamed(calls: &[ToolCall], tools: &Value) -> Vec<Step> {
-    dispatch_inner(calls, tools, true, true)
-}
-
-fn dispatch_inner(calls: &[ToolCall], tools: &Value, direct: bool, streaming: bool) -> Vec<Step> {
     let mut out = Vec::with_capacity(calls.len());
     for (index, parent) in calls.iter().enumerate() {
         let batch = if direct {
-            parts(parent, tools, streaming && index == 0)
+            parts(parent, tools)
         } else {
             Ok(None)
         };
@@ -494,7 +515,9 @@ fn dispatch_inner(calls: &[ToolCall], tools: &Value, direct: bool, streaming: bo
             Ok(Some(children)) => {
                 let parent = Arc::new(parent.clone());
                 let total = children.len();
-                let last_ui = children.iter().rposition(|c| c.name == "run_steps")
+                let last_ui = children
+                    .iter()
+                    .rposition(|c| c.name == "run_steps")
                     .filter(|_| !children.last().is_some_and(|c| c.name == "wait"));
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
@@ -524,7 +547,7 @@ fn dispatch_inner(calls: &[ToolCall], tools: &Value, direct: bool, streaming: bo
 
 /// Surface tools supplied by the observed window first. Stable order within
 /// each group keeps the catalog deterministic without inferring task intent.
-pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff: bool) {
+pub(super) fn describe(tools: &mut Value) {
     let Some(list) = tools.as_array_mut() else {
         return;
     };
@@ -534,6 +557,9 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
             f["name"].as_str(),
             Some(
                 "run_steps"
+                    | "open_app"
+                    | "switch_app"
+                    | "focus_window"
                     | "web_image"
                     | "image_asset"
                     | "clipboard_write"
@@ -550,41 +576,6 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
             });
         }
     }
-    let mut contextual = list
-        .iter()
-        .skip(base)
-        .filter_map(|t| t["function"]["name"].as_str())
-        .filter(|n| *n != "live_draw")
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if browser {
-        contextual.extend(["web_image", "read_text", "browser_tab", "open_url"].map(String::from));
-    }
-    list.sort_by_key(|t| {
-        let name = t["function"]["name"].as_str().unwrap_or_default();
-        if name == "run_steps"
-            || (handoff && matches!(name, "switch_app" | "insert_picture" | "image_asset"))
-        {
-            0
-        } else if contextual.iter().any(|n| n == name) {
-            1
-        } else if matches!(
-            name,
-            "update_plan"
-                | "new_presentation"
-                | "new_workbook"
-                | "observe"
-                | "switch_app"
-                | "clipboard_read"
-                | "clipboard_write"
-                | "inspect_files"
-                | "finish"
-        ) {
-            2
-        } else {
-            3
-        }
-    });
     let Some(batch) = list
         .iter_mut()
         .find(|t| t["function"]["name"] == "run_steps")
@@ -592,13 +583,8 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         return;
     };
     let f = &mut batch["function"];
-    let index = if contextual.is_empty() {
-        String::new()
-    } else {
-        format!("当前窗口还提供 {}。", contextual.join("、"))
-    };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。交付批次先写 steps 再附 on_success，单步也适用。失败或打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。交付批次先写 steps 再附 on_success，单步也适用。失败或打断时保留已执行结果。"
     ));
     f["parameters"]["properties"]["observe"]["description"] = json!(
         "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
@@ -653,11 +639,15 @@ mod tests {
     #[test]
     fn final_wait_moves_the_requested_view_and_preserves_explicit_opt_out() {
         let tools = json!([{"function":{"name":"wait"}}]);
-        for observe in [json!({"query":"标题","include_screenshot":true}), json!(false)] {
+        for observe in [
+            json!({"query":"标题","include_screenshot":true}),
+            json!(false),
+        ] {
             let call = ToolCall {
                 name: "run_steps".into(),
                 args: json!({"steps":[{"click":{}},{"wait":{"ms":700}}],
-                    "observe":observe,"responsive":true}).to_string(),
+                    "observe":observe,"responsive":true})
+                .to_string(),
                 ..Default::default()
             };
             let steps = dispatch(&[call], &tools, true);
@@ -665,7 +655,10 @@ mod tests {
             assert_ne!(args["observe"]["include_screenshot"], true);
             assert!(args.get("responsive").is_none());
             for default_image in [false, true] {
-                assert_eq!(steps[1].after_wait(default_image), observe.is_object().then_some(observe.clone()));
+                assert_eq!(
+                    steps[1].after_wait(default_image),
+                    observe.is_object().then_some(observe.clone())
+                );
             }
         }
     }
@@ -691,10 +684,16 @@ mod tests {
         assert_eq!(args(3)["observe"]["include_screenshot"], false);
         assert_eq!(args(4)["observe"], false);
         assert_eq!(args(5)["observe"]["include_screenshot"], true);
-        assert_eq!(steps[5].arguments(&[], false).unwrap()["observe"]["include_screenshot"], false);
+        assert_eq!(
+            steps[5].arguments(&[], false).unwrap()["observe"]["include_screenshot"],
+            false
+        );
         let requested = call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":true}}));
         let explicit = dispatch(&[requested], &tools, true);
-        assert_eq!(explicit[0].arguments(&[], false).unwrap()["observe"]["include_screenshot"], true);
+        assert_eq!(
+            explicit[0].arguments(&[], false).unwrap()["observe"]["include_screenshot"],
+            true
+        );
         let standard = dispatch(&calls[3..], &tools, false);
         assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
     }
@@ -723,7 +722,7 @@ mod tests {
             &switch,
             steps,
             vec![json!({"asset":"img3"}), json!({})],
-            Proof::default(),
+            Receipts::default(),
         )
         .unwrap();
         messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
@@ -767,72 +766,56 @@ mod tests {
             let mut steps = dispatch(&calls, &tools, true).into_iter();
             let switch = steps.next().unwrap();
             let mut batch =
-                Continuation::after(&switch, steps, vec![json!({})], Proof::default()).unwrap();
+                Continuation::after(&switch, steps, vec![json!({})], Receipts::default()).unwrap();
             assert!(batch.resume(&calls[0])[0].args(&batch.outputs).is_err());
         }
     }
 
     #[test]
     fn clipboard_read_preserves_only_the_generation_actually_verified() {
-        let mut proof = Proof::default();
-        proof.record(
-            "image_asset",
-            &json!({"copy":true}),
-            &json!({"clipboard_rgba_match":true,"clipboard_generation":73}),
-            false,
-        );
-        proof.record(
-            "clipboard_read",
-            &json!({}),
-            &json!({"clipboard_generation":73}),
-            false,
-        );
-        assert!(proof.verified());
-        proof.record(
-            "clipboard_read",
-            &json!({}),
-            &json!({"clipboard_generation":74}),
-            false,
-        );
-        assert!(!proof.verified());
+        let mut receipts = Receipts::default();
+        let data = json!({"clipboard_rgba_match":true,"clipboard_generation":73});
+        receipts.record(Effect::asset(&json!({"copy":true}), &data), &data);
+        receipts.record(Effect::Read, &json!({"clipboard_generation":73}));
+        assert!(receipts.verified());
+        receipts.record(Effect::Read, &json!({"clipboard_generation":74}));
+        assert!(!receipts.verified());
     }
 
     #[test]
     fn clipboard_placeholders_are_not_alternative_payloads() {
-        let mut call=ToolCall { name:"clipboard_write".into(), ..Default::default() };
+        let mut call = ToolCall {
+            name: "clipboard_write".into(),
+            ..Default::default()
+        };
         for text in ["", "a b", " "] {
-            call.args=json!({"html":"","rtf":null,"files":[],"image_path":"","text":text}).to_string();
-            let steps=dispatch(&[call.clone()], &json!([]),true);
-            let args=steps[0].args(&[]).unwrap();
-            assert_eq!(args.get("text").and_then(Value::as_str), (!text.is_empty()).then_some(text));
+            call.args =
+                json!({"html":"","rtf":null,"files":[],"image_path":"","text":text}).to_string();
+            let steps = dispatch(&[call.clone()], &json!([]), true);
+            let args = steps[0].args(&[]).unwrap();
+            assert_eq!(
+                args.get("text").and_then(Value::as_str),
+                (!text.is_empty()).then_some(text)
+            );
             assert!(args.get("files").is_none() && args.get("rtf").is_none());
         }
     }
 
     #[test]
-    fn changing_focus_preserves_a_delivery_but_does_not_prove_it() {
-        let mut p = Proof::default();
-        p.record("switch_app",&json!({}),&json!({}),false);
-        assert!(!p.verified());
-        p.record("clipboard_write",&json!({"text":"content"}),&json!({"clipboard_generation":2}),false);
-        p.record("switch_app",&json!({}),&json!({}),false);
-        assert!(p.verified());
-        assert_eq!(p.clipboard(), Some(2));
-        p.record("open_url",&json!({}),&json!({}),false);
-        assert!(!p.verified());
-    }
-
-    #[test]
-    fn only_native_readback_certifies_an_edit_and_never_a_save() {
-        let mut proof = Proof::default();
-        let fields = json!({"edit_verified":true});
-        proof.record("word_update", &json!({}), &fields, false);
-        assert!(!proof.verified());
-        let mut proof = Proof::default();
-        proof.record("word_update", &json!({}), &fields, true);
-        assert!(proof.verified());
-        proof.record("office_save", &json!({}), &fields, true);
-        assert!(!proof.verified());
+    fn verified_window_does_not_cover_unconfirmed_input() {
+        let mut r = Receipts::default();
+        r.record(Effect::Unverified, &json!({}));
+        r.record(Effect::Window, &json!({}));
+        assert!(!r.verified());
+        assert_eq!(Effect::document(&json!({"saved":true})), Effect::Unverified);
+        assert_eq!(
+            Effect::document(&json!({"saved":true,"path":"a"})),
+            Effect::Verified
+        );
+        assert_eq!(
+            Effect::document(&json!({"edit_verified":true})),
+            Effect::Verified
+        );
     }
 
     #[test]
@@ -846,32 +829,17 @@ mod tests {
         let steps = dispatch(&calls, &json!([]), true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
         assert_eq!(steps[0].success().unwrap()["summary"], "已复制");
-        let mut proof = Proof::default();
-        proof.record("switch_app", &json!({}), &json!({}), false);
-        proof.record(
-            "web_image",
-            &args,
-            &json!({"clipboard_rgba_match":true}),
-            false,
+        let mut receipts = Receipts::default();
+        let verified = json!({"clipboard_rgba_match":true});
+        receipts.record(Effect::asset(&args, &verified), &verified);
+        assert!(receipts.verified());
+        receipts.record(Effect::Unverified, &json!({}));
+        receipts.record(Effect::Verified, &json!({}));
+        assert!(!receipts.verified());
+        assert_eq!(
+            Effect::asset(&args, &json!({"asset":"img1"})),
+            Effect::Unverified
         );
-        assert!(proof.verified());
-        proof.record("run_command", &json!({}), &json!({}), false);
-        proof.record(
-            "office_save",
-            &json!({}),
-            &json!({"saved":true,"path":"x"}),
-            true,
-        );
-        assert!(!proof.verified());
-        for (name, fields) in [
-            ("document_output", json!({"output_verified":false})),
-            ("office_save", json!({"saved":true})),
-            ("web_image", json!({"asset":"img1"})),
-        ] {
-            let mut proof = Proof::default();
-            proof.record(name, &args, &fields, true);
-            assert!(!proof.verified());
-        }
     }
 
     #[test]
@@ -886,14 +854,23 @@ mod tests {
             ]
             .map(|name| json!({"function":{"name":name}}))
         );
-        prioritize(&mut catalog, 4, true, true);
+        describe(&mut catalog);
         let names: Vec<_> = catalog
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(&names[..3], &["switch_app", "run_steps", "insert_picture"]);
+        assert_eq!(
+            names,
+            [
+                "run_command",
+                "web_image",
+                "switch_app",
+                "run_steps",
+                "insert_picture"
+            ]
+        );
         assert!(names.contains(&"run_command") && names.contains(&"web_image"));
     }
 
@@ -933,13 +910,15 @@ mod tests {
 
     #[test]
     fn appended_slide_number_is_a_numeric_batch_reference() {
-        let tools = json!([{"function":{"name":"slide_action"}},{"function":{"name":"slide_draw"}}]);
+        let tools =
+            json!([{"function":{"name":"slide_action"}},{"function":{"name":"slide_draw"}}]);
         let call = ToolCall {
             name: "run_steps".into(),
             args: json!({"steps":[
                 {"slide_action":{"action":"blank"}},
                 {"slide_draw":{"slide":{"$ref":"1.slide"},"objects":[]}}
-            ]}).to_string(),
+            ]})
+            .to_string(),
             ..Default::default()
         };
         let batch = dispatch(&[call], &tools, true);

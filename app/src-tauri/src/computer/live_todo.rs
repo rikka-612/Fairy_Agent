@@ -25,7 +25,6 @@ pub(crate) struct Todo {
     requests: Vec<String>,
     speech: Vec<(usize, crate::live::SpeechCue)>,
     pub(super) responsive: bool,
-    pub(super) attention: super::live_attention::Attention,
     goal: String,
     items: Vec<Item>,
     needs_revision: bool,
@@ -44,18 +43,29 @@ pub(super) fn report_status(args: &Value) -> crate::live::Phase {
 }
 
 impl Todo {
-    pub(super) fn delivered(&mut self) {
-        for item in &mut self.items { item.status = Status::Done; }
+    /// Both explicit and predeclared reports close the same current plan.
+    /// Only explicit replies can describe a partial result or a blocker.
+    pub(super) fn report(&mut self, args:&Value, conditional:bool)
+        -> Result<(crate::live::Phase,String), &'static str> {
+        let status=report_status(args);
+        if conditional || status==crate::live::Phase::Done {
+            return self.complete(args).map(|text|(status,text));
+        }
+        let summary=args["summary"].as_str().unwrap_or("").trim();
+        let missing=args["incomplete"].as_str().unwrap_or("").trim();
+        let text=if summary.is_empty() {missing.to_owned()}
+            else if args["status"].is_null() && !missing.is_empty() && !summary.contains(missing) {
+                format!("{summary} {missing}")
+            } else { summary.to_owned() };
+        if text.is_empty() {return Err("missing_summary");}
+        Ok((status,text))
     }
+
+    pub(crate) fn objective(&self) -> String {self.requests.join("\n")}
 
     pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
-        for call in calls.iter().filter(|c| matches!(c.name.as_str(), "run_steps" | "observe")) {
-            if let Some(choice) = super::live_attention::Attention::parse(&call.json()["attention"]) {
-                self.attention = choice;
-            }
-        }
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
             self.responsive = fast;
@@ -95,7 +105,6 @@ impl Todo {
                 status: Status::Pending,
             });
         }
-        self.attention = Default::default();
         self.requests.extend_from_slice(lines);
     }
 
@@ -104,8 +113,6 @@ impl Todo {
         self.requests.last().map_or("", String::as_str)
     }
 
-    // Rank by the active action. The full task and user wording stay in the
-    // prompt, but should not keep advertising tools for completed steps.
     pub(super) fn intent(&self) -> &str {
         if self.needs_revision {
             return self.requests.last().map_or(&self.goal, String::as_str);
@@ -177,7 +184,7 @@ impl Todo {
             || self.items.iter().enumerate().any(|(i,item)| item.status!=Status::Done && !covers.contains(&(i+1))) {
             return Err("open_items");
         }
-        for item in &mut self.items {item.status=Status::Done;}
+        for i in covers {self.items[i-1].status=Status::Done;}
         Ok(summary.to_owned())
     }
 
@@ -224,7 +231,7 @@ impl Todo {
         if self.responsive {
             body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整，下一批立即接上。\n");
         }
-        body.push_str("对照最新用户要求决定下一步。用户指定了停止条件时，逐批看事实是否满足，尚未满足且能继续就直接操作。先写必要的输入参数和 steps，再写计划。只有本批成功即可全部交付时才附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}。仍有可行路径就执行。操作任务请用 finish 汇报实际结果，纯文字仅作对话回复。全部完成填 status=done，部分交付填 partial，受阻填 blocked，说明缺口。");
+
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -538,6 +545,20 @@ mod tests {
             assert!(t.complete(&json!({"summary":"进展","all_done":true,"status":status})).is_err());
         }
         assert_eq!(json!(t)["items"][0]["status"],"pending");
+    }
+
+    #[test]
+    fn reports_use_the_same_goal_and_do_not_erase_pending_items() {
+        let mut task=Todo::default();
+        task.receive(&["编辑并保存".into()]);
+        task.update(&json!({"items":[{"task":"编辑","status":"done"},"保存"]})).unwrap();
+        for conditional in [false,true] {
+            assert!(task.report(&json!({"summary":"完成"}),conditional).is_err());
+        }
+        assert_eq!(task.report(&json!({"summary":"编辑完成","status":"partial"}),false).unwrap().0,crate::live::Phase::Partial);
+        assert_eq!(task.items[1].status,Status::Pending);
+        task.receive(&["先不保存".into()]);
+        assert!(task.report(&json!({"summary":"已保存","all_done":true}),true).is_err());
     }
 
     #[test]

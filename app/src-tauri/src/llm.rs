@@ -1460,6 +1460,7 @@ impl Llm {
         let mut resp_opt = None;
         for (attempt, client) in [(0u8, primary), (1u8, primary), (2u8, alternate)] {
             // Main chat owns a single retry budget across send, stream and validation.
+            if live_steps::active() && attempt > 0 {break;}
             if main_attempt.is_some_and(|(_, n)| n != attempt) { continue; }
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return Outcome::Failed;
@@ -1474,10 +1475,10 @@ impl Llm {
                     crate::log!("llm: send attempt {attempt} failed for {url}: {e:?}");
                     crate::live::trace::transport("model_send_failed", || json!({
                         "api":"chat","model":model,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),
-                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && attempt < 2,
+                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && !live_steps::active() && attempt < 2,
                     }));
                     last_err = Some(e);
-                    if !main && attempt < 2 {
+                    if !main && !live_steps::active() && attempt < 2 {
                         tokio::time::sleep(request_retry_delay(attempt)).await;
                     }
                 }
@@ -1707,7 +1708,7 @@ impl Llm {
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
         let mut resp_opt = None;
         let mut last_err = None;
-        for attempt in 0..(if main { 1u8 } else { 2u8 }) {
+        for attempt in 0..(if main || live_steps::active() { 1u8 } else { 2u8 }) {
             if self.generation.load(Ordering::SeqCst) != my_gen {
                 return ResponsesAttempt::Ok(Outcome::Failed);
             }
@@ -1721,10 +1722,10 @@ impl Llm {
                     crate::log!("llm responses: send attempt {attempt} failed for {url}: {e:?}");
                     crate::live::trace::transport("model_send_failed", || json!({
                         "api":"responses","model":model,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),
-                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && attempt == 0,
+                        "timeout":e.is_timeout(),"connect":e.is_connect(),"retry":!main && !live_steps::active() && attempt == 0,
                     }));
                     last_err = Some(e);
-                    if !main && attempt == 0 {
+                    if !main && !live_steps::active() && attempt == 0 {
                         tokio::time::sleep(request_retry_delay(attempt)).await;
                     }
                 }

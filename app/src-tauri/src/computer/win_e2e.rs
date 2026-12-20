@@ -308,7 +308,7 @@ fn win_bench11_one() -> Result<(), String> {
         }
     }
     if web_ab && upgraded {super::cdp::workflow::specialize(&mut tool_list,goal);}
-    if timeline { super::live_window::tools(&mut tool_list); }
+    if timeline { super::live_window::add_live_tools(&mut tool_list); }
     let mut review = if timeline && spec["contract"].is_object() {
         Some(super::live_review::Review::new(spec["contract"]["read_only"]==true,
             serde_json::from_value(spec["contract"]["acceptance"].clone()).map_err(|e|e.to_string())?))
@@ -374,10 +374,6 @@ fn win_bench11_one() -> Result<(), String> {
     let mut native=super::window_ops::Channel::default();
     if let Some(r)=&review {observer.live_inspection(r.is_read_only());native.inspection=r.is_read_only();}
     if bridge && observer.mode.routes() {native.routed(goal);native.adaptive=observer.mode.adaptive();}
-    native.parallel=review.is_some() && super::live_opening::enabled();
-    let mut opening=if native.parallel {
-        serde_json::from_value::<super::live_opening::Opening>(spec["contract"]["opening"].clone()).ok()
-    } else {None};
     let mut discover = timeline && spec["live_discover"]==true;
     if !discover && bridge && (observer.mode==super::observer::Mode::Evidence || observer.mode.is_parallel())
         && let Some(docs)=spec["opened_documents"].as_array(){
@@ -434,14 +430,7 @@ fn win_bench11_one() -> Result<(), String> {
         native.expose(&mut round_tools);
         if let Some(r)=&review {r.restrict(&mut round_tools);}
         let outcome = if bridge {
-            let candidate=if round==2 && let Some(proposal)=opening.take(){
-                let outcome=proposal.consume(native.source.as_ref(),&round_tools);
-                println!("FAIRY_LIVE_CANDIDATE {}",json!({"accepted":outcome.is_some()}));
-                outcome
-            }else{None};
-            let prediction = if let Some(out)=candidate {
-                observer.unguided(out)?
-            }else if let Some(worker) = &mut worker {
+            let prediction = if let Some(worker) = &mut worker {
                 match rt.block_on(worker.step(&mut observer, round, msgs.clone(), round_tools.clone()))? {
                     Ok(p) => p,
                     Err(mut hint) => {
@@ -1073,7 +1062,7 @@ fn win_bench11_one() -> Result<(), String> {
                                 && last_obs.as_ref().is_some_and(|o|o.target==w) && allowed_apps[0]!="Explorer" {
                                 json!({"pid":w.pid,"id":w.id,"facts":out.chars().take(2800).collect::<String>()})
                             } else {Value::Null};
-                            println!("FAIRY_LIVE_RECEIPT {}", json!({"name":c.name,"ok":ok,"frame":frame,"source":native.source,
+                            println!("FAIRY_LIVE_RECEIPT {}", json!({"name":c.name,"ok":ok,"frame":frame,
                                 "front":super::live_window::visible(w),"checks":front_checks,"raises":front_raises,"misses":front_misses}));
                         }
                     }

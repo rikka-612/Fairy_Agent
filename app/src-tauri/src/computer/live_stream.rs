@@ -50,7 +50,8 @@ impl Flight {
                 "observer_route",
                 json!({"route":"unguided","parallel":false,"stream_steps":true}),
             );
-            let model = llm::LIVE_RESPONSIVE.scope(responsive, computer_step(&st, input, tools, &sink));
+            let model =
+                llm::LIVE_RESPONSIVE.scope(responsive, computer_step(&st, input, tools, &sink));
             let outcome = trace
                 .model(
                     llm::COMPUTER_MODEL_RETRIES.scope((), llm::live_steps::FEED.scope(feed, model)),
@@ -145,7 +146,7 @@ pub(super) fn extend(
     if !extends(prior, first) {
         return None;
     }
-    let steps = live_batch::streamed(&calls, tools);
+    let steps = live_batch::dispatch(&calls, tools, true);
     if steps.get(done.checked_sub(1)?)?.number != done {
         return None;
     }
@@ -183,12 +184,33 @@ mod tests {
         let head = live_batch::stream_prefix(first, &tools, true).unwrap();
         let full = batch(json!({"interval_ms":80,"steps":[key,click],
             "observe":{"include_screenshot":true},"plan":{"items":["a"]}}));
-        let held = live_batch::stream_prefix(batch(json!({"interval_ms":80,"steps":[key,click]})), &tools, false).unwrap();
+        let held = live_batch::stream_prefix(
+            batch(json!({"interval_ms":80,"steps":[key,click]})),
+            &tools,
+            false,
+        )
+        .unwrap();
         assert_eq!(held.json(), head.json());
-        assert_eq!(live_batch::dispatch(std::slice::from_ref(&full), &tools, true).len(), 1);
-        let ext = extend(Outcome::Tools { calls:vec![full],content:String::new(),
-            reasoning:String::new(),response_items:vec![] }, &head, &tools, 1).unwrap();
+        let complete = live_batch::dispatch(std::slice::from_ref(&full), &tools, true);
+        let ext = extend(
+            Outcome::Tools {
+                calls: vec![full],
+                content: String::new(),
+                reasoning: String::new(),
+                response_items: vec![],
+            },
+            &head,
+            &tools,
+            1,
+        )
+        .unwrap();
         assert!(ext.plan.is_some());
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete.len(), ext.steps.len());
+        for (a, b) in complete.iter().zip(&ext.steps) {
+            assert_eq!(a.args(&[]).unwrap(), b.args(&[]).unwrap());
+            assert_eq!((a.number, a.total), (b.number, b.total));
+        }
         let mut tail = ext.steps.into_iter().skip(1);
         let last = tail.next().unwrap();
         let args = last.args(&[]).unwrap();
@@ -197,7 +219,10 @@ mod tests {
         assert_eq!(args["observe"]["include_screenshot"], true);
         assert_eq!(last.number, 2);
         assert!(tail.next().is_none());
-        assert!(!extends(&head,&batch(json!({"interval_ms":80,"steps":[click,key]}))));
+        assert!(!extends(
+            &head,
+            &batch(json!({"interval_ms":80,"steps":[click,key]}))
+        ));
     }
 
     #[test]
@@ -209,6 +234,7 @@ mod tests {
         );
         let tools =
             json!([{"function":{"name":"sheet_update"}},{"function":{"name":"office_save"}}]);
+        let complete = live_batch::dispatch(std::slice::from_ref(&new), &tools, true);
         let ext = extend(
             Outcome::Tools {
                 calls: vec![new],
@@ -222,6 +248,12 @@ mod tests {
         )
         .unwrap();
         assert!(ext.plan.is_some());
+        assert_eq!(complete.len(), 2);
+        assert_eq!(complete.len(), ext.steps.len());
+        for (a, b) in complete.iter().zip(&ext.steps) {
+            assert_eq!(a.args(&[]).unwrap(), b.args(&[]).unwrap());
+            assert_eq!((a.number, a.total), (b.number, b.total));
+        }
         let mut tail = ext.steps.into_iter().skip(1);
         let save = tail.next().unwrap();
         assert_eq!(save.call.name, "office_save");

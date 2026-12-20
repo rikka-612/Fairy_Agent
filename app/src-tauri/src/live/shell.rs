@@ -113,7 +113,7 @@ async fn open(app: AppHandle, focus: bool) -> Result<View, String> {
     let view = super::live_open(app.clone());
     let service = app.state::<Service>();
     {
-        let mut ui = service.4.lock().unwrap();
+        let mut ui = service.3.lock().unwrap();
         if front.is_some() {
             ui.track(front);
         }
@@ -150,7 +150,7 @@ pub(super) fn destroy(app: &AppHandle) {
             let _ = w.destroy();
         }
     }
-    *app.state::<Service>().4.lock().unwrap() = Surface::default();
+    *app.state::<Service>().3.lock().unwrap() = Surface::default();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -196,7 +196,7 @@ fn rect(w: WindowTarget) -> Option<(i32, i32, i32, i32)> {
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn input_target(app: &AppHandle) -> Option<WindowTarget> {
     let service = app.state::<Service>();
-    let mut ui = service.4.lock().unwrap();
+    let mut ui = service.3.lock().unwrap();
     let w = external().or(ui.front);
     ui.tool = None;
     release(w);
@@ -263,7 +263,7 @@ pub(crate) fn live_place(
         return Err("无效的 Live 窗口".into());
     }
     let service = app.state::<Service>();
-    let mut ui = service.4.lock().unwrap();
+    let mut ui = service.3.lock().unwrap();
     ui.side = match side.as_str() {
         "left" => -1,
         "right" => 1,
@@ -375,7 +375,7 @@ pub(crate) fn live_surface(
     }
     let bar = app.get_webview_window(BAR).ok_or("Live 浮条已关闭")?;
     let service = app.state::<Service>();
-    let mut ui = service.4.lock().unwrap();
+    let mut ui = service.3.lock().unwrap();
     if op == "notice" {
         let _ = bar.emit("live:notice", cmd["text"].as_str().unwrap_or("无法标注"));
         return Ok(Value::Null);

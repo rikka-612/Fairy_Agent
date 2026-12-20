@@ -13,6 +13,8 @@ case = next(x for x in json.loads(cards.read_text(encoding="utf-8-sig")) if x["i
 log = Path(os.environ["LOCALAPPDATA"]) / "com.rikka.agent/logs/fairy-live.jsonl"
 channel = root / "channel"
 events = []
+voice = case.get("input") == "asr_final"
+entry = "voice_final" if voice else "input_received"
 
 
 def send(op, text=""):
@@ -28,6 +30,17 @@ def save(timeout=False):
     if not rows:
         raise RuntimeError("No Live events for this process")
     start = rows[0]["time_ms"]
+    # Measure provider output, actual dispatch and end-to-end time separately.
+    # A tool-only stream often has no text token.
+    responses = []
+    for e in rows:
+        if e["event"] not in ("model_stream_finished", "voice_model_stream_finished"):
+            continue
+        f = e["fields"]
+        delays = [f[k] for k in ("first_tool_ms", "ttft_ms") if f.get(k) is not None]
+        if delays and f.get("duration_ms") is not None:
+            responses.append(e["time_ms"] - start - f["duration_ms"] + min(delays))
+    voice_calls = sum(e["event"] == "voice_model_request_sent" for e in rows)
     inputs = [e["time_ms"] - start for e in rows if e["event"] == "input_received"]
     times = [(e["time_ms"] - start, e["fields"]["tool"], e["fields"]["ok"])
              for e in rows if e["event"] == "tool_result"]
@@ -37,7 +50,7 @@ def save(timeout=False):
     billed = [s["prompt_tokens"] for s in streams if s.get("prompt_tokens") is not None]
     # Tool dispatch is observable. It is not evidence that an operation succeeded.
     first = next((e for e in rows if e["event"] == "tool_started"
-                  and e["fields"]["tool"] not in {"observe", "discover", "update_plan", "finish"}), None)
+                  and e["fields"]["tool"] not in {"observe", "update_plan", "finish", "note", "recent_view", "read_text", "zoom", "list_windows", "list_apps"}), None)
     # Keep the model's proposed sequences separate from actual tool completions.
     # Older versions log the whole UI batch as one tool_result.
     batches = [len(c["args"]["steps"]) for e in rows if e["event"] == "executor_round_result"
@@ -56,6 +69,9 @@ def save(timeout=False):
                   ms=case['timeout']*1000 if timeout else last["time_ms"] - start,
                   timeout=timeout, last=last["event"], fields=last["fields"],
                   reply=last.get("details"), tools=times, calls=len(requests),
+                  input_mode="asr_final" if voice else "keyboard",
+                  first_response_ms=min(responses, default=None),
+                  voice_calls=voice_calls, total_requests=len(sent) + voice_calls,
                   first_tool_ms=first["time_ms"] - start if first else None,
                   first_tool=first["fields"]["tool"] if first else None,
                   transport_calls=len(sent), images_sent=sum(s["images"] for s in sent),
@@ -85,7 +101,7 @@ def run():
     pos = log.stat().st_size
     start = time.monotonic()
     pending = case.get("then")
-    response = send("live_input", case["say"])
+    response = send("live_speech" if voice else "live_input", case["say"])
     while time.monotonic() - start < case["timeout"]:
         time.sleep(.07)
         if not log.exists():
@@ -99,13 +115,16 @@ def run():
                     break
                 pos += len(line)
                 e = json.loads(line)
-                if e["pid"] != pid or (not events and e["event"] != "input_received"):
+                if e["pid"] != pid or (not events and e["event"] != entry):
                     continue
                 events.append(e)
-                if pending and e["event"] == "tool_result" and e["fields"].get("tool") == "observe" and e["fields"]["ok"]:
+                if pending and e["event"] == "model_request_sent":
                     send("live_input", pending)
                     pending = None
-                if e["event"] in ("run_finished", "plan_clarified") and not e["fields"].get("stopped"):
+                if voice and e["event"] == "voice_decision_applied" and not e["fields"].get("pending"):
+                    save()
+                    return
+                if e["event"] == "run_finished" and not e["fields"].get("stopped"):
                     save()
                     return
         if time.monotonic()-start > 8 and not events and not response.exists():

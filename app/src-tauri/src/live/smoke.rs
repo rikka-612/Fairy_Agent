@@ -79,9 +79,9 @@ fn live_input(app: AppHandle, session: u64, message: String) -> Result<View, Str
     let s = host.session.as_mut().filter(|s| s.id == session).unwrap();
     s.interactive = false;
     s.enqueue_at(message, *FIXTURE.lock().unwrap())?;
-    let req = s.poll().0.unwrap();
-    let value = req.model_input();
-    if value["marks"][0]["kind"] != "oval" || value["message"] != "调整圈内内容" {
+    let run = s.poll().unwrap();
+    let value = s.board.snapshot(*FIXTURE.lock().unwrap());
+    if value["marks"][0]["kind"] != "oval" || run.goal != "调整圈内内容" {
         return Err("geometry or message missing".into());
     }
     let view = s.view();

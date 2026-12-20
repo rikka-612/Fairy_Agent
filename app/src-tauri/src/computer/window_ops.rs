@@ -186,41 +186,6 @@ impl Scope {
             _ => unreachable!("in-memory scopes are only issued for Office"),
         }
     }
-    // Only in-place, versioned document readers can publish a preview.
-    // No extra access to script engines, file listings or export-only views.
-    fn previewable(&self) -> bool {
-        !self.kind.adapter().read_only
-            && !matches!(
-                self.kind,
-                Kind::Folder | Kind::Illustrator | Kind::Photoshop
-            )
-            && self.stamp != [0; 32]
-    }
-    fn source(&self, facts: &str) -> Option<super::live_opening::Source> {
-        if !self.previewable()
-            || facts.is_empty()
-            || facts.len() > 5600
-            || super::observer::sensitive(facts)
-        {
-            return None;
-        }
-        let mut sha = Sha256::new();
-        sha.update(self.pid.to_le_bytes());
-        sha.update(self.id.to_le_bytes());
-        sha.update(self.stamp);
-        sha.update(self.path.as_os_str().as_encoded_bytes());
-        sha.update(Sha256::digest(facts.as_bytes()));
-        let k = self.kind;
-        Some(super::live_opening::Source {
-            pid: self.pid,
-            window: self.id,
-            digest: format!("{:x}", sha.finalize()),
-            name: k.tool().to_string(),
-            declaration: json!({"parameters":self.params(),"help":self.help()}),
-            facts: facts.to_string(),
-            at: std::time::Instant::now(),
-        })
-    }
     fn window(&self) -> HWND {
         HWND(self.id as *mut _)
     }
@@ -250,8 +215,7 @@ impl Scope {
 #[derive(Default)]
 pub(super) struct Channel {
     pub(super) live: bool,
-    pub(super) parallel: bool,
-    pub(super) source: Option<super::live_opening::Source>,
+
     pub(super) published: Published,
     pub(super) adaptive: bool,
     pub(super) inspection: bool,
@@ -341,11 +305,6 @@ impl Channel {
         }
     }
     pub(super) fn after(&mut self, name: &str, ok: bool, current: Option<(i64, i64, u64)>) {
-        if !ok
-            || (!super::progress::read_only(name) && !registry::reserved(name) && name != "finish")
-        {
-            self.source = None;
-        }
         if !(ok
             && (name == "observe"
                 || self.view.as_ref().is_some_and(|s| s.kind.adapter().read_only && s.kind.tool() == name)
@@ -630,10 +589,15 @@ impl Channel {
             .view
             .as_ref()
             .is_some_and(|s| s.kind.adapter().read_only);
-        let r = obs
-            .as_ref()
-            .ok_or_else(|| "请重新观察目标窗口".to_owned())
-            .and_then(|o| self.apply(o, args, stop));
+        // A Live Office scope was read directly from the foreground document.
+        // It has an epoch even when no UI tree has been requested.
+        let binding = obs.as_ref().map(|o| (o.target, o.snapshot_id)).or_else(|| {
+            let v = self.view.as_ref().filter(|v| self.live && v.memory)?;
+            let target = super::WindowTarget {pid:v.pid, id:v.id};
+            super::live_window::visible(target).then_some((target,v.epoch))
+        });
+        let r = binding.ok_or_else(|| "请重新观察目标窗口".to_owned())
+            .and_then(|(target, epoch)| self.apply(target, epoch, args, stop));
         if read_only {
             return match r {
                 Ok(text) => {
@@ -704,7 +668,6 @@ impl Channel {
     pub(super) fn window_changed(&mut self) {
         self.clear();
         self.probe = None;
-        self.source = None;
     }
     pub(super) fn clear(&mut self) {
         self.view = None;
@@ -755,7 +718,6 @@ impl Channel {
     // A separate STA per call. Handles are obtained again inside the worker
     // and rechecked before every mutation. No cross-apartment interface sharing.
     pub(super) fn observe(&mut self, obs: &Observation, stop: &AtomicBool) -> Option<String> {
-        self.source = None;
         self.clear();
         let live = self.scope(obs)?;
         let (mut scope, result) = if let Some(rx) = self.probe.take() {
@@ -782,24 +744,20 @@ impl Channel {
         self.ready += 1;
         self.read_evidence.clear();
         scope.epoch = obs.snapshot_id;
-        if self.parallel {
-            self.source = scope.source(&result);
-        }
         self.view = Some(scope);
         Some(result)
     }
-    pub(super) fn apply(
+    fn apply(
         &mut self,
-        obs: &Observation,
+        target: super::WindowTarget,
+        epoch: u64,
         args: &Value,
         stop: &AtomicBool,
     ) -> Res<String> {
         let scope = self.view.take().ok_or("需要先观察当前原生窗口")?;
         self.attempts += 1;
         require(
-            scope.id == obs.target.id
-                && scope.pid == obs.target.pid
-                && scope.epoch == obs.snapshot_id,
+            scope.id == target.id && scope.pid == target.pid && scope.epoch == epoch,
             "快照已变化，需重新观察",
         )?;
         require(
@@ -819,8 +777,6 @@ impl Channel {
             list.len() == 1 && list[0].as_object().is_some_and(|v| v.len() == 1),
             "每批只允许一个结构化步骤",
         )?;
-        let mut refreshed = None;
-        let refresh = self.parallel && scope.previewable();
         let result = std::thread::scope(|threads| {
             threads
                 .spawn(|| -> Res<String> {
@@ -833,23 +789,11 @@ impl Channel {
                         return folder::organize(&scope, c, stop);
                     }
                     let command = list[0].get(scope.kind.tool()).ok_or("操作与窗口不匹配")?;
-                    let result = (scope.kind.adapter().run)(&scope, command, stop)?;
-                    // Refresh on the existing approved STA only. The old
-                    // observation cannot be used as post-write state.
-                    if refresh && scope.check(stop).is_ok() {
-                        let mut after = scope.clone();
-                        if let Ok(facts) = (after.kind.adapter().read)(&mut after)
-                            && after.check(stop).is_ok()
-                        {
-                            refreshed = after.source(&facts);
-                        }
-                    }
-                    Ok(result)
+                    (scope.kind.adapter().run)(&scope, command, stop)
                 })
                 .join()
         })
         .map_err(|_| "窗口线程异常，请核对实际状态")??;
-        self.source = refreshed;
         self.verified += 1;
         if scope.kind.adapter().read_only {
             self.view = Some(scope);

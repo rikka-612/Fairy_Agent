@@ -37,66 +37,6 @@ impl Browsers {
         Self { front, windows }
     }
 
-    // Typing into Fairy can put the panel itself in front. Only use the
-    // hotkey's previous focus if it still maps to a unique browser window.
-    pub(crate) fn front_target(&self) -> Option<WindowTarget> {
-        self.front
-            .filter(|w| w.pid != i64::from(std::process::id()))
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn selection(&self, bound: WindowTarget) -> Option<String> {
-        if self.front_target() != Some(bound) {
-            return None;
-        }
-        tokio::time::timeout(
-            std::time::Duration::from_millis(160),
-            tokio::task::spawn_blocking(move || platform::live_selection(bound)),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-    }
-
-    pub(crate) fn at_input(previous: isize, app: &str) -> Self {
-        let mut now = Self::capture();
-        if now
-            .front
-            .is_some_and(|w| w.pid == i64::from(std::process::id()))
-        {
-            now.restore_hint(previous, app);
-        }
-        now
-    }
-
-    fn restore_hint(&mut self, previous: isize, app: &str) {
-        let Some(name) = browser_name(app) else {
-            return;
-        };
-        let mut candidates = self.windows.iter().filter(|(n, w)| {
-            #[cfg(windows)]
-            let identity = w.id;
-            #[cfg(target_os = "macos")]
-            let identity = w.pid;
-            *n == name && previous != 0 && identity == previous as i64
-        });
-        if let Some((_, w)) = candidates.next()
-            && candidates.next().is_none()
-        {
-            self.front = Some(*w);
-        }
-    }
-
-    // Only names reach the Director. It cannot propose a PID, HWND or profile.
-    pub(crate) fn context(&self) -> Value {
-        let current = self.windows.iter().find(|(_, w)| Some(*w) == self.front);
-        json!({"current":current.map(|(name,_)| name),
-            "Chrome":self.windows.iter().filter(|(n,_)| *n=="Chrome").count(),
-            "Edge":self.windows.iter().filter(|(n,_)| *n=="Edge").count(),
-            "start":self.windows.is_empty().then(browser_route::default_brand)})
-    }
-
     fn resolve(
         &self,
         name: &str,
@@ -466,32 +406,8 @@ pub(super) async fn destination(
     Ok((name, w))
 }
 
-// Live does not hand a URL to the OS default handler or open an isolated
-// browser. Use the address bar of the bound window. Remove cross-window
-// launchers, scripts and implicit re-resolution by name for the same reason.
-pub(super) fn tools(list: &mut Vec<Value>) {
-    list.retain(|t| {
-        let name = t["function"]["name"].as_str().unwrap_or_default();
-        !matches!(
-            name,
-            "open_app"
-                | "open_url"
-                | "open_file"
-                | "file_dialog"
-                | "run_command"
-                | "app_dictionary"
-                | "run_script"
-                | "focus_window"
-                | "quit_app"
-                | "window_control"
-                | "wait_for"
-        )
-    });
-    add_live_tools(list);
-}
-
 pub(super) fn add_live_tools(list: &mut Vec<Value>) {
-    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载目标窗口专用工具。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
+    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。切换后加载目标窗口工具，界面操作可按需观察。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
     for t in list {
         if t["function"]["name"] == "observe" {
             t["function"]["description"] = json!(
@@ -520,21 +436,12 @@ mod tests {
         };
         assert_eq!(browsers.select("Google Chrome").unwrap(), b);
         assert_eq!(browsers.select("msedge.exe").unwrap(), edge);
-        assert_eq!(browsers.context()["current"], "Chrome");
-        assert!(!browsers.context().to_string().contains("pid"));
         browsers.front = Some(edge);
         assert!(browsers.resolve("Chrome", None).is_err());
         assert_eq!(browsers.resolve("Chrome", Some(a)).unwrap(), Some(a));
         assert!(browsers.select("msedgewebview2.exe").is_err());
         assert!(browsers.select("Chrome 文档").is_err());
         assert!(Browsers::default().select("Edge").is_err());
-        #[cfg(windows)]
-        {
-            browsers.restore_hint(4, "msedge.exe");
-            assert!(browsers.select("Chrome").is_err());
-            browsers.restore_hint(4, "chrome.exe");
-            assert_eq!(browsers.select("Chrome").unwrap(), a);
-        }
     }
 
     #[cfg(windows)]
@@ -705,7 +612,7 @@ mod tests {
     #[test]
     fn switching_apps_uses_the_live_binder() {
         let mut tools = computer_tools();
-        super::tools(tools.as_array_mut().unwrap());
+        super::add_live_tools(tools.as_array_mut().unwrap());
         let has = |name: &str| {
             tools
                 .as_array()
@@ -714,7 +621,7 @@ mod tests {
                 .any(|t| t["function"]["name"] == name)
         };
         assert!(has("switch_app") && has("observe") && has("send_hotkey") && has("type_text"));
-        assert!(!has("open_app") && !has("open_url") && !has("run_script"));
+        assert!(has("open_app") && has("open_url") && has("run_script"));
         assert!(ensure(WindowTarget::DESKTOP, &AtomicBool::new(false)).is_err());
     }
 }
