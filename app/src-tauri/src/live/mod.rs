@@ -548,12 +548,7 @@ pub(crate) fn draw(
         if !s.dispatch_ready(key)? || computer::live_front() != Some(window) {
             return Err("窗口或指令已切换。".into());
         }
-        let edit = if args.get("op").is_some() {
-            serde_json::from_value(args.clone()).map_err(|_| "标注操作无效")?
-        } else {
-            let shape = serde_json::from_value(args.clone()).map_err(|_| "标注数据无效")?;
-            ink::Edit::Add { shape }
-        };
+        let edit = serde_json::from_value(args.clone()).map_err(|_| "标注操作无效")?;
         s.board.apply(Some(window), vec![edit], false)
     });
     match result {

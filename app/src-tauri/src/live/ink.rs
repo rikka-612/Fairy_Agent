@@ -223,12 +223,16 @@ impl Board {
 
 pub(crate) fn tool() -> Value {
     json!({"type":"function","function":{
-        "name":"live_draw",
-        "description":"只在用户要求屏幕指示、标注时调用。在已观察的前台窗口上叠加形状，不会改文档。points 为窗口归一坐标 0..1000。text/list/formula 用一个点，pen 2..64 点，其他两个点。pin 为 true 时保留，默认 12 秒。",
-        "parameters":{"type":"object","additionalProperties":false,"required":["kind","points"],"properties":{
-            "kind":{"type":"string","enum":["text","list","formula","pen","oval","box","arrow","line","highlight"]},
-            "points":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000}}},
-            "text":{"type":"string"},"color":{"type":"string","enum":["blue","green","gold","coral"]},"pin":{"type":"boolean"}
+        "name":"live_marks",
+        "description":"按用户要求标注当前窗口，不修改文档。add、replace 传 shape，replace、remove、pin 传 id。points 为窗口坐标 0..1000。text/list/formula 用一点，pen 2..64 点，其他两点。默认 12 秒，可用 pin 保留。",
+        "parameters":{"type":"object","additionalProperties":false,"required":["op"],"properties":{
+            "op":{"type":"string","enum":["add","remove","pin","clear","undo","replace"]},
+            "id":{"type":"string"},
+            "shape":{"type":"object","additionalProperties":false,"required":["kind","points"],"properties":{
+                "kind":{"type":"string","enum":["text","list","formula","pen","oval","box","arrow","line","highlight"]},
+                "points":{"type":"array","items":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000}}},
+                "text":{"type":"string"},"color":{"type":"string","enum":["blue","green","gold","coral"]},"pin":{"type":"boolean"}
+            }}
         }}
     }})
 }

@@ -553,8 +553,7 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
     out
 }
 
-/// Surface tools supplied by the observed window first. Stable order within
-/// each group keeps the catalog deterministic without inferring task intent.
+/// Describe Live batching without changing the underlying UI driver.
 pub(super) fn describe(tools: &mut Value) {
     let Some(list) = tools.as_array_mut() else {
         return;
@@ -575,9 +574,8 @@ pub(super) fn describe(tools: &mut Value) {
             )
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
-                "type":"object","description":"预计成功后只差汇报时填写。回读成功自动结束，失败继续处理。合批只在最外层填写。",
-                "properties":{"summary":{"type":"string","description":"简短说明已知结果，不预填未知事实"},
-                    "all_done":{"type":"boolean","description":"本批成功即可完成整个清单，含同批 plan 中的所有要求"}},
+                "type":"object","description":"本次成功即可交付全部要求时填写。仅放顶层。",
+                "properties":{"summary":{"type":"string"},"all_done":{"type":"boolean"}},
                 "required":["summary","all_done"]
             });
         }
@@ -589,16 +587,12 @@ pub(super) fn describe(tools: &mut Value) {
         return;
     };
     let f = &mut batch["function"];
-    f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。交付批次先写 steps 再附 on_success，单步也适用。失败或打断时保留已执行结果。"
-    ));
-    f["parameters"]["properties"]["observe"]["description"] = json!(
-        "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
-    );
+    f["description"] = json!("按序执行工具并返回各步回执，失败即停。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。先写 steps 再附 on_success。");
+    f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步自动返回画面和控件变化。只需文本可设 include_screenshot=false。");
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
-        r#"交付批次结构为 {{"steps":[{{"tool":"实际工具名","args":{{...}}}}],"on_success":{{"summary":"给用户的简短结果","all_done":true}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。同批也可跨窗口引用实际返回的字段。纯界面步骤还可用以下简写。{ui}"#
+        r#"每步 {{"tool":"工具名","args":{{...}}}}。可用 {{"$ref":"1.path"}} 引用第一步返回的 path，跨窗口也可用。界面简写如下。{ui}"#
     ));
 }
 

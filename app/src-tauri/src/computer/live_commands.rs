@@ -150,12 +150,6 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
                 ("find_previous", "shift+f3"),
                 ("reset_zoom", "ctrl+0"),
                 ("address_bar", "ctrl+l"),
-                ("new_tab", "ctrl+t"),
-                ("next_tab", "ctrl+tab"),
-                ("previous_tab", "ctrl+shift+tab"),
-                ("back", "alt+left"),
-                ("forward", "alt+right"),
-                ("reload", "ctrl+r"),
             ];
         }
         "sldworks" => {
@@ -244,7 +238,7 @@ pub(super) fn expose(tools: &mut Value, w: WindowTarget, file: bool) {
     }
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({"type":"function","function":{"name":"app_command",
-            "description":"在当前应用对焦点或选区执行一个命令。先确认焦点，优先用文档工具精确编辑。发送后重新 observe 核实结果并处理对话框。仅按用户明确要求保存或另存。",
+            "description":"对当前焦点或选区执行应用命令。精确编辑优先用文档工具。仅按用户要求保存或另存。",
             "parameters":{"type":"object","properties":{"snapshot_id":{"type":"integer"},"command":{"type":"string","enum":names}},"required":["command","snapshot_id"],"additionalProperties":false}}}));
     }
 }

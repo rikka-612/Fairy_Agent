@@ -66,7 +66,7 @@ impl Review {
                             | "wait"
                             | "note"
                             | "ask_user"
-                            | "live_draw"
+                            | "live_marks"
                             | "finish"
                     )
                 )
@@ -107,7 +107,7 @@ impl Review {
         readback: &str,
         image: bool,
     ) -> String {
-        if matches!(name, "note" | "live_draw" | "wait" | "finish" | "ask_user") {
+        if matches!(name, "note" | "live_marks" | "wait" | "finish" | "ask_user") {
             return String::new();
         }
         if !progress::read_only(name) {

@@ -1510,9 +1510,6 @@ async fn execute_loop(
             }
             if let Some(catalog)=&checkpoint.preloaded {catalog.expose(&mut round_tools);}
         }
-        if is_live && let Some(list)=round_tools.as_array_mut() {
-            list.push(crate::live::ink::tool());
-        }
         if is_live {
             live_batch::describe(&mut round_tools);
         } else {
@@ -1873,7 +1870,7 @@ async fn execute_loop(
                         (t["function"]["parameters"]["properties"].get("snapshot_id").is_some()
                             && (c.name!="image_asset" || c.json()["source"]=="window"))
                             || matches!(c.name.as_str(), "observe" | "run_steps" | "verify_state" | "open_url"
-                                | "web_image" | "read_text" | "live_draw" | "live_marks"
+                                | "web_image" | "read_text" | "live_marks"
                                 | "window_control" | "menu_select" | "file_dialog" | "wait_for" | "app_command")
                     });
                     #[cfg(windows)]
@@ -2007,7 +2004,7 @@ async fn execute_loop(
                     }
                     // Acquire once, immediately before an operation that consumes
                     // the driver snapshot. Never rebind an explicit stale ID.
-                    let needs_view = matches!(c.name.as_str(), "run_steps" | "read_text" | "web_image" | "live_draw" | "live_marks")
+                    let needs_view = matches!(c.name.as_str(), "run_steps" | "read_text" | "web_image" | "live_marks")
                         || (personal && c.name == "open_url")
                         || tool.is_some_and(|t| t["function"]["parameters"]["properties"].get("snapshot_id").is_some());
                     if window_bound && needs_view && args["snapshot_id"].is_null()
@@ -2807,7 +2804,7 @@ async fn execute_loop(
                                 _=until_stopped(stop)=>{terminal(false, "已停止"); return Err("已停止".into())}
                             }
                         }
-                        "live_draw" | "live_marks" if is_live => match last_obs.as_ref() {
+                        "live_marks" if is_live => match last_obs.as_ref() {
                             Some(obs) if Some(obs.target)==surface => crate::live::draw(app,task_id,obs.target,&args),
                             _ => (false,"请先观察已授权窗口，再用相对该窗口的坐标标注。".into()),
                         },

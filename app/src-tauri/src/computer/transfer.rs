@@ -416,7 +416,7 @@ pub(super) async fn web_image(
         let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
         data["staged"] = json!("web");
         data["asset"] = json!(id);
-        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存、预览。"));
+        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存。"));
         Ok::<_,String>(((summary, data, preview), decoded, encoded))
     }).await.map_err(|e|e.to_string())?;
     trace.event("web_image_timing",json!({

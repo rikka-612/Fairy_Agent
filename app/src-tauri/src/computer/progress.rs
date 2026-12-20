@@ -37,7 +37,7 @@ pub(super) fn read_only(name: &str) -> bool {
             | "wait"
             | "wait_for"
             | "note"
-            | "live_draw"
+            | "live_marks"
             | "finish"
             | "clipboard_read"
             | "app_dictionary"
