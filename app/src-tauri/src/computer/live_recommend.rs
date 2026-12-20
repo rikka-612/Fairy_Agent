@@ -140,7 +140,7 @@ pub(crate) fn record(row: &Value) {
     }
 }
 
-fn terms(text: &str) -> BTreeSet<String> {
+pub(super) fn terms(text: &str) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
     let mut prev = None;
     for c in text.chars() {
@@ -165,7 +165,7 @@ fn terms(text: &str) -> BTreeSet<String> {
 #[derive(Default)]
 pub(super) struct Recent {
     confirmed: Vec<&'static str>,
-    failure: Option<(String, String)>,
+    pub(super) failure: Option<(String, String)>,
 }
 impl Recent {
     pub(super) fn observe(&mut self, tool: &str, ok: bool, receipt: &str, fields: &Value) {
@@ -218,33 +218,40 @@ pub(super) fn suggest(
     };
     let query = terms(&focus.chars().take(4000).collect::<String>());
     let context = terms(app);
-    let mut ranks = Vec::new();
-    let matches = |s: &str| terms(s).intersection(&query).count();
+    // A window name on its own carries no intent. Weight matching terms by
+    // how much they distinguish a tool within this window's actual catalog.
+    let intent = query.difference(&context).cloned().collect::<BTreeSet<_>>();
+    let mut frequency = BTreeMap::new();
+    let mut matches = Vec::new();
     for tool in list.iter() {
         let n = name(tool);
         if matches!(n, "run_steps" | "update_plan" | "observe" | "finish" | "") {
             continue;
         }
         let f = &tool["function"];
-        let desc = f["description"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(180)
-            .collect::<String>();
-        let mut score = matches(n) + matches(&desc);
-        if let Some(props) = f["parameters"]["properties"].as_object() {
-            score += props.keys().map(|k| matches(k)).sum::<usize>().min(3);
-        }
-        if score > 0 {
-            score += terms(&desc).intersection(&context).count().min(2)
-        }
-        if score > 0 {
-            ranks.push((n.to_owned(), score));
+        let desc = terms(&f["description"].as_str().unwrap_or_default().chars().take(180).collect::<String>());
+        let names = terms(n);
+        let params = f["parameters"]["properties"].as_object().into_iter()
+            .flat_map(|p| p.keys()).flat_map(|k| terms(k)).collect::<BTreeSet<_>>();
+        let hits = intent.iter().filter_map(|word| {
+            let weight = if names.contains(word) { 3 } else if desc.contains(word) { 2 }
+                else if params.contains(word) { 1 } else { return None };
+            *frequency.entry(word).or_insert(0usize) += 1;
+            Some((word, weight))
+        }).collect::<Vec<_>>();
+        if !hits.is_empty() {
+            matches.push((n.to_owned(), hits, desc.intersection(&context).count().min(2)));
         }
     }
+    let mut ranks = matches.into_iter().filter_map(|(n, hits, bonus)| {
+        let score: usize = hits.iter().map(|(word, weight)| {
+            weight * (list.len() / frequency[word]).ilog2() as usize
+        }).sum();
+        (score > 0).then_some((n, score * 3 + bonus))
+    }).collect::<Vec<_>>();
     ranks.sort_by_key(|p| std::cmp::Reverse(p.1));
-    let top: Vec<_> = ranks.into_iter().take(5).map(|p| p.0).collect();
+    let best = ranks.first().map_or(0, |p| p.1);
+    let top: Vec<_> = ranks.into_iter().filter(|p| p.1 * 3 >= best).take(5).map(|p| p.0).collect();
     let mut text = String::new();
     if !recent.confirmed.is_empty() {
         text.push_str(&format!("\n最近一次核对结果：{} 对照全部要求，交付齐全即可 finish。", recent.confirmed.join("")));
@@ -299,6 +306,17 @@ mod tests {
         assert_eq!(top, ["set_region"]);
         let (top, _) = suggest(&mut tools, "other", "", &Recent::default());
         assert_eq!(top, ["other"]);
+    }
+
+    #[test]
+    fn foreground_and_ubiquitous_terms_alone_do_not_recommend_tools() {
+        let mut tools = json!([
+            {"function":{"name":"x","description":"Atlas 打开 清单"}},
+            {"function":{"name":"y","description":"Atlas 打开 目录"}},
+            {"function":{"name":"z","description":"打开 目录"}}
+        ]);
+        assert!(suggest(&mut tools, "Atlas 打开", "Atlas", &Recent::default()).0.is_empty());
+        assert_eq!(suggest(&mut tools,"Atlas 打开清单","Atlas",&Recent::default()).0,["x"]);
     }
 
     #[test]

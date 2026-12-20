@@ -25,6 +25,7 @@ pub(crate) struct Todo {
     requests: Vec<String>,
     speech: Vec<(usize, crate::live::SpeechCue)>,
     pub(super) responsive: bool,
+    pub(super) attention: super::live_attention::Attention,
     goal: String,
     items: Vec<Item>,
     needs_revision: bool,
@@ -34,6 +35,11 @@ impl Todo {
     pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
+        for call in calls.iter().filter(|c| matches!(c.name.as_str(), "run_steps" | "observe")) {
+            if let Some(choice) = super::live_attention::Attention::parse(&call.json()["attention"]) {
+                self.attention = choice;
+            }
+        }
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
             self.responsive = fast;
@@ -69,6 +75,7 @@ impl Todo {
             // can tell which of the earlier items still apply.
             self.needs_revision = true;
         }
+        self.attention = Default::default();
         self.requests.extend_from_slice(lines);
     }
 

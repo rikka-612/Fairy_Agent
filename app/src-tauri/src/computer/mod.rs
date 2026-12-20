@@ -43,6 +43,7 @@ pub(crate) mod live_vision;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_warmup;
 pub(crate) mod live_recommend;
+mod live_attention;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
 #[cfg(any(windows, test))]
@@ -1575,6 +1576,7 @@ async fn execute_loop(
                 && system["role"] == "system" && let Some(text) = system["content"].as_str() {
                 system["content"] = json!(format!("{text}\n本次 Live 实验关闭了自由脚本和命令执行。使用提供的结构化工具与界面操作，不通过终端、地址栏或其他界面代为执行代码。"));
             }
+            let mut model_tools = round_tools.clone();
             if direct {
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 resources.push_str(&checkpoint.deliveries.describe());
@@ -1586,9 +1588,13 @@ async fn execute_loop(
                 if let (Some(v), Some(w)) = (&vision, surface) {
                     resources.push_str(&v.activity(w));
                 }
-                let (recommended, hints) = live_recommend::suggest(&mut round_tools, &checkpoint.todo.focus(),
+                let (recommended, hints) = live_recommend::suggest(&mut model_tools, &checkpoint.todo.focus(),
                     target_app, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
+                let attention = std::mem::take(&mut checkpoint.todo.attention);
+                let stats = attention.project(&mut model_tools, &mut input, &recommended,
+                    &checkpoint.recent, checkpoint.todo.responsive);
+                trace.event("attention_projected", stats);
                 resources.push_str(&hints);
                 #[cfg(windows)]
                 if let Some(catalog)=&checkpoint.preloaded && !dialog {
@@ -1615,20 +1621,20 @@ async fn execute_loop(
                 trace.record("executor_model_started", json!({
                     "slot": "agent", "scripts_enabled":scripts, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
                     "requested_effort": effort, "responsive": direct && checkpoint.todo.responsive, "message_count": input.len(),
-                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
+                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": model_tools,
                     "todo": checkpoint.todo}));
             }
             let responsive = direct && checkpoint.todo.responsive;
             if direct { decision_started = Some(std::time::Instant::now()); }
             if direct && observer.mode==observer::Mode::Off {
                 let mut job=live_stream::Flight::start(app.clone(),task_id.to_owned(),checkpoint.generation,round,
-                    input,round_tools.clone(),sink.clone(),responsive);
+                    input,model_tools,sink.clone(),responsive);
                 let output=job.next(&round_tools,false,trace).await;
                 if !job.done() {flight=Some(job);}
                 return observer.unguided(output);
             }
             trace.model(llm::LIVE_RESPONSIVE.scope(responsive,
-                observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace))).await
+                observer::step(&mut observer, &st, input, model_tools, &sink, trace))).await
         };
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
             futures_util::future::Either::Left((result, _)) => result,

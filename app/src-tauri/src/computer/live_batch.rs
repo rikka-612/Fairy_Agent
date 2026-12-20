@@ -79,6 +79,9 @@ impl Step {
         }
         if let Some(params) = args.as_object_mut() {
             params.remove("on_success");
+            if matches!(self.call.name.as_str(), "run_steps" | "observe") {
+                params.remove("attention");
+            }
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;

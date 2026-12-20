@@ -123,6 +123,12 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     }}));
     for tool in tools {
         let f = &mut tool["function"];
+        if matches!(f["name"].as_str(), Some("run_steps" | "observe")) {
+            f["parameters"]["properties"]["attention"] = json!({"type":"object",
+                "description":"仅下一轮。tools 展开指定工具说明，visual 聚焦画面和变化，full 展开全部工具说明和页面预览。默认自动，所有列出的工具始终可直接调用。",
+                "properties":{"tools":{"type":"array","items":{"type":"string"}},
+                    "view":{"type":"string","enum":["auto","visual","full"]}}});
+        }
         if f["name"] == "run_steps" {
             f["parameters"]["properties"]["watch"] = json!({"type":"object",
                 "description":"本地并行监测。默认连续采到大幅画面变化时暂停余下步骤并回读。可按预期调整，区域为窗口相对 [x,y,宽,高] 0..1000。",
