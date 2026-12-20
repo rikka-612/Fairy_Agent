@@ -40,10 +40,11 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const latest = view.recent[view.recent.length-1]?.replace(/^Fairy · /,"");
   const reply = view.feedback ?? (current?.result || latest);
   const message = error || notice || question || (working ? "" : reply);
-  const outcome = current?.phase==="partial" ? "部分完成" :
-    current?.phase==="blocked" ? "任务受阻" :
-    current?.phase==="replied" ? "已回复" :
-    current?.phase==="failed" ? "执行失败" : "Fairy Live";
+  const phase = current?.phase ?? view.tasks[view.tasks.length - 1]?.phase;
+  const outcome = phase==="partial" ? "部分完成" :
+    phase==="blocked" ? "任务受阻" :
+    phase==="done" ? "已完成" :
+    phase==="failed" ? "执行失败" : "Fairy Live";
   const status = voice?.partial || (voice?.phase==="starting" ? "正在打开麦克风…" :
     voice?.phase==="transcribing" ? "正在定稿…" :
     question ? "等你回复" :

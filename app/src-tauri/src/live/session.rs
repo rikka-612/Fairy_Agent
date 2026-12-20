@@ -17,12 +17,17 @@ pub(crate) enum Phase {
     Running,
     Paused,
     Question,
-    Replied,
     Partial,
     Blocked,
     Done,
     Failed,
     Cancelled,
+}
+
+impl Phase {
+    fn terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -121,7 +126,7 @@ impl Run {
         if result.is_err() {
             return Phase::Failed;
         }
-        self.checkpoint.report.unwrap_or(Phase::Replied)
+        self.checkpoint.report.unwrap_or(Phase::Done)
     }
 }
 
@@ -200,7 +205,7 @@ impl Session {
         let current = self
             .job
             .as_ref()
-            .filter(|j| j.card.phase != Phase::Cancelled)
+            .filter(|j| !j.card.phase.terminal())
             .map(|j| j.card.task.id.clone());
         View {
             board_version: self.board.version,
@@ -301,17 +306,7 @@ impl Session {
         let mut checkpoint = std::mem::take(&mut j.history);
         let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
             && !j.card.task.objective.is_empty();
-        if matches!(j.card.phase, Phase::Done | Phase::Failed) {
-            checkpoint.release_task();
-        }
-        // Unfinished work retains its evidence without inheriting an expired
-        // execution budget. A completed task starts a fresh card.
-        let carry = continuing
-            || matches!(
-                j.card.phase,
-                Phase::Question | Phase::Partial | Phase::Blocked | Phase::Replied
-            );
-        if !carry {
+        if j.card.phase.terminal() {
             j.card.steps.clear();
         }
         checkpoint.receive(lines, window, continuing);
@@ -359,7 +354,7 @@ impl Session {
         self.interrupt();
         if let Some(j) = &mut self.job {
             let c = &mut j.card;
-            if !matches!(c.phase, Phase::Done | Phase::Cancelled | Phase::Failed) {
+            if !c.phase.terminal() {
                 c.phase = phase;
             }
         }
@@ -383,7 +378,7 @@ impl Session {
         self.interrupt();
         self.question.clear();
         if let Some(j) = &mut self.job
-            && !matches!(j.card.phase, Phase::Done | Phase::Cancelled | Phase::Failed)
+            && !j.card.phase.terminal()
         {
             self.retire();
             self.note("已取消当前工作。");
@@ -470,6 +465,9 @@ impl Session {
                 });
             remember(&mut self.recent, format!("Fairy · {text}"));
             j.history.record_reply(text);
+            if status.terminal() {
+                j.history.release_task();
+            }
         }
         if let Some(reason) = blocked {
             j.card.phase = Phase::Blocked;

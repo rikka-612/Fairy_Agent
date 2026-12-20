@@ -41,8 +41,8 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
 }
 
 #[test]
-fn replies_and_incomplete_deliveries_keep_the_users_goal() {
-    for status in [Phase::Partial, Phase::Blocked, Phase::Replied] {
+fn incomplete_deliveries_keep_the_users_goal() {
+    for status in [Phase::Partial, Phase::Blocked] {
         let mut s = Session::new(9, "Writer".into());
 
         s.enqueue("给报告补上数据和出处".into()).unwrap();
@@ -172,8 +172,15 @@ fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
 }
 
 #[test]
-fn plain_answer_does_not_certify_delivery() {
+fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     let (mut s, run) = begin();
-    s.finish(run, Ok("我在看文档".into()));
-    assert_eq!(phase(&s, 0), Phase::Replied);
+    s.finish(run, Ok("报告已修改".into()));
+    let view = s.view();
+    assert_eq!(phase(&s, 0), Phase::Done);
+    assert!(view.current.is_none());
+    assert!(view.recent.back().unwrap().contains("报告已修改"));
+    s.enqueue("查找资料".into()).unwrap();
+    let next = s.poll().unwrap();
+    assert_eq!(next.checkpoint.todo.objective(), "查找资料");
+    assert!(s.view().tasks[0].steps.is_empty());
 }

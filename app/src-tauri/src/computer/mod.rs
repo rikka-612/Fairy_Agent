@@ -1801,11 +1801,6 @@ async fn execute_loop(
                         round += 1;
                         continue;
                     }
-                }
-                if is_live {
-                    // A prose response has no delivery claim. Never infer success,
-                    // failure or refusal from words in a localized answer.
-                    if is_live { checkpoint.report.get_or_insert(crate::live::Phase::Replied); }
                     return Ok(answer.to_owned());
                 }
                 let verdict = progress.review(answer)?;
@@ -2126,7 +2121,7 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = checkpoint.todo.report(&args, false);
+                                let result = live_todo::report(&args, false);
                                 let ok = matches!(result,Ok((crate::live::Phase::Done,_)));
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                                 let (status, text) = match result {
@@ -3025,14 +3020,16 @@ async fn execute_loop(
                     }
                     if is_live {
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
+                        // A failed final action is not a delivery. A successful retry replaces it.
+                        if !ok || !matches!(c.name.as_str(), "observe" | "update_plan") {
+                            checkpoint.report = (!ok).then_some(crate::live::Phase::Blocked);
+                            checkpoint.feedback.timing(&gestures, started.elapsed());
+                        }
                         #[cfg(not(windows))]
                         let native_receipt = false;
                         if ok {receipts.record(effect, &fields);} else {receipts.invalidate();}
                         let has_facts = native_receipt || !fields.as_object().is_none_or(|m|m.is_empty());
                         checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()));
-                        if !ok || !matches!(c.name.as_str(), "observe" | "update_plan") {
-                            checkpoint.feedback.timing(&gestures, started.elapsed());
-                        }
                     }
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
@@ -3111,7 +3108,7 @@ async fn execute_loop(
                             Err("clipboard_changed")
                         } else if !receipts.verified() {
                             Err("missing_readback")
-                        } else { checkpoint.todo.report(&report, true).map(|(_,summary)|summary) };
+                        } else { live_todo::report(&report, true).map(|(_,summary)|summary) };
                         match completion {
                             Ok(summary)=>{
                                 checkpoint.report = Some(crate::live::Phase::Done);

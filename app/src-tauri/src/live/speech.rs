@@ -190,7 +190,7 @@ impl Session {
     fn voice_input(&self) -> Option<Input> {
         let q = &self.dialogue;
         let turn = q.queue.front()?;
-        let task=self.job.as_ref().filter(|j| j.card.phase!=Phase::Cancelled).map(|j|{
+        let task=self.job.as_ref().filter(|j| !j.card.phase.terminal()).map(|j|{
             let c=&j.card;
             json!({"objective":short(&c.task.objective,500),"phase":c.phase,"recent_steps":c.steps.iter().rev().take(4).map(|s|short(s,140)).collect::<Vec<_>>(),"result":short(&c.result,250)})
         });
@@ -456,11 +456,13 @@ mod tests {
         assert_eq!(todo["speech"][0][1]["terms"], json!({"折社率":"折射率"}));
         run.checkpoint.report = Some(Phase::Done);
         s.finish(run, Ok("已完成".into()));
-        s.enqueue("把前一句原样抄下来".into()).unwrap();
-        assert_eq!(
-            json!(s.poll().unwrap().checkpoint.todo)["speech"],
-            json!([])
-        );
+        let next = s.hear("mic", "把前一句原样抄下来".into(), None).unwrap();
+        assert!(next.context["current"].is_null());
+        assert!(next.context["recent_latest_first"][0].as_str().unwrap().contains("已完成"));
+        s.resolve_voice(next.id, Ok(r#"{"recipient":"fairy","action":"task"}"#));
+        let next = json!(s.poll().unwrap().checkpoint.todo);
+        assert_eq!(next["speech"][0][1]["terms"], json!({}));
+        assert_eq!(next["requests"], json!(["把前一句原样抄下来"]));
     }
 
     #[test]

@@ -63,12 +63,17 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
-        self.todo = Default::default();
-        self.deliveries = Default::default();
-        #[cfg(any(windows, target_os = "macos"))]
-        {
-            self.memory = Default::default();
-        }
+        // Preserve dialogue and unique snapshot numbering, never a previous
+        // task's targets, queued actions, receipts or execution budget.
+        *self = Self {
+            completed_prefix: self.messages.len(),
+            messages: std::mem::take(&mut self.messages),
+            generation: self.generation,
+            turn: Turn { starts: std::mem::take(&mut self.turn.starts), ..Default::default() },
+            #[cfg(any(windows, target_os = "macos"))]
+            edits: self.edits.clone(),
+            ..Default::default()
+        };
     }
 
     pub(crate) fn receive(
@@ -85,10 +90,6 @@ impl LiveCheckpoint {
             self.preloaded = None;
         }
         if !interrupted {
-            // A suspended task still needs its full call/reply suffix.
-            if self.todo.is_new() {
-                self.completed_prefix = self.messages.len();
-            }
             self.steps = 0;
             self.elapsed = Duration::ZERO;
             self.todo.responsive = false;

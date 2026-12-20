@@ -37,33 +37,31 @@ pub(super) fn report_status(args: &Value) -> crate::live::Phase {
         Some("partial") => Phase::Partial,
         Some("blocked") => Phase::Blocked,
         _ if missing => Phase::Blocked,
+        _ if args["all_done"] == false => Phase::Partial,
         None | Some("done") => Phase::Done,
-        _ => Phase::Replied,
+        _ => Phase::Blocked,
     }
 }
 
-impl Todo {
-    /// Both explicit and predeclared reports close the same current plan.
-    /// Only explicit replies can describe a partial result or a blocker.
-    pub(super) fn report(&mut self, args:&Value, conditional:bool)
-        -> Result<(crate::live::Phase,String), &'static str> {
-        let status=report_status(args);
-        if conditional || status==crate::live::Phase::Done {
-            return self.complete(args).map(|text|(status,text));
-        }
-        let summary=args["summary"].as_str().unwrap_or("").trim();
-        let missing=args["incomplete"].as_str().unwrap_or("").trim();
-        let text=if summary.is_empty() {missing.to_owned()}
-            else if args["status"].is_null() && !missing.is_empty() && !summary.contains(missing) {
-                format!("{summary} {missing}")
-            } else { summary.to_owned() };
-        if text.is_empty() {return Err("missing_summary");}
-        Ok((status,text))
+// The plan is a reminder, not a second completion protocol. A predeclared
+// result still requires an affirmative claim and verified tool receipts.
+pub(super) fn report(args: &Value, conditional: bool) -> Result<(crate::live::Phase, String), &'static str> {
+    let status = report_status(args);
+    if conditional && (status != crate::live::Phase::Done || args["all_done"] != true) {
+        return Err("open_items");
     }
+    let summary = args["summary"].as_str().unwrap_or("").trim();
+    let missing = args["incomplete"].as_str().unwrap_or("").trim();
+    let text = if summary.is_empty() { missing.to_owned() }
+        else if !missing.is_empty() && !summary.contains(missing) { format!("{summary} {missing}") }
+        else { summary.to_owned() };
+    if text.is_empty() { return Err("missing_summary"); }
+    Ok((status, text))
+}
 
+impl Todo {
     pub(crate) fn objective(&self) -> String {self.requests.join("\n")}
 
-    pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
@@ -164,28 +162,6 @@ impl Todo {
         self.items = items;
         self.needs_revision = false;
         Ok("已更新目标和进度清单。".into())
-    }
-
-    /// The model names which open tasks its conditional report covers.
-    /// A one-item request is implicit. Never mutate on a rejected report.
-    pub(super) fn complete(&mut self, report: &Value) -> Result<String, &'static str> {
-        let summary = report["summary"].as_str().map(str::trim).filter(|v| !v.is_empty())
-            .ok_or("missing_summary")?;
-        if report_status(report) != crate::live::Phase::Done {return Err("incomplete");}
-        if self.needs_revision || self.items.is_empty() {return Err("revision");}
-        if report.get("all_done").is_some_and(|v| v != true) {return Err("open_items");}
-        let covers = match report.get("completes") {
-            None if report["all_done"] == true => (1..=self.items.len()).collect(),
-            None if self.items.len()==1 => vec![1],
-            Some(v) => serde_json::from_value::<Vec<usize>>(v.clone()).map_err(|_|"invalid_items")?,
-            None => vec![],
-        };
-        if covers.iter().any(|n| *n==0 || *n>self.items.len())
-            || self.items.iter().enumerate().any(|(i,item)| item.status!=Status::Done && !covers.contains(&(i+1))) {
-            return Err("open_items");
-        }
-        for i in covers {self.items[i-1].status=Status::Done;}
-        Ok(summary.to_owned())
     }
 
     // A reminder on the outgoing copy only. It must never be folded into old
@@ -537,49 +513,14 @@ mod tests {
         use crate::live::Phase;
         assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
         assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
-        assert_eq!(report_status(&json!({"status":"replied"})), Phase::Replied);
-        assert_eq!(report_status(&json!({"summary":"完成"})), Phase::Done);
-        let mut t=Todo::default();
-        t.receive(&["准备材料".into()]);
-        for status in ["partial","blocked","replied"] {
-            assert!(t.complete(&json!({"summary":"进展","all_done":true,"status":status})).is_err());
+        assert_eq!(report(&json!({"summary":"完成"}),false).unwrap().0, Phase::Done);
+        for status in ["partial","blocked"] {
+            assert!(report(&json!({"summary":"进展","all_done":true,"status":status}),true).is_err());
         }
-        assert_eq!(json!(t)["items"][0]["status"],"pending");
-    }
-
-    #[test]
-    fn reports_use_the_same_goal_and_do_not_erase_pending_items() {
-        let mut task=Todo::default();
-        task.receive(&["编辑并保存".into()]);
-        task.update(&json!({"items":[{"task":"编辑","status":"done"},"保存"]})).unwrap();
-        for conditional in [false,true] {
-            assert!(task.report(&json!({"summary":"完成"}),conditional).is_err());
-        }
-        assert_eq!(task.report(&json!({"summary":"编辑完成","status":"partial"}),false).unwrap().0,crate::live::Phase::Partial);
-        assert_eq!(task.items[1].status,Status::Pending);
-        task.receive(&["先不保存".into()]);
-        assert!(task.report(&json!({"summary":"已保存","all_done":true}),true).is_err());
-    }
-
-    #[test]
-    fn conditional_summary_needs_complete_and_current_todo() {
-        let mut t=Todo::default();
-        t.receive(&["保存两张图片".into()]);
-        t.update(&json!({"items":["第一张","第二张"]})).unwrap();
-        let before=json!(t);
-        assert!(t.complete(&json!({"summary":"完成","completes":[1]})).is_err());
-        assert!(t.complete(&json!({"summary":"完成","completes":[1,2,3]})).is_err());
-        assert_eq!(before,json!(t));
-        assert!(t.complete(&json!({"summary":"完成","all_done":false})).is_err());
-        let initial = json!({"items":["一项","另一项"]});
-        t.update(&initial).unwrap();
-        assert!(t.complete(&json!({"summary":"完成","all_done":true})).is_ok());
-        t.update(&initial).unwrap();
-        let all=json!({"summary":"已保存","completes":[1,2]});
-        assert_eq!(t.complete(&all).unwrap(),"已保存");
-        assert_eq!(json!(t)["items"][1]["status"],"done");
-        t.receive(&["再另存一份".into()]);
-        assert!(t.complete(&all).is_err());
+        assert!(report(&json!({"summary":"进展","all_done":false}),true).is_err());
+        assert!(report(&json!({"summary":"进展"}),true).is_err());
+        assert!(report(&json!({"all_done":true}),true).is_err());
+        assert_eq!(report(&json!({"summary":"已保存","all_done":true}),true).unwrap().0, Phase::Done);
     }
 
     #[test]
