@@ -17,6 +17,10 @@ pub(in crate::computer) struct Watch {
     data: Arc<Mutex<Timeline>>,
     anchor: Option<Scene>,
     first_send: Option<Instant>,
+    last_send: Option<Instant>,
+    between_inputs: usize,
+    last_age_ms: Option<u128>,
+    pairs: usize,
     checks: usize,
     comparisons: usize,
     last_change: Option<usize>,
@@ -64,6 +68,10 @@ impl Watch {
             data,
             anchor: None,
             first_send: None,
+            last_send: None,
+            between_inputs: 0,
+            last_age_ms: None,
+            pairs: 0,
             checks: 0,
             comparisons: 0,
             last_change: None,
@@ -98,7 +106,9 @@ impl Watch {
             self.since = Instant::now();
             self.anchor = self.baseline();
         }
-        self.first_send.get_or_insert_with(Instant::now);
+        let sent = Instant::now();
+        self.first_send.get_or_insert(sent);
+        self.last_send = Some(sent);
     }
 
     pub(in crate::computer) fn check(
@@ -122,11 +132,40 @@ impl Watch {
         if self.anchor.is_none() {
             self.anchor = self.baseline();
         }
-        let Some(anchor) = &self.anchor else {
-            return Ok(());
+        // A compositor can stop producing frames when the UI settles.
+        // Consume changes recorded *between* inputs even if the next key is
+        // scheduled long after the last animation frame. A historical change
+        // can invalidate a queued action, never prove a successful effect.
+        let during_gap = |s: &Scene| {
+            self.last_send.is_some_and(|at| s.at > at)
+                && now.saturating_duration_since(s.at) <= HISTORY
         };
+        let expect_change = spec["expect"] == "change";
         let pair = {
-            let data = self.data.lock().unwrap();
+            let mut data = self.data.lock().unwrap();
+            data.active_until = Some(now + Duration::from_secs(2));
+            if self.anchor.is_none() && self.last_send.is_some() && !expect_change {
+                // Cold start: compare subsequent movement from the first
+                // frame of this burst, never from a different window.
+                self.anchor = data
+                    .scenes
+                    .iter()
+                    .rev()
+                    .take_while(|s| self.matches(s))
+                    .take_while(|s| {
+                        s.at > self.since && s.at <= now && now.duration_since(s.at) <= HISTORY
+                    })
+                    .last()
+                    .cloned();
+            }
+            let Some(anchor) = &self.anchor else {
+                return Ok(());
+            };
+            self.last_age_ms = data
+                .scenes
+                .back()
+                .filter(|s| self.matches(s))
+                .map(|s| now.saturating_duration_since(s.at).as_millis());
             data.scenes
                 .iter()
                 .rev()
@@ -136,12 +175,19 @@ impl Watch {
                         && s.at > anchor.at
                         && s.at > self.since
                         && s.at <= now
-                        && now.duration_since(s.at) <= FRESH * 2
+                        && (now.duration_since(s.at) <= FRESH * 2
+                            || (!expect_change && during_gap(s)))
                 })
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        let Some(newest) = pair.first().filter(|s| now.duration_since(s.at) <= FRESH) else {
+        let Some(anchor) = &self.anchor else {
+            return Ok(());
+        };
+        let Some(newest) = pair
+            .first()
+            .filter(|s| now.duration_since(s.at) <= FRESH || (!expect_change && during_gap(s)))
+        else {
             return Ok(());
         };
         let bounds = region(spec);
@@ -149,11 +195,13 @@ impl Watch {
             return Ok(());
         };
         self.comparisons += 1;
+        self.between_inputs += usize::from(now.duration_since(newest.at) > FRESH);
         self.last_change = Some(delta);
         // An isolated flash or one changed tile is not a scene replacement.
         let Some(prior) = pair.get(1) else {
             return Ok(());
         };
+        self.pairs += 1;
         let limit = if spec["expect"] == "stable" { 80 } else { 350 };
         let failed = if spec["expect"] == "change" && self.first_send.is_some() {
             let after = Duration::from_millis(spec["after_ms"].as_u64().unwrap_or(600));
@@ -177,6 +225,7 @@ impl Watch {
 
     pub(in crate::computer) fn stats(&self) -> Value {
         json!({"checks":self.checks,"anchor":self.anchor.is_some(),"comparisons":self.comparisons,
+            "between_inputs":self.between_inputs,"last_age_ms":self.last_age_ms,"pairs":self.pairs,
             "change_per_mille":self.last_change,"sent":self.first_send.is_some(),"interrupted":self.interrupted})
     }
 }
@@ -251,6 +300,41 @@ mod tests {
             .id += 1;
         assert!(watch.check_at(W, &Value::Null, now).is_ok());
         assert_eq!(watch.comparisons, 0);
+    }
+
+    #[test]
+    fn settled_transition_between_keys_is_not_lost_or_reused() {
+        let (mut watch, now) = sample_pair(45, 48);
+        let start = now - Duration::from_millis(400);
+        watch.first_send = Some(start);
+        watch.last_send = Some(start);
+        let next = now + Duration::from_millis(570);
+        assert!(watch.check_at(W, &Value::Null, next).is_err());
+        assert_eq!(watch.between_inputs, 1);
+        assert_eq!(watch.pairs, 1);
+        watch.last_send = Some(next);
+        assert!(
+            watch
+                .check_at(W, &Value::Null, next + Duration::from_millis(900))
+                .is_ok()
+        );
+        assert_eq!(watch.comparisons, 1);
+    }
+
+    #[test]
+    fn no_stale_no_change_verdict_or_single_flash_between_keys() {
+        for (a, b) in [(0, 0), (90, 0), (0, 90)] {
+            let (mut watch, now) = sample_pair(a, b);
+            watch.first_send = Some(now - Duration::from_secs(1));
+            watch.last_send = watch.first_send;
+            let later = now + Duration::from_millis(620);
+            assert!(
+                watch
+                    .check_at(W, &json!({"expect":"change"}), later)
+                    .is_ok()
+            );
+            assert!(watch.check_at(W, &Value::Null, later).is_ok());
+        }
     }
 
     #[test]
