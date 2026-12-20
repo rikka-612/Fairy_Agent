@@ -24,20 +24,13 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
     s.finish(first, Err("interrupted".into()));
     let mut second = s.poll().unwrap();
     let state = json!(second.checkpoint.todo);
-    assert_eq!(
-        state["requests"],
-        json!(["在报告里放一张图", "改到最后一页"])
-    );
+    assert!(state.get("requests").is_none());
     assert_eq!(state["goal"], "改到最后一页");
-    assert_eq!(state["needs_revision"], true);
     second.checkpoint.report = Some(Phase::Done);
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();
     let third = s.poll().unwrap();
-    assert_eq!(
-        json!(third.checkpoint.todo)["requests"],
-        json!(["找另一份文档"])
-    );
+    assert_eq!(json!(third.checkpoint.todo)["goal"], "找另一份文档");
 }
 
 #[test]
@@ -51,12 +44,9 @@ fn incomplete_deliveries_keep_the_users_goal() {
         s.finish(first, Ok("还缺出处".into()));
         assert_eq!(phase(&s, 0), status);
         assert_eq!(s.view().feedback, "还缺出处");
-        s.enqueue("你去查一下".into()).unwrap();
+        s.enqueue("查找出处并补全报告的数据和出处".into()).unwrap();
         let second = s.poll().unwrap();
-        assert_eq!(
-            json!(second.checkpoint.todo)["requests"],
-            json!(["给报告补上数据和出处", "你去查一下"])
-        );
+        assert_eq!(json!(second.checkpoint.todo)["goal"], "查找出处并补全报告的数据和出处");
     }
 }
 
@@ -159,12 +149,12 @@ fn speech_detection_holds_the_executor_without_enqueuing_partial_text() {
 fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
     let (mut s, run) = begin();
     s.enqueue("改成蓝色".into()).unwrap();
-    s.enqueue("只改标题".into()).unwrap();
+    s.enqueue("只把标题改成蓝色".into()).unwrap();
     assert!(s.poll().is_none());
     assert!(s.dispatch_ready(&run.key).is_err());
     s.finish(run, Ok("已经完成".into()));
     let next = s.poll().unwrap();
-    assert_eq!(next.goal, "改成蓝色\n只改标题");
+    assert_eq!(next.goal, "只把标题改成蓝色");
     assert!(s.view().tasks[0].result.is_empty());
     s.stop();
     s.finish(next, Ok("late".into()));
@@ -181,6 +171,6 @@ fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     assert!(view.recent.back().unwrap().contains("报告已修改"));
     s.enqueue("查找资料".into()).unwrap();
     let next = s.poll().unwrap();
-    assert_eq!(next.checkpoint.todo.objective(), "查找资料");
+    assert_eq!(json!(next.checkpoint.todo)["goal"], "查找资料");
     assert!(s.view().tasks[0].steps.is_empty());
 }

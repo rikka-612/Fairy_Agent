@@ -1,4 +1,4 @@
-//! One serial desktop writer per session. Original utterances stay in the checkpoint.
+//! One serial desktop writer per session. Only the latest resolved goal is pending.
 use crate::computer::LiveCheckpoint;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -97,7 +97,8 @@ pub(crate) struct View {
 }
 
 struct Utterance {
-    speech: Option<super::SpeechCue>,
+    responsive: Option<bool>,
+    fresh: bool,
     #[cfg(any(windows, target_os = "macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
     supplement: bool,
@@ -134,6 +135,7 @@ impl Run {
 pub(super) mod speech;
 
 struct InFlight {
+    plan: Value,
     key: String,
     stop: Arc<AtomicBool>,
 }
@@ -154,7 +156,7 @@ pub(super) struct Session {
     job: Option<Job>,
     recent: VecDeque<String>,
     question: String,
-    inbox: VecDeque<Utterance>,
+    inbox: Option<Utterance>,
     running: Option<InFlight>,
 }
 
@@ -185,10 +187,14 @@ impl Session {
             sequence: 0,
             job: None,
             recent: VecDeque::new(),
-            inbox: VecDeque::new(),
+            inbox: None,
             running: None,
             question: String::new(),
         }
+    }
+
+    pub fn has_context(&self) -> bool {
+        self.job.is_some() || self.inbox.is_some() || !self.recent.is_empty() || self.voice_busy()
     }
 
     fn question(&self) -> &str {
@@ -210,7 +216,7 @@ impl Session {
         View {
             board_version: self.board.version,
             feedback: self.feedback.clone(),
-            activity: if self.running.is_some() || !self.inbox.is_empty() {
+            activity: if self.running.is_some() || self.inbox.is_some() {
                 Activity::Working
             } else {
                 Activity::Waiting
@@ -226,7 +232,7 @@ impl Session {
             current: current.clone(),
             tasks: self.job.iter().map(|j| j.card.clone()).collect(),
             recent: self.recent.clone(),
-            pending: self.inbox.len(),
+            pending: usize::from(self.inbox.is_some()),
             dispatch_held: self.voice_busy() || self.inbox.iter().any(|u| !u.supplement),
             executing: self.running.as_ref().and(current),
             question: self.question().into(),
@@ -246,48 +252,35 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.interrupt();
-        self.question.clear();
-        self.feedback.clear();
-        self.queue_line(text, window, false);
+        self.queue_goal(text.to_owned(), window, false, false, None);
         Ok(())
     }
 
-    fn queue_line(
-        &mut self,
-        text: &str,
-        window: Option<crate::computer::WindowTarget>,
-        supplement: bool,
-    ) {
+    fn queue_goal(&mut self, text: String, window: Option<crate::computer::WindowTarget>,
+                  fresh: bool, supplement: bool, responsive: Option<bool>) {
+        if !supplement { self.interrupt(); }
+        self.question.clear();
+        self.feedback.clear();
         self.board.expire();
-        self.inbox.push_back(Utterance {
-            speech: None,
+        let pending = self.inbox.take();
+        self.inbox = Some(Utterance {
+            fresh: fresh || pending.as_ref().is_some_and(|u| u.fresh),
+            responsive: responsive.or_else(|| pending.and_then(|u| u.responsive)),
             #[cfg(any(windows, target_os = "macos"))]
             warmup: None,
             supplement,
             window,
-            text: text.to_owned(),
+            text,
         });
     }
 
     pub fn poll(&mut self) -> Option<Run> {
         self.sequence += 1;
-        if self.interactive || self.voice_busy() || self.running.is_some() || self.inbox.is_empty()
-        {
-            return None;
-        }
-        let last = self.inbox.back_mut()?;
-        let window = last.window;
-        #[cfg(any(windows, target_os = "macos"))]
-        let warmup = last.warmup.take();
-        let mut lines = Vec::new();
-        let mut speech = Vec::new();
-        for input in self.inbox.drain(..) {
-            remember(&mut self.recent, format!("你 · {}", input.text));
-            speech.push(input.speech);
-            lines.push(input.text);
-        }
-        let goal = lines.join("\n");
+        if self.interactive || self.voice_busy() || self.running.is_some() { return None; }
+        let input = self.inbox.take()?;
+        let window = input.window;
+        let goal = input.text;
+        remember(&mut self.recent, format!("你 · {goal}"));
         if self
             .job
             .as_ref()
@@ -303,28 +296,32 @@ impl Session {
             })
         });
         let mut checkpoint = std::mem::take(&mut j.history);
-        let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
+        if input.fresh {
+            checkpoint.release_task();
+            j.card.steps.clear();
+        }
+        let continuing = !input.fresh && matches!(j.card.phase, Phase::Running | Phase::Paused)
             && !j.card.task.objective.is_empty();
         if j.card.phase.terminal() {
             j.card.steps.clear();
         }
-        checkpoint.receive(lines, window, continuing);
-        checkpoint.todo.voice(speech);
+        checkpoint.receive(&goal, window, continuing, input.responsive);
         #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
-            checkpoint.warmup = warmup;
+            checkpoint.warmup = input.warmup;
         }
         self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        j.card.task.objective = checkpoint.todo.objective();
+        j.card.task.objective = goal.clone();
         j.card.revision = self.serial;
         j.card.task.app = self.foreground.clone();
         j.card.phase = Phase::Running;
         j.card.result.clear();
         j.card.question.clear();
         self.running = Some(InFlight {
+            plan: checkpoint.todo.plan(),
             key: key.clone(),
             stop: stop.clone(),
         });
@@ -373,7 +370,7 @@ impl Session {
         self.speaking = false;
         self.dialogue.reset_queue();
         self.feedback = "已停止，等你继续。".into();
-        self.inbox.clear();
+        self.inbox = None;
         self.interrupt();
         self.question.clear();
         if let Some(j) = &mut self.job
@@ -393,6 +390,12 @@ impl Session {
             j.card.task.app = name.into();
         }
     }
+    pub fn plan(&mut self, key: &str, plan: Value) {
+        if let Some(run) = self.running.as_mut().filter(|r| r.key == key && !r.stop.load(Ordering::SeqCst)) {
+            run.plan = plan;
+        }
+    }
+
     pub fn matches_run(&self, key: &str) -> bool {
         self.running.as_ref().is_some_and(|r| r.key == key)
     }

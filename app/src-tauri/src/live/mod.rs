@@ -19,14 +19,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, ipc::Channel};
 
-// Keep the accepted transcript intact. The executor can compare these
-// suggestions with the actual window, later corrections and literal requests.
-#[derive(Default, serde::Serialize)]
-pub(crate) struct SpeechCue {
-    pub terms: std::collections::BTreeMap<String, String>,
-    pub responsive: Option<bool>,
-}
-
 #[derive(Default)]
 pub(crate) struct Service(
     Mutex<Host>,
@@ -396,17 +388,19 @@ pub(crate) fn has_additions(app: &AppHandle, key: &str) -> bool {
         .is_some_and(|s| s.has_additions(key))
 }
 
-pub(crate) fn take_additions(app: &AppHandle, key: &str) -> Vec<(String, Option<SpeechCue>)> {
+pub(crate) fn take_addition(app: &AppHandle, key: &str) -> Option<(String, Option<bool>)> {
     let service = app.state::<Service>();
     let mut host = service.0.lock().unwrap();
-    let Some(s) = host.session.as_mut() else {
-        return vec![];
-    };
-    let additions = s.additions(key);
-    if !additions.is_empty() {
-        let _ = app.emit("live:state", s.view());
+    let s = host.session.as_mut()?;
+    let addition = s.addition(key)?;
+    let _ = app.emit("live:state", s.view());
+    Some(addition)
+}
+
+pub(crate) fn plan(app: &AppHandle, key: &str, items: serde_json::Value) {
+    if let Some(s) = app.state::<Service>().0.lock().unwrap().session.as_mut() {
+        s.plan(key, items);
     }
-    additions
 }
 
 pub(crate) fn voice_end(app: &AppHandle, session: u64, id: &str) {
@@ -443,18 +437,24 @@ fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String
     if let Some(v) = vision(app) {
         v.pulse(true);
     }
+    let mut first = None;
     let view = transact(app, session, |s| {
         s.interactive = false;
-        s.dialogue.reset_queue();
         s.speaking = false;
-        Trace::session(session).record(
-            "input_received",
-            json!({"source":"keyboard","bytes":message.len(),"target":trace::window(target)}),
-            || json!({"text": message}),
-        );
-        s.enqueue_at(message, target)?;
+        if message.trim().is_empty() { return Err("请输入指令".into()); }
+        if s.has_context() {
+            first = s.hear("keyboard", message, target);
+        } else {
+            Trace::session(session).record("input_received",
+                json!({"source":"keyboard","bytes":message.len(),"target":trace::window(target)}),
+                || json!({"text": message}));
+            s.enqueue_at(message, target)?;
+        }
         Ok(())
     })?;
+    if let Some(turn) = first {
+        tauri::async_runtime::spawn(route_speech(app.clone(), session, turn));
+    }
     Ok(view)
 }
 

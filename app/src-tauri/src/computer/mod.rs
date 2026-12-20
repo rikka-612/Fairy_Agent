@@ -1382,15 +1382,15 @@ async fn execute_loop(
         trace.event("speech_warmup_received",json!({"partials":prep.partials()}));
     }
     #[cfg(windows)]
-    let mut titles=warm.as_mut().and_then(|p|p.titles(checkpoint.todo.latest_request()));
+    let mut titles=warm.as_mut().and_then(|p|p.titles(checkpoint.todo.focus()));
     #[cfg(windows)]
-    if let Some(catalog)=warm.as_mut().and_then(|p|p.catalog(checkpoint.todo.latest_request(),target_app)) {
+    if let Some(catalog)=warm.as_mut().and_then(|p|p.catalog(checkpoint.todo.focus(),target_app)) {
         trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms,"speech":true}));
         checkpoint.preloaded=Some(catalog);
     }
     #[cfg(windows)]
     let mut preview=if is_live && checkpoint.feedback.requests==0 && root.is_some() && checkpoint.preloaded.is_none() {
-        live_preload::start(app,checkpoint.todo.latest_request(),target_app,checkpoint.generation)
+        live_preload::start(app,checkpoint.todo.focus(),target_app,checkpoint.generation)
     }else{None};
     let mut surface = root;
     #[cfg(windows)]
@@ -1548,11 +1548,10 @@ async fn execute_loop(
             }
             let mut supplemented = false;
             if is_live {
-                let additions = crate::live::take_additions(app, task_id);
-                supplemented = !additions.is_empty();
-                if supplemented {
-                    trace.event("voice_supplement_applied", json!({"count":additions.len()}));
-                    let text = checkpoint.todo.supplement(additions);
+                if let Some((text,pace)) = crate::live::take_addition(app, task_id) {
+                    supplemented = true;
+                    trace.event("voice_supplement_applied", json!({}));
+                    checkpoint.todo.receive(&text,pace);
                     #[cfg(windows)]
                     {preview=None;checkpoint.preloaded=None;titles=None;}
                     msgs.push(json!({"role":"user","content":text}));
@@ -1639,7 +1638,7 @@ async fn execute_loop(
                         resources.push_str(&format!("\n本机桌面路径（系统读取）：{}。",desktop.display()));
                     }
                     #[cfg(windows)]
-                    resources.push_str(&titles.take().unwrap_or_else(||platform::window_choices(&checkpoint.todo.focus())));
+                    resources.push_str(&titles.take().unwrap_or_else(||platform::window_choices(checkpoint.todo.focus())));
                 }
                 checkpoint.feedback.requests += 1;
                 checkpoint.memory.project(&mut input, &mut resources, trace);
@@ -1962,6 +1961,7 @@ async fn execute_loop(
                     }
                     if is_live && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
+                        if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                         if change.is_err() {receipts.invalidate();}
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
@@ -2799,6 +2799,7 @@ async fn execute_loop(
                             effect = Effect::Read;
                             match checkpoint.todo.update(&args) {
                                 Ok(message) => {
+                                    crate::live::plan(app,task_id,checkpoint.todo.plan());
                                     trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
                                     (true, message)
                                 }
@@ -3062,6 +3063,7 @@ async fn execute_loop(
                         }
                         if let Some(plan)=ext.plan {
                             let change=checkpoint.todo.update(&plan);
+                            if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                             if change.is_err(){receipts.invalidate();}
                             trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                                 json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
@@ -3093,16 +3095,17 @@ async fn execute_loop(
                     if is_live && flight.is_none() && pending.peek().is_none() && let Some(report)=step.success() {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
-                        let additions=crate::live::take_additions(app,task_id);
+                        let addition=crate::live::take_addition(app,task_id);
                         // The final action can be an intentional return to the
                         // destination. Only an exact foreground match establishes
                         // that result. Unplanned transfers still require a rebind.
                         let returned = ok && effect == Effect::Window
                             && checkpoint.next_window.as_ref().is_some_and(|(_, w)|
                                 live_window::visible(*w) && live_window::active(*w) == *w);
-                        let completion=if !additions.is_empty() {
-                            trace.event("voice_supplement_applied",json!({"count":additions.len()}));
-                            msgs.push(json!({"role":"user","content":checkpoint.todo.supplement(additions)}));
+                        let completion=if let Some((text,pace))=addition {
+                            trace.event("voice_supplement_applied",json!({}));
+                            checkpoint.todo.receive(&text,pace);
+                            msgs.push(json!({"role":"user","content":text}));
                             Err("new_input")
                         } else if (interrupted && !returned) || dialog || root.map(live_window::active)!=surface {
                             Err("failed_or_window_changed")

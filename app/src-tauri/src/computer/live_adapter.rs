@@ -18,7 +18,7 @@ pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
 
 #[derive(Default)]
 struct Turn {
-    input: Vec<String>,
+    input: Option<String>,
     starts: VecDeque<usize>,
     focus: Option<WindowTarget>,
     interrupted: bool,
@@ -77,9 +77,10 @@ impl LiveCheckpoint {
 
     pub(crate) fn receive(
         &mut self,
-        lines: Vec<String>,
+        goal: &str,
         target: Option<WindowTarget>,
         interrupted: bool,
+        responsive: Option<bool>,
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
@@ -93,9 +94,9 @@ impl LiveCheckpoint {
             self.todo.responsive = false;
             self.feedback = Default::default();
         }
-        self.todo.receive(&lines);
+        self.todo.receive(goal, responsive);
         let turn = &mut self.turn;
-        turn.input.extend(lines);
+        turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
         turn.interrupted = interrupted;
         self.report = None;
@@ -119,7 +120,7 @@ impl LiveCheckpoint {
         } else {
             self.messages[0] = initial[0].clone();
         }
-        if !state.input.is_empty() {
+        if let Some(line) = state.input.take() {
             state.starts.push_back(self.messages.len());
             while state.starts.len() > 12 || (state.starts.len() > 2 && self.messages.len() > 128) {
                 state.starts.pop_front();
@@ -133,9 +134,7 @@ impl LiveCheckpoint {
             if state.interrupted {
                 self.messages.push(json!({"role":"user","content":"（系统）用户在执行中补充了要求。以新要求为准，保留已产生的结果，先核对未确认的操作。"}));
             }
-            for line in state.input.drain(..) {
-                self.messages.push(json!({"role":"user","content":line}));
-            }
+            self.messages.push(json!({"role":"user","content":line}));
         }
         self.drop_old_images();
         if let Some(name) = self.switching_to.take() {
@@ -420,13 +419,13 @@ mod tests {
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"initial"}),
         ];
-        cp.receive(vec!["initial".into()], None, false);
+        cp.receive("initial", None, false, None);
         cp.prepare(initial.clone());
         cp.messages
             .push(json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}));
         cp.messages
             .push(json!({"role":"tool","tool_call_id":"a","content":"receipt"}));
-        cp.receive(vec!["用户已挪动标题".into()], None, true);
+        cp.receive("用户已挪动标题", None, true, None);
         cp.prepare(initial.clone());
         assert_eq!(cp.messages[..2], initial[..]);
         assert_eq!(cp.messages[3]["content"], "receipt");
