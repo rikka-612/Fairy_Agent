@@ -29,6 +29,8 @@ pub(crate) struct Todo {
 }
 
 impl Todo {
+    pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
+
     pub(super) fn receive(&mut self, lines: &[String]) {
         if self.requests.is_empty() {
             self.goal = lines.join("\n");
@@ -122,7 +124,9 @@ impl Todo {
             );
         }
         body.push_str(&format!("最终目标：{}\n", self.goal));
-        for (i,item) in self.items.iter().enumerate() {
+        let implicit = self.items.len() == 1 && self.items[0].task == self.goal
+            && self.items[0].status == Status::Pending;
+        for (i,item) in self.items.iter().enumerate().filter(|_| !implicit) {
             let state = match item.status {
                 Status::Pending => "待办",
                 Status::InProgress => "进行中",
@@ -135,7 +139,7 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。本批将完成交付时随动作提交 on_success，all_done=true 表示本批成功即满足全部要求，仍有待办时不填 on_success。已有充分回执时直接 finish，简短汇报。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
+        body.push_str("以最新原话和实际回执为准。若只差汇报，立即 finish，一句话给结果。还有缺口就只补该项。能一次交付时先写 steps，末尾附 on_success（summary 和 all_done=true），省去收尾往返。");
         input.push(json!({"role":"user","content":body}));
     }
 }

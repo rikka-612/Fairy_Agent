@@ -475,7 +475,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
             )
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
-                "type":"object","description":"本次能交付全部剩余要求时填写，回读成功即汇报。合批只在最外层填写。",
+                "type":"object","description":"预计成功后只差汇报时填写。回读成功自动结束，失败继续处理。合批只在最外层填写。",
                 "properties":{"summary":{"type":"string","description":"简短说明已知结果，不预填未知事实"},
                     "all_done":{"type":"boolean","description":"本批成功即可完成整个清单，含同批 plan 中的所有要求"}},
                 "required":["summary","all_done"]
@@ -530,7 +530,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。末步保存或复制可在顶层附 on_success，回读成功直接汇报。失败或打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。先生成 steps。能交付全部要求时在最外层附 on_success，读回成功直接汇报。失败或打断时保留已执行结果。"
     ));
     f["parameters"]["properties"]["observe"]["description"] = json!(
         "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"

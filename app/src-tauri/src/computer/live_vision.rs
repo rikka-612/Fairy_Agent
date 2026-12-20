@@ -153,6 +153,14 @@ impl Vision {
         data.trim(at);
     }
 
+    // A visual epoch is only a freshness veto. Driver IDs and native
+    // document bindings always come from real driver and document reads.
+    pub(super) fn epoch(&self, target: WindowTarget) -> Option<(usize, usize, Instant)> {
+        let data = self.data.lock().unwrap();
+        let (w, _, at, _) = data.current.as_ref()?;
+        (*w == target && at.elapsed() <= FRESH).then_some((data.changes, data.errors, *at))
+    }
+
     pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
         json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,

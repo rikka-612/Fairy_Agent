@@ -632,6 +632,9 @@ async fn capture(
                     }
                 }
                 Partial(text) => {
+                    if let Some(session)=live {
+                        crate::live::speech_partial(&app,session,&id,&text);
+                    }
                     send(Event::Partial(if live.is_some() { text } else { format!("{prior}{text}") }))?
                 }
                 Final { text, more } => {

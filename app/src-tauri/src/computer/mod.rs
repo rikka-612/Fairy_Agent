@@ -40,6 +40,8 @@ mod live_stream;
 mod live_preload;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_vision;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod live_warmup;
 pub(crate) mod live_recommend;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;
@@ -1378,8 +1380,19 @@ async fn execute_loop(
     let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
     use crate::live::trace::window as trace_window;
     let root = checkpoint.window.filter(|_| is_live);
+    let mut warm=checkpoint.warmup.take().filter(|_| direct && checkpoint.feedback.requests==0 && root.is_some());
+    if let Some(prep)=warm.as_ref() {
+        trace.event("speech_warmup_received",json!({"partials":prep.partials()}));
+    }
     #[cfg(windows)]
-    let mut preview=if direct && checkpoint.feedback.requests==0 && root.is_some() {
+    let mut titles=warm.as_mut().and_then(|p|p.titles(checkpoint.todo.latest_request()));
+    #[cfg(windows)]
+    if let Some(catalog)=warm.as_mut().and_then(|p|p.catalog(checkpoint.todo.latest_request(),target_app)) {
+        trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms,"speech":true}));
+        checkpoint.preloaded=Some(catalog);
+    }
+    #[cfg(windows)]
+    let mut preview=if direct && checkpoint.feedback.requests==0 && root.is_some() && checkpoint.preloaded.is_none() {
         live_preload::start(app,checkpoint.todo.latest_request(),target_app,checkpoint.generation)
     }else{None};
     let mut surface = root;
@@ -1531,7 +1544,7 @@ async fn execute_loop(
                     trace.event("voice_supplement_applied", json!({"count":additions.len()}));
                     checkpoint.todo.receive(&additions);
                     #[cfg(windows)]
-                    {preview=None;checkpoint.preloaded=None;}
+                    {preview=None;checkpoint.preloaded=None;titles=None;}
                     msgs.push(json!({"role":"user","content":additions.join("\n")}));
                 }
                 if let Some(batch)=checkpoint.pending_batch.take() {
@@ -1548,7 +1561,7 @@ async fn execute_loop(
             let mut input = if direct {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot)
+                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix)
             } else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
             if direct {
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
@@ -1572,7 +1585,7 @@ async fn execute_loop(
                         resources.push_str(&format!("\n本机桌面路径（系统读取）：{}。",desktop.display()));
                     }
                     #[cfg(windows)]
-                    resources.push_str(&platform::window_choices(&checkpoint.todo.focus()));
+                    resources.push_str(&titles.take().unwrap_or_else(||platform::window_choices(&checkpoint.todo.focus())));
                 }
                 checkpoint.feedback.requests += 1;
                 checkpoint.todo.remind(&mut input, target_app, &resources);
@@ -2010,7 +2023,15 @@ async fn execute_loop(
                                             let pinned: Option<WindowTarget>=None;
                                             let pinned = if is_live { surface } else { pinned };
                                             if let Some(t)=pinned {
-                                                let read=desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop);
+                                                let prepared=warm.take().and_then(|mut p| {
+                                                    if dialog || round!=0 || !include_screenshot || query.is_some() || since.is_some()
+                                                        || crate::live::has_additions(app,task_id) {return None;}
+                                                    p.take_view(vision.as_ref()?,t,trace)
+                                                });
+                                                let read=async {
+                                                    if let Some(obs)=prepared {Ok(obs)}
+                                                    else {desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await}
+                                                };
                                                 #[cfg(windows)]
                                                 let read=if direct && !dialog && !native.inspection && !live_browser {
                                                     let (result,doc)=tokio::join!(read,window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop));
@@ -2332,7 +2353,13 @@ async fn execute_loop(
                             )
                             .await
                             {
-                                Ok((s, data, preview)) => { fields = data; next_image = preview; (true, s) },
+                                Ok((s, data, preview)) => {
+                                    #[cfg(windows)]
+                                    if direct && args.get("image_ref").is_some() && let Some(catalog)=&checkpoint.preloaded {
+                                        catalog.remember(&mut checkpoint.deliveries);
+                                    }
+                                    fields = data; next_image = preview; (true, s)
+                                },
                                 Err(e) => (false, e),
                             }
                         }

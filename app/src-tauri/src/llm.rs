@@ -1591,6 +1591,9 @@ impl Llm {
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
         crate::live::trace::transport("model_stream_finished", || json!({
             "api":"chat","model":model,"ttft_ms":ttft,"duration_ms":started.elapsed().as_millis(),
+            "prompt_tokens":last_usage.as_ref().and_then(|v|v["prompt_tokens"].as_u64()),
+            "cached_tokens":last_usage.as_ref().and_then(|v|v["prompt_cache_hit_tokens"].as_u64().or_else(||v["prompt_tokens_details"]["cached_tokens"].as_u64())),
+            "reasoning_tokens":last_usage.as_ref().and_then(|v|v["completion_tokens_details"]["reasoning_tokens"].as_u64()),
             "first_tool_ms":first_tool_ms,"tool_argument_bytes":calls.iter().map(|c|c.args.len()).sum::<usize>(),
             "finish_only":calls.len()==1 && calls[0].name=="finish",
         }));
@@ -1804,6 +1807,9 @@ impl Llm {
         crate::log!("llm responses stream ({provider}/{model}): ttft={:?}ms total={}ms", acc.ttft, started.elapsed().as_millis());
         crate::live::trace::transport("model_stream_finished", || json!({
             "api":"responses","model":model,"ttft_ms":acc.ttft,"duration_ms":started.elapsed().as_millis(),
+            "prompt_tokens":acc.usage.as_ref().and_then(|v|v["input_tokens"].as_u64()),
+            "cached_tokens":acc.usage.as_ref().and_then(|v|v["input_tokens_details"]["cached_tokens"].as_u64()),
+            "reasoning_tokens":acc.usage.as_ref().and_then(|v|v["output_tokens_details"]["reasoning_tokens"].as_u64()),
             "first_tool_ms":acc.first_tool_ms,"tool_argument_bytes":acc.calls.iter().map(|c|c.args.len()).sum::<usize>(),
             "finish_only":acc.calls.len()==1 && acc.calls[0].name=="finish",
         }));

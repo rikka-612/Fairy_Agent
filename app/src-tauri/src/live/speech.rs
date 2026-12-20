@@ -43,12 +43,16 @@ pub(in crate::live) const PROMPT: &str = r#"你是 Fairy 的语音对话判断�
 
 #[derive(Default)]
 pub(in crate::live) struct Dialogue {
+    #[cfg(any(windows, target_os = "macos"))]
+    warmup: Option<crate::computer::live_warmup::Warmup>,
     queue: VecDeque<Final>,
     next: u64,
     last: Option<Instant>,
     aside: u32,
 }
 struct Final {
+    #[cfg(any(windows, target_os = "macos"))]
+    warmup: Option<crate::computer::live_warmup::Warmup>,
     id: u64,
     recording: String,
     text: String,
@@ -62,6 +66,14 @@ pub(in crate::live) struct Input {
 impl Dialogue {
     pub(in crate::live) fn reset_queue(&mut self) {
         self.queue.clear();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.warmup = None;
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(in crate::live) fn clear_partial(&mut self) {
+        self.warmup = None;
     }
     pub(super) fn engaged(&mut self) {
         self.last = Some(Instant::now());
@@ -97,6 +109,36 @@ fn parse(raw: &str, spoken: &str) -> Option<Decision> {
 }
 
 impl Session {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(in crate::live) fn prepare_voice(
+        &mut self,
+        app: &tauri::AppHandle,
+        text: &str,
+        partial: bool,
+    ) {
+        if self.direct && !text.trim().is_empty() {
+            self.dialogue
+                .warmup
+                .get_or_insert_with(Default::default)
+                .update(app, self.id, text, partial);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(in crate::live) fn capture_voice(
+        &mut self,
+        vision: Option<Arc<crate::computer::live_vision::Vision>>,
+        window: Option<crate::computer::WindowTarget>,
+    ) {
+        if self.running.is_none()
+            && self.inbox.is_empty()
+            && self.dialogue.queue.is_empty()
+            && let (Some(prep), Some(v), Some(w)) = (&mut self.dialogue.warmup, vision, window)
+            && !w.is_desktop()
+        {
+            prep.capture(self.id, v, w);
+        }
+    }
     pub(super) fn voice_busy(&self) -> bool {
         self.speaking || !self.dialogue.queue.is_empty()
     }
@@ -112,6 +154,8 @@ impl Session {
         let q = &mut self.dialogue;
         q.next += 1;
         q.queue.push_back(Final {
+            #[cfg(any(windows, target_os = "macos"))]
+            warmup: q.warmup.take(),
             id: q.next,
             recording: recording.to_string(),
             text,
@@ -156,7 +200,17 @@ impl Session {
             } else {
                 log.record("input_received",json!({"source":"voice","bytes":d.quote.len(),"target":trace::window(turn.target),"recording":turn.recording,"ticket":id,"action":d.action}),||json!({"text":d.quote}));
                 self.dialogue.engaged();
+                #[cfg(any(windows, target_os = "macos"))]
+                let before = self.inbox.len();
                 notice = self.apply_voice(d, turn.target);
+                #[cfg(any(windows, target_os = "macos"))]
+                if self.direct
+                    && self.inbox.len() > before
+                    && let Some(line) = self.inbox.back_mut()
+                    && !line.supplement
+                {
+                    line.warmup = turn.warmup;
+                }
             }
         } else {
             log.event("voice_decision_failed",json!({"ticket":id,"error":raw.err().unwrap_or("invalid_decision"),"elapsed_ms":turn.at.elapsed().as_millis()}));
@@ -219,8 +273,8 @@ impl Session {
         reply
     }
 
-    pub(in crate::live) fn has_additions(&self,key:&str)->bool {
-        self.matches_run(key) && self.inbox.front().is_some_and(|u|u.supplement)
+    pub(in crate::live) fn has_additions(&self, key: &str) -> bool {
+        self.matches_run(key) && self.inbox.front().is_some_and(|u| u.supplement)
     }
 
     pub(in crate::live) fn additions(&mut self, key: &str) -> Vec<String> {
@@ -268,6 +322,43 @@ mod tests {
             Ok(&json!({"recipient":"fairy","action":action,"reply":"还在保存"}).to_string()),
         )
         .1
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn warmup_only_follows_its_own_authorized_utterance() {
+        let mut s = Session::new(17, "Chrome".into());
+        s.direct = true;
+        s.dialogue.warmup = Some(Default::default());
+        assert!(s.poll().1.is_none());
+        let first = s.hear("mic", "请帮我取图".into(), None).unwrap();
+        s.dialogue.warmup = Some(Default::default());
+        assert!(s.hear("mic", "小陈你等下".into(), None).is_none());
+        s.resolve_voice(first.id, Ok(r#"{"recipient":"fairy","action":"task"}"#));
+        assert!(s.poll().1.is_none());
+        s.resolve_voice(
+            first.id + 1,
+            Ok(r#"{"recipient":"other","action":"ignore"}"#),
+        );
+        let run = s.poll().1.unwrap();
+        assert_eq!(run.goal, "请帮我取图");
+        assert!(run.checkpoint.warmup.is_some());
+        s.finish(run, Ok("完成".into()));
+        s.enqueue("下一个任务".into()).unwrap();
+        assert!(s.poll().1.unwrap().checkpoint.warmup.is_none());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn stopping_discards_partial_and_routing_reads() {
+        let mut s = Session::new(17, "Chrome".into());
+        s.direct = true;
+        s.dialogue.warmup = Some(Default::default());
+        let first = s.hear("mic", "请帮我取图".into(), None).unwrap();
+        s.dialogue.warmup = Some(Default::default());
+        s.stop();
+        assert!(s.dialogue.warmup.is_none());
+        s.resolve_voice(first.id, Ok(r#"{"recipient":"fairy","action":"task"}"#));
+        assert!(s.poll().1.is_none());
     }
     #[test]
     fn side_conversation_and_progress_checks_leave_the_writer_intact() {

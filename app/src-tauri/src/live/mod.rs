@@ -576,6 +576,20 @@ pub(crate) fn speech_started(app: &AppHandle, session: u64, id: &str) -> Result<
     })
     .map(|_| ())
 }
+// Speculation does not poll the session, publish partials, notify the
+// executor or call the routing model. Only a final can enqueue work.
+pub(crate) fn speech_partial(app:&AppHandle, session:u64,id:&str,text:&str) {
+    #[cfg(any(windows,target_os="macos"))]
+    {
+        let service=app.state::<Service>();
+        let mut host=service.0.lock().unwrap();
+        if let Some(s)=host.session.as_mut().filter(|s|s.id==session && s.microphone.as_deref()==Some(id)){
+            s.prepare_voice(app,text,true);
+            if let Some(v)=&host.vision {v.pulse(false);}
+        }
+    }
+}
+
 pub(crate) fn speech_final(
     app: &AppHandle,
     session: u64,
@@ -588,7 +602,9 @@ pub(crate) fn speech_final(
     #[cfg(not(any(windows, target_os = "macos")))]
     let target = None;
     #[cfg(any(windows, target_os="macos"))]
-    if !text.trim().is_empty() && let Some(v)=vision(app) {v.pulse(true);}
+    let active_vision=vision(app);
+    #[cfg(any(windows, target_os="macos"))]
+    if !text.trim().is_empty() && let Some(v)=&active_vision {v.pulse(true);}
     let mut first = None;
     transact(app, session, |s| {
         if s.microphone.as_deref() != Some(id) {
@@ -596,7 +612,15 @@ pub(crate) fn speech_final(
         }
         s.speaking = more;
         if !text.trim().is_empty() {
+            #[cfg(any(windows,target_os="macos"))]
+            {
+                s.prepare_voice(app,&text,false);
+                s.capture_voice(active_vision,target);
+            }
             first = s.hear(id, text, target);
+        } else {
+            #[cfg(any(windows,target_os="macos"))]
+            s.dialogue.clear_partial();
         }
         Ok(())
     })?;
@@ -691,6 +715,8 @@ fn close_mic(app: &AppHandle, session: u64, id: &str, cancel: bool) {
         }
         s.microphone = None;
         s.speaking = false;
+        #[cfg(any(windows,target_os="macos"))]
+        s.dialogue.clear_partial();
         if cancel {
             s.dialogue.reset_queue();
         }

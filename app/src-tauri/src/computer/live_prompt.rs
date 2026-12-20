@@ -26,11 +26,13 @@ fn receipt(text: &str) -> String {
     let mut steps = vec![];
     for line in text.lines() {
         let idx = line.split_whitespace().next().unwrap_or_default();
-        if idx
+        let numbered = idx
             .split_once('/')
             .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok())
-            && line.contains(" — ")
-        {
+            || idx
+                .strip_prefix('#')
+                .is_some_and(|n| n.parse::<usize>().is_ok());
+        if numbered && line.contains(" — ") {
             steps.push(short(line, 190));
         }
     }
@@ -91,6 +93,7 @@ pub(super) fn project(
     history: &[Value],
     trace: crate::live::trace::Trace<'_>,
     snapshot: Option<u64>,
+    completed_prefix: usize,
 ) -> Vec<Value> {
     if history.is_empty() {
         return vec![];
@@ -103,7 +106,9 @@ pub(super) fn project(
     } else {
         0
     };
-    let start = if keep > 0 { groups[keep] } else { 1 };
+    // The checkpoint sets this boundary between whole requests only. Project
+    // past results, not their stale UI trees, arguments or reasoning tokens.
+    let start = if keep > 0 { groups[keep] } else { 1 }.max(completed_prefix.min(history.len()));
     let mut input = vec![history[0].clone()];
     if start > 1 {
         let earlier = digest(&history[1..start]);
@@ -168,7 +173,7 @@ pub(super) fn project(
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
         "window_frame":window,"snapshot":snapshot,
-        "folded_groups":keep}),
+        "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":completed_prefix}),
     );
     input
 }
@@ -176,6 +181,25 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_completed_turns_lose_raw_calls_in_the_projection() {
+        let h = vec![
+            json!({"role":"system","content":"fixed"}),
+            json!({"role":"user","content":"保存两张图"}),
+            json!({"role":"assistant","reasoning_content":"old","tool_calls":[{"id":"1","function":{"name":"run_steps"}}]}),
+            json!({"role":"tool","tool_call_id":"1","content":"1/2 image_asset — img1\n#2 image_asset — img2"}),
+            json!({"role":"assistant","content":"已保存"}),
+            json!({"role":"user","content":"第二张放入表格"}),
+            json!({"role":"assistant","tool_calls":[{"id":"2","function":{"name":"observe"}}]}),
+            json!({"role":"tool","tool_call_id":"2","content":"fresh"}),
+        ];
+        let p = project(&h, Default::default(), None, 5);
+        assert!(p[1]["content"].as_str().unwrap().contains("img2"));
+        assert_eq!(p[2..], h[5..]);
+        assert!(!json!(p).to_string().contains("reasoning_content"));
+        assert_eq!(h[2]["reasoning_content"], "old");
+    }
+
     #[test]
     fn drops_stale_frames_but_retains_the_asset_preview() {
         let image = |title: &str| json!({"role":"user","content":[{"type":"text","text":title},{"type":"image_url"}]});
@@ -186,7 +210,7 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot);
+            let shown = project(&history, Default::default(), snapshot, 0);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
@@ -206,7 +230,7 @@ mod tests {
             h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
             h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
         }
-        let projected = project(&h, Default::default(), Some(11));
+        let projected = project(&h, Default::default(), Some(11), 0);
         assert!(projected.len() < 20);
         assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
         assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);

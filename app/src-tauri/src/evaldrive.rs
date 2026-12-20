@@ -141,7 +141,14 @@ fn run(app: &AppHandle, cmd: &Value) -> Value {
             let id = format!("final-{session}");
             let result = crate::live::voice_open(app, session, &id).and_then(|()| {
                 let result = crate::live::speech_started(app, session, &id)
-                    .and_then(|()| crate::live::speech_final(app, session, &id, s("message"), false));
+                    .and_then(|()| {
+                        if let Some(partials)=cmd["partials"].as_array(){
+                            for part in partials.iter().filter_map(Value::as_str) {
+                                crate::live::speech_partial(app,session,&id,part);
+                            }
+                        }
+                        crate::live::speech_final(app, session, &id, s("message"), false)
+                    });
                 crate::live::voice_end(app, session, &id);
                 result
             });

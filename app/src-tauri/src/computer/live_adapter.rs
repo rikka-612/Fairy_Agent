@@ -26,6 +26,9 @@ pub(super) struct DirectState {
 #[derive(Default)]
 pub(crate) struct LiveCheckpoint {
     pub(super) direct: Option<DirectState>,
+    #[cfg(any(windows,target_os="macos"))]
+    pub(crate) warmup: Option<crate::computer::live_warmup::Warmup>,
+
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
     pub(crate) todo: super::live_todo::Todo,
@@ -41,6 +44,7 @@ pub(crate) struct LiveCheckpoint {
     switching_to: Option<String>,
     pub(super) visited: std::collections::HashMap<String, WindowTarget>,
     pub(super) messages: Vec<Value>,
+    pub(super) completed_prefix: usize,
     pub(super) generation: u64,
     pub(super) steps: usize,
     pub(super) replans: usize,
@@ -70,6 +74,10 @@ impl LiveCheckpoint {
         #[cfg(windows)]
         {self.preloaded=None;}
         if !interrupted {
+            // A suspended task still needs its full call/reply suffix.
+            if self.todo.is_new() {
+                self.completed_prefix = self.messages.len();
+            }
             self.steps = 0;
             self.elapsed = Duration::ZERO;
             self.feedback = Default::default();
@@ -108,6 +116,7 @@ impl LiveCheckpoint {
                 state.starts.pop_front();
                 let trim = state.starts[0] - 1;
                 self.messages.drain(1..1 + trim);
+                self.completed_prefix = self.completed_prefix.saturating_sub(trim);
                 for start in &mut state.starts {
                     *start -= trim;
                 }

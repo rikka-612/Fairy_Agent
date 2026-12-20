@@ -235,7 +235,7 @@ pub(super) struct Recent {
 }
 impl Recent {
     pub(super) fn observe(&mut self, tool: &str, ok: bool, receipt: &str, fields: &Value) {
-        if matches!(tool, "observe" | "update_plan") {
+        if ok && matches!(tool, "observe" | "update_plan") {
             return;
         }
         self.confirmed.clear();
@@ -246,6 +246,7 @@ impl Recent {
                     "已从系统剪贴板读回图片，逐像素核对 RGBA 和透明度。再读剪贴板无法提供更强的像素证据。",
                 ),
                 ("file_bytes_match", "已从目标文件读回并逐字节比对。"),
+                ("output_verified", "已核对输出文件及写入结果。"),
                 ("saved", "应用已确认保存。"),
             ] {
                 if fields[field] == true {
@@ -291,7 +292,7 @@ pub(super) fn suggest(
         return (
             vec!["finish".into()],
             format!(
-                "\n最近一次操作的回读结果：{} 对照目标，交付齐全可直接 finish；仍有待办就继续处理。",
+                "\n最近一次操作的回读结果：{} 逐项对照用户要求。已交付则直接 finish，不另加美化、脚本、重开或重复检查。有明确缺项或反证才继续。",
                 recent.confirmed.join("")
             ),
         );
@@ -479,6 +480,20 @@ mod tests {
         assert!(recent.confirmed.is_empty());
     }
 
+    #[test]
+    fn verified_output_survives_refresh_but_not_another_change_or_failed_observation() {
+        let mut r = Recent::default();
+        let fields = json!({"output_verified":true});
+        for (tool, ok) in [("observe",false),("sheet_update",true),("run_command",false)] {
+            r.observe("document_output",true,"",&fields);
+            r.observe("observe",true,"",&Value::Null);
+            assert_eq!(r.confirmed.len(),1);
+            r.observe(tool,ok,"",&Value::Null);
+            assert!(r.confirmed.is_empty());
+        }
+        r.observe("document_output",true,"",&json!({"output_verified":false}));
+        assert!(r.confirmed.is_empty());
+    }
     #[test]
     fn live_cost_accounts_only_for_followups_in_the_same_run() {
         let mut u = Usage::default();

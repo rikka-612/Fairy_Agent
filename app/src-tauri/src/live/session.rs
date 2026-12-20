@@ -143,6 +143,8 @@ pub(super) struct Refresh {
 }
 
 struct Utterance {
+    #[cfg(any(windows,target_os="macos"))]
+    warmup: Option<crate::computer::live_warmup::Warmup>,
     supplement: bool,
     board: super::ink::Board,
     at: Instant,
@@ -392,6 +394,8 @@ impl Session {
     ) {
         self.board.expire();
         self.inbox.push_back(Utterance {
+            #[cfg(any(windows, target_os = "macos"))]
+            warmup: None,
             supplement,
             board: self.board.clone(),
             at: Instant::now(),
@@ -604,8 +608,10 @@ impl Session {
         {
             return None;
         }
-        let last = self.inbox.back()?;
+        let last = self.inbox.back_mut()?;
         let window = last.window;
+        #[cfg(any(windows,target_os="macos"))]
+        let warmup = last.warmup.take();
         let mut lines = Vec::new();
         for input in self.inbox.drain(..) {
             remember(&mut self.recent, format!("你 · {}", input.text));
@@ -642,6 +648,7 @@ impl Session {
         #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
+            checkpoint.warmup = warmup;
         }
         self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);

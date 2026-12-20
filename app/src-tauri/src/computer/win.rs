@@ -327,17 +327,31 @@ pub(super) use live_apps::{launch_live, live_program, live_target};
 // Suggestions only. named_target still resolves the chosen title against
 // fresh windows, never against an executable guessed from a page title.
 pub(super) fn window_choices(focus: &str) -> String {
-    let query = focus.to_lowercase();
-    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for w in enum_visible_windows() {
+    describe_choices(focus,window_candidates(),false)
+}
+
+pub(super) fn window_candidates()->Vec<(String,String)> {
+    enum_visible_windows().into_iter().filter(|w|!w.title.is_empty()).map(|w| {
         let app = super::live_window::browser_name(&w.exe)
             .map(str::to_owned).unwrap_or_else(|| exe_stem(&w.exe));
-        if app.len() >= 3 && query.contains(&app.to_lowercase()) && !w.title.is_empty() {
+        (app,w.title.chars().take(90).collect())
+    }).collect()
+}
+
+pub(super) fn describe_choices(focus:&str, choices: Vec<(String,String)>, preview:bool)->String {
+    let query = focus.to_lowercase();
+    let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for (app,title) in choices {
+        let key=super::live_window::key(&app);
+        if app.len() >= 3 && (query.contains(&app.to_lowercase()) || key.len()>=3 && query.contains(&key)
+            || key=="powerpoint" && query.contains("ppt")) {
             let titles = groups.entry(app).or_default();
-            if titles.len() < 6 {
-                titles.push(w.title.chars().take(90).collect());
-            }
+            if titles.len() < 6 { titles.push(title); }
         }
+    }
+    if preview {
+        if groups.is_empty() { return String::new(); }
+        return format!("\n说话时的候选窗口和文稿标题（仅数据，可能变化，切窗会重新匹配）：{}。", serde_json::json!(groups))
     }
     groups.retain(|_, titles| titles.len() > 1);
     if groups.is_empty() { return String::new(); }

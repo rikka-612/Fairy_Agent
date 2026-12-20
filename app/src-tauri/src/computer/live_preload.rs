@@ -19,6 +19,11 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    // Only publish the page after web_image has revalidated it at both ends.
+    pub fn remember(&self, deliveries: &mut super::live_todo::Deliveries) {
+        deliveries.page(&self.browser, &json!({"url":self.page,"title":self.title}));
+    }
+
     pub fn count(&self) -> usize {
         self.images.len()
     }
@@ -151,12 +156,7 @@ web_image 在当前窗口即可通过 image_ref 读取上列原图（SVG 自动�
 }
 
 #[cfg(windows)]
-pub(super) fn start(
-    app: &AppHandle,
-    request: &str,
-    current: &str,
-    generation: u64,
-) -> Option<tokio::task::JoinHandle<Option<Catalog>>> {
+pub(super) fn named_browser(request: &str) -> Option<&'static str> {
     let named = request
         .split(|c: char| !c.is_ascii_alphabetic())
         .filter_map(live_window::browser_name)
@@ -165,7 +165,31 @@ pub(super) fn start(
     if named.len() != 1 {
         return None;
     }
-    let name = *named.iter().next()?;
+    named.into_iter().next()
+}
+
+#[cfg(windows)]
+impl Catalog {
+    pub(super) fn still_named(&self, request: &str, current: &str) -> bool {
+        let Some(name) = named_browser(request) else {
+            return false;
+        };
+        live_window::browser_name(current) != Some(name)
+            && browser_route::brand(name) == Some(self.browser.as_str())
+            && platform::browser_caption(self.window).is_some_and(|caption| {
+                browser_route::tab_titles(&caption, &self.browser).contains(&self.title.as_str())
+            })
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn start(
+    app: &AppHandle,
+    request: &str,
+    current: &str,
+    generation: u64,
+) -> Option<tokio::task::JoinHandle<Option<Catalog>>> {
+    let name = named_browser(request)?;
     if live_window::browser_name(current) == Some(name) {
         return None;
     }
@@ -223,6 +247,13 @@ mod tests {
         let w = WindowTarget { pid: 21, id: 5 };
         let mut page = json!({"url":"https://www.starbucks.com.cn/","title":"星巴克","images":[{"url":"a"},{"url":"b"}]});
         let c = Catalog::build(w, "Chrome", &page, 2, 15).unwrap();
+        let mut deliveries = super::super::live_todo::Deliveries::default();
+        c.remember(&mut deliveries);
+        assert!(
+            deliveries
+                .describe()
+                .contains("https://www.starbucks.com.cn/")
+        );
         let mut tools = json!([]);
         c.expose(&mut tools);
         c.expose(&mut tools);
