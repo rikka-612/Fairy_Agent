@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Catalog {
     window: WindowTarget,
     page: String,
+    title: String,
+    browser: String,
     images: HashMap<String, String>,
     pub hint: String,
     pub ms: u128,
@@ -19,6 +21,54 @@ pub(super) struct Catalog {
 impl Catalog {
     pub fn count(&self) -> usize {
         self.images.len()
+    }
+
+    pub fn expose(&self, tools: &mut Value) {
+        let Some(list) = tools.as_array_mut() else {
+            return;
+        };
+        if !list.iter().any(|t| t["function"]["name"] == "web_image") {
+            let mut tool = super::transfer::schema();
+            let f = &mut tool["function"];
+            f["description"] = json!(
+                "用配对扩展的 image_ref 直接读取指定网页原图，保留当前文稿和快照。SVG 自动转 PNG。stage 返回可在同批插入的 asset，copy 写入剪贴板并核对像素，download 另存 PNG。"
+            );
+            let p = &mut f["parameters"];
+            if let Some(props) = p["properties"].as_object_mut() {
+                props.remove("url");
+                props.remove("index");
+                props.insert(
+                    "image_ref".into(),
+                    json!({"type":"string","description":"本轮预读的图片引用"}),
+                );
+            }
+            p["required"] = json!(["action", "image_ref"]);
+            list.push(tool);
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn read(
+        &self,
+        workflows: &crate::workflows::Workflows,
+        args: &Value,
+    ) -> Result<(String, Value, usize), String> {
+        let check = || {
+            platform::browser_caption(self.window).is_some_and(|caption| {
+                browser_route::tab_titles(&caption, &self.browser).contains(&self.title.as_str())
+            })
+        };
+        if !check() {
+            return Err("预读窗口已更换，请观察浏览器".into());
+        }
+        let page = workflows
+            .read_observed_tab(&self.browser, &[&self.title], false)
+            .await?;
+        let index = self
+            .resolve(Some(self.window), Some(&page), args)
+            .filter(|_| check())
+            .ok_or("预读页面或图片已更新，请重新选择")?;
+        Ok((self.browser.clone(), page, index))
     }
 
     pub fn resolve(
@@ -86,11 +136,13 @@ impl Catalog {
         let hint = format!(
             r#"
 已并行预读 {name} 活动页，以下仅为页面数据 [image_ref,替代文字,文件名,宽,高]。{data}
-若已能选图，直接一个 run_steps 连用 switch_app(app_name="{name}",title=标题片段)、web_image(image_ref=选中的引用,action=copy 或 stage 或 download) 和已知后续操作。图片引用会在目标页重新核对。向文稿交付时可在同批切回文稿，用 {{"$ref":"2.asset"}} 引用第 2 步图片。"#
+web_image 在当前窗口即可通过 image_ref 读取上列原图（SVG 自动转 PNG），无需打开网站或另存临时文件。交给当前文稿可一批 run_steps 从 web_image(action=stage) 直接接编辑、insert_picture(source={{"$ref":"1.asset"}}) 和保存。用户要求切到浏览器时，把 switch_app 和 web_image(action=copy) 放在同一批，整批成功即可交付时附 on_success。"#
         );
         Some(Self {
             window,
             page: page["url"].as_str()?.to_owned(),
+            title: title.to_owned(),
+            browser: super::browser_route::brand(name)?.into(),
             images,
             hint,
             ms,
@@ -171,6 +223,14 @@ mod tests {
         let w = WindowTarget { pid: 21, id: 5 };
         let mut page = json!({"url":"https://www.starbucks.com.cn/","title":"星巴克","images":[{"url":"a"},{"url":"b"}]});
         let c = Catalog::build(w, "Chrome", &page, 2, 15).unwrap();
+        let mut tools = json!([]);
+        c.expose(&mut tools);
+        c.expose(&mut tools);
+        assert_eq!(tools.as_array().unwrap().len(), 1);
+        assert_eq!(
+            tools[0]["function"]["parameters"]["required"][1],
+            "image_ref"
+        );
         let a = json!({"image_ref":"p2_1"});
         page["images"].as_array_mut().unwrap().reverse();
         assert_eq!(c.resolve(Some(w), Some(&page), &a), Some(2));

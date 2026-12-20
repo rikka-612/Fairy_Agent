@@ -285,6 +285,7 @@ pub(super) async fn web_image(
     app: &AppHandle,
     obs: Option<&Observation>,
     listed_page: Option<&Value>,
+    #[cfg(windows)] catalog:Option<&super::live_preload::Catalog>,
     args: &Value,
     goal: &str,
     stop: &Arc<AtomicBool>,
@@ -300,29 +301,51 @@ pub(super) async fn web_image(
         _ => return Err("未知图片操作".into()),
     };
     let workflows = &app.state::<App>().workflows;
-    let page = browser_route::observed_page(workflows, obs, false)
-        .await
-        .unwrap_or_default();
-    // A gallery may insert its preview before the thumbnails while the model
-    // is deciding. Never resolve an old index against the new ordering.
-    let src = if args.get("index").is_some() {
-        let listed = listed_page.ok_or("没有网页图片清单，请先观察或读取网页")?;
-        let url = select(listed, args, goal)?;
-        if listed["url"] != page["url"]
-            || !page["images"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["url"] == url))
-        {
-            return Err("网页或所选图片已变化，请重新观察".into());
+    #[cfg(windows)]
+    let paired=if args.get("image_ref").is_some() {
+        let catalog=catalog.ok_or("预读引用已失效，请用当前页面清单")?;
+        match catalog.read(workflows,args).await {
+            Ok((browser,page,index))=>{
+                let src=select(&page,&json!({"index":index}),goal)?;
+                trace.event("browser_preload_hit",json!({"ref":args["image_ref"],"index":index,"foreground":browser_route::brand(&obs.app_name)==Some(browser.as_str())}));
+                Some((browser,page,src))
+            }
+            Err(error)=>{
+                trace.event("browser_preload_miss",json!({"ref":args["image_ref"]}));
+                return Err(error)
+            }
         }
-        url
-    } else {
-        select(&page, args, goal)?
+    }else{None};
+    #[cfg(not(windows))]
+    let paired:Option<(String,Value,String)>=None;
+    #[cfg(windows)]
+    let from_catalog=paired.is_some();
+    let (browser,page,src)=if let Some(read)=paired {read} else {
+        let page = browser_route::observed_page(workflows, obs, false)
+            .await
+            .unwrap_or_default();
+        // A gallery may insert its preview before the thumbnails while the model
+        // is deciding. Never resolve an old index against the new ordering.
+        let src = if args.get("index").is_some() {
+            let listed = listed_page.ok_or("没有网页图片清单，请先观察或读取网页")?;
+            let url = select(listed, args, goal)?;
+            if listed["url"] != page["url"]
+                || !page["images"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["url"] == url))
+            {
+                return Err("网页或所选图片已变化，请重新观察".into());
+            }
+            url
+        } else {
+            select(&page, args, goal)?
+        };
+        let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
+        (browser.to_owned(),page,src)
     };
-    let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
     let selected=started.elapsed();
     let read = async {
-        if let Some(bytes) = workflows.observed_image(browser, &page, &src).await {
+        if let Some(bytes) = workflows.observed_image(&browser, &page, &src).await {
             Ok(bytes)
         } else if src.starts_with("inline-image:") {
             Err("页面内嵌图片已变化或无法读取，请重新选择图片。".into())
@@ -332,7 +355,12 @@ pub(super) async fn web_image(
     };
     let data = tokio::select! {r=read=>r,_=until_stopped(stop)=>return Err("已停止".into())};
     if platform::foreground_window() != Some(obs.target) {
-        return Err("浏览器窗口已切换，请重新观察".into());
+        return Err("当前窗口已切换，请重新观察".into());
+    }
+    #[cfg(windows)]
+    if from_catalog {
+        let (_,fresh,i)=catalog.unwrap().read(workflows,args).await?;
+        if select(&fresh,&json!({"index":i}),goal)?!=src {return Err("取图期间来源已变化，请重新观察".into())}
     }
     if src.starts_with("inline-image:")
         && let Err(e) = &data

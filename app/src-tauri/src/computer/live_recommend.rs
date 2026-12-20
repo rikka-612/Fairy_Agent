@@ -171,7 +171,7 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "U2",
         "web_image",
         "官网 网页 标志 logo 图片 放到 演示文稿",
-        "目标已知时可一批 web_image(stage) → switch_app → insert_picture(source 引用 1.asset) → office_save。",
+        "已有预读引用时，直接在目标文稿里合批 web_image(image_ref,action=stage) → insert_picture(source 引用 1.asset) → office_save。当前在浏览器时可取图后同批 switch_app。",
     ),
     (
         "V3",

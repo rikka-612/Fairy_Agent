@@ -1468,6 +1468,19 @@ async fn execute_loop(
             #[cfg(windows)]
             if let Some(d)=&live_dialog && last_obs.is_some(){d.expose(&mut round_tools);}
         }
+        #[cfg(windows)]
+        if direct && !dialog && refresh.is_none() {
+            // Only consume work completed in parallel with the bound observation.
+            if let Some(job)=preview.take() {
+                if job.is_finished() && !crate::live::has_additions(app,task_id) {
+                    if let Ok(Some(catalog))=job.await {
+                        trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms}));
+                        checkpoint.preloaded=Some(catalog);
+                    }
+                } else {job.abort();}
+            }
+            if let Some(catalog)=&checkpoint.preloaded {catalog.expose(&mut round_tools);}
+        }
         if is_live && let Some(list)=round_tools.as_array_mut() {
             list.push(crate::live::ink::tool());
         }
@@ -1551,15 +1564,8 @@ async fn execute_loop(
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
                 resources.push_str(&hints);
                 #[cfg(windows)]
-                if let Some(job)=preview.take() {
-                    // Never hold up the planner for a slow or disconnected extension.
-                    if job.is_finished() && !crate::live::has_additions(app,task_id) && !dialog {
-                        if let Ok(Some(catalog))=job.await {
-                            trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms}));
-                            resources.push_str(&catalog.hint);
-                            checkpoint.preloaded=Some(catalog);
-                        }
-                    } else {job.abort();}
+                if let Some(catalog)=&checkpoint.preloaded && !dialog {
+                    resources.push_str(&catalog.hint);
                 }
                 if checkpoint.feedback.requests == 0 {
                     if let Ok(desktop) = app.path().desktop_dir() {
@@ -1842,22 +1848,6 @@ async fn execute_loop(
                         skipped("dialog_changed_during_focus", None);
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
-                    }
-                    #[cfg(windows)]
-                    if direct && c.name=="web_image" && args.get("image_ref").is_some() {
-                        let resolved=checkpoint.preloaded.as_ref()
-                            .and_then(|catalog|catalog.resolve(surface,listed_page.as_ref(),&args));
-                        if let Some(index)=resolved {
-                            trace.event("browser_preload_hit",json!({"ref":args["image_ref"],"index":index}));
-                            args["index"]=json!(index);
-                        } else {
-                            trace.event("browser_preload_miss",json!({"ref":args["image_ref"]}));
-                            end_step(app,task_id,&step_id,false,started.elapsed().as_millis() as u64);
-                            skipped("page_changed",None);
-                            interrupted=true;
-                            step.reply(msgs,"预读图片与当前页面不匹配，请按当前清单重新选择。");
-                            continue;
-                        }
                     }
                     if is_live && !direct && (!progress::read_only(&c.name) || matches!(c.name.as_str(), "browser_open_url"|"observe"|"read_text")) {
                         crate::live::invalidate_view(app, task_id);
@@ -2332,6 +2322,8 @@ async fn execute_loop(
                                 app,
                                 last_obs.as_ref(),
                                 listed_page.as_ref(),
+                                #[cfg(windows)]
+                                checkpoint.preloaded.as_ref(),
                                 &args,
                                 goal,
                                 stop,
