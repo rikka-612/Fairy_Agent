@@ -1269,7 +1269,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
         DesktopMode::Live => (
             false,
             live_context::desktop_catalog(personal),
-            "实时协作。目标应用是起点。跨应用操作用 switch_app 切换，自动观察并更新工具，勿用 Alt+Tab。切换后延续已完成的工作，已成功获取的素材直接插入，无需回到来源应用。网页取图优先 web_image，转交给 PowerPoint 或 Word 后优先 insert_picture(source=web)。不要用文字覆盖图片。按任务操作当前界面。点击、键入、快捷键或 run_steps 可完成搜索和导航，也可以使用应用专用工具处理文档和弹窗。根据实际执行情况汇报结果。遇到界面切换时用最新观察定位控件。",
+            "实时协作。目标应用是起点。跨应用操作用 switch_app 切换，自动观察并更新工具，勿用 Alt+Tab。切换后沿用已取得的结果，根据任务和最新窗口选择工具。根据实际执行情况汇报结果。遇到界面切换时用最新观察定位控件。",
             "run_steps 可以合批执行后观察。完成后用 finish 汇报实际结果，未完成时说明原因。".to_owned(),
         ),
         DesktopMode::Standard { direct_read, shared } => (
@@ -1891,7 +1891,7 @@ async fn execute_loop(
                                 Ok((window, name)) => {
                                     checkpoint.next_window = Some(("Excel".into(), window));
                                     fields = json!({"name":name,"saved":false});
-                                    (true,format!("已新建 Excel 工作簿「{name}」，将自动切换并核对。用 sheet_update 写入数据，sheet_format 设置行高、列宽和填充色，首次保存用 document_output(mode=save_as)。"))
+                                    (true,format!("已新建 Excel 工作簿「{name}」，将自动切换并核对。"))
                                 }
                                 Err(e) => (false,e),
                             }
@@ -2200,11 +2200,13 @@ async fn execute_loop(
                             let batch=native.batch(n,&args);
                             let result=native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress);
                             native_receipt = true;
-                            // Cell edits change the grid stamp but not the identity
-                            // of the workbook and sheet checked by LiveDoc.
-                            if direct && n=="sheet_update" && result.0
-                                && pending.peek().map_or(flight.is_some(),|s|window_ops::LiveDoc::handles(&s.call.name)) {
-                                chained_doc=live_doc.clone();
+                            // Rebind the verified native edit before the next in-batch
+                            // document action, regardless of which Office adapter ran.
+                            if direct && result.0 && last_obs.is_none()
+                                && pending.peek().map_or(flight.is_some(), |s| window_ops::LiveDoc::handles(&s.call.name))
+                                && let Some(doc) = live_doc.take()
+                            {
+                                chained_doc = doc.after_native_edit(stop.clone()).await;
                             }
                             result
                         }

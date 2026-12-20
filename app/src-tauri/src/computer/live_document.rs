@@ -543,7 +543,7 @@ impl LiveDoc {
         }
         if matches!(self.kind, Kind::Word | Kind::Deck | Kind::Sheet) {
             let mut props = json!({"source":{"type":"string","description":"图片编号（如 img1）、web、clipboard、chart 或同目录图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
-            props["backdrop"] = json!({"type":"string","description":"透明图案与页面同色时给嵌入副本加对比衬底 #RRGGBB 和留白，保留剪贴板原图。用户要求透明时省略。"});
+            props["backdrop"] = json!({"type":"string","description":"给图片副本合成 #RRGGBB 衬底和留白，会改变内嵌像素并去除透明度，不改变页面背景。省略时保留原图。"});
             let mut req = vec!["source", "index", "width"];
             if self.kind==Kind::Sheet {
                 props["index"]["description"]=json!("锚点行号，从 1 开始");
@@ -707,6 +707,31 @@ impl LiveDoc {
         target==Some(self.target) && args["snapshot_id"].as_u64()==Some(self.snapshot)
     }
 
+    // Keep the original window, snapshot number and sheet. Only a verified
+    // Save As may change the expected file in the middle of a batch.
+    fn refreshed(mut self, saved_as: Option<&str>, stop: &AtomicBool) -> Option<Self> {
+        if !matches!(self.kind, Kind::Deck | Kind::Sheet | Kind::Word)
+            || stop.load(Ordering::SeqCst) || active(self.target).ok()? != self.kind
+        {
+            return None;
+        }
+        let expected = saved_as.or_else(|| self.state["full"].as_str())?;
+        let state = office_state(&document(self.target, self.kind).ok()?, self.kind).ok()?;
+        if state["full"].as_str()? != expected || state["sheet"] != self.state["sheet"] {
+            return None;
+        }
+        self.state = state;
+        self.office = None;
+        Some(self)
+    }
+
+    pub(in crate::computer) async fn after_native_edit(self, stop: Arc<AtomicBool>) -> Option<Self> {
+        tokio::task::spawn_blocking(move || {
+            let _apt = Apartment::enter().ok()?;
+            self.refreshed(None, &stop)
+        }).await.ok().flatten()
+    }
+
     pub(in crate::computer) async fn apply_with_fields(
         self,
         op: String,
@@ -736,7 +761,14 @@ impl LiveDoc {
             };
             guard()?;
             if op == "document_output" {
-                return self.output(&args, &stop).map(|(text,fields)|(text,fields,None));
+                let (text, fields) = self.output(&args, &stop)?;
+                let next = if followed_by_edit && fields["output_verified"] == true {
+                    let path = (args["mode"] == "save_as").then(|| fields["path"].as_str()).flatten();
+                    self.refreshed(path, &stop)
+                } else {
+                    None
+                };
+                return Ok((text, fields, next));
             }
             let mut fields = json!({});
             let mut edit = || -> Res<String> {
@@ -860,15 +892,7 @@ impl LiveDoc {
             // A batch names the original snapshot once. After each successful
             // edit, read its new state in the same COM job. The next operation
             // will recheck this state and window before it can change anything.
-            let next = if followed_by_edit && matches!(self.kind, Kind::Deck|Kind::Sheet|Kind::Word) {
-                let state = guard().and_then(|_|office_state(&document(w,self.kind)?,self.kind));
-                match state {
-                    Ok(state) if state["full"]==self.state["full"] && state["sheet"]==self.state["sheet"] => {
-                        Some(Self { state, office: None, ..self })
-                    },
-                    _ => None
-                }
-            } else { None };
+            let next = if followed_by_edit { self.refreshed(None, &stop) } else { None };
             Ok((text, fields, next))
         });
         tokio::time::timeout(Duration::from_secs(timeout), job)

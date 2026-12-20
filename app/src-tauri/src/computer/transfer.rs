@@ -155,22 +155,22 @@ pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
         }
     }
     if visible == 0 {
-        return "图片没有可见像素，请改选其他图片。";
+        return "图片没有可见像素。";
     }
     if clear * 20 < visible {
         return "";
     }
     if light * 100 >= visible * 98 {
-        "透明底白色图案。在白色页面上不可见，插入浅色页面请用 backdrop 指定深色衬底（如 #163C83），无需再次复制。"
+        "透明背景，图案接近白色，在浅色背景上可能不明显。"
     } else if dark * 100 >= visible * 98 {
-        "透明底深色图案。插入深色页面请用 backdrop 指定浅色衬底。"
+        "透明背景，图案接近黑色，在深色背景上可能不明显。"
     } else {
         ""
     }
 }
 
 pub(super) fn schema() -> Value {
-    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存给 Office，download 另存 PNG，返回 path、bytes、width、height。均返回可跨应用复用的 asset 编号，支持内嵌图、背景图。Office 可直接 insert_picture(source=编号)。","parameters":{"type":"object","properties":{
+    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存原图，download 另存 PNG，返回 path、bytes、width、height。均返回可跨应用复用的 asset 编号，支持内嵌图、背景图。","parameters":{"type":"object","properties":{
         "preview":{"type":"boolean","description":"同时查看所选原图的等比预览"},"index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
         "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"存到系统下载文件夹只传文件名（含 .png），无需推测用户名。其他位置传 PNG 绝对路径。不覆盖"}
     },"required":["action"]}}})

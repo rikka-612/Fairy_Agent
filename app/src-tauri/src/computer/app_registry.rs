@@ -133,7 +133,7 @@ const APPS: &[Adapter] = &[
         apps: &["winword", "word", "microsoft word"],
         classes: &["OpusApp"],
         extensions: &["docx"],
-        help: "始终传 save=true。用户要修订时，将 track_changes=true 与全部正文和批注改动合并为一次请求，先打开修订再改正文，不能单独切换。format 按段号设置 size 字号、bold、italic、align 和 color（#RRGGBB）。paragraphs 以段落编号为键替换普通段落，styles 设置内置标题或正文样式，cells 按 表.行.列 修改，comments 添加批注，equations 按段号用 UnicodeMath 创建或替换可编辑的 Word 公式，分式 (a+b)/(c+d)，上下标 x_1^2，根号 √(a+b)。inline_math 的段号映射到 {find:原文唯一标记,formula:公式}，保留两侧正文。footnotes 按普通段号映射到段末脚注，不和其他改动重叠。仅本地已保存文档。",
+        help: "始终传 save=true。用户要修订时，将 track_changes=true 与全部正文和批注改动合并为一次请求，先打开修订再改正文，不能单独切换。format 按段号设置 size 字号、bold、italic、align 和 color（#RRGGBB）。paragraphs 以段落编号为键替换普通段落或从末段下一号连续追加，styles 设置内置标题或正文样式，cells 按 表.行.列 修改，comments 添加批注，equations 按段号用 UnicodeMath 创建或替换可编辑的 Word 公式，分式 (a+b)/(c+d)，上下标 x_1^2，根号 √(a+b)。inline_math 的段号映射到 {find:原文唯一标记,formula:公式}，保留两侧正文。footnotes 按普通段号映射到段末脚注，不和其他改动重叠。仅本地已保存文档。",
         read: word::view,
         run: word::apply,
         read_only: false,

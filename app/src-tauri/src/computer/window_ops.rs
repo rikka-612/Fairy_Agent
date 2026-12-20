@@ -180,7 +180,7 @@ impl Scope {
     fn help(&self) -> &'static str {
         if !self.memory { return self.kind.adapter().help; }
         match self.kind {
-            Kind::Word => "编辑前台 Word，不保存。paragraphs 按段号替换正文，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。纯排版优先 word_format，禁止把样式值写入正文。",
+            Kind::Word => "编辑前台 Word，不保存。paragraphs 按从 1 开始的段号写入正文，可从末段的下一号连续追加多段，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。纯排版优先 word_format，禁止把样式值写入正文。",
             Kind::Sheet => "编辑前台 Excel，不保存。只写空白单元格，A1:Z128 内用 values 和 formulas，区间公式只填首行，支持同批设置格式和图表。",
             Kind::Deck => "编辑前台 PowerPoint，不保存。replace 按页号.图形号替换指定文本框，append 追加含 title 和 body 的页面，format 设置文字属性。",
             _ => unreachable!("in-memory scopes are only issued for Office"),

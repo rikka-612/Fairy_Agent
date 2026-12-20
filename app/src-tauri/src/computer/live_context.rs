@@ -69,13 +69,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
-        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。可在同批接 document_output(mode=save_as,stem=不含后缀的名称,location=desktop) 首存 PPTX，省略 snapshot_id。已有演示稿用 switch_app。",
+        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。首次保存用 document_output(mode=save_as,stem,location)。",
         "parameters":{"type":"object","properties":{}}
     }}));
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_workbook",
-        "description":"新建 Excel 工作簿，保留原窗口。同批可续用 sheet_update(values 为 A1 地址到值的映射)、sheet_format(range,action,size,color,unit)，action 支持 row_height 磅、column_width 可传 unit=cm、fill 使用 color。首存 XLSX 用 document_output(mode=save_as,stem=无后缀文件名,location=desktop 等)，保存后保持打开并展示。",
+        "description":"新建 Excel 工作簿，保留原窗口。可在同批继续写入和设置格式，首次保存用 document_output(mode=save_as,stem,location)。",
         "parameters":{"type":"object","properties":{}}
     }}));
     tools.push(json!({"type":"function","function":{
@@ -95,15 +95,15 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         }
         let hint = match f["name"].as_str() {
             Some("read_text") => {
-                "返回的正文可用本批的 $ref 引用 text，已配对网页还提供 title 和 url，复制时可连用 clipboard_write。"
+                "返回正文 text，已配对网页还提供 title 和 url。"
             }
             Some("clipboard_write") => {
-                r#"写入后会读回核对。若输入来自前一步，放在同一次 run_steps 中，例如 files=[{"$ref":"1.path"}]。"#
+                r#"写入后会读回核对。"#
             }
             #[cfg(windows)]
             Some("web_image") => {
                 f["parameters"]["properties"]["image_ref"]=json!({"type":"string","description":"扩展预读清单中的稳定引用，与 index 和 url 三选一。"});
-                "插入文稿优先 action=stage，回执含实测宽高和透明底对比提示，素材随会话保留，不需要下载。需要本地文件时 download 返回的 path 可在同一次 run_steps 内交给后续工具。"
+                "素材随会话保留，回执含实测宽高和透明度。"
             }
             #[cfg(not(windows))]
             Some("web_image") => "下载返回的 path 可在同一次 run_steps 内交给后续工具。",
@@ -112,11 +112,11 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             #[cfg(windows)]
             Some("app_dictionary" | "run_command") => {
-                "新建文稿用 new_presentation 或 new_workbook，展示已有文件可直接 open_file 指定 app_name。应用工具已绑定目标窗口，脚本的全局活动文档可能指向其他实例，优先采用目标窗口回执。保留用户其他窗口、进程及未保存内容。"
+                "应用工具已绑定目标窗口，脚本的全局活动文档可能指向其他实例，优先采用目标窗口回执。保留用户其他窗口、进程及未保存内容。"
             }
             #[cfg(windows)]
             Some("switch_app") => {
-                "可直接指定 PowerPoint、Word、Excel 等应用。同一浏览器有多个窗口时，已知站点或文档标题片段可直接传 title，按标题选择。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），已知参数可在同批接目标工具。"
+                "可用 title 标题片段区分同名应用的多个窗口。切换后加载目标窗口的工具，可以同批继续操作。"
             }
             #[cfg(not(windows))]
             Some("app_dictionary" | "run_command") => "其他应用的专用工具在 switch_app 之后出现。",

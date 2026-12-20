@@ -330,12 +330,28 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         observed_stamp(&expected, &seen) == s.stamp,
         "Word 内容或格式已变",
     )?;
-    let paragraphs = fields(plan, "paragraphs", &expected.parts)?;
+    // New ordinary paragraphs may extend the existing numbering without
+    // gaps. Validate the entire edit against the projected positions first.
+    let paras = d.obj("Paragraphs")?;
+    let last = paras.int("Count")?;
+    let mut targets = expected.parts.clone();
+    let mut tail = Vec::new();
+    if targets.contains_key(&last.to_string()) {
+        for i in last + 1..=128 {
+            let key = i.to_string();
+            if plan["paragraphs"].get(key.as_str()).is_none() {
+                break;
+            }
+            targets.insert(key.clone(), String::new());
+            tail.push(key);
+        }
+    }
+    let paragraphs = fields(plan, "paragraphs", &targets)?;
     let cells = fields(plan, "cells", &expected.table)?;
-    let styles = fields(plan, "styles", &expected.parts)?;
-    let formats = typography::parse(plan, &expected.parts)?;
+    let styles = fields(plan, "styles", &targets)?;
+    let formats = typography::parse(plan, &targets)?;
     let mut previous = json!({});
-    for key in formats.keys() {
+    for key in formats.keys().filter(|k| expected.parts.contains_key(*k)) {
         previous[key] = typography::snapshot(&range(&d, key)?, false);
     }
     let comments = fields(plan, "comments", &expected.parts)?;
@@ -397,8 +413,11 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         (1..=48).contains(&count),
         "需要同一次传入 1 至 48 项正文、公式、样式、表格或批注改动，修订设置不能单独执行",
     )?;
+    let anchor = last.to_string();
     for k in paragraphs
         .keys()
+        .filter(|k| expected.parts.contains_key(*k))
+        .chain((!tail.is_empty()).then_some(&anchor))
         .chain(cells.keys())
         .chain(equations.keys())
         .chain(notes.keys())
@@ -418,6 +437,25 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
     if plan["track_changes"] == true && !expected.tracking {
         d.set("TrackRevisions", true.into())?;
         expected.tracking = true;
+    }
+    if !tail.is_empty() {
+        check()?;
+        let r = range(&d, &anchor)?;
+        require(paras.int("Count")? == last && safe(&r)? == expected.parts[&anchor], "末段已变化")?;
+        let end = r.int("End")?;
+        let mut extra = String::new();
+        for key in &tail {
+            extra.push('\r');
+            extra.push_str(&paragraphs[key]);
+        }
+        r.call("SetRange", vec![end.into(), end.into()])?;
+        r.set("Text", extra.as_str().into())?;
+        require(paras.int("Count")? == last + tail.len() as i32, "新增段落数不符")?;
+        for (offset, key) in tail.into_iter().enumerate() {
+            let para = nth(&paras, last + 1 + offset as i32)?;
+            expected.styles.insert(key.clone(), para.obj("Style")?.text("NameLocal")?);
+            expected.parts.insert(key.clone(), paragraphs[&key].clone());
+        }
     }
     for (k, t) in paragraphs.iter().chain(&cells) {
         check()?;
