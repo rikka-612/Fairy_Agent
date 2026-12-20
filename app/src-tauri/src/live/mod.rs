@@ -352,7 +352,7 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
                 Trace::session(session).event("voice_decision_cancelled",json!({"ticket":id}));
                 return
             },
-            _=tokio::time::sleep(Duration::from_secs(8))=>Err("timeout"),
+            _=tokio::time::sleep(Duration::from_secs(20))=>Err("timeout"),
             r=trace::speech(session,id,model.stream_slot(&cfg,llm::Slot::Fast,"low",messages,None,&quiet))=>match r{
                 llm::Outcome::Answer(raw)=>Ok(raw),
                 _=>Err("provider")
