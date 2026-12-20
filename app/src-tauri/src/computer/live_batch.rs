@@ -104,6 +104,9 @@ impl Step {
         if self.number != 0 {
             resolve(&mut args, outputs)?;
         }
+        if self.call.name == "image_asset" {
+            super::image_asset::normalize(&mut args);
+        }
         // The driver observes only once after the last UI action. A mixed
         // batch can contain several single-action fragments. Only its tail
         // needs an automatic frame. Respect explicit observation settings.
@@ -845,6 +848,32 @@ mod tests {
             Effect::asset(&args, &json!({"asset":"img1"})),
             Effect::Unverified
         );
+    }
+
+    #[test]
+    fn asset_preview_ignores_unused_options_without_losing_real_edits() {
+        let preview = |region: Value, save: &str| {
+            let call = ToolCall {
+                name: "image_asset".into(),
+                args: json!({"source":"img2","preview":true,"save_as":save,
+                    "path":"","part":"","region":region}).to_string(),
+                ..Default::default()
+            };
+            dispatch(&[call], &json!([]), true)[0].args(&[]).unwrap()
+        };
+        for region in [Value::Null, json!({}), json!({"x":0,"y":0,"w":0,"h":0}),
+                       json!({"x":0,"y":0,"w":1000,"h":1000})] {
+            let args = preview(region, " ");
+            assert_eq!(args, json!({"source":"img2","preview":true}));
+            assert_eq!(Effect::asset(&args, &json!({"asset":"img2"})), Effect::Read);
+        }
+        let crop = json!({"x":0,"y":10,"w":500,"h":400});
+        let args = preview(crop.clone(), "picture.png");
+        assert_eq!(args["region"], crop);
+        assert_eq!(args["save_as"], "picture.png");
+        assert_eq!(Effect::asset(&args, &json!({"asset":"img2"})), Effect::Unverified);
+        let invalid = json!({"x":0,"y":0,"w":0,"h":500});
+        assert_eq!(preview(invalid.clone(), "")["region"], invalid);
     }
 
     #[test]

@@ -97,6 +97,24 @@ pub(super) fn schema() -> Value {
     }})
 }
 
+// Optional placeholders appear in direct tool calls as well as run_steps.
+// Normalize before classifying the effect, cropping or assigning a new asset ID.
+pub(super) fn normalize(args: &mut Value) {
+    let Some(fields) = args.as_object_mut() else { return };
+    fields.retain(|key, value| match key.as_str() {
+        "source" | "path" | "part" | "save_as" =>
+            !value.is_null() && !value.as_str().is_some_and(|s| s.trim().is_empty()),
+        "region" => {
+            let Some(region) = value.as_object() else { return !value.is_null() };
+            if region.is_empty() { return false; }
+            let axes = ["x", "y", "w", "h"].map(|k| value[k].as_f64());
+            !matches!(axes, [Some(0.0), Some(0.0), Some(0.0), Some(0.0)]
+                | [Some(0.0), Some(0.0), Some(1000.0), Some(1000.0)])
+        }
+        _ => true,
+    });
+}
+
 fn read_file(
     path: &Path,
     part: Option<&str>,
@@ -388,6 +406,18 @@ mod tests {
         .read_to_end(&mut embedded)
         .unwrap();
         assert!(original == embedded);
+        let edits = SharedEdits::default();
+        let id = edits.lock().unwrap().images.store("file", label.clone(), embedded);
+        for size in [0, 1000] {
+            let mut args = json!({"source":id,"preview":true,"save_as":"",
+                "region":{"x":0,"y":0,"w":size,"h":size}});
+            normalize(&mut args);
+            let (_, fields, thumb) = tauri::async_runtime::block_on(
+                acquire(&args, None, edits.clone(), Arc::new(AtomicBool::new(false))),
+            ).unwrap();
+            assert_eq!(fields["asset"], id);
+            assert_eq!(thumb.unwrap(), preview(&picture).unwrap());
+        }
         assert!(picture.into_rgba8() == reference.into_rgba8());
         let saved = super::super::file_info::details(Path::new(&file), false).unwrap();
         let parts = &saved["pptx"]["slide_images"][slide.to_string()];

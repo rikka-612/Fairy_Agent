@@ -185,12 +185,16 @@ impl Feedback {
         out
     }
 
-    pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>) {
+    pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>,
+        gestures: &str, elapsed: std::time::Duration,
+    ) {
         if matches!(tool, "observe" | "update_plan") && ok {
             return;
         }
-        self.recent
-            .push_back(format!("{tool}{}", if ok { "" } else { "(失败)" }));
+        let mut entry = format!("{tool}{}", if ok { "" } else { "(失败)" });
+        if !gestures.is_empty() { entry.push_str(&format!("[{gestures}]")); }
+        entry.push_str(&format!(" {}ms", elapsed.as_millis()));
+        self.recent.push_back(entry);
         if self.recent.len() > 8 {
             self.recent.pop_front();
         }
@@ -208,13 +212,6 @@ impl Feedback {
             if self.receipts.len() > 6 {
                 self.receipts.pop_front();
             }
-        }
-    }
-
-    pub(super) fn timing(&mut self, gestures: &str, elapsed: std::time::Duration) {
-        if let Some(entry) = self.recent.back_mut() {
-            if !gestures.is_empty() { entry.push_str(&format!("[{gestures}]")); }
-            entry.push_str(&format!(" {}ms", elapsed.as_millis()));
         }
     }
 
@@ -337,13 +334,14 @@ mod tests {
     #[test]
     fn feedback_retains_actual_receipts_across_handoffs_and_opaque_calls() {
         let mut f = Feedback::default();
-        f.record("Excel", "sheet_format", true, Some("B2 #142B6F"));
-        f.record("Excel", "office_save", false, Some("not saved"));
-        f.record("Chrome", "run_command", true, None);
-        f.record("Chrome", "observe", true, None);
+        use std::time::Duration;
+        f.record("Excel", "sheet_format", true, Some("B2 #142B6F"), "", Duration::from_millis(41));
+        f.record("Excel", "office_save", false, Some("not saved"), "", Duration::from_millis(20));
+        f.record("Chrome", "observe", true, None, "", Duration::from_millis(123));
+        f.record("Chrome", "run_steps", true, None, "left", Duration::from_millis(6));
         let s = f.describe(std::time::Duration::from_millis(5200));
         assert!(s.contains("5.2 秒") && s.contains("Excel/sheet_format") && s.contains("#142B6F"));
-        assert!(s.contains("office_save(失败) → run_command"));
+        assert!(s.contains("sheet_format 41ms → office_save(失败) 20ms → run_steps[left] 6ms"));
         assert!(!s.contains("not saved") && !s.contains("observe"));
     }
 
