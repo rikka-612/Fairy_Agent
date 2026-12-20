@@ -180,7 +180,7 @@ pub(super) fn page_receipt(body: &str, goal: &str) -> String {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn tab_titles<'a>(title: &'a str, browser: &str) -> Vec<&'a str> {
+pub(super) fn tab_titles<'a>(title: &'a str, browser: &str) -> Vec<&'a str> {
     // Both browsers may append a profile. Edge also decorates the title with
     // a window-wide tab count. Each candidate still requires exact validation
     // by the paired extension against the active tab, before and after reading.

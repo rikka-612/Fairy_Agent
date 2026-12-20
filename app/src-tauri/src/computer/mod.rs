@@ -36,6 +36,8 @@ mod live_prompt;
 mod live_batch;
 #[cfg(any(target_os = "macos", windows))]
 mod live_stream;
+#[cfg(any(windows, all(test,target_os="macos")))]
+mod live_preload;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_vision;
 pub(crate) mod live_recommend;
@@ -1376,6 +1378,10 @@ async fn execute_loop(
     let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
     use crate::live::trace::window as trace_window;
     let root = checkpoint.window.filter(|_| is_live);
+    #[cfg(windows)]
+    let mut preview=if direct && checkpoint.feedback.requests==0 && root.is_some() {
+        live_preload::start(app,checkpoint.todo.latest_request(),target_app,checkpoint.generation)
+    }else{None};
     let mut surface = root;
     #[cfg(windows)]
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
@@ -1511,6 +1517,8 @@ async fn execute_loop(
                 if !additions.is_empty() {
                     trace.event("voice_supplement_applied", json!({"count":additions.len()}));
                     checkpoint.todo.receive(&additions);
+                    #[cfg(windows)]
+                    {preview=None;checkpoint.preloaded=None;}
                     msgs.push(json!({"role":"user","content":additions.join("\n")}));
                 }
                 if let Some(batch)=checkpoint.pending_batch.take() {
@@ -1542,6 +1550,17 @@ async fn execute_loop(
                     target_app, personal && !dialog, available, &checkpoint.recent);
                 trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
                 resources.push_str(&hints);
+                #[cfg(windows)]
+                if let Some(job)=preview.take() {
+                    // Never hold up the planner for a slow or disconnected extension.
+                    if job.is_finished() && !crate::live::has_additions(app,task_id) && !dialog {
+                        if let Ok(Some(catalog))=job.await {
+                            trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms}));
+                            resources.push_str(&catalog.hint);
+                            checkpoint.preloaded=Some(catalog);
+                        }
+                    } else {job.abort();}
+                }
                 if checkpoint.feedback.requests == 0 {
                     if let Ok(desktop) = app.path().desktop_dir() {
                         resources.push_str(&format!("\n本机桌面路径（系统读取）：{}。",desktop.display()));
@@ -1781,6 +1800,7 @@ async fn execute_loop(
                     push_step(app, task_id, &step_id, &step_label);
 
                     let mut next_image: Option<String> = None;
+                    let mut view_caption=None;
                     let mut obs_hash: Option<u64> = None;
                     let mut progress_recorded = false;
                     #[cfg(windows)]
@@ -1822,6 +1842,22 @@ async fn execute_loop(
                         skipped("dialog_changed_during_focus", None);
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
+                    }
+                    #[cfg(windows)]
+                    if direct && c.name=="web_image" && args.get("image_ref").is_some() {
+                        let resolved=checkpoint.preloaded.as_ref()
+                            .and_then(|catalog|catalog.resolve(surface,listed_page.as_ref(),&args));
+                        if let Some(index)=resolved {
+                            trace.event("browser_preload_hit",json!({"ref":args["image_ref"],"index":index}));
+                            args["index"]=json!(index);
+                        } else {
+                            trace.event("browser_preload_miss",json!({"ref":args["image_ref"]}));
+                            end_step(app,task_id,&step_id,false,started.elapsed().as_millis() as u64);
+                            skipped("page_changed",None);
+                            interrupted=true;
+                            step.reply(msgs,"预读图片与当前页面不匹配，请按当前清单重新选择。");
+                            continue;
+                        }
                     }
                     if is_live && !direct && (!progress::read_only(&c.name) || matches!(c.name.as_str(), "browser_open_url"|"observe"|"read_text")) {
                         crate::live::invalidate_view(app, task_id);
@@ -2272,7 +2308,11 @@ async fn execute_loop(
                         "recent_view" => {
                             if let (Some(v),Some(w))=(&vision,surface) {
                                 match v.read(w,args["before_input_ms"].as_u64()).await {
-                                    Ok((note,image))=>{next_image=Some(image);(true,note)}
+                                    Ok((note,image))=>{
+                                        view_caption=Some(note.clone());
+                                        next_image=Some(image);
+                                        (true,note)
+                                    }
                                     Err(e)=>(false,e),
                                 }
                             } else {(false,"没有此窗口的画面".into())}
@@ -2589,6 +2629,7 @@ async fn execute_loop(
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
                         && surface==Some(obs.target) && !obs.target.is_desktop() {
                         let image = if readback.is_empty() { next_image.as_deref() } else { None };
+                        if let (Some(v),Some(url))=(&vision,image) {v.observed(obs.target,url);}
                         crate::live::observed(app, task_id, obs, image);
                     }
                     #[cfg(windows)]
@@ -2742,7 +2783,7 @@ async fn execute_loop(
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),
-                            "recent_view" => "本地窗口参考画面，仅供阅读，时间见回执。".to_owned(),
+                            "recent_view" => view_caption.unwrap_or_default(),
                             "zoom" => "局部放大图，输入仍用完整窗口的坐标。".to_owned(),
                             _ if matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") =>
                                 format!("这是刚截取的目标窗口画面 snapshot_id={snapshot_id}。与同编号快照一起核对可见结果。窗口相对坐标 0..1000，左上角 0,0，右下角 1000,1000。"),
@@ -2757,6 +2798,16 @@ async fn execute_loop(
                         });
                         if direct && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") {
                             attachment["_live_snapshot"] = json!(snapshot_id);
+                        }
+                        if c.name=="recent_view" {
+                            // A nearby timestamp can resolve to the same image. Keep
+                            // only its newest attachment and the original receipts.
+                            for prior in msgs.iter_mut().chain(images.iter_mut()) {
+                                if prior["_live_reference"]==true && prior["content"][1]==attachment["content"][1] {
+                                    prior["content"]=json!("（旧窗口画面已省略）");
+                                }
+                            }
+                            attachment["_live_reference"]=json!(true);
                         }
                         images.push(attachment);
                     }

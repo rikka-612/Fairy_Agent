@@ -147,6 +147,7 @@ pub(super) fn project(
         let mut item = m.clone();
         if let Some(fields) = item.as_object_mut() {
             fields.remove("_live_snapshot");
+            fields.remove("_live_reference");
         }
         if i < latest
             && m["role"] == "tool"

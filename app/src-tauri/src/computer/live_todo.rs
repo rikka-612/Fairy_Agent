@@ -44,6 +44,11 @@ impl Todo {
         self.requests.extend_from_slice(lines);
     }
 
+    #[cfg(windows)]
+    pub(super) fn latest_request(&self)->&str {
+        self.requests.last().map_or("", String::as_str)
+    }
+
     pub(super) fn focus(&self) -> String {
         let next = self.items.iter().find(|i| i.status == Status::InProgress)
             .or_else(|| self.items.iter().find(|i| i.status == Status::Pending));

@@ -26,6 +26,8 @@ pub(super) struct DirectState {
 #[derive(Default)]
 pub(crate) struct LiveCheckpoint {
     pub(super) direct: Option<DirectState>,
+    #[cfg(windows)]
+    pub(super) preloaded: Option<super::live_preload::Catalog>,
     pub(crate) todo: super::live_todo::Todo,
     pub(super) recent: super::live_recommend::Recent,
     pub(super) feedback: super::live_todo::Feedback,
@@ -65,6 +67,8 @@ impl LiveCheckpoint {
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
+        #[cfg(windows)]
+        {self.preloaded=None;}
         if !interrupted {
             self.steps = 0;
             self.elapsed = Duration::ZERO;

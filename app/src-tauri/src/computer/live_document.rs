@@ -571,7 +571,7 @@ impl LiveDoc {
         if let Some(props) = self.output_schema() {
             add(
                 "document_output",
-                "仅用户要求文件输出时使用。save_as 首次保存或另存并切换到新文件，原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。location 可直接用 desktop、documents、pictures、downloads 或 beside（原文件所在目录）。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
+                "仅用户要求文件输出时使用。save_as 首次保存或另存，自动显示并保持打开新文件。重复 open_file 可能导致文件占用。原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。location 可直接用 desktop、documents、pictures、downloads 或 beside（原文件所在目录）。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
                 props,
                 vec!["mode", "stem", "location"],
             );

@@ -345,6 +345,14 @@ pub(super) fn window_choices(focus: &str) -> String {
 }
 
 /// Match the application, never a page title or a process such as msedgewebview2.
+pub(super) fn browser_caption(w:WindowTarget)->Option<String>{
+    let hwnd=HWND(w.id as *mut _);
+    if i64::from(window_pid(hwnd))!=w.pid {return None}
+    let mut buf=[0u16;512];
+    let n=unsafe {GetWindowTextW(hwnd,&mut buf)};
+    (n>0).then(||String::from_utf16_lossy(&buf[..n as usize]))
+}
+
 pub(super) fn live_browsers() -> Vec<(&'static str, WindowTarget)> {
     enum_visible_windows().into_iter().filter_map(|w| {
         let name = match w.exe.to_ascii_lowercase().as_str() {

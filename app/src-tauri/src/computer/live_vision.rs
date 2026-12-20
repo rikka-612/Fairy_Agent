@@ -21,7 +21,7 @@ const FRESH: Duration = Duration::from_millis(300);
 struct Key {
     window: WindowTarget,
     at: Instant,
-    preview: Arc<Vec<u8>>,
+    preview: Arc<String>,
 }
 
 #[derive(Default)]
@@ -43,6 +43,7 @@ impl Timeline {
             .front()
             .is_some_and(|k| now.duration_since(k.at) > HISTORY)
             || self.keys.len() > 24
+            || self.keys.iter().map(|k| k.preview.len()).sum::<usize>() > 20 * 1024 * 1024
         {
             self.keys.pop_front();
         }
@@ -128,6 +129,30 @@ impl Vision {
         }
     }
 
+    // The driver may have pixels even when WGC refuses a modal window.
+    // Use that observation as a dated key only. Its control IDs stay local
+    // to the observation and never enter the history tool.
+    pub(super) fn observed(&self, window: WindowTarget, image: &str) {
+        if image.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        let mut data = self.data.lock().unwrap();
+        if data
+            .current
+            .as_ref()
+            .is_some_and(|(w, _, at, _)| *w == window && at.elapsed() <= FRESH)
+        {
+            return;
+        }
+        let at = Instant::now();
+        data.keys.push_back(Key {
+            window,
+            at,
+            preview: Arc::new(image.to_string()),
+        });
+        data.trim(at);
+    }
+
     pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
         json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,
@@ -141,15 +166,20 @@ impl Vision {
         ms: Option<u64>,
     ) -> Result<(String, String), String> {
         if let Some(ms) = ms {
-            let (key, age) = self
-                .data
-                .lock()
-                .unwrap()
-                .history(w, ms)
-                .ok_or("该时间没有此窗口的画面")?;
+            let data = self.data.lock().unwrap();
+            let (key, age) = data.history(w, ms).ok_or("该时间没有此窗口的画面")?;
+            let times = data
+                .input
+                .iter()
+                .rev()
+                .filter(|k| k.window == w)
+                .map(|k| data.anchor.unwrap().duration_since(k.at).as_millis())
+                .collect::<Vec<_>>();
             return Ok((
-                format!("输入前 {age} ms 的窗口缩略图，仅供回忆。"),
-                url(&key.preview),
+                format!(
+                    "输入前 {age} ms 的历史画面，来自内存。可用时间点（毫秒）{times:?}。相邻请求可能命中同一帧。"
+                ),
+                key.preview.as_ref().clone(),
             ));
         }
         let (target, geometry, at, image) = self
@@ -286,10 +316,10 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                     {
                         grid = next;
                         last_key = Some(now);
-                        encode(&img, 640).map(|preview| Key {
+                        encode(&img, 1440).map(|preview| Key {
                             window: w,
                             at: captured,
-                            preview: Arc::new(preview),
+                            preview: Arc::new(url(&preview)),
                         })
                     } else {
                         None
@@ -299,7 +329,9 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                     state.changes += usize::from(delta && key.is_some());
                     state.current = Some((w, g, captured, Arc::new(img)));
                     if let Some(key) = key {
-                        state.keys.push_back(key);
+                        if state.keys.back().is_none_or(|k| k.at < key.at) {
+                            state.keys.push_back(key);
+                        }
                     }
                 }
                 Err(error) => {

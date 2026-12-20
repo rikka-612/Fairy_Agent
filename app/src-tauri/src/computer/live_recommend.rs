@@ -195,7 +195,7 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "W5",
         "sheet_format",
         "工作表 表格 Excel 单元格 底色 行高 列宽",
-        "同一工作表可合批 sheet_update、多个 sheet_format 和 document_output 首存，依据读回值核对。",
+        "同一工作表可合批 sheet_update、多个 sheet_format 和 document_output 首存。save_as 后文件已经打开并显示，按回执收尾。",
     ),
     (
         "W6",
@@ -365,7 +365,6 @@ pub(super) fn suggest(
         ("web_image", "asset", "insert_picture", "source"),
         ("image_asset", "asset", "insert_picture", "source"),
         ("image_asset", "path", "open_file", "path"),
-        ("document_output", "path", "open_file", "path"),
         ("inspect_files", "path", "image_asset", "path"),
         ("read_text", "text", "clipboard_write", "text"),
         ("read_text", "url", "open_url", "url"),
