@@ -562,6 +562,12 @@ fn prepare_run_steps(
     Ok((payload, needs_foreground))
 }
 
+// For a cadence, time spent delivering the previous input already counts.
+// Never compress the next interval to catch up after a slow action.
+fn next_gap(interval: Option<Duration>, delay: Duration, elapsed: Duration) -> Duration {
+    interval.map_or(delay, |period| period.saturating_sub(elapsed))
+}
+
 fn parse_verify_status(reply: &Value) -> String {
     if reply["isError"] == true {
         return "unknown".into();
@@ -1122,11 +1128,27 @@ impl Driver {
         let observe = fields.remove("observe");
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
+        let interval = args["interval_ms"].as_u64().map(Duration::from_millis);
+        if interval.is_some_and(|d| d.saturating_mul(steps.len().saturating_sub(1) as u32)
+            >= Duration::from_secs(65)) {
+            return Err("计划的间隔超出单批执行时限，请分批。尚未发送操作。".into());
+        }
+        let mut sent = None::<tokio::time::Instant>;
+        let mut offsets = Vec::new();
+        let mut first = None;
         let mut receipts = GuardedBatchReceipts::new(steps.len());
         for (i, step) in steps.iter().enumerate() {
-            if i > 0 && delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
+            if let Some(at) = sent {
+                let gap = next_gap(interval, Duration::from_millis(delay), at.elapsed());
+                if !gap.is_zero() {
+                    tokio::select! {
+                        _ = until_stopped(stop) => return Err(not_sent("任务已停止。")),
+                        _ = tokio::time::sleep(gap.min(deadline.saturating_duration_since(tokio::time::Instant::now()))) => {}
+                    }
+                }
+            }
             crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
             if stop.load(Ordering::SeqCst) {
                 return Err(not_sent("任务已停止。"));
@@ -1144,12 +1166,21 @@ impl Driver {
             } else { None };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
+            let now = tokio::time::Instant::now();
+            sent = Some(now);
+            if interval.is_some() {
+                offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
+            }
             let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
                 .map_err(|e| receipts.stop_message(tool, "结果未知，先核对再决定是否重试", &e))?;
             let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
             let result = BatchOutcome::parse(obs, geometry, reply);
             if !result.ok || last {
-                return Ok(receipts.finish(tool, result));
+                let mut batch = receipts.finish(tool, result);
+                if !offsets.is_empty() {
+                    batch.text.push_str(&format!("\n驱动请求相对首步的发送时间（ms）{offsets:?}。应用实际生效时间以回读为准。"));
+                }
+                return Ok(batch);
             }
             receipts.record_reply(tool, &result);
         }
@@ -1955,6 +1986,14 @@ mod tests {
         assert!(foreground.contains("cross-app access"));
         assert!(foreground.contains("cross-process access"));
         assert!(foreground.contains("return 456;"));
+    }
+
+    #[test]
+    fn cadence_counts_delivery_time_without_catching_up() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_gap(None, ms(90), ms(120)), ms(90));
+        assert_eq!(next_gap(Some(ms(800)), ms(0), ms(120)), ms(680));
+        assert_eq!(next_gap(Some(ms(800)), ms(0), ms(890)), ms(0));
     }
 
     #[test]
