@@ -38,6 +38,7 @@ pub(super) fn read_only(name: &str) -> bool {
             | "wait_for"
             | "note"
             | "live_marks"
+            | crate::kit::MORE
             | "finish"
             | "clipboard_read"
             | "app_dictionary"

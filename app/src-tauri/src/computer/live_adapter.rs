@@ -31,6 +31,7 @@ pub(crate) struct LiveCheckpoint {
 
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
+    pub(super) loaded_tools: std::collections::HashSet<String>,
     pub(crate) todo: super::live_todo::Todo,
     pub(super) feedback: super::live_todo::Feedback,
     pub(super) deliveries: super::live_todo::Deliveries,

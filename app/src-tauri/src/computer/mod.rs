@@ -1510,11 +1510,13 @@ async fn execute_loop(
             }
             if let Some(catalog)=&checkpoint.preloaded {catalog.expose(&mut round_tools);}
         }
-        if is_live {
+        let menu = if is_live {
             live_batch::describe(&mut round_tools);
+            live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
         } else {
             compact_history(&mut msgs);
-        }
+            round_tools.clone()
+        };
 
         let errors = ModelErrors::default();
         let sink = errors.channel();
@@ -1635,6 +1637,7 @@ async fn execute_loop(
                 checkpoint.memory.project(&mut input, &mut resources, trace);
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
+            let responsive = is_live && checkpoint.todo.responsive;
             if is_live {
                 let cfg = st.turn_cfg.lock().unwrap().clone();
                 let chatgpt = llm::Llm::chatgpt_ready();
@@ -1645,22 +1648,19 @@ async fn execute_loop(
                 };
                 trace.record("executor_model_started", json!({
                     "slot": "agent", "scripts_enabled":false, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
-                    "tool_count":round_tools.as_array().map(Vec::len),
-                    "requested_effort": effort, "responsive": is_live && checkpoint.todo.responsive, "message_count": input.len(),
-                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
+                    "tool_count":menu.as_array().map(Vec::len),
+                    "requested_effort": effort, "responsive": responsive, "message_count": input.len(),
+                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": menu,
                     "todo": checkpoint.todo}));
-            }
-            let responsive = is_live && checkpoint.todo.responsive;
-            if is_live { decision_started = Some(std::time::Instant::now()); }
-            if is_live {
+                decision_started = Some(std::time::Instant::now());
                 let mut job=live_stream::Flight::start(app.clone(),task_id.to_owned(),checkpoint.generation,round,
-                    input,round_tools.clone(),sink.clone(),responsive);
+                    input,menu,sink.clone(),responsive);
                 let output=job.next(&round_tools,false,trace).await;
                 if !job.done() {flight=Some(job);}
                 return observer.unguided(output);
             }
             trace.model(llm::LIVE_RESPONSIVE.scope(responsive,
-                observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace))).await
+                observer::step(&mut observer, &st, input, menu, &sink, trace))).await
         };
         #[cfg(not(windows))]
         let interrupt = until_stopped(stop);
@@ -2778,6 +2778,15 @@ async fn execute_loop(
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
                             if is_live { checkpoint.memory.note(&text, args["clear_references"] == true) }
                             else if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
+                        }
+                        crate::kit::MORE if is_live => {
+                            effect = Effect::Read;
+                            let names: Vec<_> = args["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                                .filter(|n| round_tools.as_array().is_some_and(|list| list.iter().any(|t| t["function"]["name"] == *n)))
+                                .collect();
+                            checkpoint.loaded_tools.extend(names.iter().map(|n| (*n).to_owned()));
+                            if names.is_empty() { (false, "请使用 more_tools 列出的名称。".into()) }
+                            else { (true, format!("已加载 {}", names.join("、"))) }
                         }
                         "update_plan" if is_live => {
                             effect = Effect::Read;
