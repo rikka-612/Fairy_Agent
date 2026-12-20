@@ -2788,6 +2788,11 @@ async fn execute_loop(
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
+                    if direct && ok && !switched && pending.peek().is_none() && flight.is_none()
+                        && surface.is_some() && let Some(options) = step.after_wait() {
+                        refresh = Some(LiveCheckpoint::read_window(
+                            format!("call_live_after_wait_{}_{steps}", checkpoint.generation), target_app, options));
+                    }
                     if direct && ok && checkpoint.next_window.is_some() && live_batch::handoff(&c.name) && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
                         if let Some(batch)=live_batch::Continuation::after(step,pending,outputs,proof) {

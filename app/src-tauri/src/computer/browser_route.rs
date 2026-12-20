@@ -286,7 +286,7 @@ pub(super) async fn read_extension_page(
                 || json!({"reason":error,"window_title":obs.window_title}),
             );
             return Err(format!(
-                "网页扩展未返回清单（{error}）。此时无可用图片编号。可在浏览器复制原图后用 image_asset 读取剪贴板，或按需截取窗口区域。"
+                "网页扩展未返回清单（{error}）。此时无可用图片编号。"
             ));
         }
     };

@@ -253,11 +253,16 @@ impl LiveCheckpoint {
     }
 
     pub(super) fn observe(generation: u64, target: &str) -> Outcome {
+        Self::read_window(format!("call_live_observe_{generation}"), target, json!({"include_screenshot":true}))
+    }
+
+    pub(super) fn read_window(id: String, target: &str, mut args: Value) -> Outcome {
+        args["app_name"] = json!(target);
         Outcome::Tools {
             calls: vec![llm::ToolCall {
-                id: format!("call_live_observe_{generation}"),
+                id,
                 name: "observe".into(),
-                args: json!({"app_name":target,"include_screenshot":true}).to_string(),
+                args: args.to_string(),
                 ..Default::default()
             }],
             content: String::new(),

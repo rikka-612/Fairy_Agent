@@ -33,6 +33,21 @@ fn report(call: &ToolCall) -> Value {
 }
 
 impl Step {
+    // Waiting changes when the batch result should be sampled. Keep the
+    // driver's intermediate control refresh; defer the screen until the end.
+    pub fn after_wait(&self) -> Option<Value> {
+        if self.call.name != "wait" { return None; }
+        let parent = self.parent.json();
+        if matches!(parent.get("observe"), Some(Value::Bool(false) | Value::Null)) {
+            return None;
+        }
+        let mut read = json!({"include_screenshot":true});
+        for field in ["include_screenshot", "query"] {
+            if let Some(v) = parent["observe"].get(field) { read[field] = v.clone(); }
+        }
+        Some(read)
+    }
+
     /// Inline bookkeeping belongs to the parent. It does not shift $ref
     /// indices, split a UI batch, or run twice for expanded tool sequences.
     pub fn plan(&self) -> Option<Value> {
@@ -243,6 +258,7 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
         return Err("单批最多 64 步。".into());
     }
     let mut calls = Vec::with_capacity(steps.len());
+    let ends_waiting = steps.last().is_some_and(|step| step["tool"] == "wait");
     let mut deferred = false;
     for (i, step) in steps.iter().enumerate() {
         let (tool, params) = match name(step) {
@@ -275,6 +291,9 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
             _ => {
                 let mut ui = args.clone();
                 ui["steps"] = json!([step]);
+                if ends_waiting && ui["observe"].is_object() {
+                    ui["observe"]["include_screenshot"] = json!(false);
+                }
                 ("run_steps".into(), ui)
             }
         };
@@ -428,7 +447,8 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             Ok(Some(children)) => {
                 let parent = Arc::new(parent.clone());
                 let total = children.len();
-                let last_ui = children.iter().rposition(|c| c.name == "run_steps");
+                let last_ui = children.iter().rposition(|c| c.name == "run_steps")
+                    .filter(|_| !children.last().is_some_and(|c| c.name == "wait"));
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
                         index,
@@ -581,6 +601,24 @@ mod tests {
         }];
         let batch = dispatch(&calls, &json!([]), true);
         assert_eq!(batch[0].args(&[]).unwrap(), args);
+    }
+
+    #[test]
+    fn final_wait_moves_the_requested_view_and_preserves_explicit_opt_out() {
+        let tools = json!([{"function":{"name":"wait"}}]);
+        for observe in [json!({"query":"标题","include_screenshot":true}), json!(false)] {
+            let call = ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"click":{}},{"wait":{"ms":700}}],
+                    "observe":observe,"responsive":true}).to_string(),
+                ..Default::default()
+            };
+            let steps = dispatch(&[call], &tools, true);
+            let args = steps[0].args(&[]).unwrap();
+            assert_ne!(args["observe"]["include_screenshot"], true);
+            assert!(args.get("responsive").is_none());
+            assert_eq!(steps[1].after_wait(), observe.is_object().then_some(observe));
+        }
     }
 
     #[test]

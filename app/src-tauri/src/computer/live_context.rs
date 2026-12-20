@@ -133,6 +133,9 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             f["description"] = json!(format!("{description}{hint}"));
         }
         match f["name"].as_str() {
+            Some("wait") => {
+                f["description"] = json!("等待指定毫秒。作为最后一步时自动返回等待后的窗口状态和画面。")
+            }
             Some("finish") => {
                 f["description"] =
                     json!("报告本轮结果，未完成时写明原因，最终进度可在 plan 中一起更新。");
