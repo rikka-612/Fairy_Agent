@@ -139,7 +139,7 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("以最新原话和实际回执为准。若只差汇报，立即 finish，一句话给结果。还有缺口就只补该项。能一次交付时先写 steps，末尾附 on_success（summary 和 all_done=true），省去收尾往返。");
+        body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。否则先写 steps。若本批成功后只差汇报，务必同批在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
         input.push(json!({"role":"user","content":body}));
     }
 }

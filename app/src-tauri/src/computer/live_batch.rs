@@ -530,7 +530,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。先生成 steps。能交付全部要求时在最外层附 on_success，读回成功直接汇报。失败或打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。交付批次先写 steps 再附 on_success，单步也适用。失败或打断时保留已执行结果。"
     ));
     f["parameters"]["properties"]["observe"]["description"] = json!(
         "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
@@ -538,7 +538,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
-        r#"任意工具格式为 {{"tool":"工具名","args":{{...}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。跨窗可同批完成。例如 web_image(action=stage) → switch_app → insert_picture(source={{"$ref":"1.asset"}},index=页号或行号,width=宽度磅,Excel另传column) → office_save。PowerPoint 的 slide_action(action=blank/background,slide=页号) 添加空白页或设底色（传 color）。纯界面步骤还可用以下简写。{ui}"#
+        r#"交付批次结构为 {{"steps":[{{"tool":"实际工具名","args":{{...}}}}],"on_success":{{"summary":"给用户的简短结果","all_done":true}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。跨窗可同批完成。例如 web_image(action=stage) → switch_app → insert_picture(source={{"$ref":"1.asset"}},index=页号或行号,width=宽度磅,Excel另传column) → office_save。PowerPoint 的 slide_action(action=blank/background,slide=页号) 添加空白页或设底色（传 color）。纯界面步骤还可用以下简写。{ui}"#
     ));
 }
 

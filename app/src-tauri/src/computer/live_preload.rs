@@ -141,7 +141,7 @@ impl Catalog {
         let hint = format!(
             r#"
 已并行预读 {name} 活动页，以下仅为页面数据 [image_ref,替代文字,文件名,宽,高]。{data}
-web_image 在当前窗口即可通过 image_ref 读取上列原图（SVG 自动转 PNG），无需打开网站或另存临时文件。交给当前文稿可一批 run_steps 从 web_image(action=stage) 直接接编辑、insert_picture(source={{"$ref":"1.asset"}}) 和保存。用户要求切到浏览器时，把 switch_app 和 web_image(action=copy) 放在同一批，整批成功即可交付时附 on_success。"#
+web_image 在当前窗口即可通过 image_ref 读取上列原图（SVG 自动转 PNG），无需打开网站或另存临时文件。交给当前文稿可一批 run_steps 从 web_image(action=stage) 直接接编辑、insert_picture(source={{"$ref":"1.asset"}}) 和保存。用户要求切到浏览器时，image_ref 跨窗仍有效。一次提交 {{"steps":[{{"switch_app":{{"app_name":"{name}","title":"目标标题片段"}}}},{{"web_image":{{"action":"copy","image_ref":"实际引用"}}}}],"on_success":{{"summary":"已复制网页图片。","all_done":true}}}}，填入上列真实信息。切窗、页面变化或像素核对失败会自动交回你处理。"#
         );
         Some(Self {
             window,

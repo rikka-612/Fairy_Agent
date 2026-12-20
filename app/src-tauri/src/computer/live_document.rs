@@ -149,6 +149,8 @@ fn office_save(doc: &Dispatch, kind: Kind) -> Res<String> {
         },
         "当前文档只读",
     )?;
+    use crate::computer::file_info::pptx_media::Pages;
+    let before = if deck { Pages::read(path) } else { None };
     doc.call("Save", vec![])?;
     let saved = if deck {
         doc.int("Saved")? == -1
@@ -159,7 +161,14 @@ fn office_save(doc: &Dispatch, kind: Kind) -> Res<String> {
         saved && doc.text("FullName")? == full && path.is_file(),
         "保存未确认，请重新观察",
     )?;
-    Ok(format!("已保存并核对原文件 {full}，Office 已确认无未保存更改。"))
+    let mut receipt = format!("已保存并核对原文件 {full}，Office 已确认无未保存更改。");
+    if let Some(before) = before && let Some(after) = Pages::read(path) {
+        let pages = before.unchanged(&after);
+        if !pages.is_empty() {
+            receipt.push_str(&format!("相对保存前的磁盘文件，页码 {pages:?} 的页面 XML、关系及直接内嵌图片逐项比对一致。"));
+        }
+    }
+    Ok(receipt)
 }
 
 fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value) -> Res<String> {
@@ -614,7 +623,7 @@ impl LiveDoc {
         {
             add(
                 "office_save",
-                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。XLSX 还会读回当前表图片锚点和尺寸，PPTX 检查实际页序，各文档均返回内嵌媒体像素，可结合插图位置回执核对交付。首次保存或另存请用 document_output。",
+                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。XLSX 还会读回当前表图片锚点和尺寸，PPTX 按页序自动比对保存前后的页面、关系和图片，报告核对一致的原页，各文档均返回内嵌媒体像素，可结合插图位置回执核对交付。首次保存或另存请用 document_output。",
                 json!({}),
                 vec![],
             );
@@ -634,7 +643,7 @@ impl LiveDoc {
             );
             add(
                 "slide_action",
-                "按从 1 开始的页号插入空白页 blank、复制、移动、隐藏或恢复放映。move 的 to 是最终页号。background 加 color=#RRGGBB 设置该页纯色背景并读回，不遮挡已有对象。",
+                "按从 1 开始的页号插入空白页 blank、复制、移动、隐藏或恢复放映。move 的 to 是最终页号。background 加 color=#RRGGBB 设置该页纯色背景并读回，不遮挡已有对象。追加时保留原页，后接 office_save 可直接取得原页比对结果。",
                 json!({"action":{"type":"string","enum":["blank","duplicate","move","hide","show","background"]},"color":{"type":"string"},"slide":{"type":"integer"},"to":{"type":"integer"}}),
                 vec!["action", "slide"],
             );

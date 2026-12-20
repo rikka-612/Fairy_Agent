@@ -340,11 +340,13 @@ pub(super) fn window_candidates()->Vec<(String,String)> {
 
 pub(super) fn describe_choices(focus:&str, choices: Vec<(String,String)>, preview:bool)->String {
     let query = focus.to_lowercase();
+    let named = query.split(|c:char| !c.is_ascii_alphanumeric())
+        .filter(|n| n.len() >= 3).map(super::live_window::key)
+        .collect::<std::collections::BTreeSet<_>>();
     let mut groups = std::collections::BTreeMap::<String, Vec<String>>::new();
     for (app,title) in choices {
         let key=super::live_window::key(&app);
-        if app.len() >= 3 && (query.contains(&app.to_lowercase()) || key.len()>=3 && query.contains(&key)
-            || key=="powerpoint" && query.contains("ppt")) {
+        if app.len() >= 3 && (query.contains(&app.to_lowercase()) || named.contains(&key)) {
             let titles = groups.entry(app).or_default();
             if titles.len() < 6 { titles.push(title); }
         }

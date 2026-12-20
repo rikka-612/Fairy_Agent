@@ -124,8 +124,23 @@ impl Warmup {
             if stop.load(Ordering::Acquire) || platform::foreground_window() != Some(target) {
                 return;
             }
-            let Some((changes, errors, _)) = vision.epoch(target) else {
-                return;
+            // The speech pulse can arrive between two captures. Give the
+            // worker a chance to deliver its first fresh frame while the
+            // router is running. The executor never waits for this read.
+            let deadline = Instant::now() + Duration::from_millis(280);
+            let (changes, errors, _) = loop {
+                if stop.load(Ordering::Acquire) || platform::foreground_window() != Some(target) {
+                    return;
+                }
+                if let Some(epoch) = vision.epoch(target) {
+                    break epoch;
+                }
+                if Instant::now() >= deadline {
+                    Trace::session(session)
+                        .event("speech_window_skipped", json!({"reason":"no_fresh_frame"}));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
             };
             let started = Instant::now();
             let Ok(read) = vision
