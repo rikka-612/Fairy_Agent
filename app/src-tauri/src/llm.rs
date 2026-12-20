@@ -668,6 +668,7 @@ struct ResponsesStreamAcc {
     response_items: Vec<Value>,
     usage: Option<Value>,
     ttft: Option<u64>,
+    first_tool_ms: Option<u64>,
     emitted_visible: bool,
     /// What of `content` the user has been shown (see `LiveText`).
     live: LiveText,
@@ -711,6 +712,11 @@ impl ResponsesStreamAcc {
         mut emit: impl FnMut(StreamEvent),
     ) -> Result<(), String> {
         let kind = v["type"].as_str().or(event_name).unwrap_or_default();
+        if matches!(kind, "response.function_call_arguments.delta" | "response.function_call_arguments.done")
+            || (matches!(kind, "response.output_item.added" | "response.output_item.done")
+                && v["item"]["type"]=="function_call") {
+            self.first_tool_ms.get_or_insert(elapsed_ms);
+        }
         match kind {
             "response.output_item.added" => {
                 let item = &v["item"];
@@ -1458,6 +1464,7 @@ impl Llm {
         let mut content = String::new();
         let mut live = LiveText::default();
         let mut ttft: Option<u64> = None;
+        let mut first_tool_ms = None;
         // Streamed tool calls, by index: id, name and JSON arguments arrive in pieces.
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut reasoning = String::new();
@@ -1511,6 +1518,9 @@ impl Llm {
                 if let Some(calls_delta) = delta["tool_calls"].as_array() {
                     if !has_tools && !calls_delta.is_empty() {
                         return fail("模型在无工具回合里返回了工具调用".into());
+                    }
+                    if !calls_delta.is_empty() {
+                        first_tool_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                     }
                     for (pos, c) in calls_delta.iter().enumerate() {
                         let raw_idx = c["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
@@ -1578,6 +1588,8 @@ impl Llm {
         crate::log!("llm stream: ttft={ttft:?}ms total={}ms", started.elapsed().as_millis());
         crate::live::trace::transport("model_stream_finished", || json!({
             "api":"chat","model":model,"ttft_ms":ttft,"duration_ms":started.elapsed().as_millis(),
+            "first_tool_ms":first_tool_ms,"tool_argument_bytes":calls.iter().map(|c|c.args.len()).sum::<usize>(),
+            "finish_only":calls.len()==1 && calls[0].name=="finish",
         }));
         calls.retain(|c| !c.name.is_empty());
         if self.generation.load(Ordering::SeqCst) == my_gen && !calls.is_empty() {
@@ -1789,6 +1801,8 @@ impl Llm {
         crate::log!("llm responses stream ({provider}/{model}): ttft={:?}ms total={}ms", acc.ttft, started.elapsed().as_millis());
         crate::live::trace::transport("model_stream_finished", || json!({
             "api":"responses","model":model,"ttft_ms":acc.ttft,"duration_ms":started.elapsed().as_millis(),
+            "first_tool_ms":acc.first_tool_ms,"tool_argument_bytes":acc.calls.iter().map(|c|c.args.len()).sum::<usize>(),
+            "finish_only":acc.calls.len()==1 && acc.calls[0].name=="finish",
         }));
         acc.calls.retain(|c| !c.name.is_empty());
         if self.generation.load(Ordering::SeqCst) == my_gen && !acc.calls.is_empty() {
@@ -2250,6 +2264,7 @@ mod json_mode_tests {
         push(json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_abc", "name": "start_task", "arguments": "{\"title\":\"hi\"}"}}));
         push(json!({"type": "response.completed", "response": {"usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60}, "output_tokens": 20, "total_tokens": 120}}}));
         assert_eq!(acc.reasoning, "step 1");
+        assert_eq!(acc.first_tool_ms, Some(42));
         assert_eq!(acc.calls.len(), 1);
         assert_eq!(acc.calls[0].id, "call_abc");
         assert_eq!(acc.calls[0].name, "start_task");

@@ -750,6 +750,7 @@ impl LiveDoc {
                     )?;
                     guard()?;
                     require(out["saved"] == true, "未能核实保存")?;
+                    fields["saved"] = json!(true);
                     let path = adobe::active_path(w, ai)?;
                     require(
                         self.state["full"]

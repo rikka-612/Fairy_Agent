@@ -39,9 +39,9 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 }
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。对照原话、补充要求、已有回执和当前画面，找出尚未交付的结果。保留已完成部分，用户改口时调整冲突部分。
-先决定有哪些可以立即做的动作。用 run_steps 一次提交已确定的连续操作，直到有真正需要判断的结果。每步可调用任意当前工具，参数引用如 {"$ref":"1.path"}。跨软件时把获取资料和 switch_app 放在同一批，换窗后自动观察并加载目标工具。同一文档可合批编辑、插入和保存，按实际回执核对。
+先决定有哪些可以立即做的动作。用 run_steps 一次提交已确定的连续操作，直到有真正需要判断的结果。每步可调用任意当前工具，参数引用如 {"$ref":"1.path"}。换窗、新建文稿后自动观察并加载目标工具。已知目标和参数就把换窗前后的工具写在同一批，用原步骤编号跨窗引用素材。新窗口省略 snapshot_id，不沿用旧坐标、控件和图片清单序号。需要看新页面才能选择时才分批。
 把核对放进动作本身。原生工具回读的值、文件落盘核对、剪贴板像素比对可直接采信。可见的布局、遮挡和弹窗看随批次返回的最新窗口图。截图不能证明文件已保存、剪贴板内容或精确尺寸。驱动仅报告已发送时看实际效果。只有仍缺事实或证据矛盾时再针对性读取，避免另外写脚本、切窗、重开或点击来证明同一件事。
-多步任务将目标和待办随 run_steps 的 plan 参数提交，或在同轮并列调用 update_plan 和动作。改口时修订冲突项，保留其他要求，已核对的成果才标 done。简单任务直接做。已有充分证据就 finish 汇报，收尾进度可一起传 plan。避免只更新清单而让用户等下一轮、反复观察或额外写脚本核对已知结果。
+多步任务将目标和待办随 run_steps 的 plan 参数提交，或在同轮并列调用 update_plan 和动作。改口时修订冲突项，保留其他要求，已核对的成果才标 done。预计本批能完成整个任务，优先在 run_steps 顶层附 on_success={"summary":"简短结果"}，多项待办再加 completes 指定本批完成的清单序号。复制、提取或保存单步也可附带。系统只在成功回读后采用。结果必须看过才知道时再用 finish。避免只更新清单而让用户等下一轮、反复观察或额外写脚本核对已知结果。
 优先选能直接交付的应用工具。网页取图交给其他应用用 web_image(action=stage) 和 switch_app 合批，复用图片编号执行 insert_picture 与保存。用 image_asset 直接读取本地图片或按页提取文档内嵌原图，可一次完成复制或另存并回读，无需打开来源文档。其他应用按需要传剪贴板图片、富文本、文件列表或保存路径。优先使用原始素材，截取画面时说明是截图。处理弹窗时核对具体窗口，保留无关窗口。"#;
 
 pub(super) fn handoff(
@@ -70,13 +70,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
-        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。作为本批最后一步。下一轮可编辑、插图或用 document_output 保存为 PPTX（桌面 location=desktop，无需先查路径）。已有演示稿用 switch_app。",
+        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。可在同批接 document_output(mode=save_as,stem=不含后缀的名称,location=desktop) 首存 PPTX，省略 snapshot_id。已有演示稿用 switch_app。",
         "parameters":{"type":"object","properties":{}}
     }}));
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_workbook",
-        "description":"新建 Excel 工作簿。可从任何应用直接使用，启动并切到新工作簿，保留原窗口。下一轮可用 sheet_update、sheet_format（含行高、列宽、底色）、insert_picture 和 document_output 保存 XLSX（桌面 location=desktop，无需先查路径）。",
+        "description":"新建 Excel 工作簿。可从任何应用直接使用，启动并切到新工作簿，保留原窗口。按需要同批续用 sheet_update、sheet_format（含行高、列宽、底色）、insert_picture 和 document_output 保存 XLSX（桌面 location=desktop，无需先查路径）。",
         "parameters":{"type":"object","properties":{}}
     }}));
     tools.push(json!({"type":"function","function":{
@@ -116,12 +116,12 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             #[cfg(windows)]
             Some("switch_app") => {
-                "可直接指定 PowerPoint、Word、Excel 等应用。同一浏览器有多个窗口时，已知站点或文档标题片段可直接传 title，按标题选择。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），可放在 run_steps 最后一步，沿用已获取的素材。"
+                "可直接指定 PowerPoint、Word、Excel 等应用。同一浏览器有多个窗口时，已知站点或文档标题片段可直接传 title，按标题选择。激活文稿后会加载文档操作（如演示稿的 slide_action、insert_picture、document_output），已知参数可在同批接目标工具。"
             }
             #[cfg(not(windows))]
             Some("app_dictionary" | "run_command") => "其他应用的专用工具在 switch_app 之后出现。",
             #[cfg(not(windows))]
-            Some("switch_app") => "也可以作为 run_steps 最后一步，沿用已获取的素材。",
+            Some("switch_app") => "可在 run_steps 同批继续调用目标工具。",
             _ => "",
         };
         if !hint.is_empty() {

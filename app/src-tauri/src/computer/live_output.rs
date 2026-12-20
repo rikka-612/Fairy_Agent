@@ -115,6 +115,7 @@ impl LiveDoc {
         )?;
         let original = source.as_ref().and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok().map(|time| (m.len(),time)));
+        let mut output_verified = mode != "save_as";
         let detail = if adobe {
             require(
                 mode == "png" || (args.get("board").is_none() && args.get("scale").is_none()),
@@ -197,6 +198,7 @@ impl LiveDoc {
                 format!("已导出第 {} 页，原稿未切换。", args["slide"])
             } else if mode == "save_as" {
                 let saved = if self.kind == Kind::Deck {doc.int("Saved").map(|n| n == -1)} else {doc.flag("Saved")};
+                output_verified = matches!(saved, Ok(true));
                 match saved {
                     Ok(true) => "已核对当前文档完整路径，应用确认无未保存更改。".into(),
                     Ok(false) => "已写入文件，应用仍报告有未保存的更改。".into(),
@@ -214,6 +216,9 @@ impl LiveDoc {
         {
             info["source_size_and_time_unchanged"] = json!(before == (meta.len(), time));
         }
+        info["output_verified"] = json!(output_verified
+            && info["bytes"].as_u64().is_some_and(|b| b>0)
+            && info["source_size_and_time_unchanged"] != false);
         Ok((format!("已核对 {mode} 输出文件 {path} {detail}\n{info}"), info))
     }
 }

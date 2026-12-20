@@ -19,20 +19,38 @@ def review(lines, pid):
         event = row["event"]
         run = active.setdefault(key, dict(run=row["run"], pid=row["pid"], calls=0,
                                           operations=[], recovery=[], scripts=[],
-                                          requests=0, planned_batches=0))
+                                          requests=0, planned_batches=0, resumed_batches=0,
+                                          dropped_batches=0, conditional_finish=False,
+                                          deferred=[], model_ms=0, finish_only_ms=0, observe_ms=0))
         if event == "executor_model_started":
             run["calls"] += 1
+            run["awaiting_model"] = True
         elif event == "model_request_sent":
             run["requests"] += 1
+        elif event == "model_stream_finished":
+            run["model_ms"] += fields["duration_ms"]
+            if fields.get("finish_only"):
+                run["finish_only_ms"] += fields["duration_ms"]
+        elif event == "batch_resumed":
+            run["resumed_batches"] += 1
+        elif event == "batch_discarded":
+            run["dropped_batches"] += 1
+        elif event == "finish_reported":
+            run["conditional_finish"] = fields.get("conditional", False)
+        elif event == "conditional_finish_deferred":
+            run["deferred"].append(fields["reason"])
         elif event == "tool_recommendations":
             run["top"] = fields["tools"]
         elif event == "executor_round":
             run["available"] = fields.get("available_tools", [])
-        elif event == "executor_round_result":
+        elif event == "executor_round_result" and run.pop("awaiting_model", False):
+            # A resumed batch and an automatic observation are local rounds.
             run["planned_batches"] += sum(c["tool"] == "run_steps"
-                for c in row.get("details", {}).get("calls", []))
+                for c in fields.get("calls", []))
         elif event == "tool_result":
             tool = fields["tool"]
+            if tool == "observe":
+                run["observe_ms"] += fields["duration_ms"]
             if tool in {"observe", "finish", "update_plan", "run_steps"}:
                 continue
             if tool == "run_command":
@@ -49,6 +67,7 @@ def review(lines, pid):
                     item["rounds"] = run["calls"] - item.pop("start")
                     item["recovered"] = event != "run_finished"
         if event == "run_finished":
+            run.pop("awaiting_model", None)
             run.pop("available", None)
             run.pop("top", None)
             ops = run["operations"]

@@ -165,13 +165,13 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "W1",
         "new_presentation",
         "新建 空白 一页 PPT 演示文稿",
-        "空白稿：new_presentation 已核对一页，切换后 document_output 首存，核对路径。",
+        "空白稿：new_presentation 已核对一页，同批接 document_output 首存并附 on_success。",
     ),
     (
         "U2",
         "web_image",
         "官网 网页 标志 logo 图片 放到 演示文稿",
-        "网页清单含目标图时，web_image(stage) 与 switch_app 同批，目标文档按素材编号插入，检查位置和保存回执。",
+        "目标已知时可一批 web_image(stage) → switch_app → insert_picture(source 引用 1.asset) → office_save。",
     ),
     (
         "V3",

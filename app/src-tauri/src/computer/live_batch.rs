@@ -45,6 +45,12 @@ impl Step<'_> {
             .cloned()
     }
 
+    pub fn success(&self) -> Option<Value> {
+        (self.number == 0 || self.number == self.total)
+            .then(|| self.parent.json().get("on_success").cloned())
+            .flatten()
+    }
+
     pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -54,6 +60,9 @@ impl Step<'_> {
             && let Some(params) = args.as_object_mut()
         {
             params.remove("plan");
+        }
+        if let Some(params) = args.as_object_mut() {
+            params.remove("on_success");
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
@@ -105,9 +114,10 @@ impl Step<'_> {
             self.number, self.total, self.call.name, text
         );
         if self.number > 1
-            && let Some(last) = messages.last_mut()
-            && last["role"] == "tool"
-            && last["tool_call_id"].as_str() == Some(id)
+            // A window handoff inserts its own observe call and receipt.
+            // Append to the original batch, never manufacture a second reply ID.
+            && let Some(last) = messages.iter_mut().rev().find(|m|
+                m["role"] == "tool" && m["tool_call_id"].as_str() == Some(id))
         {
             if let Value::String(s) = &mut last["content"] {
                 s.push('\n');
@@ -183,19 +193,27 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
     // The UI driver also advertises {name:{...}}. Models generalize this
     // notation to application tools. Normalize against the live catalog
     // before choosing a dispatcher so the UI driver never rejects them.
+    let mut after_handoff = false;
     let canonical = steps
         .iter()
         .map(|step| {
+            let deferred = after_handoff;
+            after_handoff |= step["tool"].as_str().is_some_and(handoff)
+                || step
+                    .as_object()
+                    .is_some_and(|m| m.len() == 1 && m.keys().any(|k| handoff(k)));
             let Some(fields) = step.as_object().filter(|m| m.len() == 1) else {
                 return Cow::Borrowed(step);
             };
             let (name, params) = fields.iter().next().unwrap();
-            if !ui_action(name)
-                && tools
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|t| t["function"]["name"].as_str() == Some(name.as_str()))
+            if name != "tool"
+                && !ui_action(name)
+                && (deferred
+                    || tools
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|t| t["function"]["name"].as_str() == Some(name.as_str())))
             {
                 Cow::Owned(json!({"tool": name, "args": params}))
             } else {
@@ -215,14 +233,16 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
         return Err("单批最多 64 步。".into());
     }
     let mut calls = Vec::with_capacity(steps.len());
+    let mut deferred = false;
     for (i, step) in steps.iter().enumerate() {
         let (tool, params) = match name(step) {
             Some(n) if !ui_action(&n) => {
-                if !tools
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|t| t["function"]["name"] == n)
+                if !deferred
+                    && !tools
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|t| t["function"]["name"] == n)
                 {
                     return Err(format!(
                         "第 {} 步工具 {n} 当前不可用，整批尚未执行。",
@@ -248,6 +268,7 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
                 ("run_steps".into(), ui)
             }
         };
+        deferred |= handoff(&tool);
         calls.push(ToolCall {
             id: format!("{}-{}", call.id, i + 1),
             name: tool,
@@ -256,6 +277,116 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
         });
     }
     Ok(Some(calls))
+}
+
+pub(super) fn handoff(tool: &str) -> bool {
+    matches!(
+        tool,
+        "switch_app" | "open_app" | "focus_window" | "new_presentation" | "new_workbook"
+    )
+}
+
+/// Only an explicit handoff can carry a suffix. The normal segment startup
+/// binds, focuses and observes the destination before looking at this queue.
+pub(super) struct Continuation {
+    pub parent: ToolCall,
+    pub outputs: Vec<Value>,
+    pub proof: Proof,
+    tail: Vec<ToolCall>,
+}
+
+impl Continuation {
+    pub fn after<'a>(
+        step: &Step<'_>,
+        tail: impl Iterator<Item = Step<'a>>,
+        outputs: Vec<Value>,
+        proof: Proof,
+    ) -> Option<Self> {
+        if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
+            return None;
+        }
+        let tail = tail.map(|s| s.call.into_owned()).collect::<Vec<_>>();
+        (tail.len() + outputs.len() == step.total).then(|| Self {
+            parent: step.parent.clone(),
+            outputs,
+            proof,
+            tail,
+        })
+    }
+
+    pub fn resume<'a>(&mut self, parent: &'a ToolCall) -> Vec<Step<'a>> {
+        let done = self.outputs.len();
+        let total = done + self.tail.len();
+        std::mem::take(&mut self.tail)
+            .into_iter()
+            .enumerate()
+            .map(|(i, call)| {
+                // The previous view's selectors and ordinals cannot name controls
+                // or images on an unseen page. Semantic document arguments (e.g.
+                // slide number) are validated against the new bound document.
+                let args = call.json();
+                let stale = ui_action(&call.name)
+                    || call.name == "run_steps"
+                    || args.get("snapshot_id").is_some()
+                    || call.name == "web_image" && args.get("index").is_some();
+                Step {
+                    index: 0,
+                    parent,
+                    number: done + i + 1,
+                    total,
+                    request_frame: false,
+                    call: Cow::Owned(call),
+                    error: stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned()),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A verified effect at the end is necessary, but cannot turn earlier
+/// unverified UI input, an opaque script or a failed edit into evidence.
+#[derive(Default)]
+pub(super) struct Proof {
+    uncertain: bool,
+    delivered: bool,
+}
+impl Proof {
+    pub fn invalidate(&mut self) {
+        self.uncertain = true;
+    }
+    pub fn record(&mut self, tool: &str, args: &Value, fields: &Value, native: bool) {
+        self.delivered = match tool {
+            "image_asset" | "web_image" => {
+                let copied = fields["clipboard_rgba_match"] == true;
+                let saved = fields["file_bytes_match"] == true;
+                (saved || copied)
+                    && (args["copy"] != true || copied)
+                    && (args.get("save_as").is_none() || saved)
+            }
+            "clipboard_write" => args.get("rtf").is_none() && args.get("html").is_none(),
+            "document_output" => native && fields["output_verified"] == true,
+            "office_save" | "document_save" => {
+                native && fields["saved"] == true && fields["path"].is_string()
+            }
+            _ => false,
+        };
+        let intermediate = handoff(tool)
+            || matches!(
+                tool,
+                "observe" | "read_text" | "inspect_files" | "clipboard_read" | "update_plan"
+            )
+            || (matches!(tool, "web_image" | "image_asset")
+                && fields["asset"].is_string()
+                && args["copy"] != true
+                && args.get("save_as").is_none()
+                && (tool == "image_asset" || args["action"] == "stage"))
+            || (native && !matches!(tool, "document_output" | "office_save" | "document_save"));
+        self.uncertain |= !self.delivered && !intermediate;
+    }
+
+    pub fn verified(&self) -> bool {
+        self.delivered && !self.uncertain
+    }
 }
 
 pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -> Vec<Step<'a>> {
@@ -302,6 +433,28 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     let Some(list) = tools.as_array_mut() else {
         return;
     };
+    for entry in list.iter_mut() {
+        let f = &mut entry["function"];
+        if matches!(
+            f["name"].as_str(),
+            Some(
+                "run_steps"
+                    | "web_image"
+                    | "image_asset"
+                    | "clipboard_write"
+                    | "document_output"
+                    | "office_save"
+                    | "document_save"
+            )
+        ) {
+            f["parameters"]["properties"]["on_success"] = json!({
+                "type":"object","description":"本次能交付全部剩余要求时填写，回读成功即汇报。合批只在最外层填写。",
+                "properties":{"summary":{"type":"string","description":"简短说明已知结果，不预填未知事实"},
+                    "completes":{"type":"array","items":{"type":"integer","minimum":1},"description":"本批完成的清单项序号，从 1 开始，单项可省略"}},
+                "required":["summary"]
+            });
+        }
+    }
     let mut contextual = list
         .iter()
         .skip(base)
@@ -350,7 +503,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
         format!("当前窗口还提供 {}。", contextual.join("、"))
     };
     f["description"] = json!(format!(
-        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗操作放在最后，下一轮使用新窗口工具。遇失败、换窗或用户打断时保留已执行结果。"
+        "连续调用多个工具或界面动作的首选。按顺序执行，一次返回所有回执。{index}可用 plan 同步更新待办，不占步骤序号。同一 Office 文档的编辑和保存步骤自动沿用本轮 snapshot_id，逐步核对，可合批提交。后续参数可引用本批已成功步骤的字段。换窗后可在同批继续调用目标工具，省略 snapshot_id。末步保存或复制可在顶层附 on_success，回读成功直接汇报。失败或打断时保留已执行结果。"
     ));
     f["parameters"]["properties"]["observe"]["description"] = json!(
         "界面操作默认在末步带回窗口画面和控件变化。只需文本可传 include_screenshot=false。原生编辑自动回读，合批保存后直接看结果。"
@@ -358,7 +511,7 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
-        r#"任意工具格式为 {{"tool":"工具名","args":{{...}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。网页取图+切换、文档编辑+保存可合批。纯界面步骤还可用以下简写。{ui}"#
+        r#"任意工具格式为 {{"tool":"工具名","args":{{...}}}}。跨工具示例：[{{"tool":"inspect_files","args":{{"paths":["~/Documents/notes.txt"]}}}},{{"tool":"clipboard_write","args":{{"files":[{{"$ref":"1.path"}}]}}}}]。1.path 表示第一步实际返回的路径。图片编号可引用 1.asset。跨窗可同批完成。例如 web_image(action=stage) → switch_app → insert_picture(source={{"$ref":"1.asset"}},index=页号或行号,width=宽度磅,Excel另传column) → office_save。PowerPoint 的 slide_action(action=blank/background,slide=页号) 添加空白页或设底色（传 color）。纯界面步骤还可用以下简写。{ui}"#
     ));
 }
 
@@ -425,6 +578,118 @@ mod tests {
         assert_eq!(args(5)["observe"]["include_screenshot"], true);
         let standard = dispatch(&calls[3..], &tools, false);
         assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
+    }
+
+    #[test]
+    fn cross_window_batch_keeps_one_reply_and_original_refs() {
+        let tools = json!([{"function":{"name":"switch_app"}},{"function":{"name":"web_image"}}]);
+        let calls = [ToolCall {
+            id: "real".into(),
+            name: "run_steps".into(),
+            args: json!({
+              "plan":{"items":["插图"]},"on_success":{"summary":"完成"},
+              "steps":[{"web_image":{"action":"stage"}},{"switch_app":{"app_name":"PowerPoint"}},
+              {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
+            })
+            .to_string(),
+            ..Default::default()
+        }];
+        let mut steps = dispatch(&calls, &tools, true).into_iter();
+        let mut messages = vec![];
+        let first = steps.next().unwrap();
+        first.reply(&mut messages, "img3");
+        let switch = steps.next().unwrap();
+        switch.reply(&mut messages, "已换窗");
+        let mut batch = Continuation::after(
+            &switch,
+            steps,
+            vec![json!({"asset":"img3"}), json!({})],
+            Proof::default(),
+        )
+        .unwrap();
+        messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
+        let tail = batch.resume(&calls[0]);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].number, 3);
+        assert!(tail[0].plan().is_none() && tail[0].success().is_none());
+        assert!(tail[0].args(&[]).is_err());
+        let mut args = tail[0].args(&batch.outputs).unwrap();
+        assert_eq!(args["source"], "img3");
+        assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
+        assert_eq!(tail[1].success().unwrap()["summary"], "完成");
+        for step in tail {
+            step.reply(&mut messages, "ok");
+        }
+        assert_eq!(messages.len(), 2);
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("4/4 office_save")
+        );
+        assert_eq!(messages[1]["content"], "新画面");
+    }
+
+    #[test]
+    fn old_coordinates_snapshots_and_image_ordinals_cannot_move_to_new_window() {
+        let tools = json!([{"function":{"name":"switch_app"}}]);
+        for stale in [
+            json!({"click":{"x":1,"y":2}}),
+            json!({"web_image":{"index":4}}),
+            json!({"office_save":{"snapshot_id":123}}),
+        ] {
+            let calls = [ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[
+                {"switch_app":{"app_name":"Edge"}},stale]})
+                .to_string(),
+                ..Default::default()
+            }];
+            let mut steps = dispatch(&calls, &tools, true).into_iter();
+            let switch = steps.next().unwrap();
+            let mut batch =
+                Continuation::after(&switch, steps, vec![json!({})], Proof::default()).unwrap();
+            assert!(batch.resume(&calls[0])[0].args(&batch.outputs).is_err());
+        }
+    }
+
+    #[test]
+    fn conditional_completion_requires_a_verified_delivery() {
+        let args = json!({"action":"copy","on_success":{"summary":"已复制"}});
+        let calls = [ToolCall {
+            name: "web_image".into(),
+            args: args.to_string(),
+            ..Default::default()
+        }];
+        let steps = dispatch(&calls, &json!([]), true);
+        assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
+        assert_eq!(steps[0].success().unwrap()["summary"], "已复制");
+        let mut proof = Proof::default();
+        proof.record("switch_app", &json!({}), &json!({}), false);
+        proof.record(
+            "web_image",
+            &args,
+            &json!({"clipboard_rgba_match":true}),
+            false,
+        );
+        assert!(proof.verified());
+        proof.record("run_command", &json!({}), &json!({}), false);
+        proof.record(
+            "office_save",
+            &json!({}),
+            &json!({"saved":true,"path":"x"}),
+            true,
+        );
+        assert!(!proof.verified());
+        for (name, fields) in [
+            ("document_output", json!({"output_verified":false})),
+            ("office_save", json!({"saved":true})),
+            ("web_image", json!({"asset":"img1"})),
+        ] {
+            let mut proof = Proof::default();
+            proof.record(name, &args, &fields, true);
+            assert!(!proof.verified());
+        }
     }
 
     #[test]

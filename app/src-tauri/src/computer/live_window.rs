@@ -419,7 +419,7 @@ pub(super) fn tools(list: &mut Vec<Value>) {
 }
 
 pub(super) fn add_live_tools(list: &mut Vec<Value>) {
-    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载专用工具，下一轮操作新窗口。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
+    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。自动重新观察并加载目标窗口专用工具。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
     for t in list {
         if t["function"]["name"] == "observe" {
             t["function"]["description"] = json!(

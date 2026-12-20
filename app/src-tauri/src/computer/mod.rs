@@ -1407,6 +1407,9 @@ async fn execute_loop(
         }
         let current = root.map(live_window::active);
         if current != surface {
+            if checkpoint.pending_batch.take().is_some() {
+                trace.event("batch_discarded",json!({"reason":"surface_changed"}));
+            }
             trace.event("window_transition", json!({
                 "from": trace_window(surface), "to": trace_window(current), "dialog": current != root,
             }));
@@ -1476,6 +1479,7 @@ async fn execute_loop(
             }));
         }
         let started = std::time::Instant::now();
+        let mut resume = None;
         let stream = async {
             if let Some(read) = refresh.take() {
                 trace.event("forced_observation", json!({"snapshot": snapshot_id}));
@@ -1498,6 +1502,16 @@ async fn execute_loop(
                     trace.event("voice_supplement_applied", json!({"count":additions.len()}));
                     checkpoint.todo.receive(&additions);
                     msgs.push(json!({"role":"user","content":additions.join("\n")}));
+                }
+                if let Some(batch)=checkpoint.pending_batch.take() {
+                    if !dialog && additions.is_empty() && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
+                        trace.event("batch_resumed",json!({"id":batch.parent.id,"completed":batch.outputs.len(),"snapshot":snapshot_id}));
+                        let call=batch.parent.clone();
+                        resume=Some(batch);
+                        return Ok(Outcome::Tools {calls:vec![call],content:String::new(),reasoning:String::new(),response_items:vec![]});
+                    }
+                    trace.event("batch_discarded",json!({"id":batch.parent.id,"reason":"new_input_or_no_snapshot"}));
+                    msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
             }
             let mut input = if direct {
@@ -1642,8 +1656,10 @@ async fn execute_loop(
             }
             Outcome::Tools { calls, content, reasoning, response_items } => {
                 failures = 0;
-                msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
-                observer.ahead.start(&st, &calls, &msgs, &round_tools);
+                if resume.is_none() {
+                    msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
+                    observer.ahead.start(&st, &calls, &msgs, &round_tools);
+                }
                 let mut nudge: Option<&'static str> = None;
                 let mut images = Vec::new();
                 let mut obstacle=None;
@@ -1659,7 +1675,13 @@ async fn execute_loop(
                     .map(|o| o.snapshot_id);
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
-                let mut pending = live_batch::dispatch(&calls, &round_tools, direct).into_iter().peekable();
+                let mut proof = live_batch::Proof::default();
+                let mut pending = if let Some(mut batch)=resume {
+                    let tail=batch.resume(&calls[0]);
+                    outputs=batch.outputs;
+                    proof=batch.proof;
+                    tail
+                } else { live_batch::dispatch(&calls, &round_tools, direct) }.into_iter().peekable();
                 while let Some(step) = pending.next() {
                     let idx = step.index;
                     let c = step.call.as_ref();
@@ -1745,6 +1767,7 @@ async fn execute_loop(
                     }
                     if direct && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
+                        if change.is_err() {proof.invalidate();}
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                     }
@@ -1777,7 +1800,9 @@ async fn execute_loop(
                         crate::live::invalidate_view(app, task_id);
                     }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
+                    let dispatch_ready = started.elapsed();
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
+                        "prepare_ms":dispatch_ready.as_millis(),
                         "batch_index": step.number, "batch_size": step.total,
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     // Terminal actions return before the normal receipt path.
@@ -1951,6 +1976,8 @@ async fn execute_loop(
                                     }
                                 }
                             };
+                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),
+                                "duration_ms":started.elapsed().saturating_sub(dispatch_ready).as_millis()}));}
                             match res {
                                 Ok(mut obs) => {
                                     #[cfg(windows)]
@@ -2222,6 +2249,7 @@ async fn execute_loop(
                                 goal,
                                 stop,
                                 checkpoint.edits.clone(),
+                                trace,
                             )
                             .await
                             {
@@ -2465,6 +2493,7 @@ async fn execute_loop(
                         other => (false, format!("未知工具 {other}")),
                     };
 
+                    let applied_at = started.elapsed();
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
                     checkpoint.pid = scope.pid;
                     if is_live && last_obs.as_ref().is_some_and(|o|Some(o.target) != surface) {
@@ -2562,6 +2591,8 @@ async fn execute_loop(
                         let observed = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot || c.name == "observe");
                         trace.record("tool_result", json!({
                             "id": c.id, "tool": c.name, "ok": ok, "duration_ms": started.elapsed().as_millis(),
+                            "apply_ms":applied_at.saturating_sub(dispatch_ready).as_millis(),
+                            "postprocess_ms":started.elapsed().saturating_sub(applied_at).as_millis(),
                             "window_switched": switched, "snapshot": snapshot_id, "screenshot": next_image.is_some(),
                             "control_count": observed.map(|obs| obs.elements.len()),
                             "driver_snapshot": observed.and_then(|obs| obs.driver_snapshot_id.as_deref()),
@@ -2580,6 +2611,7 @@ async fn execute_loop(
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
                         #[cfg(not(windows))]
                         let native_receipt = false;
+                        if ok {proof.record(&c.name,&args,&fields,native_receipt);}
                         let has_facts = native_receipt || matches!(c.name.as_str(),
                             "web_image" | "image_asset" | "clipboard_write" | "new_workbook" | "new_presentation");
                         checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()));
@@ -2591,6 +2623,37 @@ async fn execute_loop(
                         outputs.push(fields.clone());
                     }
                     step.reply(msgs, tool_out);
+                    if direct && ok && checkpoint.next_window.is_some() && live_batch::handoff(&c.name) && step.number>0
+                        && step.number<step.total && idx+1==calls.len() {
+                        if let Some(batch)=live_batch::Continuation::after(&step,pending,outputs,proof) {
+                            trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
+                            checkpoint.pending_batch=Some(batch);
+                        }
+                        return Ok(String::new());
+                    }
+                    if direct && pending.peek().is_none() && let Some(report)=step.success() {
+                        crate::live::wait_dispatch(app,task_id).await?;
+                        if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
+                        let additions=crate::live::take_additions(app,task_id);
+                        let completion=if !additions.is_empty() {
+                            checkpoint.todo.receive(&additions);
+                            trace.event("voice_supplement_applied",json!({"count":additions.len()}));
+                            msgs.push(json!({"role":"user","content":additions.join("\n")}));
+                            Err("new_input")
+                        } else if interrupted || dialog || root.map(live_window::active)!=surface {
+                            Err("failed_or_window_changed")
+                        } else if !proof.verified() {
+                            Err("missing_readback")
+                        } else { checkpoint.todo.complete(&report) };
+                        match completion {
+                            Ok(summary)=>{
+                                trace.record("finish_reported",json!({"id":c.id,"incomplete":false,"conditional":true}),
+                                    ||json!({"summary":summary,"todo":checkpoint.todo}));
+                                return Ok(summary);
+                            }
+                            Err(reason)=>trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason})),
+                        }
+                    }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),

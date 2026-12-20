@@ -34,6 +34,7 @@ pub(crate) struct LiveCheckpoint {
     pub(crate) opening: Option<super::live_opening::Opening>,
     pub question: Option<String>,
     pub blocked: Option<String>,
+    pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
     switching_to: Option<String>,
     pub(super) visited: std::collections::HashMap<String, WindowTarget>,
@@ -62,6 +63,8 @@ impl LiveCheckpoint {
         target: Option<WindowTarget>,
         interrupted: bool,
     ) {
+        // A queued suffix belongs only to the uninterrupted turn that planned it.
+        self.pending_batch = None;
         if !interrupted {
             self.steps = 0;
             self.elapsed = Duration::ZERO;
@@ -416,6 +419,7 @@ pub(crate) async fn run_live(
     run.checkpoint.window = Some(resume);
     run.checkpoint.pid = Some(resume.pid);
     run.checkpoint.next_window = None;
+    run.checkpoint.pending_batch = None;
     run.checkpoint.switching_to = None;
     if window != home {
         run.checkpoint.clear_surface();

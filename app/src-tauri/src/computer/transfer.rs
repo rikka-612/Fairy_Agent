@@ -289,7 +289,9 @@ pub(super) async fn web_image(
     goal: &str,
     stop: &Arc<AtomicBool>,
     edits: SharedEdits,
+    trace: crate::live::trace::Trace<'_>,
 ) -> Result<(String, Value, Option<String>), String> {
+    let started=std::time::Instant::now();
     let obs = obs.ok_or("请先观察浏览器窗口")?;
     let action = args["action"].as_str().unwrap_or("copy");
     let save = match action {
@@ -318,6 +320,7 @@ pub(super) async fn web_image(
         select(&page, args, goal)?
     };
     let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
+    let selected=started.elapsed();
     let read = async {
         if let Some(bytes) = workflows.observed_image(browser, &page, &src).await {
             Ok(bytes)
@@ -336,6 +339,7 @@ pub(super) async fn web_image(
     {
         return Err(e.clone());
     }
+    let fetched=started.elapsed();
     let copy = action == "copy";
     let want_preview = args["preview"] == true;
     let origin = page["title"].as_str().unwrap_or_default().chars().take(70).collect::<String>();
@@ -348,8 +352,9 @@ pub(super) async fn web_image(
         .take(50)
         .collect::<String>();
     let flag = stop.clone();
-    tokio::task::spawn_blocking(move || {
+    let result=tokio::task::spawn_blocking(move || {
         let img = browser_decode(&src, data, &flag)?;
+        let decoded=started.elapsed();
         let mut data = json!({"width": img.width(), "height": img.height()});
         let hint = image_facts(&img, &mut data);
         let mut summary = format!("已获取图片 {}×{} 像素。{hint}", img.width(), img.height());
@@ -359,11 +364,13 @@ pub(super) async fn web_image(
         if flag.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
+        let encoded=started.elapsed();
         if let Some(path) = save {
             save_png(&path, png.get_ref())?;
             let bytes = png.get_ref().len();
             data["path"] = json!(path);
             data["bytes"] = json!(bytes);
+            data["file_bytes_match"] = json!(true);
             summary.push_str(&format!("已逐字节核对落盘 PNG，{bytes} 字节。"));
             summary.push_str(&format!(
                 "已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
@@ -381,10 +388,16 @@ pub(super) async fn web_image(
         data["staged"] = json!("web");
         data["asset"] = json!(id);
         summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存、预览。"));
-        Ok((summary, data, preview))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        Ok::<_,String>(((summary, data, preview), decoded, encoded))
+    }).await.map_err(|e|e.to_string())?;
+    trace.event("web_image_timing",json!({
+        "action":action, "ok":result.is_ok(), "select_ms":selected.as_millis(),
+        "fetch_ms":(fetched-selected).as_millis(),
+        "decode_ms":result.as_ref().ok().map(|r|(r.1-fetched).as_millis()),
+        "analyze_encode_ms":result.as_ref().ok().map(|r|(r.2-r.1).as_millis()),
+        "deliver_ms":result.as_ref().ok().map(|r|(started.elapsed()-r.2).as_millis()),
+    }));
+    result.map(|r|r.0)
 }
 
 #[cfg(test)]

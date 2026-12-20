@@ -83,6 +83,25 @@ impl Todo {
         Ok("已更新目标和进度清单。".into())
     }
 
+    /// The model names which open tasks its conditional report covers.
+    /// A one-item request is implicit. Never mutate on a rejected report.
+    pub(super) fn complete(&mut self, report: &Value) -> Result<String, &'static str> {
+        let summary = report["summary"].as_str().map(str::trim).filter(|v| !v.is_empty())
+            .ok_or("missing_summary")?;
+        if self.needs_revision || self.items.is_empty() {return Err("revision");}
+        let covers = match report.get("completes") {
+            None if self.items.len()==1 => vec![1],
+            Some(v) => serde_json::from_value::<Vec<usize>>(v.clone()).map_err(|_|"invalid_items")?,
+            None => vec![],
+        };
+        if covers.iter().any(|n| *n==0 || *n>self.items.len())
+            || self.items.iter().enumerate().any(|(i,item)| item.status!=Status::Done && !covers.contains(&(i+1))) {
+            return Err("open_items");
+        }
+        for item in &mut self.items {item.status=Status::Done;}
+        Ok(summary.to_owned())
+    }
+
     // A reminder on the outgoing copy only. It must never be folded into old
     // tool receipts or become the user's next instruction on resume.
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
@@ -96,20 +115,20 @@ impl Todo {
             );
         }
         body.push_str(&format!("最终目标：{}\n", self.goal));
-        for item in &self.items {
+        for (i,item) in self.items.iter().enumerate() {
             let state = match item.status {
                 Status::Pending => "待办",
                 Status::InProgress => "进行中",
                 Status::Done => "已完成",
             };
-            body.push_str(&format!("[{state}] {}\n", item.task));
+            body.push_str(&format!("{}. [{state}] {}\n", i+1, item.task));
         }
         if self.requests.len() > 1 || self.requests[0] != self.goal {
             body.push_str("用户原话（按先后顺序，冲突以最新为准）：\n");
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。已满足就直接 finish，随附最终 plan。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
+        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。本批将完成交付时随动作提交 on_success，多项清单需列出将完成的序号。已有充分回执时直接 finish，简短汇报。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -320,6 +339,22 @@ mod tests {
         assert!(text.contains("只在末页加入标志，不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("可能已过时") && !text.contains("[待办] 保存"));
         assert_eq!(todo.requests.len(), 2);
+    }
+
+    #[test]
+    fn conditional_summary_needs_complete_and_current_todo() {
+        let mut t=Todo::default();
+        t.receive(&["保存两张图片".into()]);
+        t.update(&json!({"items":["第一张","第二张"]})).unwrap();
+        let before=json!(t);
+        assert!(t.complete(&json!({"summary":"完成","completes":[1]})).is_err());
+        assert!(t.complete(&json!({"summary":"完成","completes":[1,2,3]})).is_err());
+        assert_eq!(before,json!(t));
+        let all=json!({"summary":"已保存","completes":[1,2]});
+        assert_eq!(t.complete(&all).unwrap(),"已保存");
+        assert_eq!(json!(t)["items"][1]["status"],"done");
+        t.receive(&["再另存一份".into()]);
+        assert!(t.complete(&all).is_err());
     }
 
     #[test]
