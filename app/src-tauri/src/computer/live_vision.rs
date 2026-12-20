@@ -36,6 +36,7 @@ struct Timeline {
     anchor: Option<Instant>,
     active_until: Option<Instant>,
     samples: usize,
+    preview_ms: Option<u128>,
     preview_skips: usize,
     changes: usize,
     errors: usize,
@@ -194,6 +195,8 @@ impl Vision {
     pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
         json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,"preview_skips":data.preview_skips,
+            "preview_ms":data.preview_ms,
+            "ready_age_ms":data.ready.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis()),
             "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
@@ -307,6 +310,13 @@ fn url(bytes: &[u8]) -> String {
 }
 
 fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    if let Some(pixels) = img.as_rgba8()
+        && let Ok(bytes) = encode_bgra(pixels, edge)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
+    }
     let view = if img.width().max(img.height()) > edge {
         img.thumbnail(edge, edge)
     } else {
@@ -319,6 +329,42 @@ fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
         p.swap(0, 2);
     }
     crate::context::screen::to_jpeg(&view)
+}
+
+// WGC already delivers BGRA. Scale and compress those bytes directly instead
+// of walking every pixel in the unoptimized application crate. No driver
+// screenshot or image from another source passes through this path.
+#[cfg(windows)]
+fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Vec<u8>> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) { unsafe { RoUninitialize() }; }
+    }
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
+    let _apartment = Apartment;
+    let (w,h) = pixels.dimensions();
+    let stream = InMemoryRandomAccessStream::new()?;
+    let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &stream)?.get()?;
+    encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
+        w, h, 96., 96., pixels.as_raw())?;
+    let longest = w.max(h);
+    if longest > edge {
+        let transform = encoder.BitmapTransform()?;
+        let scaled = |n: u32| ((n * edge + longest / 2) / longest).max(1);
+        transform.SetScaledWidth(scaled(w))?;
+        transform.SetScaledHeight(scaled(h))?;
+    }
+    encoder.FlushAsync()?.get()?;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    let size = stream.Size()? as u32;
+    reader.LoadAsync(size)?.get()?;
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn signature(img: &DynamicImage) -> Vec<[u8; 4]> {
@@ -371,6 +417,7 @@ impl Preview {
             preview: Arc::new(url(&bytes)),
         };
         let mut state = data.lock().unwrap();
+        state.preview_ms = Some(key.at.elapsed().as_millis());
         if key.at.elapsed() <= FRESH && state.current.as_ref().is_some_and(|(w,g,at,_)|
             *w == self.window && *g == self.geometry && *at >= self.at)
         {
@@ -509,6 +556,17 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_preview_scales_bgra_without_swapping_red_and_blue() {
+        let bgra = image::RgbaImage::from_pixel(640,360,image::Rgba([10,20,230,255]));
+        let bytes = encode_bgra(&bgra,320).unwrap();
+        let view = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(view.dimensions(), (320,180));
+        let p = view.get_pixel(30,30);
+        assert!(p[0] > 210 && p[2] < 30);
+    }
 
     #[test]
     fn ready_preview_is_bound_to_the_window_geometry_and_age() {

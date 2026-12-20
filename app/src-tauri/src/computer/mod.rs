@@ -2448,7 +2448,7 @@ async fn execute_loop(
                                             format!("call_live_recover_{}_{steps}", checkpoint.generation),
                                             target_app,json!({"include_screenshot":true})));
                                         last_obs = None;
-                                        (false,format!("{e}。已安排同窗口重新观察，请依据后续回执继续。"))
+                                        (false,"实时采样暂不可用，系统已切换到同窗口观察。紧随其后的 observe 若返回截图，就是本次请求的当前画面，直接使用即可。".into())
                                     }
                                     Err(e)=>(false,e),
                                 }
