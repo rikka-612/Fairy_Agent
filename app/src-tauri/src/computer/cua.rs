@@ -274,6 +274,7 @@ fn unsupported(message: &str) -> ActionResult {
 
 #[derive(Clone, Default)]
 pub(crate) struct Capture {
+    pub(crate) received: Option<std::time::Instant>,
     #[cfg(windows)]
     pub(crate) native: bool,
     pub(crate) png: Arc<Vec<u8>>,
@@ -434,6 +435,7 @@ fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>
     }
     match tool {
         "hotkey" => {
+            params.remove("repeat");
             if !params.contains_key("keys") {
                 if let Some(key) = params.remove("key").and_then(|v| v.as_str().map(str::to_string)) {
                     let mut keys: Vec<Value> = params
@@ -481,11 +483,11 @@ fn prepare_run_steps(
         if let Some((tool, params)) = step_tool_and_params(&mut step)? {
             let replace = params.get("replace").and_then(Value::as_bool).unwrap_or(false);
             let press_enter = params.get("press_enter").and_then(Value::as_bool).unwrap_or(false);
-            let repeat = params
-                .get("repeat")
+            let repeat = params.get("repeat")
+                .filter(|_| matches!(tool.as_str(), "hotkey" | "press_key"))
                 .and_then(Value::as_u64)
                 .filter(|&count| count >= 2)
-                .map(|count| count.clamp(1, 10) as usize);
+                .map(|count| count.min(30) as usize);
             normalize_step_params(&tool, params);
             let delivery_mode = params.get("delivery_mode").cloned();
 
@@ -760,6 +762,7 @@ fn parse_observation(
         let png = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
         let dimension = |key: &str| state[key].as_u64().filter(|&n| n > 0);
         let capture = Capture {
+            received: Some(std::time::Instant::now()),
             png: Arc::new(png),
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
             width: dimension("screenshot_width")?,
@@ -1121,7 +1124,7 @@ impl Driver {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
         let mut receipts = GuardedBatchReceipts::new(steps.len());
         for (i, step) in steps.iter().enumerate() {
-            if i > 0 { tokio::time::sleep(Duration::from_millis(delay.max(55))).await; }
+            if i > 0 && delay > 0 { tokio::time::sleep(Duration::from_millis(delay)).await; }
             let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
             crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
@@ -1952,6 +1955,21 @@ mod tests {
         assert!(foreground.contains("cross-app access"));
         assert!(foreground.contains("cross-process access"));
         assert!(foreground.contains("return 456;"));
+    }
+
+    #[test]
+    fn repeated_keyboard_steps_are_expanded_once_and_consume_repeat() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let repeated = json!({"tool":"send_hotkey","args":{"key":"tab","repeat":12}});
+        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[
+            repeated, {"hotkey":{"keys":["shift","tab"],"repeat":2}},
+            {"press_key":{"key":"enter","repeat":1}}
+        ]})).unwrap();
+        assert_eq!(batch["steps"].as_array().unwrap().len(), 15);
+        assert_eq!(batch["steps"][11], json!({"tool":"hotkey","args":{"keys":["tab"]}}));
+        assert_eq!(batch["steps"][13], json!({"hotkey":{"keys":["shift","tab"]}}));
+        assert!(!batch.to_string().contains("repeat"));
+        assert!(prepare_run_steps(&obs, &json!({"steps":vec![repeated; 6]})).is_err());
     }
 
     #[test]

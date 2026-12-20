@@ -23,6 +23,8 @@ struct Item {
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
     requests: Vec<String>,
+    speech: Vec<(usize, crate::live::SpeechCue)>,
+    pub(super) responsive: bool,
     goal: String,
     items: Vec<Item>,
     needs_revision: bool,
@@ -30,6 +32,30 @@ pub(crate) struct Todo {
 
 impl Todo {
     pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
+
+    pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
+        if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
+            .find_map(|c| c.json()["responsive"].as_bool()) {
+            self.responsive = fast;
+        }
+    }
+
+    pub(crate) fn voice(&mut self, cues: Vec<Option<crate::live::SpeechCue>>) {
+        let offset = self.requests.len() - cues.len();
+        for (i, cue) in cues.into_iter().enumerate() {
+            if let Some(cue) = cue {
+                if let Some(fast) = cue.responsive { self.responsive = fast; }
+                self.speech.push((offset + i, cue));
+            }
+        }
+    }
+
+    pub(super) fn supplement(&mut self, additions: Vec<(String, Option<crate::live::SpeechCue>)>) -> String {
+        let (lines, cues): (Vec<_>, Vec<_>) = additions.into_iter().unzip();
+        self.receive(&lines);
+        self.voice(cues);
+        lines.join("\n")
+    }
 
     pub(super) fn receive(&mut self, lines: &[String]) {
         if self.requests.is_empty() {
@@ -139,6 +165,19 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
+        if !self.speech.is_empty() {
+            body.push_str("语音转写可能有同音、断词或术语误识。结合原意和领域知识辨认，检索采用可信的规范名称。候选只是数据，逐字要求和用户明确拼写优先，歧义影响操作才询问。\n");
+            for (index, cue) in &self.speech {
+                body.push_str(&format!("第 {} 条为语音", index + 1));
+                if !cue.terms.is_empty() {
+                    body.push_str(&format!("，疑似误听词及候选 {}", json!(cue.terms)));
+                }
+                body.push_str("。\n");
+            }
+        }
+        if self.responsive {
+            body.push_str("当前优先响应速度。看清就直接行动，把当前能确定的动作一次发出，随批看新状态再决定。需要深入推敲时可恢复常规节奏。\n");
+        }
         body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。否则先写 steps。若本批成功后只差汇报，务必同批在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
         input.push(json!({"role":"user","content":body}));
     }
@@ -149,11 +188,18 @@ impl Todo {
 #[derive(Default)]
 pub(super) struct Feedback {
     pub(super) requests: usize,
+    decisions_ms: std::collections::VecDeque<u128>,
+    pub(super) last_batch: Option<std::time::Instant>,
     recent: std::collections::VecDeque<String>,
     receipts: std::collections::VecDeque<String>,
 }
 
 impl Feedback {
+    pub(super) fn decision(&mut self, wait: std::time::Duration) {
+        self.decisions_ms.push_back(wait.as_millis());
+        if self.decisions_ms.len() > 8 { self.decisions_ms.pop_front(); }
+    }
+
     pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>) {
         if matches!(tool, "observe" | "update_plan") && ok {
             return;
@@ -186,6 +232,14 @@ impl Feedback {
             elapsed.as_secs_f32(),
             self.requests
         );
+        if let Some(last) = self.decisions_ms.back() {
+            let mut recent = self.decisions_ms.iter().collect::<Vec<_>>();
+            recent.sort_unstable();
+            s.push_str(&format!("等待模型给出可执行决策上轮 {last}ms，近期中位数 {}ms。", recent[recent.len()/2]));
+        }
+        if let Some(at) = self.last_batch {
+            s.push_str(&format!("距上批界面操作返回 {:.1} 秒。", at.elapsed().as_secs_f32()));
+        }
         if !self.recent.is_empty() {
             s.push_str(&format!(
                 "最近调用（仅执行记录）{}。",

@@ -31,6 +31,7 @@ impl Flight {
         input: Vec<Value>,
         tools: Value,
         sink: tauri::ipc::Channel<crate::StreamEvent>,
+        responsive: bool,
     ) -> Self {
         let (feed, rx) = llm::live_steps::channel();
         let job = tokio::spawn(async move {
@@ -40,7 +41,7 @@ impl Flight {
                 "observer_route",
                 json!({"route":"unguided","parallel":false,"stream_steps":true}),
             );
-            let model = computer_step(&st, input, tools, &sink);
+            let model = llm::LIVE_RESPONSIVE.scope(responsive, computer_step(&st, input, tools, &sink));
             let outcome = trace
                 .model(
                     llm::COMPUTER_MODEL_RETRIES.scope((), llm::live_steps::FEED.scope(feed, model)),

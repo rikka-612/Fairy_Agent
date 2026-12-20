@@ -22,6 +22,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, ipc::Channel};
 
+// Keep the accepted transcript intact. The executor can compare these
+// suggestions with the actual window, later corrections and literal requests.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct SpeechCue {
+    pub terms: std::collections::BTreeMap<String, String>,
+    pub responsive: Option<bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct Service(
     Mutex<Host>,
@@ -687,7 +695,7 @@ pub(crate) fn has_additions(app:&AppHandle,key:&str)->bool {
     app.state::<Service>().0.lock().unwrap().session.as_ref().is_some_and(|s|s.has_additions(key))
 }
 
-pub(crate) fn take_additions(app: &AppHandle, key: &str) -> Vec<String> {
+pub(crate) fn take_additions(app: &AppHandle, key: &str) -> Vec<(String, Option<SpeechCue>)> {
     let service = app.state::<Service>();
     let mut host = service.0.lock().unwrap();
     let Some(s) = host.session.as_mut() else {

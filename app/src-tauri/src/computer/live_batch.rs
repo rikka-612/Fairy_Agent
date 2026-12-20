@@ -60,6 +60,7 @@ impl Step {
             && let Some(params) = args.as_object_mut()
         {
             params.remove("plan");
+            params.remove("responsive");
         }
         if let Some(params) = args.as_object_mut() {
             params.remove("on_success");

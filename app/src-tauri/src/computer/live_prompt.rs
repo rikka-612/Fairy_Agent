@@ -2,6 +2,19 @@
 //! diagnostic receipts intact, including calls interrupted between steps.
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::time::Instant;
+
+// Relative to a monotonic clock, including prewarmed frames received
+// before the first projection. Never persist a changing age in history.
+fn tick(at: Instant) -> i64 {
+    static ORIGIN: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    at.saturating_duration_since(*ORIGIN).as_millis() as i64
+        - ORIGIN.saturating_duration_since(at).as_millis() as i64
+}
+
+pub(super) fn stamp(item: &mut Value, at: Instant) {
+    item["_live_frame_ms"] = json!(tick(at));
+}
 
 fn picture(m: &Value) -> bool {
     m["content"]
@@ -124,6 +137,8 @@ pub(super) fn project(
                 .is_some_and(|s| s.contains("控件列表（共"))
     });
     let mut image_count = 0;
+    let now = tick(Instant::now());
+    let mut frame_ages = Vec::new();
     let mut window = false;
     let mut kept = vec![];
     for (i, m) in history.iter().enumerate().skip(start).rev() {
@@ -153,6 +168,13 @@ pub(super) fn project(
         if let Some(fields) = item.as_object_mut() {
             fields.remove("_live_snapshot");
             fields.remove("_live_reference");
+            if let Some(ms) = fields.remove("_live_frame_ms").and_then(|v| v.as_i64())
+                && let Some(caption) = item["content"][0]["text"].as_str()
+            {
+                let age = now.saturating_sub(ms).max(0);
+                frame_ages.push(age);
+                item["content"][0]["text"] = json!(format!("{caption} 发起本轮请求时距取得该画面 {age}ms。"));
+            }
         }
         if i < latest
             && m["role"] == "tool"
@@ -172,7 +194,7 @@ pub(super) fn project(
         "live_context_projected",
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
-        "window_frame":window,"snapshot":snapshot,
+        "window_frame":window,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages,
         "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":completed_prefix}),
     );
     input
@@ -181,6 +203,18 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projection_dates_the_original_frame_without_rewriting_history() {
+        let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
+        stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
+        let h = vec![json!({"role":"system"}), frame];
+        let projected = project(&h, Default::default(), Some(9), 0);
+        assert!(projected[1].get("_live_frame_ms").is_none());
+        assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
+        assert_eq!(h[1]["content"][0]["text"], "画面");
+        assert!(tick(Instant::now()) - h[1]["_live_frame_ms"].as_i64().unwrap() >= 11999);
+    }
+
     #[test]
     fn only_completed_turns_lose_raw_calls_in_the_projection() {
         let h = vec![

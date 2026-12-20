@@ -15,6 +15,7 @@ use tauri::ipc::Channel;
 
 tokio::task_local! {
     pub(crate) static COMPUTER_MODEL_RETRIES: ();
+    pub(crate) static LIVE_RESPONSIVE: bool;
 }
 
 fn request_retry_delay(attempt: u8) -> std::time::Duration {
@@ -640,6 +641,22 @@ pub fn set_effort(body: &mut Value, base_url: &str, effort: &str) {
         body["reasoning_effort"] = json!(effort);
     } else {
         body["reasoning_effort"] = json!("low");
+    }
+}
+
+// This choice belongs only to an active Live request. Do not change the
+// user's saved model, other sessions, the speech router or background jobs.
+fn live_effort(configured: &str, responsive: bool) -> &str {
+    if responsive && !matches!(configured, "none" | "minimal") { "low" } else { configured }
+}
+
+fn chat_effort(body: &mut Value, base_url: &str, model: &str, configured: &str, responsive: bool) {
+    if responsive && (base_url.contains("bigmodel.cn")
+        || base_url.to_ascii_lowercase().contains("deepseek.com")
+        || model.to_ascii_lowercase().starts_with("deepseek-")) {
+        body["thinking"] = json!({"type":"disabled"});
+    } else {
+        set_effort(body, base_url, live_effort(configured, responsive));
     }
 }
 
@@ -1298,6 +1315,7 @@ impl Llm {
         main_attempt: Option<(u64, u8)>,
     ) -> Outcome {
         let tools = tools.map(unique_tools);
+        let responsive = slot == Slot::Agent && LIVE_RESPONSIVE.try_with(|v| *v).unwrap_or(false);
         let my_gen = main_attempt.map(|a| a.0).unwrap_or_else(|| self.generation.fetch_add(1, Ordering::SeqCst) + 1);
         let main = main_attempt.is_some();
         self.last_auth_failed.store(false, Ordering::SeqCst);
@@ -1318,7 +1336,7 @@ impl Llm {
             // effort is passed in by its caller: the deep slot also runs browser and
             // Computer Use steps, which keep their own effort.)
             let plan_effort = (slot == Slot::Agent).then(|| cg.active_codex_effort(cfg)).flatten();
-            let effort = plan_effort.as_deref().unwrap_or(effort);
+            let effort = live_effort(plan_effort.as_deref().unwrap_or(effort), responsive);
             let clients = self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg));
             let attempt = match cg.access_token(&clients.auth).await {
                 Ok(token) => {
@@ -1379,7 +1397,7 @@ impl Llm {
                     &route.api_key,
                     &route.provider,
                     model,
-                    effort,
+                    live_effort(effort, responsive),
                     &messages,
                     tools.as_ref(),
                     my_gen,
@@ -1411,7 +1429,9 @@ impl Llm {
             "stream_options": {"include_usage": true},
             "messages": prepare_chat_messages(messages, &route.base_url, model),
         });
-        set_effort(&mut body, &route.base_url, effort);
+        chat_effort(&mut body, &route.base_url, model, effort, responsive);
+        crate::live::trace::transport("model_effort", || json!({"responsive":responsive,
+            "effort":body["reasoning_effort"],"thinking":body["thinking"]["type"]}));
         let has_tools = tools.is_some();
         if let Some(tools) = tools {
             body["tools"] = tools;
@@ -1994,6 +2014,19 @@ fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn live_responsive_effort_is_per_request() {
+        let mut body = json!({});
+        chat_effort(&mut body, "", "deepseek-flash", "medium", true);
+        assert_eq!(body, json!({"thinking":{"type":"disabled"}}));
+        let mut normal = json!({});
+        chat_effort(&mut normal, "", "deepseek-flash", "medium", false);
+        assert_eq!(normal, json!({"reasoning_effort":"medium"}));
+        assert_eq!(live_effort("high", true), "low");
+        assert_eq!(live_effort("none", true), "none");
+        assert_eq!(live_effort("high", false), "high");
+    }
 
     #[tokio::test]
     async fn computer_request_retry_delay_is_scoped_to_computer_use() {

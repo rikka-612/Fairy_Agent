@@ -21,6 +21,7 @@ const FRESH: Duration = Duration::from_millis(300);
 struct Key {
     window: WindowTarget,
     at: Instant,
+    changed: bool,
     preview: Arc<String>,
 }
 
@@ -148,6 +149,7 @@ impl Vision {
         data.keys.push_back(Key {
             window,
             at,
+            changed: false,
             preview: Arc::new(image.to_string()),
         });
         data.trim(at);
@@ -168,11 +170,19 @@ impl Vision {
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
 
+    pub(super) fn activity(&self, target: WindowTarget) -> String {
+        let data = self.data.lock().unwrap();
+        let changes = data.keys.iter()
+            .filter(|k| k.window == target && k.changed && k.at.elapsed() <= HISTORY).count();
+        if changes == 0 { return String::new(); }
+        format!("近 {} 秒此窗口采到 {changes} 次画面变化（可能含动画）。", HISTORY.as_secs())
+    }
+
     pub(super) async fn read(
         &self,
         w: WindowTarget,
         ms: Option<u64>,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String, Instant), String> {
         if let Some(ms) = ms {
             let data = self.data.lock().unwrap();
             let (key, age) = data.history(w, ms).ok_or("该时间没有此窗口的画面")?;
@@ -188,23 +198,34 @@ impl Vision {
                     "输入前 {age} ms 的历史画面，来自内存。可用时间点（毫秒）{times:?}。相邻请求可能命中同一帧。"
                 ),
                 key.preview.as_ref().clone(),
+                key.at,
             ));
         }
-        let (target, geometry, at, image) = self
-            .data
-            .lock()
-            .unwrap()
-            .current
-            .clone()
-            .ok_or("没有新帧，请 observe")?;
-        if target != w
-            || at.elapsed() > FRESH
-            || !platform::is_foreground(w)
-            || platform::window_geometry(w)? != geometry
-        {
+        let geometry = platform::window_geometry(w)?;
+        if w.is_desktop() || !platform::is_foreground(w) {
             return Err("窗口或画面已变，请 observe".into());
         }
-        let jpeg = tokio::task::spawn_blocking(move || encode(&image, 1600))
+        // The idle sampling interval can exceed FRESH. On a cache miss,
+        // read this same window once without replacing driver control IDs.
+        let cached = self.data.lock().unwrap().current.clone()
+            .filter(|(target, g, at, _)| *target == w && *g == geometry && at.elapsed() <= FRESH);
+        let (at, image) = tokio::task::spawn_blocking(move || {
+            if let Some((_, _, at, image)) = cached
+                && let Some(bytes) = encode(&image, 1600)
+                && at.elapsed() <= FRESH
+            {
+                return Some((at, url(&bytes)));
+            }
+            if !platform::is_foreground(w) || platform::window_geometry(w).ok() != Some(geometry) {
+                return None;
+            }
+            let at = Instant::now();
+            #[cfg(windows)]
+            let image = crate::context::screen::capture_window(w.id, None)?.data_url();
+            #[cfg(target_os = "macos")]
+            let image = url(&encode(&crate::context::macos::window_image_by_id(w.id as u32)?, 1600)?);
+            Some((at, image))
+        })
             .await
             .map_err(|e| e.to_string())?
             .ok_or("画面编码失败")?;
@@ -215,8 +236,9 @@ impl Vision {
             return Err("窗口或画面已变，请 observe".into());
         }
         Ok((
-            format!("{} ms 前的窗口画面，仅供阅读。", at.elapsed().as_millis()),
-            url(&jpeg),
+            "调用时的窗口画面，仅供阅读。".into(),
+            image,
+            at,
         ))
     }
 }
@@ -312,6 +334,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                 {
                     let next = signature(&img);
                     let delta = changed(&grid, &next);
+                    let changed_in_window = delta && !grid.is_empty();
                     if delta {
                         active = now + Duration::from_secs(2);
                     }
@@ -327,6 +350,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                         encode(&img, 1440).map(|preview| Key {
                             window: w,
                             at: captured,
+                            changed: changed_in_window,
                             preview: Arc::new(url(&preview)),
                         })
                     } else {
@@ -399,6 +423,7 @@ mod tests {
             timeline.keys.push_back(Key {
                 window,
                 at: now - Duration::from_millis(ms),
+                changed: false,
                 preview: Arc::default(),
             });
         }

@@ -143,6 +143,7 @@ pub(super) struct Refresh {
 }
 
 struct Utterance {
+    speech: Option<super::SpeechCue>,
     #[cfg(any(windows,target_os="macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
     supplement: bool,
@@ -394,6 +395,7 @@ impl Session {
     ) {
         self.board.expire();
         self.inbox.push_back(Utterance {
+            speech: None,
             #[cfg(any(windows, target_os = "macos"))]
             warmup: None,
             supplement,
@@ -613,8 +615,10 @@ impl Session {
         #[cfg(any(windows,target_os="macos"))]
         let warmup = last.warmup.take();
         let mut lines = Vec::new();
+        let mut speech = Vec::new();
         for input in self.inbox.drain(..) {
             remember(&mut self.recent, format!("你 · {}", input.text));
+            speech.push(input.speech);
             lines.push(input.text);
         }
         let goal = lines.join("\n");
@@ -645,6 +649,7 @@ impl Session {
             j.card.steps.clear();
         }
         checkpoint.receive(lines, window, continuing);
+        checkpoint.todo.voice(speech);
         #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();

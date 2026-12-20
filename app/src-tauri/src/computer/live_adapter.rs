@@ -80,6 +80,7 @@ impl LiveCheckpoint {
             }
             self.steps = 0;
             self.elapsed = Duration::ZERO;
+            self.todo.responsive = false;
             self.feedback = Default::default();
             self.recent = Default::default();
             self.replans = 0;

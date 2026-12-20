@@ -40,6 +40,7 @@ pub(super) fn planner_messages(mut msgs: Vec<Value>) -> Vec<Value> {
 
 pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。先对照原话、补充和最新回执，只做仍缺的交付。改口时保留不冲突的工作。不追加额外需求，不重复核实未变化的结果。
 已知步骤一次放入 run_steps。先输出 steps，参数引用如 {"$ref":"1.asset"}。跨窗口可同批：换窗和新建后自动观察，后续可写目标应用工具，省略旧 snapshot_id，不沿用旧坐标、控件和图号。仅在需要新信息才能决定时分批。多步任务用 plan 随动作维护清单，已核对才标 done。
+现实在你思考时继续变化。遇到催促或需要连续反应，在 run_steps 顶层附 responsive=true。权衡下一轮等待和画面时效，先做来得及的有效动作，合并到下一处依赖新信息的决策为止。画面已足够就直接操作，额外测量或自动化要值得花费的时间。按键送达后看实际变化，留意未生效的操作和停止条件。
 把汇报和最后的动作一起提交。预计本批成功就能交付全部要求时，在顶层附 on_success={"summary":"一句话说明结果","all_done":true}，单步保存、提取或复制也适用。无需预知实测尺寸，只概括已知目标。保存、文件比对或剪贴板核对失败会交回你处理，成功即汇报。结果需要看过才知道时，拿到充分证据就直接 finish。待办状态可能落后于回执。
 优先用应用工具直接交付，采信工具已核对的事实。看随批返回的画面核对可见布局和弹窗，画面不能证明已保存、剪贴板内容或精确尺寸。只有驱动仅报发送、证据不足或冲突时才补查缺失事实。保留无关窗口。"#;
 
@@ -88,6 +89,9 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     }}));
     for tool in tools {
         let f = &mut tool["function"];
+        if f["name"] == "run_steps" {
+            f["parameters"]["properties"]["responsive"] = json!({"type":"boolean","description":"需要快速连续操作时设 true，后续决策采用轻量推理。切回常规推理设 false。省略沿用本次任务的选择。"});
+        }
         if matches!(f["name"].as_str(), Some("run_steps" | "finish")) {
             f["parameters"]["properties"]["plan"] = plan.clone();
             f["parameters"]["properties"]["plan"]["description"] =
