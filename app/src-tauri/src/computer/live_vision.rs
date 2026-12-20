@@ -28,6 +28,8 @@ struct Key {
 #[derive(Default)]
 struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
+    // A completed encode can be newer than the frame a slow caller is encoding.
+    ready: Option<(WindowTarget, WindowGeometry, Instant, Arc<String>)>,
     scenes: VecDeque<Scene>,
     keys: VecDeque<Key>,
     input: Vec<Key>,
@@ -40,6 +42,12 @@ struct Timeline {
 }
 
 impl Timeline {
+    fn latest(&self, w: WindowTarget, g: WindowGeometry, now: Instant) -> Option<(Instant, Arc<String>)> {
+        let (target, geometry, at, image) = self.ready.as_ref()?;
+        (*target == w && *geometry == g && now.saturating_duration_since(*at) <= FRESH)
+            .then(|| (*at, image.clone()))
+    }
+
     fn trim(&mut self, now: Instant) {
         while self.scenes.len() > 60 || self.scenes.front().is_some_and(|s| now.saturating_duration_since(s.at) > HISTORY) {
             self.scenes.pop_front();
@@ -191,10 +199,17 @@ impl Vision {
     }
 
     // Keep the baseline across a long model call even when history rolls off.
-    pub(super) fn watch(&self, obs: &super::Observation) -> Watch {
+    pub(super) fn watch(&self, obs: &super::Observation, view: Option<Instant>) -> Watch {
         self.pulse(false);
-        let since = obs.capture.received.unwrap_or_else(Instant::now);
+        let since = view.or(obs.capture.received).unwrap_or_else(Instant::now);
         Watch::new(obs.target, obs.geometry, since, self.data.clone())
+    }
+
+    pub(super) fn preview(&self, obs: &super::Observation, since: Instant) -> Option<(Instant, Arc<String>)> {
+        if since.elapsed() <= FRESH { return None; }
+        let latest = self.data.lock().unwrap().latest(obs.target, obs.geometry, Instant::now())?;
+        (latest.0 > since && platform::is_foreground(obs.target)
+            && platform::window_geometry(obs.target).ok() == Some(obs.geometry)).then_some(latest)
     }
 
     pub(super) fn activity(&self, target: WindowTarget) -> String {
@@ -209,6 +224,7 @@ impl Vision {
         &self,
         w: WindowTarget,
         ms: Option<u64>,
+        not_before: Option<Instant>,
     ) -> Result<(String, String, Instant), String> {
         if let Some(ms) = ms {
             let data = self.data.lock().unwrap();
@@ -232,11 +248,16 @@ impl Vision {
         if w.is_desktop() || !platform::is_foreground(w) {
             return Err("窗口或画面已变，请 observe".into());
         }
+        let usable = |at: Instant| not_before.is_none_or(|min| at >= min);
+        if let Some((at, image)) = self.data.lock().unwrap().latest(w, geometry, Instant::now())
+            && usable(at) {
+            return Ok(("当前窗口画面，来自本地采样。".into(), image.as_ref().clone(), at));
+        }
         // The idle sampling interval can exceed FRESH. On a cache miss,
         // read this same window once without replacing driver control IDs.
         let cached = self.data.lock().unwrap().current.clone()
-            .filter(|(target, g, at, _)| *target == w && *g == geometry && at.elapsed() <= FRESH);
-        let (at, image) = tokio::task::spawn_blocking(move || {
+            .filter(|(target, g, at, _)| *target == w && *g == geometry && usable(*at) && at.elapsed() <= FRESH);
+        let capture = tokio::task::spawn_blocking(move || {
             if let Some((_, _, at, image)) = cached
                 && let Some(bytes) = encode(&image, 1600)
                 && at.elapsed() <= FRESH
@@ -254,14 +275,16 @@ impl Vision {
             Some((at, image))
         })
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or("画面编码失败")?;
+            .map_err(|e| e.to_string())?;
         if !platform::is_foreground(w)
             || platform::window_geometry(w)? != geometry
-            || at.elapsed() > FRESH
         {
             return Err("窗口或画面已变，请 observe".into());
         }
+        let (at, image) = capture.filter(|(at, _)| at.elapsed() <= FRESH)
+            .or_else(|| self.data.lock().unwrap().latest(w, geometry, Instant::now())
+                .map(|(at, data)| (at, data.as_ref().clone())))
+            .filter(|(at,_)| usable(*at)).ok_or("未能取得足够新的窗口画面")?;
         Ok((
             "调用时的窗口画面，仅供阅读。".into(),
             image,
@@ -328,6 +351,7 @@ pub(in crate::computer) use watch::Watch;
 
 struct Preview {
     window: WindowTarget,
+    geometry: WindowGeometry,
     at: Instant,
     changed: bool,
     image: Arc<DynamicImage>,
@@ -344,6 +368,11 @@ impl Preview {
             preview: Arc::new(url(&bytes)),
         };
         let mut state = data.lock().unwrap();
+        if key.at.elapsed() <= FRESH && state.current.as_ref().is_some_and(|(w,g,at,_)|
+            *w == self.window && *g == self.geometry && *at >= self.at)
+        {
+            state.ready = Some((self.window, self.geometry, self.at, key.preview.clone()));
+        }
         // A driver read may already have supplied a newer frame.
         if key.at.elapsed() <= HISTORY && state.keys.back().is_none_or(|k| k.at < key.at) {
             state.keys.push_back(key);
@@ -373,7 +402,10 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             camera.reset();
             grid.clear();
             bound = target;
-            data.lock().unwrap().current = None;
+            let mut state = data.lock().unwrap();
+            state.current = None;
+            state.ready = None;
+            state.scenes.clear();
             active = now + Duration::from_secs(2);
         }
         let mut failed = false;
@@ -420,7 +452,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     if save_key {
                         grid = next;
                         last_key = Some(now);
-                        let frame = Preview { window: w, at: captured, changed: changed_in_window, image: img };
+                        let frame = Preview { window: w, geometry: g, at: captured, changed: changed_in_window, image: img };
                         if previews.try_send(frame).is_err() {
                             data.lock().unwrap().preview_skips += 1;
                         }
@@ -432,6 +464,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     let mut state = data.lock().unwrap();
                     state.errors += 1;
                     state.current = None;
+                    state.ready = None;
                     if state.errors.is_power_of_two() {
                         trace.event(
                             "vision_unavailable",
@@ -473,6 +506,18 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_preview_is_bound_to_the_window_geometry_and_age() {
+        let now = Instant::now();
+        let w = WindowTarget { pid: 1, id: 2 };
+        let g = WindowGeometry { rect:(0.,0.,900.,600.),scale:1. };
+        let state = Timeline { ready:Some((w,g,now,Arc::new("frame".into()))), ..Default::default() };
+        assert!(state.latest(w,g,now).is_some());
+        assert!(state.latest(w,g,now + FRESH * 2).is_none());
+        assert!(state.latest(WindowTarget {id:3,..w},g,now).is_none());
+        assert!(state.latest(w,WindowGeometry {scale:2.,..g},now).is_none());
+    }
     #[test]
     fn delayed_preview_cannot_replace_newer_readback() {
         let data = Mutex::new(Timeline::default());
@@ -480,7 +525,8 @@ mod tests {
         let image = Arc::new(DynamicImage::new_rgba8(32, 32));
         let window = WindowTarget { pid: 3, id: 42 };
         for age in [50,100,40] {
-            Preview { window, at: now - Duration::from_millis(age), changed: true, image: image.clone() }
+            Preview { window, geometry: WindowGeometry {rect:(0.,0.,32.,32.),scale:1.},
+                at: now - Duration::from_millis(age), changed: true, image: image.clone() }
                 .publish(&data);
         }
         let state = data.lock().unwrap();

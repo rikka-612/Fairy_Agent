@@ -205,12 +205,32 @@ fn ui_action(name: &str) -> bool {
     )
 }
 
-pub(super) fn streamable(call: &ToolCall, tools: &Value) -> bool {
-    matches!(parts(call,tools), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
-        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user")))
+// Keep the tail in the driver until the model closes the envelope. Only that
+// action needs a post-input capture, even if observe follows the steps array.
+pub(super) fn ui_prefix(call: &ToolCall) -> bool {
+    call.name == "run_steps" && call.json()["steps"].as_array().is_some_and(|steps|
+        !steps.is_empty() && steps.iter().all(|s| {
+            if let Some(name) = s["tool"].as_str() {
+                return ui_action(name) && s["args"].is_object();
+            }
+            s.as_object().is_some_and(|m| m.iter().any(|(k,v)| ui_action(k) && v.is_object()))
+        }))
 }
 
-fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
+pub(super) fn stream_prefix(mut call: ToolCall, tools: &Value, has_next: bool) -> Option<ToolCall> {
+    if ui_prefix(&call) {
+        let mut args = call.json();
+        let steps = args["steps"].as_array_mut()?;
+        if !has_next { steps.pop(); }
+        if !(1..64).contains(&steps.len()) {return None;}
+        call.args = args.to_string();
+        return Some(call);
+    }
+    matches!(parts(&call,tools,false), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
+        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user"))).then_some(call)
+}
+
+fn parts(call: &ToolCall, tools: &Value, split_ui: bool) -> Result<Option<Vec<ToolCall>>, String> {
     if call.name != "run_steps" {
         return Ok(None);
     }
@@ -251,7 +271,7 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
         .collect::<Vec<_>>();
     let steps = &canonical;
     let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
-    if !steps
+    if !split_ui && !steps
         .iter()
         .any(|s| name(s).is_some_and(|n| !ui_action(&n)))
     {
@@ -439,10 +459,18 @@ impl Proof {
 }
 
 pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
+    dispatch_inner(calls, tools, direct, false)
+}
+
+pub(super) fn streamed(calls: &[ToolCall], tools: &Value) -> Vec<Step> {
+    dispatch_inner(calls, tools, true, true)
+}
+
+fn dispatch_inner(calls: &[ToolCall], tools: &Value, direct: bool, streaming: bool) -> Vec<Step> {
     let mut out = Vec::with_capacity(calls.len());
     for (index, parent) in calls.iter().enumerate() {
         let batch = if direct {
-            parts(parent, tools)
+            parts(parent, tools, streaming && index == 0)
         } else {
             Ok(None)
         };

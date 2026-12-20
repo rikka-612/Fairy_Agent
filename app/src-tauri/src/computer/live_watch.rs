@@ -24,6 +24,8 @@ pub(in crate::computer) struct Watch {
     checks: usize,
     comparisons: usize,
     last_change: Option<usize>,
+    pub(in crate::computer) responsive: bool,
+    first_check_ms: Option<u128>,
     pub(in crate::computer) interrupted: bool,
 }
 
@@ -75,6 +77,8 @@ impl Watch {
             checks: 0,
             comparisons: 0,
             last_change: None,
+            responsive: false,
+            first_check_ms: None,
             interrupted: false,
         };
         watch.anchor = watch.baseline();
@@ -129,6 +133,9 @@ impl Watch {
             return Ok(());
         }
         self.checks += 1;
+        let age = now.saturating_duration_since(self.since);
+        self.first_check_ms.get_or_insert(age.as_millis());
+        let delayed = self.first_send.is_none() && age > HISTORY;
         if self.anchor.is_none() {
             self.anchor = self.baseline();
         }
@@ -137,14 +144,14 @@ impl Watch {
         // scheduled long after the last animation frame. A historical change
         // can invalidate a queued action, never prove a successful effect.
         let during_gap = |s: &Scene| {
-            self.last_send.is_some_and(|at| s.at > at)
+            (delayed || self.last_send.is_some_and(|at| s.at > at))
                 && now.saturating_duration_since(s.at) <= HISTORY
         };
-        let expect_change = spec["expect"] == "change";
+        let expect_change = spec["expect"] == "change" && self.first_send.is_some();
         let pair = {
             let mut data = self.data.lock().unwrap();
             data.active_until = Some(now + Duration::from_secs(2));
-            if self.anchor.is_none() && self.last_send.is_some() && !expect_change {
+            if self.anchor.is_none() && (delayed || self.last_send.is_some()) && !expect_change {
                 // Cold start: compare subsequent movement from the first
                 // frame of this burst, never from a different window.
                 self.anchor = data
@@ -202,13 +209,17 @@ impl Watch {
             return Ok(());
         };
         self.pairs += 1;
-        let limit = if spec["expect"] == "stable" { 80 } else { 350 };
-        let failed = if spec["expect"] == "change" && self.first_send.is_some() {
+        let limit = if delayed || spec["expect"] == "stable" { 80 } else { 350 };
+        let failed = if expect_change {
             let after = Duration::from_millis(spec["after_ms"].as_u64().unwrap_or(600));
             if prior.at.saturating_duration_since(self.first_send.unwrap()) < after {
                 return Ok(());
             }
             delta == 0 && difference(anchor, prior, bounds) == Some(0)
+        } else if delayed && self.responsive && spec["region"].is_null() && spec["expect"] != "stable" {
+            // A time-sensitive decision outlived the visual history. A small
+            // moving subject may occupy very little of the full window.
+            changed(&anchor.grid, &newest.grid) && changed(&anchor.grid, &prior.grid)
         } else {
             delta >= limit && difference(anchor, prior, bounds).is_some_and(|d| d >= limit)
         };
@@ -216,7 +227,9 @@ impl Watch {
             return Ok(());
         }
         self.interrupted = true;
-        Err(if delta == 0 {
+        Err(if delayed {
+            "决策期间画面已改变，本批尚未发送。请根据新画面重新决定。若只依赖局部，用 watch.region 指明；若操作与变化无关，可用 watch.expect=free。"
+        } else if delta == 0 {
             "监测区域未出现预期变化，余下操作已暂停。按新观察继续，勿重放已发送步骤。"
         } else {
             "监测区域已明显改变，原操作可能过时。根据新观察继续，勿重放已发送步骤。"
@@ -225,6 +238,7 @@ impl Watch {
 
     pub(in crate::computer) fn stats(&self) -> Value {
         json!({"checks":self.checks,"anchor":self.anchor.is_some(),"comparisons":self.comparisons,
+            "first_check_ms":self.first_check_ms,"responsive":self.responsive,
             "between_inputs":self.between_inputs,"last_age_ms":self.last_age_ms,"pairs":self.pairs,
             "change_per_mille":self.last_change,"sent":self.first_send.is_some(),"interrupted":self.interrupted})
     }
@@ -262,6 +276,20 @@ mod tests {
             scene(now, b),
         ]);
         (Watch::new(W, G, start, data), now)
+    }
+
+    #[test]
+    fn slow_first_input_rechecks_settled_change_but_age_alone_never_blocks() {
+        for (a,b,fast,stop) in [(0,0,true,false),(0,20,true,false),(13,14,false,true),
+                                 (2,3,true,true),(2,3,false,false)] {
+            let (mut w, now) = sample_pair(a,b);
+            w.responsive = fast;
+            w.since = now - Duration::from_secs(12);
+            w.anchor = Some(scene(w.since, 0));
+            assert_eq!(w.check_at(W, &Value::Null, now + Duration::from_secs(1)).is_err(), stop);
+            assert!(w.check_at(W, &json!({"region":[500,0,500,1000]}), now).is_ok());
+            assert!(w.check_at(W, &json!({"expect":"free"}), now).is_ok());
+        }
     }
 
     #[test]

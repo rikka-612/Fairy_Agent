@@ -11,10 +11,15 @@ tokio::task_local! {
 
 pub(crate) struct Feed {
     parser: Parser,
-    tx: watch::Sender<Option<ToolCall>>,
+    tx: watch::Sender<Option<Prefix>>,
 }
 
-pub(crate) fn channel() -> (RefCell<Feed>, watch::Receiver<Option<ToolCall>>) {
+pub(crate) struct Prefix {
+    pub call: ToolCall,
+    pub has_next: bool,
+}
+
+pub(crate) fn channel() -> (RefCell<Feed>, watch::Receiver<Option<Prefix>>) {
     let (tx, rx) = watch::channel(None);
     (
         RefCell::new(Feed {
@@ -41,9 +46,9 @@ pub(super) fn accept(index: usize, call: &ToolCall) {
     let _ = FEED.try_with(|feed| {
         let mut feed = feed.borrow_mut();
         if let Some(prefix) = feed.parser.push(&call.args) {
-            feed.tx.send_replace(Some(ToolCall {
-                args: prefix,
-                ..call.clone()
+            feed.tx.send_replace(Some(Prefix {
+                call: ToolCall { args: prefix, ..call.clone() },
+                has_next: !feed.parser.done,
             }));
         }
     });

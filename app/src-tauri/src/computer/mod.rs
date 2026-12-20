@@ -1405,6 +1405,7 @@ async fn execute_loop(
     let mut refresh = (is_live && root.is_some()).then(|| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
     let mut last_obs: Option<Observation> = None;
+    let mut live_view = None;
     let mut listed_page = None;
     let mut snapshot_id = checkpoint.generation * 1_000_000;
     let mut scope = Scope { target: target_app.to_string(), pid: checkpoint.pid };
@@ -1443,6 +1444,7 @@ async fn execute_loop(
             if surface==root {dialog_trail.enter();}
             surface = current;
             last_obs = None;
+            live_view = None;
             listed_page = None;
             undo.clear();
             observer.invalidate();
@@ -1526,10 +1528,8 @@ async fn execute_loop(
         let mut resume = None;
         let mut flight = None;
         let mut decision_started = None;
-        let mut watch = match (&vision, &last_obs) {
-            (Some(v), Some(obs)) if Some(obs.target) == surface && obs.snapshot_id != 0 => Some(v.watch(obs)),
-            _ => None,
-        };
+        let mut watch = None;
+        let mut decision_frame = None;
         let stream = async {
             if let Some(read) = refresh.take() {
                 trace.event("forced_observation", json!({"snapshot": snapshot_id}));
@@ -1546,9 +1546,10 @@ async fn execute_loop(
                 trace.event("opening_consumed", json!({"accepted": outcome.is_some()}));
                 if let Some(action)=outcome {return observer.unguided(action);}
             }
+            let mut supplemented = false;
             if direct {
                 let additions = crate::live::take_additions(app, task_id);
-                let supplemented = !additions.is_empty();
+                supplemented = !additions.is_empty();
                 if supplemented {
                     trace.event("voice_supplement_applied", json!({"count":additions.len()}));
                     let text = checkpoint.todo.supplement(additions);
@@ -1556,6 +1557,24 @@ async fn execute_loop(
                     {preview=None;checkpoint.preloaded=None;titles=None;}
                     msgs.push(json!({"role":"user","content":text}));
                 }
+            }
+            // Bind monitoring to the exact frame used for this decision, even
+            // when an earlier readback sat in history during a voice turn.
+            let mut preview_frame = None;
+            if let (Some(v), Some(obs)) = (&vision, &last_obs)
+                && Some(obs.target) == surface && obs.snapshot_id != 0 {
+                decision_frame = live_view.or(obs.capture.received);
+                if direct && let Some(since) = decision_frame
+                    && msgs.iter().rev().any(|m| m["_live_snapshot"].as_u64() == Some(obs.snapshot_id)
+                        && m["content"].is_array())
+                    && let Some((at, image)) = v.preview(obs, since)
+                {
+                    decision_frame = Some(at);
+                    preview_frame = Some((at, image));
+                }
+                watch = Some(v.watch(obs, decision_frame));
+            }
+            if direct {
                 if let Some(batch)=checkpoint.pending_batch.take() {
                     if !dialog && !supplemented && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
                         trace.event("batch_resumed",json!({"id":batch.parent.id,"completed":batch.outputs.len(),"snapshot":snapshot_id}));
@@ -1570,7 +1589,8 @@ async fn execute_loop(
             let mut input = if direct {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive)
+                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
+                    preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())))
             } else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
             if !scripts && let Some(system) = input.first_mut()
                 && system["role"] == "system" && let Some(text) = system["content"].as_str() {
@@ -1747,8 +1767,9 @@ async fn execute_loop(
                 let assistant_index=msgs.len();
                 let model_started=started;
                 failures = 0;
-                if direct && resume.is_none() && flight.is_none() {
+                if direct && resume.is_none() {
                     checkpoint.todo.pace(&calls);
+                    if let Some(w) = watch.as_mut() { w.responsive = checkpoint.todo.responsive; }
                 }
                 if resume.is_none() {
                     msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
@@ -1770,17 +1791,24 @@ async fn execute_loop(
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
                 let mut proof = live_batch::Proof::default();
+                let streaming_ui = flight.is_some() && calls.first().is_some_and(live_batch::ui_prefix);
+                let mut cadence = live_stream::Cadence::default();
                 let mut pending = if let Some(mut batch)=resume {
                     let tail=batch.resume(&calls[0]);
                     outputs=batch.outputs;
                     proof=batch.proof;
                     tail
+                } else if flight.is_some() {
+                    live_batch::streamed(&calls, &round_tools)
                 } else { live_batch::dispatch(&calls, &round_tools, direct) }.into_iter().peekable();
                 while let Some(mut step) = pending.next() {
                     // The total is unknown until the final envelope arrives.
                     if flight.is_some() {step.total=0;}
                     let idx = step.index;
                     let c = step.call.as_ref();
+                    let ui_part = streaming_ui && idx == 0 && c.name == "run_steps";
+                    let more_ui = ui_part && (flight.is_some() || pending.peek().is_some_and(|s|
+                        s.index == idx && s.call.name == "run_steps"));
                     #[cfg(windows)]
                     let prior_ui = batch_ui_snapshot.take().filter(|_| step.number > 1);
                     if step.number <= 1 { outputs.clear(); }
@@ -1825,7 +1853,7 @@ async fn execute_loop(
                     if stop.load(Ordering::SeqCst) {
                         return Err("已停止".into());
                     }
-                    steps += 1;
+                    if !ui_part || step.number == 1 { steps += 1; }
                     checkpoint.steps = steps;
                     if steps > MAX_STEPS {
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
@@ -1852,6 +1880,7 @@ async fn execute_loop(
                         args["mode"] = json!("foreground");
                     }
                     if modal_input && c.name=="run_steps" { args["delivery_mode"] = json!("foreground"); }
+                    if more_ui { args["observe"] = json!(false); }
                     observer.before_tool();
                     let step_id = execution_step("cu", round, &c.id);
                     let step_label = format_step(&c.name, &args);
@@ -1886,6 +1915,9 @@ async fn execute_loop(
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                     }
                     let prior_snapshot = snapshot_id;
+                    // A spoken supplement may have arrived after this window was bound.
+                    let goal = checkpoint.todo.current_goal(goal).to_owned();
+                    let goal = goal.as_str();
                     if window_bound && !live_window::wants_switch(&c.name,&args,target_app)
                         && let Err(e) = live_window::before_tool(app, task_id, surface, last_obs.as_ref().map(|o|o.target), stop).await {
                         end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
@@ -1937,7 +1969,7 @@ async fn execute_loop(
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
                         "frame_px":last_obs.as_ref().and_then(|o|o.capture.pixel_size()),
-                        "frame_received_ago_ms":last_obs.as_ref().and_then(|o|o.capture.received).map(|t|t.elapsed().as_millis()),
+                        "frame_received_ago_ms":decision_frame.or_else(||last_obs.as_ref().and_then(|o|o.capture.received)).map(|t|t.elapsed().as_millis()),
                         "batch_index": step.number, "batch_size": step.total,"streaming":flight.is_some(),
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     // Terminal actions return before the normal receipt path.
@@ -2041,7 +2073,7 @@ async fn execute_loop(
                                 (true, Some(obs)) => {
                                     let keys = if cfg!(windows) { "ctrl" } else { "cmd" };
                                     let batch = json!({"steps":[{"hotkey":{"keys":[keys,"t"]}},{"type_text":{"text":url}},{"press_key":{"key":"return"}}],"delivery_mode":"foreground","observe":{}});
-                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None).await {
+                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None,None).await {
                                         Ok(result)=>{
                                             progress_recorded = true;
                                             let result = result.apply(&mut progress,&mut last_obs,&mut snapshot_id);
@@ -2282,8 +2314,16 @@ async fn execute_loop(
                         }
                         #[cfg(any(target_os = "macos", windows))]
                         "run_steps" => match last_obs.as_ref() {
+                            None if direct && surface.is_some() => {
+                                refresh = Some(LiveCheckpoint::read_window(
+                                    format!("call_live_rebind_{}_{steps}", checkpoint.generation),
+                                    target_app,json!({"include_screenshot":true})));
+                                (false,"窗口快照不可用，操作未发送。已安排重新观察，请依据新画面继续。".into())
+                            }
                             None => (false, "请先 observe 目标窗口后再调用 run_steps".into()),
-                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)), watch.as_mut()).await {
+                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)), watch.as_mut(),
+                                ui_part.then_some((&mut cadence,more_ui))).await {
+                                Ok(batch) if more_ui && batch.ok => (true,batch.text),
                                 Ok(batch) => {
                                     progress_recorded = true;
                                     let checked = batch.expect_passed;
@@ -2307,6 +2347,7 @@ async fn execute_loop(
                                 }
                                 Err(e) => {
                                     last_obs = None;
+                                    if direct { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                                     (false, e)
                                 }
                             },
@@ -2390,12 +2431,22 @@ async fn execute_loop(
                         }
                         "recent_view" => {
                             if let (Some(v),Some(w))=(&vision,surface) {
-                                match v.read(w,args["before_input_ms"].as_u64()).await {
+                                match v.read(w,args["before_input_ms"].as_u64(),None).await {
                                     Ok((note,image,at))=>{
+                                        if args["before_input_ms"].is_null() { live_view = Some(at); }
                                         view_at=Some(at);
                                         view_caption=Some(note.clone());
                                         next_image=Some(image);
                                         (true,note)
+                                    }
+                                    Err(e) if direct && args["before_input_ms"].is_null() => {
+                                        trace.record("recent_view_fallback",json!({"snapshot":snapshot_id}),
+                                            ||json!({"reason":e}));
+                                        refresh = Some(LiveCheckpoint::read_window(
+                                            format!("call_live_recover_{}_{steps}", checkpoint.generation),
+                                            target_app,json!({"include_screenshot":true})));
+                                        last_obs = None;
+                                        (false,format!("{e}。已安排同窗口重新观察，请依据后续回执继续。"))
                                     }
                                     Err(e)=>(false,e),
                                 }
@@ -2675,7 +2726,27 @@ async fn execute_loop(
                         other => (false, format!("未知工具 {other}")),
                     };
 
+                    // A driver can return controls without the requested image.
+                    // Recover just the pixels locally, retaining the driver's
+                    // binding. Never repeat the edit or attach a pre-edit frame.
+                    let wanted_frame = match c.name.as_str() {
+                        "observe" => args["include_screenshot"] != false,
+                        "run_steps" => !more_ui && args["observe"]["include_screenshot"] == true,
+                        _ => false,
+                    };
+                    if wanted_frame && ok && snapshot_id != prior_snapshot && next_image.is_none()
+                        && !stop.load(Ordering::SeqCst)
+                        && let (Some(v),Some(obs)) = (&vision,&last_obs)
+                        && Some(obs.target) == surface
+                        && let Ok((_,image,at)) = v.read(obs.target,None,Some(obs.capture.received.unwrap_or(started))).await
+                        && platform::window_geometry(obs.target).ok() == Some(obs.geometry)
+                    {
+                        trace.event("window_image_recovered",json!({"snapshot":snapshot_id,"tool":c.name}));
+                        next_image = Some(image);
+                        view_at = Some(at);
+                    }
                     let applied_at = started.elapsed();
+                    if snapshot_id != prior_snapshot || last_obs.is_none() { live_view = None; }
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
                     checkpoint.pid = scope.pid;
                     if is_live && last_obs.as_ref().is_some_and(|o|Some(o.target) != surface) {
@@ -2827,6 +2898,7 @@ async fn execute_loop(
                         let Some(mut ext)=live_stream::extend(next,&calls[0],&round_tools,step.number) else {
                             trace.event("stream_tail_discarded",json!({"completed":step.number,"id":c.id,"ok":ok}));
                             flight.take();
+                            if streaming_ui { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                             msgs.push(json!({"role":"user","content":"（系统）流中断或最终参数与已执行步骤不符。后续步骤已取消，依据以上回执继续，勿重复执行。"}));
                             break;
                         };
@@ -2911,7 +2983,8 @@ async fn execute_loop(
                             }
                         }
                         if direct && (attachment["_live_snapshot"].is_number() || c.name=="zoom") {
-                            view_at = last_obs.as_ref().and_then(|obs|obs.capture.received);
+                            if let Some(at) = view_at { live_view = Some(at); }
+                            else { view_at = last_obs.as_ref().and_then(|obs|obs.capture.received); }
                         }
                         if direct && let Some(at) = view_at {
                             live_prompt::stamp(&mut attachment,at);
@@ -2924,7 +2997,13 @@ async fn execute_loop(
                                     prior["content"]=json!("（旧窗口画面已省略）");
                                 }
                             }
-                            attachment["_live_reference"]=json!(true);
+                            if args["before_input_ms"].is_null() && let Some(obs) = &last_obs
+                                && obs.snapshot_id == snapshot_id && Some(obs.target) == surface {
+                                attachment["_live_snapshot"] = json!(snapshot_id);
+                                attachment["_live_window"] = json!([obs.target.pid,obs.target.id,obs.geometry.rect,obs.geometry.scale]);
+                            } else {
+                                attachment["_live_reference"]=json!(true);
+                            }
                         }
                         images.push(attachment);
                     }

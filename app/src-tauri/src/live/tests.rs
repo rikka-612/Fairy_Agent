@@ -48,6 +48,7 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
     let second = s.poll().1.unwrap();
     let state = json!(second.checkpoint.todo);
     assert_eq!(state["requests"], json!(["在报告里放一张图","改到最后一页"]));
+    assert_eq!(state["goal"], "改到最后一页");
     assert_eq!(state["needs_revision"], true);
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();

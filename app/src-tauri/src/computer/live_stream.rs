@@ -9,8 +9,17 @@ use serde_json::json;
 use std::time::Instant;
 use tokio::{sync::watch, task::JoinHandle};
 
+/// The driver's timing and expansion budget span all prefixes of one UI call.
+#[derive(Default)]
+pub(super) struct Cadence {
+    pub deadline: Option<tokio::time::Instant>,
+    pub sent: Option<tokio::time::Instant>,
+    pub count: usize,
+}
+
 pub(super) struct Flight {
-    rx: watch::Receiver<Option<ToolCall>>,
+    rx: watch::Receiver<Option<llm::live_steps::Prefix>>,
+    released: usize,
     job: JoinHandle<(Outcome, Instant)>,
     first: Option<Instant>,
     done: bool,
@@ -51,6 +60,7 @@ impl Flight {
         });
         Self {
             rx,
+            released: 0,
             job,
             first: None,
             done: false,
@@ -78,8 +88,14 @@ impl Flight {
                         self.done=true;
                         return (&mut self.job).await.map_or(Outcome::Failed,|(out,_)|out)
                     }
-                    let Some(call)=self.rx.borrow_and_update().clone() else {continue};
-                    if !live_batch::streamable(&call,tools) {continue;}
+                    let slot = self.rx.borrow_and_update();
+                    let Some(prefix) = slot.as_ref() else {continue};
+                    let Some(call) = live_batch::stream_prefix(prefix.call.clone(), tools, prefix.has_next) else {continue};
+                    // A closing bracket after a comma may describe exactly the
+                    // same released UI prefix. Never finalize it twice.
+                    let count = call.json()["steps"].as_array().map_or(0, Vec::len);
+                    if count <= self.released {continue;}
+                    self.released = count;
                     self.first.get_or_insert_with(Instant::now);
                     return Outcome::Tools{calls:vec![call],content:String::new(),reasoning:String::new(),response_items:vec![]}
                 }
@@ -129,7 +145,7 @@ pub(super) fn extend(
     if !extends(prior, first) {
         return None;
     }
-    let steps = live_batch::dispatch(&calls, tools, true);
+    let steps = live_batch::streamed(&calls, tools);
     if steps.get(done.checked_sub(1)?)?.number != done {
         return None;
     }
@@ -157,6 +173,33 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn pure_ui_releases_at_comma_and_keeps_final_readback_and_plan() {
+        let tools = json!([]);
+        let key = json!({"press_key":{"key":"left"}});
+        let click = json!({"tool":"click","args":{"x":123,"y":80}});
+        let first = batch(json!({"interval_ms":80,"steps":[key]}));
+        assert!(live_batch::stream_prefix(first.clone(), &tools, false).is_none());
+        let head = live_batch::stream_prefix(first, &tools, true).unwrap();
+        let full = batch(json!({"interval_ms":80,"steps":[key,click],
+            "observe":{"include_screenshot":true},"plan":{"items":["a"]}}));
+        let held = live_batch::stream_prefix(batch(json!({"interval_ms":80,"steps":[key,click]})), &tools, false).unwrap();
+        assert_eq!(held.json(), head.json());
+        assert_eq!(live_batch::dispatch(std::slice::from_ref(&full), &tools, true).len(), 1);
+        let ext = extend(Outcome::Tools { calls:vec![full],content:String::new(),
+            reasoning:String::new(),response_items:vec![] }, &head, &tools, 1).unwrap();
+        assert!(ext.plan.is_some());
+        let mut tail = ext.steps.into_iter().skip(1);
+        let last = tail.next().unwrap();
+        let args = last.args(&[]).unwrap();
+        assert_eq!(args["steps"], json!([click]));
+        assert_eq!(args["interval_ms"], 80);
+        assert_eq!(args["observe"]["include_screenshot"], true);
+        assert_eq!(last.number, 2);
+        assert!(tail.next().is_none());
+        assert!(!extends(&head,&batch(json!({"interval_ms":80,"steps":[click,key]}))));
+    }
+
     #[test]
     fn late_metadata_and_suffix_are_accepted_without_replaying_the_prefix() {
         let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});

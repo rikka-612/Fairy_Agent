@@ -2,6 +2,7 @@
 use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
 use super::*;
 use crate::computer::live_vision::Watch;
+use crate::computer::live_stream::Cadence;
 use serde_json::json;
 use std::{
     io,
@@ -1243,27 +1244,33 @@ impl Driver {
     pub(in crate::computer) async fn run_guarded_steps(
         &self, obs: &Observation, args: &Value, app: &AppHandle, stop: &AtomicBool,
         live: Option<(&str, WindowTarget)>, watch: Option<&mut Watch>,
+        stream: Option<(&mut Cadence, bool)>,
     ) -> Result<BatchOutcome, String> {
         if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
-        self.checked_steps(obs, args, Some(app), stop, live, watch, self.driver_steps(obs, args, stop).await?).await
+        self.checked_steps(obs, args, Some(app), stop, live, watch, stream, self.driver_steps(obs, args, stop).await?).await
     }
 
     async fn checked_steps(
         &self, obs: &Observation, args: &Value, app: Option<&AppHandle>, stop: &AtomicBool,
-        live: Option<(&str, WindowTarget)>, mut watch: Option<&mut Watch>, (mut payload, foreground): (Value, bool),
+        live: Option<(&str, WindowTarget)>, mut watch: Option<&mut Watch>,
+        stream: Option<(&mut Cadence, bool)>, (mut payload, foreground): (Value, bool),
     ) -> Result<BatchOutcome, String> {
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
         let observe = fields.remove("observe");
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(65);
+        let mut local = Cadence::default();
+        let (cadence, more) = stream.unwrap_or((&mut local, false));
+        if cadence.count + steps.len() > 64 {
+            return Err("展开后超过 64 步。后续操作未发送，之前的回执仍有效。".into());
+        }
+        let deadline = *cadence.deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(65));
         let interval = args["interval_ms"].as_u64().map(Duration::from_millis);
         if interval.is_some_and(|d| d.saturating_mul(steps.len().saturating_sub(1) as u32)
             >= Duration::from_secs(65)) {
             return Err("计划的间隔超出单批执行时限，请分批。尚未发送操作。".into());
         }
-        let mut sent = None::<tokio::time::Instant>;
         let mut offsets = Vec::new();
         let mut first = None;
         let mut receipts = GuardedBatchReceipts::new(steps.len());
@@ -1272,7 +1279,7 @@ impl Driver {
         for (i, step) in steps.iter().enumerate() {
             let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
-            if let Some(at) = sent {
+            if let Some(at) = cadence.sent {
                 let gap = next_gap(interval, Duration::from_millis(delay), at.elapsed());
                 if !gap.is_zero() {
                     tokio::select! {
@@ -1282,7 +1289,7 @@ impl Driver {
                 }
             }
             payload["steps"] = json!([step]);
-            if i > 0 && bound_click(step) {
+            if cadence.count > 0 && bound_click(step) {
                 // Recompute from the original 0..1000 point, never rounded pixels.
                 if original.is_none() {
                     original = Some(prepare_run_steps(obs, args).map_err(|e| not_sent(&e))?.0);
@@ -1327,16 +1334,21 @@ impl Driver {
                 watch.sent();
             }
             let now = tokio::time::Instant::now();
-            sent = Some(now);
+            cadence.sent = Some(now);
+            cadence.count += 1;
             offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
             #[cfg(windows)]
-            if live.is_some() && !last && !escape && foreground
+            if live.is_some() && (!last || more) && !escape && foreground
                 && let Some(key) = simple_key(step, &payload["delivery_mode"])
                 && platform::vk_code(&key).is_some() && platform::is_foreground(obs.target)
             {
                 platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &[])
                     .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
                 receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
+                if last {
+                    return Ok(BatchOutcome { ok:true, text:receipts.into_text(),
+                        rejected_before_execution:false, expect_passed:false, observation:None });
+                }
                 continue;
             }
             let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
@@ -1368,7 +1380,7 @@ impl Driver {
         }
         let (payload, needs_foreground) = self.driver_steps(obs, args, stop).await?;
         if payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
-            return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground)).await;
+            return self.checked_steps(obs, args, app, stop, None, None, None, (payload, needs_foreground)).await;
         }
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));

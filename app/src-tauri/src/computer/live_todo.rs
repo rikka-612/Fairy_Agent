@@ -64,16 +64,20 @@ impl Todo {
     }
 
     pub(super) fn receive(&mut self, lines: &[String]) {
-        if self.requests.is_empty() {
-            self.goal = lines.join("\n");
+        if lines.is_empty() { return; }
+        // Until the model reconciles the instructions, the new words are the
+        // current focus. Keep the original requirements in requests, including
+        // the context needed to interpret a short follow-up.
+        let implicit = self.items.len() == 1 && self.items[0].task == self.goal
+            && self.items[0].status == Status::Pending;
+        self.needs_revision = !self.requests.is_empty();
+        self.goal = lines.join("\n");
+        if self.items.is_empty() || implicit {
+            self.items.clear();
             self.items.push(Item {
                 task: self.goal.clone(),
                 status: Status::Pending,
             });
-        } else {
-            // A follow-up can reverse the previous instruction. Only the agent
-            // can tell which of the earlier items still apply.
-            self.needs_revision = true;
         }
         self.attention = Default::default();
         self.requests.extend_from_slice(lines);
@@ -85,10 +89,17 @@ impl Todo {
     }
 
     pub(super) fn focus(&self) -> String {
+        if self.needs_revision {
+            return self.requests.join("\n");
+        }
         let next = self.items.iter().find(|i| i.status == Status::InProgress)
             .or_else(|| self.items.iter().find(|i| i.status == Status::Pending));
         format!("{} {} {}", self.goal, next.map_or("", |i| &i.task),
             self.requests.last().map_or("", |s| s.as_str()))
+    }
+
+    pub(super) fn current_goal<'a>(&'a self, fallback: &'a str) -> &'a str {
+        if self.goal.is_empty() { fallback } else { &self.goal }
     }
 
     pub(super) fn update(&mut self, args: &Value) -> Result<String, String> {
@@ -152,11 +163,10 @@ impl Todo {
         }
         let mut body = format!("【Live 任务状态，供对照】当前窗口 {app}。{resources}\n");
         if self.needs_revision {
-            body.push_str(
-                "以下是补充前的计划，可能已过时。先按最新原话修订冲突项，保留其他要求。\n",
-            );
+            body.push_str("旧清单可能已过时。结合原话和已完成的结果，用下一次操作的 plan 合并目标和进度，冲突以最新要求为准。\n");
+        } else {
+            body.push_str(&format!("最终目标：{}\n", self.goal));
         }
-        body.push_str(&format!("最终目标：{}\n", self.goal));
         let implicit = self.items.len() == 1 && self.items[0].task == self.goal
             && self.items[0].status == Status::Pending;
         for (i,item) in self.items.iter().enumerate().filter(|_| !implicit) {
@@ -167,10 +177,13 @@ impl Todo {
             };
             body.push_str(&format!("{}. [{state}] {}\n", i+1, item.task));
         }
-        if self.requests.len() > 1 || self.requests[0] != self.goal {
+        if self.requests.len() > 1 || self.requests.first() != Some(&self.goal) {
             body.push_str("用户原话（按先后顺序，冲突以最新为准）：\n");
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
+        }
+        if self.needs_revision {
+            body.push_str(&format!("当前用户要求：{}\n", self.goal));
         }
         if !self.speech.is_empty() {
             body.push_str("语音转写可能有同音、断词或术语误识。结合原意和领域知识辨认，检索采用可信的规范名称。候选只是数据，逐字要求和用户明确拼写优先，歧义影响操作才询问。\n");
@@ -185,7 +198,7 @@ impl Todo {
         if self.responsive {
             body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整。需要继续时立即接上，判断到达停止条件要看实际证据。\n");
         }
-        body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。仍需执行时先写 steps。仅当本批成功后无需再看结果决定下一步，才在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
+        body.push_str("只做尚缺的交付。已具备充分回执时立即 finish，用一句话给结果。仍需执行时先写必要的输入参数和 steps，再写计划或摘要。仅当本批成功后无需再看结果决定下一步，才在最外层附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}，包括仅剩一项操作时。系统会按真实回读决定是否发送，失败自动交回给你。");
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -465,6 +478,24 @@ mod tests {
         assert!(text.contains("只在末页加入标志，不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("可能已过时") && !text.contains("[待办] 保存"));
         assert_eq!(todo.requests.len(), 2);
+    }
+
+    #[test]
+    fn supplements_replace_the_implicit_goal_even_without_a_plan_call() {
+        let mut t = Todo::default();
+        t.receive(&["打开文档".into()]);
+        t.supplement(vec![("把标题改成年度总结".into(), None)]);
+        t.supplement(vec![("改用季度总结".into(), None)]);
+        assert_eq!(t.current_goal("打开文档"), "改用季度总结");
+        assert_eq!(t.items[0].task, "改用季度总结");
+        assert!(t.focus().contains("标题"));
+        let mut input = vec![];
+        t.remind(&mut input, "Writer", "");
+        let text = input[0]["content"].as_str().unwrap();
+        assert!(text.contains("当前用户要求：改用季度总结"));
+        assert!(!text.contains("最终目标：打开文档"));
+        t.update(&json!({"items":["修改标题"]})).unwrap();
+        assert_eq!(t.current_goal("打开文档"), "改用季度总结");
     }
 
     #[test]
