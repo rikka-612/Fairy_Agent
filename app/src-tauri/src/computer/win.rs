@@ -1749,6 +1749,9 @@ pub(super) fn arrange(target: WindowTarget, args: &serde_json::Value, screens: &
         "maximize" | "minimize" | "restore" => {
             let state = match action { "maximize" => SW_MAXIMIZE, "minimize" => SW_MINIMIZE, _ => SW_RESTORE };
             unsafe { let _ = ShowWindow(h, state); }
+            if action == "maximize" && !unsafe { IsZoomed(h) }.as_bool() {
+                return Err("窗口未能最大化".into());
+            }
             if unsafe { IsIconic(h.0) } != 0 {return Ok(format!("窗口 {} 已最小化", target.id));}
         }
         "left" | "right" | "move_resize" => {

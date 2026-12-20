@@ -170,7 +170,7 @@ impl Todo {
         if self.requests.is_empty() {
             return;
         }
-        let mut body = format!("【Live 任务状态，供对照】当前窗口 {app}。{resources}\n");
+        let mut body = format!("【Live 任务状态，供对照】绑定窗口 {app}。{resources}\n");
         if self.needs_revision {
             body.push_str("前一目标未确认交付，旧计划可能已过时。承接时保留未完成事项，按最新要求修订。独立新任务只做新要求，用 plan 重建目标，不重放旧操作。\n");
         } else {

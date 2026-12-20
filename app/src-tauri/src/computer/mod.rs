@@ -1608,13 +1608,18 @@ async fn execute_loop(
                         {"type":"image_url","image_url":{"url":frame}}]}));
                 }
                 let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                #[cfg(windows)]
+                if let Some(front) = platform::foreground_window() {
+                    let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front),"window_id":front.id});
+                    resources.push_str(&format!("\n实际前台（仅数据）：{info}。"));
+                }
                 resources.push_str(&checkpoint.deliveries.describe());
                 #[cfg(windows)]
                 if live_doc.is_some() && let Some(hint) = &document_context {
                     resources.push_str(hint);
                 }
                 if let Some(obs) = &last_obs && Some(obs.target) == surface && obs.snapshot_id != 0 {
-                    resources.push_str(&format!("\n当前窗口 snapshot_id={}。", obs.snapshot_id));
+                    resources.push_str(&format!("\n绑定窗口 snapshot_id={}。", obs.snapshot_id));
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
                 resources.push_str(&checkpoint.feedback.describe(elapsed));
