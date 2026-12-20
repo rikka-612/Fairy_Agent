@@ -207,11 +207,28 @@ fn name(t: &Value) -> &str {
     t["function"]["name"].as_str().unwrap_or_default()
 }
 
+// Rank the capability itself. Examples, cautions and incidental instructions
+// later in the description are for the agent after it selects the tool.
+pub(super) fn capability(f: &Value) -> &str {
+    f["description"].as_str().unwrap_or_default().split(['。','（','(','\n','；'])
+        .next().unwrap_or_default().trim()
+}
+
 pub(super) fn suggest(
     tools: &mut Value,
     focus: &str,
     app: &str,
     recent: &Recent,
+) -> (Vec<String>, String) {
+    rank(tools, focus, app, recent, &BTreeMap::new())
+}
+
+pub(super) fn rank(
+    tools: &mut Value,
+    focus: &str,
+    app: &str,
+    recent: &Recent,
+    semantic: &BTreeMap<String,usize>,
 ) -> (Vec<String>, String) {
     let Some(list) = tools.as_array_mut() else {
         return Default::default();
@@ -223,23 +240,30 @@ pub(super) fn suggest(
     let intent = query.difference(&context).cloned().collect::<BTreeSet<_>>();
     let mut frequency = BTreeMap::new();
     let mut matches = Vec::new();
+    let mut initials = BTreeMap::<char,Vec<&str>>::new();
     for tool in list.iter() {
         let n = name(tool);
         if matches!(n, "run_steps" | "update_plan" | "observe" | "finish" | "") {
             continue;
         }
         let f = &tool["function"];
-        let desc = terms(&f["description"].as_str().unwrap_or_default().chars().take(180).collect::<String>());
+        let action = capability(f);
+        if let Some(c) = action.chars().next()
+            && !c.is_ascii() && c.is_alphabetic() && focus.contains(c) && !app.contains(c) {
+            initials.entry(c).or_default().push(n);
+        }
+        let desc = terms(action);
+        let primary = terms(action.split(['，',',','：']).next().unwrap_or_default());
         let names = terms(n);
         let params = f["parameters"]["properties"].as_object().into_iter()
             .flat_map(|p| p.keys()).flat_map(|k| terms(k)).collect::<BTreeSet<_>>();
         let hits = intent.iter().filter_map(|word| {
-            let weight = if names.contains(word) { 3 } else if desc.contains(word) { 2 }
+            let weight = if names.contains(word) { 4 } else if primary.contains(word) { 3 } else if desc.contains(word) { 1 }
                 else if params.contains(word) { 1 } else { return None };
             *frequency.entry(word).or_insert(0usize) += 1;
             Some((word, weight))
         }).collect::<Vec<_>>();
-        if !hits.is_empty() {
+        if !hits.is_empty() || semantic.contains_key(n) {
             matches.push((n.to_owned(), hits, desc.intersection(&context).count().min(2)));
         }
     }
@@ -247,8 +271,20 @@ pub(super) fn suggest(
         let score: usize = hits.iter().map(|(word, weight)| {
             weight * (list.len() / frequency[word]).ilog2() as usize
         }).sum();
-        (score > 0).then_some((n, score * 3 + bonus))
+        let combined = score * 2 + semantic.get(&n).copied().unwrap_or(0);
+        (combined > 0).then_some((n, combined + bonus))
     }).collect::<Vec<_>>();
+    // A short spoken verb can be just one CJK character. Only use a
+    // distinctive action initial as a backoff, never arbitrary substrings.
+    if frequency.is_empty() && focus.chars().count() <= 8 {
+        for names in initials.values().filter(|names| names.len() == 1) {
+            if let Some((_,score)) = ranks.iter_mut().find(|(n,_)| n == names[0]) {
+                *score += 24;
+            } else {
+                ranks.push((names[0].to_owned(), 24));
+            }
+        }
+    }
     ranks.sort_by_key(|p| std::cmp::Reverse(p.1));
     let best = ranks.first().map_or(0, |p| p.1);
     let top: Vec<_> = ranks.into_iter().filter(|p| p.1 * 3 >= best).take(5).map(|p| p.0).collect();
@@ -257,7 +293,12 @@ pub(super) fn suggest(
         text.push_str(&format!("\n最近一次核对结果：{} 对照全部要求，交付齐全即可 finish。", recent.confirmed.join("")));
     }
     if !top.is_empty() {
-        text.push_str(&format!("\n与任务相关的可选工具：{}。", top.join("、")));
+        let labels = top.iter().filter_map(|n| {
+            let tool = list.iter().find(|t|name(t) == n)?;
+            let label = capability(&tool["function"]).chars().take(24).collect::<String>();
+            Some(format!("{n} {label}"))
+        }).collect::<Vec<_>>();
+        text.push_str(&format!("\n可能有用的工具（按当前缺口选用）：{}。", labels.join("；")));
     }
     if let Ok(stats) = USAGE.lock() {
         let costs = top
@@ -317,6 +358,31 @@ mod tests {
         ]);
         assert!(suggest(&mut tools, "Atlas 打开", "Atlas", &Recent::default()).0.is_empty());
         assert_eq!(suggest(&mut tools,"Atlas 打开清单","Atlas",&Recent::default()).0,["x"]);
+    }
+
+    #[test]
+    fn capability_retrieval_ignores_cautions_and_handles_short_spoken_verbs() {
+        let mut tools = json!([
+            {"function":{"name":"choose","description":"询问用户。能自己搜的自己搜。"}},
+            {"function":{"name":"leave","description":"退出（会自己确认）"}},
+            {"function":{"name":"find","description":"搜索公开信息。"}}
+        ]);
+        assert_eq!(suggest(&mut tools,"自己搜啊","",&Default::default()).0,["find"]);
+        let semantic = BTreeMap::from([("find".to_owned(), 26)]);
+        assert_eq!(rank(&mut tools,"查明原因","",&Default::default(),&semantic).0,["find"]);
+        assert_eq!(tools.as_array().unwrap().len(),3);
+    }
+    #[test]
+    #[cfg(any(windows,target_os="macos"))]
+    fn short_followup_uses_actual_catalog_and_never_removes_tools() {
+        let mut tools=super::super::desktop_tool_list(false, crate::kit::shared_builtins());
+        super::super::live_window::add_live_tools(tools.as_array_mut().unwrap());
+        super::super::live_context::agent_tools(tools.as_array_mut().unwrap());
+        let before=tools.as_array().unwrap().len();
+        let (top,_) = suggest(&mut tools, "自己搜啊", "Word", &Default::default());
+        assert!(top.iter().any(|n| n == "open_url"), "{top:?}");
+        assert!(!top.iter().any(|n| n == "quit_app" || n == "ask_user"));
+        assert_eq!(tools.as_array().unwrap().len(),before);
     }
 
     #[test]

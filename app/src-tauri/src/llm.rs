@@ -375,7 +375,9 @@ fn normalize_tool_ids(items: &mut [Value]) {
     };
     for item in items {
         let key = if item["role"] == "assistant" {
-            if let Some(calls) = item["tool_calls"].as_array_mut() {
+            // Mutable indexing inserts null for a missing key. Responses
+            // rejects even a null Chat Completions tool_calls on messages.
+            if let Some(calls) = item.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for call in calls {
                     register(call, "id", &mut pending);
                 }
@@ -2088,6 +2090,22 @@ mod json_mode_tests {
             {"type":"web_search"},{"type":"function","name":"ask_user"},
             {"type":"function","function":{"name":"observe"}}]);
         assert_eq!(unique_tools(t.clone()), json!([t[0],t[1],t[3]]));
+    }
+
+    #[test]
+    fn responses_followup_keeps_prose_and_never_inserts_chat_only_fields() {
+        let turns = [
+            json!({"role":"user","content":"查一下日期"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"observe","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"未列出"}),
+            json!({"role":"assistant","content":"这里没写日期。"}),
+            json!({"role":"user","content":"可以去网上查"}),
+        ];
+        let (_, input) = messages_to_responses_input(&turns);
+        assert_eq!(input[1]["call_id"],input[2]["call_id"]);
+        assert_eq!(input[3], json!({"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"这里没写日期。"}]}));
+        assert!(input.iter().all(|item|item.get("tool_calls").is_none()));
     }
 
     #[test]

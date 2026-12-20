@@ -57,6 +57,23 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
 }
 
 #[test]
+fn replies_and_incomplete_deliveries_keep_the_users_goal() {
+    for status in [Phase::Partial, Phase::Blocked, Phase::Replied] {
+        let mut s = Session::new(9, "Writer".into());
+        s.direct = true;
+        s.enqueue("给报告补上数据和出处".into()).unwrap();
+        let mut first = s.poll().1.unwrap();
+        first.checkpoint.report = Some(status);
+        s.finish(first, Ok("还缺出处".into()));
+        assert_eq!(phase(&s, 0), status);
+        assert_eq!(s.view().feedback, "还缺出处");
+        s.enqueue("你去查一下".into()).unwrap();
+        let second = s.poll().1.unwrap();
+        assert_eq!(json!(second.checkpoint.todo)["requests"], json!(["给报告补上数据和出处","你去查一下"]));
+    }
+}
+
+#[test]
 fn blocked_window_waits_and_continues_in_the_same_session() {
     let (mut s, mut run) = begin();
     run.checkpoint.blocked = Some("请切回原窗口后告诉我继续。".into());

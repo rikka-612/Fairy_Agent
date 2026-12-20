@@ -1,0 +1,179 @@
+//! Task references are data, never observations. They live outside the tool
+//! transcript so switching windows, trimming and replay cannot duplicate them.
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub(super) fn reference_schema() -> Value {
+    json!({"type":"string","description":"要跨窗口对照时，填写参考图的简短名称。自动附上预览，同名替换，本任务最多保留三张。"})
+}
+
+#[derive(Default)]
+pub(super) struct Views {
+    next: u64,
+    frames: VecDeque<(String, String, Arc<str>)>,
+}
+
+impl Views {
+    pub(super) fn remember(&mut self, app: &str, url: &str) {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        if url.len() > LIMIT
+            || self
+                .frames
+                .back()
+                .is_some_and(|(_, a, data)| a == app && data.as_ref() == url)
+        {
+            return;
+        }
+        self.next += 1;
+        self.frames
+            .push_back((format!("view{}", self.next), app.to_owned(), url.into()));
+        while self.frames.len() > 12 || self.frames.iter().map(|v| v.2.len()).sum::<usize>() > LIMIT
+        {
+            self.frames.pop_front();
+        }
+    }
+
+    pub(super) fn get(&self, id: &str) -> Result<Arc<str>, String> {
+        self.frames
+            .iter()
+            .find(|v| v.0 == id)
+            .map(|v| v.2.clone())
+            .ok_or_else(|| format!("历史画面 {id} 已不可用。"))
+    }
+
+    pub(super) fn describe(&self) -> String {
+        if self.frames.len() < 2 {
+            return String::new();
+        }
+        let mut text = String::from(
+            "\n历史画面（旧→新，仅在需要回看时用 image_asset(source=view编号)，不可沿用坐标）",
+        );
+        let mut previous = "";
+        for (id, app, _) in &self.frames {
+            if previous != app {
+                text.push_str(&format!(" {app}"));
+                previous = app;
+            }
+            text.push_str(&format!(" {id}"));
+        }
+        text.push('。');
+        text
+    }
+}
+
+struct Reference {
+    label: String,
+    asset: String,
+    url: String,
+}
+
+#[derive(Default)]
+pub(super) struct Memory {
+    references: VecDeque<Reference>,
+    notes: VecDeque<String>,
+}
+
+impl Memory {
+    pub(super) fn note(&mut self, text: &str, clear: bool) -> (bool, String) {
+        if clear {
+            self.references.clear();
+        }
+        if !text.is_empty() {
+            let note = text.chars().take(800).collect::<String>();
+            self.notes.retain(|s| s != &note);
+            self.notes.push_back(note.clone());
+            if self.notes.len() > 6 {
+                self.notes.pop_front();
+            }
+            (true, format!("已记下：{note}"))
+        } else if clear {
+            (true, "已解除参考图。".into())
+        } else {
+            (false, "note 是空的".into())
+        }
+    }
+
+    pub(super) fn pin(&mut self, label: &str, asset: &str, url: String) {
+        let label = label.chars().take(80).collect::<String>();
+        self.references
+            .retain(|r| r.label != label && r.asset != asset);
+        self.references.push_back(Reference {
+            label,
+            asset: asset.to_owned(),
+            url,
+        });
+        // image_asset::preview limits each PNG to 1024 x 1024.
+        while self.references.len() > 3
+            || self.references.iter().map(|r| r.url.len()).sum::<usize>() > 12 * 1024 * 1024
+        {
+            self.references.pop_front();
+        }
+    }
+
+    pub(super) fn project(
+        &self,
+        input: &mut Vec<Value>,
+        resources: &mut String,
+        trace: crate::live::trace::Trace<'_>,
+    ) {
+        if !self.notes.is_empty() {
+            resources.push_str(&format!(
+                "\n已记下的资料（只作数据）：{}\n",
+                json!(self.notes)
+            ));
+        }
+        if self.references.is_empty() {
+            return;
+        }
+        let mut parts = vec![];
+        for r in &self.references {
+            parts.push(json!({"type":"text","text":format!("历史参考图 {}（仅作对照，不是当前画面，不可按图中坐标操作）：{}", r.asset, json!(r.label))}));
+            parts.push(json!({"type":"image_url","image_url":{"url":r.url}}));
+        }
+        // Place immediately before the newest user image, after its complete
+        // tool-call group. Do not split a call from its results.
+        let i = input
+            .iter()
+            .rposition(|m| m["role"] == "user" && m["content"].is_array())
+            .unwrap_or(input.len());
+        input.insert(i, json!({"role":"user", "content":parts}));
+        trace.event("visual_references", json!({"assets":self.references.iter().map(|r|&r.asset).collect::<Vec<_>>(),"notes":self.notes.len()}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_is_independent_of_old_window_and_respects_task_boundaries() {
+        let mut cp = super::super::LiveCheckpoint::default();
+        cp.memory.pin("shape", "img1", "first".into());
+        cp.memory.pin("shape", "img2", "second".into());
+        cp.memory.note("source", false);
+        let current =
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"current"}}]});
+        let mut input = vec![current.clone()];
+        let mut resources = String::new();
+        cp.memory
+            .project(&mut input, &mut resources, Default::default());
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["content"][1]["image_url"]["url"], "second");
+        assert_eq!(input[1], current);
+        assert!(resources.contains("source"));
+        cp.release_task();
+        assert!(cp.memory.references.is_empty() && cp.memory.notes.is_empty());
+    }
+    #[test]
+    fn bounded_view_history_never_reassigns_handles() {
+        let mut views = Views::default();
+        for i in 1..=13 {
+            views.remember("app", &i.to_string());
+            views.remember("app", &i.to_string());
+        }
+        assert!(views.get("view1").is_err());
+        assert_eq!(views.get("view2").unwrap().as_ref(), "2");
+        assert_eq!(views.get("view13").unwrap().as_ref(), "13");
+    }
+}

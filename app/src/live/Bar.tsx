@@ -40,11 +40,15 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const latest = view.recent[view.recent.length-1]?.replace(/^Fairy · /,"");
   const reply = view.feedback ?? (current?.result || latest);
   const message = error || notice || question || (working ? "" : reply);
+  const outcome = current?.phase==="partial" ? "部分完成" :
+    current?.phase==="blocked" ? "任务受阻" :
+    current?.phase==="replied" ? "已回复" :
+    current?.phase==="failed" ? "执行失败" : "Fairy Live";
   const status = voice?.partial || (voice?.phase==="starting" ? "正在打开麦克风…" :
     voice?.phase==="transcribing" ? "正在定稿…" :
     question ? "等你回复" :
     listening && !working ? "正在听…" :
-    view.dispatch_held ? "正在理解…" : working ? current?.objective || "正在处理…" : "Fairy Live");
+    view.dispatch_held ? "正在理解…" : working ? current?.objective || "正在处理…" : outcome);
 
   const act = useCallback(async (cmd: Command) => {
     setError("");

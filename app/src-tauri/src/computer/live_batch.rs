@@ -23,7 +23,7 @@ fn report(call: &ToolCall) -> Value {
         if value.is_null() && call.args.trim_end().ends_with('}') {
             value = serde_json::from_str(&format!("{}}}", call.args)).unwrap_or(Value::Null);
         }
-        for key in ["summary", "incomplete"] {
+        for key in ["summary", "incomplete", "status"] {
             if value.get(key).is_none() && value["plan"][key].is_string() {
                 value[key] = value["plan"][key].clone();
             }
@@ -75,6 +75,15 @@ impl Step {
             return Err(error.clone());
         }
         let mut args = report(&self.call);
+        // Some providers fill every unused variant of an optional union.
+        // Empty placeholders are not additional clipboard payloads.
+        if self.call.name == "clipboard_write" && let Some(fields) = args.as_object_mut() {
+            fields.retain(|k,v| match k.as_str() {
+                "files" => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
+                "html" | "rtf" | "image_path" | "text" => !v.is_null() && v != "",
+                _ => true,
+            });
+        }
         if matches!(self.call.name.as_str(), "run_steps" | "finish")
             && let Some(params) = args.as_object_mut()
         {
@@ -413,6 +422,9 @@ impl Proof {
         self.uncertain = true;
     }
     pub fn record(&mut self, tool: &str, args: &Value, fields: &Value, native: bool) {
+        // A focus-only handoff preserves prior evidence, but cannot create it.
+        // The dispatcher rechecks the destination before accepting a report.
+        if matches!(tool, "switch_app" | "focus_window") { return; }
         // A later clipboard inspection does not supersede a verified write
         // while the OS still reports that same clipboard generation.
         if tool == "clipboard_read" && self.clipboard.is_some() && self.delivered {
@@ -437,7 +449,7 @@ impl Proof {
             "office_save" | "document_save" => {
                 native && fields["saved"] == true && fields["path"].is_string()
             }
-            _ => false,
+            _ => native && fields["edit_verified"] == true,
         };
         let intermediate = handoff(tool)
             || matches!(
@@ -782,6 +794,44 @@ mod tests {
             &json!({"clipboard_generation":74}),
             false,
         );
+        assert!(!proof.verified());
+    }
+
+    #[test]
+    fn clipboard_placeholders_are_not_alternative_payloads() {
+        let mut call=ToolCall { name:"clipboard_write".into(), ..Default::default() };
+        for text in ["", "a b", " "] {
+            call.args=json!({"html":"","rtf":null,"files":[],"image_path":"","text":text}).to_string();
+            let steps=dispatch(&[call.clone()], &json!([]),true);
+            let args=steps[0].args(&[]).unwrap();
+            assert_eq!(args.get("text").and_then(Value::as_str), (!text.is_empty()).then_some(text));
+            assert!(args.get("files").is_none() && args.get("rtf").is_none());
+        }
+    }
+
+    #[test]
+    fn changing_focus_preserves_a_delivery_but_does_not_prove_it() {
+        let mut p = Proof::default();
+        p.record("switch_app",&json!({}),&json!({}),false);
+        assert!(!p.verified());
+        p.record("clipboard_write",&json!({"text":"content"}),&json!({"clipboard_generation":2}),false);
+        p.record("switch_app",&json!({}),&json!({}),false);
+        assert!(p.verified());
+        assert_eq!(p.clipboard(), Some(2));
+        p.record("open_url",&json!({}),&json!({}),false);
+        assert!(!p.verified());
+    }
+
+    #[test]
+    fn only_native_readback_certifies_an_edit_and_never_a_save() {
+        let mut proof = Proof::default();
+        let fields = json!({"edit_verified":true});
+        proof.record("word_update", &json!({}), &fields, false);
+        assert!(!proof.verified());
+        let mut proof = Proof::default();
+        proof.record("word_update", &json!({}), &fields, true);
+        assert!(proof.verified());
+        proof.record("office_save", &json!({}), &fields, true);
         assert!(!proof.verified());
     }
 

@@ -33,6 +33,10 @@ mod live_context;
 #[cfg(any(target_os = "macos", windows))]
 mod live_prompt;
 #[cfg(any(target_os = "macos", windows))]
+mod live_memory;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod live_semantic;
+#[cfg(any(target_os = "macos", windows))]
 mod live_batch;
 #[cfg(any(target_os = "macos", windows))]
 mod live_stream;
@@ -1386,6 +1390,7 @@ async fn execute_loop(
     if is_live { checkpoint.prepare(initial); } else { checkpoint.messages = initial; }
     let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
     use crate::live::trace::window as trace_window;
+    if direct { checkpoint.ranking.start(&st, checkpoint.todo.intent()); }
     let root = checkpoint.window.filter(|_| is_live);
     let mut warm=checkpoint.warmup.take().filter(|_| direct && checkpoint.feedback.requests==0 && root.is_some());
     if let Some(prep)=warm.as_ref() {
@@ -1598,7 +1603,7 @@ async fn execute_loop(
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
                 live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
-                    preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())))
+                    preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else if is_live {live_context::planner_messages(msgs.clone())} else {msgs.clone()};
             if !scripts && let Some(system) = input.first_mut()
                 && system["role"] == "system" && let Some(text) = system["content"].as_str() {
@@ -1617,9 +1622,11 @@ async fn execute_loop(
                     resources.push_str(&v.activity(w));
                 }
                 checkpoint.presentation.project(&mut model_tools, &mut input);
-                let (recommended, hints) = live_recommend::suggest(&mut model_tools, &checkpoint.todo.focus(),
-                    target_app, &checkpoint.recent);
-                trace.event("tool_recommendations", json!({"tools":recommended,"hint_bytes":hints.len()}));
+                let intent = checkpoint.todo.intent();
+                let semantic = checkpoint.ranking.scores(&st, intent, &model_tools);
+                let (recommended, hints) = live_recommend::rank(&mut model_tools, intent,
+                    target_app, &checkpoint.recent, &semantic);
+                trace.event("tool_recommendations", json!({"tools":recommended,"semantic":semantic,"hint_bytes":hints.len()}));
                 let attention = std::mem::take(&mut checkpoint.todo.attention);
                 let stats = attention.project(&mut model_tools, &mut input, &recommended,
                     &checkpoint.recent, checkpoint.todo.responsive);
@@ -1641,6 +1648,7 @@ async fn execute_loop(
                     resources.push_str(&titles.take().unwrap_or_else(||platform::window_choices(&checkpoint.todo.focus())));
                 }
                 checkpoint.feedback.requests += 1;
+                checkpoint.memory.project(&mut input, &mut resources, trace);
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
             if is_live {
@@ -1803,7 +1811,12 @@ async fn execute_loop(
                         continue;
                     }
                 }
-                if is_live { return Ok(answer.to_owned()); }
+                if is_live {
+                    // A prose response has no delivery claim. Never infer success,
+                    // failure or refusal from words in a localized answer.
+                    if direct { checkpoint.report.get_or_insert(crate::live::Phase::Replied); }
+                    return Ok(answer.to_owned());
+                }
                 let verdict = progress.review(answer)?;
                 let Some(hint) = verdict else { return Ok(answer.to_string()) };
                 msgs.push(json!({"role":"assistant","content":answer}));
@@ -1955,6 +1968,10 @@ async fn execute_loop(
                     push_step(app, task_id, &step_id, &step_label);
 
                     let mut next_image: Option<String> = None;
+                    let reference = if direct && matches!(c.name.as_str(), "web_image" | "image_asset") {
+                        args["reference"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+                    } else {None};
+                    if reference.is_some() { args["preview"] = json!(true); }
                     let mut view_caption=None;
                     let mut view_at=None;
                     let mut obs_hash: Option<u64> = None;
@@ -2040,6 +2057,23 @@ async fn execute_loop(
                     if is_live && !direct && (!progress::read_only(&c.name) || matches!(c.name.as_str(), "browser_open_url"|"observe"|"read_text")) {
                         crate::live::invalidate_view(app, task_id);
                     }
+                    // A read with no explicit ID is about the current bound surface.
+                    // Navigation can have invalidated the blank-tab snapshot in this
+                    // same batch. Reacquire locally before reading its new contents.
+                    if direct && c.name == "read_text" && args["snapshot_id"].is_null()
+                        && let Some(w) = surface {
+                        if last_obs.is_none() && refresh.is_some()
+                            && let Ok(mut fresh) = desktop.observe_target(w, None, None, false, None, stop).await
+                            && fresh.target == w && root.map(live_window::active) == surface {
+                            snapshot_id += 1;
+                            fresh.snapshot_id = snapshot_id;
+                            last_obs = Some(fresh);
+                            trace.event("read_snapshot_recovered", json!({"snapshot":snapshot_id}));
+                        }
+                        if let Some(o) = last_obs.as_ref().filter(|o|o.target == w && o.snapshot_id != 0) {
+                            args["snapshot_id"] = json!(o.snapshot_id);
+                        }
+                    }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
                     let gestures = if direct && c.name == "run_steps" {
                         last_obs.as_ref().map(|obs| checkpoint.feedback.gestures(obs, &args)).unwrap_or_default()
@@ -2108,9 +2142,10 @@ async fn execute_loop(
                             if is_live {
                                 let incomplete = args["incomplete"].as_str().unwrap_or("").trim();
                                 let text = if summary.is_empty() { incomplete } else { summary };
-                                let ok = !text.is_empty() && incomplete.is_empty();
+                                let status = live_todo::report_status(&args);
+                                let ok = !text.is_empty() && status == crate::live::Phase::Done;
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
-                                trace.record("finish_reported", json!({"id": c.id, "incomplete": !incomplete.is_empty()}),
+                                trace.record("finish_reported", json!({"id": c.id, "status":status, "incomplete": !ok}),
                                     || json!({"summary": summary, "incomplete": incomplete, "todo":checkpoint.todo}));
                                 terminal(ok, if !incomplete.is_empty() { incomplete } else if text.is_empty() { "缺少任务结果说明" } else { text });
                                 if text.is_empty() {
@@ -2119,6 +2154,16 @@ async fn execute_loop(
                                     continue;
                                 }
                                 step.reply(msgs, "本轮已结束。");
+                                if direct {
+                                    checkpoint.report = Some(status);
+                                    if status == crate::live::Phase::Done { checkpoint.todo.delivered(); }
+                                    // A structured report's summary is the entire user
+                                    // message. Keep the separate reason in the trace.
+                                    return Ok(if args["status"].is_null() && !incomplete.is_empty()
+                                        && !summary.is_empty() && !summary.contains(incomplete) {
+                                        format!("{summary} {incomplete}")
+                                    } else { text.to_owned() });
+                                }
                                 if !incomplete.is_empty() && !summary.is_empty() && summary != incomplete {
                                     return Err(format!("{summary} {incomplete}"));
                                 }
@@ -2404,7 +2449,9 @@ async fn execute_loop(
                             progress_recorded=true;
                             undo.clear();
                             let batch=native.batch(n,&args);
+                            let verified_edit = direct && native.verifies_edit(n);
                             let result=native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress);
+                            if result.0 && verified_edit { fields["edit_verified"] = json!(true); }
                             native_receipt = true;
                             // Rebind the verified native edit before the next in-batch
                             // document action, regardless of which Office adapter ran.
@@ -2765,7 +2812,8 @@ async fn execute_loop(
                         },
                         "note" => {
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
-                            if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
+                            if direct { checkpoint.memory.note(&text, args["clear_references"] == true) }
+                            else if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
                         "update_plan" if direct => {
                             match checkpoint.todo.update(&args) {
@@ -2928,7 +2976,7 @@ async fn execute_loop(
                         // window and snapshot, not a classification of the last tool.
                         // Native operations independently check that state at use.
                         if direct {
-                            if !switched && !dialog && live_doc.is_some()
+                            if !switched && !dialog && (live_doc.is_some() || native_receipt)
                                 && (last_obs.is_none() || snapshot_id != prior_snapshot)
                                 && c.name != "observe" && refresh.is_none()
                             {
@@ -2965,6 +3013,12 @@ async fn execute_loop(
                     end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
                     observer.annotate(&c.name, &mut tool_out);
+                    if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
+                        && let Some(preview) = next_image.take() {
+                        checkpoint.memory.pin(&label, id, preview);
+                        tool_out.push_str(&format!(" 已保留参考图 {id}。"));
+                        fields["reference"] = json!(label);
+                    }
                     if is_live {
                         if direct && c.name=="observe" && ok && let Some(w)=surface {
                             if let Some(marks)=crate::live::marks(app,task_id,w) {
@@ -3063,11 +3117,17 @@ async fn execute_loop(
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         let additions=crate::live::take_additions(app,task_id);
+                        // The final action can be an intentional return to the
+                        // destination. Only an exact foreground match establishes
+                        // that result. Unplanned transfers still require a rebind.
+                        let returned = ok && matches!(c.name.as_str(),"switch_app" | "focus_window")
+                            && checkpoint.next_window.as_ref().is_some_and(|(_, w)|
+                                live_window::visible(*w) && live_window::active(*w) == *w);
                         let completion=if !additions.is_empty() {
                             trace.event("voice_supplement_applied",json!({"count":additions.len()}));
                             msgs.push(json!({"role":"user","content":checkpoint.todo.supplement(additions)}));
                             Err("new_input")
-                        } else if interrupted || dialog || root.map(live_window::active)!=surface {
+                        } else if (interrupted && !returned) || dialog || root.map(live_window::active)!=surface {
                             Err("failed_or_window_changed")
                         } else if proof.clipboard().is_some_and(|n|n==0 || n!=crate::kit::clip::generation()) {
                             Err("clipboard_changed")
@@ -3076,11 +3136,20 @@ async fn execute_loop(
                         } else { checkpoint.todo.complete(&report) };
                         match completion {
                             Ok(summary)=>{
-                                trace.record("finish_reported",json!({"id":c.id,"incomplete":false,"conditional":true}),
+                                checkpoint.report = Some(crate::live::Phase::Done);
+                                trace.record("finish_reported",json!({"id":c.id,"incomplete":false,"conditional":true,
+                                    "status":"done","foreground_verified":returned}),
                                     ||json!({"summary":summary,"todo":checkpoint.todo}));
                                 return Ok(summary);
                             }
-                            Err(reason)=>trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason})),
+                            Err(reason)=>{
+                                // The agent explicitly marked this verified delivery as
+                                // incomplete. Keep that fact if it replies in prose next.
+                                if reason == "open_items" && report["all_done"] == false {
+                                    checkpoint.report = Some(crate::live::Phase::Partial);
+                                }
+                                trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason}));
+                            }
                         }
                     }
                     if direct && !checkpoint.presentation.automatic_image()

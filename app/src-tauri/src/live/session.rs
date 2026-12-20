@@ -24,6 +24,9 @@ pub(crate) enum Phase {
     Paused,
     Manual,
     Question,
+    Replied,
+    Partial,
+    Blocked,
     Done,
     Failed,
     Cancelled,
@@ -232,6 +235,16 @@ pub(crate) struct Run {
     pub acceptance: Vec<String>,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
+}
+
+impl Run {
+    pub(super) fn status(&self, result: &Result<String, String>) -> Phase {
+        if self.stop.load(Ordering::SeqCst) { return Phase::Cancelled; }
+        if self.checkpoint.blocked.is_some() { return Phase::Blocked; }
+        if self.checkpoint.question.is_some() { return Phase::Question; }
+        if result.is_err() { return Phase::Failed; }
+        self.checkpoint.report.unwrap_or(Phase::Done)
+    }
 }
 
 #[path = "speech.rs"]
@@ -643,9 +656,13 @@ impl Session {
         let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
             && !j.card.task.objective.is_empty();
         if j.card.phase == Phase::Done {
-            checkpoint.todo = Default::default();
+            checkpoint.release_task();
         }
-        if !continuing {
+        // Unfinished work retains its evidence without inheriting an expired
+        // execution budget. A completed task starts a fresh card.
+        let carry = continuing || matches!(j.card.phase,
+            Phase::Question | Phase::Partial | Phase::Blocked | Phase::Replied);
+        if !carry {
             j.card.steps.clear();
         }
         checkpoint.receive(lines, window, continuing);
@@ -658,7 +675,7 @@ impl Session {
         self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        if continuing {
+        if carry {
             j.card.task.objective.push_str(&format!("\n{goal}"));
         } else {
             j.card.task.objective = goal.clone();
@@ -1182,6 +1199,7 @@ impl Session {
         if j.card.phase == Phase::Cancelled {
             return;
         }
+        let status = run.status(&outcome);
         let mut checkpoint = run.checkpoint;
         checkpoint.opening = None;
         if outcome.is_err()
@@ -1222,7 +1240,7 @@ impl Session {
             j.history.record_reply(text);
         }
         if let Some(reason) = blocked {
-            j.card.phase = Phase::Paused;
+            j.card.phase = if self.direct { Phase::Blocked } else { Phase::Paused };
             j.card.result = reason.clone();
             self.question = reason;
             self.views = Views::default();
@@ -1235,8 +1253,10 @@ impl Session {
         }
         match outcome {
             Ok(summary) => {
-                j.card.phase = Phase::Done;
-                self.last_output = Some((active.job, active.revision, short(&summary, 480)));
+                j.card.phase = status;
+                if status == Phase::Done {
+                    self.last_output = Some((active.job, active.revision, short(&summary, 480)));
+                }
                 self.feedback = summary.clone();
                 j.card.result = summary;
             }

@@ -357,8 +357,14 @@ pub(super) fn web_address(raw: &str) -> Result<reqwest::Url, String> {
 
 pub(super) fn tab_steps(url: &str) -> Value {
     let modifier = if cfg!(windows) { "ctrl" } else { "cmd" };
-    json!({"steps":[{"hotkey":{"keys":[modifier,"t"]}},{"type_text":{"text":url}},{"press_key":{"key":"return"}}],
-        "delivery_mode":"foreground","observe":{}})
+    let mut steps = vec![json!({"hotkey":{"keys":[modifier,"t"]}}), json!({"type_text":{"text":url}})];
+    // Windows browsers can select an inline history completion after typing.
+    // Forward Delete removes that selection and does nothing at the end of
+    // an exact address. On macOS the key called Delete is a backspace.
+    #[cfg(windows)]
+    steps.push(json!({"press_key":{"key":"delete"}}));
+    steps.push(json!({"press_key":{"key":"return"}}));
+    json!({"steps":steps, "delivery_mode":"foreground","observe":{}})
 }
 
 /// Launch a bound browser with its initial URL, or open one tab in the
@@ -656,7 +662,10 @@ mod tests {
         assert_eq!(url.as_str(), "https://example.org/?q=%E5%A4%A9%E6%B0%94%20&x=1");
         let batch = tab_steps(url.as_str());
         assert_eq!(batch["steps"][1]["type_text"]["text"], url.as_str());
-        assert_eq!(batch["steps"].as_array().unwrap().len(), 3);
+        let steps = batch["steps"].as_array().unwrap();
+        assert_eq!(steps.last().unwrap()["press_key"]["key"], "return");
+        #[cfg(windows)]
+        assert_eq!(steps[2]["press_key"]["key"], "delete");
     }
 
     #[test]

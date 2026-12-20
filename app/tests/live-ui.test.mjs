@@ -70,3 +70,13 @@ it("Live does not listen by default and makes continuous dictation explicit",()=
   assert.match(speaking,/关闭麦克风/);
   assert.doesNotMatch(speaking,/停止任务/);
 });
+
+it("Live distinguishes unfinished deliveries and ordinary replies",()=>{
+  for (const [phase,label] of [["partial","部分完成"],["blocked","任务受阻"],["replied","已回复"]]) {
+    const tasks=[{id:"work-1",phase,result:"进度说明"}];
+    const html=render({tasks});
+    assert.ok(html.includes(label));
+    assert.match(html,/进度说明/);
+    assert.doesNotMatch(html,/停止任务/);
+  }
+});

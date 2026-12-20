@@ -314,6 +314,11 @@ impl Channel {
             "description":if v.memory { v.help().to_owned() } else { format!("{} 仅按用户授权在最近观察窗口执行。示例参数 {}", v.help(),kind.example()) },
             "parameters":v.params()}}));
     }
+    // Successful in-memory Office mutations include an independent read
+    // of the requested values. This certifies the edit, never a file save.
+    pub(super) fn verifies_edit(&self, name: &str) -> bool {
+        self.direct(name) && self.view.as_ref().is_some_and(|v| v.memory && !v.kind.adapter().read_only)
+    }
     pub(super) fn direct(&self, name: &str) -> bool {
         self.routing
             && self.view.as_ref().is_some_and(|s| {

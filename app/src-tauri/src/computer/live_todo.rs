@@ -31,7 +31,23 @@ pub(crate) struct Todo {
     needs_revision: bool,
 }
 
+pub(super) fn report_status(args: &Value) -> crate::live::Phase {
+    use crate::live::Phase;
+    let missing = args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty());
+    match args["status"].as_str() {
+        Some("partial") => Phase::Partial,
+        Some("blocked") => Phase::Blocked,
+        _ if missing => Phase::Blocked,
+        None | Some("done") => Phase::Done,
+        _ => Phase::Replied,
+    }
+}
+
 impl Todo {
+    pub(super) fn delivered(&mut self) {
+        for item in &mut self.items { item.status = Status::Done; }
+    }
+
     pub(super) fn is_new(&self) -> bool { self.requests.is_empty() }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
@@ -88,13 +104,22 @@ impl Todo {
         self.requests.last().map_or("", String::as_str)
     }
 
+    // Rank by the active action. The full task and user wording stay in the
+    // prompt, but should not keep advertising tools for completed steps.
+    pub(super) fn intent(&self) -> &str {
+        if self.needs_revision {
+            return self.requests.last().map_or(&self.goal, String::as_str);
+        }
+        self.items.iter().find(|i| i.status == Status::InProgress)
+            .or_else(|| self.items.iter().find(|i| i.status == Status::Pending))
+            .map_or(&self.goal, |i| &i.task)
+    }
+
     pub(super) fn focus(&self) -> String {
         if self.needs_revision {
-            return self.requests.join("\n");
+            return self.requests.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join("\n");
         }
-        let next = self.items.iter().find(|i| i.status == Status::InProgress)
-            .or_else(|| self.items.iter().find(|i| i.status == Status::Pending));
-        format!("{} {} {}", self.goal, next.map_or("", |i| &i.task),
+        format!("{} {} {}", self.goal, self.intent(),
             self.requests.last().map_or("", |s| s.as_str()))
     }
 
@@ -139,6 +164,7 @@ impl Todo {
     pub(super) fn complete(&mut self, report: &Value) -> Result<String, &'static str> {
         let summary = report["summary"].as_str().map(str::trim).filter(|v| !v.is_empty())
             .ok_or("missing_summary")?;
+        if report_status(report) != crate::live::Phase::Done {return Err("incomplete");}
         if self.needs_revision || self.items.is_empty() {return Err("revision");}
         if report.get("all_done").is_some_and(|v| v != true) {return Err("open_items");}
         let covers = match report.get("completes") {
@@ -163,7 +189,7 @@ impl Todo {
         }
         let mut body = format!("【Live 任务状态，供对照】当前窗口 {app}。{resources}\n");
         if self.needs_revision {
-            body.push_str("旧清单可能已过时。结合原话和已完成的结果，用下一次操作的 plan 合并目标和进度，冲突以最新要求为准。\n");
+            body.push_str("前一目标未确认交付，旧计划可能已过时。承接时保留未完成事项，按最新要求修订。独立新任务只做新要求，用 plan 重建目标，不重放旧操作。\n");
         } else {
             body.push_str(&format!("最终目标：{}\n", self.goal));
         }
@@ -198,7 +224,7 @@ impl Todo {
         if self.responsive {
             body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整，下一批立即接上。\n");
         }
-        body.push_str("对照最新用户要求决定下一步。用户指定了停止条件时，逐批看事实是否满足，尚未满足且能继续就直接操作。先写必要的输入参数和 steps，再写计划。只有本批成功即可全部交付时才附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}。目标已经达成就立即 finish，确实受阻时说明缺什么。");
+        body.push_str("对照最新用户要求决定下一步。用户指定了停止条件时，逐批看事实是否满足，尚未满足且能继续就直接操作。先写必要的输入参数和 steps，再写计划。只有本批成功即可全部交付时才附 on_success={\"summary\":\"一句话说明结果\",\"all_done\":true}。仍有可行路径就执行。操作任务请用 finish 汇报实际结果，纯文字仅作对话回复。全部完成填 status=done，部分交付填 partial，受阻填 blocked，说明缺口。");
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -477,6 +503,7 @@ mod tests {
         let text = next[0]["content"].as_str().unwrap();
         assert!(text.contains("只在末页加入标志，不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("可能已过时") && !text.contains("[待办] 保存"));
+        assert_eq!(todo.intent(), "插入");
         assert_eq!(todo.requests.len(), 2);
     }
 
@@ -496,6 +523,21 @@ mod tests {
         assert!(!text.contains("最终目标：打开文档"));
         t.update(&json!({"items":["修改标题"]})).unwrap();
         assert_eq!(t.current_goal("打开文档"), "改用季度总结");
+    }
+
+    #[test]
+    fn a_report_with_open_work_is_never_a_success_receipt() {
+        use crate::live::Phase;
+        assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
+        assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
+        assert_eq!(report_status(&json!({"status":"replied"})), Phase::Replied);
+        assert_eq!(report_status(&json!({"summary":"完成"})), Phase::Done);
+        let mut t=Todo::default();
+        t.receive(&["准备材料".into()]);
+        for status in ["partial","blocked","replied"] {
+            assert!(t.complete(&json!({"summary":"进展","all_done":true,"status":status})).is_err());
+        }
+        assert_eq!(json!(t)["items"][0]["status"],"pending");
     }
 
     #[test]

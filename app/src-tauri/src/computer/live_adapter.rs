@@ -38,6 +38,7 @@ pub(crate) struct LiveCheckpoint {
     pub(super) deliveries: super::live_todo::Deliveries,
     pub(crate) source: Option<super::live_opening::Source>,
     pub(crate) opening: Option<super::live_opening::Opening>,
+    pub(crate) report: Option<crate::live::Phase>,
     pub question: Option<String>,
     pub blocked: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
@@ -61,9 +62,22 @@ pub(crate) struct LiveCheckpoint {
     pub(super) dialog_result: Option<window_ops::dialog::Submission>,
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) edits: SharedEdits,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) memory: super::live_memory::Memory,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) ranking: super::live_semantic::Query,
 }
 
 impl LiveCheckpoint {
+    pub(crate) fn release_task(&mut self) {
+        self.todo = Default::default();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.memory = Default::default();
+            self.ranking = Default::default();
+        }
+    }
+
     pub(crate) fn receive(
         &mut self,
         lines: Vec<String>,
@@ -94,6 +108,7 @@ impl LiveCheckpoint {
         turn.interrupted = interrupted;
         self.source = None;
         self.opening = None;
+        self.report = None;
         self.question = None;
         self.blocked = None;
     }
@@ -434,6 +449,10 @@ pub(crate) async fn run_live(
         window = target;
         run.checkpoint.clear_surface();
         crate::live::invalidate_view(app, &run.key);
+        if direct && run.checkpoint.report == Some(crate::live::Phase::Done) {
+            run.checkpoint.visited.insert(live_window::key(&current), window);
+            break summary;
+        }
     };
     // Session resumption and mark references are relative to the original job.
     let resume = if direct { window } else { home };

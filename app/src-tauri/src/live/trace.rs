@@ -16,16 +16,27 @@ static LOG: OnceLock<Log> = OnceLock::new();
 
 tokio::task_local! {
     static MODEL_ROUND: (String, u64, usize);
+    static SPEECH_TURN: (u64, u64);
 }
 
 /// Attach provider retries and time-to-first-token to this exact model round.
 /// Other chats can use the same provider concurrently.
 pub(crate) fn transport(event: &str, data: impl FnOnce() -> Value) {
+    if let Ok((session, ticket)) = SPEECH_TURN.try_with(|turn| *turn) {
+        let mut fields = data();
+        fields["ticket"] = json!(ticket);
+        Trace::session(session).event(&format!("voice_{event}"), fields);
+        return;
+    }
     let _ = MODEL_ROUND.try_with(|(run, generation, round)| {
         Trace::run(Some(run))
             .round(*generation, *round)
             .event(event, data());
     });
+}
+
+pub(super) async fn speech<F: std::future::Future>(session: u64, ticket: u64, future: F) -> F::Output {
+    SPEECH_TURN.scope((session, ticket), future).await
 }
 
 struct Log {
@@ -201,6 +212,19 @@ pub(crate) fn model_messages(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Keep the exact decision text (including malformed output) unless it
+/// contains structured fields that the ordinary log sanitizer removes.
+pub(super) fn raw_decision(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let body = text.trim().trim_start_matches("```json").trim_matches('`').trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        let mut safe = parsed.clone();
+        sanitize(&mut safe);
+        if safe != parsed { return Some(safe.to_string()); }
+    }
+    Some(text.to_owned())
+}
+
 fn sanitize(value: &mut Value) {
     if let Some(attachment) = omitted_attachment(value) {
         *value = attachment;
@@ -305,6 +329,16 @@ fn append(dir: &Path, payload: Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_voice_decisions_keep_diagnostic_data_but_strip_provider_secrets() {
+        for text in [r#" {"recipient":"other","action":"ignore"} "#, "{invalid"] {
+            assert_eq!(raw_decision(Some(text)).as_deref(), Some(text));
+        }
+        let raw = raw_decision(Some(r#"{"quote":"hello","token":"private"}"#)).unwrap();
+        assert_eq!(raw,r#"{"quote":"hello"}"#);
+        assert!(raw_decision(None).is_none());
+    }
 
     #[test]
     fn detailed_trace_strips_attachments_and_transport_fields() {

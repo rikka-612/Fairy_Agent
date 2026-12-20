@@ -12,7 +12,7 @@ mod tests;
 pub(crate) mod trace;
 mod visual;
 use plan::Plan;
-pub(crate) use session::Run;
+pub(crate) use session::{Phase, Run};
 use session::{Request, Session, View};
 use trace::Trace;
 
@@ -502,10 +502,12 @@ fn dispatch(app: &AppHandle, session: u64, request: Option<Request>, run: Option
                 .scope((), computer::run_live(&app, &mut run))
                 .await;
             let trace = Trace::run(Some(&run.key));
+            let status = run.status(&result);
             trace.record("run_finished", json!({
-                "duration_ms": started.elapsed().as_millis(), "ok": result.is_ok(),
+                "duration_ms": started.elapsed().as_millis(), "ok": status == Phase::Done,
+                "status":status,"execution_ok":result.is_ok(),
                 "stopped": run.stop.load(std::sync::atomic::Ordering::SeqCst),
-                "question": run.checkpoint.question.is_some(), "blocked": run.checkpoint.blocked.is_some(),
+                "question": run.checkpoint.question.is_some(), "blocked": status == Phase::Blocked,
             }), || json!({"summary": result.as_ref().ok(), "error": result.as_ref().err(),
                 "question": run.checkpoint.question, "blocked": run.checkpoint.blocked}));
             let _ = transact(&app, session, |s| {
@@ -529,6 +531,7 @@ pub(crate) fn live_open(app: AppHandle) -> View {
     let view=host.open(foreground);
     #[cfg(any(windows, target_os="macos"))]
     if host.vision.is_none() && host.session.as_ref().is_some_and(|s|s.direct) {
+        computer::live_semantic::warm(&app.state::<crate::App>());
         host.vision=Some(std::sync::Arc::new(computer::live_vision::Vision::start(host.next)));
     }
     view
@@ -667,9 +670,12 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
         };
         let result = tokio::select! {
             biased;
-            _=obsolete=>return,
+            _=obsolete=>{
+                Trace::session(session).event("voice_decision_cancelled",json!({"ticket":id}));
+                return
+            },
             _=tokio::time::sleep(Duration::from_secs(8))=>Err("timeout"),
-            r=model.stream_slot(&cfg,llm::Slot::Fast,"low",messages,None,&quiet)=>match r{
+            r=trace::speech(session,id,model.stream_slot(&cfg,llm::Slot::Fast,"low",messages,None,&quiet))=>match r{
                 llm::Outcome::Answer(raw)=>Ok(raw),
                 _=>Err("provider")
             }

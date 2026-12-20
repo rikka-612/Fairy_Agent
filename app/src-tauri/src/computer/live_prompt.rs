@@ -134,6 +134,7 @@ pub(super) fn project(
     completed_prefix: usize,
     responsive: bool,
     preview: Option<(Instant, &str)>,
+    archive: Option<(&super::SharedEdits, &str)>,
 ) -> Vec<Value> {
     if history.is_empty() {
         return vec![];
@@ -201,6 +202,13 @@ pub(super) fn project(
             ]);
             stamp(&mut item, at);
         }
+        if m["_live_snapshot"].is_number()
+            && let Some((edits, app)) = archive
+            && let Some(url) = item["content"][1]["image_url"]["url"].as_str()
+            && let Ok(mut edits) = edits.lock()
+        {
+            edits.images.views.remember(app, url);
+        }
         if let Some(fields) = item.as_object_mut() {
             fields.remove("_live_snapshot");
             fields.remove("_live_reference");
@@ -267,15 +275,15 @@ mod tests {
         let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
         stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
         let h = vec![json!({"role":"system"}), frame];
-        let projected = project(&h, Default::default(), Some(9), 0, false, None);
+        let projected = project(&h, Default::default(), Some(9), 0, false, None, None);
         assert!(projected[1].get("_live_frame_ms").is_none());
         assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
         assert_eq!(h[1]["content"][0]["text"], "画面");
-        let refreshed = project(&h, Default::default(), Some(9), 0, false, Some((Instant::now(), "new")));
+        let refreshed = project(&h, Default::default(), Some(9), 0, false, Some((Instant::now(), "new")), None);
         assert_eq!(refreshed[1]["content"][1]["image_url"]["url"], "new");
         assert!(refreshed[1]["content"][0]["text"].as_str().unwrap().contains("实时采样"));
         assert!(h[1]["content"][1].get("image_url").is_none());
-        assert_eq!(project(&h, Default::default(), Some(10), 0, false, Some((Instant::now(), "new"))).len(), 1);
+        assert_eq!(project(&h, Default::default(), Some(10), 0, false, Some((Instant::now(), "new")), None).len(), 1);
         assert!(tick(Instant::now()) - h[1]["_live_frame_ms"].as_i64().unwrap() >= 11999);
     }
 
@@ -291,7 +299,7 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"id":"2","function":{"name":"observe"}}]}),
             json!({"role":"tool","tool_call_id":"2","content":"fresh"}),
         ];
-        let p = project(&h, Default::default(), None, 5, false, None);
+        let p = project(&h, Default::default(), None, 5, false, None, None);
         assert!(p[1]["content"].as_str().unwrap().contains("img2"));
         assert_eq!(p[2..], h[5..]);
         assert!(!json!(p).to_string().contains("reasoning_content"));
@@ -308,7 +316,7 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot, 0, false, None);
+            let shown = project(&history, Default::default(), snapshot, 0, false, None, None);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
@@ -328,7 +336,7 @@ mod tests {
             h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
             h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
         }
-        let projected = project(&h, Default::default(), Some(11), 0, false, None);
+        let projected = project(&h, Default::default(), Some(11), 0, false, None, None);
         assert!(projected.len() < 20);
         assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
         assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);

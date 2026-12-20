@@ -1,5 +1,5 @@
 //! Only ASR finals enter the addressee/impact decision. Keep ignored turns
-//! out of executor prompts, the dialogue history and diagnostic payloads.
+//! out of executor prompts and dialogue history. Detailed local traces include ASR finals.
 use super::*;
 use crate::live::{Trace, trace};
 use serde::Deserialize;
@@ -171,6 +171,10 @@ impl Session {
     ) -> Option<Input> {
         let q = &mut self.dialogue;
         q.next += 1;
+        Trace::session(self.id).record("voice_final", json!({
+            "ticket":q.next, "recording":recording, "bytes":text.len(), "queued":q.queue.len(),
+            "target":trace::window(target)
+        }), || json!({"speech":text}));
         q.queue.push_back(Final {
             #[cfg(any(windows, target_os = "macos"))]
             warmup: q.warmup.take(),
@@ -194,7 +198,11 @@ impl Session {
             "pending":self.inbox.iter().map(|u|short(&u.text,240)).collect::<Vec<_>>(),
             "seconds_since_dialogue":q.last.map(|t|turn.at.saturating_duration_since(t).as_secs()),
             "consecutive_asides":q.aside,"speech":turn.text});
-        Trace::session(self.id).event("voice_decision_started",json!({"ticket":turn.id,"bytes":turn.text.len(),"waiting":!self.question().is_empty(),"consecutive_asides":q.aside}));
+        Trace::session(self.id).record("voice_decision_started",json!({
+            "ticket":turn.id,"bytes":turn.text.len(),"waiting":!self.question().is_empty(),
+            "consecutive_asides":q.aside, "queue_ms":turn.at.elapsed().as_millis(),
+            "slot":"fast","requested_effort":"low"
+        }), || json!({"context":context,"system":PROMPT}));
         Some(Input {
             id: turn.id,
             context,
@@ -212,7 +220,11 @@ impl Session {
         let log = Trace::session(self.id);
         let mut notice = None;
         if let Some(d) = raw.ok().and_then(|r| parse(r, &turn.text)) {
-            log.event("voice_decision",json!({"ticket":id,"recipient":d.recipient,"action":d.action,"elapsed_ms":turn.at.elapsed().as_millis()}));
+            log.record("voice_decision",json!({"ticket":id,"recipient":d.recipient,"action":d.action,
+                "elapsed_ms":turn.at.elapsed().as_millis()}),|| json!({
+                "speech":turn.text, "raw":trace::raw_decision(raw.ok()), "quote":d.quote, "reply":d.reply,
+                "terms":d.terms,"responsive":d.responsive
+            }));
             if d.action == Action::Ignore {
                 self.dialogue.aside = self.dialogue.aside.saturating_add(1);
             } else {
@@ -231,9 +243,12 @@ impl Session {
                 }
             }
         } else {
-            log.event("voice_decision_failed",json!({"ticket":id,"error":raw.err().unwrap_or("invalid_decision"),"elapsed_ms":turn.at.elapsed().as_millis()}));
+            log.record("voice_decision_failed",json!({"ticket":id,"error":raw.err().unwrap_or("invalid_decision"),
+                "elapsed_ms":turn.at.elapsed().as_millis()}),|| json!({"speech":turn.text,"raw":trace::raw_decision(raw.ok())}));
             notice = Some("刚才那句没听明白，没有执行新指令，请再说一次。".into());
         }
+        log.record("voice_decision_applied",json!({"ticket":id,"pending":self.inbox.len(),
+            "consecutive_asides":self.dialogue.aside,"notice":notice.is_some()}),||json!({"notice":notice}));
         (self.voice_input(), notice)
     }
     fn apply_voice(

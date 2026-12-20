@@ -26,6 +26,7 @@ struct Entry {
 pub(super) struct Images {
     next: u64,
     list: VecDeque<Entry>,
+    pub(super) views: super::live_memory::Views,
 }
 
 impl Images {
@@ -254,6 +255,12 @@ pub(super) async fn acquire(
                 "窗口截图（非原图）".into(),
                 "window",
             ),
+            id if id.starts_with("view") => {
+                let url = edits.lock().map_err(|_| "会话已结束")?.images.views.get(id)?;
+                let data = url.split_once(',').ok_or("历史画面格式错误")?.1;
+                let bytes = STANDARD.decode(data).map_err(|_| "无法读取历史画面")?;
+                (transfer::decode(bytes.as_slice())?, format!("历史截图 {id}（非当前画面）"), "history")
+            }
             _ => {
                 let png = edits.lock().map_err(|_| "会话已结束")?.images.get(src)?;
                 let (img, bytes) = transfer::decode_source(png.as_slice())?;

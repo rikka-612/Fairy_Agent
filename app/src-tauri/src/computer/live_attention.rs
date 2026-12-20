@@ -50,7 +50,7 @@ impl Attention {
         responsive: bool,
     ) -> Value {
         let before = tools.to_string().len();
-        let mut full: BTreeSet<&str> = ["run_steps", "observe", "finish", "update_plan"]
+        let mut full: BTreeSet<&str> = ["run_steps", "observe", "finish", "update_plan", "open_url", "switch_app"]
             .into_iter()
             .chain(recommended.iter().map(String::as_str))
             .chain(self.tools.iter().map(String::as_str))
