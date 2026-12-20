@@ -67,7 +67,7 @@ Chrome 右键复制的图片可能还带着网页片段。工具回执会说明�
 
 跨工具批次复用普通工具的执行与中断逻辑。当 `run_steps` 是本轮最后一个调用时，`switch_app`、`new_presentation`、`new_workbook` 成功后可自动续跑。例如从已观察的网页用 `web_image` 暂存图片，再切到指定文稿，用 `insert_picture` 引用第一步的 `1.asset`，最后 `office_save`。换窗后省略文档快照编号，由执行器绑定新快照。遇到弹窗、失败、缺失引用、旧控件或尚未看到的网页图片编号时，模型接手后续判断。用户中途改口时保留在途结果，按新要求继续。
 
-模型预计本次动作能够交付全部结果时，可在 `run_steps` 顶层或支持回读的单个工具上附加 `"on_success":{"summary":"两张原图已保存","completes":[1,2]}`。序号对应待办清单，只有一项时可省略。执行器只在动作成功、工具提供交付回读、清单覆盖完整且没有待处理补充要求时使用该回复。尚需判断布局、选择内容或解释未知结果时，模型根据实际回执继续工作并调用 `finish`。回读能确认对应操作的结果，选中的对象是否符合用户原意仍由模型判断。
+模型预计本次动作能够交付全部结果时，可在 `run_steps` 顶层或支持回读的单个工具上附加 `"on_success":{"summary":"两张原图已保存","all_done":true}`。`all_done` 表示本批成功就能满足所有剩余要求，包括刚修改的清单。剪贴板回读后按系统变更编号确认内容仍然有效。执行器只在动作成功、工具提供交付回读、清单覆盖完整且没有待处理补充要求时使用该回复。尚需判断布局、选择内容或解释未知结果时，模型根据实际回执继续工作并调用 `finish`。回读能确认对应操作的结果，选中的对象是否符合用户原意仍由模型判断。
 
 日志里的 `batch_queued`、`batch_resumed`、`batch_discarded` 记录跨窗衔接。每步的 `tool_started`、`tool_result` 和 `tool_skipped` 保留原批次编号，所有执行回执汇入原调用。条件式收尾记为 `finish_reported` 且 `conditional=true`，回退原因见 `conditional_finish_deferred`。用 `model_request_sent` 统计实际请求，`model_stream_finished` 区分首个工具片段、参数字节数和纯收尾请求。窗口读取见 `window_read`，网页取图的选图、获取、解码、编码和交付耗时见 `web_image_timing`。这些阶段包含在工具总耗时中。
 

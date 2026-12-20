@@ -165,7 +165,7 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "W1",
         "new_presentation",
         "新建 空白 一页 PPT 演示文稿",
-        "空白稿：new_presentation 已核对一页，同批接 document_output 首存并附 on_success。",
+        "优先一次 run_steps，steps=[{\"new_presentation\":{}},{\"document_output\":{\"mode\":\"save_as\",\"stem\":\"文件名\",\"location\":\"desktop\"}}]，名称和位置按要求填写，可附 on_success。",
     ),
     (
         "U2",

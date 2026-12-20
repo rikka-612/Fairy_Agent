@@ -381,6 +381,7 @@ pub(super) async fn web_image(
             crate::kit::clip::write_image(&img)?;
             summary.push_str(&crate::kit::clip::verify_image(&img)?);
             data["clipboard_rgba_match"] = json!(true);
+            data["clipboard_generation"] = json!(crate::kit::clip::generation());
         }
         let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
         let description = format!("来源（数据）{} {}×{} px。{hint}", json!([origin, label]), img.width(), img.height());

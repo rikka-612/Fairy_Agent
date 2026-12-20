@@ -2265,11 +2265,14 @@ async fn execute_loop(
                                     crate::kit::clip::describe()
                                 } else {
                                     crate::kit::clip::write_content(&input)
-                                }
+                                }.map(|s| (s,crate::kit::clip::generation()))
                             })
                             .await
                             {
-                                Ok(Ok(s)) => (true, s),
+                                Ok(Ok((s,generation))) => {
+                                    fields["clipboard_generation"]=json!(generation);
+                                    (true, s)
+                                },
                                 Ok(Err(e)) => (false, e),
                                 Err(e) => (false, e.to_string()),
                             }
@@ -2642,6 +2645,8 @@ async fn execute_loop(
                             Err("new_input")
                         } else if interrupted || dialog || root.map(live_window::active)!=surface {
                             Err("failed_or_window_changed")
+                        } else if proof.clipboard().is_some_and(|n|n==0 || n!=crate::kit::clip::generation()) {
+                            Err("clipboard_changed")
                         } else if !proof.verified() {
                             Err("missing_readback")
                         } else { checkpoint.todo.complete(&report) };

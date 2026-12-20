@@ -1018,6 +1018,10 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
     ))
 }
 
+pub(crate) fn generation() -> u64 {
+    platform::change_count() as u64
+}
+
 #[cfg(windows)]
 pub(crate) use platform::has_image;
 

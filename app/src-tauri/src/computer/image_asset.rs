@@ -316,6 +316,7 @@ pub(super) async fn acquire(
                 .and_then(|_| crate::kit::clip::verify_image(&img))
                 .map_err(|e| format!("{result}复制未确认。{e}"))?;
             data["clipboard_rgba_match"] = json!(true);
+            data["clipboard_generation"] = json!(crate::kit::clip::generation());
             result.push_str(&receipt);
         }
         let hint = transfer::image_facts(&img, &mut data);

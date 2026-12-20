@@ -349,12 +349,24 @@ impl Continuation {
 pub(super) struct Proof {
     uncertain: bool,
     delivered: bool,
+    clipboard: Option<u64>,
 }
 impl Proof {
     pub fn invalidate(&mut self) {
         self.uncertain = true;
     }
     pub fn record(&mut self, tool: &str, args: &Value, fields: &Value, native: bool) {
+        // A later clipboard inspection does not supersede a verified write
+        // while the OS still reports that same clipboard generation.
+        if tool == "clipboard_read" && self.clipboard.is_some() && self.delivered {
+            self.uncertain |= fields["clipboard_generation"].as_u64() != self.clipboard;
+            return;
+        }
+        if tool != "clipboard_read"
+            && let Some(id) = fields["clipboard_generation"].as_u64()
+        {
+            self.clipboard = Some(id);
+        }
         self.delivered = match tool {
             "image_asset" | "web_image" => {
                 let copied = fields["clipboard_rgba_match"] == true;
@@ -386,6 +398,10 @@ impl Proof {
 
     pub fn verified(&self) -> bool {
         self.delivered && !self.uncertain
+    }
+
+    pub fn clipboard(&self) -> Option<u64> {
+        self.clipboard
     }
 }
 
@@ -450,8 +466,8 @@ pub(super) fn prioritize(tools: &mut Value, base: usize, browser: bool, handoff:
             f["parameters"]["properties"]["on_success"] = json!({
                 "type":"object","description":"本次能交付全部剩余要求时填写，回读成功即汇报。合批只在最外层填写。",
                 "properties":{"summary":{"type":"string","description":"简短说明已知结果，不预填未知事实"},
-                    "completes":{"type":"array","items":{"type":"integer","minimum":1},"description":"本批完成的清单项序号，从 1 开始，单项可省略"}},
-                "required":["summary"]
+                    "all_done":{"type":"boolean","description":"本批成功即可完成整个清单，含同批 plan 中的所有要求"}},
+                "required":["summary","all_done"]
             });
         }
     }
@@ -651,6 +667,31 @@ mod tests {
                 Continuation::after(&switch, steps, vec![json!({})], Proof::default()).unwrap();
             assert!(batch.resume(&calls[0])[0].args(&batch.outputs).is_err());
         }
+    }
+
+    #[test]
+    fn clipboard_read_preserves_only_the_generation_actually_verified() {
+        let mut proof = Proof::default();
+        proof.record(
+            "image_asset",
+            &json!({"copy":true}),
+            &json!({"clipboard_rgba_match":true,"clipboard_generation":73}),
+            false,
+        );
+        proof.record(
+            "clipboard_read",
+            &json!({}),
+            &json!({"clipboard_generation":73}),
+            false,
+        );
+        assert!(proof.verified());
+        proof.record(
+            "clipboard_read",
+            &json!({}),
+            &json!({"clipboard_generation":74}),
+            false,
+        );
+        assert!(!proof.verified());
     }
 
     #[test]

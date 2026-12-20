@@ -89,7 +89,9 @@ impl Todo {
         let summary = report["summary"].as_str().map(str::trim).filter(|v| !v.is_empty())
             .ok_or("missing_summary")?;
         if self.needs_revision || self.items.is_empty() {return Err("revision");}
+        if report.get("all_done").is_some_and(|v| v != true) {return Err("open_items");}
         let covers = match report.get("completes") {
+            None if report["all_done"] == true => (1..=self.items.len()).collect(),
             None if self.items.len()==1 => vec![1],
             Some(v) => serde_json::from_value::<Vec<usize>>(v.clone()).map_err(|_|"invalid_items")?,
             None => vec![],
@@ -128,7 +130,7 @@ impl Todo {
             body.push_str(&self.requests.join("\n"));
             body.push('\n');
         }
-        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。本批将完成交付时随动作提交 on_success，多项清单需列出将完成的序号。已有充分回执时直接 finish，简短汇报。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
+        body.push_str("清单可能落后于回执。对照用户原话，只推进仍缺的结果。本批将完成交付时随动作提交 on_success，all_done=true 表示本批成功即满足全部要求，仍有待办时不填 on_success。已有充分回执时直接 finish，简短汇报。仍有疑点时只核对缺少的事实，结合已有画面和实测值，避免重复操作。");
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -350,6 +352,11 @@ mod tests {
         assert!(t.complete(&json!({"summary":"完成","completes":[1]})).is_err());
         assert!(t.complete(&json!({"summary":"完成","completes":[1,2,3]})).is_err());
         assert_eq!(before,json!(t));
+        assert!(t.complete(&json!({"summary":"完成","all_done":false})).is_err());
+        let initial = json!({"items":["一项","另一项"]});
+        t.update(&initial).unwrap();
+        assert!(t.complete(&json!({"summary":"完成","all_done":true})).is_ok());
+        t.update(&initial).unwrap();
         let all=json!({"summary":"已保存","completes":[1,2]});
         assert_eq!(t.complete(&all).unwrap(),"已保存");
         assert_eq!(json!(t)["items"][1]["status"],"done");
