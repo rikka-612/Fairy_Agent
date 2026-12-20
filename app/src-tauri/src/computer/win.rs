@@ -44,6 +44,8 @@ const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
 const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+const MAPVK_VK_TO_VSC_EX: u32 = 4;
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
 const VK_MENU: u16 = 0x12;
@@ -94,6 +96,7 @@ unsafe extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
     fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn IsIconic(hwnd: *mut c_void) -> i32;
     fn IsWindowEnabled(hwnd: *mut c_void) -> i32;
@@ -151,7 +154,17 @@ fn mouse_event(flags: u32, data: u32) -> WinInput {
     }
 }
 
-fn key_event(vk: u16, scan: u16, flags: u32) -> WinInput {
+fn key_event(code: u16, flags: u32) -> WinInput {
+    let (vk, scan, flags) = if flags & KEYEVENTF_UNICODE != 0 {
+        (0, code, flags)
+    } else {
+        let mapped = unsafe { MapVirtualKeyW(u32::from(code), MAPVK_VK_TO_VSC_EX) };
+        // Navigation keys share scan codes with the numeric keypad. Some layouts
+        // return the keypad mapping even in EX mode, so select the dedicated keys.
+        let extended = mapped >> 8 == 0xe0 || matches!(code, 0x21..=0x28 | 0x2d | 0x2e);
+        let flags = if extended { flags | KEYEVENTF_EXTENDEDKEY } else { flags };
+        (code, (mapped & 0xff) as u16, flags)
+    };
     WinInput {
         r#type: INPUT_KEYBOARD,
         u: InputUnion {
@@ -664,7 +677,7 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
         if !SetForegroundWindow(window).as_bool() {
             // Foreground lock: a harmless Alt tap lets this process hand focus over once
             // without retrying later in the poll loop.
-            let _ = send_inputs(&[key_event(VK_MENU, 0, 0), key_event(VK_MENU, 0, KEYEVENTF_KEYUP)]);
+            let _ = send_inputs(&[key_event(VK_MENU, 0), key_event(VK_MENU, KEYEVENTF_KEYUP)]);
             let _ = SetForegroundWindow(window);
         }
     }
@@ -1448,6 +1461,38 @@ pub(super) fn vk_code(key: &str) -> Option<u16> {
 }
 
 #[test]
+fn windows_navigation_keys_preserve_the_extended_scan_on_press_and_release() {
+    for (key, scan) in [
+        ("left", 0x4b), ("up", 0x48), ("right", 0x4d), ("down", 0x50),
+        ("home", 0x47), ("end", 0x4f), ("pageup", 0x49), ("pagedown", 0x51),
+        ("delete", 0x53),
+    ] {
+        let vk = vk_code(key).unwrap();
+        for flags in [0, KEYEVENTF_KEYUP] {
+            let event = unsafe { key_event(vk, flags).u.ki };
+            assert_eq!((event.w_vk, event.w_scan, event.dw_flags),
+                (vk, scan, flags | KEYEVENTF_EXTENDEDKEY), "{key}");
+        }
+    }
+}
+
+#[test]
+fn windows_keyboard_keeps_regular_keys_and_unicode_distinct() {
+    for flags in [0, KEYEVENTF_KEYUP] {
+        for vk in [0x0d, 0x10, 0x11, 0x12, 0x20, 0x41] {
+            let event = unsafe { key_event(vk, flags).u.ki };
+            assert_ne!(event.w_scan, 0);
+            assert_eq!((event.w_vk, event.dw_flags), (vk, flags));
+        }
+        for unit in [0x25, 0x4e2d, 0xd83d, 0xde00] {
+            let event = unsafe { key_event(unit, flags | KEYEVENTF_UNICODE).u.ki };
+            assert_eq!((event.w_vk, event.w_scan, event.dw_flags),
+                (0, unit, flags | KEYEVENTF_UNICODE));
+        }
+    }
+}
+
+#[test]
 fn windows_delete_and_backspace_are_distinct() {
     assert_eq!(vk_code("Delete"), Some(0x2E));
     assert_eq!(vk_code("forwarddelete"), vk_code("Del"));
@@ -1461,14 +1506,14 @@ pub(crate) fn type_text(input: ForegroundInput<'_>, text: &str, press_enter: boo
         if u == '\n' as u16 {
             // A bare LF is not a line break for most Win32 controls, and plain Enter would
             // send the message in chat apps: Shift+Enter is a new line nearly everywhere.
-            seq.push(key_event(0x10, 0, 0));
-            seq.push(key_event(0x0D, 0, 0));
-            seq.push(key_event(0x0D, 0, KEYEVENTF_KEYUP));
-            seq.push(key_event(0x10, 0, KEYEVENTF_KEYUP));
+            seq.push(key_event(0x10, 0));
+            seq.push(key_event(0x0D, 0));
+            seq.push(key_event(0x0D, KEYEVENTF_KEYUP));
+            seq.push(key_event(0x10, KEYEVENTF_KEYUP));
             continue;
         }
-        seq.push(key_event(0, u, KEYEVENTF_UNICODE));
-        seq.push(key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        seq.push(key_event(u, KEYEVENTF_UNICODE));
+        seq.push(key_event(u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
     input.check()?;
     send_inputs(&seq)?;
@@ -1496,12 +1541,12 @@ pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[St
     }
     let mut seq = Vec::new();
     for &mv in &mod_vks {
-        seq.push(key_event(mv, 0, 0));
+        seq.push(key_event(mv, 0));
     }
-    seq.push(key_event(vk, 0, 0));
-    seq.push(key_event(vk, 0, KEYEVENTF_KEYUP));
+    seq.push(key_event(vk, 0));
+    seq.push(key_event(vk, KEYEVENTF_KEYUP));
     for &mv in mod_vks.iter().rev() {
-        seq.push(key_event(mv, 0, KEYEVENTF_KEYUP));
+        seq.push(key_event(mv, KEYEVENTF_KEYUP));
     }
     send_inputs(&seq)
 }
@@ -1806,10 +1851,10 @@ pub(crate) fn file_dialog(app_name: &str, path: &str, _save: bool, confirm: bool
         if unsafe { GetForegroundWindow() } == front { Ok(()) } else { Err("对话框不在前台了（可能被用户切走），已停下".into()) }
     };
     let tap = |vk: u16, mods: &[u16]| -> Result<(), String> {
-        let mut seq: Vec<WinInput> = mods.iter().map(|m| key_event(*m, 0, 0)).collect();
-        seq.push(key_event(vk, 0, 0));
-        seq.push(key_event(vk, 0, KEYEVENTF_KEYUP));
-        seq.extend(mods.iter().rev().map(|m| key_event(*m, 0, KEYEVENTF_KEYUP)));
+        let mut seq: Vec<WinInput> = mods.iter().map(|m| key_event(*m, 0)).collect();
+        seq.push(key_event(vk, 0));
+        seq.push(key_event(vk, KEYEVENTF_KEYUP));
+        seq.extend(mods.iter().rev().map(|m| key_event(*m, KEYEVENTF_KEYUP)));
         send_inputs(&seq)
     };
     in_front()?;
@@ -1819,8 +1864,8 @@ pub(crate) fn file_dialog(app_name: &str, path: &str, _save: bool, confirm: bool
     tap(0x41, &[0x11])?; // Ctrl+A
     let mut seq = Vec::new();
     for u in path.encode_utf16() {
-        seq.push(key_event(0, u, KEYEVENTF_UNICODE));
-        seq.push(key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        seq.push(key_event(u, KEYEVENTF_UNICODE));
+        seq.push(key_event(u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
     send_inputs(&seq)?;
     if confirm {
