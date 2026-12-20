@@ -2,12 +2,12 @@
 //! provider still sees its original call and a single, ordered tool reply.
 use crate::llm::ToolCall;
 use serde_json::{Value, json};
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
-pub(super) struct Step<'a> {
+pub(super) struct Step {
     pub index: usize,
-    pub call: Cow<'a, ToolCall>,
-    parent: &'a ToolCall,
+    pub call: Box<ToolCall>,
+    parent: Arc<ToolCall>,
     request_frame: bool,
     pub number: usize,
     pub total: usize,
@@ -32,14 +32,14 @@ fn report(call: &ToolCall) -> Value {
     value
 }
 
-impl Step<'_> {
+impl Step {
     /// Inline bookkeeping belongs to the parent. It does not shift $ref
     /// indices, split a UI batch, or run twice for expanded tool sequences.
     pub fn plan(&self) -> Option<Value> {
         if self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
             return None;
         }
-        report(self.parent)
+        report(&self.parent)
             .get("plan")
             .filter(|v| !v.is_null())
             .cloned()
@@ -109,10 +109,14 @@ impl Step<'_> {
             messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
             return;
         }
-        let line = format!(
-            "{}/{} {} — {}",
-            self.number, self.total, self.call.name, text
-        );
+        let line = if self.total == 0 {
+            format!("#{} {} — {}", self.number, self.call.name, text)
+        } else {
+            format!(
+                "{}/{} {} — {}",
+                self.number, self.total, self.call.name, text
+            )
+        };
         if self.number > 1
             // A window handoff inserts its own observe call and receipt.
             // Append to the original batch, never manufacture a second reply ID.
@@ -180,6 +184,11 @@ fn ui_action(name: &str) -> bool {
             | "ax_set_value"
             | "send_hotkey"
     )
+}
+
+pub(super) fn streamable(call: &ToolCall, tools: &Value) -> bool {
+    matches!(parts(call,tools), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
+        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user")))
 }
 
 fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
@@ -296,25 +305,26 @@ pub(super) struct Continuation {
 }
 
 impl Continuation {
-    pub fn after<'a>(
-        step: &Step<'_>,
-        tail: impl Iterator<Item = Step<'a>>,
+    pub fn after(
+        step: &Step,
+        tail: impl Iterator<Item = Step>,
         outputs: Vec<Value>,
         proof: Proof,
     ) -> Option<Self> {
         if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
             return None;
         }
-        let tail = tail.map(|s| s.call.into_owned()).collect::<Vec<_>>();
+        let tail = tail.map(|s| *s.call).collect::<Vec<_>>();
         (tail.len() + outputs.len() == step.total).then(|| Self {
-            parent: step.parent.clone(),
+            parent: (*step.parent).clone(),
             outputs,
             proof,
             tail,
         })
     }
 
-    pub fn resume<'a>(&mut self, parent: &'a ToolCall) -> Vec<Step<'a>> {
+    pub fn resume(&mut self, parent: &ToolCall) -> Vec<Step> {
+        let parent = Arc::new(parent.clone());
         let done = self.outputs.len();
         let total = done + self.tail.len();
         std::mem::take(&mut self.tail)
@@ -331,11 +341,11 @@ impl Continuation {
                     || call.name == "web_image" && args.get("index").is_some();
                 Step {
                     index: 0,
-                    parent,
+                    parent: parent.clone(),
                     number: done + i + 1,
                     total,
                     request_frame: false,
-                    call: Cow::Owned(call),
+                    call: Box::new(call),
                     error: stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned()),
                 }
             })
@@ -405,7 +415,7 @@ impl Proof {
     }
 }
 
-pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -> Vec<Step<'a>> {
+pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
     let mut out = Vec::with_capacity(calls.len());
     for (index, parent) in calls.iter().enumerate() {
         let batch = if direct {
@@ -415,14 +425,15 @@ pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -
         };
         match batch {
             Ok(Some(children)) => {
+                let parent = Arc::new(parent.clone());
                 let total = children.len();
                 let last_ui = children.iter().rposition(|c| c.name == "run_steps");
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
                         index,
-                        parent,
+                        parent: parent.clone(),
                         request_frame: last_ui == Some(i),
-                        call: Cow::Owned(child),
+                        call: Box::new(child),
                         number: i + 1,
                         total,
                         error: None,
@@ -431,9 +442,9 @@ pub(super) fn dispatch<'a>(calls: &'a [ToolCall], tools: &Value, direct: bool) -
             }
             other => out.push(Step {
                 index,
-                parent,
+                parent: Arc::new(parent.clone()),
                 request_frame: direct && parent.name == "run_steps",
-                call: Cow::Borrowed(parent),
+                call: Box::new(parent.clone()),
                 number: 0,
                 total: 1,
                 error: other.err(),

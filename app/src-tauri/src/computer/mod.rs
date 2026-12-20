@@ -35,6 +35,8 @@ mod live_prompt;
 #[cfg(any(target_os = "macos", windows))]
 mod live_batch;
 #[cfg(any(target_os = "macos", windows))]
+mod live_stream;
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_vision;
 pub(crate) mod live_recommend;
 #[cfg(any(target_os = "macos", windows))]
@@ -1487,6 +1489,7 @@ async fn execute_loop(
         }
         let started = std::time::Instant::now();
         let mut resume = None;
+        let mut flight = None;
         let stream = async {
             if let Some(read) = refresh.take() {
                 trace.event("forced_observation", json!({"snapshot": snapshot_id}));
@@ -1563,6 +1566,13 @@ async fn execute_loop(
                 }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": round_tools,
                     "todo": checkpoint.todo}));
             }
+            if direct && observer.mode==observer::Mode::Off {
+                let mut job=live_stream::Flight::start(app.clone(),task_id.to_owned(),checkpoint.generation,round,
+                    input,round_tools.clone(),sink.clone());
+                let output=job.next(&round_tools,false,trace).await;
+                if !job.done() {flight=Some(job);}
+                return observer.unguided(output);
+            }
             trace.model(observer::step(&mut observer, &st, input, round_tools.clone(), &sink, trace)).await
         };
         let result = match futures_util::future::select(Box::pin(stream), Box::pin(until_stopped(stop))).await {
@@ -1579,7 +1589,7 @@ async fn execute_loop(
                 Ok(Outcome::Failed) => "failed",
                 Err(_) => "reconsider",
             };
-            trace.record("executor_round_result", json!({
+            trace.record(if flight.is_some() {"executor_prefix_ready"} else {"executor_round_result"}, json!({
                 "outcome": status, "duration_ms": started.elapsed().as_millis(),
                 "calls": match &result {
                     Ok(Outcome::Tools { calls, .. }) => calls.iter().map(|call| json!({"id": call.id, "tool": call.name})).collect::<Vec<_>>(),
@@ -1661,7 +1671,9 @@ async fn execute_loop(
                 }
                 continue;
             }
-            Outcome::Tools { calls, content, reasoning, response_items } => {
+            Outcome::Tools { mut calls, content, reasoning, response_items } => {
+                let assistant_index=msgs.len();
+                let model_started=started;
                 failures = 0;
                 if resume.is_none() {
                     msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
@@ -1689,7 +1701,9 @@ async fn execute_loop(
                     proof=batch.proof;
                     tail
                 } else { live_batch::dispatch(&calls, &round_tools, direct) }.into_iter().peekable();
-                while let Some(step) = pending.next() {
+                while let Some(mut step) = pending.next() {
+                    // The total is unknown until the final envelope arrives.
+                    if flight.is_some() {step.total=0;}
                     let idx = step.index;
                     let c = step.call.as_ref();
                     #[cfg(windows)]
@@ -1702,6 +1716,12 @@ async fn execute_loop(
                     };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
+                    if direct && crate::live::has_additions(app,task_id) {
+                        skipped("new_input",None);
+                        step.reply(msgs,"收到用户补充，尚未执行本步及后续步骤。");
+                        flight.take();
+                        break;
+                    }
                     let tool = round_tools.as_array().into_iter().flatten().find(|t| t["function"]["name"] == c.name);
                     // Focus belongs to actions on a specific window. A file preview, for
                     // example, can take focus without invalidating a clipboard operation.
@@ -1810,7 +1830,7 @@ async fn execute_loop(
                     let dispatch_ready = started.elapsed();
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
-                        "batch_index": step.number, "batch_size": step.total,
+                        "batch_index": step.number, "batch_size": step.total,"streaming":flight.is_some(),
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     // Terminal actions return before the normal receipt path.
                     let terminal = |ok: bool, text: &str| {
@@ -2099,7 +2119,7 @@ async fn execute_loop(
                                     refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                 }
                                 native.window_changed();
-                                let follow = direct && pending.peek().is_some_and(|s|window_ops::LiveDoc::handles(&s.call.name));
+                                let follow = direct && pending.peek().map_or(flight.is_some(),|s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
                                     Ok((text, data, next)) => {
                                         native_receipt = true;
@@ -2137,7 +2157,7 @@ async fn execute_loop(
                             // Cell edits change the grid stamp but not the identity
                             // of the workbook and sheet checked by LiveDoc.
                             if direct && n=="sheet_update" && result.0
-                                && pending.peek().is_some_and(|s|window_ops::LiveDoc::handles(&s.call.name)) {
+                                && pending.peek().map_or(flight.is_some(),|s|window_ops::LiveDoc::handles(&s.call.name)) {
                                 chained_doc=live_doc.clone();
                             }
                             result
@@ -2653,15 +2673,48 @@ async fn execute_loop(
                         outputs.push(fields.clone());
                     }
                     step.reply(msgs, tool_out);
+                    // Preserve the receipt before waiting. Never redispatch the
+                    // prefix, even when an SSE connection closes mid-batch.
+                    let mut updated=None;
+                    if let Some(job)=flight.as_mut() && (pending.peek().is_none() || switched || !ok) {
+                        let next=tokio::select! {
+                            _=until_stopped(stop)=>return Err("已中断".into()),
+                            next=job.next(&round_tools, switched || !ok,trace)=>next,
+                        };
+                        let final_reply=job.done();
+                        let Some(mut ext)=live_stream::extend(next,&calls[0],&round_tools,step.number) else {
+                            trace.event("stream_tail_discarded",json!({"completed":step.number,"id":c.id,"ok":ok}));
+                            flight.take();
+                            msgs.push(json!({"role":"user","content":"（系统）流中断或最终参数与已执行步骤不符。后续步骤已取消，依据以上回执继续，勿重复执行。"}));
+                            break;
+                        };
+                        if final_reply {flight.take();}
+                        if let Some(plan)=ext.plan {
+                            let change=checkpoint.todo.update(&plan);
+                            if change.is_err(){proof.invalidate();}
+                            trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
+                                json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
+                        }
+                        trace.record(if final_reply {"executor_round_result"} else {"executor_prefix_extended"},
+                            json!({"outcome":"tools","duration_ms":model_started.elapsed().as_millis(),
+                               "completed":step.number,"calls":ext.calls.iter().map(|a|json!({"id":a.id,"tool":a.name})).collect::<Vec<_>>()}),
+                            ||json!({"text":ext.message["content"],"calls":ext.calls.iter().map(|a|
+                                json!({"id":a.id,"tool":a.name,"args":a.json()})).collect::<Vec<_>>()}));
+                        msgs[assistant_index]=ext.message;
+                        calls=ext.calls;
+                        pending=ext.steps.split_off(step.number).into_iter().peekable();
+                        updated=ext.steps.pop();
+                    }
+                    let step=updated.as_ref().unwrap_or(&step);
                     if direct && ok && checkpoint.next_window.is_some() && live_batch::handoff(&c.name) && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
-                        if let Some(batch)=live_batch::Continuation::after(&step,pending,outputs,proof) {
+                        if let Some(batch)=live_batch::Continuation::after(step,pending,outputs,proof) {
                             trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
                             checkpoint.pending_batch=Some(batch);
                         }
                         return Ok(String::new());
                     }
-                    if direct && pending.peek().is_none() && let Some(report)=step.success() {
+                    if direct && flight.is_none() && pending.peek().is_none() && let Some(report)=step.success() {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         let additions=crate::live::take_additions(app,task_id);
@@ -2734,6 +2787,9 @@ async fn execute_loop(
                             nudge = Some(hint);
                         }
                     }
+                }
+                if flight.take().is_some() {
+                    trace.event("stream_tail_discarded",json!({"reason":"batch_interrupted"}));
                 }
                 // Keep the assistant call and all corresponding tool replies contiguous.
                 if checkpoint.next_window.is_some() {

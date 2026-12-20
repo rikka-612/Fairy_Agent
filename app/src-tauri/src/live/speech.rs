@@ -219,6 +219,10 @@ impl Session {
         reply
     }
 
+    pub(in crate::live) fn has_additions(&self,key:&str)->bool {
+        self.matches_run(key) && self.inbox.front().is_some_and(|u|u.supplement)
+    }
+
     pub(in crate::live) fn additions(&mut self, key: &str) -> Vec<String> {
         if !self
             .running

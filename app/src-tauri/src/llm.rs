@@ -2,6 +2,7 @@
 //! (including Sign in with ChatGPT plan-backed `POST /v1/responses`).
 
 mod main_turn;
+pub(crate) mod live_steps;
 
 use crate::config::{Config, ProviderAccount};
 use futures_util::StreamExt;
@@ -768,6 +769,7 @@ impl ResponsesStreamAcc {
                     let oi = v["output_index"].as_u64().map(|n| n as usize);
                     let idx = self.ensure_call(item_id, oi);
                     self.calls[idx].args.push_str(d);
+                    live_steps::accept(idx,&self.calls[idx]);
                 }
             }
             "response.function_call_arguments.done" => {
@@ -1348,7 +1350,7 @@ impl Llm {
                 ResponsesAttempt::Ok(outcome) => return outcome,
                 ResponsesAttempt::MidStreamFailed => return Outcome::Failed,
                 ResponsesAttempt::PreOutputErr { message, auth_failed, plan_exhausted } => {
-                    if can_fallback {
+                    if can_fallback && !live_steps::published() {
                         crate::log!("llm: ChatGPT plan unavailable ({message}); falling back to API key");
                     } else {
                         if auth_failed {
@@ -1485,17 +1487,17 @@ impl Llm {
                 let Some(data) = line.trim().strip_prefix("data:") else { continue };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    ended = true;
                     if main {
-                        ended = true;
                         break 'chat;
                     }
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
-                    if main { return fail("流中断：模型事件不完整".into()); }
+                    if main || live_steps::active() { return fail("流中断：模型事件不完整".into()); }
                     continue;
                 };
-                if main {
+                if main || live_steps::active() {
                     if !v["error"].is_null() {
                         return fail(format!("模型流错误：{}", v["error"]["code"].as_str().unwrap_or("unknown")));
                     }
@@ -1564,6 +1566,7 @@ impl Llm {
                         }
                         if let Some(a) = c["function"]["arguments"].as_str() {
                             call.args.push_str(a);
+                            live_steps::accept(target_idx,call);
                         }
                         if !c["extra_content"].is_null() {
                             call.extra_content = Some(c["extra_content"].clone());
@@ -1579,7 +1582,7 @@ impl Llm {
                 }
             }
         }
-        if main && !ended {
+        if (main || live_steps::published()) && !ended {
             return fail("流中断：缺少结束标记".into());
         }
         if let Some(usage) = &last_usage {
@@ -1747,7 +1750,7 @@ impl Llm {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
-                    if main {
+                    if main || live_steps::active() {
                         acc.failed_message = Some("流中断：模型事件不完整".into());
                         break;
                     }
@@ -1769,7 +1772,7 @@ impl Llm {
                 }
             }
         }
-        if main && !ended && acc.failed_message.is_none() {
+        if (main || live_steps::published()) && !ended && acc.failed_message.is_none() {
             acc.failed_message = Some("流中断：未收到完整响应".into());
         }
         if let Some(err) = acc.failed_message {

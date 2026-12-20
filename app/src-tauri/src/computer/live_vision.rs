@@ -263,10 +263,10 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
             let frame = camera.sample(w.id, w.pid);
             #[cfg(target_os = "macos")]
             let frame = crate::context::macos::window_image_by_id(w.id as u32)
-                .map(Some)
+                .map(|img| Some((img, now)))
                 .ok_or("capture unavailable");
             match frame {
-                Ok(Some(img))
+                Ok(Some((img, captured)))
                     if platform::is_foreground(w)
                         && platform::window_geometry(w).ok() == Some(g)
                         && !stop.load(Ordering::Acquire)
@@ -288,7 +288,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                         last_key = Some(now);
                         encode(&img, 640).map(|preview| Key {
                             window: w,
-                            at: now,
+                            at: captured,
                             preview: Arc::new(preview),
                         })
                     } else {
@@ -297,7 +297,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool) {
                     let mut state = data.lock().unwrap();
                     state.samples += 1;
                     state.changes += usize::from(delta && key.is_some());
-                    state.current = Some((w, g, now, Arc::new(img)));
+                    state.current = Some((w, g, captured, Arc::new(img)));
                     if let Some(key) = key {
                         state.keys.push_back(key);
                     }

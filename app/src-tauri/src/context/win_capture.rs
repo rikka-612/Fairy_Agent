@@ -130,6 +130,26 @@ pub(crate) struct Camera {
     initialized: bool,
 }
 
+// WGC timestamps are QPC values in 100 ns units. Idle polling can leave
+// an older frame in the pool, so receipt time is not its capture time.
+fn captured_at(frame: &Direct3D11CaptureFrame) -> Shot<Instant> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(value: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+    }
+    let stamp = at("SystemRelativeTime", frame.SystemRelativeTime())?.Duration;
+    let (mut ticks, mut hz) = (0, 0);
+    let now = Instant::now();
+    unsafe {
+        if QueryPerformanceCounter(&mut ticks) == 0 || QueryPerformanceFrequency(&mut hz) == 0 || hz <= 0 {
+            return Err("QPC unavailable".into());
+        }
+    }
+    let elapsed = (i128::from(ticks) * 10_000_000 / i128::from(hz) - i128::from(stamp)).max(0);
+    now.checked_sub(Duration::from_micros((elapsed / 10) as u64)).ok_or("capture timestamp".into())
+}
+
 impl Camera {
     pub(crate) fn new() -> Self {
         Self { stream: None, initialized: unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() }
@@ -137,7 +157,7 @@ impl Camera {
 
     pub(crate) fn reset(&mut self) { self.stream.take(); }
 
-    pub(crate) fn sample(&mut self, raw: i64, pid: i64) -> Shot<Option<DynamicImage>> {
+    pub(crate) fn sample(&mut self, raw: i64, pid: i64) -> Shot<Option<(DynamicImage, Instant)>> {
         let hwnd = HWND(raw as *mut _);
         if !self.initialized || i64::from(super::win::window_pid(hwnd)) != pid || !super::win::capture_allowed(hwnd) {
             return Err("window unavailable".into());
@@ -152,9 +172,12 @@ impl Camera {
             let _ = frame.Close();
             frame = newer;
         }
-        let image = read_frame(&frame, &stream.device, &stream.context, true);
+        let image = captured_at(&frame).and_then(|when| {
+            read_frame(&frame, &stream.device, &stream.context, true)
+                .map(|img| (!blank_viewport(&img)).then_some((img, when)))
+        });
         let _ = frame.Close();
-        image.map(|img| (!blank_viewport(&img)).then_some(img))
+        image
     }
 }
 

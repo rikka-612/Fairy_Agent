@@ -71,6 +71,17 @@ Chrome 右键复制的图片可能还带着网页片段。工具回执会说明�
 
 日志里的 `batch_queued`、`batch_resumed`、`batch_discarded` 记录跨窗衔接。每步的 `tool_started`、`tool_result` 和 `tool_skipped` 保留原批次编号，所有执行回执汇入原调用。条件式收尾记为 `finish_reported` 且 `conditional=true`，回退原因见 `conditional_finish_deferred`。用 `model_request_sent` 统计实际请求，`model_stream_finished` 区分首个工具片段、参数字节数和纯收尾请求。窗口读取见 `window_read`，网页取图的选图、获取、解码、编码和交付耗时见 `web_image_timing`。这些阶段包含在工具总耗时中。
 
+## Live V2 和 V3
+
+打开默认 Live 时会预热本机会话驱动。通过 Windows Graphics Capture 或 macOS 窗口接口采样前台窗口，排除 Fairy 自身。窗口变化或用户说话时目标间隔为 100 毫秒，静止后降至 450 毫秒。实际帧率受系统供帧和处理耗时影响。关闭 Live 后停止采集并释放驱动。
+
+本机内存保留一张最近的全尺寸帧，以及最近 5 秒最多 24 张缩略图。为避免模型思考期间画面过期，每次输入还会固定当时的关键帧列表，下一次输入覆盖。模型调用 `recent_view` 才会把匹配窗口的参考图送入对话，不会持续上传视频。传 `before_input_ms` 可回看输入前的画面。控件、坐标以及实际保存结果仍使用窗口快照和应用回执。Windows 上文档识别与窗口读取并行。
+
+默认直接执行模式支持 Chat Completions 和 Responses 的工具参数流。在首个 `run_steps` 调用中，完整的应用工具步骤可在模型输出后续参数时开始执行。流式收取与实际执行共享原有的顺序、引用、快照、停止和回执机制。原生 UI 动作批次继续由驱动整体处理。换窗后的步骤需要完整批次和目标窗口的新观察。收到用户补充时停止旧队列。模型断流或改写已执行参数时，保留已产生的结果并取消剩余步骤。
+
+`vision_state` 和 `vision_closed` 只记录帧数、时长等元数据。`executor_prefix_ready` 与 `executor_prefix_extended` 标记已收到的完整步骤。`tool_started.streaming` 表示执行器尚未合并最终响应，未知批次长度暂记 0。`stream_joined.head_start_ms` 衡量首个可执行片段到模型流结束的时间，不能直接当作节省的时长。`stream_tail_discarded` 记录取消。模型请求与工具耗时可能重叠，比较总时长使用 `run_finished.duration_ms`。
+
+
 ### 工具选择与真实任务评估
 
 每轮依据当前可用工具的说明、字段、本地能力词表和目标做检索，在发给执行模型的状态中给出最多五个候选。保留所有通用工具，由同一个执行模型决定采用哪些建议。避免增加每轮规划请求，也不把特定软件或任务的操作顺序写死。

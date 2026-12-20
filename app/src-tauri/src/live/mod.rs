@@ -659,6 +659,10 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
     }
 }
 
+pub(crate) fn has_additions(app:&AppHandle,key:&str)->bool {
+    app.state::<Service>().0.lock().unwrap().session.as_ref().is_some_and(|s|s.has_additions(key))
+}
+
 pub(crate) fn take_additions(app: &AppHandle, key: &str) -> Vec<String> {
     let service = app.state::<Service>();
     let mut host = service.0.lock().unwrap();
