@@ -360,8 +360,6 @@ pub(super) fn handoff(tool: &str) -> bool {
     matches!(
         tool,
         "switch_app"
-            | "open_app"
-            | "focus_window"
             | "open_url"
             | "new_presentation"
             | "new_workbook"
@@ -557,9 +555,7 @@ pub(super) fn describe(tools: &mut Value) {
             f["name"].as_str(),
             Some(
                 "run_steps"
-                    | "open_app"
                     | "switch_app"
-                    | "focus_window"
                     | "web_image"
                     | "image_asset"
                     | "clipboard_write"

@@ -276,14 +276,6 @@ pub(super) fn key(app: &str) -> String {
     }
 }
 
-pub(super) fn wants_switch(tool: &str, args: &Value, current: &str) -> bool {
-    matches!(tool, "switch_app" | "open_app" | "focus_window")
-        || tool == "observe"
-            && (args["app_name"].as_str().is_some_and(|a| {
-                !a.trim().is_empty() && !is_desktop_name(a) && key(a) != key(current)
-            }) || args["title"].as_str().is_some_and(|t| !t.trim().is_empty()))
-}
-
 pub(super) fn web_address(raw: &str) -> Result<reqwest::Url, String> {
     let invalid = "请指定完整的 HTTP(S) 网址。";
     if raw.chars().any(char::is_control) {
@@ -321,7 +313,7 @@ pub(super) async fn navigate(
 ) -> Result<(String, WindowTarget), String> {
     let browser = browser_route::brand(browser)
         .ok_or("请用 app_name 指定要打开网址的浏览器。")?;
-    let saved = visited.get(&key(browser)).copied();
+    let saved = visited.get(&key(browser)).copied().filter(|w| platform::window_geometry(*w).is_ok());
     let binding = tokio::task::spawn_blocking(move || prepare(browser, saved, false))
         .await.map_err(|e| e.to_string())??;
     crate::live::wait_dispatch(app, task).await?;
@@ -367,7 +359,19 @@ pub(super) async fn destination(
     if key(&name) == "powerpoint" {
         name = "PowerPoint".into();
     }
-    let saved = visited.get(&key(&name)).copied();
+    #[cfg(windows)]
+    if let Some(id) = args.get("window_id") {
+        let id = id.as_i64().ok_or("需要 list_windows 返回的窗口 ID")?;
+        let (app_name, w) = tokio::task::spawn_blocking(move || {
+            let target = platform::live_window_by_id(id, &name)?;
+            super::live_adapter::front_binding(Some(target)).filter(|(_,w)| active(*w)==target || *w==target)
+                .ok_or("该窗口已改变，请重新列出窗口")
+        }).await.map_err(|e|e.to_string())??;
+        crate::live::wait_dispatch(app, task).await?;
+        guard(Some(active(w)), None, stop).await?;
+        return Ok((app_name, w));
+    }
+    let saved = visited.get(&key(&name)).copied().filter(|w| platform::window_geometry(*w).is_ok());
     let title = args["title"].as_str().unwrap_or("").trim().to_owned();
     let label = name.clone();
     let binding = tokio::task::spawn_blocking(move || {
@@ -376,10 +380,6 @@ pub(super) async fn destination(
                 return Err("需要应用名称".into());
             }
             return platform::named_target(&label, &title).map(Binding::Window);
-        }
-        if let Some(w) = saved {
-            platform::window_geometry(w)
-                .map_err(|_| "上次操作的窗口已关闭，请用 list_windows 选择目标标题")?;
         }
         prepare(&label, saved, false).map_err(|reason| {
             if let Ok((app, windows)) = platform::app_windows(&label)
@@ -407,16 +407,42 @@ pub(super) async fn destination(
 }
 
 pub(super) fn add_live_tools(list: &mut Vec<Value>) {
-    list.push(json!({"type":"function","function":{"name":"switch_app","description":"切换到任务需要的应用，未启动则打开。默认返回之前的窗口，指定 title 可切换同一应用的文档。切换后加载目标窗口工具，界面操作可按需观察。","parameters":{"type":"object","properties":{"app_name":{"type":"string"},"title":{"type":"string","description":"已打开窗口的唯一标题或片段"}},"required":["app_name"]}}}));
+    list.retain(|t| !matches!(t["function"]["name"].as_str(), Some("open_app" | "focus_window")));
+    let mut switch = json!({"type":"object","properties":{
+        "app_name":{"type":"string","description":"应用名称"},
+        "title":{"type":"string","description":"已有窗口的唯一标题或片段"}
+    },"required":["app_name"]});
+    if cfg!(windows) {
+        switch["properties"]["window_id"] = json!({"type":"integer","description":"list_windows 中的窗口 ID，可单独使用"});
+        switch["required"] = json!([]);
+    }
+    list.push(json!({"type":"function","function":{"name":"switch_app",
+        "description":"打开或切换应用。已启动时返回本任务访问过的窗口，同应用多窗口可指定目标。切换后按新窗口操作。","parameters":switch}}));
     for t in list {
-        if t["function"]["name"] == "observe" {
-            t["function"]["description"] = json!(
-                "观察当前窗口并获取最新快照，query 可过滤控件。传其他应用或窗口标题可直接切换，切换会自动重新观察。"
-            );
-            t["function"]["parameters"]["properties"]["app_name"] =
-                json!({"type":"string","description":"当前应用或任务需要的其他应用"});
-            t["function"]["parameters"]["properties"]["title"] =
-                json!({"type":"string","description":"切换到已有窗口时填唯一标题，通常省略"});
+        let f = &mut t["function"];
+        match f["name"].as_str() {
+            Some("observe") => {
+                f["description"] = json!("观察当前窗口并获取最新快照，query 可过滤控件。换窗用 switch_app。");
+                if let Some(p) = f["parameters"]["properties"].as_object_mut() {
+                    p.remove("app_name");
+                    p.remove("title");
+                }
+            }
+            Some("window_control") if cfg!(windows) => {
+                f["description"] = json!("操作当前窗口。close 只请求关闭此窗口，close_tab 关当前标签。left/right 占半屏。move_resize 的 x,y,width,height 为桌面物理像素，可省略不变的项；monitor 取自 list_windows。");
+                let params = &mut f["parameters"];
+                params["required"] = json!(["action"]);
+                let props = &mut params["properties"];
+                props["action"]["enum"] = json!(["restore","maximize","minimize","left","right","move_resize","close","close_tab"]);
+                for name in ["x","y","width","height","monitor"] {
+                    props[name] = json!({"type":"integer"});
+                }
+            }
+            Some("list_windows") if cfg!(windows) => {
+                f["description"] = json!("列出应用窗口的 ID、标题、位置、大小、前台状态及可用屏幕。省略应用名列出所有窗口。");
+                f["parameters"]["properties"]["app_name"] = json!({"type":"string"});
+            }
+            _ => {}
         }
     }
 }
@@ -576,40 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn switch_is_explicit_or_a_new_observation_target() {
-        assert!(wants_switch(
-            "switch_app",
-            &json!({"app_name":"Word"}),
-            "Chrome"
-        ));
-        assert!(wants_switch(
-            "observe",
-            &json!({"app_name":"PowerPoint"}),
-            "Chrome"
-        ));
-        assert!(wants_switch(
-            "observe",
-            &json!({"app_name":"PowerPoint","title":"second"}),
-            "PowerPoint"
-        ));
-        assert!(!wants_switch(
-            "observe",
-            &json!({"app_name":"Google Chrome"}),
-            "Chrome"
-        ));
-        assert!(!wants_switch(
-            "observe",
-            &json!({"app_name":"PowerPnt.exe"}),
-            "Microsoft PowerPoint"
-        ));
-        assert!(!wants_switch(
-            "click",
-            &json!({"app_name":"Word"}),
-            "Chrome"
-        ));
-    }
-
-    #[test]
     fn switching_apps_uses_the_live_binder() {
         let mut tools = computer_tools();
         super::add_live_tools(tools.as_array_mut().unwrap());
@@ -621,7 +613,10 @@ mod tests {
                 .any(|t| t["function"]["name"] == name)
         };
         assert!(has("switch_app") && has("observe") && has("send_hotkey") && has("type_text"));
-        assert!(has("open_app") && has("open_url") && has("run_script"));
+        assert!(!has("open_app") && !has("focus_window"));
+        assert!(has("open_url") && has("run_script"));
+        let observe = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "observe").unwrap();
+        assert!(observe["function"]["parameters"]["properties"].get("title").is_none());
         assert!(ensure(WindowTarget::DESKTOP, &AtomicBool::new(false)).is_err());
     }
 }

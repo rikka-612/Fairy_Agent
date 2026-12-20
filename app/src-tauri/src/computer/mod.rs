@@ -1394,15 +1394,12 @@ async fn execute_loop(
     }else{None};
     let mut surface = root;
     #[cfg(windows)]
-    let mut input_window = None;
-    #[cfg(windows)]
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
     #[cfg(windows)]
     let mut dialog_trail=window_ops::dialog::Trail::default();
     // An explicit handoff with queued input or a spatial reference needs
     // a window snapshot. Ordinary turns can start from the binding alone.
-    let requested = std::mem::take(&mut checkpoint.observe_on_bind);
-    let mut refresh = root.filter(|&w| requested || checkpoint.pending_batch.is_some()
+    let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
@@ -1674,7 +1671,7 @@ async fn execute_loop(
         let interrupt = until_stopped(stop);
         #[cfg(windows)]
         let interrupt = async {
-            if input_window == surface && let (Some(home), Some(previous)) = (root, surface) {
+            if let (Some(home), Some(previous)) = (root, surface) {
                 // A delayed launch can invalidate an in-flight request. Dropping
                 // the stream also drops its Flight and aborts the old model job.
                 loop {
@@ -1742,18 +1739,6 @@ async fn execute_loop(
         if root.map(live_window::active) != surface {
             trace.event("executor_round_discarded", json!({"reason": "window_changed"}));
             continue;
-        }
-        // Window creation may finish *after* the driver receipt. Recheck
-        // before the next tool can raise the previous window over its successor.
-        #[cfg(windows)]
-        if input_window == surface && let (Some(home), Some(previous)) = (root, surface)
-            && let Some((name, w)) = live_window::transferred(home, previous, stop).await
-        {
-            trace.event("executor_round_discarded", json!({"reason":"foreground_changed",
-                "from":trace_window(surface),"to":trace_window(Some(w))}));
-            checkpoint.next_window = Some((name, w));
-            checkpoint.pending_batch = None;
-            return Ok(String::new());
         }
         let outcome = match result {
             Ok(o) => o,
@@ -1891,7 +1876,7 @@ async fn execute_loop(
                             && (c.name!="image_asset" || c.json()["source"]=="window"))
                             || matches!(c.name.as_str(), "observe" | "run_steps" | "verify_state" | "open_url"
                                 | "web_image" | "read_text" | "live_draw" | "live_marks"
-                                | "menu_select" | "file_dialog" | "wait_for" | "run_script" | "app_command")
+                                | "window_control" | "menu_select" | "file_dialog" | "wait_for" | "run_script" | "app_command")
                     });
                     #[cfg(windows)]
                     let window_bound = window_bound || (is_live && native.direct(&c.name));
@@ -1981,7 +1966,7 @@ async fn execute_loop(
                     let goal = checkpoint.todo.current_goal(goal).to_owned();
                     let goal = goal.as_str();
                     #[cfg(windows)]
-                    if window_bound && input_window == surface
+                    if window_bound
                         && let (Some(home), Some(previous)) = (root, surface)
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
                     {
@@ -1992,7 +1977,7 @@ async fn execute_loop(
                         checkpoint.pending_batch = None;
                         return Ok(String::new());
                     }
-                    if window_bound && !live_window::wants_switch(&c.name,&args,target_app)
+                    if window_bound
                         && let Err(e) = live_window::before_tool(app, task_id, surface, last_obs.as_ref().map(|o|o.target), stop).await {
                         end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
                         skipped("window_guard", Some(&e));
@@ -2068,6 +2053,16 @@ async fn execute_loop(
                             "result_bytes":text.len(),"terminal":true}), || json!({"result":text}));
                     };
                     let (ok, mut tool_out) = match c.name.as_str() {
+                        #[cfg(windows)]
+                        "list_windows" if is_live => {
+                            effect = Effect::Read;
+                            let name = args["app_name"].as_str().unwrap_or_default().to_string();
+                            let screens = app.available_monitors().unwrap_or_default();
+                            let text = tokio::task::spawn_blocking(move || platform::live_windows(&name, &screens))
+                                .await.map_err(|e| e.to_string())?;
+                            (true, text)
+                        }
+                        #[cfg(not(windows))]
                         "list_windows" if is_live => {
                             effect = Effect::Read;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_owned();
@@ -2101,17 +2096,13 @@ async fn execute_loop(
                                 Err(e) => (false,e),
                             }
                         }
-                        name if is_live && live_window::wants_switch(name, &args, target_app) => {
-                            if c.name != "switch_app" && args["app_name"].as_str().is_none_or(|n|n.trim().is_empty()) {
-                                args["app_name"] = json!(target_app);
-                            }
+                        "switch_app" if is_live => {
                             match live_window::destination(app, task_id, &args, &checkpoint.visited, stop).await {
                                 Ok((next, w)) => {
                                     effect = if live_window::visible(w) && live_window::active(w)==w {
                                         Effect::Window
                                     } else {Effect::Unverified};
                                     let text = format!("已切换到 {next}。之前窗口的控件与坐标失效。");
-                                    if c.name=="observe" {checkpoint.observe_on_bind=true;}
                                     checkpoint.next_window = Some((next, w));
                                     (true, text)
                                 }
@@ -2529,6 +2520,19 @@ async fn execute_loop(
                                 _ => (false, "请先观察授权的浏览器窗口，再使用最新 snapshot_id".into()),
                             }
                         }
+                        #[cfg(windows)]
+                        "window_control" if is_live && args["action"] != "close_tab" => {
+                            let screens = app.available_monitors().unwrap_or_default();
+                            let params = args.clone();
+                            let result = tokio::task::spawn_blocking(move || {
+                                platform::arrange(surface.ok_or("请先选择窗口")?, &params, &screens)
+                            }).await.map_err(|e|e.to_string())?;
+                            last_obs = None;
+                            match result {
+                                Ok(text) => (true, text),
+                                Err(e) => (false, e),
+                            }
+                        }
                         "ax_press" | "ax_set_value" | "click" | "drag" | "scroll" | "hover"
                         | "type_text" | "send_hotkey" | "window_control" => {
                             match actions::snapshot(last_obs.as_ref(), &args) {
@@ -2886,17 +2890,10 @@ async fn execute_loop(
                         dialog_trail.action(last_obs.as_ref().filter(|_|ok),&c.name,&args);
                         checkpoint.dialog_result=None;
                     }
-                    // A launch can finish during a readback or in a later
-                    // streamed fragment. Keep tracking the input's HWND until
-                    // the foreground actually changes, including across reads.
+                    // Track the actual foreground, including switches made by
+                    // the user or by a delayed application launch.
                     #[cfg(windows)]
-                    if is_live && matches!(c.name.as_str(),
-                        "run_steps" | "send_hotkey" | "click" | "ax_press" | "type_text" | "menu_select" | "window_control")
-                    {
-                        input_window = surface;
-                    }
-                    #[cfg(windows)]
-                    if input_window == surface && checkpoint.next_window.is_none()
+                    if checkpoint.next_window.is_none()
                         && let (Some(home), Some(previous)) = (root, surface)
                         && !platform::is_foreground(previous)
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
@@ -4514,7 +4511,8 @@ mod tests {
             }
             assert_eq!(names.contains("browser_tab"), matches!(route, "personal" | "live-browser"));
             if route.starts_with("live") {
-                for name in ["open_app", "open_url", "run_script", "focus_window"] {
+                assert!(!names.contains("open_app") && !names.contains("focus_window"));
+                for name in ["switch_app", "open_url", "run_script", "window_control"] {
                     assert!(names.contains(name), "{route} missing {name}");
                 }
             }

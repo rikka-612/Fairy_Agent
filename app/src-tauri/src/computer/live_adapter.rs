@@ -37,7 +37,6 @@ pub(crate) struct LiveCheckpoint {
     pub(crate) report: Option<crate::live::Phase>,
     pub question: Option<String>,
     pub blocked: Option<String>,
-    pub(super) observe_on_bind: bool,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
     switching_to: Option<String>,
@@ -84,7 +83,6 @@ impl LiveCheckpoint {
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
-        self.observe_on_bind = false;
         #[cfg(windows)]
         {
             self.preloaded = None;
@@ -214,7 +212,8 @@ impl LiveCheckpoint {
 /// dialog. The application is a starting observation, never a task constraint.
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
-    let w = target.or_else(platform::foreground_window)?;
+    let w = target.filter(|w| platform::window_geometry(*w).is_ok())
+        .or_else(platform::foreground_window)?;
     if w.is_desktop() || w.pid == i64::from(std::process::id()) {
         return None;
     }

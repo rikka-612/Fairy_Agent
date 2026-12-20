@@ -495,11 +495,7 @@ pub(super) fn app_target(app_name: &str) -> Result<WindowTarget, String> {
     Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 })
 }
 
-pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, String> {
-    let want = title.trim();
-    if want.is_empty() {
-        return app_target(app_name);
-    }
+fn matching_windows(app_name: &str) -> Vec<EnumEntry> {
     let needle = app_name.trim().to_lowercase();
     let al = alias(&needle).to_lowercase();
     let mut wins: Vec<_> = enum_visible_windows()
@@ -516,7 +512,37 @@ pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, 
     for w in wins.iter_mut().filter(|w| w.title.is_empty()) {
         w.title = display_title(w);
     }
-    if let Some(w) = wins.iter().find(|w| w.title == want) {
+    wins
+}
+
+pub(super) fn live_window_by_id(id: i64, name: &str) -> Result<WindowTarget, &'static str> {
+    let w = matching_windows(name).into_iter().find(|w| w.hwnd as i64 == id)
+        .ok_or("找不到该窗口，请重新 list_windows")?;
+    Ok(WindowTarget { id, pid: i64::from(w.pid) })
+}
+
+pub(super) fn live_windows(name: &str, screens: &[tauri::Monitor]) -> String {
+    let windows: Vec<_> = matching_windows(name).into_iter().map(|w| {
+        let target = WindowTarget { id:w.hwnd as i64, pid:i64::from(w.pid) };
+        serde_json::json!({"window_id":target.id,"app":w.exe,"title":w.title,
+            "minimized":unsafe {IsIconic(w.hwnd as *mut _)!=0},"front":w.active,
+            "rect":window_geometry(target).ok().map(|g|g.rect)})
+    }).collect();
+    let monitors: Vec<_> = screens.iter().enumerate().map(|(i,m)| {
+        let r=m.work_area();
+        serde_json::json!({"monitor":i,"work_area":[r.position.x,r.position.y,r.size.width,r.size.height]})
+    }).collect();
+    serde_json::json!({"monitors":monitors,"windows":windows}).to_string()
+}
+
+pub(super) fn named_target(app_name: &str, title: &str) -> Result<WindowTarget, String> {
+    let want = title.trim();
+    if want.is_empty() {
+        return app_target(app_name);
+    }
+    let wins = matching_windows(app_name);
+    let mut exact = wins.iter().filter(|w| w.title == want);
+    if let Some(w) = exact.next() && exact.next().is_none() {
         return Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 });
     }
     let want_low = want.to_lowercase();
@@ -1706,6 +1732,61 @@ pub(crate) fn clipboard_write(text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Use the bound HWND for window management, including when another document
+/// shares the process. Closing posts WM_CLOSE and leaves save prompts intact.
+pub(super) fn arrange(target: WindowTarget, args: &serde_json::Value, screens: &[tauri::Monitor]) -> Result<String, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SetWindowPos, SWP_NOZORDER, WM_CLOSE};
+    let h = HWND(target.id as *mut _);
+    let action = args["action"].as_str().unwrap_or_default();
+    let before = window_geometry(target)?.rect;
+    match action {
+        "close" => {
+            unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())?;
+            return Ok(format!("已向窗口 {} 提交关闭请求，留意保存提示。", target.id));
+        }
+        "maximize" | "minimize" | "restore" => {
+            let state = match action { "maximize" => SW_MAXIMIZE, "minimize" => SW_MINIMIZE, _ => SW_RESTORE };
+            unsafe { let _ = ShowWindow(h, state); }
+            if unsafe { IsIconic(h.0) } != 0 {return Ok(format!("窗口 {} 已最小化", target.id));}
+        }
+        "left" | "right" | "move_resize" => {
+            let area = if let Some(i) = args["monitor"].as_u64() {
+                screens.get(i as usize)
+            } else {
+                screens.iter().max_by_key(|m| {
+                    let r = m.work_area();
+                    let dx = (before.0 + before.2).min(f64::from(r.position.x)+f64::from(r.size.width)) - before.0.max(f64::from(r.position.x));
+                    let dy = (before.1 + before.3).min(f64::from(r.position.y)+f64::from(r.size.height)) - before.1.max(f64::from(r.position.y));
+                    (dx.max(0.) * dy.max(0.)) as i64
+                })
+            }.ok_or("找不到显示器，请用 list_windows 查看屏幕编号")?.work_area();
+            let (x,y) = (area.position.x,area.position.y);
+            let (width,height) = (area.size.width as i32,area.size.height as i32);
+            let (x,y,w,hgt) = match action {
+                "left" => (x,y,width/2,height),
+                "right" => (x+width/2,y,width-width/2,height),
+                _ => {
+                    let number = |k: &str, default| -> Result<i32,String> {
+                        if args[k].is_null() {return Ok(default);}
+                        args[k].as_i64().and_then(|v|i32::try_from(v).ok()).ok_or_else(||format!("{k} 需要整数"))
+                    };
+                    let move_screen = args["monitor"].is_number();
+                    (number("x",if move_screen {x} else {before.0 as i32})?,
+                     number("y",if move_screen {y} else {before.1 as i32})?,
+                     number("width",before.2 as i32)?,number("height",before.3 as i32)?)
+                }
+            };
+            if w<=0 || hgt<=0 {return Err("窗口宽高必须为正".into());}
+            unsafe {
+                if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+                SetWindowPos(h,None,x,y,w,hgt,SWP_NOZORDER).map_err(|e|e.to_string())?;
+            }
+        }
+        _ => return Err("未知窗口操作".into())
+    }
+    Ok(format!("窗口 {} 实际位置和尺寸 (x,y,宽,高) = {:?}",target.id,window_geometry(target)?.rect))
 }
 
 pub(crate) fn window_control(target: WindowTarget, action: &str, input: ForegroundInput<'_>) -> Result<String, String> {
