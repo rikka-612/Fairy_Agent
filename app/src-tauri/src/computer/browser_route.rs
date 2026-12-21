@@ -309,7 +309,12 @@ pub(super) async fn observed_page(
     preview: bool,
 ) -> Result<Value, String> {
     let browser = brand(&obs.app_name).ok_or("窗口不是已识别的浏览器")?;
-    let titles = tab_titles(&obs.window_title, browser);
+    // Navigation can finish between the driver snapshot and the extension read.
+    #[cfg(windows)]
+    let caption = super::platform::browser_caption(obs.target).ok_or("浏览器窗口已关闭")?;
+    #[cfg(target_os = "macos")]
+    let caption = &obs.window_title;
+    let titles = tab_titles(&caption, browser);
     // The extension reads the active tab of the paired browser. Only use its
     // result when that browser window is the same window as our observation.
     if titles.is_empty() || super::platform::foreground_window() != Some(obs.target) {

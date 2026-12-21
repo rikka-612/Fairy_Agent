@@ -2909,6 +2909,10 @@ async fn execute_loop(
                     interrupted = !ok || switched;
                     end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
+                    #[cfg(windows)]
+                    if !switched && let Some(obs) = last_obs.as_ref().filter(|o| o.snapshot_id != prior_snapshot) {
+                        tool_out.push_str(&platform::popup_controls(obs.target, obs.geometry).await);
+                    }
                     observer.annotate(&c.name, &mut tool_out);
                     if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
                         && let Some(preview) = next_image.take() {

@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GW_HWNDPREV, GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
@@ -967,6 +967,27 @@ fn element_role(el: &IUIAutomationElement) -> String {
 
 fn element_label(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default(), 60)
+}
+
+// Owned popups have their own accessibility tree, outside the driver's snapshot.
+pub(super) async fn popup_controls(target: WindowTarget, geometry: WindowGeometry) -> String {
+    tokio::task::spawn_blocking(move || {
+        let mut text = String::new();
+        let mut hwnd = HWND(target.id as *mut _);
+        while let Ok(above) = unsafe { GetWindow(hwnd, GW_HWNDPREV) } {
+            hwnd = above;
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() || !owns_window(target, hwnd) {
+                continue;
+            }
+            for item in walk_uia(hwnd.0 as isize, geometry.rect, None, MAX_ELEMENTS) {
+                if let Some((x, y, w, h)) = item.frame && !item.label.is_empty() {
+                    text.push_str(&format!("\n{} {:?} 中心 ({},{})", item.role, item.label, x + w/2, y + h/2));
+                }
+            }
+        }
+        if !text.is_empty() { text.insert_str(0, "\n浮窗控件（主窗口坐标 0..1000）"); }
+        text
+    }).await.unwrap_or_default()
 }
 
 fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize) -> Vec<UiElement> {

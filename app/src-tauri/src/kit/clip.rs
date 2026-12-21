@@ -900,7 +900,7 @@ pub(crate) fn describe() -> Result<String, String> {
     if let Some(img) = &image {
         let hint = crate::computer::transfer::contrast_hint(&img.to_rgba8());
         parts.push(format!(
-            "图片 {}×{} 像素，可用 insert_picture(source=clipboard)。{hint}",
+            "图片 {}×{} 像素。{hint}",
             img.width(),
             img.height()
         ));

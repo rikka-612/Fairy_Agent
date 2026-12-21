@@ -137,7 +137,7 @@ impl Dispatch {
         let app = obj.obj("Application")?;
         let active = app.obj("ActiveWindow")?;
         active.obj("Presentation")?.bound(s)?;
-        Self::confirm_deck(&app, &active, &obj, s.id, &s.path)?;
+        Self::confirm_deck(&app, &active, s.id, &s.path)?;
         Ok(obj)
     }
     fn handle(&self) -> Res<i64> {
@@ -146,17 +146,12 @@ impl Dispatch {
         require(h != 0, "窗口句柄为空")?;
         Ok(i64::from(h))
     }
-    fn confirm_deck(app: &Self, active: &Self, obj: &Self, id: i64, path: &Path) -> Res<()> {
+    fn confirm_deck(app: &Self, active: &Self, id: i64, path: &Path) -> Res<()> {
         if let Ok(h) = active.handle().or_else(|_| app.handle()) {
             require(h == id, "当前演示窗口已变化")?;
         } else {
-            // Some PowerPoint builds expose no HWND via IDispatch. Require
-            // exactly one presentation/window and re-check its bound title.
-            require(
-                app.obj("Presentations")?.int("Count")? == 1
-                    && obj.obj("Windows")?.int("Count")? == 1,
-                "无法消除演示窗口歧义",
-            )?;
+            // Both callers already resolved ActiveWindow.Presentation.
+            // Verify that document against the target HWND's caption.
             let mut title = [0u16; 512];
             let n = unsafe { GetWindowTextW(HWND(id as *mut _), &mut title) };
             let t = String::from_utf16_lossy(&title[..n.max(0) as usize]);
@@ -296,7 +291,7 @@ impl Dispatch {
             pids.len() == 1 && pids.contains(&w.pid),
             "演示文稿进程不唯一",
         )?;
-        Self::confirm_deck(&app, &window, &deck, w.id, &path)?;
+        Self::confirm_deck(&app, &window, w.id, &path)?;
         Ok(deck)
     }
 
