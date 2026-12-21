@@ -1775,6 +1775,16 @@ async fn execute_loop(
                         round += 1;
                         continue;
                     }
+                    if !checkpoint.todo.complete() {
+                        trace.event("answer_deferred", json!({"reason":"open_items"}));
+                        msgs.push(json!({"role":"assistant","content":answer}));
+                        msgs.push(json!({"role":"user","content":live_todo::OPEN}));
+                        round += 1;
+                        continue;
+                    }
+                    checkpoint.report = Some(crate::live::Phase::Done);
+                    trace.record("finish_reported", json!({"status":"done","direct":true}),
+                        || json!({"summary":answer,"todo":checkpoint.todo}));
                     return Ok(answer.to_owned());
                 }
                 let verdict = progress.review(answer)?;
@@ -1933,7 +1943,13 @@ async fn execute_loop(
                         let change=checkpoint.todo.update(&plan);
                         if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
-                            json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
+                            json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.as_ref().err()}));
+                        if let Err(reason) = change {
+                            end_step(app, task_id, &step_id, false, 0);
+                            step.reply(msgs, format!("清单未更新，本步未执行。{reason}"));
+                            interrupted = true;
+                            continue;
+                        }
                     }
                     let prior_snapshot = snapshot_id;
                     // A spoken supplement may have arrived after this window was bound.
@@ -2069,23 +2085,22 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = live_todo::report(&args);
-                                let ok = matches!(result,Ok((crate::live::Phase::Done,_)));
-                                end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
-                                let (status, text) = match result {
-                                    Ok(r) => r,
+                                let result = checkpoint.todo.finish(&args);
+                                end_step(app, task_id, &step_id, result.is_ok(), started.elapsed().as_millis() as u64);
+                                let text = match result {
+                                    Ok(text) => text,
                                     Err(reason) => {
                                         terminal(false, reason);
-                                        step.reply(msgs, "请对照最新要求和回执，更新未完成的清单，或说明未完成项。无需重做。");
+                                        step.reply(msgs, reason);
                                         interrupted = true;
                                         continue;
                                     }
                                 };
-                                terminal(ok,&text);
+                                terminal(true,&text);
                                 step.reply(msgs,"本轮已结束。");
-                                checkpoint.report = Some(status);
-                                trace.record("finish_reported", json!({"id": c.id, "status":status, "incomplete": !ok}),
-                                    || json!({"summary": text, "incomplete":args["incomplete"], "todo":checkpoint.todo}));
+                                checkpoint.report = Some(crate::live::Phase::Done);
+                                trace.record("finish_reported", json!({"id": c.id, "status":"done", "incomplete":false}),
+                                    || json!({"summary": text, "todo":checkpoint.todo}));
                                 return Ok(text);
                             }
                             let verdict = progress.review(summary);
@@ -3024,32 +3039,25 @@ async fn execute_loop(
                         }
                         return Ok(String::new());
                     }
-                    if is_live && flight.is_none() && pending.peek().is_none() && let Some(report)=step.success() {
+                    if is_live && flight.is_none() && pending.peek().is_none() && idx+1==calls.len()
+                        && let Some(report)=step.success().filter(|v| !v.is_null()) {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
-                        let addition=crate::live::take_addition(app,task_id);
-                        let completion=if let Some((text,pace))=addition {
-                            trace.event("voice_supplement_applied",json!({}));
-                            checkpoint.todo.receive(&text,pace);
-                            msgs.push(json!({"role":"user","content":text}));
-                            Err("new_input")
-                        } else { live_todo::on_success(ok, &report) };
-                        match completion {
-                            Ok(summary)=>{
+                        if crate::live::has_additions(app,task_id) {
+                            trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":"new_input"}));
+                            continue;
+                        }
+                        if checkpoint.todo.on_success(ok, &report) {
+                            crate::live::plan(app,task_id,checkpoint.todo.plan());
+                            trace.record("plan_updated",json!({"id":c.id,"conditional":true}),||json!({"todo":checkpoint.todo}));
+                            if let Ok(summary) = checkpoint.todo.finish(&report) {
                                 checkpoint.report = Some(crate::live::Phase::Done);
-                                trace.record("finish_reported",json!({"id":c.id,"incomplete":false,"conditional":true,
-                                    "status":"done","effect":effect}),
+                                trace.record("finish_reported",json!({"id":c.id,"conditional":true,"status":"done","incomplete":false}),
                                     ||json!({"summary":summary,"todo":checkpoint.todo}));
                                 return Ok(summary);
                             }
-                            Err(reason)=>{
-                                // Keep an explicit partial report if the agent replies in prose next.
-                                if reason == "open_items" && report["all_done"] == false {
-                                    checkpoint.report = Some(crate::live::Phase::Partial);
-                                }
-                                trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason}));
-                            }
                         }
+                        trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":if ok {"open_items"} else {"tool_failed"}}));
                     }
                     // Choose the pixels after controls, document and browser data are ready.
                     // A plain observation can use samples taken during the read. An input

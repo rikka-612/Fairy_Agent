@@ -537,9 +537,9 @@ pub(super) fn describe(tools: &mut Value) {
             )
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
-                "type":"object","description":"本次成功即可完成全部要求时填写。若你还需要验证，先不填。仅放顶层。",
-                "properties":{"summary":{"type":"string"},"all_done":{"type":"boolean"}},
-                "required":["summary","all_done"]
+                "type":"object","description":"本次成功即可交付时填写。done 是本次成功后可标为完成的待办编号，从 1 开始。",
+                "properties":{"summary":{"type":"string"},"done":{"type":"array","items":{"type":"integer","minimum":1}}},
+                "required":["summary","done"]
             });
         }
     }
@@ -550,7 +550,7 @@ pub(super) fn describe(tools: &mut Value) {
         return;
     };
     let f = &mut batch["function"];
-    f["description"] = json!("按序执行工具并返回各步回执，失败即停。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。先写 steps 再附 on_success。");
+    f["description"] = json!("按序执行工具并返回各步回执，失败即停。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。");
     f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步自动返回画面和控件变化。只需文本可设 include_screenshot=false。");
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
@@ -750,13 +750,12 @@ mod tests {
         let call = ToolCall {
             name: "run_steps".into(),
             args: json!({"steps":[{"click":{"x":10,"y":20}}],
-                "on_success":{"summary":"完成","all_done":true}}).to_string(),
+                "on_success":{"summary":"完成","done":[1]}}).to_string(),
             ..Default::default()
         };
         let steps = dispatch(&[call], &json!([]), true);
         let report = steps.last().unwrap().success().unwrap();
-        assert_eq!(super::super::live_todo::on_success(true, &report).unwrap(), "完成");
-        assert_eq!(super::super::live_todo::on_success(false, &report).unwrap_err(), "tool_failed");
+        assert_eq!(report, json!({"summary":"完成","done":[1]}));
     }
 
     #[test]

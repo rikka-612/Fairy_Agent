@@ -26,40 +26,38 @@ pub(crate) struct Todo {
     items: Vec<Item>,
 }
 
-pub(super) fn report_status(args: &Value) -> crate::live::Phase {
-    use crate::live::Phase;
-    let missing = args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty());
-    match args["status"].as_str() {
-        Some("partial") => Phase::Partial,
-        Some("blocked") => Phase::Blocked,
-        _ if missing => Phase::Blocked,
-        _ if args["all_done"] == false => Phase::Partial,
-        None | Some("done") => Phase::Done,
-        _ => Phase::Blocked,
-    }
-}
-
-// The executor chooses whether more verification is needed before declaring done.
-pub(super) fn on_success(ok: bool, args: &Value) -> Result<String, &'static str> {
-    if !ok { return Err("tool_failed"); }
-    if args["all_done"] != true { return Err("open_items"); }
-    let (status, summary) = report(args)?;
-    if status != crate::live::Phase::Done { return Err("open_items"); }
-    Ok(summary)
-}
-
-pub(super) fn report(args: &Value) -> Result<(crate::live::Phase, String), &'static str> {
-    let status = report_status(args);
-    let summary = args["summary"].as_str().unwrap_or("").trim();
-    let missing = args["incomplete"].as_str().unwrap_or("").trim();
-    let text = if summary.is_empty() { missing.to_owned() }
-        else if !missing.is_empty() && !summary.contains(missing) { format!("{summary} {missing}") }
-        else { summary.to_owned() };
-    if text.is_empty() { return Err("missing_summary"); }
-    Ok((status, text))
-}
+pub(super) const OPEN: &str = "待办尚未全部完成。按已有回执用 update_plan 更新完整清单，继续未完成的工作，无需重做已完成项。";
 
 impl Todo {
+    pub(super) fn complete(&self) -> bool {
+        let items = &self.items;
+        !items.is_empty() && items.iter().all(|item| item.status == Status::Done)
+    }
+
+    pub(super) fn finish(&self, args: &Value) -> Result<String, &'static str> {
+        if !self.complete() || !matches!(args["status"].as_str(), None | Some("done"))
+            || args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty())
+            || args["all_done"] == false {
+            return Err(OPEN);
+        }
+        args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_owned).ok_or("请填写实际完成的结果。")
+    }
+
+    // Apply only the item numbers the executor tied to this successful receipt.
+    pub(super) fn on_success(&mut self, ok: bool, args: &Value) -> bool {
+        let Some(done) = args["done"].as_array().filter(|ids| ok && !ids.is_empty()) else {
+            return false;
+        };
+        let items = &mut self.items;
+        for (i, item) in items.iter_mut().enumerate() {
+            if done.iter().any(|id| id.as_u64() == Some(i as u64 + 1)) {
+                item.status = Status::Done;
+            }
+        }
+        true
+    }
+
     pub(crate) fn plan(&self) -> Value { json!(self.items) }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
@@ -70,6 +68,9 @@ impl Todo {
     }
 
     pub(crate) fn receive(&mut self, goal: &str, responsive: Option<bool>) {
+        if self.goal != goal && self.complete() {
+            self.items.clear();
+        }
         self.goal = goal.to_owned();
         if let Some(fast) = responsive { self.responsive = fast; }
     }
@@ -80,7 +81,7 @@ impl Todo {
         if self.goal.is_empty() { fallback } else { &self.goal }
     }
 
-    pub(super) fn update(&mut self, args: &Value) -> Result<String, String> {
+    pub(crate) fn update(&mut self, args: &Value) -> Result<String, String> {
         let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();
         for value in all {
@@ -322,7 +323,7 @@ impl Deliveries {
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
-        "description":"维护当前要求的执行清单和进度。优先随本轮实际工具一起调用，或改用 run_steps/finish 的 plan 参数。只需记录计划时可单独用。",
+        "description":"建立待办，要求变化或取得进展时立即更新。提交完整清单，已完成项标 done，保留未完成项。可与操作一起调用。",
         "parameters":{"type":"object","properties":{
             "items":{"type":"array","items":{"type":"object","properties":{
                 "task":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}
@@ -377,7 +378,7 @@ mod tests {
         todo.receive("把标志放进文稿并保存", None);
         todo.update(&json!({"items":[{"task":"取图","status":"done"}]})).unwrap();
         todo.receive("只在末页加入标志，先不保存", Some(true));
-        assert_eq!(todo.plan()[0]["status"], "done");
+        assert!(!todo.complete());
         todo.update(&json!({"goal":"旧目标","items":[{"task":"插入","status":"in_progress"}]})).unwrap();
         let mut input = vec![];
         todo.remind(&mut input, "Editor", "");
@@ -388,18 +389,23 @@ mod tests {
     }
 
     #[test]
-    fn a_report_with_open_work_is_never_a_success_receipt() {
-        use crate::live::Phase;
-        assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
-        assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
-        assert_eq!(report(&json!({"summary":"完成"})).unwrap().0, Phase::Done);
-        for status in ["partial","blocked"] {
-            assert!(on_success(true, &json!({"summary":"进展","all_done":true,"status":status})).is_err());
+    fn completion_requires_a_nonempty_finished_plan_even_with_a_summary() {
+        let mut todo = Todo::default();
+        let report = json!({"summary":"完成","all_done":true});
+        assert!(todo.finish(&report).is_err());
+        todo.update(&json!({"items":[{"task":"一","status":"in_progress"},"二"]})).unwrap();
+        assert!(todo.finish(&report).is_err());
+        assert!(!todo.on_success(true, &report));
+        assert!(todo.on_success(true, &json!({"done":[1]})));
+        assert!(todo.finish(&report).is_err());
+        assert!(!todo.on_success(false, &json!({"done":[2]})));
+        assert!(!todo.complete());
+        assert!(todo.on_success(true, &json!({"done":[2]})));
+        assert_eq!(todo.finish(&report).unwrap(), "完成");
+        for status in ["partial", "blocked"] {
+            assert!(todo.finish(&json!({"summary":"进展","status":status})).is_err());
         }
-        assert!(on_success(true, &json!({"summary":"进展","all_done":false})).is_err());
-        assert!(on_success(true, &json!({"summary":"进展"})).is_err());
-        assert!(on_success(true, &json!({"all_done":true})).is_err());
-        assert_eq!(on_success(true, &json!({"summary":"已保存","all_done":true})).unwrap(), "已保存");
+        assert!(todo.finish(&json!({"summary":"进展","incomplete":"未完成"})).is_err());
     }
 
     #[test]

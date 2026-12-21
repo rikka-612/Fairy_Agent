@@ -98,7 +98,6 @@ pub(crate) struct View {
 
 struct Utterance {
     responsive: Option<bool>,
-    fresh: bool,
     #[cfg(any(windows, target_os = "macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
     supplement: bool,
@@ -252,19 +251,18 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.queue_goal(text.to_owned(), window, false, false, None);
+        self.queue_goal(text.to_owned(), window, false, None);
         Ok(())
     }
 
     fn queue_goal(&mut self, text: String, window: Option<crate::computer::WindowTarget>,
-                  fresh: bool, supplement: bool, responsive: Option<bool>) {
+                  supplement: bool, responsive: Option<bool>) {
         if !supplement { self.interrupt(); }
         self.question.clear();
         self.feedback.clear();
         self.board.expire();
         let pending = self.inbox.take();
         self.inbox = Some(Utterance {
-            fresh: fresh || pending.as_ref().is_some_and(|u| u.fresh),
             responsive: responsive.or_else(|| pending.and_then(|u| u.responsive)),
             #[cfg(any(windows, target_os = "macos"))]
             warmup: None,
@@ -296,11 +294,7 @@ impl Session {
             })
         });
         let mut checkpoint = std::mem::take(&mut j.history);
-        if input.fresh {
-            checkpoint.release_task();
-            j.card.steps.clear();
-        }
-        let continuing = !input.fresh && matches!(j.card.phase, Phase::Running | Phase::Paused)
+        let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
             && !j.card.task.objective.is_empty();
         if j.card.phase.terminal() {
             j.card.steps.clear();
