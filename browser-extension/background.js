@@ -960,9 +960,11 @@ async function readObservedTab(message) {
       const add = (element, src, alt, kind) => {
         if (!src) return;
         const r = element.getBoundingClientRect();
-        const width = Math.min(innerWidth, r.right) - Math.max(0, r.left);
-        const height = Math.min(innerHeight, r.bottom) - Math.max(0, r.top);
-        const area = width > 0 && height > 0 ? width * height : 0;
+        const left = Math.max(0, r.left), top = Math.max(0, r.top);
+        const width = Math.min(innerWidth, r.right) - left;
+        const height = Math.min(innerHeight, r.bottom) - top;
+        const area = width > 0 && height > 0 && element.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})
+          ? width * height : 0;
         const loaded = kind === "image" && element.complete && element.naturalWidth > 0;
         let url = webAddress(src);
         if (!url && loaded && /^(data:image\/|blob:)/i.test(src)) {
@@ -974,18 +976,21 @@ async function readObservedTab(message) {
           url = ref.key;
         }
         if (!url) return;
-        const prev = seenImages.get(url);
-        if (prev) {
-          prev.area = Math.max(area, prev.area);
-          if (!prev.item.alt && alt) prev.item.alt = alt;
-          return;
+        let entry = seenImages.get(url);
+        if (!entry) {
+          const item = { alt, url, width: loaded ? element.naturalWidth : 0,
+            height: loaded ? element.naturalHeight : 0, kind };
+          entry = { item, area: 0 };
+          seenImages.set(url, entry);
+          if (images.length < 30) images.push(item);
         }
-        const item = { alt, url, width: loaded ? element.naturalWidth : 0,
-          height: loaded ? element.naturalHeight : 0, kind };
-        const entry = { item, area };
-        seenImages.set(url, entry);
-        if (images.length < 30) images.push(item);
-        if (area > 0) visible.push(entry);
+        if (!entry.item.alt && alt) entry.item.alt = alt;
+        if (area > entry.area) {
+          if (!entry.area) visible.push(entry);
+          entry.area = area;
+          entry.item.view = [left / innerWidth, top / innerHeight, width / innerWidth, height / innerHeight]
+            .map(n => Math.round(n * 1000));
+        }
       };
       for (const image of document.images) {
         const alt = clean(image.alt || image.title || image.getAttribute("aria-label"), 180);
@@ -1020,7 +1025,8 @@ async function readObservedTab(message) {
         title: document.title,
         text: (document.body?.innerText || "").slice(0, preview ? 4000 : 20000),
         links,
-        images: ordered.slice(0, preview ? 12 : 30)
+        // Keep the same indices available after an observation. The app shortens the preview.
+        images: ordered.slice(0, 30)
       };
     }
   });

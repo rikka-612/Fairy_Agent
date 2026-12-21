@@ -1,7 +1,6 @@
 //! One local MCP process per macOS desktop task. No input retry after a lost reply.
 use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
 use super::*;
-use crate::computer::live_vision::Watch;
 use crate::computer::live_stream::Cadence;
 use serde_json::json;
 use std::{
@@ -1269,16 +1268,16 @@ impl Driver {
     /// between two inputs. Revalidate even the steps expanded from a hotkey.
     pub(in crate::computer) async fn run_guarded_steps(
         &self, obs: &Observation, args: &Value, app: &AppHandle, stop: &AtomicBool,
-        live: Option<(&str, WindowTarget)>, watch: Option<&mut Watch>,
+        live: Option<(&str, WindowTarget)>,
         stream: Option<(&mut Cadence, bool)>,
     ) -> Result<BatchOutcome, String> {
         if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
-        self.checked_steps(obs, args, Some(app), stop, live, watch, stream, self.driver_steps(obs, args, stop).await?).await
+        self.checked_steps(obs, args, Some(app), stop, live, stream, self.driver_steps(obs, args, stop).await?).await
     }
 
     async fn checked_steps(
         &self, obs: &Observation, args: &Value, app: Option<&AppHandle>, stop: &AtomicBool,
-        live: Option<(&str, WindowTarget)>, mut watch: Option<&mut Watch>,
+        live: Option<(&str, WindowTarget)>,
         stream: Option<(&mut Cadence, bool)>, (mut payload, foreground): (Value, bool),
     ) -> Result<BatchOutcome, String> {
         let steps = payload["steps"].take();
@@ -1355,14 +1354,6 @@ impl Driver {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
-            if let Some(watch) = watch.as_deref_mut() {
-                // The driver payload is in pixels. Use the original window coordinates.
-                let click = matches!(tool, "click" | "double_click" | "right_click")
-                    .then(|| &args["steps"][i])
-                    .and_then(|s| s.get(tool).or_else(|| s.get("args")));
-                watch.check(obs.target, &args["watch"], click).map_err(not_sent)?;
-                watch.sent();
-            }
             let now = tokio::time::Instant::now();
             cadence.sent = Some(now);
             cadence.count += 1;
@@ -1432,7 +1423,7 @@ impl Driver {
         }
         let (payload, needs_foreground) = self.driver_steps(obs, args, stop).await?;
         if payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
-            return self.checked_steps(obs, args, app, stop, None, None, None, (payload, needs_foreground)).await;
+            return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground)).await;
         }
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));

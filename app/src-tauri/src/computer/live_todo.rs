@@ -313,7 +313,7 @@ impl Deliveries {
             note.push_str(&format!("\n最近核对过的路径（数据）{}", json!(self.paths)));
         }
         if let Some(kind) = &self.clipboard {
-            note.push_str(&format!("\n此前已写入剪贴板 {kind}，后续可能变化。图片可用 insert_picture(source=clipboard)，文件、富文本和文字可在目标软件粘贴。"));
+            note.push_str(&format!("\n此前已写入剪贴板 {kind}，后续可能变化。"));
         }
         note
     }

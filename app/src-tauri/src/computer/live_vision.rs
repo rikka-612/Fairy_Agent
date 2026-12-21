@@ -3,7 +3,7 @@
 use super::{WindowGeometry, WindowTarget, actions, platform};
 use crate::live::trace::Trace;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, GenericImageView};
+use image::DynamicImage;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -21,7 +21,6 @@ const FRESH: Duration = Duration::from_millis(300);
 struct Key {
     window: WindowTarget,
     at: Instant,
-    changed: bool,
     preview: Arc<String>,
 }
 
@@ -30,7 +29,6 @@ struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
     // A completed encode can be newer than the frame a slow caller is encoding.
     ready: Option<(WindowTarget, WindowGeometry, Instant, Arc<String>)>,
-    scenes: VecDeque<Scene>,
     keys: VecDeque<Key>,
     input: Vec<Key>,
     anchor: Option<Instant>,
@@ -38,7 +36,6 @@ struct Timeline {
     samples: usize,
     preview_ms: Option<u128>,
     preview_skips: usize,
-    changes: usize,
     errors: usize,
 }
 
@@ -48,18 +45,10 @@ impl Timeline {
         if *target != w || *geometry != g || now.saturating_duration_since(*at) > FRESH {
             return None;
         }
-        // A menu can open while the previous JPEG is still being encoded.
-        if let Some(last) = self.scenes.back().filter(|s| s.at > *at) {
-            let encoded = self.scenes.iter().rev().find(|s| s.at == *at)?;
-            if changed(&encoded.grid, &last.grid) { return None; }
-        }
         Some((*at, image.clone()))
     }
 
     fn trim(&mut self, now: Instant) {
-        while self.scenes.len() > 60 || self.scenes.front().is_some_and(|s| now.saturating_duration_since(s.at) > HISTORY) {
-            self.scenes.pop_front();
-        }
         while self
             .keys
             .front()
@@ -185,51 +174,24 @@ impl Vision {
         data.keys.push_back(Key {
             window,
             at,
-            changed: false,
             preview: Arc::new(image.to_string()),
         });
         data.trim(at);
     }
 
-    // A visual epoch is only a freshness veto. Driver IDs and native
-    // document bindings always come from real driver and document reads.
-    pub(super) fn epoch(&self, target: WindowTarget) -> Option<(usize, usize, Instant)> {
-        let data = self.data.lock().unwrap();
-        let (w, _, at, _) = data.current.as_ref()?;
-        (*w == target && at.elapsed() <= FRESH).then_some((data.changes, data.errors, *at))
-    }
-
     pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
-        json!({"samples":data.samples,"changes":data.changes,"errors":data.errors,"preview_skips":data.preview_skips,
+        json!({"samples":data.samples,"errors":data.errors,"preview_skips":data.preview_skips,
             "preview_ms":data.preview_ms,
             "ready_age_ms":data.ready.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis()),
             "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
 
-    // Keep the baseline across a long model call even when history rolls off.
-    pub(super) fn watch(&self, obs: &super::Observation, view: Option<Instant>) -> Watch {
-        // Keep the sampler above the freshness rate for this decision.
-        // Once it outlives HISTORY, Watch also checks settled transitions.
-        self.data.lock().unwrap().active_until = Some(Instant::now() + HISTORY);
-        if let Some(worker) = &self.worker { worker.unpark(); }
-        let since = view.or(obs.capture.received).unwrap_or_else(Instant::now);
-        Watch::new(obs.target, obs.geometry, since, self.data.clone())
-    }
-
     pub(super) fn preview(&self, obs: &super::Observation, since: Instant) -> Option<(Instant, Arc<String>)> {
         let latest = self.data.lock().unwrap().latest(obs.target, obs.geometry, Instant::now())?;
         (latest.0 > since && platform::is_foreground(obs.target)
             && platform::window_geometry(obs.target).ok() == Some(obs.geometry)).then_some(latest)
-    }
-
-    pub(super) fn activity(&self, target: WindowTarget) -> String {
-        let data = self.data.lock().unwrap();
-        let changes = data.keys.iter()
-            .filter(|k| k.window == target && k.changed && k.at.elapsed() <= HISTORY).count();
-        if changes == 0 { return String::new(); }
-        format!("近 {} 秒此窗口采到 {changes} 次画面变化（可能含动画）。", HISTORY.as_secs())
     }
 
     pub(super) async fn read(
@@ -373,42 +335,10 @@ fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Ve
     Ok(bytes)
 }
 
-fn signature(img: &DynamicImage) -> Vec<[u8; 4]> {
-    let mut grid = Vec::with_capacity(96 * 54);
-    for y in 0..54 {
-        for x in 0..96 {
-            grid.push(
-                img.get_pixel(
-                    img.width() * (2 * x + 1) / 192,
-                    img.height() * (2 * y + 1) / 108,
-                )
-                .0,
-            );
-        }
-    }
-    grid
-}
-
-fn changed(a: &[[u8; 4]], b: &[[u8; 4]]) -> bool {
-    a.len() != b.len()
-        || a.iter()
-            .zip(b)
-            .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 24))
-            .take(9)
-            .count()
-            >= 9
-}
-
-#[path = "live_watch.rs"]
-mod watch;
-use watch::Scene;
-pub(in crate::computer) use watch::Watch;
-
 struct Preview {
     window: WindowTarget,
     geometry: WindowGeometry,
     at: Instant,
-    changed: bool,
     image: Arc<DynamicImage>,
 }
 
@@ -419,7 +349,6 @@ impl Preview {
         let key = Key {
             window: self.window,
             at: self.at,
-            changed: self.changed,
             preview: Arc::new(url(&bytes)),
         };
         let mut state = data.lock().unwrap();
@@ -441,8 +370,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     previews: std::sync::mpsc::SyncSender<Preview>) {
     let trace = Trace::session(session);
     let mut bound = None;
-    let mut grid = Vec::new();
-    let mut last_key = None;
     let mut active = Instant::now() + Duration::from_secs(2);
     let mut work = Duration::ZERO;
     let started = Instant::now();
@@ -452,12 +379,10 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()))
             .and_then(|w| platform::window_geometry(w).ok().map(|g| (w, g)));
         if bound != target {
-            grid.clear();
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
             state.ready = None;
-            state.scenes.clear();
             active = now + Duration::from_secs(2);
         }
         let mut failed = false;
@@ -474,40 +399,13 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                         && !stop.load(Ordering::Acquire)
                         && u64::from(img.width()) * u64::from(img.height()) <= 12_000_000 =>
                 {
-                    let captured = now;
-                    let next = signature(&img);
-                    let delta = changed(&grid, &next);
-                    let changed_in_window = delta && !grid.is_empty();
-                    if delta {
-                        active = now + Duration::from_secs(2);
-                    }
-                    let save_key = (delta
-                        && (grid.is_empty()
-                            || last_key.is_none_or(|t| {
-                                now.duration_since(t) >= Duration::from_millis(200)
-                            })))
-                        || last_key.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
-                    // The input loop consumes a small signature. Publish it before
-                    // encoding the history JPEG, which can take longer than a key burst.
                     let img = Arc::new(img);
-                    {
-                        let mut state = data.lock().unwrap();
-                        state.samples += 1;
-                        // An epoch cannot report the old counter alongside a new frame.
-                        state.changes += usize::from(delta && save_key);
-                        state.current = Some((w, g, captured, img.clone()));
-                        if state.scenes.back().is_none_or(|s| s.at < captured) {
-                            state.scenes.push_back(Scene { window: w, geometry: g, at: captured, grid: Arc::new(next.clone()) });
-                        }
-                        state.trim(now);
-                    }
-                    if save_key {
-                        grid = next;
-                        last_key = Some(now);
-                        let frame = Preview { window: w, geometry: g, at: captured, changed: changed_in_window, image: img };
-                        if previews.try_send(frame).is_err() {
-                            data.lock().unwrap().preview_skips += 1;
-                        }
+                    let mut state = data.lock().unwrap();
+                    state.samples += 1;
+                    state.current = Some((w, g, now, img.clone()));
+                    let frame = Preview { window: w, geometry: g, at: now, image: img };
+                    if previews.try_send(frame).is_err() {
+                        state.preview_skips += 1;
                     }
                 }
                 Err(error) => {
@@ -548,7 +446,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     let state = data.lock().unwrap();
     trace.event(
         "vision_closed",
-        json!({"samples":state.samples,"changes":state.changes,"errors":state.errors,
+        json!({"samples":state.samples,"errors":state.errors,
         "busy_ms":work.as_millis(),"elapsed_ms":started.elapsed().as_millis()}),
     );
 }
@@ -560,6 +458,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn native_preview_scales_bgra_without_swapping_red_and_blue() {
+        use image::GenericImageView;
         let bgra = image::RgbaImage::from_pixel(640,360,image::Rgba([10,20,230,255]));
         let bytes = encode_bgra(&bgra,320).unwrap();
         let view = image::load_from_memory(&bytes).unwrap();
@@ -580,20 +479,6 @@ mod tests {
         assert!(state.latest(w,WindowGeometry {scale:2.,..g},now).is_none());
     }
     #[test]
-    fn a_changed_scene_invalidates_an_inflight_preview() {
-        let at = Instant::now();
-        let later = at + Duration::from_millis(100);
-        let window = WindowTarget { pid: 3, id: 42 };
-        let geometry = WindowGeometry { rect:(0.,0.,900.,600.), scale:1. };
-        let mut state = Timeline { ready:Some((window,geometry,at,Arc::new("old".into()))), ..Default::default() };
-        let scene = |at, color| Scene { window, geometry, at, grid:Arc::new(vec![[color;4]; 100]) };
-        state.scenes.extend([scene(at, 0), scene(later, 0)]);
-        assert!(state.latest(window,geometry,later).is_some());
-        state.scenes.push_back(scene(later, 255));
-        assert!(state.latest(window,geometry,later).is_none());
-    }
-
-    #[test]
     fn delayed_preview_cannot_replace_newer_readback() {
         let data = Mutex::new(Timeline::default());
         let now = Instant::now();
@@ -601,7 +486,7 @@ mod tests {
         let window = WindowTarget { pid: 3, id: 42 };
         for age in [50,100,40] {
             Preview { window, geometry: WindowGeometry {rect:(0.,0.,32.,32.),scale:1.},
-                at: now - Duration::from_millis(age), changed: true, image: image.clone() }
+                at: now - Duration::from_millis(age), image: image.clone() }
                 .publish(&data);
         }
         let state = data.lock().unwrap();
@@ -620,7 +505,6 @@ mod tests {
             timeline.keys.push_back(Key {
                 window,
                 at: now - Duration::from_millis(ms),
-                changed: false,
                 preview: Arc::default(),
             });
         }
@@ -632,14 +516,5 @@ mod tests {
         assert_eq!(timeline.history(w, 0).unwrap().1, 200);
         assert_eq!(timeline.history(w, 900).unwrap().1, 1800);
         assert!(timeline.history(w, 2000).is_none());
-    }
-    #[test]
-    fn single_pixel_noise_is_not_a_scene_change() {
-        let a = [[0u8; 4]; 32];
-        let mut b = a;
-        b[0][0] = 255;
-        assert!(!changed(&a, &b));
-        b[1..10].fill([60; 4]);
-        assert!(changed(&a, &b));
     }
 }

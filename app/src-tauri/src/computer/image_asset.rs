@@ -80,7 +80,7 @@ impl Images {
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"image_asset",
-        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。未裁剪的 PNG 原样提取并逐字节回读，copy 会核对剪贴板全部 RGBA 像素。获取网页原图用 web_image。无需脚本解包或临时文件。",
+        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。未裁剪的 PNG 原样提取并逐字节回读，copy 会核对剪贴板全部 RGBA 像素。",
         "parameters":{"type":"object","properties":{
             "source":{"type":"string","description":"file、clipboard、window、已暂存图片编号如 img1，或 web、chart"},
             "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},

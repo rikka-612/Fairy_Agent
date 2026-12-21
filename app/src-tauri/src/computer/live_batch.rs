@@ -1,5 +1,5 @@
 //! Expand a Live run_steps tool sequence into the normal dispatcher. The
-//! provider still sees its original call and a single, ordered tool reply.
+//! Each window segment has a single reply in execution order.
 use crate::llm::ToolCall;
 use serde_json::{Value, json};
 use std::{borrow::Cow, sync::Arc};
@@ -158,16 +158,13 @@ impl Step {
             )
         };
         if self.number > 1
-            // A window handoff inserts its own observe call and receipt.
-            // Append to the original batch, never manufacture a second reply ID.
-            && let Some(last) = messages.iter_mut().rev().find(|m|
-                m["role"] == "tool" && m["tool_call_id"].as_str() == Some(id))
+            && let Some(last) = messages.last_mut()
+            && last["role"] == "tool" && last["tool_call_id"].as_str() == Some(id)
+            && let Value::String(s) = &mut last["content"]
         {
-            if let Value::String(s) = &mut last["content"] {
-                s.push('\n');
-                s.push_str(&line);
-                return;
-            }
+            s.push('\n');
+            s.push_str(&line);
+            return;
         }
         messages.push(json!({"role":"tool","tool_call_id":id,"content":line}));
     }
@@ -376,12 +373,24 @@ pub(super) fn handoff(tool: &str) -> bool {
     )
 }
 
+// A keyboard action can follow a window handoff without referring to the old view.
+fn uses_view(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(uses_view),
+        Value::Object(fields) => fields.iter().any(|(k, v)| {
+            matches!(k.as_str(), "snapshot_id" | "capture_id" | "ref_id" | "element_token"
+                | "x" | "y" | "from_x" | "from_y" | "to_x" | "to_y") || uses_view(v)
+        }),
+        _ => false,
+    }
+}
+
 /// Only an explicit handoff can carry a suffix. The normal segment startup
 /// binds, focuses and observes the destination before looking at this queue.
 pub(super) struct Continuation {
     pub parent: ToolCall,
     pub outputs: Vec<Value>,
-    tail: Vec<ToolCall>,
+    tail: Vec<Step>,
 }
 
 impl Continuation {
@@ -393,41 +402,38 @@ impl Continuation {
         if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
             return None;
         }
-        let tail = tail.map(|s| *s.call).collect::<Vec<_>>();
-        (tail.len() + outputs.len() == step.total).then(|| Self {
-            parent: (*step.parent).clone(),
-            outputs,
-            tail,
-        })
+        let tail: Vec<_> = tail.collect();
+        if tail.len() + outputs.len() != step.total {
+            return None;
+        }
+        // The destination is observed between segments. Give the suffix its
+        // own receipt after that observation, keeping original step numbers.
+        let mut args = step.parent.json();
+        let steps = args["steps"].as_array_mut()?;
+        steps.drain(..steps.len() - tail.len());
+        args.as_object_mut()?.remove("plan");
+        let parent = ToolCall {
+            id: step.call.id.clone(),
+            name: step.parent.name.clone(),
+            args: args.to_string(),
+            ..Default::default()
+        };
+        Some(Self { parent, outputs, tail })
     }
 
-    pub fn resume(&mut self, parent: &ToolCall) -> Vec<Step> {
-        let parent = Arc::new(parent.clone());
-        let done = self.outputs.len();
-        let total = done + self.tail.len();
+    pub fn resume(&mut self) -> Vec<Step> {
+        let parent = Arc::new(self.parent.clone());
+        for step in &mut self.tail {
+            step.index = 0;
+            step.parent = parent.clone();
+            let call = &step.call;
+            let args = call.json();
+            let stale = args.get("snapshot_id").is_some()
+                || call.name == "run_steps" && uses_view(&args)
+                || call.name == "web_image" && args.get("index").is_some();
+            step.error = stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned());
+        }
         std::mem::take(&mut self.tail)
-            .into_iter()
-            .enumerate()
-            .map(|(i, call)| {
-                // The previous view's selectors and ordinals cannot name controls
-                // or images on an unseen page. Semantic document arguments (e.g.
-                // slide number) are validated against the new bound document.
-                let args = call.json();
-                let stale = ui_action(&call.name)
-                    || call.name == "run_steps"
-                    || args.get("snapshot_id").is_some()
-                    || call.name == "web_image" && args.get("index").is_some();
-                Step {
-                    index: 0,
-                    parent: parent.clone(),
-                    number: done + i + 1,
-                    total,
-                    request_frame: false,
-                    call: Box::new(call),
-                    error: stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned()),
-                }
-            })
-            .collect()
     }
 }
 
@@ -656,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_window_batch_keeps_one_reply_and_original_refs() {
+    fn cross_window_batch_keeps_chronological_receipts_and_original_refs() {
         let tools = json!([{"function":{"name":"switch_app"}},{"function":{"name":"web_image"}}]);
         let calls = [ToolCall {
             id: "real".into(),
@@ -684,7 +690,10 @@ mod tests {
         )
         .unwrap();
         messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
-        let tail = batch.resume(&calls[0]);
+        assert_ne!(batch.parent.id, calls[0].id);
+        assert_eq!(batch.parent.json()["steps"].as_array().unwrap().len(), 2);
+        assert!(batch.parent.json().get("plan").is_none());
+        let tail = batch.resume();
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].number, 3);
         assert!(tail[0].plan().is_none() && tail[0].success().is_none());
@@ -696,28 +705,30 @@ mod tests {
         for step in tail {
             step.reply(&mut messages, "ok");
         }
-        assert_eq!(messages.len(), 2);
-        assert!(
-            messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("4/4 office_save")
-        );
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0]["content"].as_str().unwrap().ends_with("已换窗"));
         assert_eq!(messages[1]["content"], "新画面");
+        assert_eq!(messages[2]["tool_call_id"], batch.parent.id);
+        assert!(messages[2]["content"].as_str().unwrap().contains("4/4 office_save"));
     }
 
     #[test]
-    fn old_coordinates_snapshots_and_image_ordinals_cannot_move_to_new_window() {
+    fn handoff_only_invalidates_old_view_references() {
         let tools = json!([{"function":{"name":"switch_app"}}]);
-        for stale in [
-            json!({"click":{"x":1,"y":2}}),
-            json!({"web_image":{"index":4}}),
-            json!({"office_save":{"snapshot_id":123}}),
+        for (action, stale) in [
+            (json!({"click":{"x":1,"y":2}}), true),
+            (json!({"tool":"click","args":{"ref_id":7}}), true),
+            (json!({"web_image":{"index":4}}), true),
+            (json!({"office_save":{"snapshot_id":123}}), true),
+            (json!({"press_key":{"key":"tab","snapshot_id":7}}), true),
+            (json!({"tool":"send_hotkey","args":{"key":"v","modifiers":["ctrl"]}}), false),
+            (json!({"hotkey":{"keys":["ctrl","a"]}}), false),
+            (json!({"type_text":{"text":"hello"}}), false),
         ] {
             let calls = [ToolCall {
                 name: "run_steps".into(),
                 args: json!({"steps":[
-                {"switch_app":{"app_name":"Edge"}},stale]})
+                {"switch_app":{"app_name":"Edge"}},action]})
                 .to_string(),
                 ..Default::default()
             }];
@@ -725,7 +736,12 @@ mod tests {
             let switch = steps.next().unwrap();
             let mut batch =
                 Continuation::after(&switch, steps, vec![json!({})]).unwrap();
-            assert!(batch.resume(&calls[0])[0].args(&batch.outputs).is_err());
+            let tail = batch.resume();
+            let args = tail[0].args(&batch.outputs);
+            assert_eq!(args.is_err(), stale);
+            if !stale {
+                assert_eq!(args.unwrap()["observe"]["include_screenshot"], true);
+            }
         }
     }
 

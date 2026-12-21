@@ -1267,7 +1267,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
                 live_context::agent_tools(list);
             }
             (false, tools, live_context::AGENT,
-                format!("当前应用为 {target_app}。{}", if personal {"日常浏览器。read_text 可读正文、链接及图片清单。web_image 可按编号复制图像、下载或暂存原图，clipboard_write(files) 可复制本地文件本身。"}else{""}))
+                format!("当前应用为 {target_app}。"))
         }
         DesktopMode::Standard { direct_read, shared } => (
             direct_read,
@@ -1532,7 +1532,6 @@ async fn execute_loop(
         let mut resume = None;
         let mut flight = None;
         let mut decision_started = None;
-        let mut watch = None;
         let mut decision_frame = None;
         let stream = async {
             if let Some(read) = refresh.take() {
@@ -1555,8 +1554,6 @@ async fn execute_loop(
                     msgs.push(json!({"role":"user","content":text}));
                 }
             }
-            // Bind monitoring to the exact frame used for this decision, even
-            // when an earlier readback sat in history during a voice turn.
             let mut preview_frame = None;
             if let (Some(v), Some(obs)) = (&vision, &last_obs)
                 && Some(obs.target) == surface && obs.snapshot_id != 0 {
@@ -1569,7 +1566,6 @@ async fn execute_loop(
                     decision_frame = Some(at);
                     preview_frame = Some((at, image));
                 }
-                watch = Some(v.watch(obs, decision_frame));
             }
             if is_live {
                 if let Some(batch)=checkpoint.pending_batch.take() {
@@ -1616,9 +1612,6 @@ async fn execute_loop(
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
                 resources.push_str(&checkpoint.feedback.describe(elapsed));
-                if let (Some(v), Some(w)) = (&vision, surface) {
-                    resources.push_str(&v.activity(w));
-                }
                 if let Some(obs) = &last_obs && Some(obs.target) == surface {
                     let saved = live_prompt::compact_controls(&mut input, obs);
                     if saved > 0 {trace.event("controls_projected", json!({"bytes_saved":saved,"snapshot":snapshot_id}));}
@@ -1808,10 +1801,9 @@ async fn execute_loop(
                 failures = 0;
                 if is_live && resume.is_none() {
                     checkpoint.todo.pace(&calls);
-                    if let Some(w) = watch.as_mut() { w.responsive = checkpoint.todo.responsive; }
                 }
+                msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 if resume.is_none() {
-                    msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                     observer.ahead.start(&st, &calls, &msgs, &round_tools);
                 }
                 let mut nudge: Option<&'static str> = None;
@@ -1829,7 +1821,7 @@ async fn execute_loop(
                 let mut batch_ui_snapshot: Option<u64> = None;
                 let mut cadence = live_stream::Cadence::default();
                 let mut pending = if let Some(mut batch)=resume {
-                    let tail=batch.resume(&calls[0]);
+                    let tail=batch.resume();
                     outputs=batch.outputs;
                     tail
                 } else { live_batch::dispatch(&calls, &round_tools, is_live) }.into_iter().peekable();
@@ -1979,22 +1971,6 @@ async fn execute_loop(
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
                     }
-                    if matches!(c.name.as_str(), "click" | "drag" | "scroll" | "type_text" | "send_hotkey" | "ax_press" | "ax_set_value")
-                        && let (Some(watch), Some(w)) = (&mut watch, surface)
-                    {
-                        let verdict = watch.check(w, &Value::Null, (c.name == "click").then_some(&args));
-                        trace.event("visual_watch", watch.stats());
-                        if let Err(reason) = verdict {
-                            interrupted = true;
-                            skipped("visual_change", Some(reason));
-                            end_step(app, task_id, &step_id, false, 0);
-                            step.reply(msgs, format!("未发送。{reason}"));
-                            refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
-                            last_obs = None;
-                            continue;
-                        }
-                        watch.sent();
-                    }
                     // Acquire once, immediately before an operation that consumes
                     // the driver snapshot. Never rebind an explicit stale ID.
                     let needs_view = matches!(c.name.as_str(), "run_steps" | "read_text" | "web_image" | "live_marks")
@@ -2007,7 +1983,6 @@ async fn execute_loop(
                             && fresh.target == w && root.map(live_window::active) == surface {
                             snapshot_id += 1;
                             fresh.snapshot_id = snapshot_id;
-                            watch = vision.as_ref().map(|v| v.watch(&fresh, decision_frame));
                             last_obs = Some(fresh);
                             refresh = None;
                             trace.event("snapshot_acquired",json!({"snapshot":snapshot_id,"for":c.name}));
@@ -2153,7 +2128,7 @@ async fn execute_loop(
                                 }
                                 (Ok(url), true, Some(obs)) if !dialog => {
                                     let batch = live_window::tab_steps(url.as_str());
-                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None,None).await {
+                                    match desktop.run_guarded_steps(obs,&batch,app,stop,root.map(|w|(task_id,w)),None).await {
                                         Ok(result)=>{
                                             progress_recorded = true;
                                             let result = result.apply(&mut progress,&mut last_obs,&mut snapshot_id);
@@ -2410,7 +2385,7 @@ async fn execute_loop(
                                 (false,"窗口快照不可用，操作未发送。已安排重新观察，请依据新画面继续。".into())
                             }
                             None => (false, "请先 observe 目标窗口后再调用 run_steps".into()),
-                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)), watch.as_mut(),
+                            Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)),
                                 ui_part.then_some((&mut cadence,more_ui))).await {
                                 Ok(batch) if more_ui && batch.ok => (true,batch.text),
                                 Ok(batch) => {
@@ -2942,12 +2917,6 @@ async fn execute_loop(
                     if !is_live && !progress_recorded {
                         if let Some(hint) = progress.record(&c.name, ok, &tool_out) {
                             nudge = Some(hint);
-                        }
-                    }
-                    if c.name == "run_steps" && let Some(watch) = &watch {
-                        trace.event("visual_watch", watch.stats());
-                        if watch.interrupted {
-                            refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                         }
                     }
                     // An earlier failure can invalidate every dependent action in

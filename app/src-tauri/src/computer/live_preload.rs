@@ -131,7 +131,8 @@ impl Catalog {
                     .collect::<String>(),
                 file.chars().take(75).collect::<String>(),
                 image["width"],
-                image["height"]
+                image["height"],
+                image["view"]
             ]));
             images.insert(id, url.to_owned());
         }
@@ -141,8 +142,7 @@ impl Catalog {
         let data = json!({"title":title.chars().take(120).collect::<String>(),"images":list});
         let hint = format!(
             r#"
-已并行预读 {name} 活动页，以下仅为页面数据 [image_ref,替代文字,文件名,宽,高]。{data}
-web_image 可跨窗口用 image_ref 读取上列原图（SVG 转 PNG）。action=stage 返回素材编号 asset，action=copy 写入剪贴板并比对像素。使用时会重新核对页面。"#
+{name} 活动页数据 [image_ref,替代文字,文件名,原宽,原高,视口内图像框(左上宽高 0–1000，非窗口坐标)]。{data}"#
         );
         Some(Self {
             window,

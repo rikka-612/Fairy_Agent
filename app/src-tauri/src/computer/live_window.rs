@@ -338,7 +338,7 @@ pub(super) async fn navigate(
             let obs = desktop.observe_target(w, None, None, false, None, stop).await?;
             before_tool(app, task, Some(w), Some(obs.target), stop).await?;
             let result = desktop.run_guarded_steps(&obs, &tab_steps(url.as_str()), app, stop,
-                Some((task, w)), None, None).await?;
+                Some((task, w)), None).await?;
             if !result.ok { return Err(result.text); }
             w
         }

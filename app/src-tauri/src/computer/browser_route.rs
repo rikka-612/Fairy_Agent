@@ -229,7 +229,7 @@ pub(super) fn tab_titles<'a>(title: &'a str, browser: &str) -> Vec<&'a str> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn extension_page_body(page: &Value) -> Option<String> {
+fn extension_page_body(page: &Value, preview: bool) -> Option<String> {
     use std::fmt::Write;
     let text = page["text"].as_str().unwrap_or("").trim();
     let links = page["links"].as_array().filter(|items| !items.is_empty());
@@ -252,8 +252,9 @@ fn extension_page_body(page: &Value) -> Option<String> {
         }
     }
     if let Some(images) = images {
-        body.push_str("\n\n图片信息（替代文字、地址、像素尺寸）");
-        for (i, image) in images.iter().enumerate() {
+        body.push_str("\n\n图片信息（view 为网页可视区内的图像框 [左,上,宽,高]，按视口归一化到 0–1000，非窗口点击坐标）");
+        let limit = if preview { 12 } else { images.len() };
+        for (i, image) in images.iter().take(limit).enumerate() {
             let _ = write!(body, "\n[{}] {image}", i + 1);
         }
     }
@@ -273,7 +274,7 @@ pub(super) async fn read_extension_page(
     let page = observed_page(workflows, obs, preview)
         .await
         .and_then(|page| {
-            extension_page_body(&page)
+            extension_page_body(&page, preview)
                 .map(|body| (page, body))
                 .ok_or_else(|| "网页尚无可读内容".to_owned())
         });
@@ -296,10 +297,7 @@ pub(super) async fn read_extension_page(
         "images":page["images"].as_array().map_or(0, Vec::len),
         "links":page["links"].as_array().map_or(0, Vec::len)}),
     );
-    let mut receipt = page_receipt(&body, goal);
-    if page["images"].as_array().is_some_and(|a| !a.is_empty()) {
-        receipt.push_str("\n图片清单可直接用于 web_image(index=编号, action=操作)。copy 写入纯图片剪贴板，download 保存 PNG 并返回文件路径，stage 暂存供 insert_picture 使用。图片库的缩略图和打开后的大图可能有不同的编号、地址和像素尺寸。");
-    }
+    let receipt = page_receipt(&body, goal);
     *listed_page = Some(page);
     Ok(receipt)
 }
@@ -443,21 +441,22 @@ mod tests {
             "url": "https://example.test/",
             "text": "测试正文",
             "links": [{"label":"详情","url":"https://example.test/details"}],
-            "images": [{"alt":"海报","url":"https://example.test/poster.png","width":640,"height":480}],
+            "images": [{"alt":"海报","url":"https://example.test/poster.png","width":640,"height":480,"view":[10,20,400,300]}],
         });
-        let text = extension_page_body(&page).unwrap();
+        let text = extension_page_body(&page, false).unwrap();
         for value in [
             "测试正文",
             "https://example.test/details",
             "海报",
             "poster.png",
+            "[10,20,400,300]",
             "640",
             "480",
         ] {
             assert!(text.contains(value), "{value}");
         }
         assert!(
-            extension_page_body(&json!({"title":"Loading", "url":"https://example.test/"}))
+            extension_page_body(&json!({"title":"Loading", "url":"https://example.test/"}), false)
                 .is_none()
         );
         assert_eq!(
