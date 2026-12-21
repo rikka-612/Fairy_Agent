@@ -60,8 +60,8 @@ fn page_url(raw: &str) -> Result<Url, String> {
         .ok_or_else(|| "请使用公开网页的标准 HTTP(S) 地址。".into())
 }
 
-async fn fetch(args: &Value) -> Result<Value, String> {
-    let mut url = page_url(args["url"].as_str().unwrap_or("").trim())?;
+pub(crate) async fn public_get(raw: &str, accept: &str) -> Result<reqwest::Response, String> {
+    let mut url = page_url(raw.trim())?;
     for _ in 0..6 {
         // Pin the validated address for each hop, including redirects. No cookies,
         // proxy, local credentials or model-controlled request headers.
@@ -76,18 +76,24 @@ async fn fetch(args: &Value) -> Result<Value, String> {
             .redirect(reqwest::redirect::Policy::none())
             .resolve_to_addrs(host, &addrs).user_agent("Fairy/1.0")
             .build().map_err(|_| "网页客户端初始化失败。")?;
-        let response = client.get(url.clone()).send().await.map_err(|_| "网页连接失败。")?;
+        let response = client.get(url.clone()).header(reqwest::header::ACCEPT, accept).send().await.map_err(|_| "网页连接失败。")?;
         if response.status().is_redirection() {
             let location = response.headers().get(reqwest::header::LOCATION)
                 .and_then(|h| h.to_str().ok()).ok_or("网页缺少跳转地址。")?;
             url = page_url(url.join(location).map_err(|_| "跳转地址无效。")?.as_str())?;
             continue;
         }
-        let target = json!({"keyword":args["keyword"].as_str()});
-        let body = trackers::read_page(response, &target, true).await?;
-        return Ok(page_chunk(&url, &body, args["offset"].as_u64().unwrap_or(0) as usize));
+        return Ok(response);
     }
     Err("网页重定向过多。".into())
+}
+
+async fn fetch(args: &Value) -> Result<Value, String> {
+    let response = public_get(args["url"].as_str().unwrap_or(""), "*/*").await?;
+    let url = response.url().clone();
+    let target = json!({"keyword":args["keyword"].as_str()});
+    let body = trackers::read_page(response, &target, true).await?;
+    Ok(page_chunk(&url, &body, args["offset"].as_u64().unwrap_or(0) as usize))
 }
 
 fn page_chunk(url: &Url, body: &str, offset: usize) -> Value {

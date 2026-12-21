@@ -183,7 +183,7 @@ pub(super) fn page_receipt(body: &str, goal: &str) -> String {
 pub(super) fn tab_titles<'a>(title: &'a str, browser: &str) -> Vec<&'a str> {
     // Both browsers may append a profile. Edge also decorates the title with
     // a window-wide tab count. Each candidate still requires exact validation
-    // by the paired extension against the active tab, before and after reading.
+    // when matching background windows and older extension versions.
     let title = title.trim();
     if title.is_empty() {
         return vec![];
@@ -270,7 +270,6 @@ pub(super) async fn read_extension_page(
     listed_page: &mut Option<Value>,
     trace: crate::live::trace::Trace<'_>,
 ) -> Result<String, String> {
-    *listed_page = None;
     let page = observed_page(workflows, obs, preview)
         .await
         .and_then(|page| {
@@ -287,7 +286,7 @@ pub(super) async fn read_extension_page(
                 || json!({"reason":error,"window_title":obs.window_title}),
             );
             return Err(format!(
-                "网页扩展未返回清单（{error}）。此时无可用图片编号。"
+                "网页扩展未返回清单（{error}）。本次没有图片编号，完整图片 URL 仍可用。"
             ));
         }
     };
@@ -309,20 +308,12 @@ pub(super) async fn observed_page(
     preview: bool,
 ) -> Result<Value, String> {
     let browser = brand(&obs.app_name).ok_or("窗口不是已识别的浏览器")?;
-    // Navigation can finish between the driver snapshot and the extension read.
-    #[cfg(windows)]
-    let caption = super::platform::browser_caption(obs.target).ok_or("浏览器窗口已关闭")?;
-    #[cfg(target_os = "macos")]
-    let caption = &obs.window_title;
-    let titles = tab_titles(&caption, browser);
-    // The extension reads the active tab of the paired browser. Only use its
-    // result when that browser window is the same window as our observation.
-    if titles.is_empty() || super::platform::foreground_window() != Some(obs.target) {
-        return Err("前台窗口已切换或标题为空".into());
+    if super::platform::foreground_window() != Some(obs.target) {
+        return Err("前台窗口已切换".into());
     }
-    let page = workflows
-        .read_observed_tab(browser, &titles, preview)
-        .await?;
+    // Older extensions still need a caption. The focused tab is authoritative.
+    let titles = tab_titles(&obs.window_title, browser);
+    let page = workflows.read_observed_tab(browser, &titles, preview, true).await?;
     if super::platform::foreground_window() != Some(obs.target) {
         return Err("读取期间窗口已切换".into());
     }
@@ -392,7 +383,7 @@ pub(super) fn compact_preview(raw: String) -> String {
         out.push('\n');
     }
     if shortened {
-        out.push_str("长网址已略写。取图用 web_image 的 index，完整链接用 read_text。");
+        out.push_str("带 … 的网址已截短，不是完整地址。");
     }
     out
 }

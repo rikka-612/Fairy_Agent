@@ -87,7 +87,7 @@ impl Todo {
     pub(super) fn focus(&self) -> &str { &self.goal }
 
     pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
-        let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
+        let all = args.as_array().or_else(|| args["items"].as_array()).ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();
         for value in all {
             let item = if let Some(s) = value.as_str() {
@@ -114,7 +114,7 @@ impl Todo {
     // tool receipts or become the user's next instruction on resume.
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
-        let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n当前完整要求：{}\n", self.goal);
+        let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n助手拟定的待办（仅供跟踪进度，不代表用户追加要求）：\n");
         for (i,item) in self.items.0.lock().unwrap().iter().enumerate() {
             let state = match item.status {
                 Status::Pending => "待办",
@@ -127,6 +127,7 @@ impl Todo {
             body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整，下一批立即接上。\n");
         }
 
+        body.push_str(&format!("用户当前完整要求：{}\n只做满足上述要求所必需的工作。不得擅自增加条件、润色或后续操作，包括未要求的保存、导出或发送。更新时保留分项，只按实际进度改动。", self.goal));
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -305,10 +306,10 @@ impl Deliveries {
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
-        "description":"提交完整待办。只在内容或状态发生变化时更新，保留尚未完成的要求。",
+        "description":"在现有清单上逐项更新，再提交完整数组。保留每个对象和已完成项，不要把分项合并成概括。",
         "parameters":{"type":"object","properties":{
             "items":{"type":"array","items":{"type":"object","properties":{
-                "task":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}
+                "task":{"type":"string","description":"一个对象的一项必要工作。保留用户要求的终点，可标明中间进度。"},"status":{"type":"string","enum":["pending","in_progress","done"]}
             },"required":["task","status"]}}
         },"required":["items"]}
     }})
@@ -365,6 +366,7 @@ mod tests {
         let mut input = vec![];
         todo.remind(&mut input, "Editor", "");
         let text = input[0]["content"].as_str().unwrap();
+        assert!(text.find("[进行中]").unwrap() < text.find("用户当前完整要求").unwrap());
         assert!(text.contains("只在末页加入标志，先不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("旧目标") && !text.contains("文稿并保存"));
     }
@@ -392,7 +394,7 @@ mod tests {
     #[test]
     fn completed_is_retained_as_done() {
         let mut todo = Todo::default();
-        todo.update(&json!({"items":[{"task":"提取图片","status":"completed"}]}))
+        todo.update(&json!([{"task":"提取图片","status":"completed"}]))
             .unwrap();
         assert_eq!(json!(todo)["items"][0]["status"], "done");
     }

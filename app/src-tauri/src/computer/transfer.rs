@@ -170,9 +170,9 @@ pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
 }
 
 pub(super) fn schema() -> Value {
-    json!({"type":"function","function":{"name":"web_image","description":"从当前网页图片清单按 index（从1开始）或图片原始 URL 获取实际图片（含 SVG 标志，自动转 PNG）。清单尺寸是实际像素。图片库打开大图后会更新清单，url 为空的缩略图无下载地址。action=copy 复制到系统剪贴板，stage 暂存原图，download 另存 PNG，返回 path、bytes、width、height。均返回可跨应用复用的 asset 编号，支持内嵌图、背景图。","parameters":{"type":"object","properties":{
-        "preview":{"type":"boolean","description":"同时查看所选原图的等比预览"},"index":{"type":"integer","minimum":1},"url":{"type":"string","description":"网页图片清单或用户指定的完整图片地址"},
-        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"存到系统下载文件夹只传文件名（含 .png），无需推测用户名。其他位置传 PNG 绝对路径。不覆盖"}
+    json!({"type":"function","function":{"name":"web_image","description":"选一个来源获取图片。完整公开 URL 可直接取图，无需打开网页或切换窗口。stage 暂存，copy 同时复制，download 同时另存 PNG 并返回 path 和 bytes。均返回像素宽高 width、height 和跨应用素材编号 asset。","parameters":{"type":"object","properties":{
+        "preview":{"type":"boolean","description":"同时查看所选原图的等比预览"},"index":{"type":"integer","minimum":1,"description":"当前网页图片清单中的编号，从 1 开始，不是窗口控件编号"},"url":{"type":"string","description":"公开图片的完整 HTTP(S) 地址，不是详情页地址"},
+        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"仅 download 使用。输出格式固定为 PNG。省略时自动命名，或传 .png 文件名（下载目录）或 .png 绝对路径。不覆盖"}
     },"required":["action"]}}})
 }
 
@@ -180,7 +180,7 @@ pub(super) fn image_index(args: &Value) -> Option<u64> {
     args["index"].as_u64().filter(|i| *i > 0)
 }
 
-fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
+fn select(page: &Value, args: &Value) -> Result<String, String> {
     let images = page["images"]
         .as_array()
         .map(Vec::as_slice)
@@ -204,16 +204,7 @@ fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
         .or(selected)
         .ok_or("需要图片编号或图片地址")?;
     if selected.is_some_and(|s| s != src) {
-        return Err("图片清单已变化，请重新观察".into());
-    }
-    if !images.iter().any(|i| i["url"] == src)
-        && page["url"] != src
-        && !goal.contains(src)
-        && !page["links"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|i| i["url"] == src))
-    {
-        return Err("当前页面没有找到该图片地址，请先读页面或重新选择".into());
+        return Err("index 与 url 指向不同图片，请选一个来源".into());
     }
     if src.starts_with("inline-image:") && images.iter().any(|i| i["url"] == src) {
         return Ok(src.into());
@@ -228,18 +219,19 @@ fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
     Ok(src.into())
 }
 
-async fn fetch(src: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut resp = client
-        .get(src)
-        .header("Accept", "image/png,image/jpeg,image/webp,image/*")
-        .send()
-        .await
-        .map_err(|_| "系统网络请求失败")?;
+async fn fetch(src: &str, direct: bool) -> Result<Vec<u8>, String> {
+    let accept = "image/png,image/jpeg,image/webp,image/*";
+    let mut resp = if direct {
+        crate::web::public_get(src, accept).await?
+    } else {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(src)
+            .header("Accept", accept)
+            .send().await.map_err(|_| "系统网络请求失败")?
+    };
     if !resp.status().is_success() {
         return Err(format!(
             "图片请求返回 {}",
@@ -270,7 +262,7 @@ fn destination(app: &AppHandle, args: &Value) -> Result<PathBuf, String> {
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err("请提供 PNG 文件名或完整路径".into());
+        return Err("下载输出为 PNG。path 需以 .png 结尾且不能含上级目录，也可省略以自动命名".into());
     }
     if path.is_absolute() {
         return Ok(path);
@@ -291,13 +283,11 @@ pub(super) async fn web_image(
     listed_page: Option<&Value>,
     #[cfg(windows)] catalog:Option<&super::live_preload::Catalog>,
     args: &Value,
-    goal: &str,
     stop: &Arc<AtomicBool>,
     edits: SharedEdits,
     trace: crate::live::trace::Trace<'_>,
 ) -> Result<(String, Value, Option<String>), String> {
     let started=std::time::Instant::now();
-    let obs = obs.ok_or("请先观察浏览器窗口")?;
     let action = args["action"].as_str().unwrap_or("copy");
     let save = match action {
         "download" => Some(destination(app, args)?),
@@ -310,8 +300,8 @@ pub(super) async fn web_image(
         let catalog=catalog.ok_or("预读引用已失效，请用当前页面清单")?;
         match catalog.read(workflows,args).await {
             Ok((browser,page,index))=>{
-                let src=select(&page,&json!({"index":index}),goal)?;
-                trace.event("browser_preload_hit",json!({"ref":args["image_ref"],"index":index,"foreground":browser_route::brand(&obs.app_name)==Some(browser.as_str())}));
+                let src=select(&page,&json!({"index":index}))?;
+                trace.event("browser_preload_hit",json!({"ref":args["image_ref"],"index":index,"foreground":obs.and_then(|o| browser_route::brand(&o.app_name))==Some(browser.as_str())}));
                 Some((browser,page,src))
             }
             Err(error)=>{
@@ -324,49 +314,44 @@ pub(super) async fn web_image(
     let paired:Option<(String,Value,String)>=None;
     #[cfg(windows)]
     let from_catalog=paired.is_some();
-    let (browser,page,src)=if let Some(read)=paired {read} else {
-        let page = browser_route::observed_page(workflows, obs, false)
-            .await
-            .unwrap_or_default();
-        // A gallery may insert its preview before the thumbnails while the model
-        // is deciding. Never resolve an old index against the new ordering.
-        let src = if image_index(args).is_some() {
-            let listed = listed_page.ok_or("没有网页图片清单，请先观察或读取网页")?;
-            let url = select(listed, args, goal)?;
-            if listed["url"] != page["url"]
-                || !page["images"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| item["url"] == url))
-            {
-                return Err("网页或所选图片已变化，请重新观察".into());
-            }
-            url
-        } else {
-            select(&page, args, goal)?
-        };
+    let (browser, page, src) = if let Some(read) = paired {
+        read
+    } else if image_index(args).is_none() && !args["url"].as_str().unwrap_or("").starts_with("inline-image:") {
+        (String::new(), Value::Null, select(&Value::Null, args)?)
+    } else {
+        let obs = obs.ok_or("请先观察浏览器窗口")?;
+        let listed = listed_page.ok_or("没有网页图片清单。read_text 或不带 query 的 observe 可读取清单。")?;
+        let src = select(listed, args)?;
+        let page = browser_route::observed_page(workflows, obs, false).await?;
+        if listed["url"] != page["url"] || !page["images"].as_array()
+            .is_some_and(|items| items.iter().any(|item| item["url"] == src))
+        {
+            return Err("网页或所选图片已变化，请重新观察".into());
+        }
         let browser = browser_route::brand(&obs.app_name).ok_or("需要先观察浏览器")?;
-        (browser.to_owned(),page,src)
+        (browser.to_owned(), page, src)
     };
+    let direct = page.is_null();
     let selected=started.elapsed();
     let read = async {
-        if let Some(bytes) = workflows.observed_image(&browser, &page, &src).await {
+        if !direct && let Some(bytes) = workflows.observed_image(&browser, &page, &src).await {
             Ok(bytes)
         } else if src.starts_with("inline-image:") {
             Err("页面内嵌图片已变化或无法读取，请重新选择图片。".into())
         } else {
-            fetch(&src).await
+            tokio::time::timeout(Duration::from_secs(12), fetch(&src, direct)).await.map_err(|_| "图片请求超时")?
         }
     };
     let data = tokio::select! {r=read=>r,_=until_stopped(stop)=>return Err("已停止".into())};
-    if platform::foreground_window() != Some(obs.target) {
+    if !direct && platform::foreground_window() != obs.map(|o| o.target) {
         return Err("当前窗口已切换，请重新观察".into());
     }
     #[cfg(windows)]
     if from_catalog {
         let (_,fresh,i)=catalog.unwrap().read(workflows,args).await?;
-        if select(&fresh,&json!({"index":i}),goal)?!=src {return Err("取图期间来源已变化，请重新观察".into())}
+        if select(&fresh,&json!({"index":i}))?!=src {return Err("取图期间来源已变化，请重新观察".into())}
     }
-    if src.starts_with("inline-image:")
+    if (direct || src.starts_with("inline-image:"))
         && let Err(e) = &data
     {
         return Err(e.clone());
@@ -374,7 +359,7 @@ pub(super) async fn web_image(
     let fetched=started.elapsed();
     let copy = action == "copy";
     let want_preview = args["preview"] == true;
-    let origin = page["title"].as_str().unwrap_or_default().chars().take(70).collect::<String>();
+    let origin = page["title"].as_str().unwrap_or_else(|| src.split('?').next().unwrap_or("")).chars().take(70).collect::<String>();
     let label = page["images"]
         .as_array()
         .and_then(|items| items.iter().find(|i| i["url"] == src))
@@ -439,18 +424,18 @@ mod tests {
     fn picks_exact_page_image_and_detects_changes() {
         let page = json!({"images":[{"url":"https://example.org/logo.png"}]});
         assert_eq!(
-            select(&page, &json!({"index":1}), "").unwrap(),
+            select(&page, &json!({"index":1})).unwrap(),
             "https://example.org/logo.png"
         );
         let url = "https://example.org/logo.png";
-        assert_eq!(select(&page, &json!({"index":0,"url":url}), "").unwrap(), url);
+        assert_eq!(select(&Value::Null, &json!({"index":0,"url":url})).unwrap(), url);
         for args in [
             json!({"index":0}),
             json!({"index":2}),
             json!({"index":1,"url":"https://example.org/other"}),
             json!({"url":"file:///tmp/a"}),
         ] {
-            assert!(select(&page, &args, "").is_err());
+            assert!(select(&page, &args).is_err());
         }
         assert!(decode(&b"<html>error</html>"[..]).is_err());
     }

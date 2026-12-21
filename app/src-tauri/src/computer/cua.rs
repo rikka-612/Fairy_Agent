@@ -918,7 +918,8 @@ fn parse_observation(
                 )
             })();
             Some(UiElement {
-                id: e["element_index"].as_u64()? as usize + 1,
+                // Driver diffs print [element_index]. Keep ref_id identical in full snapshots.
+                id: e["element_index"].as_u64()? as usize,
                 role: string(&e["role"]),
                 label: string(&e["label"]),
                 value: string(&e["value"]),
@@ -1667,7 +1668,7 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
                 .ok_or_else(|| invalid("请用最新 observe 的控件编号"))?;
             p["element_token"] = json!(element.identity.token());
             if name == "ax_press" {
-                p["delivery_mode"] = json!("background");
+                p["delivery_mode"] = json!(mode);
                 steps.push(("click", p));
             } else {
                 p["value"] = json!(args["value"].as_str().ok_or_else(|| invalid("缺少文本"))?);
@@ -1902,12 +1903,17 @@ mod tests {
             "content":[{"mimeType":"image/png","data":"AA=="}],
             "structuredContent":{"pid":7,"window_id":42,"capture_id":"frame",
                 "screenshot_width":800,"screenshot_height":400,
-                "elements":[{"element_index":0,"element_token":"token"}]}
+                "elements":[{"element_index":0,"element_token":"token"},
+                            {"element_index":1,"element_token":"next"}]}
         });
         assert!(parse_observation(WindowTarget { pid: 7, id: 41 }, geometry, reply.clone(), None, true).is_err());
         let obs = parse_observation(target, geometry, reply, None, true).unwrap();
-        let steps = plan(&obs, "ax_press", &json!({"ref_id":1,"window_id":13}), false).ok().unwrap();
+        let steps = plan(&obs, "ax_press", &json!({"ref_id":0,"window_id":13}), false).ok().unwrap();
         assert_eq!(steps[0].1, json!({"pid":7,"window_id":42,"delivery_mode":"background","element_token":"token"}));
+        let press = plan(&obs, "ax_press", &json!({"ref_id":1}), true).ok().unwrap();
+        assert_eq!(press[0].1["delivery_mode"], "foreground");
+        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[{"ax_press":{"ref_id":1}}]})).unwrap();
+        assert_eq!(batch["steps"][0]["click"]["element_token"], "next");
         assert!(plan(&obs, "ax_press", &json!({"ref_id":2}), false).is_err());
         let steps = plan(&obs, "click", &json!({"x":1000,"y":500}), false).ok().unwrap();
         assert_eq!(steps[0].1["x"], 799);

@@ -102,11 +102,11 @@ impl ActionResult {
 }
 
 pub(super) fn uses_mode(name: &str) -> bool {
-    matches!(name, "click" | "drag" | "hover" | "scroll" | "type_text" | "send_hotkey")
+    matches!(name, "click" | "drag" | "hover" | "scroll" | "type_text" | "send_hotkey" | "ax_press")
 }
 
 pub(super) fn uses_snapshot(name: &str) -> bool {
-    uses_mode(name) || matches!(name, "ax_press" | "ax_set_value" | "window_control" | "zoom" | "read_text")
+    uses_mode(name) || matches!(name, "ax_set_value" | "window_control" | "zoom" | "read_text")
 }
 
 pub(super) fn snapshot<'a>(observation: Option<&'a Observation>, args: &Value) -> Result<&'a Observation, ActionResult> {

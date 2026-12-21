@@ -454,7 +454,8 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("观察当前窗口并获取最新快照，query 可过滤控件。换窗用 switch_app。");
+                f["description"] = json!("观察已绑定窗口，不切换应用。query 只过滤窗口控件，不读取网页图片清单。换窗用 switch_app。");
+                f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
@@ -485,7 +486,7 @@ mod tests {
 
     #[test]
     fn live_input_defaults_to_foreground_without_overriding_background() {
-        for (name, field) in [("send_hotkey", "mode"), ("click", "mode"), ("run_steps", "delivery_mode")] {
+        for (name, field) in [("send_hotkey", "mode"), ("click", "mode"), ("ax_press", "mode"), ("run_steps", "delivery_mode")] {
             let mut args = json!({});
             set_input_mode(name, &mut args, false);
             assert_eq!(args[field], "foreground");

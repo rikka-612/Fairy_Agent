@@ -60,7 +60,7 @@ pub(super) fn cards(doc: &Dispatch, args: &Value, stop: &AtomicBool) -> Res<Stri
     let index = args["slide"]
         .as_i64()
         .filter(|v| (1..=128).contains(v))
-        .ok_or("页号无效")? as i32;
+        .ok_or("请用 slide 指定已有页码，从 1 开始，最多支持第 128 页")? as i32;
     let slide = doc.obj("Slides")?.result("Item", vec![index.into()])?;
     let shapes = slide.obj("Shapes")?;
     let count = shapes.int("Count")?;

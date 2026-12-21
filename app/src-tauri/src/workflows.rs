@@ -700,6 +700,7 @@ impl Workflows {
         app: &str,
         titles: &[&str],
         preview: bool,
+        foreground: bool,
     ) -> Result<Value, String> {
         let peer = self.observed_peer(app).ok_or_else(|| {
             let rt = self.runtime.lock().unwrap();
@@ -711,14 +712,15 @@ impl Workflows {
             }
         })?;
         let mut error = "活动标签与窗口标题不符".to_owned();
+        let titles = if titles.is_empty() && foreground { &[""][..] } else { titles };
         for &title in titles {
-            let page = peer.request(json!({"type":"read_observed_tab","title":title,"preview":preview}),
+            let page = peer.request(json!({"type":"read_observed_tab","title":title,"preview":preview,"foreground":foreground}),
                 Duration::from_secs(2)).await?;
             if let Some(reason) = page["error"].as_str() {
                 error = reason.chars().take(140).collect();
                 continue;
             }
-            if page["title"].as_str().map(str::trim) == Some(title)
+            if (foreground || page["title"].as_str().map(str::trim) == Some(title))
                 && page["url"].as_str().and_then(web_url).is_some() { return Ok(page) }
         }
         Err(error)

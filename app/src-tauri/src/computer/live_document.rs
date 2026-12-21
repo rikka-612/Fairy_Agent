@@ -595,13 +595,13 @@ impl LiveDoc {
         if self.kind == Kind::Deck {
             add(
                 "slide_cards",
-                "在指定页自动排列 1 到 16 张可编辑圆角卡片，避开已有对象并检查溢出，必要时缩小字号。labels 为有序文字，columns 为列数。margin、gap 为磅，fill 为底色。",
+                "在 slide 指定的已有页（从 1 开始）排列 1 到 16 张可编辑圆角卡片，避开已有对象并检查溢出，必要时缩小字号。labels 为有序文字，columns 为列数。margin、gap 为磅，fill 为底色。",
                 json!({"slide":{"type":"integer"},"labels":{"type":"array","items":{"type":"string"}},"columns":{"type":"integer"},"margin":{"type":"number"},"gap":{"type":"number"},"fill":{"type":"string"},"style":typography::params()["additionalProperties"]}),
                 vec!["slide", "labels", "columns"],
             );
             add(
                 "slide_draw",
-                "在指定页批量新增可编辑文本框和图形，按从底到顶顺序。坐标为页面左上角起的磅数。text 类型需文字，其他图形需 fill 或 stroke (#RRGGBB)，可附带文字和 style。",
+                "slide 指定已有页码（从 1 开始），objects 按从底到顶的顺序新增可编辑文本框和图形。坐标为页面左上角起的磅数。text 类型需文字，其他图形需 fill 或 stroke (#RRGGBB)，可附带文字和 style。",
                 slides::draw_params(),
                 vec!["slide", "objects"],
             );

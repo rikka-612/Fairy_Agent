@@ -712,7 +712,7 @@ pub(super) fn draw(doc: &Dispatch, args: &Value, stop: &AtomicBool) -> Res<Strin
     let i = args["slide"]
         .as_i64()
         .filter(|v| (1..=i64::from(n)).contains(v))
-        .ok_or("页号无效")? as i32;
+        .ok_or_else(|| format!("请在 objects 同级填写 slide，目标页码为 1 到 {n} 的整数"))? as i32;
     let shapes = nth(&slides, i)?.obj("Shapes")?;
     let count = shapes.int("Count")?;
     let setup = doc.obj("PageSetup")?;

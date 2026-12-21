@@ -29,27 +29,11 @@ impl Catalog {
     }
 
     pub fn expose(&self, tools: &mut Value) {
-        let Some(list) = tools.as_array_mut() else {
-            return;
-        };
-        if !list.iter().any(|t| t["function"]["name"] == "web_image") {
-            let mut tool = super::transfer::schema();
-            let f = &mut tool["function"];
-            f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
-            f["description"] = json!(
-                "用配对扩展的 image_ref 直接读取指定网页原图，保留当前文稿和快照。SVG 自动转 PNG。stage 返回可在同批插入的 asset，copy 写入剪贴板，download 另存 PNG。"
-            );
-            let p = &mut f["parameters"];
-            if let Some(props) = p["properties"].as_object_mut() {
-                props.remove("url");
-                props.remove("index");
-                props.insert(
-                    "image_ref".into(),
-                    json!({"type":"string","description":"本轮预读的图片引用"}),
-                );
-            }
-            p["required"] = json!(["action", "image_ref"]);
-            list.push(tool);
+        if let Some(tool) = tools.as_array_mut().and_then(|list|
+            list.iter_mut().find(|t| t["function"]["name"] == "web_image"))
+        {
+            tool["function"]["parameters"]["properties"]["image_ref"] =
+                json!({"type":"string","description":"预读清单中的图片引用，仅在来源页面和图片仍有效时可用"});
         }
     }
 
@@ -68,7 +52,7 @@ impl Catalog {
             return Err("预读窗口已更换，请观察浏览器".into());
         }
         let page = workflows
-            .read_observed_tab(&self.browser, &[&self.title], false)
+            .read_observed_tab(&self.browser, &[&self.title], false, false)
             .await?;
         let index = self
             .resolve(Some(self.window), Some(&page), args)
@@ -216,7 +200,7 @@ pub(super) fn start(
         let st = app.state::<App>();
         let page = tokio::time::timeout(
             Duration::from_millis(350),
-            st.workflows.read_observed_tab(browser, &titles, true),
+            st.workflows.read_observed_tab(browser, &titles, true, false),
         )
         .await
         .ok()?
@@ -256,14 +240,15 @@ mod tests {
                 .describe()
                 .contains("https://www.starbucks.com.cn/")
         );
-        let mut tools = json!([]);
+        let mut tools = json!([super::super::transfer::schema()]);
         c.expose(&mut tools);
         c.expose(&mut tools);
         assert_eq!(tools.as_array().unwrap().len(), 1);
-        assert_eq!(
-            tools[0]["function"]["parameters"]["required"][1],
-            "image_ref"
-        );
+        let params = &tools[0]["function"]["parameters"];
+        assert_eq!(params["required"], json!(["action"]));
+        assert!(params["properties"]["url"].is_object());
+        assert!(params["properties"]["image_ref"].is_object());
+        assert!(params["properties"]["index"].is_object());
         let a = json!({"image_ref":"p2_1"});
         page["images"].as_array_mut().unwrap().reverse();
         assert_eq!(c.resolve(Some(w), Some(&page), &a), Some(2));

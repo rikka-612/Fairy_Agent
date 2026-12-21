@@ -916,15 +916,16 @@ async function readTab(message) {
 }
 
 async function readObservedTab(message) {
-  const activeTab = async () =>
-    (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+  const activeTab = async () => {
+    const win = await chrome.windows.getLastFocused({ populate: true });
+    if (message.foreground && !win.focused) throw new Error("浏览器已失去焦点");
+    return win.tabs.find(t => t.active);
+  };
   const tab = await activeTab();
   const url = webUrl(tab?.url);
-  const samePage = candidate =>
-    candidate && candidate.id === tab.id && candidate.windowId === tab.windowId &&
-    candidate.url === tab.url && !candidate.pendingUrl &&
-    candidate.title?.trim() === message.title;
-  if (!url || !samePage(tab)) throw new Error("当前标签页和已观察的窗口不一致");
+  if (!url) throw new Error("当前标签页不是 HTTP(S) 网页");
+  if (tab.pendingUrl && tab.pendingUrl !== tab.url) throw new Error("标签页正在跳转");
+  if (!message.foreground && tab.title?.trim() !== message.title) throw new Error("预读窗口标题已变化");
   if (!await hasAccess(url)) throw new Error("扩展无法读取该网站");
 
   const [result] = await chrome.scripting.executeScript({
@@ -1031,7 +1032,9 @@ async function readObservedTab(message) {
     }
   });
   const page = result?.result;
-  if (!page || page.url !== tab.url || page.title?.trim() !== message.title || !samePage(await activeTab())) {
+  const current = await activeTab();
+  if (!page || page.url !== tab.url || current?.id !== tab.id || current.windowId !== tab.windowId ||
+      current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== tab.url)) {
     throw new Error("读取过程中标签页已变化");
   }
   return page;
@@ -1043,21 +1046,20 @@ let imageTransfer;
 async function readObservedImage(message) {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const matches = t => t && t.id === tab.id && t.windowId === tab.windowId &&
-    !t.pendingUrl && t.url === message.page && t.title?.trim() === message.title;
+    t.url === message.page && (!t.pendingUrl || t.pendingUrl === t.url);
   if (!matches(tab) || !webUrl(tab.url) || !await hasAccess(webUrl(tab.url))) throw new Error("当前网页已变化");
   if (!message.transfer) {
-    const page = await readObservedTab({ title: message.title });
-    const image = page.images.find(i => i.url === message.src);
-    const inline = image?.url?.startsWith("inline-image:");
-    if (!image || page.url !== tab.url || (!inline && (!webUrl(image.url) || !await hasAccess(webUrl(image.url))))) {
-      throw new Error("找不到当前网页图片");
-    }
+    // The page read already selected this source. Resolve its live DOM reference
+    // or cached resource directly, without re-enumerating a changing gallery.
+    const src = message.src;
+    const inline = src.startsWith("inline-image:");
+    if (!inline && (!webUrl(src) || !await hasAccess(webUrl(src)))) throw new Error("扩展无法读取该图片地址");
     if ([...runs.values()].some(run => run.tabId === tab.id)) throw new Error("标签页正在运行工作流");
     const target = { tabId: tab.id };
     let data;
     if (inline) {
       const [pixels] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id }, args: [image.url],
+        target: { tabId: tab.id }, args: [src],
         func: key => {
           const refs = globalThis.fairyImageRefs;
           const img = [...document.images].find(el => {
@@ -1077,8 +1079,8 @@ async function readObservedImage(message) {
       await chrome.debugger.attach(target, "1.3");
       try {
         const { frameTree } = await chrome.debugger.sendCommand(target, "Page.getResourceTree");
-        const resource = frameTree.resources?.find(r => r.type === "Image" && r.url === image.url);
-        if (!resource || frameTree.frame.url !== page.url || resource.contentSize > 32 * 1024 * 1024) {
+        const resource = frameTree.resources?.find(r => r.type === "Image" && r.url === src);
+        if (!resource || frameTree.frame.url !== tab.url || resource.contentSize > 32 * 1024 * 1024) {
           throw new Error("当前页面没有缓存该图片");
         }
         const result = await chrome.debugger.sendCommand(target, "Page.getResourceContent",

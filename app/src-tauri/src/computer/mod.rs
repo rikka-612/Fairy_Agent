@@ -662,7 +662,7 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "ax_press",
-            "description": "通过系统无障碍接口执行指定控件公布的动作，优先用于按钮、选择项和开关。",
+            "description": "按最新快照的 ref_id 操作控件。CUA 驱动按控件点击，系统辅助功能模式可执行控件列出的动作。",
             "parameters": {"type": "object", "properties": {
                 "ref_id": {"type": "integer", "description": "上次 observe 返回的控件编号"}
             }, "required": ["ref_id"]}
@@ -788,7 +788,7 @@ fn computer_tools() -> Value {
             params["properties"]["action"] = json!({
                 "type": "string",
                 "enum": ["invoke", "toggle", "select", "expand", "collapse", "scroll_into_view"],
-                "description": "选择控件 actions 列表中的动作，默认 invoke"
+                "description": "系统辅助功能模式下可指定控件列出的动作，默认 invoke"
             });
         }
         if actions::uses_mode(&name) {
@@ -1263,6 +1263,11 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
         DesktopMode::Live { shared } => {
             let mut tools=desktop_tool_list(personal,shared);
             if let Some(list)=tools.as_array_mut() {
+                if !personal {
+                    let mut image = transfer::schema();
+                    image["function"]["parameters"]["properties"].as_object_mut().unwrap().remove("index");
+                    list.push(image);
+                }
                 live_window::add_live_tools(list);
                 live_context::agent_tools(list);
             }
@@ -2177,6 +2182,7 @@ async fn execute_loop(
                                 desktop.observe(name, query, stop).await
                             } else {
                                 match if is_live && live_window::key(&name)==live_window::key(target_app) { Ok(()) } else { check_scope(&scope, &name).await } {
+                                    Err(_) if is_live => Err(format!("observe 只读取当前的「{target_app}」窗口。切换到「{name}」用 switch_app。")),
                                     Err(e) => Err(e),
                                     Ok(()) => {
                                         let result = {
@@ -2546,7 +2552,6 @@ async fn execute_loop(
                                 #[cfg(windows)]
                                 checkpoint.preloaded.as_ref(),
                                 &args,
-                                goal,
                                 stop,
                                 checkpoint.edits.clone(),
                                 trace,
@@ -2745,7 +2750,7 @@ async fn execute_loop(
                                 .filter(|n| round_tools.as_array().is_some_and(|list| list.iter().any(|t| t["function"]["name"] == *n)))
                                 .collect();
                             checkpoint.loaded_tools.extend(names.iter().map(|n| (*n).to_owned()));
-                            if names.is_empty() { (false, "请使用 more_tools 列出的名称。".into()) }
+                            if names.is_empty() { (false, "当前窗口没有这些工具。more_tools 只能展开本轮 run_steps 简表里的工具，换窗后工具列表会更新。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
                         "update_plan" if is_live => {
