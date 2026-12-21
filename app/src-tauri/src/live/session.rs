@@ -1,7 +1,7 @@
 //! One serial desktop writer per session. Only the latest resolved goal is pending.
 use crate::computer::LiveCheckpoint;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::VecDeque,
     sync::{
@@ -98,9 +98,9 @@ pub(crate) struct View {
 
 struct Utterance {
     responsive: Option<bool>,
+    items: Option<Vec<crate::computer::live_todo::Item>>,
     #[cfg(any(windows, target_os = "macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
-    supplement: bool,
     window: Option<crate::computer::WindowTarget>,
     text: String,
 }
@@ -134,7 +134,7 @@ impl Run {
 pub(super) mod speech;
 
 struct InFlight {
-    plan: Value,
+    plan: crate::computer::live_todo::Plan,
     key: String,
     stop: Arc<AtomicBool>,
 }
@@ -232,7 +232,7 @@ impl Session {
             tasks: self.job.iter().map(|j| j.card.clone()).collect(),
             recent: self.recent.clone(),
             pending: usize::from(self.inbox.is_some()),
-            dispatch_held: self.voice_busy() || self.inbox.iter().any(|u| !u.supplement),
+            dispatch_held: self.voice_busy() || self.inbox.is_some(),
             executing: self.running.as_ref().and(current),
             question: self.question().into(),
         }
@@ -251,22 +251,20 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.queue_goal(text.to_owned(), window, false, None);
+        self.queue_goal(text.to_owned(), window, None, None);
         Ok(())
     }
 
     fn queue_goal(&mut self, text: String, window: Option<crate::computer::WindowTarget>,
-                  supplement: bool, responsive: Option<bool>) {
-        if !supplement { self.interrupt(); }
+                  items: Option<Vec<crate::computer::live_todo::Item>>, responsive: Option<bool>) {
+        self.interrupt();
         self.question.clear();
         self.feedback.clear();
         self.board.expire();
-        let pending = self.inbox.take();
         self.inbox = Some(Utterance {
-            responsive: responsive.or_else(|| pending.and_then(|u| u.responsive)),
+            items, responsive,
             #[cfg(any(windows, target_os = "macos"))]
             warmup: None,
-            supplement,
             window,
             text,
         });
@@ -294,12 +292,11 @@ impl Session {
             })
         });
         let mut checkpoint = std::mem::take(&mut j.history);
-        let continuing = matches!(j.card.phase, Phase::Running | Phase::Paused)
-            && !j.card.task.objective.is_empty();
         if j.card.phase.terminal() {
             j.card.steps.clear();
         }
-        checkpoint.receive(&goal, window, continuing, input.responsive);
+        checkpoint.receive(&goal, window, input.items);
+        if let Some(fast) = input.responsive { checkpoint.todo.responsive = fast; }
         #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
@@ -315,12 +312,12 @@ impl Session {
         j.card.result.clear();
         j.card.question.clear();
         self.running = Some(InFlight {
-            plan: checkpoint.todo.plan(),
+            plan: checkpoint.todo.items.clone(),
             key: key.clone(),
             stop: stop.clone(),
         });
         super::Trace::run(Some(&key)).record("run_scheduled",
-            json!({"direct":true,"interrupted_previous":continuing,"target":super::trace::window(window)}),
+            json!({"direct":true,"target":super::trace::window(window)}),
             || json!({"input":goal}));
         Some(Run {
             key,
@@ -384,12 +381,6 @@ impl Session {
             j.card.task.app = name.into();
         }
     }
-    pub fn plan(&mut self, key: &str, plan: Value) {
-        if let Some(run) = self.running.as_mut().filter(|r| r.key == key && !r.stop.load(Ordering::SeqCst)) {
-            run.plan = plan;
-        }
-    }
-
     pub fn matches_run(&self, key: &str) -> bool {
         self.running.as_ref().is_some_and(|r| r.key == key)
     }
@@ -402,7 +393,7 @@ impl Session {
         {
             return Err("执行计划已失效".into());
         }
-        Ok(!self.interactive && !self.voice_busy() && self.inbox.iter().all(|u| u.supplement))
+        Ok(!self.interactive && !self.voice_busy() && self.inbox.is_none())
     }
 
     pub fn step(&mut self, key: &str, label: &str, result: Option<bool>) {

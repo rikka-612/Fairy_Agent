@@ -75,7 +75,7 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
             let interior = r.obj("Interior")?;
             interior.set("Color", rgb.into())?;
             require(interior.numeric("Color")? == f64::from(rgb), "单元格底色未确认")?;
-            return Ok(format!("已读回 {spec} 填充色 {color}，未保存"));
+            return Ok(format!("已读回 {spec} 填充色 {color}"));
         }
         "row_height" | "column_width" => {
             let rows = op=="row_height";
@@ -123,7 +123,7 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
             let actual = r.numeric(property)?;
             let points = cell.numeric(if rows {"Height"} else {"Width"})?;
             let cm = points * 2.54 / 72.;
-            return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅（{cm:.2} 厘米），未保存"));
+            return Ok(format!("已读回 {spec} {property}={actual:.2}，首个单元格相应尺寸 {points:.2} 磅（{cm:.2} 厘米）"));
         }
         "autofit_columns" | "autofit_rows" => {
             let axis = if op == "autofit_columns" {
@@ -132,7 +132,7 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
                 "Rows"
             };
             r.obj(axis)?.call("AutoFit", vec![])?;
-            return Ok(format!("已执行 {spec} {op}，请观察核对尺寸，未保存"));
+            return Ok(format!("已执行 {spec} {op}，尺寸未核对"));
         }
         "wrap" | "nowrap" | "bold" | "unbold" | "italic" | "unitalic" => {
             let (obj, prop, on) = match op {
@@ -154,7 +154,7 @@ pub(super) fn live_format(book: &Dispatch, args: &Value) -> Res<String> {
         }
         _ => return Err("未知区域操作".into()),
     }
-    Ok(format!("已核对 {spec} {op}，未保存"))
+    Ok(format!("已核对 {spec} {op}"))
 }
 
 fn formula_allowed(f: &str) -> bool {
@@ -940,8 +940,8 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         verify_value(&grid.range(a)?, v)?;
     }
     Ok(format!(
-        "已在原工作簿写入并重算，逐格验证公式和数字格式，{}。{}",
-        if s.memory { "未保存" } else { "保存状态已确认" },
+        "已在原工作簿写入并重算，逐格验证公式和数字格式。{}{}",
+        if s.memory { "" } else { "保存状态已确认。" },
         values.join(" ")
     ))
 }
@@ -1131,7 +1131,7 @@ pub(super) fn live_correct(
         reverse["formulas"][address] = json!(cell.flag("HasFormula")?);
         reverse["changes"][address] = inverse;
     }
-    let mut receipt = format!("已逐格核对，未保存。{}", done.join("，"));
+    let mut receipt = format!("已逐格核对。{}", done.join("，"));
     if restoring
         && let Ok(body) = (Grid {
             book: sheet.obj("Parent")?,

@@ -56,10 +56,7 @@ fn office_output(doc: &Dispatch, kind: Kind, path: &str, pdf: bool) -> Res<()> {
 }
 
 impl LiveDoc {
-    pub(super) fn output_schema(&self) -> Option<Value> {
-        if self.state["key"] == "empty" {
-            return None;
-        }
+    pub(super) fn output_schema(&self) -> Value {
         let ai = self.kind == Kind::Illustrator;
         let adobe = ai || self.kind == Kind::Photoshop;
         let mut props = json!({
@@ -67,9 +64,7 @@ impl LiveDoc {
             "stem":{"type":"string","description":"新文件名，不带路径和扩展名"},
             "location":{"type":"string","description":"beside、desktop、documents、downloads、pictures 或现有完整本地目录"}
         });
-        if self.state["view"]["fileOnly"] == true {
-            props["mode"]["enum"] = json!(["save_as"]);
-        } else if self.kind == Kind::Deck {
+        if self.kind == Kind::Deck {
             props["mode"]["enum"] = json!(["save_as", "pdf", "png"]);
             props["slide"] = json!({"type":"integer","minimum":1,"description":"PowerPoint 单页导出 PNG 时必填，页号从 1 起。其他模式不传。"});
         } else if ai {
@@ -78,11 +73,13 @@ impl LiveDoc {
             props["scale"] =
                 json!({"type":"integer","description":"仅 PNG，缩放百分比 1 到 500，默认 100"});
         }
-        Some(props)
+        props
     }
 
     pub(super) fn output(&self, args: &Value, stop: &AtomicBool) -> Res<(String,Value)> {
-        let props = self.output_schema().ok_or("当前文档无法输出文件")?;
+        require(self.state["key"] != "empty", "当前文档无法输出文件")?;
+        require(self.state["view"]["fileOnly"] != true || args["mode"] == "save_as", "当前文件仅能另存")?;
+        let props = self.output_schema();
         require(
             args.as_object().is_some_and(|m| {
                 m.keys()

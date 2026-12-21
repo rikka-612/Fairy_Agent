@@ -60,7 +60,7 @@ fn cutout(pic: &mut RgbaImage, tolerance: u8, stop: &AtomicBool) -> Res<[u8; 4]>
     let bg = corners
         .iter()
         .find(|&&p| p[3] > 0 && corners.iter().filter(|&&q| q[3] > 0 && near(p, q)).count() >= 3)
-        .ok_or("背景不是稳定纯色，请改用 Photoshop 选择主体")?;
+        .ok_or("背景不是稳定纯色")?;
     let mut queue = VecDeque::new();
     for x in 0..w {
         queue.push_back((x, 0));
@@ -352,7 +352,7 @@ impl LiveDoc {
                     "替换后未确认，请先检查",
                 )?;
                 return Ok(format!(
-                    "第 {pos} 页图片 {id} 已替换为 {source}，{mask}位置 {x},{y}，尺寸 {w}×{h} 磅，层级 {z} 不变，未保存"
+                    "第 {pos} 页图片 {id} 已替换为 {source}，{mask}位置 {x},{y}，尺寸 {w}×{h} 磅，层级 {z} 不变"
                 ));
             }
             return Err("图片已变化".into());
@@ -411,7 +411,7 @@ impl LiveDoc {
             facts["sheet"] = self.state["sheet"].clone();
             let cell = anchor.map(|s|format!("（左上角 {s}）")).unwrap_or_default();
             Ok(format!(
-                "已核对 Excel 第 {pos} 行第 {column} 列{cell}嵌入 {source}，显示尺寸 {actual_w:.2}×{actual_h:.2} 磅。{mask}未保存。保存回执 media_sample 可核对最终像素。"
+                "已核对 Excel 第 {pos} 行第 {column} 列{cell}嵌入 {source}，显示尺寸 {actual_w:.2}×{actual_h:.2} 磅。{mask}"
             ))
         } else if self.kind == Kind::Word {
             require(
@@ -440,7 +440,7 @@ impl LiveDoc {
                 "图片插入未确认，勿重复",
             )?;
             Ok(format!(
-                "已在 Word 第 {pos} 段后嵌入 {source}，{mask}宽 {width} 磅，未保存"
+                "已在 Word 第 {pos} 段后嵌入 {source}，{mask}宽 {width} 磅"
             ))
         } else {
             require(doc.int("ReadOnly")? == 0, "文稿只读")?;
@@ -516,7 +516,7 @@ impl LiveDoc {
             let dx = x + (width - page_w) / 2.;
             let dy = y + (height - page_h) / 2.;
             Ok(format!(
-                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source} 图片（内嵌，无外部链接）。{mask}已读回核对位置 {x:.2},{y:.2} 磅，等比尺寸 {width:.2}×{height:.2} 磅，页面 {page_w}×{page_h} 磅，图片相对页面中心偏移 ({dx:.2},{dy:.2}) 磅。未保存"
+                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source} 图片（内嵌，无外部链接）。{mask}已读回核对位置 {x:.2},{y:.2} 磅，等比尺寸 {width:.2}×{height:.2} 磅，页面 {page_w}×{page_h} 磅，图片相对页面中心偏移 ({dx:.2},{dy:.2}) 磅。"
             ))
         }
     }

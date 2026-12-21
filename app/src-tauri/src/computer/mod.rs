@@ -21,7 +21,7 @@ mod ask;
 pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
-mod live_todo;
+pub(crate) mod live_todo;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_asset;
 #[cfg(any(windows, target_os = "macos"))]
@@ -1491,7 +1491,19 @@ async fn execute_loop(
             if is_live && let Some(w) = root {
                 live_commands::expose(&mut round_tools,w,true);
             }
-            if let Some(doc) = &live_doc { doc.expose(&mut round_tools); }
+            if let Some(doc) = &live_doc {
+                let start = round_tools.as_array().unwrap().len();
+                doc.expose(&mut round_tools);
+                if is_live {
+                    let signatures = round_tools.as_array().unwrap()[start..].iter().map(|t| {
+                        let f = &t["function"];
+                        let args = f["parameters"]["properties"].as_object().unwrap().keys()
+                            .filter(|k| *k != "snapshot_id").cloned().collect::<Vec<_>>().join(",");
+                        format!("{}({args})", f["name"].as_str().unwrap())
+                    }).collect::<Vec<_>>();
+                    checkpoint.document_tools.insert(target_app.to_owned(), signatures.join("、"));
+                }
+            }
         }
         if dialog {
             #[cfg(windows)]
@@ -1501,7 +1513,7 @@ async fn execute_loop(
         if is_live && !dialog && refresh.is_none() {
             // Only consume work completed in parallel with the bound observation.
             if let Some(job)=preview.take() {
-                if job.is_finished() && !crate::live::has_additions(app,task_id) {
+                if job.is_finished() {
                     if let Ok(Some(catalog))=job.await {
                         trace.event("browser_preloaded",json!({"images":catalog.count(),"duration_ms":catalog.ms}));
                         checkpoint.preloaded=Some(catalog);
@@ -1543,17 +1555,6 @@ async fn execute_loop(
                 && let Some(read)=observer::initial_read(target_app,&round_tools) {
                 return Ok(read);
             }
-            let mut supplemented = false;
-            if is_live {
-                if let Some((text,pace)) = crate::live::take_addition(app, task_id) {
-                    supplemented = true;
-                    trace.event("voice_supplement_applied", json!({}));
-                    checkpoint.todo.receive(&text,pace);
-                    #[cfg(windows)]
-                    {preview=None;checkpoint.preloaded=None;titles=None;}
-                    msgs.push(json!({"role":"user","content":text}));
-                }
-            }
             let mut preview_frame = None;
             if let (Some(v), Some(obs)) = (&vision, &last_obs)
                 && Some(obs.target) == surface && obs.snapshot_id != 0 {
@@ -1569,7 +1570,7 @@ async fn execute_loop(
             }
             if is_live {
                 if let Some(batch)=checkpoint.pending_batch.take() {
-                    if !dialog && !supplemented && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
+                    if !dialog && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
                         trace.event("batch_resumed",json!({"id":batch.parent.id,"completed":batch.outputs.len(),"snapshot":snapshot_id}));
                         let call=batch.parent.clone();
                         resume=Some(batch);
@@ -1619,6 +1620,12 @@ async fn execute_loop(
                 #[cfg(windows)]
                 if let Some(catalog)=&checkpoint.preloaded && !dialog {
                     resources.push_str(&catalog.hint);
+                }
+                #[cfg(windows)]
+                for (name, tools) in &checkpoint.document_tools {
+                    if name != target_app || dialog {
+                        resources.push_str(&format!("\n{name} 的文档工具（绑定该窗口，其他窗口的快照无效）{tools}。"));
+                    }
                 }
                 if checkpoint.feedback.requests == 0 {
                     if let Ok(desktop) = app.path().desktop_dir() {
@@ -1770,11 +1777,6 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
-                    if crate::live::has_additions(app,task_id) {
-                        trace.event("answer_deferred", json!({"reason":"new_input"}));
-                        round += 1;
-                        continue;
-                    }
                     if !checkpoint.todo.complete() {
                         trace.event("answer_deferred", json!({"reason":"open_items"}));
                         msgs.push(json!({"role":"assistant","content":answer}));
@@ -1811,6 +1813,7 @@ async fn execute_loop(
                 failures = 0;
                 if is_live && resume.is_none() {
                     checkpoint.todo.pace(&calls);
+                    if flight.is_none() { checkpoint.memory.record_memos(&calls); }
                 }
                 msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                 if resume.is_none() {
@@ -1847,33 +1850,22 @@ async fn execute_loop(
                     let prior_ui = batch_ui_snapshot.take().filter(|_| step.number > 1);
                     if step.number <= 1 { outputs.clear(); }
                     let mut fields = json!({});
-                    use live_batch::Effect;
-                    let mut effect = Effect::Unverified;
                     let skipped = |reason: &str, detail: Option<&str>| {
                         trace.record("tool_skipped", json!({"id": c.id, "tool": c.name, "reason": reason}),
                             || json!({"message": detail, "args": c.json()}));
                     };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
-                    // Only compatible append decisions reach this queue. Corrections
-                    // invalidate the run itself. Never finish over an unheard addition.
-                    if is_live && crate::live::has_additions(app,task_id)
-                        && matches!(c.name.as_str(), "finish" | "ask_user" | "replan") {
-                        skipped("new_input",None);
-                        step.reply(msgs,"收到用户补充，请先合并要求再收尾。");
-                        flight.take();
-                        break;
-                    }
                     let tool = round_tools.as_array().into_iter().flatten().find(|t| t["function"]["name"] == c.name);
                     // Focus belongs to actions on a specific window. A file preview, for
                     // example, can take focus without invalidating a clipboard operation.
-                    let window_bound = is_live && surface.is_some() && tool.is_some_and(|t| {
-                        (t["function"]["parameters"]["properties"].get("snapshot_id").is_some()
-                            && (c.name!="image_asset" || c.json()["source"]=="window"))
-                            || matches!(c.name.as_str(), "observe" | "run_steps" | "verify_state" | "open_url"
-                                | "web_image" | "read_text" | "live_marks"
-                                | "window_control" | "menu_select" | "file_dialog" | "wait_for" | "app_command")
-                    });
+                    let snapshot_arg = tool.is_some_and(|t| t["function"]["parameters"]["properties"].get("snapshot_id").is_some())
+                        && (c.name != "image_asset" || c.json()["source"] == "window");
+                    let needs_view = snapshot_arg || (personal && c.name == "open_url")
+                        || matches!(c.name.as_str(), "run_steps" | "web_image" | "live_marks");
+                    let window_bound = is_live && surface.is_some() && tool.is_some() && (needs_view
+                        || matches!(c.name.as_str(), "observe" | "verify_state" | "open_url"
+                            | "menu_select" | "file_dialog" | "wait_for" | "app_command"));
                     #[cfg(windows)]
                     let window_bound = window_bound || (is_live && native.direct(&c.name));
                     if window_bound && root.map(live_window::active) != surface {
@@ -1941,7 +1933,6 @@ async fn execute_loop(
                     }
                     if is_live && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
-                        if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.as_ref().err()}));
                         if let Err(reason) = change {
@@ -1952,9 +1943,6 @@ async fn execute_loop(
                         }
                     }
                     let prior_snapshot = snapshot_id;
-                    // A spoken supplement may have arrived after this window was bound.
-                    let goal = checkpoint.todo.current_goal(goal).to_owned();
-                    let goal = goal.as_str();
                     #[cfg(windows)]
                     if window_bound
                         && let (Some(home), Some(previous)) = (root, surface)
@@ -1989,9 +1977,6 @@ async fn execute_loop(
                     }
                     // Acquire once, immediately before an operation that consumes
                     // the driver snapshot. Never rebind an explicit stale ID.
-                    let needs_view = matches!(c.name.as_str(), "run_steps" | "read_text" | "web_image" | "live_marks")
-                        || (personal && c.name == "open_url")
-                        || tool.is_some_and(|t| t["function"]["parameters"]["properties"].get("snapshot_id").is_some());
                     if window_bound && needs_view && args["snapshot_id"].is_null()
                         && let Some(w) = surface {
                         if last_obs.is_none()
@@ -2004,7 +1989,7 @@ async fn execute_loop(
                             trace.event("snapshot_acquired",json!({"snapshot":snapshot_id,"for":c.name}));
                         }
                         if let Some(o) = last_obs.as_ref().filter(|o|o.target == w && o.snapshot_id != 0)
-                            && tool.is_some_and(|t|t["function"]["parameters"]["properties"].get("snapshot_id").is_some()) {
+                            && snapshot_arg {
                             args["snapshot_id"] = json!(o.snapshot_id);
                         }
                     }
@@ -2028,7 +2013,6 @@ async fn execute_loop(
                     let (ok, mut tool_out) = match c.name.as_str() {
                         #[cfg(windows)]
                         "list_windows" if is_live => {
-                            effect = Effect::Read;
                             let name = args["app_name"].as_str().unwrap_or_default().to_string();
                             let screens = app.available_monitors().unwrap_or_default();
                             let text = tokio::task::spawn_blocking(move || platform::live_windows(&name, &screens))
@@ -2037,7 +2021,6 @@ async fn execute_loop(
                         }
                         #[cfg(not(windows))]
                         "list_windows" if is_live => {
-                            effect = Effect::Read;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_owned();
                             match tokio::task::spawn_blocking(move || platform::app_windows(&name)).await {
                                 Ok(Ok((app, windows))) => (true, extra::format_windows(&app, &windows)),
@@ -2049,7 +2032,6 @@ async fn execute_loop(
                         "new_workbook" if is_live => {
                             match window_ops::LiveDoc::new_workbook(stop.clone()).await {
                                 Ok((window, name)) => {
-                                    effect = Effect::Read;
                                     checkpoint.next_window = Some(("Excel".into(), window));
                                     fields = json!({"name":name,"saved":false});
                                     (true,format!("已新建 Excel 工作簿「{name}」，将自动切换并核对。"))
@@ -2061,10 +2043,9 @@ async fn execute_loop(
                         "new_presentation" if is_live => {
                             match window_ops::LiveDoc::new_presentation(stop.clone()).await {
                                 Ok((window, name)) => {
-                                    effect = Effect::Read;
                                     checkpoint.next_window = Some(("PowerPoint".into(), window));
                                     fields = json!({"name":name,"slides":1,"saved":false});
-                                    (true,format!("已新建并核对 PowerPoint 草稿「{name}」，有一页空白幻灯片，尚未保存。将自动切换并读取文稿，首次保存用 document_output(mode=save_as)。"))
+                                    (true,format!("已新建并核对 PowerPoint 草稿「{name}」，有一页空白幻灯片。将自动切换并读取文稿。"))
                                 }
                                 Err(e) => (false,e),
                             }
@@ -2072,9 +2053,6 @@ async fn execute_loop(
                         "switch_app" if is_live => {
                             match live_window::destination(app, task_id, &args, &checkpoint.visited, stop).await {
                                 Ok((next, w)) => {
-                                    effect = if live_window::visible(w) && live_window::active(w)==w {
-                                        Effect::Window
-                                    } else {Effect::Unverified};
                                     let text = format!("已切换到 {next}。之前窗口的控件与坐标失效。");
                                     checkpoint.next_window = Some((next, w));
                                     (true, text)
@@ -2182,7 +2160,6 @@ async fn execute_loop(
                             }
                         }
                         "observe" => {
-                            effect = Effect::Read;
                             #[cfg(windows)]
                             let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
@@ -2271,6 +2248,7 @@ async fn execute_loop(
                                         if let Some(d)=&live_dialog {format!("{}\n{text}",d.hint())}else{text}
                                     }else if is_live && let Some(submission)=checkpoint.dialog_result.as_ref(){
                                         if let Some(receipt)=submission.receipt(){
+                                            checkpoint.dialog_result = None;
                                             observer.native_verified(&receipt);
                                             format!("{receipt}\n{text}")
                                         }else{format!("已提交保存，文件尚未写完。请等待后重新观察，禁止重复下载。\n{text}")}
@@ -2342,11 +2320,10 @@ async fn execute_loop(
                                 snapshot_id += 1;
                                 refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                 native.window_changed();
-                                let follow = pending.peek().map_or(flight.is_some(),|s|window_ops::LiveDoc::handles(&s.call.name));
+                                let follow = pending.peek().is_none_or(|s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
                                     Ok((text, data, next)) => {
                                         native_receipt = true;
-                                        effect = Effect::document(&data);
                                         chained_doc=next;
                                         fields = data;
                                         if chained_doc.is_some() { fields["snapshot_id"]=args["snapshot_id"].clone(); }
@@ -2379,12 +2356,12 @@ async fn execute_loop(
                             let verified_edit = is_live && native.verifies_edit(n);
                             let result=native.execute(&mut last_obs,&batch,stop,&mut observer,&mut progress);
                             document_context=None;
-                            if result.0 && verified_edit { fields["edit_verified"] = json!(true); effect=Effect::Verified; }
+                            if result.0 && verified_edit { fields["edit_verified"] = json!(true); }
                             native_receipt = true;
                             // Rebind the verified native edit before the next in-batch
                             // document action, regardless of which Office adapter ran.
                             if is_live && result.0 && last_obs.is_none()
-                                && pending.peek().map_or(flight.is_some(), |s| window_ops::LiveDoc::handles(&s.call.name))
+                                && pending.peek().is_none_or(|s| window_ops::LiveDoc::handles(&s.call.name))
                                 && let Some(doc) = live_doc.take()
                             {
                                 chained_doc = doc.after_native_edit(stop.clone()).await;
@@ -2471,7 +2448,7 @@ async fn execute_loop(
                                 terminal(true, question);
                                 step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
                                 end_step(app, task_id, &step_id, true, 0);
-                                return Err("等待用户回答".into());
+                                return Ok(question.to_owned());
                             }
                             (false, "请明确需要用户回答的问题。".into())
                         }
@@ -2547,7 +2524,6 @@ async fn execute_loop(
                         "image_asset" => {
                             match image_asset::acquire(&args, last_obs.as_ref(), checkpoint.edits.clone(), stop.clone()).await {
                                 Ok((text, data, preview)) => {
-                                    effect=Effect::asset(&args,&data);
                                     fields = data;
                                     next_image = preview;
                                     (true,text)
@@ -2575,7 +2551,6 @@ async fn execute_loop(
                                     if is_live && args.get("image_ref").is_some() && let Some(catalog)=&checkpoint.preloaded {
                                         catalog.remember(&mut checkpoint.deliveries);
                                     }
-                                    effect=Effect::asset(&args,&data);
                                     fields = data; next_image = preview; (true, s)
                                 },
                                 Err(e) => (false, e),
@@ -2594,9 +2569,6 @@ async fn execute_loop(
                             .await
                             {
                                 Ok(Ok((s,generation))) => {
-                                    effect = if read { Effect::Read }
-                                        else if args.get("html").is_none() && args.get("rtf").is_none() { Effect::Verified }
-                                        else { Effect::Unverified };
                                     fields["clipboard_generation"]=json!(generation);
                                     (true, s)
                                 },
@@ -2644,7 +2616,6 @@ async fn execute_loop(
                             Err(error) => error.tool_output(),
                         },
                         "inspect_files" => {
-                            effect = Effect::Read;
                             let args = args.clone();
                             let flag = stop.clone();
                             match tokio::task::spawn_blocking(move || file_info::inspect(&args, &flag)).await {
@@ -2686,7 +2657,7 @@ async fn execute_loop(
                                 r
                             }
                         }
-                        "read_text" => match { effect=Effect::Read; actions::snapshot(last_obs.as_ref(), &args) } {
+                        "read_text" => match actions::snapshot(last_obs.as_ref(), &args) {
                             Ok(obs) if obs.target.is_desktop() => (false, "桌面观察不能 read_text：先 observe 具体应用再读".into()),
                             #[cfg(any(target_os = "macos", windows))]
                             Ok(obs) => {
@@ -2763,7 +2734,6 @@ async fn execute_loop(
                             else if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
                         crate::kit::MORE if is_live => {
-                            effect = Effect::Read;
                             let names: Vec<_> = args["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
                                 .filter(|n| round_tools.as_array().is_some_and(|list| list.iter().any(|t| t["function"]["name"] == *n)))
                                 .collect();
@@ -2772,10 +2742,8 @@ async fn execute_loop(
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
                         "update_plan" if is_live => {
-                            effect = Effect::Read;
                             match checkpoint.todo.update(&args) {
                                 Ok(message) => {
-                                    crate::live::plan(app,task_id,checkpoint.todo.plan());
                                     trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
                                     (true, message)
                                 }
@@ -2849,9 +2817,8 @@ async fn execute_loop(
                     }
                     if observer.supervised() && !ok { undo.clear(); }
                     #[cfg(windows)]
-                    if is_live && !dialog && !progress::read_only(&c.name){
+                    if is_live && !dialog {
                         dialog_trail.action(last_obs.as_ref().filter(|_|ok),&c.name,&args);
-                        checkpoint.dialog_result=None;
                     }
                     // Track the actual foreground, including switches made by
                     // the user or by a delayed application launch.
@@ -2906,13 +2873,9 @@ async fn execute_loop(
                                 .map(|w| (w.pid,w.id,snapshot_id))
                         });
                         native.after(&c.name,ok,current);
-                        // In Live the document is tied to the observed
-                        // window and snapshot, not a classification of the last tool.
-                        // Native operations independently check that state at use.
                         if is_live {
-                            if !switched && !dialog && (live_doc.is_some() || native_receipt)
-                                && ((last_obs.is_none() && document_context.is_none()) || snapshot_id != prior_snapshot)
-                                && c.name != "observe" && refresh.is_none()
+                            if !switched && !dialog && last_obs.is_none() && document_context.is_none()
+                                && (live_doc.is_some() || native_receipt) && refresh.is_none() && chained_doc.is_none()
                             {
                                 snapshot_id += 1;
                                 refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
@@ -2958,7 +2921,7 @@ async fn execute_loop(
                             "id": c.id, "tool": c.name, "ok": ok, "duration_ms": tool_elapsed.as_millis(),
                             "apply_ms":applied_at.saturating_sub(dispatch_ready).as_millis(),
                             "postprocess_ms":tool_elapsed.saturating_sub(applied_at).as_millis(),
-                            "effect":effect, "window_switched": switched, "snapshot": snapshot_id, "screenshot": next_image.is_some(),
+                            "window_switched": switched, "snapshot": snapshot_id, "screenshot": next_image.is_some(),
                             "control_count": observed.map(|obs| obs.elements.len()),
                             "driver_snapshot": observed.and_then(|obs| obs.driver_snapshot_id.as_deref()),
                             "geometry": observed.map(|obs| json!({"rect": obs.geometry.rect, "scale": obs.geometry.scale})),
@@ -2973,14 +2936,7 @@ async fn execute_loop(
                     }
                     if is_live {
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
-                        // A failed final action is not a delivery. A successful retry replaces it.
-                        if !ok || !matches!(c.name.as_str(), "observe" | "update_plan") {
-                            checkpoint.report = (!ok).then_some(crate::live::Phase::Blocked);
-                        }
-                        #[cfg(not(windows))]
-                        let native_receipt = false;
-                        let has_facts = native_receipt || !fields.as_object().is_none_or(|m|m.is_empty());
-                        checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()), &gestures, tool_elapsed);
+                        checkpoint.feedback.record(target_app, &c.name, ok, Some(tool_out.as_str()), &gestures, tool_elapsed);
                     }
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
@@ -3007,11 +2963,11 @@ async fn execute_loop(
                         };
                         if final_reply {
                             checkpoint.todo.pace(&ext.calls);
+                            checkpoint.memory.record_memos(&ext.calls);
                             flight.take();
                         }
                         if let Some(plan)=ext.plan {
                             let change=checkpoint.todo.update(&plan);
-                            if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                             trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                                 json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                         }
@@ -3026,12 +2982,21 @@ async fn execute_loop(
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
+                    #[cfg(windows)]
+                    if is_live && !switched && !dialog && pending.peek().is_none() && flight.is_none()
+                        && native_receipt && last_obs.is_none() && let Some(mut doc) = chained_doc.take()
+                    {
+                        doc.snapshot = snapshot_id;
+                        document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
+                        live_doc = Some(doc);
+                        refresh = None;
+                    }
                     if is_live && ok && !switched && pending.peek().is_none() && flight.is_none()
                         && surface.is_some() && let Some(options) = step.after_wait(true) {
                         refresh = Some(LiveCheckpoint::read_window(
                             format!("call_live_after_wait_{}_{steps}", checkpoint.generation), target_app, options));
                     }
-                    if is_live && ok && checkpoint.next_window.is_some() && live_batch::handoff(&c.name) && step.number>0
+                    if is_live && ok && checkpoint.next_window.is_some() && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
                         if let Some(batch)=live_batch::Continuation::after(step,pending,outputs) {
                             trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
@@ -3043,12 +3008,7 @@ async fn execute_loop(
                         && let Some(report)=step.success().filter(|v| !v.is_null()) {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
-                        if crate::live::has_additions(app,task_id) {
-                            trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":"new_input"}));
-                            continue;
-                        }
                         if checkpoint.todo.on_success(ok, &report) {
-                            crate::live::plan(app,task_id,checkpoint.todo.plan());
                             trace.record("plan_updated",json!({"id":c.id,"conditional":true}),||json!({"todo":checkpoint.todo}));
                             if let Ok(summary) = checkpoint.todo.finish(&report) {
                                 checkpoint.report = Some(crate::live::Phase::Done);
@@ -3103,6 +3063,9 @@ async fn execute_loop(
                                 {"type": "image_url", "image_url": {"url": url}}
                             ]
                         });
+                        if is_live && fields["asset"].is_string() {
+                            attachment["_live_asset"] = fields["asset"].clone();
+                        }
                         if is_live && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") {
                             attachment["_live_snapshot"] = json!(snapshot_id);
                             if let Some(obs) = &last_obs && obs.snapshot_id == snapshot_id {

@@ -238,7 +238,7 @@ pub(super) fn expose(tools: &mut Value, w: WindowTarget, file: bool) {
     }
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({"type":"function","function":{"name":"app_command",
-            "description":"对当前焦点或选区执行应用命令。精确编辑优先用文档工具。仅按用户要求保存或另存。",
+            "description":"对当前焦点或选区执行应用命令。仅按用户要求保存或另存。",
             "parameters":{"type":"object","properties":{"snapshot_id":{"type":"integer"},"command":{"type":"string","enum":names}},"required":["command","snapshot_id"],"additionalProperties":false}}}));
     }
 }

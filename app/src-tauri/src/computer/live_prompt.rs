@@ -211,6 +211,7 @@ pub(super) fn project(
         }
         if let Some(fields) = item.as_object_mut() {
             fields.remove("_live_snapshot");
+            fields.remove("_live_asset");
             fields.remove("_live_reference");
             fields.remove("_live_window");
             if let Some(ms) = fields.remove("_live_frame_ms").and_then(|v| v.as_i64())

@@ -61,9 +61,6 @@ impl Images {
             .map(|e| e.png.clone())
             .ok_or_else(|| format!("会话里没有图片 {source}，请查阅当前素材清单。"))
     }
-    pub(super) fn available(&self) -> bool {
-        !self.list.is_empty()
-    }
     pub(super) fn describe(&self) -> String {
         if self.list.is_empty() {
             return String::new();
@@ -72,7 +69,6 @@ impl Images {
         for e in &self.list {
             out.push_str(&format!("\n{} [{}] {}", e.id, e.origin, e.description));
         }
-        out.push_str("\n有 insert_picture 时直接传 source=图片编号。其他应用用 image_asset(source=编号,copy=true) 配合粘贴，或 save_as 后导入。");
         out
     }
 }
@@ -337,12 +333,9 @@ pub(super) async fn acquire(
             result.push_str(&format!("已写入 {dest}，逐字节回读与{kind}一致。"));
         }
         if a["copy"] == true {
-            let receipt = crate::kit::clip::write_image(&img)
-                .and_then(|_| crate::kit::clip::verify_image(&img))
-                .map_err(|e| format!("{result}复制未确认。{e}"))?;
-            data["clipboard_rgba_match"] = json!(true);
+            crate::kit::clip::write_image(&img).map_err(|e| format!("{result}复制失败。{e}"))?;
             data["clipboard_generation"] = json!(crate::kit::clip::generation());
-            result.push_str(&receipt);
+            result.push_str("已写入剪贴板。");
         }
         let hint = transfer::image_facts(&img, &mut data);
         let desc = format!(

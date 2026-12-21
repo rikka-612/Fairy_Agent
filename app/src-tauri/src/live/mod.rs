@@ -378,31 +378,6 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
     }
 }
 
-pub(crate) fn has_additions(app: &AppHandle, key: &str) -> bool {
-    app.state::<Service>()
-        .0
-        .lock()
-        .unwrap()
-        .session
-        .as_ref()
-        .is_some_and(|s| s.has_additions(key))
-}
-
-pub(crate) fn take_addition(app: &AppHandle, key: &str) -> Option<(String, Option<bool>)> {
-    let service = app.state::<Service>();
-    let mut host = service.0.lock().unwrap();
-    let s = host.session.as_mut()?;
-    let addition = s.addition(key)?;
-    let _ = app.emit("live:state", s.view());
-    Some(addition)
-}
-
-pub(crate) fn plan(app: &AppHandle, key: &str, items: serde_json::Value) {
-    if let Some(s) = app.state::<Service>().0.lock().unwrap().session.as_mut() {
-        s.plan(key, items);
-    }
-}
-
 pub(crate) fn voice_end(app: &AppHandle, session: u64, id: &str) {
     close_mic(app, session, id, false);
 }

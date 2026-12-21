@@ -21,7 +21,6 @@ struct Turn {
     input: Option<String>,
     starts: VecDeque<usize>,
     focus: Option<WindowTarget>,
-    interrupted: bool,
 }
 #[derive(Default)]
 pub(crate) struct LiveCheckpoint {
@@ -52,6 +51,8 @@ pub(crate) struct LiveCheckpoint {
     #[cfg(windows)]
     pub(super) document: Option<std::path::PathBuf>,
     #[cfg(windows)]
+    pub(super) document_tools: std::collections::BTreeMap<String, String>,
+    #[cfg(windows)]
     pub(super) published: window_ops::Published,
     #[cfg(windows)]
     pub(super) dialog_result: Option<window_ops::dialog::Submission>,
@@ -80,8 +81,7 @@ impl LiveCheckpoint {
         &mut self,
         goal: &str,
         target: Option<WindowTarget>,
-        interrupted: bool,
-        responsive: Option<bool>,
+        items: Option<Vec<super::live_todo::Item>>,
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
@@ -89,17 +89,13 @@ impl LiveCheckpoint {
         {
             self.preloaded = None;
         }
-        if !interrupted {
-            self.steps = 0;
-            self.elapsed = Duration::ZERO;
-            self.todo.responsive = false;
-            self.feedback = Default::default();
-        }
-        self.todo.receive(goal, responsive);
+        self.steps = 0;
+        self.elapsed = Duration::ZERO;
+        self.feedback = Default::default();
+        self.todo.receive(goal, items);
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
-        turn.interrupted = interrupted;
         self.report = None;
         self.question = None;
         self.blocked = None;
@@ -132,9 +128,6 @@ impl LiveCheckpoint {
                     *start -= trim;
                 }
             }
-            if state.interrupted {
-                self.messages.push(json!({"role":"user","content":"（系统）用户在执行中补充了要求。以新要求为准，保留已产生的结果，先核对未确认的操作。"}));
-            }
             self.messages.push(json!({"role":"user","content":line}));
         }
         self.drop_old_images();
@@ -146,6 +139,7 @@ impl LiveCheckpoint {
     fn drop_old_images(&mut self) {
         for message in &mut self.messages {
             if message["role"] == "user"
+                && message["_live_asset"].is_null()
                 && message["content"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))
@@ -420,6 +414,34 @@ pub(crate) async fn run_live(
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn handoff_keeps_asset_and_model_note_without_replaying_old_screen() {
+        use super::super::{live_batch, live_prompt};
+        let mut cp = LiveCheckpoint::default();
+        let calls = [crate::llm::ToolCall {
+            name: "switch_app".into(),
+            args: json!({"app_name":"Editor","memo":"img1 是未裁剪的原图"}).to_string(),
+            ..Default::default()
+        }];
+        cp.memory.record_memos(&calls);
+        let args = live_batch::dispatch(&calls, &json!([]), true)[0].args(&[]).unwrap();
+        assert_eq!(args, json!({"app_name":"Editor"}));
+        cp.messages = vec![
+            json!({"role":"system","content":"rules"}),
+            json!({"role":"user","_live_snapshot":1,"content":[{"type":"image_url","image_url":{"url":"screen"}}]}),
+            json!({"role":"user","_live_asset":"img1","content":[{"type":"image_url","image_url":{"url":"asset"}}]}),
+        ];
+        cp.drop_old_images();
+        let mut input = live_prompt::project(&cp.messages, Default::default(), None, 0, false, None, None);
+        let mut resources = String::new();
+        cp.memory.project(&mut input, &mut resources, Default::default());
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["content"][0]["image_url"]["url"], "asset");
+        assert!(input[1].get("_live_asset").is_none());
+        assert!(resources.contains("img1 是未裁剪的原图"));
+    }
+
     #[test]
     fn returning_to_an_app_does_not_resume_the_old_task() {
         let mut cp = LiveCheckpoint::default();
@@ -439,19 +461,19 @@ mod tests {
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"initial"}),
         ];
-        cp.receive("initial", None, false, None);
+        cp.receive("initial", None, None);
         cp.prepare(initial.clone());
         cp.messages
             .push(json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}));
         cp.messages
             .push(json!({"role":"tool","tool_call_id":"a","content":"receipt"}));
-        cp.receive("用户已挪动标题", None, true, None);
+        cp.receive("用户已挪动标题", None, None);
         cp.prepare(initial.clone());
         assert_eq!(cp.messages[..2], initial[..]);
         assert_eq!(cp.messages[3]["content"], "receipt");
         assert_eq!(cp.messages[4]["tool_call_id"], "b");
         assert!(
-            cp.messages[6]["content"]
+            cp.messages[5]["content"]
                 .as_str()
                 .unwrap()
                 .contains("已挪动标题")

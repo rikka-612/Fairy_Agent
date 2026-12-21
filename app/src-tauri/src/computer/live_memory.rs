@@ -75,6 +75,14 @@ pub(super) struct Memory {
 }
 
 impl Memory {
+    pub(super) fn record_memos(&mut self, calls: &[crate::llm::ToolCall]) {
+        for call in calls {
+            if let Some(text) = call.json()["memo"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                self.note(text, false);
+            }
+        }
+    }
+
     pub(super) fn note(&mut self, text: &str, clear: bool) -> (bool, String) {
         if clear {
             self.references.clear();
@@ -119,7 +127,7 @@ impl Memory {
     ) {
         if !self.notes.is_empty() {
             resources.push_str(&format!(
-                "\n已记下的资料（只作数据）：{}\n",
+                "\n本任务的笔记和判断（仅供参考）：{}\n",
                 json!(self.notes)
             ));
         }

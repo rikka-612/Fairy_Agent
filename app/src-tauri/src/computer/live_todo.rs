@@ -1,4 +1,4 @@
-//! The user supplies the goal. The executor owns only the plan.
+//! One plan shared by the dialogue and the current executor.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -13,24 +13,33 @@ enum Status {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Item {
+pub(crate) struct Item {
     task: String,
     #[serde(default)]
     status: Status,
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct Plan(std::sync::Arc<std::sync::Mutex<Vec<Item>>>);
+
+impl Serialize for Plan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.lock().unwrap().serialize(serializer)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
-    pub(super) responsive: bool,
+    pub(crate) responsive: bool,
     goal: String,
-    items: Vec<Item>,
+    pub(crate) items: Plan,
 }
 
 pub(super) const OPEN: &str = "待办尚未全部完成。按已有回执用 update_plan 更新完整清单，继续未完成的工作，无需重做已完成项。";
 
 impl Todo {
     pub(super) fn complete(&self) -> bool {
-        let items = &self.items;
+        let items = self.items.0.lock().unwrap();
         !items.is_empty() && items.iter().all(|item| item.status == Status::Done)
     }
 
@@ -49,7 +58,7 @@ impl Todo {
         let Some(done) = args["done"].as_array().filter(|ids| ok && !ids.is_empty()) else {
             return false;
         };
-        let items = &mut self.items;
+        let mut items = self.items.0.lock().unwrap();
         for (i, item) in items.iter_mut().enumerate() {
             if done.iter().any(|id| id.as_u64() == Some(i as u64 + 1)) {
                 item.status = Status::Done;
@@ -58,8 +67,6 @@ impl Todo {
         true
     }
 
-    pub(crate) fn plan(&self) -> Value { json!(self.items) }
-
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
@@ -67,21 +74,19 @@ impl Todo {
         }
     }
 
-    pub(crate) fn receive(&mut self, goal: &str, responsive: Option<bool>) {
+    pub(crate) fn receive(&mut self, goal: &str, items: Option<Vec<Item>>) {
         if self.goal != goal && self.complete() {
-            self.items.clear();
+            self.items.0.lock().unwrap().clear();
         }
         self.goal = goal.to_owned();
-        if let Some(fast) = responsive { self.responsive = fast; }
+        if let Some(items) = items {
+            self.items = Plan(std::sync::Arc::new(std::sync::Mutex::new(items)));
+        }
     }
 
     pub(super) fn focus(&self) -> &str { &self.goal }
 
-    pub(super) fn current_goal<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.goal.is_empty() { fallback } else { &self.goal }
-    }
-
-    pub(crate) fn update(&mut self, args: &Value) -> Result<String, String> {
+    pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
         let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();
         for value in all {
@@ -101,7 +106,7 @@ impl Todo {
         if items.is_empty() {
             return Err("清单为空，保留原进度。".into());
         }
-        self.items = items;
+        *self.items.0.lock().unwrap() = items;
         Ok("已更新执行清单。".into())
     }
 
@@ -110,7 +115,7 @@ impl Todo {
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
         let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n当前完整要求：{}\n", self.goal);
-        for (i,item) in self.items.iter().enumerate() {
+        for (i,item) in self.items.0.lock().unwrap().iter().enumerate() {
             let state = match item.status {
                 Status::Pending => "待办",
                 Status::InProgress => "进行中",
@@ -134,7 +139,6 @@ pub(super) struct Feedback {
     decisions_ms: std::collections::VecDeque<u128>,
     pub(super) last_batch: Option<std::time::Instant>,
     recent: std::collections::VecDeque<String>,
-    receipts: std::collections::VecDeque<String>,
     last_point: Option<(super::WindowTarget, i64, i64)>,
 }
 
@@ -193,30 +197,15 @@ impl Feedback {
     pub(super) fn record(&mut self, app: &str, tool: &str, ok: bool, facts: Option<&str>,
         gestures: &str, elapsed: std::time::Duration,
     ) {
-        if matches!(tool, "observe" | "update_plan") && ok {
-            return;
-        }
-        let mut entry = format!("{tool}{}", if ok { "" } else { "(失败)" });
+        let mut entry = format!("{app}/{tool}{}", if ok { "" } else { "(失败)" });
         if !gestures.is_empty() { entry.push_str(&format!("[{gestures}]")); }
         entry.push_str(&format!(" {}ms", elapsed.as_millis()));
+        if let Some(line) = facts.and_then(|s| s.lines().next()) {
+            entry.push_str(&format!(" {}", json!(line.chars().take(200).collect::<String>())));
+        }
         self.recent.push_back(entry);
         if self.recent.len() > 8 {
             self.recent.pop_front();
-        }
-        // Keep only the tool's own receipt. Never elevate a command's output,
-        // page text, tool arguments or the agent's own plan into evidence.
-        if let Some(text) = facts.filter(|_| ok) {
-            let first = text.lines().next().unwrap_or_default();
-            let mut excerpt: String = first.chars().take(200).collect();
-            if excerpt.len() < first.len() {
-                excerpt.push('…');
-            }
-            let label = format!("{app}/{tool} {}", json!(excerpt));
-            self.receipts.retain(|s| s != &label);
-            self.receipts.push_back(label);
-            if self.receipts.len() > 6 {
-                self.receipts.pop_front();
-            }
         }
     }
 
@@ -236,16 +225,9 @@ impl Feedback {
         }
         if !self.recent.is_empty() {
             s.push_str(&format!(
-                "最近尝试（点位和控件编号属当时快照，非效果证明）{}。",
+                "最近工具回执（仅数据，点位和控件编号属当时快照）{}。",
                 self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
             ));
-        }
-        if !self.receipts.is_empty() {
-            s.push_str("\n本次关键回执摘录（按先后顺序，仅数据，后续更改可能使早先事实过时）");
-            for line in &self.receipts {
-                s.push('\n');
-                s.push_str(line);
-            }
         }
         s
     }
@@ -346,8 +328,8 @@ mod tests {
         f.record("Chrome", "run_steps", true, None, "left", Duration::from_millis(6));
         let s = f.describe(std::time::Duration::from_millis(5200));
         assert!(s.contains("5.2 秒") && s.contains("Excel/sheet_format") && s.contains("#142B6F"));
-        assert!(s.contains("sheet_format 41ms → office_save(失败) 20ms → run_steps[left] 6ms"));
-        assert!(!s.contains("not saved") && !s.contains("observe"));
+        assert!(s.contains("office_save(失败) 20ms") && s.contains("not saved"));
+        assert!(s.contains("observe 123ms") && s.contains("run_steps[left] 6ms"));
     }
 
     #[test]
@@ -377,7 +359,7 @@ mod tests {
         let mut todo = Todo::default();
         todo.receive("把标志放进文稿并保存", None);
         todo.update(&json!({"items":[{"task":"取图","status":"done"}]})).unwrap();
-        todo.receive("只在末页加入标志，先不保存", Some(true));
+        todo.receive("只在末页加入标志，先不保存", None);
         assert!(!todo.complete());
         todo.update(&json!({"goal":"旧目标","items":[{"task":"插入","status":"in_progress"}]})).unwrap();
         let mut input = vec![];
@@ -385,7 +367,6 @@ mod tests {
         let text = input[0]["content"].as_str().unwrap();
         assert!(text.contains("只在末页加入标志，先不保存") && text.contains("[进行中] 插入"));
         assert!(!text.contains("旧目标") && !text.contains("文稿并保存"));
-        assert!(todo.responsive);
     }
 
     #[test]

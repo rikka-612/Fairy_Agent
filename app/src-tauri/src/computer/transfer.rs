@@ -193,7 +193,7 @@ fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
         Some(
             item["url"]
                 .as_str()
-                .ok_or("这张图没有可下载的地址，请用浏览器复制图片")?,
+                .ok_or("这张图没有可下载的地址")?,
         )
     } else {
         None
@@ -242,7 +242,7 @@ async fn fetch(src: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "系统网络请求失败")?;
     if !resp.status().is_success() {
         return Err(format!(
-            "图片请求返回 {}，请改用浏览器复制图片",
+            "图片请求返回 {}",
             resp.status()
         ));
     }
@@ -405,14 +405,13 @@ pub(super) async fn web_image(
             data["file_bytes_match"] = json!(true);
             summary.push_str(&format!("已逐字节核对落盘 PNG，{bytes} 字节。"));
             summary.push_str(&format!(
-                "已下载到 {}。若要求复制文件本身，直接用 clipboard_write(files=[该完整路径])，无需切换窗口。",
+                "已下载到 {}。",
                 path.display()
             ));
         }
         if copy {
             crate::kit::clip::write_image(&img)?;
-            summary.push_str(&crate::kit::clip::verify_image(&img)?);
-            data["clipboard_rgba_match"] = json!(true);
+            summary.push_str("已写入剪贴板。");
             data["clipboard_generation"] = json!(crate::kit::clip::generation());
         }
         let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
@@ -420,7 +419,7 @@ pub(super) async fn web_image(
         let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
         data["staged"] = json!("web");
         data["asset"] = json!(id);
-        summary.push_str(&format!("已暂存为 {id}。可直接 insert_picture(source={id})，或用 image_asset 复制、另存。"));
+        summary.push_str(&format!("已暂存为 {id}。可跨窗口直接用作 source。"));
         Ok::<_,String>(((summary, data, preview), decoded, encoded))
     }).await.map_err(|e|e.to_string())?;
     trace.event("web_image_timing",json!({

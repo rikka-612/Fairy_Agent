@@ -192,7 +192,6 @@ impl Trail {
         name: &str,
         args: &Value,
     ) {
-        self.last = None;
         if name == "run_steps"
             && let Some(mut step) = args["steps"].as_array().and_then(|a| a.last()).cloned()
             && let Ok(Some((op, params))) = super::super::actions::step_tool_and_params(&mut step)
@@ -204,6 +203,7 @@ impl Trail {
         if !matches!(name, "click" | "ax_press") {
             return;
         }
+        self.last = None;
         let Some(obs) = obs else { return };
         let target = obs
             .elements
@@ -399,7 +399,7 @@ impl Dialog {
         let buttons = self.buttons.iter().map(|(_, _, s)| s).collect::<Vec<_>>();
         let data = json!({"title":self.title,"buttons":buttons,"filename":self.edit.as_ref().map(|(_,s)|s)});
         format!(
-            "已绑定系统对话框。{mode}。当前数据{data}。文件选择优先用 dialog_file，下载未指定路径时用 downloads，默认保留建议文件名。不要重启下载或另开资源管理器。其他弹窗先读提示再操作，不能擅自覆盖、删除或放弃修改。"
+            "已绑定系统对话框。{mode}。当前数据{data}。不能擅自覆盖、删除或放弃修改。"
         )
     }
     pub(in crate::computer) fn expose(&self, tools: &mut Value) {
@@ -525,7 +525,7 @@ impl Dialog {
                 None
             };
             Ok((
-                "已向当前对话框提交选择，请核对下一窗口和实际结果，勿重复提交。".to_string(),
+                "已向当前对话框提交选择。".to_string(),
                 receipt,
             ))
         })

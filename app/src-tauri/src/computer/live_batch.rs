@@ -96,10 +96,11 @@ impl Step {
             && let Some(params) = args.as_object_mut()
         {
             params.remove("plan");
-            params.remove("responsive");
         }
         if let Some(params) = args.as_object_mut() {
             params.remove("on_success");
+            params.remove("memo");
+            params.remove("responsive");
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
@@ -257,7 +258,7 @@ pub(super) fn stream_prefix(mut call: ToolCall, tools: &Value, has_next: bool) -
     .then_some(call)
 }
 
-fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
+fn parts(call: &ToolCall, _tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
     if call.name != "run_steps" {
         return Ok(None);
     }
@@ -276,34 +277,15 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
     // The UI driver also advertises {name:{...}}. Models generalize this
     // notation to application tools. Normalize against the live catalog
     // before choosing a dispatcher so the UI driver never rejects them.
-    let mut after_handoff = false;
-    let canonical = steps
-        .iter()
-        .map(|step| {
-            let deferred = after_handoff;
-            after_handoff |= step["tool"].as_str().is_some_and(handoff)
-                || step
-                    .as_object()
-                    .is_some_and(|m| m.len() == 1 && m.keys().any(|k| handoff(k)));
-            let Some(fields) = step.as_object().filter(|m| m.len() == 1) else {
-                return Cow::Borrowed(step);
-            };
-            let (name, params) = fields.iter().next().unwrap();
-            if name != "tool"
-                && !ui_action(name)
-                && (deferred
-                    || tools
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|t| t["function"]["name"].as_str() == Some(name.as_str())))
-            {
-                Cow::Owned(json!({"tool": name, "args": params}))
-            } else {
-                Cow::Borrowed(step)
-            }
-        })
-        .collect::<Vec<_>>();
+    let canonical = steps.iter().map(|step| {
+        if let Some(m) = step.as_object().filter(|m| m.len() == 1)
+            && let Some((name, params)) = m.iter().next()
+            && name != "tool" && params.is_object() && !ui_action(name)
+        {
+            return Cow::Owned(json!({"tool": name, "args": params}));
+        }
+        Cow::Borrowed(step)
+    }).collect::<Vec<_>>();
     let steps = &canonical;
     let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
     if steps.is_empty() {
@@ -314,22 +296,9 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
     }
     let mut calls = Vec::with_capacity(steps.len());
     let ends_waiting = steps.last().is_some_and(|step| step["tool"] == "wait");
-    let mut deferred = false;
     for (i, step) in steps.iter().enumerate() {
         let (tool, params) = match name(step) {
             Some(n) if !ui_action(&n) => {
-                if !deferred
-                    && !tools
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|t| t["function"]["name"] == n)
-                {
-                    return Err(format!(
-                        "第 {} 步工具 {n} 当前不可用，整批尚未执行。",
-                        i + 1
-                    ));
-                }
                 let params = step.get("args").cloned().unwrap_or_else(|| json!({}));
                 if !params.is_object()
                     || step
@@ -352,7 +321,6 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
                 ("run_steps".into(), ui)
             }
         };
-        deferred |= handoff(&tool);
         calls.push(ToolCall {
             id: format!("{}-{}", call.id, i + 1),
             name: tool,
@@ -361,16 +329,6 @@ fn parts(call: &ToolCall, tools: &Value) -> Result<Option<Vec<ToolCall>>, String
         });
     }
     Ok(Some(calls))
-}
-
-pub(super) fn handoff(tool: &str) -> bool {
-    matches!(
-        tool,
-        "switch_app"
-            | "open_url"
-            | "new_presentation"
-            | "new_workbook"
-    )
 }
 
 // A keyboard action can follow a window handoff without referring to the old view.
@@ -385,8 +343,7 @@ fn uses_view(value: &Value) -> bool {
     }
 }
 
-/// Only an explicit handoff can carry a suffix. The normal segment startup
-/// binds, focuses and observes the destination before looking at this queue.
+// The executor queues a suffix only after an actual window handoff.
 pub(super) struct Continuation {
     pub parent: ToolCall,
     pub outputs: Vec<Value>,
@@ -399,7 +356,7 @@ impl Continuation {
         tail: impl Iterator<Item = Step>,
         outputs: Vec<Value>,
     ) -> Option<Self> {
-        if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
+        if step.number == 0 || step.number >= step.total {
             return None;
         }
         let tail: Vec<_> = tail.collect();
@@ -434,43 +391,6 @@ impl Continuation {
             step.error = stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned());
         }
         std::mem::take(&mut self.tail)
-    }
-}
-
-/// Diagnostic detail from the adapter, independent of the tool success flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub(super) enum Effect {
-    Read,
-    Window,
-    Verified,
-    Unverified,
-}
-
-impl Effect {
-    pub fn document(fields: &Value) -> Self {
-        if fields["output_verified"] == true
-            || (fields["saved"] == true && fields["path"].is_string())
-            || fields["edit_verified"] == true
-        {
-            Self::Verified
-        } else {
-            Self::Unverified
-        }
-    }
-    pub fn asset(args: &Value, fields: &Value) -> Self {
-        let copied = fields["clipboard_rgba_match"] == true;
-        let saved = fields["file_bytes_match"] == true;
-        if (args["copy"] == true || args["action"] == "copy") && !copied
-            || args["save_as"].is_string() && !saved
-        {
-            Self::Unverified
-        } else if saved || copied {
-            Self::Verified
-        } else if fields["asset"].is_string() {
-            Self::Read
-        } else {
-            Self::Unverified
-        }
     }
 }
 
@@ -523,24 +443,13 @@ pub(super) fn describe(tools: &mut Value) {
     };
     for entry in list.iter_mut() {
         let f = &mut entry["function"];
-        if matches!(
-            f["name"].as_str(),
-            Some(
-                "run_steps"
-                    | "switch_app"
-                    | "web_image"
-                    | "image_asset"
-                    | "clipboard_write"
-                    | "document_output"
-                    | "office_save"
-                    | "document_save"
-            )
-        ) {
-            f["parameters"]["properties"]["on_success"] = json!({
+        if let Some(props) = f["parameters"]["properties"].as_object_mut() {
+            props.insert("memo".into(), json!({"type":"string","description":"可选。对已有结果的简短判断，可注明对象或素材编号。本任务跨窗口保留。"}));
+            props.insert("on_success".into(), json!({
                 "type":"object","description":"本次成功即可交付时填写。done 是本次成功后可标为完成的待办编号，从 1 开始。",
                 "properties":{"summary":{"type":"string"},"done":{"type":"array","items":{"type":"integer","minimum":1}}},
                 "required":["summary","done"]
-            });
+            }));
         }
     }
     let Some(batch) = list
@@ -668,7 +577,7 @@ mod tests {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "plan":{"items":["插图"]},"on_success":{"summary":"完成"},
+              "plan":{"items":["插图"]},"on_success":"完成",
               "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
@@ -701,7 +610,7 @@ mod tests {
         let mut args = tail[0].args(&batch.outputs).unwrap();
         assert_eq!(args["source"], "img3");
         assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
-        assert_eq!(tail[1].success().unwrap()["summary"], "完成");
+        assert_eq!(tail[1].success().unwrap(), "完成");
         for step in tail {
             step.reply(&mut messages, "ok");
         }
@@ -778,21 +687,8 @@ mod tests {
     }
 
     #[test]
-    fn document_effect_records_confirmed_edits() {
-        assert_eq!(Effect::document(&json!({"saved":true})), Effect::Unverified);
-        assert_eq!(
-            Effect::document(&json!({"saved":true,"path":"a"})),
-            Effect::Verified
-        );
-        assert_eq!(
-            Effect::document(&json!({"edit_verified":true})),
-            Effect::Verified
-        );
-    }
-
-    #[test]
     fn on_success_is_separate_from_tool_arguments_and_diagnostics() {
-        let args = json!({"action":"copy","on_success":{"summary":"已复制"}});
+        let args = json!({"action":"copy","on_success":"已复制"});
         let calls = [ToolCall {
             name: "web_image".into(),
             args: args.to_string(),
@@ -800,11 +696,7 @@ mod tests {
         }];
         let steps = dispatch(&calls, &json!([]), true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
-        assert_eq!(steps[0].success().unwrap()["summary"], "已复制");
-        assert_eq!(
-            Effect::asset(&args, &json!({"asset":"img1"})),
-            Effect::Unverified
-        );
+        assert_eq!(steps[0].success().unwrap(), "已复制");
     }
 
     #[test]
@@ -822,13 +714,11 @@ mod tests {
                        json!({"x":0,"y":0,"w":1000,"h":1000})] {
             let args = preview(region, " ");
             assert_eq!(args, json!({"source":"img2","preview":true}));
-            assert_eq!(Effect::asset(&args, &json!({"asset":"img2"})), Effect::Read);
         }
         let crop = json!({"x":0,"y":10,"w":500,"h":400});
         let args = preview(crop.clone(), "picture.png");
         assert_eq!(args["region"], crop);
         assert_eq!(args["save_as"], "picture.png");
-        assert_eq!(Effect::asset(&args, &json!({"asset":"img2"})), Effect::Unverified);
         let invalid = json!({"x":0,"y":0,"w":0,"h":500});
         assert_eq!(preview(invalid.clone(), "")["region"], invalid);
     }

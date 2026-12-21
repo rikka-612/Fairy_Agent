@@ -93,6 +93,6 @@ impl LiveDoc {
             _ => return Err("该应用无可恢复操作".into()),
         };
         log.undo.remove(pos);
-        Ok(format!("已撤销 Fairy 最近的局部修改，未保存。{result}"))
+        Ok(format!("已撤销 Fairy 最近的局部修改。{result}"))
     }
 }

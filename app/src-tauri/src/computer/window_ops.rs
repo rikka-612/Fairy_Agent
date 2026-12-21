@@ -151,7 +151,6 @@ struct Scope {
     path: PathBuf,
     kind: Kind,
     epoch: u64,
-    pdf: bool,
     adaptive: bool,
     stamp: [u8; 32],
     published: Published,
@@ -180,7 +179,7 @@ impl Scope {
     fn help(&self) -> &'static str {
         if !self.memory { return self.kind.adapter().help; }
         match self.kind {
-            Kind::Word => "编辑前台 Word，不保存。paragraphs 按从 1 开始的段号写入正文，可从末段的下一号连续追加多段，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。纯排版优先 word_format，禁止把样式值写入正文。",
+            Kind::Word => "编辑前台 Word，不保存。paragraphs 按从 1 开始的段号写入正文，可从末段的下一号连续追加多段，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。",
             Kind::Sheet => "编辑前台 Excel，不保存。只写空白单元格，A1:Z128 内用 values 和 formulas，区间公式只填首行，支持同批设置格式和图表。",
             Kind::Deck => "编辑前台 PowerPoint，不保存。replace 按页号.图形号替换指定文本框，append 追加含 title 和 body 的页面，format 设置文字属性。",
             _ => unreachable!("in-memory scopes are only issued for Office"),
@@ -388,7 +387,6 @@ impl Channel {
             epoch: 0,
             stamp: [0; 32],
             published: self.published.clone(),
-            pdf: self.pdf_allowed(path),
             adaptive: self.adaptive,
         };
         let stop = stop.clone();
@@ -399,32 +397,6 @@ impl Channel {
         self.probe = Some(rx);
         self.started += 1;
     }
-    fn pdf_allowed(&self, path: &Path) -> bool {
-        // The destination is always derived from the bound deck, never from
-        // model output. can_export also requires that it does not yet exist.
-        if !self.routing {
-            return false;
-        }
-        let pdf = path.with_extension("pdf");
-        let Some(file) = pdf.to_str() else { return false };
-        self.goal.split(['。', '！', '？', '\n', ';', '；']).any(|part| {
-            let text = part.to_lowercase();
-            if !text.contains("pdf") || ["不要", "不用", "不需要", "无需", "不能", "禁止", "别", "勿", "not ", "don't", "never "]
-                .iter().any(|word| text.contains(word)) {
-                return false;
-            }
-            let exact = part.match_indices(file).any(|(start,_)| {
-                let end = start + file.len();
-                part[..start].chars().next_back().is_none_or(|c| c.is_whitespace() || "\"“'：:".contains(c))
-                    && part[end..].chars().next().is_none_or(|c| c.is_whitespace() || "\"”',，。".contains(c))
-            });
-            let sibling = ["同名", "same name", "same filename", "same base name"].iter().any(|s| text.contains(s))
-                && ["导出", "另存", "保存为", "export", "save"].iter().any(|s| text.contains(s))
-                && !text.contains(".pdf") && !text.contains(['/', '\\']);
-            exact || sibling
-        })
-    }
-
     /// When a UIA provider times out, a successful, independently bound
     /// read-only adapter can still describe the document. This observation
     /// supplies no GUI IDs, screenshot, keyboard focus or driver snapshot.
@@ -706,7 +678,6 @@ impl Channel {
             memory: false,
             pid: t.pid,
             id: t.id,
-            pdf: self.pdf_allowed(&path),
             adaptive: self.adaptive,
             path,
             kind,
@@ -814,7 +785,6 @@ mod tests {
             path: PathBuf::from("work.txt"),
             kind: Kind::Document,
             epoch: 1,
-            pdf: false,
             adaptive: false,
             stamp: [0; 32],
             published: Published::default(),
@@ -859,22 +829,5 @@ mod tests {
         let batch = c.batch("sheet_update", &json!({"snapshot_id":7,"values":{"C1":"中国官网"}}));
         assert_eq!(batch,json!({"snapshot_id":7,"steps":[{"sheet_update":{"values":{"C1":"中国官网"}}}]}));
     }
-    #[test]
-    fn pdf_must_match_user_named_sibling() {
-        let mut c = scoped();
-        c.routed("please save /samples/temp.pdf.bak");
-        let deck = Path::new("/samples/temp.pptx");
-        assert!(!c.pdf_allowed(deck));
-        c.routed("please save /samples/temp.pdf");
-        assert!(c.pdf_allowed(deck));
-        assert!(!c.pdf_allowed(Path::new("/samples/other.pptx")));
-        for goal in ["另导出同目录同名 PDF。", "Export a PDF with the same name", "保存到 “/samples/temp.pdf”"] {
-            c.routed(goal);
-            assert!(c.pdf_allowed(deck), "{goal}");
-        }
-        for goal in ["不要导出同名 PDF", "查看同名 PDF", "export PDF to /other with same name", "导出 other.pdf"] {
-            c.routed(goal);
-            assert!(!c.pdf_allowed(deck), "{goal}");
-        }
-    }
+
 }

@@ -37,7 +37,7 @@ impl Catalog {
             let f = &mut tool["function"];
             f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
             f["description"] = json!(
-                "用配对扩展的 image_ref 直接读取指定网页原图，保留当前文稿和快照。SVG 自动转 PNG。stage 返回可在同批插入的 asset，copy 写入剪贴板并核对像素，download 另存 PNG。"
+                "用配对扩展的 image_ref 直接读取指定网页原图，保留当前文稿和快照。SVG 自动转 PNG。stage 返回可在同批插入的 asset，copy 写入剪贴板，download 另存 PNG。"
             );
             let p = &mut f["parameters"];
             if let Some(props) = p["properties"].as_object_mut() {

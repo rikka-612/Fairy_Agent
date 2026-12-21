@@ -501,7 +501,6 @@ mod tests {
             path: dir.join("source.ai"),
             kind: Kind::Illustrator,
             epoch: 1,
-            pdf: false,
             adaptive: true,
             stamp: [4; 32],
             published: Published::default(),
@@ -567,7 +566,6 @@ fn synthetic_document_only() {
             Kind::Photoshop
         },
         adaptive: true,
-        pdf: false,
         epoch: 1,
         stamp: [0; 32],
         published: Published::default(),

@@ -18,7 +18,7 @@ pub(in crate::computer) struct LiveDoc {
     target: WindowTarget,
     kind: Kind,
     state: Value,
-    snapshot: u64,
+    pub(in crate::computer) snapshot: u64,
     office: Option<(Scope, String)>,
     edits: super::super::SharedEdits,
 }
@@ -198,7 +198,7 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value, fields: &mut Value
         if let Ok(mut log) = live.edits.lock() {
             log.blank_slide = Some((live.identity(), new.int("SlideID")?, n));
         }
-        return Ok(format!("已插入空白第 {i} 页，未保存"));
+        return Ok(format!("已插入空白第 {i} 页"));
     }
     let i = index("slide")?;
     let slide = slides.result("Item", vec![i.into()])?;
@@ -219,7 +219,7 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value, fields: &mut Value
                     && fill.numeric("Transparency")? == 0.,
                 "幻灯片背景色未确认",
             )?;
-            return Ok(format!("已读回第 {i} 页纯色背景 {color}，未添加形状，未保存"));
+            return Ok(format!("已读回第 {i} 页纯色背景 {color}，未添加形状"));
         }
         "move" => {
             let dest = index("to")?;
@@ -249,7 +249,7 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value, fields: &mut Value
         _ => return Err("无效幻灯片操作".into()),
     }
     Ok(format!(
-        "已核对第 {i} 页 {op}，当前共 {} 页，未保存",
+        "已核对第 {i} 页 {op}，当前共 {} 页",
         slides.int("Count")?
     ))
 }
@@ -302,7 +302,7 @@ fn word_format(doc: &Dispatch, args: &Value) -> Res<String> {
         "正文已改变，停止后续操作",
     )?;
     Ok(format!(
-        "已核对 Word 格式 {}，范围 {}，正文未变，未执行保存。",
+        "已核对 Word 格式 {}，范围 {}，正文未变。",
         typography::snapshot(&range, false),
         args["scope"]
     ))
@@ -322,7 +322,6 @@ fn office_view(
         path: state["full"].as_str()?.into(),
         kind,
         epoch: snapshot,
-        pdf: false,
         adaptive: false,
         stamp: [0; 32],
         published: Default::default(),
@@ -440,69 +439,42 @@ impl LiveDoc {
             .map_err(|e| e.to_string())?
     }
     pub(in crate::computer) fn hint(&mut self, channel: &mut Channel) -> String {
-        let mut location = self.state["full"]
+        let location = self.state["full"]
             .as_str()
             .map(|path| format!("当前文件（数据）{path}。\n"))
             .unwrap_or_default();
-        if self.kind != Kind::Folder
-            && let Some(schema) = self.output_schema()
-        {
-            location.push_str(&format!(
-                "document_output 可用模式 {}，location=beside 表示同目录，stem 是不含扩展名的文件名。\n",
-                schema["mode"]["enum"]
-            ));
-        }
         match self.kind {
             Kind::Folder => format!(
-                "当前文件夹（仅数据）{}。可用 image_batch 直接批量处理该目录的图片。",
+                "当前文件夹（仅数据）{}。",
                 self.state["full"]
             ),
             Kind::Illustrator | Kind::Photoshop if self.state["view"]["fileOnly"] == true => {
                 format!(
-                    "{location}当前文档对象较多，仅提供文件操作。数据 {}。原位保存用 document_save，首次保存或另存用 document_output。",
+                    "{location}当前文档对象较多，仅提供文件操作。数据 {}。",
                     self.state["view"]
                 )
             }
             Kind::Illustrator | Kind::Photoshop => format!(
-                "{location}当前画板（仅数据）{}。{}canvas_update 支持批量编辑，坐标相对画板左上。",
+                "{location}当前画板（仅数据）{}。坐标相对画板左上。",
                 self.state["view"]
                     .to_string()
                     .chars()
                     .take(12000)
                     .collect::<String>(),
-                "canSave 为 true 时可用 document_save 原位保存。首次保存、另存或导出用 document_output。"
             ),
             _ => {
                 let mut text = location;
-                if self.edits.lock().is_ok_and(|log| log.images.available()) {
-                    text.push_str("已有会话图片。可直接 insert_picture(source=图片编号)。");
-                }
-                if self.can_restore() {
-                    text.push_str("若要求撤销 Fairy 的修改，使用 restore_edit，避免撤销用户输入。");
-                }
                 if let Some(ids) = self.state["slides"].as_array() {
                     text.push_str(&format!(
-                        "演示文稿名 {}，共 {} 页，宽高 {} 磅。卡片排版直接用 slide_cards 自动避让已有对象并检查文字溢出。对象预览（仅数据，前12页最多60项，页号、ID、类型13为图片、左、上、宽、高、文字）\n{}\n",
+                        "演示文稿名 {}，共 {} 页，宽高 {} 磅。对象预览（仅数据，前12页最多60项，页号、ID、类型13为图片、左、上、宽、高、文字）\n{}\n",
                         self.state["name"],ids.len(),
                         self.state["size"],self.state["objects"]
                     ));
                 }
-                text.push_str(
-                    "可用 image_batch 批量处理同目录图片，office_save 原位保存，document_output 首次保存、另存或导出。",
-                );
-                if self.kind == Kind::Word {
-                    text.push_str(
-                        "排版首选 word_format，字体名放入 style.font，禁止把格式名输入正文。",
-                    );
-                }
                 if let Some((scope, data)) = self.office.take() {
                     channel.routing = true;
-                    text.push_str(&format!(
-                        "当前文档可直接使用 {}，{}\n{}\n",
-                        scope.kind.tool(),
-                        scope.help(),
-                        data
-                    ));
+                    text.push_str(&data);
+                    text.push('\n');
                     channel.view = Some(scope);
                 }
                 text
@@ -522,7 +494,7 @@ impl LiveDoc {
             required.push("snapshot_id");
             list.push(json!({"type":"function","function":{"name":name,"description":help,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}}));
         };
-        if self.can_restore() {
+        if matches!(self.kind, Kind::Sheet | Kind::Word) {
             add(
                 "restore_edit",
                 "仅用户明确要撤销 Fairy 的最近一次局部修改时使用，按记录恢复当前工作表的单元格或 Word 文字。保留其他手工修改。",
@@ -564,7 +536,7 @@ impl LiveDoc {
                 match self.kind {
                     Kind::Sheet => "按 width 磅等比嵌入图片，左上角放在当前 Excel 工作表第 index 行、第 column 列。可用图片编号或 clipboard。",
                     Kind::Word => "在 Word 第 index 段后按 width 磅等比嵌入图片。可用图片编号或 clipboard。",
-                    _ => "按 width 磅等比嵌入 PPT 第 index 页，省略 left、top 即自动居中，读回核对位置和尺寸。优先用图片编号或 clipboard，不必切回来源窗口。",
+                    _ => "按 width 磅等比嵌入 PPT 第 index 页，省略 left、top 即自动居中，读回核对位置和尺寸。",
                 },
                 props,
                 req,
@@ -579,7 +551,8 @@ impl LiveDoc {
         if self.kind == Kind::Folder {
             return;
         }
-        if let Some(props) = self.output_schema() {
+        {
+            let props = self.output_schema();
             add(
                 "document_output",
                 "仅用户要求文件输出时使用。save_as 首次保存或另存，自动显示并保持打开新文件。重复 open_file 可能导致文件占用。原文件不覆盖。png 导出画板、合成图或 PowerPoint 单页（指定 slide），pdf 导出整个 Office 文档，均不切换文件。location 可直接用 desktop、documents、pictures、downloads 或 beside（原文件所在目录）。返回实际路径 path 和文件大小 bytes，可在同一次 run_steps 中接续其他工具。",
@@ -588,27 +561,18 @@ impl LiveDoc {
             );
         }
         if matches!(self.kind, Kind::Illustrator | Kind::Photoshop) {
-            if self.can_save() {
-                add(
-                    "document_save",
-                    "保存当前 Illustrator 或 Photoshop 原文件。只保存，不编辑或关闭，读回保存状态。",
-                    json!({}),
-                    vec![],
-                );
-            }
-            if self.state["view"]["fileOnly"] == true {
-                return;
-            }
+            add(
+                "document_save",
+                "保存当前已有路径的 Illustrator 或 Photoshop 原文件。只保存，不编辑或关闭。",
+                json!({}),
+                vec![],
+            );
             let ai = self.kind == Kind::Illustrator;
-            let mut props = json!({"steps":adobe::live_steps(ai)});
-            if self.can_save() {
-                props["save"] = json!({"type":"boolean","description":"仅用户明确要求保存当前原文件时设 true。只保存时传 steps=[]，另存或导出不要用此字段。"});
-            }
-            let mut req = vec!["steps"];
-            if self.state["key"] == "empty" {
-                props["create"] = json!({"type":"object","properties":{"w":{"type":"integer"},"h":{"type":"integer"}},"required":["w","h"],"additionalProperties":false});
-                req.push("create");
-            }
+            let props = json!({
+                "steps":adobe::live_steps(ai),
+                "save":{"type":"boolean","description":"仅用户要求原位保存时设 true。"},
+                "create":{"type":"object","properties":{"w":{"type":"integer"},"h":{"type":"integer"}},"required":["w","h"],"additionalProperties":false}
+            });
             add(
                 "canvas_update",
                 if ai {
@@ -617,20 +581,18 @@ impl LiveDoc {
                     "直接编辑当前 Photoshop 文档。无文档时 create 指定宽高（像素）。唯一图层名。delete(name) 删除指定图层。move_above/below 的 source 是参照层，rotate_canvas 用 90、-90 或 180 度，亮度对比度在 -100 到 100。"
                 },
                 props,
-                req,
+                vec!["steps"],
             );
         }
-        if matches!(self.kind, Kind::Word | Kind::Sheet | Kind::Deck)
-            && self.state["draft"] == false
-        {
+        if matches!(self.kind, Kind::Word | Kind::Sheet | Kind::Deck) {
             add(
                 "office_save",
-                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。XLSX 还会读回当前表图片锚点和尺寸，PPTX 按页序自动比对保存前后的页面、关系和图片，报告核对一致的原页，各文档均返回内嵌媒体像素，可结合插图位置回执核对交付。首次保存或另存请用 document_output。",
+                "原位保存当前本地 docx、xlsx、pptx 并核对保存状态和磁盘文件。XLSX 还会读回当前表图片锚点和尺寸，PPTX 按页序自动比对保存前后的页面、关系和图片，报告核对一致的原页，各文档均返回内嵌媒体像素。",
                 json!({}),
                 vec![],
             );
         }
-        if self.kind == Kind::Deck && self.state["slides"].is_array() {
+        if self.kind == Kind::Deck {
             add(
                 "slide_cards",
                 "在指定页自动排列 1 到 16 张可编辑圆角卡片，避开已有对象并检查溢出，必要时缩小字号。labels 为有序文字，columns 为列数。margin、gap 为磅，fill 为底色。",
@@ -639,7 +601,7 @@ impl LiveDoc {
             );
             add(
                 "slide_draw",
-                "卡片网格优先使用 slide_cards。在指定页批量新增可编辑文本框和图形，按从底到顶顺序。坐标为页面左上角起的磅数。text 类型需文字，其他图形需 fill 或 stroke (#RRGGBB)，可附带文字和 style。",
+                "在指定页批量新增可编辑文本框和图形，按从底到顶顺序。坐标为页面左上角起的磅数。text 类型需文字，其他图形需 fill 或 stroke (#RRGGBB)，可附带文字和 style。",
                 slides::draw_params(),
                 vec!["slide", "objects"],
             );
@@ -817,12 +779,12 @@ impl LiveDoc {
                     )?;
                     guard()?;
                     return Ok(format!(
-                        "已在当前画板执行 {}，{}。读回结构 {}",
+                        "已在当前画板执行 {}。{}读回结构 {}",
                         out["steps"],
                         if out["saved"] == true {
-                            "已核对原文件保存状态"
+                            "已核对原文件保存状态。"
                         } else {
-                            "未执行保存"
+                            ""
                         },
                         out["view"]
                             .to_string()
@@ -959,13 +921,21 @@ mod tests {
                     names.contains(&"insert_picture"),
                     matches!(kind, Kind::Deck | Kind::Word | Kind::Sheet)
                 );
+                if let Some(tool) = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "insert_picture") {
+                    let schema = &tool["function"]["parameters"];
+                    let mut expected = vec!["source", "index", "width"];
+                    if kind == Kind::Sheet { expected.push("column"); }
+                    expected.push("snapshot_id");
+                    assert_eq!(schema["required"], json!(expected));
+                    assert!(expected.iter().all(|k| schema["properties"].get(*k).is_some()));
+                }
                 let save = tools.as_array().unwrap().iter().any(|t| {
                     t["function"]["name"] == "office_save"
                         || t["function"]["parameters"]["properties"]
                             .get("save")
                             .is_some()
                 });
-                assert_eq!(save, existing);
+                assert!(save);
             }
         }
     }
@@ -1030,7 +1000,6 @@ mod tests {
                     id: 2,
                     pid: 1,
                     path: "draft".into(),
-                    pdf: false,
                     epoch: 1,
                     adaptive: false,
                     stamp: [0; 32],

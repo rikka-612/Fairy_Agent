@@ -631,7 +631,7 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
     require(saved.stamp() == expected.stamp(), "Word 修改后核对失败")?;
     Ok(format!(
         "Word {}并复读核对 {count} 项。段落、表格及样式符合预期。修改前格式 {previous}，核对后格式 {}。{}",
-        if s.memory { "已原位编辑，未保存" } else { "已保存" },
+        if s.memory { "已原位编辑" } else { "已保存" },
         plan["format"],
         saved.show()
     ))
@@ -748,7 +748,7 @@ pub(super) fn live_patch(doc: &Dispatch, args: &Value) -> Res<String> {
         "文字变化与预期不符，请核对，不要重试",
     )?;
     Ok(format!(
-        "已核对第 {i} 段 {action}，其余正文未变，未保存。目标内容 {}",
+        "已核对第 {i} 段 {action}，其余正文未变。目标内容 {}",
         json!(expected)
     ))
 }

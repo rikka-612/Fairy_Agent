@@ -956,13 +956,7 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
         [] => {
             let text = plain.filter(|s| !s.is_empty()).ok_or("缺少剪贴板内容")?;
             write_text(text)?;
-            if platform::read_text().as_deref() == Some(text) {
-                return Ok(format!(
-                    "已写入并读回核对剪贴板文字，{} 个字符，内容一致。",
-                    text.chars().count()
-                ));
-            }
-            return Err("已写入，但剪贴板读回的文字不一致，请核对，不要盲目重试。".into());
+            return Ok(format!("已写入剪贴板文字，{} 个字符。", text.chars().count()));
         }
         ["files"] if plain.is_none() => {
             let files: Vec<String> =
@@ -971,12 +965,8 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
                 return Err("需要已存在文件或目录的完整路径".into());
             }
             platform::write_files(&files)?;
-            let found = platform::read_files();
-            if found != files {
-                return Err("已写入，但无法确认文件列表，请核对剪贴板。".into());
-            }
             return Ok(format!(
-                "已写入并读回核对 {} 个文件：{}",
+                "已写入剪贴板 {} 个文件：{}",
                 files.len(),
                 files.join("\n").chars().take(4000).collect::<String>()
             ));
@@ -991,7 +981,7 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
                 return Err("读取期间剪贴板已更新，请重新核对".into());
             }
             write_image(&img)?;
-            return verify_image(&img);
+            return Ok(format!("已写入剪贴板图片 {}×{}。", img.width(), img.height()));
         }
         ["image_path"] if plain.is_none() => {
             let path = args["image_path"]
@@ -1001,7 +991,7 @@ pub(crate) fn write_content(args: &serde_json::Value) -> Result<String, String> 
             let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let img = crate::computer::transfer::decode(file)?;
             write_image(&img)?;
-            return verify_image(&img);
+            return Ok(format!("已写入剪贴板图片 {}×{}。", img.width(), img.height()));
         }
         [kind @ ("html" | "rtf")] => {
             let value = args[*kind]
@@ -1024,32 +1014,6 @@ pub(crate) fn generation() -> u64 {
 
 #[cfg(windows)]
 pub(crate) use platform::has_image;
-
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn verify_image(img: &image::DynamicImage) -> Result<String, String> {
-    if let Some(found) = current_image()
-        && found.width() == img.width()
-        && found.height() == img.height()
-    {
-        let pixels = found.into_rgba8();
-        let same = match img.as_rgba8() {
-            Some(original) => original == &pixels,
-            None => img.to_rgba8() == pixels,
-        };
-        if !same {
-            return Err("剪贴板图片尺寸相同，但读回的颜色或透明度有变化。".into());
-        }
-        let (lo, hi) = pixels.pixels().fold((255u8, 0u8), |(lo, hi), p| {
-            (lo.min(p[3]), hi.max(p[3]))
-        });
-        return Ok(format!(
-            "已复制到剪贴板并读回核对图片尺寸 {}×{} 像素。RGBA 像素逐一相同，透明度范围 {lo} 到 {hi}。",
-            pixels.width(),
-            pixels.height()
-        ));
-    }
-    Err("已写入图片，但未能读回相同尺寸，请检查剪贴板。".into())
-}
 
 /// The image on the clipboard right now, for tools that work on "the picture I copied".
 pub fn current_image() -> Option<image::DynamicImage> {
