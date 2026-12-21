@@ -1356,7 +1356,11 @@ impl Driver {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             if let Some(watch) = watch.as_deref_mut() {
-                watch.check(obs.target, &args["watch"]).map_err(not_sent)?;
+                // The driver payload is in pixels. Use the original window coordinates.
+                let click = matches!(tool, "click" | "double_click" | "right_click")
+                    .then(|| &args["steps"][i])
+                    .and_then(|s| s.get(tool).or_else(|| s.get("args")));
+                watch.check(obs.target, &args["watch"], click).map_err(not_sent)?;
                 watch.sent();
             }
             let now = tokio::time::Instant::now();

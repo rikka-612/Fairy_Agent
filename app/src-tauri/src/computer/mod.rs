@@ -1594,7 +1594,8 @@ async fn execute_loop(
                 // its accessibility tree. Bind UI controls only if used.
                 if personal && !dialog && round == 0 && last_obs.is_none()
                     && let (Some(v),Some(w))=(&vision,surface)
-                    && let Ok((_,frame,at))=v.read(w,None,None).await {
+                    && let Ok((_,frame,at,source))=v.read(w,None,None).await {
+                    trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
                     decision_frame=Some(at);
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器画面。坐标相对窗口 0..1000，控件和页面详情可按需读取。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
@@ -1981,7 +1982,7 @@ async fn execute_loop(
                     if matches!(c.name.as_str(), "click" | "drag" | "scroll" | "type_text" | "send_hotkey" | "ax_press" | "ax_set_value")
                         && let (Some(watch), Some(w)) = (&mut watch, surface)
                     {
-                        let verdict = watch.check(w, &Value::Null);
+                        let verdict = watch.check(w, &Value::Null, (c.name == "click").then_some(&args));
                         trace.event("visual_watch", watch.stats());
                         if let Err(reason) = verdict {
                             interrupted = true;
@@ -2533,7 +2534,7 @@ async fn execute_loop(
                         "recent_view" => {
                             if let (Some(v),Some(w))=(&vision,surface) {
                                 match v.read(w,args["before_input_ms"].as_u64(),None).await {
-                                    Ok((note,image,at))=>{
+                                    Ok((note,image,at,_))=>{
                                         if args["before_input_ms"].is_null() { live_view = Some(at); }
                                         view_at=Some(at);
                                         view_caption=Some(note.clone());
@@ -2845,27 +2846,6 @@ async fn execute_loop(
                         other => (false, format!("未知工具 {other}")),
                     };
 
-                    // Keep the driver's control binding. A Windows window-only
-                    // screenshot omits popup menus, so prefer a fresh desktop
-                    // sample over it for foreground Live observations.
-                    let wanted_frame = match c.name.as_str() {
-                        "observe" => args["include_screenshot"] != false,
-                        "run_steps" => !more_ui && args["observe"]["include_screenshot"] == true,
-                        _ => false,
-                    };
-                    if wanted_frame && ok && snapshot_id != prior_snapshot
-                        && (next_image.is_none() || (cfg!(windows) && is_live && args["delivery_mode"] != "background" && args["mode"] != "background"))
-                        && !stop.load(Ordering::SeqCst)
-                        && let (Some(v),Some(obs)) = (&vision,&last_obs)
-                        && Some(obs.target) == surface
-                        && let Ok((_,image,at)) = v.read(obs.target,None,Some(obs.capture.received.unwrap_or(started))).await
-                        && platform::window_geometry(obs.target).ok() == Some(obs.geometry)
-                    {
-                        let event = if next_image.is_some() { "foreground_frame" } else { "window_image_recovered" };
-                        trace.event(event,json!({"snapshot":snapshot_id,"tool":c.name}));
-                        next_image = Some(image);
-                        view_at = Some(at);
-                    }
                     let applied_at = started.elapsed();
                     if snapshot_id != prior_snapshot || last_obs.is_none() { live_view = None; }
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
@@ -2924,8 +2904,6 @@ async fn execute_loop(
                     }
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
                         && surface==Some(obs.target) && !obs.target.is_desktop() {
-                        let image = if readback.is_empty() { next_image.as_deref() } else { None };
-                        if let (Some(v),Some(url))=(&vision,image) {v.observed(obs.target,url);}
                         crate::live::observed(app, task_id, obs);
                     }
                     #[cfg(windows)]
@@ -3103,6 +3081,34 @@ async fn execute_loop(
                                 trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason}));
                             }
                         }
+                    }
+                    // Choose the pixels after controls, document and browser data are ready.
+                    // A plain observation can use samples taken during the read. An input
+                    // batch must use a frame taken after its last action, never its start.
+                    let wanted_frame = match c.name.as_str() {
+                        "observe" => args["include_screenshot"] != false,
+                        "run_steps" => !more_ui && args["observe"]["include_screenshot"] == true,
+                        _ => false,
+                    };
+                    if is_live && ok && !switched && snapshot_id != prior_snapshot
+                        && !stop.load(Ordering::SeqCst)
+                        && let (Some(v),Some(obs)) = (&vision,&last_obs)
+                        && Some(obs.target) == surface && !obs.target.is_desktop()
+                    {
+                        let begin = std::time::Instant::now();
+                        let since = if c.name == "observe" { started }
+                            else { obs.capture.received.unwrap_or(started + applied_at) };
+                        if wanted_frame && (next_image.is_none() || (cfg!(windows) && args["delivery_mode"] != "background" && args["mode"] != "background"))
+                            && let Ok((_,image,at,source)) = v.read(obs.target,None,Some(since)).await
+                            && platform::window_geometry(obs.target).ok() == Some(obs.geometry)
+                        {
+                            let event = if next_image.is_some() { "foreground_frame" } else { "window_image_recovered" };
+                            trace.event(event,json!({"snapshot":snapshot_id,"tool":c.name,"source":source,
+                                "age_ms":at.elapsed().as_millis(),"duration_ms":begin.elapsed().as_millis()}));
+                            next_image = Some(image);
+                            view_at = Some(at);
+                        }
+                        if readback.is_empty() && let Some(url) = &next_image { v.observed(obs.target,url); }
                     }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {

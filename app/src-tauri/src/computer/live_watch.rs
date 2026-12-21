@@ -24,6 +24,7 @@ pub(in crate::computer) struct Watch {
     checks: usize,
     comparisons: usize,
     last_change: Option<usize>,
+    stable_click: bool,
     pub(in crate::computer) responsive: bool,
     first_check_ms: Option<u128>,
     pub(in crate::computer) interrupted: bool,
@@ -39,6 +40,17 @@ fn region(spec: &Value) -> [usize; 4] {
         return whole;
     }
     [x, y, x + w, y + h]
+}
+
+// A tenth of each window dimension covers about 10 x 5 grid samples.
+fn click_bounds(p: &Value) -> Option<[usize; 4]> {
+    if p["from_zoom"] == true || !p["selector"].is_null() {
+        return None;
+    }
+    let start = |v: &Value| v.as_u64().filter(|&x| x <= 1000)
+        .map(|x| (x as usize).saturating_sub(50).min(900));
+    let (x, y) = (start(&p["x"])?, start(&p["y"])?);
+    Some([x, y, x + 100, y + 100])
 }
 
 fn difference(before: &Scene, after: &Scene, bounds: [usize; 4]) -> Option<usize> {
@@ -77,6 +89,7 @@ impl Watch {
             checks: 0,
             comparisons: 0,
             last_change: None,
+            stable_click: false,
             responsive: false,
             first_check_ms: None,
             interrupted: false,
@@ -119,14 +132,21 @@ impl Watch {
         &mut self,
         target: WindowTarget,
         spec: &Value,
+        click: Option<&Value>,
     ) -> Result<(), &'static str> {
-        self.check_at(target, spec, Instant::now())
+        self.check_input(target, spec, click, Instant::now())
     }
 
-    fn check_at(
+    #[cfg(test)]
+    fn check_at(&mut self, target: WindowTarget, spec: &Value, now: Instant) -> Result<(), &'static str> {
+        self.check_input(target, spec, None, now)
+    }
+
+    fn check_input(
         &mut self,
         target: WindowTarget,
         spec: &Value,
+        click: Option<&Value>,
         now: Instant,
     ) -> Result<(), &'static str> {
         if target != self.window || spec["expect"] == "free" {
@@ -228,6 +248,16 @@ impl Watch {
         if !failed {
             return Ok(());
         }
+        // Ignore unrelated loading only for an implicit first click. Honour
+        // explicit watches, time-sensitive batches and any local movement.
+        if self.first_send.is_none() && !self.responsive && spec.is_null()
+            && let Some(area) = click.and_then(click_bounds)
+            && difference(anchor, newest, area) == Some(0)
+            && difference(anchor, prior, area) == Some(0)
+        {
+            self.stable_click = true;
+            return Ok(());
+        }
         self.interrupted = true;
         Err(if self.first_send.is_none() {
             "决策期间画面已改变，本批尚未发送。请根据新画面重新决定。若只依赖局部，用 watch.region 指明；若操作与变化无关，可用 watch.expect=free。"
@@ -242,7 +272,7 @@ impl Watch {
         json!({"checks":self.checks,"anchor":self.anchor.is_some(),"comparisons":self.comparisons,
             "first_check_ms":self.first_check_ms,"responsive":self.responsive,
             "between_inputs":self.between_inputs,"last_age_ms":self.last_age_ms,"pairs":self.pairs,
-            "change_per_mille":self.last_change,"sent":self.first_send.is_some(),"interrupted":self.interrupted})
+            "stable_click":self.stable_click,"change_per_mille":self.last_change,"sent":self.first_send.is_some(),"interrupted":self.interrupted})
     }
 }
 
@@ -278,6 +308,18 @@ mod tests {
             scene(now, b),
         ]);
         (Watch::new(W, G, start, data), now)
+    }
+
+    #[test]
+    fn first_click_tolerates_only_unrelated_changes_in_both_samples() {
+        let click = json!({"x":750, "y":500});
+        let (mut watch, now) = sample_pair(20, 20);
+        assert!(watch.check_input(W, &Value::Null, Some(&click), now).is_ok());
+        assert!(watch.stable_click);
+        for (a, b, spec) in [(80,20,Value::Null), (20,80,Value::Null), (20,20,json!({"expect":"stable"}))] {
+            let (mut watch, now) = sample_pair(a, b);
+            assert!(watch.check_input(W, &spec, Some(&click), now).is_err());
+        }
     }
 
     #[test]

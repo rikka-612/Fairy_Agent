@@ -45,8 +45,15 @@ struct Timeline {
 impl Timeline {
     fn latest(&self, w: WindowTarget, g: WindowGeometry, now: Instant) -> Option<(Instant, Arc<String>)> {
         let (target, geometry, at, image) = self.ready.as_ref()?;
-        (*target == w && *geometry == g && now.saturating_duration_since(*at) <= FRESH)
-            .then(|| (*at, image.clone()))
+        if *target != w || *geometry != g || now.saturating_duration_since(*at) > FRESH {
+            return None;
+        }
+        // A menu can open while the previous JPEG is still being encoded.
+        if let Some(last) = self.scenes.back().filter(|s| s.at > *at) {
+            let encoded = self.scenes.iter().rev().find(|s| s.at == *at)?;
+            if changed(&encoded.grid, &last.grid) { return None; }
+        }
+        Some((*at, image.clone()))
     }
 
     fn trim(&mut self, now: Instant) {
@@ -212,7 +219,6 @@ impl Vision {
     }
 
     pub(super) fn preview(&self, obs: &super::Observation, since: Instant) -> Option<(Instant, Arc<String>)> {
-        if since.elapsed() <= FRESH { return None; }
         let latest = self.data.lock().unwrap().latest(obs.target, obs.geometry, Instant::now())?;
         (latest.0 > since && platform::is_foreground(obs.target)
             && platform::window_geometry(obs.target).ok() == Some(obs.geometry)).then_some(latest)
@@ -231,7 +237,7 @@ impl Vision {
         w: WindowTarget,
         ms: Option<u64>,
         not_before: Option<Instant>,
-    ) -> Result<(String, String, Instant), String> {
+    ) -> Result<(String, String, Instant, &'static str), String> {
         if let Some(ms) = ms {
             let data = self.data.lock().unwrap();
             let (key, age) = data.history(w, ms).ok_or("该时间没有此窗口的画面")?;
@@ -247,7 +253,7 @@ impl Vision {
                     "输入前 {age} ms 的历史画面，来自内存。可用时间点（毫秒）{times:?}。相邻请求可能命中同一帧。"
                 ),
                 key.preview.as_ref().clone(),
-                key.at,
+                key.at, "history",
             ));
         }
         let geometry = platform::window_geometry(w)?;
@@ -257,7 +263,7 @@ impl Vision {
         let usable = |at: Instant| not_before.is_none_or(|min| at >= min);
         if let Some((at, image)) = self.data.lock().unwrap().latest(w, geometry, Instant::now())
             && usable(at) {
-            return Ok(("当前窗口画面，来自本地采样。".into(), image.as_ref().clone(), at));
+            return Ok(("当前窗口画面，来自本地采样。".into(), image.as_ref().clone(), at, "preview"));
         }
         // The idle sampling interval can exceed FRESH. On a cache miss,
         // read this same window once without replacing driver control IDs.
@@ -268,7 +274,7 @@ impl Vision {
                 && let Some(bytes) = encode(&image, 1600)
                 && at.elapsed() <= FRESH
             {
-                return Some((at, url(&bytes)));
+                return Some((at, url(&bytes), "sample"));
             }
             if !platform::is_foreground(w) || platform::window_geometry(w).ok() != Some(geometry) {
                 return None;
@@ -278,7 +284,7 @@ impl Vision {
             let image = url(&encode(&crate::context::foreground_bgra(w.id, w.pid).ok()?, 1600)?);
             #[cfg(target_os = "macos")]
             let image = url(&encode(&crate::context::macos::window_image_by_id(w.id as u32)?, 1600)?);
-            Some((at, image))
+            Some((at, image, "capture"))
         })
             .await
             .map_err(|e| e.to_string())?;
@@ -287,14 +293,14 @@ impl Vision {
         {
             return Err("窗口或画面已变，请 observe".into());
         }
-        let (at, image) = capture.filter(|(at, _)| at.elapsed() <= FRESH)
+        let (at, image, source) = capture.filter(|(at, ..)| at.elapsed() <= FRESH)
             .or_else(|| self.data.lock().unwrap().latest(w, geometry, Instant::now())
-                .map(|(at, data)| (at, data.as_ref().clone())))
-            .filter(|(at,_)| usable(*at)).ok_or("未能取得足够新的窗口画面")?;
+                .map(|(at, data)| (at, data.as_ref().clone(), "preview")))
+            .filter(|(at,..)| usable(*at)).ok_or("未能取得足够新的窗口画面")?;
         Ok((
             "调用时的窗口画面，仅供阅读。".into(),
             image,
-            at,
+            at, source,
         ))
     }
 }
@@ -573,6 +579,20 @@ mod tests {
         assert!(state.latest(WindowTarget {id:3,..w},g,now).is_none());
         assert!(state.latest(w,WindowGeometry {scale:2.,..g},now).is_none());
     }
+    #[test]
+    fn a_changed_scene_invalidates_an_inflight_preview() {
+        let at = Instant::now();
+        let later = at + Duration::from_millis(100);
+        let window = WindowTarget { pid: 3, id: 42 };
+        let geometry = WindowGeometry { rect:(0.,0.,900.,600.), scale:1. };
+        let mut state = Timeline { ready:Some((window,geometry,at,Arc::new("old".into()))), ..Default::default() };
+        let scene = |at, color| Scene { window, geometry, at, grid:Arc::new(vec![[color;4]; 100]) };
+        state.scenes.extend([scene(at, 0), scene(later, 0)]);
+        assert!(state.latest(window,geometry,later).is_some());
+        state.scenes.push_back(scene(later, 255));
+        assert!(state.latest(window,geometry,later).is_none());
+    }
+
     #[test]
     fn delayed_preview_cannot_replace_newer_readback() {
         let data = Mutex::new(Timeline::default());
