@@ -22,6 +22,7 @@ pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
 mod live_todo;
+pub(crate) use live_todo::Plan;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_asset;
 #[cfg(any(windows, target_os = "macos"))]
@@ -1945,7 +1946,6 @@ async fn execute_loop(
                     }
                     if is_live && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
-                        if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                         if change.is_err() {receipts.invalidate();}
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
@@ -2792,7 +2792,6 @@ async fn execute_loop(
                             effect = Effect::Read;
                             match checkpoint.todo.update(&args) {
                                 Ok(message) => {
-                                    crate::live::plan(app,task_id,checkpoint.todo.plan());
                                     trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
                                     (true, message)
                                 }
@@ -3056,7 +3055,6 @@ async fn execute_loop(
                         }
                         if let Some(plan)=ext.plan {
                             let change=checkpoint.todo.update(&plan);
-                            if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                             if change.is_err(){receipts.invalidate();}
                             trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                                 json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));

@@ -1,6 +1,7 @@
 //! The user supplies the goal. The executor owns only the plan.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -19,11 +20,21 @@ struct Item {
     status: Status,
 }
 
+// Voice reads the executor's current list without a second copy or a session callback.
+#[derive(Clone, Default)]
+pub(crate) struct Plan(Arc<Mutex<Vec<Item>>>);
+
+impl Serialize for Plan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.lock().unwrap().serialize(serializer)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
     pub(super) responsive: bool,
     goal: String,
-    items: Vec<Item>,
+    pub(crate) items: Plan,
 }
 
 pub(super) fn report_status(args: &Value) -> crate::live::Phase {
@@ -56,8 +67,6 @@ pub(super) fn report(args: &Value, conditional: bool) -> Result<(crate::live::Ph
 }
 
 impl Todo {
-    pub(crate) fn plan(&self) -> Value { json!(self.items) }
-
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
@@ -66,7 +75,11 @@ impl Todo {
     }
 
     pub(crate) fn receive(&mut self, goal: &str, responsive: Option<bool>) {
-        self.goal = goal.to_owned();
+        if self.goal != goal {
+            // Pending work belongs to the previous wording. Keep actual progress.
+            self.items.0.lock().unwrap().retain(|i| i.status == Status::Done);
+            goal.clone_into(&mut self.goal);
+        }
         if let Some(fast) = responsive { self.responsive = fast; }
     }
 
@@ -76,7 +89,7 @@ impl Todo {
         if self.goal.is_empty() { fallback } else { &self.goal }
     }
 
-    pub(super) fn update(&mut self, args: &Value) -> Result<String, String> {
+    pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
         let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();
         for value in all {
@@ -96,7 +109,7 @@ impl Todo {
         if items.is_empty() {
             return Err("清单为空，保留原进度。".into());
         }
-        self.items = items;
+        *self.items.0.lock().unwrap() = items;
         Ok("已更新执行清单。".into())
     }
 
@@ -105,7 +118,7 @@ impl Todo {
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
         let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n当前完整要求：{}\n", self.goal);
-        for (i,item) in self.items.iter().enumerate() {
+        for (i,item) in self.items.0.lock().unwrap().iter().enumerate() {
             let state = match item.status {
                 Status::Pending => "待办",
                 Status::InProgress => "进行中",
@@ -369,9 +382,10 @@ mod tests {
     fn only_the_current_goal_survives_and_plan_updates_cannot_rewrite_it() {
         let mut todo = Todo::default();
         todo.receive("把标志放进文稿并保存", None);
-        todo.update(&json!({"items":[{"task":"取图","status":"done"}]})).unwrap();
+        todo.update(&json!({"items":[{"task":"取图","status":"done"},{"task":"保存","status":"pending"}]})).unwrap();
         todo.receive("只在末页加入标志，先不保存", Some(true));
-        assert_eq!(todo.plan()[0]["status"], "done");
+        assert_eq!(json!(todo.items).as_array().unwrap().len(), 1);
+        assert_eq!(json!(todo.items)[0]["status"], "done");
         todo.update(&json!({"goal":"旧目标","items":[{"task":"插入","status":"in_progress"}]})).unwrap();
         let mut input = vec![];
         todo.remind(&mut input, "Editor", "");
@@ -398,7 +412,7 @@ mod tests {
 
     #[test]
     fn completed_is_retained_as_done() {
-        let mut todo = Todo::default();
+        let todo = Todo::default();
         todo.update(&json!({"items":[{"task":"提取图片","status":"completed"}]}))
             .unwrap();
         assert_eq!(json!(todo)["items"][0]["status"], "done");

@@ -397,12 +397,6 @@ pub(crate) fn take_addition(app: &AppHandle, key: &str) -> Option<(String, Optio
     Some(addition)
 }
 
-pub(crate) fn plan(app: &AppHandle, key: &str, items: serde_json::Value) {
-    if let Some(s) = app.state::<Service>().0.lock().unwrap().session.as_mut() {
-        s.plan(key, items);
-    }
-}
-
 pub(crate) fn voice_end(app: &AppHandle, session: u64, id: &str) {
     close_mic(app, session, id, false);
 }

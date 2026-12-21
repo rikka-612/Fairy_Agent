@@ -43,7 +43,7 @@ struct Final {
 }
 pub(in crate::live) struct Input {
     pub(in crate::live) id: u64,
-    pub(in crate::live) context: Value,
+    pub(in crate::live) context: serde_json::Value,
 }
 impl Dialogue {
     pub(in crate::live) fn reset_queue(&mut self) {
@@ -123,7 +123,7 @@ impl Session {
         let turn = q.queue.front()?;
         let task = self.job.as_ref().filter(|j| j.card.phase != Phase::Cancelled).map(|j| {
             let c = &j.card;
-            let plan = self.running.as_ref().map(|r| r.plan.clone()).unwrap_or_else(|| j.history.todo.plan());
+            let plan = self.running.as_ref().map_or(&j.history.todo.items, |r| &r.plan);
             json!({"goal":c.task.objective,"phase":c.phase,"plan":plan,
                 "recent_steps":c.steps.iter().rev().take(4).map(|s|short(s,140)).collect::<Vec<_>>(),"result":c.result})
         });
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn progress_sees_plan_and_update_replaces_goal_without_restarting() {
         let (mut s, r) = start();
-        s.plan(&r.key, json!([{"task":"导出","status":"in_progress"}]));
+        r.checkpoint.todo.update(&json!({"items":[{"task":"导出","status":"in_progress"}]})).unwrap();
         let a = s.hear("mic", "在干嘛".into(), None).unwrap();
         assert_eq!(a.context["current"]["plan"][0]["task"], "导出");
         s.resolve_voice(a.id, Ok(r#"{"action":"reply","reply":"正在导出"}"#));
