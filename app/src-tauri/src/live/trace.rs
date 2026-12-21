@@ -19,6 +19,14 @@ tokio::task_local! {
     static SPEECH_TURN: (u64, u64);
 }
 
+// Use the same request scopes even when detailed logging is off.
+pub(crate) fn cache_scope() -> Option<(&'static str, u64)> {
+    SPEECH_TURN.try_with(|(id, _)| ("speech", *id)).ok().or_else(|| {
+        MODEL_ROUND.try_with(|(run, _, _)| Trace::run(Some(run)).session)
+            .ok().flatten().map(|id| ("executor", id))
+    })
+}
+
 /// Attach provider retries and time-to-first-token to this exact model round.
 /// Other chats can use the same provider concurrently.
 pub(crate) fn transport(event: &str, data: impl FnOnce() -> Value) {

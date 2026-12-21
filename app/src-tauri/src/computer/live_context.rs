@@ -96,6 +96,8 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         "parameters":{"type":"object","properties":{"obstacle":{"type":"string"}},"required":["obstacle"]}
     }}));
     tools.push(crate::live::ink::tool());
+    // Browser-only schemas follow the common prefix, like native window tools.
+    tools.sort_by_key(|t| matches!(t["function"]["name"].as_str(), Some("browser_tab" | "web_image")));
     for tool in tools {
         let f = &mut tool["function"];
         if f["name"] == "run_steps" {

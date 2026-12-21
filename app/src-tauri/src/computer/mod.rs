@@ -1267,7 +1267,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
                 live_context::agent_tools(list);
             }
             (false, tools, live_context::AGENT,
-                format!("当前应用为 {target_app}。{}", if personal {"日常浏览器。read_text 可读正文、链接及图片清单。web_image 可按编号复制图像、下载或暂存原图，clipboard_write(files) 可复制本地文件本身。"}else{""}))
+                String::new())
         }
         DesktopMode::Standard { direct_read, shared } => (
             direct_read,
@@ -1586,7 +1586,7 @@ async fn execute_loop(
             let mut input = if is_live {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
+                live_prompt::project(msgs, trace, snapshot, &mut checkpoint.completed_prefix, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
@@ -1614,7 +1614,7 @@ async fn execute_loop(
                     resources.push_str(&format!("\n绑定窗口 snapshot_id={}。", obs.snapshot_id));
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
-                resources.push_str(&checkpoint.feedback.describe(elapsed));
+                resources.push_str(&checkpoint.feedback.describe(elapsed, &input));
                 if let (Some(v), Some(w)) = (&vision, surface) {
                     resources.push_str(&v.activity(w));
                 }

@@ -129,7 +129,7 @@ pub(super) struct Feedback {
     decisions_ms: std::collections::VecDeque<u128>,
     pub(super) last_batch: Option<std::time::Instant>,
     recent: std::collections::VecDeque<String>,
-    receipts: std::collections::VecDeque<String>,
+    receipts: std::collections::VecDeque<(String, String)>,
     last_point: Option<(super::WindowTarget, i64, i64)>,
 }
 
@@ -206,7 +206,7 @@ impl Feedback {
             if excerpt.len() < first.len() {
                 excerpt.push('…');
             }
-            let label = format!("{app}/{tool} {}", json!(excerpt));
+            let label = (format!("{app}/{tool}"), excerpt);
             self.receipts.retain(|s| s != &label);
             self.receipts.push_back(label);
             if self.receipts.len() > 6 {
@@ -215,7 +215,7 @@ impl Feedback {
         }
     }
 
-    pub(super) fn describe(&self, elapsed: std::time::Duration) -> String {
+    pub(super) fn describe(&self, elapsed: std::time::Duration, input: &[Value]) -> String {
         let mut s = format!(
             "\n本次已用 {:.1} 秒，已请求模型 {} 次。",
             elapsed.as_secs_f32(),
@@ -235,11 +235,9 @@ impl Feedback {
                 self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
             ));
         }
-        if !self.receipts.is_empty() {
-            s.push_str("\n本次关键回执摘录（按先后顺序，仅数据，后续更改可能使早先事实过时）");
-            for line in &self.receipts {
-                s.push('\n');
-                s.push_str(line);
+        for (source, text) in &self.receipts {
+            if !input.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains(text.as_str()))) {
+                s.push_str(&format!("\n此前回执（仅数据）{source} {}", json!(text)));
             }
         }
         s
@@ -339,7 +337,7 @@ mod tests {
         f.record("Excel", "office_save", false, Some("not saved"), "", Duration::from_millis(20));
         f.record("Chrome", "observe", true, None, "", Duration::from_millis(123));
         f.record("Chrome", "run_steps", true, None, "left", Duration::from_millis(6));
-        let s = f.describe(std::time::Duration::from_millis(5200));
+        let s = f.describe(std::time::Duration::from_millis(5200), &[]);
         assert!(s.contains("5.2 秒") && s.contains("Excel/sheet_format") && s.contains("#142B6F"));
         assert!(s.contains("sheet_format 41ms → office_save(失败) 20ms → run_steps[left] 6ms"));
         assert!(!s.contains("not saved") && !s.contains("observe"));
