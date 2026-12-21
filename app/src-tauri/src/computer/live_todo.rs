@@ -37,32 +37,21 @@ pub(crate) struct Todo {
     pub(crate) items: Plan,
 }
 
-pub(super) fn report_status(args: &Value) -> crate::live::Phase {
+// Both explicit and conditional reports use the same outcome. A plan is never a receipt.
+pub(super) fn report(args: &Value) -> Result<(crate::live::Phase, String), &'static str> {
     use crate::live::Phase;
-    let missing = args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty());
-    match args["status"].as_str() {
-        Some("partial") => Phase::Partial,
-        Some("blocked") => Phase::Blocked,
-        _ if missing => Phase::Blocked,
-        _ if args["all_done"] == false => Phase::Partial,
-        None | Some("done") => Phase::Done,
-        _ => Phase::Blocked,
-    }
-}
-
-// The plan is a reminder, not a second completion protocol. A predeclared
-// result still requires an affirmative claim and verified tool receipts.
-pub(super) fn report(args: &Value, conditional: bool) -> Result<(crate::live::Phase, String), &'static str> {
-    let status = report_status(args);
-    if conditional && (status != crate::live::Phase::Done || args["all_done"] != true) {
-        return Err("open_items");
-    }
     let summary = args["summary"].as_str().unwrap_or("").trim();
     let missing = args["incomplete"].as_str().unwrap_or("").trim();
     let text = if summary.is_empty() { missing.to_owned() }
         else if !missing.is_empty() && !summary.contains(missing) { format!("{summary} {missing}") }
         else { summary.to_owned() };
     if text.is_empty() { return Err("missing_summary"); }
+    let status = match args["status"].as_str() {
+        Some("partial") => Phase::Partial,
+        None | Some("done") if args["all_done"] == false => Phase::Partial, // older calls
+        None | Some("done") if missing.is_empty() => Phase::Done,
+        _ => Phase::Blocked,
+    };
     Ok((status, text))
 }
 
@@ -398,16 +387,11 @@ mod tests {
     #[test]
     fn a_report_with_open_work_is_never_a_success_receipt() {
         use crate::live::Phase;
-        assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
-        assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
-        assert_eq!(report(&json!({"summary":"完成"}),false).unwrap().0, Phase::Done);
-        for status in ["partial","blocked"] {
-            assert!(report(&json!({"summary":"进展","all_done":true,"status":status}),true).is_err());
-        }
-        assert!(report(&json!({"summary":"进展","all_done":false}),true).is_err());
-        assert!(report(&json!({"summary":"进展"}),true).is_err());
-        assert!(report(&json!({"all_done":true}),true).is_err());
-        assert_eq!(report(&json!({"summary":"已保存","all_done":true}),true).unwrap().0, Phase::Done);
+        assert_eq!(report(&json!({"incomplete":"缺少来源","status":"done"})).unwrap().0, Phase::Blocked);
+        assert_eq!(report(&json!({"status":"partial","incomplete":"未投递"})).unwrap().0, Phase::Partial);
+        assert_eq!(report(&json!({"summary":"完成"})).unwrap().0, Phase::Done);
+        assert_eq!(report(&json!({"summary":"进展","all_done":false})).unwrap().0, Phase::Partial);
+        assert!(report(&json!({"all_done":true})).is_err());
     }
 
     #[test]

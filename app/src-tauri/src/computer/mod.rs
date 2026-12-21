@@ -2101,7 +2101,7 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = live_todo::report(&args, false);
+                                let result = live_todo::report(&args);
                                 let ok = matches!(result,Ok((crate::live::Phase::Done,_)));
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                                 let (status, text) = match result {
@@ -3083,7 +3083,7 @@ async fn execute_loop(
                         }
                         return Ok(String::new());
                     }
-                    if is_live && flight.is_none() && pending.peek().is_none() && let Some(report)=step.success() {
+                    if is_live && flight.is_none() && pending.peek().is_none() && let Some(summary)=step.success() {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         let addition=crate::live::take_addition(app,task_id);
@@ -3104,7 +3104,7 @@ async fn execute_loop(
                             Err("clipboard_changed")
                         } else if !receipts.verified() {
                             Err("missing_readback")
-                        } else { live_todo::report(&report, true).map(|(_,summary)|summary) };
+                        } else { Ok(summary) };
                         match completion {
                             Ok(summary)=>{
                                 checkpoint.report = Some(crate::live::Phase::Done);
@@ -3114,11 +3114,6 @@ async fn execute_loop(
                                 return Ok(summary);
                             }
                             Err(reason)=>{
-                                // The agent explicitly marked this verified delivery as
-                                // incomplete. Keep that fact if it replies in prose next.
-                                if reason == "open_items" && report["all_done"] == false {
-                                    checkpoint.report = Some(crate::live::Phase::Partial);
-                                }
                                 trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason}));
                             }
                         }

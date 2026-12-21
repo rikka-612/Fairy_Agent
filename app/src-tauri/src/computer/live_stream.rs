@@ -257,7 +257,7 @@ mod tests {
         let mut tail = ext.steps.into_iter().skip(1);
         let save = tail.next().unwrap();
         assert_eq!(save.call.name, "office_save");
-        assert_eq!(save.success().unwrap()["summary"], "ok");
+        assert_eq!(save.success().unwrap(), "ok");
         assert!(tail.next().is_none());
     }
     #[test]
