@@ -83,7 +83,8 @@ impl Catalog {
         page: Option<&Value>,
         args: &Value,
     ) -> Option<usize> {
-        if surface != Some(self.window) || args.get("index").is_some() || args.get("url").is_some()
+        if surface != Some(self.window) || super::transfer::image_index(args).is_some()
+            || args["url"].as_str().is_some_and(|s| !s.trim().is_empty())
         {
             return None;
         }

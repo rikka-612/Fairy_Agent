@@ -539,26 +539,13 @@ pub(crate) fn tools_to_responses(tools: &Value) -> Value {
     Value::Array(
         arr.iter()
             .map(|t| {
-                if t["type"] == "function" {
-                    if let Some(f) = t.get("function").and_then(Value::as_object) {
-                        let mut out = serde_json::Map::new();
-                        out.insert("type".into(), json!("function"));
-                        if let Some(v) = f.get("name") {
-                            out.insert("name".into(), v.clone());
-                        }
-                        if let Some(v) = f.get("description") {
-                            out.insert("description".into(), v.clone());
-                        }
-                        if let Some(v) = f.get("parameters") {
-                            out.insert("parameters".into(), v.clone());
-                        }
-                        if let Some(v) = f.get("strict") {
-                            out.insert("strict".into(), v.clone());
-                        }
-                        return Value::Object(out);
-                    }
+                if t["type"] != "function" {
+                    return t.clone();
                 }
-                t.clone()
+                let mut tool = t.get("function").unwrap_or(t).clone();
+                tool["type"] = json!("function");
+                tool["strict"] = json!(false);
+                tool
             })
             .collect(),
     )
@@ -1451,7 +1438,12 @@ impl Llm {
         crate::live::trace::transport("model_effort", || json!({"responsive":responsive,
             "effort":body["reasoning_effort"],"thinking":body["thinking"]["type"]}));
         let has_tools = tools.is_some();
-        if let Some(tools) = tools {
+        if let Some(mut tools) = tools {
+            for tool in tools.as_array_mut().into_iter().flatten() {
+                if let Some(function) = tool.get_mut("function") {
+                    function["strict"] = json!(false);
+                }
+            }
             body["tools"] = tools;
         }
         let primary = self.http(&route);
@@ -2321,12 +2313,16 @@ mod json_mode_tests {
     fn tools_flatten_for_responses_api() {
         let nested = json!([
             {"type": "function", "function": {"name": "foo", "description": "bar", "parameters": {"type": "object"}}},
-            {"type": "function", "name": "already_flat", "description": "ok", "parameters": {"type": "object"}}
+            {"type": "function", "name": "already_flat", "description": "ok", "parameters": {"type": "object"}},
+            {"type":"web_search"}
         ]);
         let flat = tools_to_responses(&nested);
         assert_eq!(flat[0]["name"], "foo");
         assert!(flat[0].get("function").is_none());
         assert_eq!(flat[1]["name"], "already_flat");
+        assert_eq!(flat[0]["strict"], false);
+        assert_eq!(flat[1]["strict"], false);
+        assert_eq!(flat[2], nested[2]);
     }
 
     #[test]

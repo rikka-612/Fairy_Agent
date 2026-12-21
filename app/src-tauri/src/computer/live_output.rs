@@ -117,12 +117,13 @@ impl LiveDoc {
             .and_then(|m| m.modified().ok().map(|time| (m.len(),time)));
         let mut output_verified = mode != "save_as";
         let detail = if adobe {
+            let option = |k: &str| args.get(k).filter(|v| !v.is_null() && **v != 0);
             require(
-                mode == "png" || (args.get("board").is_none() && args.get("scale").is_none()),
+                mode == "png" || (option("board").is_none() && option("scale").is_none()),
                 "画板和比例仅用于 PNG",
             )?;
             let number = |k: &str, default: u64, max: u64| -> Res<u64> {
-                args.get(k).map_or(Ok(default), |v| {
+                option(k).map_or(Ok(default), |v| {
                     v.as_u64()
                         .filter(|n| (1..=max).contains(n))
                         .ok_or("画板或比例无效".into())
@@ -175,7 +176,7 @@ impl LiveDoc {
                 b"\x89PNG\r\n\x1a\n"
             } else {
                 require(
-                    args.get("slide").is_none(),
+                    args["slide"].is_null() || args["slide"] == 0,
                     "slide 只适用于 PowerPoint 单页 PNG",
                 )?;
                 office_output(&doc, self.kind, path, mode == "pdf")?;

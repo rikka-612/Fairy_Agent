@@ -252,7 +252,7 @@ pub(super) async fn acquire(
                     Path::new(a["path"].as_str().ok_or("请指定本地图片或文档路径")?),
                     a["part"].as_str(),
                     a.get("slide")
-                        .filter(|s| !s.is_null())
+                        .filter(|s| !s.is_null() && **s != 0)
                         .map(|n| {
                             n.as_u64()
                                 .and_then(|v| usize::try_from(v).ok())

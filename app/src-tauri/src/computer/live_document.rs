@@ -538,9 +538,11 @@ impl LiveDoc {
                 vec!["chart"],
             );
         }
+        let remove_background = json!({"type":"integer","minimum":0,"maximum":100,
+            "description":"0 或省略时不抠图。1 到 100 开启纯色抠图，数值为颜色容差。"});
         if matches!(self.kind, Kind::Word | Kind::Deck | Kind::Sheet) {
-            let mut props = json!({"source":{"type":"string","description":"图片编号（如 img1）、web、clipboard、chart 或同目录图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":{"type":"integer","description":"可选，去除与边界连通的纯色背景，容差 0 到 100，建议 20"}});
-            props["backdrop"] = json!({"type":"string","description":"给图片副本合成 #RRGGBB 衬底和留白，会改变内嵌像素并去除透明度，不改变页面背景。省略时保留原图。"});
+            let mut props = json!({"source":{"type":"string","description":"图片编号（如 img1）、web、clipboard、chart 或同目录图片文件名"},"width":{"type":"number"},"index":{"type":"integer"},"remove_background":remove_background});
+            props["backdrop"] = json!({"type":"string","description":"给图片副本合成 #RRGGBB 衬底和留白，会改变内嵌像素并去除透明度，不改变页面背景。省略或留空时不加衬底。"});
             let mut req = vec!["source", "index", "width"];
             if self.kind==Kind::Sheet {
                 props["index"]["description"]=json!("锚点行号，从 1 开始");
@@ -570,8 +572,8 @@ impl LiveDoc {
         }
         add(
             "image_batch",
-            "批量将当前已保存文档同目录或当前资源管理器文件夹的 PNG/JPEG/WebP 按原名加后缀输出 PNG，保留原图。width 为像素宽度，等比缩放。remove_background 是纯色抠图容差 0 到 100，省略则保留背景。",
-            json!({"files":{"type":"array","items":{"type":"string"}},"suffix":{"type":"string"},"width":{"type":"integer"},"remove_background":{"type":"integer"}}),
+            "批量将当前已保存文档同目录或当前资源管理器文件夹的 PNG/JPEG/WebP 按原名加后缀输出 PNG，保留原图。width 为像素宽度，等比缩放。",
+            json!({"files":{"type":"array","items":{"type":"string"}},"suffix":{"type":"string"},"width":{"type":"integer"},"remove_background":remove_background}),
             vec!["files", "suffix"],
         );
         if self.kind == Kind::Folder {

@@ -323,7 +323,7 @@ impl Deliveries {
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
-        "description":"建立待办，要求变化或取得进展时立即更新。提交完整清单，已完成项标 done，保留未完成项。可与操作一起调用。",
+        "description":"提交完整待办。只在内容或状态发生变化时更新，保留尚未完成的要求。",
         "parameters":{"type":"object","properties":{
             "items":{"type":"array","items":{"type":"object","properties":{
                 "task":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done"]}

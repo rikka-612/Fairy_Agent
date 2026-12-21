@@ -402,8 +402,8 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
     if let Some(v) = plan.get("append") {
         for slide in v.as_array().ok_or("append 须为数组")? {
             require(
-                slide.as_object().is_some_and(|o| o.len() == 2) && pages.len() < 6,
-                "新增页仅支持标题和正文，最多六页",
+                slide.as_object().is_some_and(|o| o.len() == 2),
+                "新增页需要 title 和 body",
             )?;
             pages.push((new_text(&slide["title"])?, new_text(&slide["body"])?));
         }
@@ -566,6 +566,14 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
 mod tests {
     use super::*;
     #[test]
+    fn drawing_ignores_empty_optional_colors_but_keeps_origin() {
+        let v = json!({"kind":"text","text":"说明","left":0,"top":0,"width":50,"height":20,
+            "fill":"","stroke":"","style":{}});
+        let shape = Drawing::parse(&v, [100.,100.]).unwrap();
+        assert!(shape.fill.is_none() && shape.stroke.is_none());
+    }
+
+    #[test]
     fn bounded_text_keeps_paragraphs() {
         assert_eq!(new_text(&json!("章\r\n节")).unwrap(), "章\n节");
         for v in [
@@ -584,7 +592,8 @@ pub(super) fn draw_params() -> Value {
         "items":{"type":"object","properties":{
             "kind":{"type":"string","enum":["text","rect","rounded","ellipse","triangle","arrow"]},
             "left":{"type":"number"},"top":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},
-            "fill":{"type":"string"},"stroke":{"type":"string"},"text":{"type":"string"},
+            "fill":{"type":"string","description":"填充色 #RRGGBB，留空无填充"},
+            "stroke":{"type":"string","description":"描边色 #RRGGBB，留空无描边"},"text":{"type":"string"},
             "style": typography::params()["additionalProperties"]
         },"additionalProperties":false,"required":["kind","left","top","width","height"]}}})
 }
@@ -623,12 +632,13 @@ impl Drawing {
         )?;
         let color = |k: &str| {
             v.get(k)
+                .filter(|x| !x.as_str().is_some_and(|s| s.trim().is_empty()))
                 .map(|x| typography::rgb(x.as_str().ok_or("颜色无效")?))
                 .transpose()
         };
         let fill = color("fill")?;
         let stroke = color("stroke")?;
-        let text = v.get("text").map(new_text).transpose()?;
+        let text = v.get("text").filter(|s| *s != "").map(new_text).transpose()?;
         require(
             if kind == 0 {
                 text.is_some()
@@ -637,7 +647,7 @@ impl Drawing {
             },
             "文本框需提供文字，图形需有填充或描边",
         )?;
-        let style = if let Some(style) = v.get("style") {
+        let style = if let Some(style) = v.get("style").filter(|s| !s.as_object().is_some_and(|o| o.is_empty())) {
             require(text.is_some(), "样式需要文字")?;
             typography::parse(
                 &json!({"format":{"shape":style}}),

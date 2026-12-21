@@ -53,7 +53,7 @@ pub(super) fn snapshot(r: &Dispatch, ppt: bool) -> Value {
     fields
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Style {
     font: Option<String>,
     size: Option<f64>,
@@ -89,6 +89,10 @@ pub(super) fn parse(
             .filter(|v| !v.is_empty())
             .ok_or("需要指定至少一种格式")?
         {
+            if (matches!(name.as_str(), "font" | "color" | "align") && v.as_str().is_some_and(|s| s.trim().is_empty()))
+                || (name == "size" && v.as_f64() == Some(0.)) {
+                continue;
+            }
             match name.as_str() {
                 "font" => {
                     spec.font = Some(
@@ -124,6 +128,7 @@ pub(super) fn parse(
                 _ => return Err("未知格式字段".into()),
             }
         }
+        require(spec != Style::default(), "需要指定至少一种格式")?;
         result.insert(k.clone(), spec);
     }
     Ok(result)
@@ -185,6 +190,9 @@ impl Style {
 fn typography_has_bounded_fields() {
     assert_eq!(rgb("#15A3F2").unwrap(), 0xf2a315);
     let items = BTreeMap::from([("1".into(), "sample".into())]);
+    let style = parse(&json!({"format":{"1":{"font":"","size":0,"color":"","align":"","bold":false}}}), &items).unwrap();
+    assert_eq!(style["1"].bold, Some(false));
+    assert!(style["1"].size.is_none() && style["1"].color.is_none());
     for s in [
         json!({"color":"red"}),
         json!({"size":12.3}),

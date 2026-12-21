@@ -154,7 +154,7 @@ fn source_name(name: &str) -> Res<()> {
 }
 fn prepare(data: &[u8], args: &Value, stop: &AtomicBool) -> Res<(RgbaImage, String)> {
     let mut pic = decode(data)?;
-    if let Some(t) = args.get("remove_background") {
+    if let Some(t) = args.get("remove_background").filter(|v| **v != 0 && !v.is_null()) {
         let t = t
             .as_u64()
             .filter(|v| *v <= 100)
@@ -233,7 +233,8 @@ impl LiveDoc {
         };
         let (mut pic, mut mask) = prepare(&data, args, stop)?;
         mask.insert_str(0, &format!("源图 {}×{} 像素。", pic.width(), pic.height()));
-        if let Some(color) = args["backdrop"].as_str() {
+        let backdrop = args["backdrop"].as_str().filter(|s| !s.trim().is_empty());
+        if let Some(color) = backdrop {
             let [r, g, b, _] = typography::rgb(color)?.to_le_bytes();
             let (w, h) = pic.dimensions();
             let pad = (w.min(h) / 6).max(1);
@@ -257,8 +258,8 @@ impl LiveDoc {
         facts["source"] = json!(source);
         facts["pixels"] = json!([pic.width(),pic.height()]);
         // Preserve the original PNG bytes if no pixel edit was requested.
-        if data.starts_with(b"\x89PNG\r\n\x1a\n") && args.get("remove_background").is_none()
-            && args.get("backdrop").is_none() {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n")
+            && args["remove_background"].as_u64().unwrap_or(0) == 0 && backdrop.is_none() {
             fs::write(&tmp.0, data.as_slice())
         } else {
             fs::write(&tmp.0, png(pic)?)
@@ -607,6 +608,23 @@ impl LiveDoc {
 mod tests {
     use super::*;
     use image::Rgba;
+    #[test]
+    fn background_removal_starts_at_one() {
+        let stop = AtomicBool::new(false);
+        let mut pic = RgbaImage::from_pixel(5, 5, Rgba([255; 4]));
+        pic.put_pixel(2, 2, Rgba([0, 0, 0, 255]));
+        let data = png(pic.clone()).unwrap();
+        for args in [json!({}), json!({"remove_background":0,"backdrop":""})] {
+            assert_eq!(prepare(&data, &args, &stop).unwrap().0, pic);
+        }
+        for tolerance in [1, 20, 100] {
+            let (result, _) = prepare(&data, &json!({"remove_background":tolerance}), &stop).unwrap();
+            assert_eq!(result.get_pixel(0, 0)[3], 0);
+            assert_eq!(result.get_pixel(2, 2)[3], 255);
+        }
+        assert!(prepare(&data, &json!({"remove_background":101}), &stop).is_err());
+    }
+
     #[test]
     fn flood_fill_preserves_inside_and_supports_cancellation() {
         let mut im = RgbaImage::from_pixel(9, 9, Rgba([255, 255, 255, 255]));

@@ -176,12 +176,16 @@ pub(super) fn schema() -> Value {
     },"required":["action"]}}})
 }
 
+pub(super) fn image_index(args: &Value) -> Option<u64> {
+    args["index"].as_u64().filter(|i| *i > 0)
+}
+
 fn select(page: &Value, args: &Value, goal: &str) -> Result<String, String> {
     let images = page["images"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let selected = if let Some(i) = args["index"].as_u64() {
+    let selected = if let Some(i) = image_index(args) {
         let item = i
             .checked_sub(1)
             .and_then(|i| images.get(i as usize))
@@ -253,7 +257,7 @@ async fn fetch(src: &str) -> Result<Vec<u8>, String> {
 }
 
 fn destination(app: &AppHandle, args: &Value) -> Result<PathBuf, String> {
-    let path = args["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
+    let path = args["path"].as_str().filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(format!(
             "Fairy-{}.png",
             chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
@@ -326,7 +330,7 @@ pub(super) async fn web_image(
             .unwrap_or_default();
         // A gallery may insert its preview before the thumbnails while the model
         // is deciding. Never resolve an old index against the new ordering.
-        let src = if args.get("index").is_some() {
+        let src = if image_index(args).is_some() {
             let listed = listed_page.ok_or("没有网页图片清单，请先观察或读取网页")?;
             let url = select(listed, args, goal)?;
             if listed["url"] != page["url"]
@@ -439,6 +443,8 @@ mod tests {
             select(&page, &json!({"index":1}), "").unwrap(),
             "https://example.org/logo.png"
         );
+        let url = "https://example.org/logo.png";
+        assert_eq!(select(&page, &json!({"index":0,"url":url}), "").unwrap(), url);
         for args in [
             json!({"index":0}),
             json!({"index":2}),

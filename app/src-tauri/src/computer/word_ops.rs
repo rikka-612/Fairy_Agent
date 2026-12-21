@@ -723,7 +723,7 @@ pub(super) fn live_patch(doc: &Dispatch, args: &Value) -> Res<String> {
         }
         "before" | "after" => {
             require(
-                !value.trim().is_empty() && args.get("find").is_none(),
+                !value.trim().is_empty() && args["find"].as_str().is_none_or(str::is_empty),
                 "需要新段落文字",
             )?;
             let (at, insert) = if action == "before" {
