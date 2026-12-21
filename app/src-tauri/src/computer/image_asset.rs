@@ -59,15 +59,21 @@ impl Images {
             .rev()
             .find(|e| e.id == source || (matches!(source, "web" | "chart") && e.origin == source))
             .map(|e| e.png.clone())
-            .ok_or_else(|| format!("会话里没有图片 {source}，用 image_asset(source=list) 查询现有编号。"))
+            .ok_or_else(|| format!("会话里没有图片 {source}，请查阅当前素材清单。"))
     }
-    fn catalog(&self) -> String {
-        let mut text = String::from("会话图片和历史画面（仅数据，旧坐标已失效）");
-        for e in &self.list {
-            text.push_str(&format!("\n{} [{}] {}", e.id, e.origin, e.description));
+    pub(super) fn available(&self) -> bool {
+        !self.list.is_empty()
+    }
+    pub(super) fn describe(&self) -> String {
+        if self.list.is_empty() {
+            return String::new();
         }
-        text.push_str(&self.views.describe());
-        text
+        let mut out = String::from("已有图片（按取得顺序，编号不变）");
+        for e in &self.list {
+            out.push_str(&format!("\n{} [{}] {}", e.id, e.origin, e.description));
+        }
+        out.push_str("\n有 insert_picture 时直接传 source=图片编号。其他应用用 image_asset(source=编号,copy=true) 配合粘贴，或 save_as 后导入。");
+        out
     }
 }
 
@@ -76,7 +82,7 @@ pub(super) fn schema() -> Value {
         "name":"image_asset",
         "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。未裁剪的 PNG 原样提取并逐字节回读，copy 会核对剪贴板全部 RGBA 像素。获取网页原图用 web_image。无需脚本解包或临时文件。",
         "parameters":{"type":"object","properties":{
-            "source":{"type":"string","description":"file、clipboard、window、web、chart、img编号或历史画面view编号。list 只列会话素材和画面。已知编号直接交给 insert_picture 或复制，不必先查。"},
+            "source":{"type":"string","description":"file、clipboard、window、已暂存图片编号如 img1，或 web、chart"},
             "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},
             "slide":{"type":"integer","minimum":1,"description":"PowerPoint 页码，从 1 开始。多图时返回可选 part。"},
             "part":{"type":"string","description":"文档有多张图时从 inspect_files 的 media_sample 选择 part，如 ppt/media/image1.png"},
@@ -223,13 +229,6 @@ pub(super) async fn acquire(
     edits: SharedEdits,
     stop: Arc<AtomicBool>,
 ) -> Result<(String, Value, Option<String>), String> {
-    if args["source"] == "list" {
-        if args["copy"] == true || args["save_as"].is_string() {
-            return Err("请指定具体图片编号来复制或另存。".into());
-        }
-        let text = edits.lock().map_err(|_| "会话已结束")?.images.catalog();
-        return Ok((text, json!({}), None));
-    }
     let a = args.clone();
     let capture = if args["source"] == "window" {
         let o = actions::snapshot(obs, args).map_err(|e| e.tool_output().1)?;
@@ -424,23 +423,6 @@ mod tests {
         let parts = &saved["pptx"]["slide_images"][slide.to_string()];
         assert!(label.ends_with(parts[0].as_str().unwrap()));
         assert!(read_file(Path::new(&file), None, Some(0)).is_err());
-    }
-
-    #[tokio::test]
-    async fn catalog_returns_only_metadata_and_keeps_handles() {
-        let edits = SharedEdits::default();
-        {
-            let mut state = edits.lock().unwrap();
-            state.images.store("web", "原图".into(), vec![1]);
-            state.images.views.remember("Editor", "frame-bytes");
-        }
-        let (list, fields, preview) = acquire(&json!({"source":"list"}), None, edits.clone(),
-            Arc::new(AtomicBool::new(false))).await.unwrap();
-        assert!(list.contains("img1") && list.contains("原图") && list.contains("view1"));
-        assert!(!list.contains("frame-bytes") && preview.is_none() && fields["asset"].is_null());
-        assert_eq!(edits.lock().unwrap().images.get("img1").unwrap()[0], 1);
-        assert!(acquire(&json!({"source":"list","copy":true}), None, edits,
-            Arc::new(AtomicBool::new(false))).await.is_err());
     }
 
     #[test]

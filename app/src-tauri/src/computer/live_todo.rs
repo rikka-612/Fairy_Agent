@@ -1,7 +1,6 @@
 //! The user supplies the goal. The executor owns only the plan.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -20,42 +19,45 @@ struct Item {
     status: Status,
 }
 
-// Voice reads the executor's current list without a second copy or a session callback.
-#[derive(Clone, Default)]
-pub(crate) struct Plan(Arc<Mutex<Vec<Item>>>);
-
-impl Serialize for Plan {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.lock().unwrap().serialize(serializer)
-    }
-}
-
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
     pub(super) responsive: bool,
     goal: String,
-    pub(crate) items: Plan,
+    items: Vec<Item>,
 }
 
-// Both explicit and conditional reports use the same outcome. A plan is never a receipt.
-pub(super) fn report(args: &Value) -> Result<(crate::live::Phase, String), &'static str> {
+pub(super) fn report_status(args: &Value) -> crate::live::Phase {
     use crate::live::Phase;
+    let missing = args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty());
+    match args["status"].as_str() {
+        Some("partial") => Phase::Partial,
+        Some("blocked") => Phase::Blocked,
+        _ if missing => Phase::Blocked,
+        _ if args["all_done"] == false => Phase::Partial,
+        None | Some("done") => Phase::Done,
+        _ => Phase::Blocked,
+    }
+}
+
+// The plan is a reminder, not a second completion protocol. A predeclared
+// result still requires an affirmative claim and verified tool receipts.
+pub(super) fn report(args: &Value, conditional: bool) -> Result<(crate::live::Phase, String), &'static str> {
+    let status = report_status(args);
+    if conditional && (status != crate::live::Phase::Done || args["all_done"] != true) {
+        return Err("open_items");
+    }
     let summary = args["summary"].as_str().unwrap_or("").trim();
     let missing = args["incomplete"].as_str().unwrap_or("").trim();
     let text = if summary.is_empty() { missing.to_owned() }
         else if !missing.is_empty() && !summary.contains(missing) { format!("{summary} {missing}") }
         else { summary.to_owned() };
     if text.is_empty() { return Err("missing_summary"); }
-    let status = match args["status"].as_str() {
-        Some("partial") => Phase::Partial,
-        None | Some("done") if args["all_done"] == false => Phase::Partial, // older calls
-        None | Some("done") if missing.is_empty() => Phase::Done,
-        _ => Phase::Blocked,
-    };
     Ok((status, text))
 }
 
 impl Todo {
+    pub(crate) fn plan(&self) -> Value { json!(self.items) }
+
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
@@ -64,11 +66,7 @@ impl Todo {
     }
 
     pub(crate) fn receive(&mut self, goal: &str, responsive: Option<bool>) {
-        if self.goal != goal {
-            // Pending work belongs to the previous wording. Keep actual progress.
-            self.items.0.lock().unwrap().retain(|i| i.status == Status::Done);
-            goal.clone_into(&mut self.goal);
-        }
+        self.goal = goal.to_owned();
         if let Some(fast) = responsive { self.responsive = fast; }
     }
 
@@ -78,7 +76,7 @@ impl Todo {
         if self.goal.is_empty() { fallback } else { &self.goal }
     }
 
-    pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
+    pub(super) fn update(&mut self, args: &Value) -> Result<String, String> {
         let all = args["items"].as_array().ok_or("请提供完整的 items 清单")?;
         let mut items = Vec::new();
         for value in all {
@@ -98,7 +96,7 @@ impl Todo {
         if items.is_empty() {
             return Err("清单为空，保留原进度。".into());
         }
-        *self.items.0.lock().unwrap() = items;
+        self.items = items;
         Ok("已更新执行清单。".into())
     }
 
@@ -107,7 +105,7 @@ impl Todo {
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
         let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n当前完整要求：{}\n", self.goal);
-        for (i,item) in self.items.0.lock().unwrap().iter().enumerate() {
+        for (i,item) in self.items.iter().enumerate() {
             let state = match item.status {
                 Status::Pending => "待办",
                 Status::InProgress => "进行中",
@@ -131,7 +129,7 @@ pub(super) struct Feedback {
     decisions_ms: std::collections::VecDeque<u128>,
     pub(super) last_batch: Option<std::time::Instant>,
     recent: std::collections::VecDeque<String>,
-    receipts: std::collections::VecDeque<(String, String)>,
+    receipts: std::collections::VecDeque<String>,
     last_point: Option<(super::WindowTarget, i64, i64)>,
 }
 
@@ -208,7 +206,7 @@ impl Feedback {
             if excerpt.len() < first.len() {
                 excerpt.push('…');
             }
-            let label = (format!("{app}/{tool}"), excerpt);
+            let label = format!("{app}/{tool} {}", json!(excerpt));
             self.receipts.retain(|s| s != &label);
             self.receipts.push_back(label);
             if self.receipts.len() > 6 {
@@ -217,7 +215,7 @@ impl Feedback {
         }
     }
 
-    pub(super) fn describe(&self, elapsed: std::time::Duration, input: &[Value]) -> String {
+    pub(super) fn describe(&self, elapsed: std::time::Duration) -> String {
         let mut s = format!(
             "\n本次已用 {:.1} 秒，已请求模型 {} 次。",
             elapsed.as_secs_f32(),
@@ -237,9 +235,11 @@ impl Feedback {
                 self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
             ));
         }
-        for (source, text) in &self.receipts {
-            if !input.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains(text.as_str()))) {
-                s.push_str(&format!("\n此前回执（仅数据）{source} {}", json!(text)));
+        if !self.receipts.is_empty() {
+            s.push_str("\n本次关键回执摘录（按先后顺序，仅数据，后续更改可能使早先事实过时）");
+            for line in &self.receipts {
+                s.push('\n');
+                s.push_str(line);
             }
         }
         s
@@ -339,7 +339,7 @@ mod tests {
         f.record("Excel", "office_save", false, Some("not saved"), "", Duration::from_millis(20));
         f.record("Chrome", "observe", true, None, "", Duration::from_millis(123));
         f.record("Chrome", "run_steps", true, None, "left", Duration::from_millis(6));
-        let s = f.describe(std::time::Duration::from_millis(5200), &[]);
+        let s = f.describe(std::time::Duration::from_millis(5200));
         assert!(s.contains("5.2 秒") && s.contains("Excel/sheet_format") && s.contains("#142B6F"));
         assert!(s.contains("sheet_format 41ms → office_save(失败) 20ms → run_steps[left] 6ms"));
         assert!(!s.contains("not saved") && !s.contains("observe"));
@@ -371,10 +371,9 @@ mod tests {
     fn only_the_current_goal_survives_and_plan_updates_cannot_rewrite_it() {
         let mut todo = Todo::default();
         todo.receive("把标志放进文稿并保存", None);
-        todo.update(&json!({"items":[{"task":"取图","status":"done"},{"task":"保存","status":"pending"}]})).unwrap();
+        todo.update(&json!({"items":[{"task":"取图","status":"done"}]})).unwrap();
         todo.receive("只在末页加入标志，先不保存", Some(true));
-        assert_eq!(json!(todo.items).as_array().unwrap().len(), 1);
-        assert_eq!(json!(todo.items)[0]["status"], "done");
+        assert_eq!(todo.plan()[0]["status"], "done");
         todo.update(&json!({"goal":"旧目标","items":[{"task":"插入","status":"in_progress"}]})).unwrap();
         let mut input = vec![];
         todo.remind(&mut input, "Editor", "");
@@ -387,16 +386,21 @@ mod tests {
     #[test]
     fn a_report_with_open_work_is_never_a_success_receipt() {
         use crate::live::Phase;
-        assert_eq!(report(&json!({"incomplete":"缺少来源","status":"done"})).unwrap().0, Phase::Blocked);
-        assert_eq!(report(&json!({"status":"partial","incomplete":"未投递"})).unwrap().0, Phase::Partial);
-        assert_eq!(report(&json!({"summary":"完成"})).unwrap().0, Phase::Done);
-        assert_eq!(report(&json!({"summary":"进展","all_done":false})).unwrap().0, Phase::Partial);
-        assert!(report(&json!({"all_done":true})).is_err());
+        assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
+        assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
+        assert_eq!(report(&json!({"summary":"完成"}),false).unwrap().0, Phase::Done);
+        for status in ["partial","blocked"] {
+            assert!(report(&json!({"summary":"进展","all_done":true,"status":status}),true).is_err());
+        }
+        assert!(report(&json!({"summary":"进展","all_done":false}),true).is_err());
+        assert!(report(&json!({"summary":"进展"}),true).is_err());
+        assert!(report(&json!({"all_done":true}),true).is_err());
+        assert_eq!(report(&json!({"summary":"已保存","all_done":true}),true).unwrap().0, Phase::Done);
     }
 
     #[test]
     fn completed_is_retained_as_done() {
-        let todo = Todo::default();
+        let mut todo = Todo::default();
         todo.update(&json!({"items":[{"task":"提取图片","status":"completed"}]}))
             .unwrap();
         assert_eq!(json!(todo)["items"][0]["status"], "done");

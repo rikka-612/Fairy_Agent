@@ -22,7 +22,6 @@ pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
 mod live_todo;
-pub(crate) use live_todo::Plan;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_asset;
 #[cfg(any(windows, target_os = "macos"))]
@@ -1268,7 +1267,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
                 live_context::agent_tools(list);
             }
             (false, tools, live_context::AGENT,
-                String::new())
+                format!("当前应用为 {target_app}。{}", if personal {"日常浏览器。read_text 可读正文、链接及图片清单。web_image 可按编号复制图像、下载或暂存原图，clipboard_write(files) 可复制本地文件本身。"}else{""}))
         }
         DesktopMode::Standard { direct_read, shared } => (
             direct_read,
@@ -1587,7 +1586,7 @@ async fn execute_loop(
             let mut input = if is_live {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot, &mut checkpoint.completed_prefix, checkpoint.todo.responsive,
+                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
@@ -1600,7 +1599,7 @@ async fn execute_loop(
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器画面。坐标相对窗口 0..1000，控件和页面详情可按需读取。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
                 }
-                let mut resources = live_context::handoff(&checkpoint.visited);
+                let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
                     let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
@@ -1615,7 +1614,7 @@ async fn execute_loop(
                     resources.push_str(&format!("\n绑定窗口 snapshot_id={}。", obs.snapshot_id));
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
-                resources.push_str(&checkpoint.feedback.describe(elapsed, &input));
+                resources.push_str(&checkpoint.feedback.describe(elapsed));
                 if let (Some(v), Some(w)) = (&vision, surface) {
                     resources.push_str(&v.activity(w));
                 }
@@ -1946,6 +1945,7 @@ async fn execute_loop(
                     }
                     if is_live && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
+                        if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                         if change.is_err() {receipts.invalidate();}
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
@@ -2101,7 +2101,7 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = live_todo::report(&args);
+                                let result = live_todo::report(&args, false);
                                 let ok = matches!(result,Ok((crate::live::Phase::Done,_)));
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                                 let (status, text) = match result {
@@ -2792,6 +2792,7 @@ async fn execute_loop(
                             effect = Effect::Read;
                             match checkpoint.todo.update(&args) {
                                 Ok(message) => {
+                                    crate::live::plan(app,task_id,checkpoint.todo.plan());
                                     trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
                                     (true, message)
                                 }
@@ -3055,6 +3056,7 @@ async fn execute_loop(
                         }
                         if let Some(plan)=ext.plan {
                             let change=checkpoint.todo.update(&plan);
+                            if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
                             if change.is_err(){receipts.invalidate();}
                             trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                                 json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
@@ -3083,7 +3085,7 @@ async fn execute_loop(
                         }
                         return Ok(String::new());
                     }
-                    if is_live && flight.is_none() && pending.peek().is_none() && let Some(summary)=step.success() {
+                    if is_live && flight.is_none() && pending.peek().is_none() && let Some(report)=step.success() {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         let addition=crate::live::take_addition(app,task_id);
@@ -3104,7 +3106,7 @@ async fn execute_loop(
                             Err("clipboard_changed")
                         } else if !receipts.verified() {
                             Err("missing_readback")
-                        } else { Ok(summary) };
+                        } else { live_todo::report(&report, true).map(|(_,summary)|summary) };
                         match completion {
                             Ok(summary)=>{
                                 checkpoint.report = Some(crate::live::Phase::Done);
@@ -3114,6 +3116,11 @@ async fn execute_loop(
                                 return Ok(summary);
                             }
                             Err(reason)=>{
+                                // The agent explicitly marked this verified delivery as
+                                // incomplete. Keep that fact if it replies in prose next.
+                                if reason == "open_items" && report["all_done"] == false {
+                                    checkpoint.report = Some(crate::live::Phase::Partial);
+                                }
                                 trace.event("conditional_finish_deferred",json!({"id":c.id,"reason":reason}));
                             }
                         }

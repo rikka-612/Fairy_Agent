@@ -230,7 +230,7 @@ mod tests {
         let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});
         let old = batch(json!({"steps":[step]}));
         let new = batch(
-            json!({"steps":[step,{"tool":"office_save","args":{}}],"plan":{"items":[]},"on_success":{"summary":"ok","all_done":true}}),
+            json!({"steps":[step,{"tool":"office_save","args":{}}],"plan":{"items":[]},"on_success":{"summary":"ok"}}),
         );
         let tools =
             json!([{"function":{"name":"sheet_update"}},{"function":{"name":"office_save"}}]);
@@ -257,7 +257,7 @@ mod tests {
         let mut tail = ext.steps.into_iter().skip(1);
         let save = tail.next().unwrap();
         assert_eq!(save.call.name, "office_save");
-        assert_eq!(save.success().unwrap(), "ok");
+        assert_eq!(save.success().unwrap()["summary"], "ok");
         assert!(tail.next().is_none());
     }
     #[test]

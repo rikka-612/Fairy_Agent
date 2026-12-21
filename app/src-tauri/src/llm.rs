@@ -291,15 +291,10 @@ fn trace_model_request(api: &str, model: &str, attempt: u8, messages: &Value) {
 fn cache_key(instructions: &str, model: &str, first: Option<&Value>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Some(scope) = crate::live::trace::cache_scope() {
-        // Live summaries and window changes are not new conversations.
-        std::process::id().hash(&mut h);
-        scope.hash(&mut h);
-        model.hash(&mut h);
-    } else {
-        instructions.hash(&mut h);
-        model.hash(&mut h);
-        if let Some(f) = first { f.to_string().hash(&mut h); }
+    instructions.hash(&mut h);
+    model.hash(&mut h);
+    if let Some(f) = first {
+        f.to_string().hash(&mut h);
     }
     format!("fairy-{:016x}", h.finish())
 }

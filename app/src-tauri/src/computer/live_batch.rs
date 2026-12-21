@@ -67,13 +67,10 @@ impl Step {
             .cloned()
     }
 
-    pub fn success(&self) -> Option<String> {
-        if self.number != 0 && self.number != self.total { return None; }
-        let args = self.parent.json();
-        let report = args.get("on_success")?;
-        if report["all_done"] != true { return None; }
-        let (status, summary) = super::live_todo::report(report).ok()?;
-        (status == crate::live::Phase::Done).then_some(summary)
+    pub fn success(&self) -> Option<Value> {
+        (self.number == 0 || self.number == self.total)
+            .then(|| self.parent.json().get("on_success").cloned())
+            .flatten()
     }
 
     #[cfg(test)]
@@ -467,7 +464,7 @@ impl Effect {
             Self::Unverified
         } else if saved || copied {
             Self::Verified
-        } else if fields["asset"].is_string() || args["source"] == "list" {
+        } else if fields["asset"].is_string() {
             Self::Read
         } else {
             Self::Unverified
@@ -578,7 +575,7 @@ pub(super) fn describe(tools: &mut Value) {
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
                 "type":"object","description":"本次成功即可交付全部要求时填写。仅放顶层。",
-                "properties":{"summary":{"type":"string","minLength":1},"all_done":{"type":"boolean","description":"全部用户要求均已满足，后续无需再操作。"}},
+                "properties":{"summary":{"type":"string"},"all_done":{"type":"boolean"}},
                 "required":["summary","all_done"]
             });
         }
@@ -708,7 +705,7 @@ mod tests {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "plan":{"items":["插图"]},"on_success":{"summary":"完成","all_done":true},
+              "plan":{"items":["插图"]},"on_success":{"summary":"完成"},
               "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
@@ -739,7 +736,7 @@ mod tests {
         let mut args = tail[0].args(&batch.outputs).unwrap();
         assert_eq!(args["source"], "img3");
         assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
-        assert_eq!(tail[1].success().unwrap(), "完成");
+        assert_eq!(tail[1].success().unwrap()["summary"], "完成");
         for step in tail {
             step.reply(&mut messages, "ok");
         }
@@ -824,17 +821,8 @@ mod tests {
     }
 
     #[test]
-    fn interim_or_empty_reports_do_not_attempt_to_end_the_run() {
-        for report in [json!({}), json!({"summary":" ","all_done":true}), json!({"summary":"进展"}), json!({"summary":"进展","all_done":false}),
-            json!({"summary":"进展","status":"partial","all_done":true}), json!({"summary":"进展","incomplete":"仍需保存","all_done":true})] {
-            let call = ToolCall { name:"web_image".into(), args:json!({"on_success":report}).to_string(), ..Default::default() };
-            assert!(dispatch(&[call], &json!([]), true)[0].success().is_none());
-        }
-    }
-
-    #[test]
     fn conditional_completion_requires_a_verified_delivery() {
-        let args = json!({"action":"copy","on_success":{"summary":"已复制","all_done":true}});
+        let args = json!({"action":"copy","on_success":{"summary":"已复制"}});
         let calls = [ToolCall {
             name: "web_image".into(),
             args: args.to_string(),
@@ -842,7 +830,7 @@ mod tests {
         }];
         let steps = dispatch(&calls, &json!([]), true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
-        assert_eq!(steps[0].success().unwrap(), "已复制");
+        assert_eq!(steps[0].success().unwrap()["summary"], "已复制");
         let mut receipts = Receipts::default();
         let verified = json!({"clipboard_rgba_match":true});
         receipts.record(Effect::asset(&args, &verified), &verified);

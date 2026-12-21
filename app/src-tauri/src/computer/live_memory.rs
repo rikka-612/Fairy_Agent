@@ -43,11 +43,11 @@ impl Views {
     }
 
     pub(super) fn describe(&self) -> String {
-        if self.frames.is_empty() {
+        if self.frames.len() < 2 {
             return String::new();
         }
         let mut text = String::from(
-            "\n历史画面（旧→新）",
+            "\n历史画面（旧→新，仅在需要回看时用 image_asset(source=view编号)，不可沿用坐标）",
         );
         let mut previous = "";
         for (id, app, _) in &self.frames {

@@ -131,7 +131,7 @@ pub(super) fn project(
     history: &[Value],
     trace: crate::live::trace::Trace<'_>,
     snapshot: Option<u64>,
-    completed_prefix: &mut usize,
+    completed_prefix: usize,
     responsive: bool,
     preview: Option<(Instant, &str)>,
     archive: Option<(&super::SharedEdits, &str)>,
@@ -140,22 +140,16 @@ pub(super) fn project(
         return vec![];
     }
     let groups = group_starts(history);
-    // Fold complete calls only when the text budget fills. Screenshots have
-    // their own lifetime. Leave headroom before the next summary change.
-    let mut start = (*completed_prefix).clamp(1, history.len());
-    let mut bytes = 0;
-    let mut cut = history.len();
-    for (i, m) in history.iter().enumerate().skip(start).rev() {
-        bytes += if m["role"] == "assistant" { m.to_string().len() }
-            else { m["content"].as_str().map_or(0, |s| s.len().min(4500)) };
-        if m["tool_calls"].is_array() && (bytes <= 12 * 1024 || cut == history.len()) {
-            cut = i;
-        }
-    }
-    if bytes > 32 * 1024 && cut < history.len() {
-        start = cut;
-        *completed_prefix = cut;
-    }
+    // Keep a stable recent suffix of complete model actions. Fold in small
+    // blocks rather than constantly shifting the provider cache prefix.
+    let keep = if groups.len() > 8 {
+        groups.len() - 5 - (groups.len() - 9) % 3
+    } else {
+        0
+    };
+    // The checkpoint sets this boundary between whole requests only. Project
+    // past results, not their stale UI trees, arguments or reasoning tokens.
+    let start = if keep > 0 { groups[keep] } else { 1 }.max(completed_prefix.min(history.len()));
     let mut input = vec![history[0].clone()];
     if start > 1 {
         let earlier = digest(&history[1..start]);
@@ -251,7 +245,7 @@ pub(super) fn project(
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
         "window_frame":window,"latest_sample":preview.is_some() && window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages,
-        "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":*completed_prefix, "history_text_bytes":bytes}),
+        "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":completed_prefix}),
     );
     input
 }
@@ -282,15 +276,15 @@ mod tests {
         let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
         stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
         let h = vec![json!({"role":"system"}), frame];
-        let projected = project(&h, Default::default(), Some(9), &mut 0, false, None, None);
+        let projected = project(&h, Default::default(), Some(9), 0, false, None, None);
         assert!(projected[1].get("_live_frame_ms").is_none());
         assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
         assert_eq!(h[1]["content"][0]["text"], "画面");
-        let refreshed = project(&h, Default::default(), Some(9), &mut 0, false, Some((Instant::now(), "new")), None);
+        let refreshed = project(&h, Default::default(), Some(9), 0, false, Some((Instant::now(), "new")), None);
         assert_eq!(refreshed[1]["content"][1]["image_url"]["url"], "new");
         assert!(refreshed[1]["content"][0]["text"].as_str().unwrap().contains("实时采样"));
         assert!(h[1]["content"][1].get("image_url").is_none());
-        assert_eq!(project(&h, Default::default(), Some(10), &mut 0, false, Some((Instant::now(), "new")), None).len(), 1);
+        assert_eq!(project(&h, Default::default(), Some(10), 0, false, Some((Instant::now(), "new")), None).len(), 1);
         assert!(tick(Instant::now()) - h[1]["_live_frame_ms"].as_i64().unwrap() >= 11999);
     }
 
@@ -306,7 +300,7 @@ mod tests {
             json!({"role":"assistant","tool_calls":[{"id":"2","function":{"name":"observe"}}]}),
             json!({"role":"tool","tool_call_id":"2","content":"fresh"}),
         ];
-        let p = project(&h, Default::default(), None, &mut 5, false, None, None);
+        let p = project(&h, Default::default(), None, 5, false, None, None);
         assert!(p[1]["content"].as_str().unwrap().contains("img2"));
         assert_eq!(p[2..], h[5..]);
         assert!(!json!(p).to_string().contains("reasoning_content"));
@@ -323,22 +317,10 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot, &mut 0, false, None, None);
+            let shown = project(&history, Default::default(), snapshot, 0, false, None, None);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
-        }
-    }
-
-    #[test]
-    fn compact_turns_keep_their_prefix_across_rounds() {
-        let mut history = vec![json!({"role":"system","content":"rules"}),json!({"role":"user","content":"goal"})];
-        let mut boundary = 0;
-        for i in 0..20 {
-            history.push(json!({"role":"assistant","tool_calls":[{"id":i}]}));
-            history.push(json!({"role":"tool","tool_call_id":i,"content":"ok"}));
-            let request = project(&history, Default::default(), None, &mut boundary, false, None, None);
-            assert_eq!(request, history);
         }
     }
 
@@ -355,7 +337,7 @@ mod tests {
             h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
             h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
         }
-        let projected = project(&h, Default::default(), Some(11), &mut 0, false, None, None);
+        let projected = project(&h, Default::default(), Some(11), 0, false, None, None);
         assert!(projected.len() < 20);
         assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
         assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);

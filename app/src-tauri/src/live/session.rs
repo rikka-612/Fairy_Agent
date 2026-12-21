@@ -1,7 +1,7 @@
 //! One serial desktop writer per session. Only the latest resolved goal is pending.
 use crate::computer::LiveCheckpoint;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     sync::{
@@ -135,7 +135,7 @@ impl Run {
 pub(super) mod speech;
 
 struct InFlight {
-    plan: crate::computer::Plan,
+    plan: Value,
     key: String,
     stop: Arc<AtomicBool>,
 }
@@ -321,7 +321,7 @@ impl Session {
         j.card.result.clear();
         j.card.question.clear();
         self.running = Some(InFlight {
-            plan: checkpoint.todo.items.clone(),
+            plan: checkpoint.todo.plan(),
             key: key.clone(),
             stop: stop.clone(),
         });
@@ -388,6 +388,11 @@ impl Session {
         {
             self.foreground = name.into();
             j.card.task.app = name.into();
+        }
+    }
+    pub fn plan(&mut self, key: &str, plan: Value) {
+        if let Some(run) = self.running.as_mut().filter(|r| r.key == key && !r.stop.load(Ordering::SeqCst)) {
+            run.plan = plan;
         }
     }
 
