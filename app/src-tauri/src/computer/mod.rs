@@ -1910,14 +1910,9 @@ async fn execute_loop(
                         && step.inherit_snapshot(&mut args, document_snapshot) {
                         trace.event("batch_snapshot_inherited", json!({"id":c.id,"tool":c.name,"snapshot":document_snapshot}));
                     }
-                    #[cfg(windows)]
-                    let modal_input=dialog || live_browser;
-                    #[cfg(not(windows))]
-                    let modal_input=dialog;
-                    if modal_input && actions::uses_mode(&c.name) {
-                        args["mode"] = json!("foreground");
+                    if dialog || (cfg!(windows) && is_live) {
+                        live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
-                    if modal_input && c.name=="run_steps" { args["delivery_mode"] = json!("foreground"); }
                     if more_ui { args["observe"] = json!(false); }
                     observer.before_tool();
                     let step_id = execution_step("cu", round, &c.id);

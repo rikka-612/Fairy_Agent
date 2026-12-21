@@ -413,6 +413,22 @@ async fn show_destination(w: WindowTarget, _args: &Value, stop: &Arc<AtomicBool>
     Ok(())
 }
 
+fn input_field(name: &str) -> Option<&'static str> {
+    match name {
+        "run_steps" => Some("delivery_mode"),
+        _ if super::actions::uses_mode(name) => Some("mode"),
+        _ => None,
+    }
+}
+
+// A posted key message need not carry the modifier state seen by the app.
+pub(super) fn set_input_mode(name: &str, args: &mut Value, dialog: bool) {
+    let Some(field) = input_field(name) else { return };
+    if dialog || (args["delivery_mode"].is_null() && args["mode"].is_null()) {
+        args[field] = json!("foreground");
+    }
+}
+
 pub(super) fn add_live_tools(list: &mut Vec<Value>) {
     list.retain(|t| {
         let name = t["function"]["name"].as_str().unwrap_or_default();
@@ -431,6 +447,11 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         "description":"打开或切换应用。只给应用名返回本会话上次使用的窗口，指定标题可另选。可同批接目标操作。","parameters":switch}}));
     for t in list {
         let f = &mut t["function"];
+        if cfg!(windows) && let Some(name) = f["name"].as_str()
+            && name != "hover" && let Some(field) = input_field(name) {
+            f["parameters"]["properties"][field]["description"] =
+                json!("默认 foreground。组合键用前台输入。需要后台操作时可指定 background。");
+        }
         match f["name"].as_str() {
             Some("observe") => {
                 f["description"] = json!("观察当前窗口并获取最新快照，query 可过滤控件。换窗用 switch_app。");
@@ -461,6 +482,21 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_input_defaults_to_foreground_without_overriding_background() {
+        for (name, field) in [("send_hotkey", "mode"), ("click", "mode"), ("run_steps", "delivery_mode")] {
+            let mut args = json!({});
+            set_input_mode(name, &mut args, false);
+            assert_eq!(args[field], "foreground");
+            args[field] = json!("background");
+            set_input_mode(name, &mut args, false);
+            assert_eq!(args[field], "background");
+        }
+        let mut batch = json!({"mode":"background"});
+        set_input_mode("run_steps", &mut batch, false);
+        assert!(batch.get("delivery_mode").is_none());
+    }
 
     #[test]
     fn current_window_wins_but_another_profile_is_never_guessed() {
