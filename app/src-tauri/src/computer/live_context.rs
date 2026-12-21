@@ -18,12 +18,11 @@ pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。只做用�
 pub(super) fn handoff(
     edits: &super::SharedEdits,
     visited: &std::collections::HashMap<String, super::WindowTarget>,
-) -> String {
-    let mut note = String::new();
-    if let Ok(edits) = edits.lock() {
-        note.push_str(&edits.images.describe());
-        note.push_str(&edits.images.views.describe());
-    }
+) -> (String, String) {
+    // Screenshot IDs change on observation, independently of task progress.
+    let (mut note, views) = edits.lock()
+        .map(|e| (e.images.describe(), e.images.views.describe()))
+        .unwrap_or_default();
     let mut names: Vec<_> = visited.keys().map(String::as_str).collect();
     names.sort_unstable();
     if !names.is_empty() {
@@ -32,7 +31,7 @@ pub(super) fn handoff(
             names.join("、")
         ));
     }
-    note
+    (note, views)
 }
 
 pub(super) fn script_tool(name: &str) -> bool {
@@ -40,17 +39,42 @@ pub(super) fn script_tool(name: &str) -> bool {
         || crate::kit::usertools::is_user_tool(name)
 }
 
+fn preset(name: &str) -> bool {
+    !crate::kit::SHARED.contains(&name)
+        && !matches!(name, "live_marks" | "request_advice" | "report_missing_tool" | "verify_state")
+}
+
+// Derive the common menu from Live without an app binding.
+static COMMON: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(|| {
+    let (_, tools) = super::desktop_request("", "", super::DesktopMode::Live { shared: vec![] });
+    let vision = super::live_vision::schema();
+    tools.as_array().into_iter().flatten().chain([&vision])
+        .filter_map(|t| t["function"]["name"].as_str())
+        .filter(|name| preset(name)).map(str::to_owned).collect()
+});
+
+pub(super) fn candidates(tools: &Value) -> Value {
+    Value::Object(tools.as_array().into_iter().flatten().filter_map(|t| {
+        let f = &t["function"];
+        let name = f["name"].as_str()?;
+        (!COMMON.contains(name)).then(|| (name.to_owned(), f["description"].clone()))
+    }).collect())
+}
+
 // Keep the dispatcher complete: only the model's copy folds optional schemas.
-pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
+pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>, recommended: &[String]) -> Value {
     let Some(all) = tools.as_array_mut() else { return tools.clone() };
     let mut shown = Vec::new();
     let mut catalog = Vec::new();
     for tool in all.iter() {
         let f = &tool["function"];
         let name = f["name"].as_str().unwrap_or_default();
-        let optional = crate::kit::SHARED.contains(&name)
-            || matches!(name, "live_marks" | "request_advice" | "report_missing_tool" | "verify_state");
-        if !optional || loaded.contains(name) {
+        let selected = if recommended.is_empty() {
+            preset(name)
+        } else {
+            COMMON.contains(name) || recommended.iter().any(|n| n == name)
+        };
+        if selected || loaded.contains(name) {
             shown.push(tool.clone());
             continue;
         }
@@ -161,7 +185,7 @@ mod tests {
         let tools = desktop_request("Chrome", "", DesktopMode::Live {shared:crate::kit::shared_builtins()}).1;
         let mut cp = LiveCheckpoint::default();
         let mut all = tools.clone();
-        let menu = super::menu(&mut all, &cp.loaded_tools);
+        let menu = super::menu(&mut all, &cp.loaded_tools, &[]);
         let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
         assert!(has(&menu, "click") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
         assert!(has(&menu, "update_plan"));
@@ -172,8 +196,21 @@ mod tests {
         }
         let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
         assert_eq!(live_batch::dispatch(&[batch], &all, true)[0].call.name, "qr_make");
-        cp.loaded_tools.insert("qr_make".into());
-        assert!(has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
+        let choices = super::candidates(&tools);
+        assert!(choices.get("web_image").is_some() && choices.get("qr_make").is_some());
+        assert!(choices.get("click").is_none() && choices.get("update_plan").is_none());
+        let mut dispatch = tools.clone();
+        let selected = ["web_image".into(), "qr_make".into()];
+        let advised = super::menu(&mut dispatch, &cp.loaded_tools, &selected);
+        for name in ["click", "update_plan", "run_steps", crate::kit::MORE, "web_image", "qr_make"] {
+            assert!(has(&advised, name), "{name}");
+        }
+        assert!(!has(&advised, "browser_tab") && has(&dispatch, "browser_tab"));
+        let steps = advised.as_array().unwrap().iter().find(|t| t["function"]["name"] == "run_steps").unwrap();
+        assert!(steps["function"]["description"].as_str().unwrap().contains("browser_tab("));
+        cp.loaded_tools.insert("browser_tab".into());
+        assert!(has(&super::menu(&mut tools.clone(), &cp.loaded_tools, &selected), "browser_tab"));
+        assert!(!has(&super::menu(&mut tools.clone(), &cp.loaded_tools, &[]), "qr_make"));
         cp.release_task();
         assert!(cp.loaded_tools.is_empty());
     }

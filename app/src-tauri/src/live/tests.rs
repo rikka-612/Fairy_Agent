@@ -174,3 +174,25 @@ fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     assert_eq!(json!(next.checkpoint.todo)["goal"], "查找资料");
     assert!(s.view().tasks[0].steps.is_empty());
 }
+
+#[test]
+fn recommendations_follow_the_current_intent_only() {
+    let mut advice = super::ToolAdvice::default();
+    let state = serde_json::json!({"todo":{"goal":"first"},"app":"A","tools":{"one":"","two":""}});
+    let first = advice.refresh(state.clone()).unwrap();
+    assert!(advice.refresh(state.clone()).is_none());
+    first.send(vec!["one".into(), "two".into()]).unwrap();
+    let mut next = state.clone();
+    next["tools"] = serde_json::json!({"two":""});
+    let second = advice.refresh(next.clone()).unwrap();
+    assert_eq!(*advice.reply.as_ref().unwrap().borrow(), ["two"]);
+    assert!(first.send(vec!["one".into()]).is_err());
+    next["todo"]["goal"] = "changed".into();
+    let third = advice.refresh(next.clone()).unwrap();
+    assert!(second.send(vec!["two".into()]).is_err());
+    assert!(advice.reply.as_ref().unwrap().borrow().is_empty());
+    third.send(vec!["two".into()]).unwrap();
+    next["app"] = "B".into();
+    let _ = advice.refresh(next);
+    assert!(advice.reply.unwrap().borrow().is_empty());
+}

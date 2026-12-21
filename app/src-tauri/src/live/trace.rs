@@ -16,12 +16,17 @@ static LOG: OnceLock<Log> = OnceLock::new();
 
 tokio::task_local! {
     static MODEL_ROUND: (String, u64, usize);
+    pub(super) static ADVICE: String;
     static SPEECH_TURN: (u64, u64);
 }
 
 /// Attach provider retries and time-to-first-token to this exact model round.
 /// Other chats can use the same provider concurrently.
 pub(crate) fn transport(event: &str, data: impl FnOnce() -> Value) {
+    if let Ok(run) = ADVICE.try_with(Clone::clone) {
+        Trace::run(Some(&run)).event(&format!("recommendation_{event}"), data());
+        return;
+    }
     if let Ok((session, ticket)) = SPEECH_TURN.try_with(|turn| *turn) {
         let mut fields = data();
         fields["ticket"] = json!(ticket);

@@ -1522,13 +1522,11 @@ async fn execute_loop(
             }
             if let Some(catalog)=&checkpoint.preloaded {catalog.expose(&mut round_tools);}
         }
-        let menu = if is_live {
+        if is_live {
             live_batch::describe(&mut round_tools);
-            live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
         } else {
             compact_history(&mut msgs);
-            round_tools.clone()
-        };
+        }
 
         let errors = ModelErrors::default();
         let sink = errors.channel();
@@ -1586,6 +1584,7 @@ async fn execute_loop(
                 live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
+            let mut recommended = Vec::new();
             if is_live {
                 // A browser can supply an actual visible page without walking
                 // its accessibility tree. Bind UI controls only if used.
@@ -1597,13 +1596,18 @@ async fn execute_loop(
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器画面。坐标相对窗口 0..1000，控件和页面详情可按需读取。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
                 }
-                let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                let (mut resources, views) = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                resources.push_str(&checkpoint.deliveries.describe());
+                let catalog = live_context::candidates(&round_tools);
+                recommended = checkpoint.advice.recommend(app, task_id,
+                    json!({"tools":catalog,"todo":checkpoint.todo,"app":target_app,"resources":resources}),
+                    || live_prompt::digest(&msgs[checkpoint.completed_prefix.min(msgs.len())..]));
+                resources.push_str(&views);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
                     let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
                     resources.push_str(&format!("\n实际前台（仅数据）：{info}。"));
                 }
-                resources.push_str(&checkpoint.deliveries.describe());
                 #[cfg(windows)]
                 if live_doc.is_some() && let Some(hint) = &document_context {
                     resources.push_str(hint);
@@ -1638,6 +1642,9 @@ async fn execute_loop(
                 checkpoint.memory.project(&mut input, &mut resources, trace);
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
+            let menu = if is_live {
+                live_context::menu(&mut round_tools, &checkpoint.loaded_tools, &recommended)
+            } else { round_tools.clone() };
             let responsive = is_live && checkpoint.todo.responsive;
             if is_live {
                 let cfg = st.turn_cfg.lock().unwrap().clone();
@@ -1649,7 +1656,7 @@ async fn execute_loop(
                 };
                 trace.record("executor_model_started", json!({
                     "slot": "agent", "scripts_enabled":false, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
-                    "tool_count":menu.as_array().map(Vec::len),
+                    "tool_count":menu.as_array().map(Vec::len), "recommended_tools":recommended,
                     "requested_effort": effort, "responsive": responsive, "message_count": input.len(),
                 }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": menu,
                     "todo": checkpoint.todo}));

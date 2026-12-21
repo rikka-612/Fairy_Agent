@@ -65,7 +65,7 @@ fn group_starts(history: &[Value]) -> Vec<usize> {
         .collect()
 }
 
-fn digest(older: &[Value]) -> String {
+pub(super) fn digest(older: &[Value]) -> String {
     let mut lines = VecDeque::new();
     let mut bytes = 0;
     let mut calls: &[Value] = &[];
