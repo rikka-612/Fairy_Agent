@@ -159,7 +159,7 @@ impl Vision {
         }
     }
 
-    // The driver may have pixels even when WGC refuses a modal window.
+    // The driver may have pixels even if a local sample is unavailable.
     // Use that observation as a dated key only. Its control IDs stay local
     // to the observation and never enter the history tool.
     pub(super) fn observed(&self, window: WindowTarget, image: &str) {
@@ -275,7 +275,7 @@ impl Vision {
             }
             let at = Instant::now();
             #[cfg(windows)]
-            let image = crate::context::screen::capture_window(w.id, None)?.data_url();
+            let image = url(&encode(&crate::context::foreground_bgra(w.id, w.pid).ok()?, 1600)?);
             #[cfg(target_os = "macos")]
             let image = url(&encode(&crate::context::macos::window_image_by_id(w.id as u32)?, 1600)?);
             Some((at, image))
@@ -331,7 +331,7 @@ fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
     crate::context::screen::to_jpeg(&view)
 }
 
-// WGC already delivers BGRA. Scale and compress those bytes directly instead
+// The desktop capture already delivers BGRA. Scale and compress those bytes directly instead
 // of walking every pixel in the unoptimized application crate. No driver
 // screenshot or image from another source passes through this path.
 #[cfg(windows)]
@@ -434,8 +434,6 @@ impl Preview {
 fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     previews: std::sync::mpsc::SyncSender<Preview>) {
     let trace = Trace::session(session);
-    #[cfg(windows)]
-    let mut camera = crate::context::win_capture::Camera::new();
     let mut bound = None;
     let mut grid = Vec::new();
     let mut last_key = None;
@@ -448,8 +446,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()))
             .and_then(|w| platform::window_geometry(w).ok().map(|g| (w, g)));
         if bound != target {
-            #[cfg(windows)]
-            camera.reset();
             grid.clear();
             bound = target;
             let mut state = data.lock().unwrap();
@@ -461,18 +457,18 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
         let mut failed = false;
         if let Some((w, g)) = target {
             #[cfg(windows)]
-            let frame = camera.sample(w.id, w.pid);
+            let frame = crate::context::foreground_bgra(w.id, w.pid);
             #[cfg(target_os = "macos")]
             let frame = crate::context::macos::window_image_by_id(w.id as u32)
-                .map(|img| Some((img, now)))
                 .ok_or("capture unavailable");
             match frame {
-                Ok(Some((img, captured)))
+                Ok(img)
                     if platform::is_foreground(w)
                         && platform::window_geometry(w).ok() == Some(g)
                         && !stop.load(Ordering::Acquire)
                         && u64::from(img.width()) * u64::from(img.height()) <= 12_000_000 =>
                 {
+                    let captured = now;
                     let next = signature(&img);
                     let delta = changed(&grid, &next);
                     let changed_in_window = delta && !grid.is_empty();
@@ -509,8 +505,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     }
                 }
                 Err(error) => {
-                    #[cfg(windows)]
-                    camera.reset();
                     let mut state = data.lock().unwrap();
                     state.errors += 1;
                     state.current = None;

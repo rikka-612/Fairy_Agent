@@ -613,12 +613,16 @@ pub(crate) fn owns_foreground(target: WindowTarget) -> bool {
     if target.is_desktop() {
         return true;
     }
-    let Some(front) = foreground_window() else { return false };
-    if front.pid != target.pid {
-        return false;
-    }
-    let mut window = HWND(front.id as *mut _);
+    foreground_window().is_some_and(|front| owns_window(target, HWND(front.id as *mut _)))
+}
+
+// Menus need not activate or disable their owner. Check the actual owner
+// chain, not just the process (two unrelated windows can share a PID).
+fn owns_window(target: WindowTarget, mut window: HWND) -> bool {
     for _ in 0..16 {
+        if window.0.is_null() || i64::from(window_pid(window)) != target.pid {
+            return false;
+        }
         if window.0 as i64 == target.id {
             return true;
         }
@@ -712,7 +716,7 @@ fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), Strin
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    if root.0 as i64 != input.target.id {
+    if !owns_window(input.target, root) {
         if root.0.is_null() {
             return Err("坐标处没有可识别的窗口，请重新观察".into());
         }

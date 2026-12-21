@@ -2848,22 +2848,24 @@ async fn execute_loop(
                         other => (false, format!("未知工具 {other}")),
                     };
 
-                    // A driver can return controls without the requested image.
-                    // Recover just the pixels locally, retaining the driver's
-                    // binding. Never repeat the edit or attach a pre-edit frame.
+                    // Keep the driver's control binding. A Windows window-only
+                    // screenshot omits popup menus, so prefer a fresh desktop
+                    // sample over it for foreground Live observations.
                     let wanted_frame = match c.name.as_str() {
                         "observe" => args["include_screenshot"] != false,
                         "run_steps" => !more_ui && args["observe"]["include_screenshot"] == true,
                         _ => false,
                     };
-                    if wanted_frame && ok && snapshot_id != prior_snapshot && next_image.is_none()
+                    if wanted_frame && ok && snapshot_id != prior_snapshot
+                        && (next_image.is_none() || (cfg!(windows) && is_live && args["delivery_mode"] != "background" && args["mode"] != "background"))
                         && !stop.load(Ordering::SeqCst)
                         && let (Some(v),Some(obs)) = (&vision,&last_obs)
                         && Some(obs.target) == surface
                         && let Ok((_,image,at)) = v.read(obs.target,None,Some(obs.capture.received.unwrap_or(started))).await
                         && platform::window_geometry(obs.target).ok() == Some(obs.geometry)
                     {
-                        trace.event("window_image_recovered",json!({"snapshot":snapshot_id,"tool":c.name}));
+                        let event = if next_image.is_some() { "foreground_frame" } else { "window_image_recovered" };
+                        trace.event(event,json!({"snapshot":snapshot_id,"tool":c.name}));
                         next_image = Some(image);
                         view_at = Some(at);
                     }

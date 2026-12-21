@@ -10,7 +10,9 @@ use macos as platform;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-pub(crate) mod win_capture;
+pub(crate) use win::foreground_bgra;
+#[cfg(windows)]
+mod win_capture;
 #[cfg(windows)]
 mod win_client;
 #[cfg(any(windows, test))]

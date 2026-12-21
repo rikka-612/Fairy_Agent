@@ -584,18 +584,47 @@ fn print_window(hwnd: HWND, flags: u32) -> ImageResult {
 
 /// The whole primary screen is reserved for tools that explicitly request it.
 pub fn screen_image() -> Option<image::DynamicImage> {
-    use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, ROP_CODE, SRCCOPY};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    gdi_image(w, h, |screen, mem| {
-        unsafe { BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)) }
-            .map_err(|e| e.to_string())
-    }).ok()
+    gdi_image(w, h, desktop_region(0, 0, w, h)).ok()
 }
 
 use windows::Win32::Graphics::Gdi::HDC;
 
+fn desktop_region(x: i32, y: i32, w: i32, h: i32) -> impl FnOnce(HDC, HDC) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, ROP_CODE, SRCCOPY};
+    move |screen, mem| {
+        unsafe { BitBlt(mem, 0, 0, w, h, Some(screen), x, y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)) }
+            .map_err(|e| e.to_string())
+    }
+}
+
+// Sample the composed desktop in the exact coordinate space of pointer input.
+// Live's encoder consumes native BGRA, including any popups on top of the app.
+pub(crate) fn foreground_bgra(id: i64, pid: i64) -> ImageResult {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let hwnd = HWND(id as *mut _);
+    if unsafe { GetForegroundWindow() } != hwnd || i64::from(window_pid(hwnd)) != pid || !capture_allowed(hwnd) {
+        return Err("window unavailable".into());
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| e.to_string())?;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if i64::from(w) * i64::from(h) > 12_000_000 { return Err("oversized preview".into()); }
+    gdi_bgra(w, h, desktop_region(r.left, r.top, w, h)).map(image::DynamicImage::ImageRgba8)
+}
+
 pub(super) fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
+    let mut img = gdi_bgra(w, h, draw)?;
+    for px in img.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    Ok(image::DynamicImage::ImageRgba8(img))
+}
+
+fn gdi_bgra(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> Result<image::RgbaImage, String> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
         ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -644,12 +673,7 @@ pub(super) fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<()
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        let mut buf = pixels?;
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
-        image::RgbaImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgba8)
+        image::RgbaImage::from_raw(w as u32, h as u32, pixels?)
             .ok_or_else(|| "invalid pixel buffer".into())
     }
 }

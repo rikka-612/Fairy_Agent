@@ -123,71 +123,6 @@ impl Drop for Stream {
     }
 }
 
-/// Owned by one Live capture thread. Recreate on a target/size change,
-/// never share an immediate D3D context or a mapped frame across threads.
-pub(crate) struct Camera {
-    stream: Option<Stream>,
-    initialized: bool,
-}
-
-// WGC timestamps are QPC values in 100 ns units. Idle polling can leave
-// an older frame in the pool, so receipt time is not its capture time.
-fn captured_at(frame: &Direct3D11CaptureFrame) -> Shot<Instant> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryPerformanceCounter(value: *mut i64) -> i32;
-        fn QueryPerformanceFrequency(value: *mut i64) -> i32;
-    }
-    let stamp = at("SystemRelativeTime", frame.SystemRelativeTime())?.Duration;
-    let (mut ticks, mut hz) = (0, 0);
-    let now = Instant::now();
-    unsafe {
-        if QueryPerformanceCounter(&mut ticks) == 0 || QueryPerformanceFrequency(&mut hz) == 0 || hz <= 0 {
-            return Err("QPC unavailable".into());
-        }
-    }
-    let elapsed = (i128::from(ticks) * 10_000_000 / i128::from(hz) - i128::from(stamp)).max(0);
-    now.checked_sub(Duration::from_micros((elapsed / 10) as u64)).ok_or("capture timestamp".into())
-}
-
-impl Camera {
-    pub(crate) fn new() -> Self {
-        Self { stream: None, initialized: unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() }
-    }
-
-    pub(crate) fn reset(&mut self) { self.stream.take(); }
-
-    pub(crate) fn sample(&mut self, raw: i64, pid: i64) -> Shot<Option<(DynamicImage, Instant)>> {
-        let hwnd = HWND(raw as *mut _);
-        if !self.initialized || i64::from(super::win::window_pid(hwnd)) != pid || !super::win::capture_allowed(hwnd) {
-            return Err("window unavailable".into());
-        }
-        if self.stream.is_none() {
-            self.stream = Some(Stream::open(hwnd)?);
-        }
-        let stream = self.stream.as_ref().unwrap();
-        let Ok(mut frame) = stream.pool.TryGetNextFrame() else { return Ok(None) };
-        // Drop queued older frames, without spinning on a fast compositor.
-        if let Ok(newer) = stream.pool.TryGetNextFrame() {
-            let _ = frame.Close();
-            frame = newer;
-        }
-        let image = captured_at(&frame).and_then(|when| {
-            read_frame(&frame, &stream.device, &stream.context, true)
-                .map(|img| (!blank_viewport(&img)).then_some((img, when)))
-        });
-        let _ = frame.Close();
-        image
-    }
-}
-
-impl Drop for Camera {
-    fn drop(&mut self) {
-        self.reset();
-        if self.initialized { unsafe { RoUninitialize() }; }
-    }
-}
-
 fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Shot<DynamicImage> {
     // Cold starts and a focus transition can cost several frames. An empty
     // frame pool is normal while waiting for the first frame.
@@ -200,7 +135,7 @@ fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context:
         match pool.TryGetNextFrame() {
             Ok(frame) => {
                 frames += 1;
-                let image = read_frame(&frame, device, context, false);
+                let image = read_frame(&frame, device, context);
                 let _ = frame.Close();
                 match image {
                     Ok(img) if !blank_viewport(&img) => return Ok(img),
@@ -223,7 +158,6 @@ fn read_frame(
     frame: &Direct3D11CaptureFrame,
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    keep_bgra: bool,
 ) -> Shot<DynamicImage> {
     let size = at("ContentSize", frame.ContentSize())?;
     let surface = at("Surface", frame.Surface())?;
@@ -233,8 +167,7 @@ fn read_frame(
         let src: ID3D11Texture2D = at("texture", access.GetInterface())?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         src.GetDesc(&mut desc);
-        if (keep_bgra && u64::from(w) * u64::from(h) > 12_000_000)
-            || w == 0 || h == 0 || w > desc.Width || h > desc.Height
+        if w == 0 || h == 0 || w > desc.Width || h > desc.Height
             || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1
             || u64::from(desc.Width) * u64::from(desc.Height) > 64 * 1024 * 1024 {
             return Err(format!("content={w}x{h}, texture={}x{} format={} samples={}", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count));
@@ -256,8 +189,6 @@ fn read_frame(
             for (y, row) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
                 let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 row.copy_from_slice(std::slice::from_raw_parts(ptr, row.len()));
-                // Live samples the native byte order and swaps channels only on export.
-                if keep_bgra { continue; }
                 for px in row.chunks_exact_mut(4) {
                     px.swap(0, 2);
                     px[3] = 255;
