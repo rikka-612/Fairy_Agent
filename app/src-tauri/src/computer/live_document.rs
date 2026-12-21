@@ -474,9 +474,6 @@ impl LiveDoc {
             ),
             _ => {
                 let mut text = location;
-                if self.edits.lock().is_ok_and(|log| log.images.available()) {
-                    text.push_str("已有会话图片。可直接 insert_picture(source=图片编号)。");
-                }
                 if self.can_restore() {
                     text.push_str("若要求撤销 Fairy 的修改，使用 restore_edit，避免撤销用户输入。");
                 }

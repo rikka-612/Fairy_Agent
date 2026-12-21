@@ -1600,7 +1600,7 @@ async fn execute_loop(
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器画面。坐标相对窗口 0..1000，控件和页面详情可按需读取。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
                 }
-                let mut resources = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
+                let mut resources = live_context::handoff(&checkpoint.visited);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
                     let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});

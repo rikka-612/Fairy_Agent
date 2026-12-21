@@ -14,24 +14,11 @@ pub(super) const AGENT: &str = r#"你是用户的实时桌面助手。只做用�
 把汇报和最后的动作一起提交。预计本批成功就能交付全部要求时，在顶层附 on_success={"summary":"一句话说明结果"}，中途省略整个字段，单步保存、提取或复制也适用。无需预知实测尺寸，只概括已知目标。保存、文件比对或剪贴板核对失败会交回你处理，成功即汇报。直接回复表示全部完成。对照完整要求，仍有缺口就换可行路径继续。只有缺少必要信息、无法继续且需要用户决定时才用 ask_user。确实无法推进时调用 finish，部分交付用 partial，受阻用 blocked，写明缺口。
 利用随批返回的画面判断布局和弹窗。只有操作失败、结果冲突或缺少决定下一步所必需的信息时才补查。保留无关窗口。"#;
 
-pub(super) fn handoff(
-    edits: &super::SharedEdits,
-    visited: &std::collections::HashMap<String, super::WindowTarget>,
-) -> String {
-    let mut note = String::new();
-    if let Ok(edits) = edits.lock() {
-        note.push_str(&edits.images.describe());
-        note.push_str(&edits.images.views.describe());
-    }
+pub(super) fn handoff(visited: &std::collections::HashMap<String, super::WindowTarget>) -> String {
+    if visited.is_empty() { return String::new(); }
     let mut names: Vec<_> = visited.keys().map(String::as_str).collect();
     names.sort_unstable();
-    if !names.is_empty() {
-        note.push_str(&format!(
-            "按应用名即可返回本次会话用过的窗口（{}），无需先列窗口；另选窗口可指定标题。",
-            names.join("、")
-        ));
-    }
-    note
+    format!("按应用名即可返回本次会话用过的窗口（{}），无需先列窗口；另选窗口可指定标题。", names.join("、"))
 }
 
 pub(super) fn script_tool(name: &str) -> bool {

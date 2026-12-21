@@ -465,7 +465,7 @@ impl Effect {
             Self::Unverified
         } else if saved || copied {
             Self::Verified
-        } else if fields["asset"].is_string() {
+        } else if fields["asset"].is_string() || args["source"] == "list" {
             Self::Read
         } else {
             Self::Unverified
