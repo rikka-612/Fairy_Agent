@@ -297,6 +297,12 @@ pub(crate) async fn run_live(
                     json!({"from":"桌面","to":name,"window":trace_window(Some(w))}),
                 );
                 run.app = name.clone();
+                if run.checkpoint.report == Some(crate::live::Phase::Done) {
+                    run.checkpoint.window = Some(w);
+                    run.checkpoint.pid = Some(w.pid);
+                    run.checkpoint.visited.insert(live_window::key(&name), w);
+                    return result;
+                }
                 run.checkpoint.switching_to = Some(name);
                 w
             }

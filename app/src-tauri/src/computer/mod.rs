@@ -1826,12 +1826,10 @@ async fn execute_loop(
                     .map(|_|snapshot_id);
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
-                let mut receipts = live_batch::Receipts::default();
                 let mut cadence = live_stream::Cadence::default();
                 let mut pending = if let Some(mut batch)=resume {
                     let tail=batch.resume(&calls[0]);
                     outputs=batch.outputs;
-                    receipts=batch.receipts;
                     tail
                 } else { live_batch::dispatch(&calls, &round_tools, is_live) }.into_iter().peekable();
                 while let Some(mut step) = pending.next() {
@@ -1941,7 +1939,6 @@ async fn execute_loop(
                     if is_live && let Some(plan)=step.plan() {
                         let change=checkpoint.todo.update(&plan);
                         if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
-                        if change.is_err() {receipts.invalidate();}
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                     }
@@ -2096,7 +2093,7 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = live_todo::report(&args, false);
+                                let result = live_todo::report(&args);
                                 let ok = matches!(result,Ok((crate::live::Phase::Done,_)));
                                 end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                                 let (status, text) = match result {
@@ -3020,7 +3017,6 @@ async fn execute_loop(
                         }
                         #[cfg(not(windows))]
                         let native_receipt = false;
-                        if ok {receipts.record(effect, &fields);} else {receipts.invalidate();}
                         let has_facts = native_receipt || !fields.as_object().is_none_or(|m|m.is_empty());
                         checkpoint.feedback.record(target_app, &c.name, ok, has_facts.then_some(tool_out.as_str()), &gestures, tool_elapsed);
                     }
@@ -3054,7 +3050,6 @@ async fn execute_loop(
                         if let Some(plan)=ext.plan {
                             let change=checkpoint.todo.update(&plan);
                             if change.is_ok() { crate::live::plan(app,task_id,checkpoint.todo.plan()); }
-                            if change.is_err(){receipts.invalidate();}
                             trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                                 json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
                         }
@@ -3076,7 +3071,7 @@ async fn execute_loop(
                     }
                     if is_live && ok && checkpoint.next_window.is_some() && live_batch::handoff(&c.name) && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
-                        if let Some(batch)=live_batch::Continuation::after(step,pending,outputs,receipts) {
+                        if let Some(batch)=live_batch::Continuation::after(step,pending,outputs) {
                             trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
                             checkpoint.pending_batch=Some(batch);
                         }
@@ -3086,35 +3081,22 @@ async fn execute_loop(
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         let addition=crate::live::take_addition(app,task_id);
-                        // The final action can be an intentional return to the
-                        // destination. Only an exact foreground match establishes
-                        // that result. Unplanned transfers still require a rebind.
-                        let returned = ok && effect == Effect::Window
-                            && checkpoint.next_window.as_ref().is_some_and(|(_, w)|
-                                live_window::visible(*w) && live_window::active(*w) == *w);
                         let completion=if let Some((text,pace))=addition {
                             trace.event("voice_supplement_applied",json!({}));
                             checkpoint.todo.receive(&text,pace);
                             msgs.push(json!({"role":"user","content":text}));
                             Err("new_input")
-                        } else if (interrupted && !returned) || dialog || root.map(live_window::active)!=surface {
-                            Err("failed_or_window_changed")
-                        } else if receipts.clipboard().is_some_and(|n|n==0 || n!=crate::kit::clip::generation()) {
-                            Err("clipboard_changed")
-                        } else if !receipts.verified() {
-                            Err("missing_readback")
-                        } else { live_todo::report(&report, true).map(|(_,summary)|summary) };
+                        } else { live_todo::on_success(ok, &report) };
                         match completion {
                             Ok(summary)=>{
                                 checkpoint.report = Some(crate::live::Phase::Done);
                                 trace.record("finish_reported",json!({"id":c.id,"incomplete":false,"conditional":true,
-                                    "status":"done","foreground_verified":returned}),
+                                    "status":"done","effect":effect}),
                                     ||json!({"summary":summary,"todo":checkpoint.todo}));
                                 return Ok(summary);
                             }
                             Err(reason)=>{
-                                // The agent explicitly marked this verified delivery as
-                                // incomplete. Keep that fact if it replies in prose next.
+                                // Keep an explicit partial report if the agent replies in prose next.
                                 if reason == "open_items" && report["all_done"] == false {
                                     checkpoint.report = Some(crate::live::Phase::Partial);
                                 }

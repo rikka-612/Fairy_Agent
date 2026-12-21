@@ -381,7 +381,6 @@ pub(super) fn handoff(tool: &str) -> bool {
 pub(super) struct Continuation {
     pub parent: ToolCall,
     pub outputs: Vec<Value>,
-    pub receipts: Receipts,
     tail: Vec<ToolCall>,
 }
 
@@ -390,7 +389,6 @@ impl Continuation {
         step: &Step,
         tail: impl Iterator<Item = Step>,
         outputs: Vec<Value>,
-        receipts: Receipts,
     ) -> Option<Self> {
         if !handoff(&step.call.name) || step.number == 0 || step.number >= step.total {
             return None;
@@ -399,7 +397,6 @@ impl Continuation {
         (tail.len() + outputs.len() == step.total).then(|| Self {
             parent: (*step.parent).clone(),
             outputs,
-            receipts,
             tail,
         })
     }
@@ -434,8 +431,7 @@ impl Continuation {
     }
 }
 
-/// Only the adapter doing the operation knows what it read back.
-/// A successful transport is not evidence of a successful edit.
+/// Diagnostic detail from the adapter, independent of the tool success flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) enum Effect {
     Read,
@@ -469,45 +465,6 @@ impl Effect {
         } else {
             Self::Unverified
         }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Receipts {
-    uncertain: bool,
-    delivered: bool,
-    clipboard: Option<u64>,
-}
-
-impl Receipts {
-    pub fn invalidate(&mut self) {
-        self.uncertain = true;
-    }
-    pub fn record(&mut self, effect: Effect, fields: &Value) {
-        let generation = fields["clipboard_generation"].as_u64();
-        match effect {
-            Effect::Read => {
-                if self.clipboard.is_some() && generation.is_some() && generation != self.clipboard
-                {
-                    self.invalidate();
-                }
-            }
-            Effect::Window => self.delivered = true,
-            Effect::Verified => {
-                self.delivered = true;
-                if generation.is_some() {
-                    self.clipboard = generation;
-                }
-            }
-            Effect::Unverified => self.invalidate(),
-        }
-    }
-
-    pub fn verified(&self) -> bool {
-        self.delivered && !self.uncertain
-    }
-    pub fn clipboard(&self) -> Option<u64> {
-        self.clipboard
     }
 }
 
@@ -574,7 +531,7 @@ pub(super) fn describe(tools: &mut Value) {
             )
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
-                "type":"object","description":"本次成功即可交付全部要求时填写。仅放顶层。",
+                "type":"object","description":"本次成功即可完成全部要求时填写。若你还需要验证，先不填。仅放顶层。",
                 "properties":{"summary":{"type":"string"},"all_done":{"type":"boolean"}},
                 "required":["summary","all_done"]
             });
@@ -724,7 +681,6 @@ mod tests {
             &switch,
             steps,
             vec![json!({"asset":"img3"}), json!({})],
-            Receipts::default(),
         )
         .unwrap();
         messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
@@ -768,20 +724,23 @@ mod tests {
             let mut steps = dispatch(&calls, &tools, true).into_iter();
             let switch = steps.next().unwrap();
             let mut batch =
-                Continuation::after(&switch, steps, vec![json!({})], Receipts::default()).unwrap();
+                Continuation::after(&switch, steps, vec![json!({})]).unwrap();
             assert!(batch.resume(&calls[0])[0].args(&batch.outputs).is_err());
         }
     }
 
     #[test]
-    fn clipboard_read_preserves_only_the_generation_actually_verified() {
-        let mut receipts = Receipts::default();
-        let data = json!({"clipboard_rgba_match":true,"clipboard_generation":73});
-        receipts.record(Effect::asset(&json!({"copy":true}), &data), &data);
-        receipts.record(Effect::Read, &json!({"clipboard_generation":73}));
-        assert!(receipts.verified());
-        receipts.record(Effect::Read, &json!({"clipboard_generation":74}));
-        assert!(!receipts.verified());
+    fn ui_completion_follows_the_tool_result() {
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[{"click":{"x":10,"y":20}}],
+                "on_success":{"summary":"完成","all_done":true}}).to_string(),
+            ..Default::default()
+        };
+        let steps = dispatch(&[call], &json!([]), true);
+        let report = steps.last().unwrap().success().unwrap();
+        assert_eq!(super::super::live_todo::on_success(true, &report).unwrap(), "完成");
+        assert_eq!(super::super::live_todo::on_success(false, &report).unwrap_err(), "tool_failed");
     }
 
     #[test]
@@ -804,11 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_window_does_not_cover_unconfirmed_input() {
-        let mut r = Receipts::default();
-        r.record(Effect::Unverified, &json!({}));
-        r.record(Effect::Window, &json!({}));
-        assert!(!r.verified());
+    fn document_effect_records_confirmed_edits() {
         assert_eq!(Effect::document(&json!({"saved":true})), Effect::Unverified);
         assert_eq!(
             Effect::document(&json!({"saved":true,"path":"a"})),
@@ -821,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_completion_requires_a_verified_delivery() {
+    fn on_success_is_separate_from_tool_arguments_and_diagnostics() {
         let args = json!({"action":"copy","on_success":{"summary":"已复制"}});
         let calls = [ToolCall {
             name: "web_image".into(),
@@ -831,13 +786,6 @@ mod tests {
         let steps = dispatch(&calls, &json!([]), true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
         assert_eq!(steps[0].success().unwrap()["summary"], "已复制");
-        let mut receipts = Receipts::default();
-        let verified = json!({"clipboard_rgba_match":true});
-        receipts.record(Effect::asset(&args, &verified), &verified);
-        assert!(receipts.verified());
-        receipts.record(Effect::Unverified, &json!({}));
-        receipts.record(Effect::Verified, &json!({}));
-        assert!(!receipts.verified());
         assert_eq!(
             Effect::asset(&args, &json!({"asset":"img1"})),
             Effect::Unverified

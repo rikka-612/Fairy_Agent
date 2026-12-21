@@ -39,13 +39,17 @@ pub(super) fn report_status(args: &Value) -> crate::live::Phase {
     }
 }
 
-// The plan is a reminder, not a second completion protocol. A predeclared
-// result still requires an affirmative claim and verified tool receipts.
-pub(super) fn report(args: &Value, conditional: bool) -> Result<(crate::live::Phase, String), &'static str> {
+// The executor chooses whether more verification is needed before declaring done.
+pub(super) fn on_success(ok: bool, args: &Value) -> Result<String, &'static str> {
+    if !ok { return Err("tool_failed"); }
+    if args["all_done"] != true { return Err("open_items"); }
+    let (status, summary) = report(args)?;
+    if status != crate::live::Phase::Done { return Err("open_items"); }
+    Ok(summary)
+}
+
+pub(super) fn report(args: &Value) -> Result<(crate::live::Phase, String), &'static str> {
     let status = report_status(args);
-    if conditional && (status != crate::live::Phase::Done || args["all_done"] != true) {
-        return Err("open_items");
-    }
     let summary = args["summary"].as_str().unwrap_or("").trim();
     let missing = args["incomplete"].as_str().unwrap_or("").trim();
     let text = if summary.is_empty() { missing.to_owned() }
@@ -388,14 +392,14 @@ mod tests {
         use crate::live::Phase;
         assert_eq!(report_status(&json!({"incomplete":"缺少来源","status":"done"})), Phase::Blocked);
         assert_eq!(report_status(&json!({"status":"partial","incomplete":"未投递"})), Phase::Partial);
-        assert_eq!(report(&json!({"summary":"完成"}),false).unwrap().0, Phase::Done);
+        assert_eq!(report(&json!({"summary":"完成"})).unwrap().0, Phase::Done);
         for status in ["partial","blocked"] {
-            assert!(report(&json!({"summary":"进展","all_done":true,"status":status}),true).is_err());
+            assert!(on_success(true, &json!({"summary":"进展","all_done":true,"status":status})).is_err());
         }
-        assert!(report(&json!({"summary":"进展","all_done":false}),true).is_err());
-        assert!(report(&json!({"summary":"进展"}),true).is_err());
-        assert!(report(&json!({"all_done":true}),true).is_err());
-        assert_eq!(report(&json!({"summary":"已保存","all_done":true}),true).unwrap().0, Phase::Done);
+        assert!(on_success(true, &json!({"summary":"进展","all_done":false})).is_err());
+        assert!(on_success(true, &json!({"summary":"进展"})).is_err());
+        assert!(on_success(true, &json!({"all_done":true})).is_err());
+        assert_eq!(on_success(true, &json!({"summary":"已保存","all_done":true})).unwrap(), "已保存");
     }
 
     #[test]
