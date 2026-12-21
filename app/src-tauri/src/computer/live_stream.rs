@@ -230,7 +230,7 @@ mod tests {
         let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});
         let old = batch(json!({"steps":[step]}));
         let new = batch(
-            json!({"steps":[step,{"tool":"office_save","args":{}}],"plan":{"items":[]},"on_success":{"summary":"ok"}}),
+            json!({"steps":[step,{"tool":"office_save","args":{}}],"plan":{"items":[]},"on_success":{"summary":"ok","all_done":true}}),
         );
         let tools =
             json!([{"function":{"name":"sheet_update"}},{"function":{"name":"office_save"}}]);

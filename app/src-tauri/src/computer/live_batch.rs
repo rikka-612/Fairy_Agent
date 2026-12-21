@@ -70,7 +70,9 @@ impl Step {
     pub fn success(&self) -> Option<String> {
         if self.number != 0 && self.number != self.total { return None; }
         let args = self.parent.json();
-        let (status, summary) = super::live_todo::report(args.get("on_success")?).ok()?;
+        let report = args.get("on_success")?;
+        if report["all_done"] != true { return None; }
+        let (status, summary) = super::live_todo::report(report).ok()?;
         (status == crate::live::Phase::Done).then_some(summary)
     }
 
@@ -576,8 +578,8 @@ pub(super) fn describe(tools: &mut Value) {
         ) {
             f["parameters"]["properties"]["on_success"] = json!({
                 "type":"object","description":"本次成功即可交付全部要求时填写。仅放顶层。",
-                "properties":{"summary":{"type":"string","minLength":1}},
-                "required":["summary"]
+                "properties":{"summary":{"type":"string","minLength":1},"all_done":{"type":"boolean","description":"全部用户要求均已满足，后续无需再操作。"}},
+                "required":["summary","all_done"]
             });
         }
     }
@@ -706,7 +708,7 @@ mod tests {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "plan":{"items":["插图"]},"on_success":{"summary":"完成"},
+              "plan":{"items":["插图"]},"on_success":{"summary":"完成","all_done":true},
               "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
@@ -823,8 +825,8 @@ mod tests {
 
     #[test]
     fn interim_or_empty_reports_do_not_attempt_to_end_the_run() {
-        for report in [json!({}), json!({"summary":" "}), json!({"summary":"进展","all_done":false}),
-            json!({"summary":"进展","status":"partial"}), json!({"summary":"进展","incomplete":"仍需保存"})] {
+        for report in [json!({}), json!({"summary":" ","all_done":true}), json!({"summary":"进展"}), json!({"summary":"进展","all_done":false}),
+            json!({"summary":"进展","status":"partial","all_done":true}), json!({"summary":"进展","incomplete":"仍需保存","all_done":true})] {
             let call = ToolCall { name:"web_image".into(), args:json!({"on_success":report}).to_string(), ..Default::default() };
             assert!(dispatch(&[call], &json!([]), true)[0].success().is_none());
         }
@@ -832,7 +834,7 @@ mod tests {
 
     #[test]
     fn conditional_completion_requires_a_verified_delivery() {
-        let args = json!({"action":"copy","on_success":{"summary":"已复制"}});
+        let args = json!({"action":"copy","on_success":{"summary":"已复制","all_done":true}});
         let calls = [ToolCall {
             name: "web_image".into(),
             args: args.to_string(),
