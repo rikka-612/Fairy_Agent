@@ -4,6 +4,7 @@ use super::ToolCall;
 use serde_json::Value;
 use std::cell::RefCell;
 use tokio::sync::watch;
+use tokio::time::{Duration, Instant};
 
 tokio::task_local! {
     pub(crate) static FEED: RefCell<Feed>;
@@ -12,6 +13,7 @@ tokio::task_local! {
 pub(crate) struct Feed {
     parser: Parser,
     tx: watch::Sender<Option<Prefix>>,
+    last_event: Option<Instant>,
 }
 
 pub(crate) struct Prefix {
@@ -25,9 +27,40 @@ pub(crate) fn channel() -> (RefCell<Feed>, watch::Receiver<Option<Prefix>>) {
         RefCell::new(Feed {
             parser: Parser::default(),
             tx,
+            last_event: None,
         }),
         rx,
     )
+}
+
+// Count parsed model events, not SSE comments or TCP keepalives.
+pub(super) fn received(started: std::time::Instant) {
+    let _ = FEED.try_with(|feed| {
+        if feed.borrow_mut().last_event.replace(Instant::now()).is_none() {
+            crate::live::trace::transport("model_first_event", || {
+                serde_json::json!({"elapsed_ms":started.elapsed().as_millis()})
+            });
+        }
+    });
+}
+
+pub(crate) async fn with_idle_timeout<F: std::future::Future>(
+    model: F,
+    idle: Duration,
+) -> Option<F::Output> {
+    tokio::pin!(model);
+    let mut deadline = Instant::now() + idle;
+    loop {
+        if let Ok(out) = tokio::time::timeout_at(deadline, &mut model).await {
+            return Some(out);
+        }
+        // Only rearm on expiry, without a new timer for every token.
+        let last = FEED.with(|feed| feed.borrow().last_event);
+        deadline = last? + idle;
+        if deadline <= Instant::now() {
+            return None;
+        }
+    }
 }
 
 pub(super) fn active() -> bool {
@@ -131,6 +164,36 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn times_out_before_and_during_a_stream() {
+        let idle = Duration::from_millis(30);
+        for partial in [false, true] {
+            let (feed, _rx) = channel();
+            let model = async {
+                if partial {
+                    received(std::time::Instant::now());
+                }
+                std::future::pending::<()>().await
+            };
+            assert_eq!(FEED.scope(feed, with_idle_timeout(model, idle)).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn ongoing_output_can_exceed_the_idle_limit() {
+        let (feed, _rx) = channel();
+        let model = async {
+            let start = std::time::Instant::now();
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                received(start);
+            }
+        };
+        let timed = with_idle_timeout(model, Duration::from_millis(60));
+        assert_eq!(FEED.scope(feed, timed).await, Some(()));
+    }
+
     #[test]
     fn parses_only_whole_children_across_arbitrary_deltas() {
         let args=serde_json::json!({"plan":{"steps":[{}]},"steps":[{"tool":"write","args":{"a":"中文 \"} ],\\","b":[{"c":[1,2]}]}},{"tool":"save","args":{"path":{"$ref":"1.path"}}}],"on_success":{"summary":"ok"}}).to_string();

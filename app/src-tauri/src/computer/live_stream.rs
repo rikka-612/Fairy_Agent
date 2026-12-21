@@ -52,11 +52,18 @@ impl Flight {
             );
             let model =
                 llm::LIVE_RESPONSIVE.scope(responsive, computer_step(&st, input, tools, &sink));
+            let idle = std::time::Duration::from_secs(30);
+            let model = llm::live_steps::with_idle_timeout(model, idle);
             let outcome = trace
-                .model(
-                    llm::COMPUTER_MODEL_RETRIES.scope((), llm::live_steps::FEED.scope(feed, model)),
-                )
-                .await;
+                .model(llm::COMPUTER_MODEL_RETRIES.scope((), llm::live_steps::FEED.scope(feed, model)))
+                .await
+                .unwrap_or_else(|| {
+                    trace.event("model_idle_timeout", json!({"idle_ms":idle.as_millis()}));
+                    let _ = sink.send(crate::StreamEvent::Error {
+                        message: format!("执行模型连续 {} 秒未返回数据，请求超时", idle.as_secs()),
+                    });
+                    Outcome::Failed
+                });
             (outcome, Instant::now())
         });
         Self {

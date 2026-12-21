@@ -285,6 +285,12 @@ fn trace_model_request(api: &str, model: &str, attempt: u8, messages: &Value) {
     });
 }
 
+fn trace_model_headers(response: &reqwest::Response, started: std::time::Instant) {
+    crate::live::trace::transport("model_response_headers", || {
+        json!({"status":response.status().as_u16(),"elapsed_ms":started.elapsed().as_millis()})
+    });
+}
+
 /// A `prompt_cache_key` for OpenAI. With `first` (the conversation's first input
 /// item) each conversation or task gets its own; without it, requests with the same
 /// instructions (one kind of background job) share one.
@@ -1460,6 +1466,7 @@ impl Llm {
             trace_model_request("chat", model, attempt, &body["messages"]);
             match client.post(&url).bearer_auth(&route.api_key).json(&body).send().await {
                 Ok(r) => {
+                    trace_model_headers(&r, started);
                     resp_opt = Some(r);
                     break;
                 }
@@ -1528,6 +1535,7 @@ impl Llm {
                     if main || live_steps::active() { return fail("流中断：模型事件不完整".into()); }
                     continue;
                 };
+                live_steps::received(started);
                 if main || live_steps::active() {
                     if !v["error"].is_null() {
                         return fail(format!("模型流错误：{}", v["error"]["code"].as_str().unwrap_or("unknown")));
@@ -1707,6 +1715,7 @@ impl Llm {
             trace_model_request("responses", model, attempt, &body["input"]);
             match with_cache_session(http.post(&url), provider, &key).bearer_auth(token).json(&body).send().await {
                 Ok(r) => {
+                    trace_model_headers(&r, started);
                     resp_opt = Some(r);
                     break;
                 }
@@ -1793,6 +1802,7 @@ impl Llm {
                     }
                     continue;
                 };
+                live_steps::received(started);
                 if v["type"].as_str().or(current_event.as_deref()) == Some("response.completed") {
                     ended = true;
                 }
