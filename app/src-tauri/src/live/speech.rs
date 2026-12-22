@@ -20,7 +20,9 @@ struct Decision {
 }
 
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话。结合上下文纠正语音误识别，保留数字、标识和指定原文。简短指令本身也可以是完整要求。
-只输出 JSON，只写本次变化。旁聊和噪声返回 {}。聊天、问进度或确需澄清用 {"reply":"简短回答"}，按实际进度回答，不追问可选偏好。暂停全部工作、继续、取消全部分别用 {"action":"pause"}、{"action":"resume"}、{"action":"cancel"}。pause 会停止所有工作，本次新增也不会执行。调快用 {"responsive":true}，放慢用 {"responsive":false}。
+只输出 JSON，只写本次变化。旁聊和噪声返回 {}。用户要求你动手时，创建或更新任务，不要只用 reply 承诺执行。{"reply":"简短回答"} 用于聊天、回答问题或必要的澄清，不追问可选偏好。
+用户原话按时间正序排列。语音转写可能识别不准确。原话用于理解意图变化，当前要求以清单为准。对话回复不代表已经执行，执行结果只对应当时的任务。
+暂停全部工作、继续、取消全部分别用 {"action":"pause"}、{"action":"resume"}、{"action":"cancel"}。pause 会停止所有工作，本次新增也不会执行。调快用 {"responsive":true}，放慢用 {"responsive":false}。
 新任务用 {"create":{"goal":"任务目标","items":["一项要求"]}}。每个能单独完成的对象各写一项，用各自的名称和交付要求区分。只列用户要求的结果，不添加步骤或条件，保留用户指定的先后顺序。
 新任务排在前面，完成后自动接回之前的任务。调整任务顺序用 {"order":[任务编号,...]}。需要其他任务的素材时附 "references":[来源任务编号]。
 修改已有任务用 {"task":任务编号,"add":["新增要求"]}，目标改变时附 "goal":"更新后的目标"。旧项自动保留，不重复列出。仅用户明确撤销或替换才附 "withdraw":[该任务内的要求id]，替换同时新增。仅用户明确同意某项做不了或不该做才附 "unmet":[{"id":要求id,"reason":"原因"}]。"#;
@@ -31,6 +33,8 @@ pub(in crate::live) struct Dialogue {
     warmup: Option<crate::computer::live_warmup::Warmup>,
     queue: VecDeque<Final>,
     next: u64,
+    pub(super) user_history: Vec<Value>,
+    last_reply: Option<Value>,
 }
 struct Final {
     #[cfg(any(windows, target_os = "macos"))]
@@ -130,8 +134,8 @@ impl Session {
         let front = crate::context::probe_ambient();
         let foreground = if front.is_self || front.app.is_empty() { &self.foreground } else { &front.app };
         let context = json!({"current":task,"other_tasks":others,"foreground":foreground,"waiting_for":self.question(),
-            "recent_latest_first":self.recent.iter().rev().take(5).map(|x|short(x,240)).collect::<Vec<_>>(),
-            "source":if turn.recording=="keyboard" {"keyboard"} else {"voice"},"speech":turn.text});
+            "user_history":q.user_history,"last_reply":q.last_reply,"last_result":self.last_result(),
+            "turn":turn.id,"source":if turn.recording=="keyboard" {"keyboard"} else {"voice"},"speech":turn.text});
         Trace::session(self.id).record(
             "voice_decision_started",
             json!({
@@ -188,8 +192,11 @@ impl Session {
     }
     fn apply_voice(&mut self, d: Decision, turn: Final) -> Option<String> {
         let reply = d.reply.trim();
+        let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
+        self.dialogue.user_history.push(json!({"turn":turn.id,"source":source,"text":turn.text}));
         remember(&mut self.recent, format!("你 · {}", turn.text));
         if !reply.is_empty() {
+            self.dialogue.last_reply = Some(json!({"turn":turn.id,"reply":reply}));
             self.note(reply);
         }
         match d.action {
@@ -315,6 +322,36 @@ mod tests {
     }
 
     #[test]
+    fn both_agents_see_ordered_originals_separate_from_replies_and_results() {
+        let mut s = Session::new(17, "Edge".into());
+        let first = s.hear("mic", "打开清华油箱".into(), None).unwrap();
+        s.resolve_voice(first.id, Ok(r#"{"create":{"goal":"打开清华邮箱","items":["打开清华邮箱"]}}"#));
+        let r = s.poll().unwrap();
+        assert_eq!(r.goal, "打开清华邮箱");
+        r.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
+        s.finish(r, Ok("已打开邮箱页面".into()));
+        let ask = s.hear("mic", "登录吧".into(), None).unwrap();
+        s.resolve_voice(ask.id, Ok(r#"{"reply":"我这就点登录"}"#));
+        let next = s.hear("keyboard", "直接点登录".into(), None).unwrap();
+        let history = &next.context["user_history"];
+        assert_eq!(history[0]["text"], "打开清华油箱");
+        assert!(history[0]["source"].as_str().unwrap().contains("识别错误"));
+        assert_eq!(history[1]["text"], "登录吧");
+        assert_eq!(next.context["last_reply"]["reply"], "我这就点登录");
+        assert_eq!(next.context["last_result"]["result"], "已打开邮箱页面");
+        s.resolve_voice(next.id, Ok(r#"{"create":{"goal":"登录","items":["点击登录按钮"]}}"#));
+        let task = s.poll().unwrap();
+        let mut input = vec![];
+        task.checkpoint.todo.remind(&mut input, "Edge", "");
+        let text = input[0]["content"].as_str().unwrap();
+        assert!(text.find("打开清华油箱").unwrap() < text.find("登录吧").unwrap());
+        assert!(text.find("登录吧").unwrap() < text.find("直接点登录").unwrap());
+        assert!(text.contains("语音转写，可能存在识别错误") && text.contains("键盘输入"));
+        assert!(text.contains("已打开邮箱页面") && !text.contains("我这就点登录"));
+        assert_eq!(task.checkpoint.todo.items.pending(), "点击登录按钮");
+    }
+
+    #[test]
     fn confirmation_dispatches_a_full_goal_after_either_question_path() {
         for explicit in [true,false] {
             let (mut s, mut run) = start();
@@ -324,7 +361,7 @@ mod tests {
             let a = s.hear("mic", "对".into(), None).unwrap();
             if explicit { assert_eq!(a.context["current"]["plan"][0]["task"], "保存这份文稿"); }
             assert_eq!(a.context["waiting_for"], if explicit {q} else {""});
-            assert!(a.context["recent_latest_first"][0].as_str().unwrap().contains(q));
+            if !explicit { assert_eq!(a.context["last_result"]["result"], q); }
             s.resolve_voice(a.id, Ok(r#"{"withdraw":[1],"add":["将当前文稿保存为 PDF"]}"#));
             let next = s.poll().unwrap();
             assert_eq!(next.goal, "将当前文稿保存为 PDF");

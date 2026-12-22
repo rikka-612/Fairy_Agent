@@ -1909,8 +1909,8 @@ async fn execute_loop(
                         }
                         continue;
                     }
-                    if is_live && let Some(plan)=step.plan() {
-                        let change=checkpoint.todo.update(&plan);
+                    if is_live && c.name == "finish" && !args["done"].is_null() {
+                        let change=checkpoint.todo.update(&args);
                         trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
                             json!({"id":c.id,"inline":true}),||json!({"todo":checkpoint.todo,"error":change.as_ref().err()}));
                         if let Err(reason) = change {
@@ -2961,11 +2961,6 @@ async fn execute_loop(
                             checkpoint.memory.record_memos(&ext.calls);
                             flight.take();
                         }
-                        if let Some(plan)=ext.plan {
-                            let change=checkpoint.todo.update(&plan);
-                            trace.record(if change.is_ok() {"plan_updated"} else {"plan_rejected"},
-                                json!({"id":c.id,"inline":true,"streamed":true}),||json!({"todo":checkpoint.todo,"error":change.err()}));
-                        }
                         trace.record(if final_reply {"executor_round_result"} else {"executor_prefix_extended"},
                             json!({"outcome":"tools","duration_ms":model_started.elapsed().as_millis(),
                                "completed":step.number,"calls":ext.calls.iter().map(|a|json!({"id":a.id,"tool":a.name})).collect::<Vec<_>>()}),
@@ -3000,7 +2995,7 @@ async fn execute_loop(
                         return Ok(String::new());
                     }
                     if is_live && flight.is_none()
-                        && let Some(report)=step.success().filter(|v| !v.is_null()) {
+                        && let Some(report)=step.success() {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         if checkpoint.todo.on_success(ok, &report) {

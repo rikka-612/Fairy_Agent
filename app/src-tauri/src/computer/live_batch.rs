@@ -15,24 +15,6 @@ pub(super) struct Step {
     error: Option<String>,
 }
 
-// Some models put the final report inside plan and close that object
-// without closing the envelope. Only recover completed reporting fields.
-// Never repair an executable call or infer success from a checklist.
-fn report(call: &ToolCall) -> Value {
-    let mut value = call.json();
-    if call.name == "finish" {
-        if value.is_null() && call.args.trim_end().ends_with('}') {
-            value = serde_json::from_str(&format!("{}}}", call.args)).unwrap_or(Value::Null);
-        }
-        for key in ["summary", "incomplete", "status"] {
-            if value.get(key).is_none() && value["plan"][key].is_string() {
-                value[key] = value["plan"][key].clone();
-            }
-        }
-    }
-    value
-}
-
 pub(super) fn controls(options: &Value) -> bool {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
@@ -61,22 +43,13 @@ impl Step {
         Some(read)
     }
 
-    /// Inline bookkeeping belongs to the parent. It does not shift $ref
-    /// indices, split a UI batch, or run twice for expanded tool sequences.
-    pub fn plan(&self) -> Option<Value> {
-        if !self.can_report || self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
+    /// Only the final successful step carries the parent call's completion.
+    pub fn success(&self) -> Option<Value> {
+        if !self.can_report || self.number != 0 && self.number != self.total {
             return None;
         }
-        report(&self.parent)
-            .get("plan")
-            .filter(|v| !v.is_null())
-            .cloned()
-    }
-
-    pub fn success(&self) -> Option<Value> {
-        (self.can_report && (self.number == 0 || self.number == self.total))
-            .then(|| self.parent.json().get("on_success").cloned())
-            .flatten()
+        let args = self.parent.json();
+        (!args["done"].is_null()).then(|| json!({"done":args["done"],"summary":args["summary"]}))
     }
 
     #[cfg(test)]
@@ -87,7 +60,7 @@ impl Step {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let mut args = report(&self.call);
+        let mut args = self.call.json();
         // Some providers fill every unused variant of an optional union.
         if let Some(fields) = args.as_object_mut() {
             fields.retain(|k, v| match (self.call.name.as_str(), k.as_str()) {
@@ -98,13 +71,13 @@ impl Step {
                 _ => true,
             });
         }
-        if matches!(self.call.name.as_str(), "run_steps" | "finish")
-            && let Some(params) = args.as_object_mut()
-        {
-            params.remove("plan");
-        }
         if let Some(params) = args.as_object_mut() {
-            params.remove("on_success");
+            if self.can_report && inline_report(&self.call.name)
+                || matches!(self.call.name.as_str(), "observe" | "click")
+            {
+                params.remove("done");
+                params.remove("summary");
+            }
             params.remove("memo");
             params.remove("responsive");
         }
@@ -374,7 +347,6 @@ impl Continuation {
         let mut args = step.parent.json();
         let steps = args["steps"].as_array_mut()?;
         steps.drain(..steps.len() - tail.len());
-        args.as_object_mut()?.remove("plan");
         let parent = ToolCall {
             id: step.call.id.clone(),
             name: step.parent.name.clone(),
@@ -401,7 +373,7 @@ impl Continuation {
 }
 
 fn inline_report(name: &str) -> bool {
-    !matches!(name, "observe" | "click")
+    !matches!(name, "observe" | "click" | "update_plan" | "finish")
 }
 
 pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
@@ -437,7 +409,7 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             other => out.push(Step {
                 index,
                 parent: Arc::new(parent.clone()),
-                can_report: inline_report(&parent.name),
+                can_report: direct && inline_report(&parent.name),
                 request_frame: direct && parent.name == "run_steps",
                 call: Box::new(parent.clone()),
                 number: 0,
@@ -456,17 +428,17 @@ pub(super) fn describe(tools: &mut Value) {
     };
     for entry in list.iter_mut() {
         let f = &mut entry["function"];
-        let can_report = inline_report(f["name"].as_str().unwrap_or_default());
+        let name = f["name"].as_str().unwrap_or_default();
+        let action = inline_report(name);
+        let finish = name == "finish";
         if let Some(props) = f["parameters"]["properties"].as_object_mut() {
             props.insert("memo".into(), json!({"type":"string","description":"工作笔记，简记已做、还差什么或受阻原因。"}));
-            if !can_report {
-                continue;
+            if action || finish {
+                props.insert("done".into(), super::live_todo::done_schema());
             }
-            props.insert("on_success".into(), json!({
-                "type":"object","description":"done 只填本次操作成功后就能完整满足的要求 id。全部处理完可附 summary。",
-                "properties":{"summary":{"type":"string"},"done":{"type":"array","items":{"type":"integer","minimum":1}}},
-                "required":["done"]
-            }));
+            if action {
+                props.insert("summary".into(), json!({"type":"string","description":"操作成功后全部要求均已处理时，随 done 汇报结果。"}));
+            }
         }
     }
     let Some(batch) = list
@@ -606,7 +578,7 @@ mod tests {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "plan":{"items":["插图"]},"on_success":"完成",
+              "done":[1],"summary":"完成",
               "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
@@ -630,16 +602,16 @@ mod tests {
         messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
         assert_ne!(batch.parent.id, calls[0].id);
         assert_eq!(batch.parent.json()["steps"].as_array().unwrap().len(), 2);
-        assert!(batch.parent.json().get("plan").is_none());
+        assert_eq!(batch.parent.json()["done"], json!([1]));
         let tail = batch.resume();
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].number, 3);
-        assert!(tail[0].plan().is_none() && tail[0].success().is_none());
+        assert!(tail[0].success().is_none());
         assert!(tail[0].args(&[]).is_err());
         let mut args = tail[0].args(&batch.outputs).unwrap();
         assert_eq!(args["source"], "img3");
         assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
-        assert_eq!(tail[1].success().unwrap(), "完成");
+        assert_eq!(tail[1].success().unwrap(), json!({"done":[1],"summary":"完成"}));
         for step in tail {
             step.reply(&mut messages, "ok");
         }
@@ -693,16 +665,19 @@ mod tests {
             &tool["function"]["parameters"]["properties"]
         };
         for name in ["observe", "click"] {
-            assert!(props(name).get("on_success").is_none());
+            assert!(props(name).get("done").is_none() && props(name).get("summary").is_none());
             assert!(props(name).get("memo").is_some());
         }
-        assert!(props("run_steps").get("on_success").is_some());
-        let report = json!({"done":[1],"summary":"完成"});
+        for name in ["finish", "update_plan", "run_steps"] {
+            assert_eq!(props(name)["done"]["type"], "array");
+            assert!(props(name).get("plan").is_none() && props(name).get("on_success").is_none());
+        }
+        assert!(props("run_steps")["summary"].is_object());
         let calls = [
-            ToolCall { name:"observe".into(), args:json!({"on_success":report}).to_string(), ..Default::default() },
+            ToolCall { name:"observe".into(), args:json!({"done":[1],"summary":"完成"}).to_string(), ..Default::default() },
             ToolCall { name:"run_steps".into(), args:json!({
                 "steps":[{"observe":{}},{"tool":"observe","args":{}}],
-                "plan":{"done":[1]},"on_success":report
+                "done":[1],"summary":"完成"
             }).to_string(), ..Default::default() },
         ];
         let steps = dispatch(&calls, &tools, true);
@@ -710,10 +685,10 @@ mod tests {
         for step in steps {
             assert_eq!(step.call.name, "observe");
             assert_eq!(step.args(&[]).unwrap(), json!({}));
-            assert!(step.plan().is_none() && step.success().is_none());
+            assert!(step.success().is_none());
         }
         let click = ToolCall { name:"click".into(), args:json!({
-            "x":822,"y":550,"snapshot_id":1,"on_success":report
+            "x":822,"y":550,"snapshot_id":1,"done":[1],"summary":"完成"
         }).to_string(), ..Default::default() };
         let steps = dispatch(&[click], &tools, true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"x":822,"y":550,"snapshot_id":1}));
@@ -725,7 +700,7 @@ mod tests {
         let call = ToolCall {
             name: "run_steps".into(),
             args: json!({"steps":[{"click":{"x":10,"y":20}}],
-                "on_success":{"summary":"完成","done":[1]}}).to_string(),
+                "summary":"完成","done":[1]}).to_string(),
             ..Default::default()
         };
         let steps = dispatch(&[call], &json!([]), true);
@@ -753,8 +728,8 @@ mod tests {
     }
 
     #[test]
-    fn on_success_is_separate_from_tool_arguments_and_diagnostics() {
-        let args = json!({"action":"copy","on_success":"已复制"});
+    fn completion_is_separate_from_tool_arguments() {
+        let args = json!({"action":"copy","done":[1],"summary":"已复制"});
         let calls = [ToolCall {
             name: "web_image".into(),
             args: args.to_string(),
@@ -762,7 +737,7 @@ mod tests {
         }];
         let steps = dispatch(&calls, &json!([]), true);
         assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
-        assert_eq!(steps[0].success().unwrap(), "已复制");
+        assert_eq!(steps[0].success().unwrap(), json!({"done":[1],"summary":"已复制"}));
     }
 
     #[test]
@@ -812,33 +787,27 @@ mod tests {
     }
 
     #[test]
-    fn live_finish_recovers_nested_report_without_repairing_operations() {
-        let mut call = ToolCall {
-            name: "finish".into(),
-            args: r#"{"plan":{"items":[],"summary":"已保存","incomplete":"尚未导出"}"#.into(),
-            ..Default::default()
-        };
-        let result = report(&call);
-        assert_eq!(result["summary"], "已保存");
-        assert_eq!(result["incomplete"], "尚未导出");
-        call.name = "run_steps".into();
-        assert_eq!(report(&call), Value::Null);
-        call.name = "finish".into();
-        call.args = r#"{"plan":{"items":[],"summary":"已保"#.into();
-        assert_eq!(report(&call), Value::Null);
+    fn finish_and_update_plan_receive_top_level_ids() {
+        for name in ["finish", "update_plan"] {
+            let args = if name == "finish" { json!({"done":[1],"summary":"完成"}) } else { json!({"done":[1]}) };
+            let call = ToolCall { name:name.into(), args:args.to_string(), ..Default::default() };
+            let steps = dispatch(&[call], &json!([]), true);
+            assert_eq!(steps[0].args(&[]).unwrap(), args);
+            assert!(steps[0].success().is_none());
+        }
     }
 
     #[test]
-    fn inline_plan_does_not_take_a_step_or_change_references() {
+    fn completion_does_not_take_a_step_or_change_references() {
         let tools =
             json!([{"function":{"name":"image_asset"}},{"function":{"name":"insert_picture"}}]);
-        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"plan":{"goal":"g","items":["i"]},"steps":[
+        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"done":[1],"steps":[
             {"tool":"image_asset","args":{"source":"file"}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
         ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, &tools, true);
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].plan().unwrap()["goal"], "g");
-        assert!(batch[1].plan().is_none());
+        assert!(batch[0].success().is_none());
+        assert_eq!(batch[1].success().unwrap()["done"], json!([1]));
         assert_eq!(
             batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"],
             "img2"
@@ -904,7 +873,7 @@ mod tests {
         let tools = json!([{"function":{"name":"update_plan"}},{"function":{"name":"web_image"}},
             {"function":{"name":"switch_app"}}]);
         let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
-            {"tool":"update_plan","args":{"goal":"交付文稿","items":[{"task":"取图","status":"in_progress"}]}},
+            {"tool":"update_plan","args":{"done":[1]}},
             {"tool":"web_image","args":{"action":"stage","index":1}},
             {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
         ]}).to_string(),..Default::default()}];

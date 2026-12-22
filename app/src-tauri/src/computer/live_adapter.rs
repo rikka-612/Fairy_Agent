@@ -61,6 +61,7 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
+        self.todo.shared.clear();
         *self = Self {
             visited: std::mem::take(&mut self.visited),
             deliveries: std::mem::take(&mut self.deliveries),

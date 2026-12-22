@@ -131,7 +131,6 @@ pub(super) struct Extension {
     pub calls: Vec<ToolCall>,
     pub steps: Vec<live_batch::Step>,
     pub message: Value,
-    pub plan: Option<Value>,
 }
 
 pub(super) fn extend(
@@ -157,16 +156,11 @@ pub(super) fn extend(
     if steps.get(done.checked_sub(1)?)?.number != done {
         return None;
     }
-    // An observe-only prefix hasn't applied its plan yet.
-    let plan = steps.first()?.plan().filter(|_| {
-        prior.json()["plan"].is_null() || steps[..done].iter().all(|s| s.call.name == "observe")
-    });
     let message = llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items);
     Some(Extension {
         calls,
         steps,
         message,
-        plan,
     })
 }
 
@@ -182,7 +176,7 @@ mod tests {
         }
     }
     #[test]
-    fn pure_ui_releases_at_comma_and_keeps_final_readback_and_plan() {
+    fn pure_ui_releases_at_comma_and_keeps_final_readback_and_done() {
         let tools = json!([]);
         let key = json!({"press_key":{"key":"left"}});
         let click = json!({"tool":"click","args":{"x":123,"y":80}});
@@ -190,7 +184,7 @@ mod tests {
         assert!(live_batch::stream_prefix(first.clone(), &tools, false).is_none());
         let head = live_batch::stream_prefix(first, &tools, true).unwrap();
         let full = batch(json!({"interval_ms":80,"steps":[key,click],
-            "observe":{"include_screenshot":true},"plan":{"items":["a"]}}));
+            "observe":{"include_screenshot":true},"done":[1]}));
         let held = live_batch::stream_prefix(
             batch(json!({"interval_ms":80,"steps":[key,click]})),
             &tools,
@@ -211,7 +205,8 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(ext.plan.is_some());
+        assert!(ext.steps[0].success().is_none());
+        assert_eq!(ext.steps[1].success().unwrap()["done"], json!([1]));
         assert_eq!(complete.len(), 2);
         assert_eq!(complete.len(), ext.steps.len());
         for (a, b) in complete.iter().zip(&ext.steps) {
@@ -235,19 +230,18 @@ mod tests {
     #[test]
     fn streamed_observations_can_finish_only_as_part_of_an_action_batch() {
         let view = json!({"observe":{}});
-        let plan = json!({"done":[1]});
         let report = json!({"done":[2],"summary":"完成"});
         let extend_view = |prior, steps| {
-            let call = batch(json!({"steps":steps,"plan":plan,"on_success":report}));
+            let call = batch(json!({"steps":steps,"done":[2],"summary":"完成"}));
             extend(Outcome::Tools {
                 calls: vec![call], content: String::new(), reasoning: String::new(), response_items: vec![],
             }, &prior, &json!([]), 1).unwrap()
         };
         let only = extend_view(batch(json!({"steps":[view]})), json!([view, view]));
-        assert!(only.plan.is_none() && only.steps[1].success().is_none());
-        let mixed = extend_view(batch(json!({"steps":[view],"plan":plan})),
+        assert!(only.steps[1].success().is_none());
+        let mixed = extend_view(batch(json!({"steps":[view],"done":[2]})),
             json!([view, {"click":{"x":400,"y":500}}, view]));
-        assert_eq!(mixed.plan, Some(plan));
+        assert!(mixed.steps[0].success().is_none());
         assert_eq!(mixed.steps[2].success(), Some(report));
     }
 
@@ -256,7 +250,7 @@ mod tests {
         let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});
         let old = batch(json!({"steps":[step]}));
         let new = batch(
-            json!({"steps":[step,{"tool":"office_save","args":{}}],"plan":{"items":[]},"on_success":{"summary":"ok"}}),
+            json!({"steps":[step,{"tool":"office_save","args":{}}],"done":[1],"summary":"ok"}),
         );
         let tools =
             json!([{"function":{"name":"sheet_update"}},{"function":{"name":"office_save"}}]);
@@ -273,7 +267,8 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(ext.plan.is_some());
+        assert!(ext.steps[0].success().is_none());
+        assert_eq!(ext.steps[1].success().unwrap()["done"], json!([1]));
         assert_eq!(complete.len(), 2);
         assert_eq!(complete.len(), ext.steps.len());
         for (a, b) in complete.iter().zip(&ext.steps) {

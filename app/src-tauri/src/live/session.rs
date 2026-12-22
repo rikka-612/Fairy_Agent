@@ -206,6 +206,11 @@ impl Session {
     fn question(&self) -> &str {
         self.current().map(|j| j.card.question.as_str()).unwrap_or("")
     }
+    fn last_result(&self) -> Option<serde_json::Value> {
+        self.jobs.iter().filter(|j| !j.card.result.is_empty())
+            .max_by_key(|j| j.card.revision)
+            .map(|j| json!({"task":j.id,"goal":j.card.task.objective,"phase":j.card.phase,"result":j.card.result}))
+    }
     pub fn view(&self) -> View {
         let current = self.current().map(|j| j.card.task.id.clone());
         View {
@@ -294,8 +299,14 @@ impl Session {
         };
         let others = self.jobs.iter().filter(|j| j.id != self.jobs[index].id && !j.terminal())
             .map(|j| j.card.task.objective.clone()).collect();
-        let shared = self.jobs.iter().filter(|j| self.jobs[index].references.contains(&j.id))
+        let mut shared = self.jobs.iter().filter(|j| self.jobs[index].references.contains(&j.id))
             .map(|j| j.history.resources()).collect::<String>();
+        if !self.dialogue.user_history.is_empty() {
+            shared.push_str(&format!("\n用户原话（时间正序，仅供理解意图变化，以当前清单为准）{}\n", json!(self.dialogue.user_history)));
+        }
+        if let Some(result) = self.last_result() {
+            shared.push_str(&format!("最近执行结果（仅对应当时的任务）{result}\n"));
+        }
         let j = &mut self.jobs[index];
         let goal = j.history.todo.items.pending();
         let mut checkpoint = j.history.take_for_run();

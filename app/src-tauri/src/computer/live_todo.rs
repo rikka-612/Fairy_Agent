@@ -158,7 +158,7 @@ impl Todo {
         Ok("已记录完成项。".into())
     }
 
-    pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
+    pub(crate) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
         let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n");
         let items = self.items.0.lock().unwrap();
@@ -358,12 +358,16 @@ impl Deliveries {
     }
 }
 
+pub(super) fn done_schema() -> Value {
+    json!({"type":"array","items":{"type":"integer","minimum":1},"description":"当前任务中已完整完成的子项编号。随操作提交时仅成功后生效。"})
+}
+
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
         "description":"按实际结果标记已完成的要求。done 填清单中的 id 数组。",
         "parameters":{"type":"object","properties":{
-            "done":{"type":"array","items":{"type":"integer","minimum":1}}
+            "done":done_schema()
         },"required":["done"]}
     }})
 }
