@@ -26,7 +26,8 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
-    GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    GetShellWindow, GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint,
+    SC_HOTKEY, WM_SYSCOMMAND,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
     GW_HWNDPREV, GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
@@ -188,9 +189,21 @@ struct EnumEntry {
     active: bool,
 }
 
+// Hosted apps own the CoreWindow, while activation and input address its outer frame.
+fn window_exe(hwnd: HWND, pid: u32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    use windows::core::{PCWSTR, w};
+    let content = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()) };
+    exe_name(content.map(window_pid).unwrap_or(pid))
+}
+
+pub(super) fn window_app(w: WindowTarget) -> Option<String> {
+    window_exe(HWND(w.id as *mut _), w.pid as u32).map(|exe| exe_stem(&exe).to_owned())
+}
+
 fn enum_visible_windows() -> Vec<EnumEntry> {
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !visible_window(hwnd) {
             return BOOL(1);
         }
         let mut buf = [0u16; 256];
@@ -207,7 +220,7 @@ fn enum_visible_windows() -> Vec<EnumEntry> {
         if pid == std::process::id() {
             return BOOL(1);
         }
-        let exe = exe_name(pid).unwrap_or_default();
+        let exe = window_exe(hwnd, pid).unwrap_or_default();
         let out = unsafe { &mut *(lparam.0 as *mut Vec<EnumEntry>) };
         out.push(EnumEntry { hwnd: hwnd.0 as isize, pid, title, exe, active });
         BOOL(1)
@@ -472,16 +485,22 @@ pub(super) fn live_blocked(target: WindowTarget) -> bool {
     unsafe { IsWindowEnabled(target.id as *mut _) == 0 }
 }
 
-pub(super) fn live_on_screen(target: WindowTarget) -> bool {
+fn visible_window(hwnd: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
-    let hwnd = HWND(target.id as *mut _);
     let mut cloaked = 0u32;
     unsafe {
-        IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd.0) == 0 && IsWindowEnabled(hwnd.0) != 0
-            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
+        IsWindowVisible(hwnd).as_bool()
             && !(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok()
                 && cloaked != 0)
+    }
+}
+
+pub(super) fn live_on_screen(target: WindowTarget) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    let hwnd = HWND(target.id as *mut _);
+    unsafe {
+        visible_window(hwnd) && IsIconic(hwnd.0) == 0 && IsWindowEnabled(hwnd.0) != 0
+            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
     }
 }
 
@@ -658,10 +677,9 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
             let _ = ShowWindow(window, SW_RESTORE);
         }
         if !SetForegroundWindow(window).as_bool() {
-            // Foreground lock: a harmless Alt tap lets this process hand focus over once
-            // without retrying later in the poll loop.
-            let _ = send_inputs(&[key_event(VK_MENU, 0), key_event(VK_MENU, KEYEVENTF_KEYUP)]);
-            let _ = SetForegroundWindow(window);
+            // Ask the desktop shell to activate this HWND without sending a key to the old window.
+            PostMessageW(Some(GetShellWindow()), WM_SYSCOMMAND, WPARAM(SC_HOTKEY as usize), LPARAM(target.id as isize))
+                .map_err(|e| e.to_string())?;
         }
     }
     for _ in 0..10 {
@@ -670,7 +688,7 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
-    Err("无法聚焦这一个目标窗口，请重新 observe 或手动切到该窗口".into())
+    Err(format!("未能激活窗口 {}，实际前台 {:?}", target.id, foreground_window()))
 }
 
 /// The primary screen in physical pixels (the app is per-monitor DPI aware).

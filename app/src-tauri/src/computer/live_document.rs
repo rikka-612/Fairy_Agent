@@ -524,7 +524,7 @@ impl LiveDoc {
             if self.kind == Kind::Deck {
                 add(
                     "replace_picture",
-                    "按第 index 页对象预览中的 picture_id 更换普通图片。沿用原位置、宽高和层级，可能拉伸，不保留动画和特效。",
+                    "更换第 index 页 picture_id 指定的可见、未旋转普通图片。新图在原图范围内等比居中，层级不变，不保留动画和特效。返回新 picture_id，旧 ID 失效。",
                     json!({"index":{"type":"integer"},"picture_id":{"type":"integer"},"source":props["source"],"backdrop":props["backdrop"],"remove_background":props["remove_background"]}),
                     vec!["index", "picture_id", "source"],
                 );
@@ -536,7 +536,7 @@ impl LiveDoc {
                 match self.kind {
                     Kind::Sheet => "按 width 磅等比嵌入图片，左上角放在当前 Excel 工作表第 index 行、第 column 列。可用图片编号或 clipboard。",
                     Kind::Word => "在 Word 第 index 段后按 width 磅等比嵌入图片。可用图片编号或 clipboard。",
-                    _ => "按 width 磅等比嵌入 PPT 第 index 页，省略 left、top 即自动居中，读回核对位置和尺寸。",
+                    _ => "按 width 磅等比嵌入 PPT 第 index 页，省略 left、top 即自动居中，返回 picture_id、位置和尺寸。",
                 },
                 props,
                 req,

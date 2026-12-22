@@ -117,9 +117,6 @@ impl Run {
         if self.stop.load(Ordering::SeqCst) {
             return Phase::Cancelled;
         }
-        if self.checkpoint.blocked.is_some() {
-            return Phase::Blocked;
-        }
         if self.checkpoint.question.is_some() {
             return Phase::Question;
         }
@@ -154,7 +151,6 @@ pub(super) struct Session {
     sequence: u64,
     job: Option<Job>,
     recent: VecDeque<String>,
-    question: String,
     inbox: Option<Utterance>,
     running: Option<InFlight>,
 }
@@ -188,7 +184,6 @@ impl Session {
             recent: VecDeque::new(),
             inbox: None,
             running: None,
-            question: String::new(),
         }
     }
 
@@ -197,14 +192,7 @@ impl Session {
     }
 
     fn question(&self) -> &str {
-        if !self.question.is_empty() {
-            &self.question
-        } else {
-            self.job
-                .as_ref()
-                .map(|j| j.card.question.as_str())
-                .unwrap_or("")
-        }
+        self.job.as_ref().map(|j| j.card.question.as_str()).unwrap_or("")
     }
     pub fn view(&self) -> View {
         let current = self
@@ -258,7 +246,6 @@ impl Session {
     fn queue_goal(&mut self, text: String, window: Option<crate::computer::WindowTarget>,
                   items: Option<Vec<crate::computer::live_todo::Item>>, responsive: Option<bool>) {
         self.interrupt();
-        self.question.clear();
         self.feedback.clear();
         self.board.expire();
         self.inbox = Some(Utterance {
@@ -363,7 +350,6 @@ impl Session {
         self.feedback = "已停止，等你继续。".into();
         self.inbox = None;
         self.interrupt();
-        self.question.clear();
         if let Some(j) = &mut self.job
             && !j.card.phase.terminal()
         {
@@ -432,7 +418,6 @@ impl Session {
         let status = run.status(&outcome);
         let mut checkpoint = run.checkpoint;
         let question = checkpoint.question.take();
-        let blocked = checkpoint.blocked.take();
         j.history = checkpoint;
         if let Some(s) = j.card.steps.back_mut()
             && let Some(name) = s.strip_prefix("进行中 ")
@@ -444,9 +429,7 @@ impl Session {
             return;
         }
         {
-            let text = blocked
-                .as_ref()
-                .or(question.as_ref())
+            let text = question.as_ref()
                 .unwrap_or_else(|| match &outcome {
                     Ok(s) | Err(s) => s,
                 });
@@ -455,12 +438,6 @@ impl Session {
             if status.terminal() {
                 j.history.release_task();
             }
-        }
-        if let Some(reason) = blocked {
-            j.card.phase = Phase::Blocked;
-            j.card.result = reason.clone();
-            self.question = reason;
-            return;
         }
         if let Some(q) = question {
             j.card.phase = Phase::Question;

@@ -193,7 +193,6 @@ impl Session {
         }
         match d.action {
             Some(Action::Cancel | Action::Pause) => {
-                self.question.clear();
                 self.inbox = None;
                 if d.action == Some(Action::Pause) {
                     self.park(Phase::Paused);

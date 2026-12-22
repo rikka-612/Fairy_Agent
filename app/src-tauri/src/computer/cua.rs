@@ -1617,9 +1617,9 @@ fn outcome(reply: &Value) -> ActionResult {
         match r["effect"].as_str() {
             Some("confirmed") => return ActionResult::delivered(Effect::Confirmed, "Cua Driver 已读回核实"),
             Some("unverifiable") => {
-                return ActionResult::delivered(Effect::Unverifiable, "已投递，请先 observe 核实效果");
+                return ActionResult::delivered(Effect::Unverifiable, "已投递，效果未确认");
             }
-            Some("suspected_noop") => return ActionResult::delivered(Effect::SuspectedNoop, "请先 observe 核实变化"),
+            Some("suspected_noop") => return ActionResult::delivered(Effect::SuspectedNoop, "未检测到预期变化"),
             _ => {}
         }
     }

@@ -176,6 +176,11 @@ pub(super) fn schema() -> Value {
     },"required":["action"]}}})
 }
 
+pub(super) fn uses_page(args: &Value) -> bool {
+    args.get("image_ref").is_none() && (image_index(args).is_some()
+        || args["url"].as_str().unwrap_or("").starts_with("inline-image:"))
+}
+
 pub(super) fn image_index(args: &Value) -> Option<u64> {
     args["index"].as_u64().filter(|i| *i > 0)
 }
@@ -316,7 +321,7 @@ pub(super) async fn web_image(
     let from_catalog=paired.is_some();
     let (browser, page, src) = if let Some(read) = paired {
         read
-    } else if image_index(args).is_none() && !args["url"].as_str().unwrap_or("").starts_with("inline-image:") {
+    } else if !uses_page(args) {
         (String::new(), Value::Null, select(&Value::Null, args)?)
     } else {
         let obs = obs.ok_or("请先观察浏览器窗口")?;
@@ -343,9 +348,6 @@ pub(super) async fn web_image(
         }
     };
     let data = tokio::select! {r=read=>r,_=until_stopped(stop)=>return Err("已停止".into())};
-    if !direct && platform::foreground_window() != obs.map(|o| o.target) {
-        return Err("当前窗口已切换，请重新观察".into());
-    }
     #[cfg(windows)]
     if from_catalog {
         let (_,fresh,i)=catalog.unwrap().read(workflows,args).await?;

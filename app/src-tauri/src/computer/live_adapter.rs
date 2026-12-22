@@ -30,14 +30,12 @@ pub(crate) struct LiveCheckpoint {
 
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
-    pub(crate) advice: crate::live::ToolAdvice,
     pub(super) loaded_tools: std::collections::HashSet<String>,
     pub(crate) todo: super::live_todo::Todo,
     pub(super) feedback: super::live_todo::Feedback,
     pub(super) deliveries: super::live_todo::Deliveries,
     pub(crate) report: Option<crate::live::Phase>,
     pub question: Option<String>,
-    pub blocked: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
     switching_to: Option<String>,
@@ -99,7 +97,6 @@ impl LiveCheckpoint {
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
         self.report = None;
         self.question = None;
-        self.blocked = None;
     }
 
     pub(crate) fn record_reply(&mut self, text: &str) {
@@ -207,21 +204,19 @@ impl LiveCheckpoint {
 /// dialog. The application is a starting observation, never a task constraint.
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
-    let w = target.filter(|w| platform::window_geometry(*w).is_ok())
-        .or_else(platform::foreground_window)?;
-    if w.is_desktop() || w.pid == i64::from(std::process::id()) {
+    let w = target.or_else(platform::foreground_window)?;
+    if w.pid == i64::from(std::process::id()) {
         return None;
     }
     platform::window_geometry(w).ok()?;
     #[cfg(windows)]
     let w = platform::live_owner(w);
-    let app = platform::list_apps()
-        .into_iter()
-        .find(|a| i64::from(a.pid) == w.pid)?;
-    let name = if app.english_name.is_empty() {
-        app.name
-    } else {
-        app.english_name
+    #[cfg(windows)]
+    let name = platform::window_app(w)?;
+    #[cfg(target_os = "macos")]
+    let name = {
+        let app = platform::list_apps().into_iter().find(|a| i64::from(a.pid) == w.pid)?;
+        if app.english_name.is_empty() { app.name } else { app.english_name }
     };
     let name = match live_window::key(&name).as_str() {
         "powerpoint" => "PowerPoint".to_owned(),
@@ -265,7 +260,7 @@ pub(crate) async fn run_live(
             .await
             .map_err(|e| e.to_string())?;
         run.checkpoint.clear_surface();
-        match binding {
+        match binding.filter(|&(_, w)| live_window::visible(live_window::active(w))) {
             Some((name, w)) => {
                 run.app = name;
                 w
@@ -360,13 +355,9 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     let active = live_window::active(window);
     trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
-    if let Err(reason) = live_window::guard(Some(active), None, &run.stop).await {
-        run.checkpoint.blocked = Some(reason.clone());
-        return Err(reason);
-    }
     #[cfg(windows)]
     if active == window && live_window::browser_name(current).is_none() {
-        // Resolve the document after the bound window is brought forward.
+        // The starting window provides context. Input tools handle focus.
         // COM has no general cancellation support. The worker only reads identity.
         let expected_app = current.to_owned();
         let fresh = tokio::time::timeout(

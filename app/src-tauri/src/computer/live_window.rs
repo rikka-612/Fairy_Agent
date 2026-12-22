@@ -1,4 +1,4 @@
-//! Live always operates on a real application window. Browser selection is
+//! Live can start without a bound window. Browser selection is
 //! based on the OS process and window identity, never the page's title.
 use super::*;
 
@@ -42,15 +42,8 @@ impl Browsers {
         name: &str,
         saved: Option<WindowTarget>,
     ) -> Result<Option<WindowTarget>, String> {
-        if let Some(w) = saved {
-            return self
-                .windows
-                .iter()
-                .any(|&(n, t)| n == name && t == w)
-                .then_some(Some(w))
-                .ok_or_else(|| {
-                    format!("原来的 {name} 窗口已不可用。请重新选择目标窗口后告诉我继续。")
-                });
+        if let Some(w) = saved.filter(|w| self.windows.contains(&(name, *w))) {
+            return Ok(Some(w));
         }
         if !self.windows.iter().any(|(n, _)| *n == name) {
             return Ok(None);
@@ -90,7 +83,6 @@ impl Browsers {
 }
 
 // Absence is the only case in which a new job can launch an application.
-// An ambiguous browser or a missing saved window must never trigger a launch.
 pub(super) fn resolve(
     app: &str,
     saved: Option<WindowTarget>,
@@ -105,23 +97,8 @@ pub(super) fn resolve(
             .chars()
             .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
         || is_desktop_name(name)
-        || matches!(
-            norm_app(name).as_str(),
-            "" | "."
-                | ".."
-                | "browser"
-                | "浏览器"
-                | "后台浏览器"
-                | "firefox"
-                | "safari"
-                | "brave"
-                | "arc"
-                | "opera"
-                | "vivaldi"
-                | "chromium"
-        )
     {
-        return Err("请指定目标应用名称，网页任务请用 Chrome 或 Edge。".into());
+        return Err("请填写应用名称。".into());
     }
     if let Some(w) = saved {
         return Ok(Some(w));
@@ -148,7 +125,7 @@ pub(super) fn prepare(
         return Ok(Binding::Window(w));
     }
     if marked {
-        return Err("没有找到标注所在的窗口，请切回原窗口重新圈选。".into());
+        return Err("没有找到标注所在的窗口。".into());
     }
     // A registered display name and its actual executable can differ. Look
     // again with the verified identity before starting another instance.
@@ -192,7 +169,7 @@ fn wait_window(identity: &str, stop: &AtomicBool) -> Result<WindowTarget, String
         std::thread::sleep(Duration::from_millis(120));
     }
     Err(format!(
-        "已请求启动「{identity}」，但未找到可操作的窗口。窗口出现后可以说继续。"
+        "已请求启动「{identity}」，但未找到可操作的窗口。"
     ))
 }
 
@@ -213,13 +190,13 @@ pub(super) fn ensure(w: WindowTarget, stop: &AtomicBool) -> Result<(), String> {
     platform::window_geometry(w)?;
     #[cfg(windows)]
     if platform::live_blocked(w) {
-        return Err("目标窗口暂时无法操作，请先处理窗口中的对话框，完成后告诉我继续。".into());
+        return Err("目标窗口当前不可操作。".into());
     }
     if !visible(w) {
         platform::raise_window(w)?;
     }
     if !visible(w) || stop.load(Ordering::SeqCst) {
-        return Err("未能确认目标窗口在前台，本次操作已暂停。".into());
+        return Err("目标窗口未在前台可用。".into());
     }
     Ok(())
 }
@@ -229,21 +206,9 @@ pub(super) async fn guard(
     observed: Option<WindowTarget>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let w = window.ok_or("请将目标窗口切到前台后告诉我继续。")?;
+    let w = window.ok_or("没有绑定窗口。")?;
     if observed.is_some_and(|o| o != w) {
-        return Err("画面与已绑定的目标窗口不一致，请切回原窗口后告诉我继续。".into());
-    }
-    // A common dialog can disappear before its owner is enabled again.
-    // Give Windows time to restore the original surface, or open a nested
-    // modal. Never send old actions to the replacement window.
-    #[cfg(windows)]
-    if platform::live_blocked(w) {
-        for _ in 0..30 {
-            if stop.load(Ordering::SeqCst) || !platform::live_blocked(w) || active(w) != w {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        return Err("快照与当前绑定窗口不一致。".into());
     }
     if visible(w) && !stop.load(Ordering::SeqCst) {
         return Ok(());
@@ -251,7 +216,7 @@ pub(super) async fn guard(
     let flag = stop.clone();
     tokio::task::spawn_blocking(move || ensure(w, &flag))
         .await
-        .map_err(|_| "无法检查目标窗口，请手动切回后继续。".to_owned())?
+        .map_err(|_| "无法检查目标窗口。".to_owned())?
 }
 
 /// Focus changes can take time. If another utterance arrived during the
@@ -267,7 +232,7 @@ pub(super) async fn before_tool(
     guard(window, observed, stop).await?;
     crate::live::wait_dispatch(app, key).await?;
     if !window.is_some_and(visible) || stop.load(Ordering::SeqCst) {
-        return Err("目标窗口已离开前台，已暂停操作。请切回后告诉我继续。".into());
+        return Err("目标窗口已离开前台。".into());
     }
     Ok(())
 }
@@ -454,7 +419,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("观察已绑定窗口，不切换应用。query 只过滤窗口控件，不读取网页图片清单。换窗用 switch_app。");
+                f["description"] = json!("观察当前窗口，未绑定窗口时观察桌面。query 只过滤窗口控件，不读取网页图片清单。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
@@ -549,11 +514,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_absent_unbound_app_can_start() {
+    fn a_closed_window_does_not_prevent_reopening_the_app() {
         let saved = WindowTarget { pid: 20, id: 3 };
         let empty = Browsers::default();
         assert_eq!(empty.resolve("Chrome", None).unwrap(), None);
-        assert!(empty.resolve("Chrome", Some(saved)).is_err());
+        assert_eq!(empty.resolve("Chrome", Some(saved)).unwrap(), None);
+        let current = WindowTarget { pid: 24, id: 6 };
+        let reopened = Browsers { front: None, windows: vec![("Chrome", current)] };
+        assert_eq!(reopened.resolve("Chrome", Some(saved)).unwrap(), Some(current));
+        assert_eq!(resolve("Firefox", Some(current)).unwrap(), Some(current));
         assert!(
             matches!(prepare("Writer", Some(saved), false), Ok(Binding::Window(w)) if w == saved)
         );
@@ -563,7 +532,6 @@ mod tests {
         for bad in [
             "",
             "Desktop",
-            "browser",
             "https://example.com",
             "C:\\sample.exe",
             "../tool",

@@ -378,7 +378,7 @@ pub(super) async fn run(
 
 #[cfg(windows)]
 fn background_event_result() -> ActionResult {
-    ActionResult::delivered(Effect::Unverifiable, "窗口消息已入队，请先 observe 核对实际效果")
+    ActionResult::delivered(Effect::Unverifiable, "窗口消息已入队，效果未确认")
 }
 
 /// A delayed read-back helps providers that apply writes asynchronously. A
@@ -429,7 +429,7 @@ fn semantic_action(target: WindowTarget, name: &str, args: &Value, element: &UiE
     match effect {
         Ok(Effect::Confirmed) => ActionResult::delivered(Effect::Confirmed, format!("已读回并核实控件 #{id} 的状态")),
         Ok(Effect::Unverifiable) => ActionResult::delivered(Effect::Unverifiable, format!("已向控件 #{id} 发出无障碍请求，请按需 observe 核对效果")),
-        Ok(Effect::SuspectedNoop) => ActionResult::delivered(Effect::SuspectedNoop, format!("控件 #{id} 的值暂未变化，请先 observe 核对，再决定是否重试")),
+        Ok(Effect::SuspectedNoop) => ActionResult::delivered(Effect::SuspectedNoop, format!("控件 #{id} 的值暂未变化")),
         Err(error) => error,
     }
 }
@@ -581,7 +581,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
         "window_control" => return platform::window_control(input.target, args["action"].as_str().unwrap_or_default(), input),
         _ => return Err("未知前台工具".into()),
     }
-    Ok("已投递前台输入，请按需 observe 核对效果".into())
+    Ok("已投递前台输入，效果未确认".into())
 }
 
 #[cfg(test)]

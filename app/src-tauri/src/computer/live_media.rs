@@ -280,13 +280,7 @@ impl LiveDoc {
                 .as_i64()
                 .filter(|v| *v > 0)
                 .ok_or("需要原图片 ID")?;
-            require(
-                doc.int("ReadOnly")? == 0
-                    && self.state["objects"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v[0] == pos && v[1] == id && v[2] == 13)),
-                "需要预览中的普通图片",
-            )?;
+            require(doc.int("ReadOnly")? == 0, "文稿只读")?;
             let shapes = doc
                 .obj("Slides")?
                 .result("Item", vec![pos.into()])?
@@ -304,13 +298,13 @@ impl LiveDoc {
                         && old.int("Visible")? != 0,
                     "仅支持未旋转的可见普通图片",
                 )?;
-                let (x, y, w, h, z) = (
-                    old.numeric("Left")?,
-                    old.numeric("Top")?,
-                    old.numeric("Width")?,
-                    old.numeric("Height")?,
-                    old.int("ZOrderPosition")?,
-                );
+                let z = old.int("ZOrderPosition")?;
+                let width = old.numeric("Width")?;
+                let height = old.numeric("Height")?;
+                let w = width.min(height / ratio);
+                let h = w * ratio;
+                let x = old.numeric("Left")? + (width - w) / 2.;
+                let y = old.numeric("Top")? + (height - h) / 2.;
                 let new = shapes.result(
                     "AddPicture",
                     vec![
@@ -323,7 +317,7 @@ impl LiveDoc {
                         h.into(),
                     ],
                 )?;
-                let stage = || -> Res<()> {
+                let stage = || -> Res<i32> {
                     for _ in z..count {
                         new.call("ZOrder", vec![3i32.into()])?;
                     }
@@ -340,22 +334,29 @@ impl LiveDoc {
                         !stop.load(Ordering::SeqCst) && active(self.target)? == self.kind,
                         "已切换窗口或停止",
                     )?;
-                    Ok(())
+                    new.int("Id")
                 };
-                if let Err(e) = stage() {
-                    new.call("Delete", vec![])?;
-                    return Err(e);
-                }
+                let picture_id = match stage() {
+                    Ok(id) => id,
+                    Err(e) => {
+                        new.call("Delete", vec![])?;
+                        return Err(e);
+                    }
+                };
                 old.call("Delete", vec![])?;
                 require(
                     shapes.int("Count")? == count && new.int("ZOrderPosition")? == z,
                     "替换后未确认，请先检查",
                 )?;
+                facts["picture_id"] = json!(picture_id);
+                facts["slide"] = json!(pos);
+                facts["position_pt"] = json!([x,y]);
+                facts["size_pt"] = json!([w,h]);
                 return Ok(format!(
-                    "第 {pos} 页图片 {id} 已替换为 {source}，{mask}位置 {x},{y}，尺寸 {w}×{h} 磅，层级 {z} 不变"
+                    "第 {pos} 页已换为 {source}，新 picture_id={picture_id}，旧 ID {id} 已失效。{mask}位置 {x:.2},{y:.2}，等比尺寸 {w:.2}×{h:.2} 磅，层级 {z} 不变"
                 ));
             }
-            return Err("图片已变化".into());
+            return Err(format!("第 {pos} 页没有 picture_id={id} 的对象。图片替换后 ID 会变化，当前 ID 见替换回执或对象预览。"));
         }
         let width = args["width"]
             .as_f64()
@@ -510,13 +511,15 @@ impl LiveDoc {
             {
                 history = format!("本会话在原有 {n} 页的文稿新建的空白页已核对为第 {pos} 页。");
             }
+            let picture_id = shape.int("Id")?;
+            facts["picture_id"] = json!(picture_id);
             facts["slide"] = json!(pos);
             facts["size_pt"] = json!([width,height]);
             facts["position_pt"] = json!([x,y]);
             let dx = x + (width - page_w) / 2.;
             let dy = y + (height - page_h) / 2.;
             Ok(format!(
-                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source} 图片（内嵌，无外部链接）。{mask}已读回核对位置 {x:.2},{y:.2} 磅，等比尺寸 {width:.2}×{height:.2} 磅，页面 {page_w}×{page_h} 磅，图片相对页面中心偏移 ({dx:.2},{dy:.2}) 磅。"
+                "{history}已在 PowerPoint 第 {pos} 页嵌入 {source} 图片，picture_id={picture_id}（内嵌，无外部链接）。{mask}已读回核对位置 {x:.2},{y:.2} 磅，等比尺寸 {width:.2}×{height:.2} 磅，页面 {page_w}×{page_h} 磅，图片相对页面中心偏移 ({dx:.2},{dy:.2}) 磅。"
             ))
         }
     }
