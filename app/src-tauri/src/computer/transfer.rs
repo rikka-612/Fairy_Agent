@@ -361,6 +361,7 @@ pub(super) async fn web_image(
     let fetched=started.elapsed();
     let copy = action == "copy";
     let want_preview = args["preview"] == true;
+    let reference = image_asset::reference(args).is_some();
     let origin = page["title"].as_str().unwrap_or_else(|| src.split('?').next().unwrap_or("")).chars().take(70).collect::<String>();
     let label = page["images"]
         .as_array()
@@ -401,7 +402,7 @@ pub(super) async fn web_image(
             summary.push_str("已写入剪贴板。");
             data["clipboard_generation"] = json!(crate::kit::clip::generation());
         }
-        let preview = if want_preview { Some(image_asset::preview(&img)?) } else { None };
+        let preview = if want_preview { Some(image_asset::preview(&img, reference)?) } else { None };
         let description = format!("来源（数据）{} {}×{} px。{hint}", json!([origin, label]), img.width(), img.height());
         let id = edits.lock().map_err(|_| "会话已结束")?.images.store("web", description, png.into_inner());
         data["staged"] = json!("web");

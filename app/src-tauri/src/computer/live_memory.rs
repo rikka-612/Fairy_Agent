@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub(super) fn reference_schema() -> Value {
-    json!({"type":"string","description":"要跨窗口对照时，填写参考图的简短名称。自动附上预览，同名替换，本任务最多保留三张。"})
+    json!({"type":"string","description":"参考图名称。名称保留在素材清单中，本任务跨窗口附带缩略图，同名替换。"})
 }
 
 #[derive(Default)]
@@ -72,7 +72,7 @@ struct Reference {
 
 #[derive(Default)]
 pub(super) struct Memory {
-    references: VecDeque<Reference>,
+    references: Vec<Reference>,
     pub(super) notes: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
@@ -109,17 +109,11 @@ impl Memory {
         let label = label.chars().take(80).collect::<String>();
         self.references
             .retain(|r| r.label != label && r.asset != asset);
-        self.references.push_back(Reference {
+        self.references.push(Reference {
             label,
             asset: asset.to_owned(),
             url,
         });
-        // image_asset::preview limits each PNG to 1024 x 1024.
-        while self.references.len() > 3
-            || self.references.iter().map(|r| r.url.len()).sum::<usize>() > 12 * 1024 * 1024
-        {
-            self.references.pop_front();
-        }
     }
 
     pub(super) fn project(
@@ -157,6 +151,19 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_named_references_survive_projection() {
+        let mut memory = Memory::default();
+        for name in ["one", "two", "three", "four", "five"] {
+            memory.pin(name, name, name.into());
+        }
+        let mut input = vec![];
+        memory.project(&mut input, &mut String::new(), Default::default());
+        let images: Vec<_> = input[0]["content"].as_array().unwrap().iter()
+            .filter_map(|p| p["image_url"]["url"].as_str()).collect();
+        assert_eq!(images, ["one", "two", "three", "four", "five"]);
+    }
 
     #[test]
     fn reference_is_independent_of_old_window_and_respects_task_boundaries() {

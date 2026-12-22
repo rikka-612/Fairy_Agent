@@ -1888,7 +1888,7 @@ async fn execute_loop(
 
                     let mut next_image: Option<String> = None;
                     let reference = if is_live && matches!(c.name.as_str(), "web_image" | "image_asset") {
-                        args["reference"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+                        image_asset::reference(&args).map(str::to_owned)
                     } else {None};
                     if reference.is_some() { args["preview"] = json!(true); }
                     let mut view_caption=None;
@@ -2895,6 +2895,9 @@ async fn execute_loop(
                     observer.annotate(&c.name, &mut tool_out);
                     if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
                         && let Some(preview) = next_image.take() {
+                        if let Ok(mut edits) = checkpoint.edits.lock() {
+                            edits.images.set_label(id, &label);
+                        }
                         checkpoint.memory.pin(&label, id, preview);
                         tool_out.push_str(&format!(" 已保留参考图 {id}。"));
                         fields["reference"] = json!(label);

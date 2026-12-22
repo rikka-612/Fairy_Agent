@@ -19,6 +19,7 @@ struct Entry {
     task: usize,
     id: String,
     origin: &'static str,
+    label: Option<String>,
     description: String,
     png: Arc<Vec<u8>>,
 }
@@ -46,6 +47,7 @@ impl Images {
             task: self.task,
             id: id.clone(),
             origin,
+            label: None,
             description,
             png: Arc::new(png),
         });
@@ -65,11 +67,20 @@ impl Images {
             .map(|e| e.png.clone())
             .ok_or_else(|| format!("会话里没有图片 {source}，请查阅当前素材清单。"))
     }
+    pub(super) fn set_label(&mut self, id: &str, label: &str) {
+        if let Some(entry) = self.list.iter_mut().find(|e| e.id == id) {
+            entry.label = Some(label.to_owned());
+        }
+    }
     pub(super) fn describe(&self) -> String {
         let mut out = String::new();
         for e in self.list.iter().filter(|e| e.task == self.task || self.sources.contains(&e.task)) {
             if out.is_empty() { out.push_str("已有图片（按取得顺序，编号不变）"); }
-            out.push_str(&format!("\n{} [{}] {}", e.id, e.origin, e.description));
+            out.push_str(&format!("\n{} [{}] ", e.id, e.origin));
+            if let Some(label) = &e.label {
+                out.push_str(&format!("{} ", json!(label)));
+            }
+            out.push_str(&e.description);
         }
         out
     }
@@ -203,13 +214,18 @@ pub(super) fn zoom_frame(frame: &[u8], args: &Value) -> Result<String, String> {
         region[coordinate] = json!(start);
         region[size] = json!(args[size].as_f64().unwrap_or(300.).min(1000. - start));
     }
-    preview(&crop(&transfer::decode(frame)?, &region)?)
+    preview(&crop(&transfer::decode(frame)?, &region)?, false)
 }
 
-pub(super) fn preview(img: &DynamicImage) -> Result<String, String> {
+pub(super) fn reference(args: &Value) -> Option<&str> {
+    args["reference"].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(super) fn preview(img: &DynamicImage, reference: bool) -> Result<String, String> {
+    let edge = if reference { 256 } else { 1024 };
     let mut png = Cursor::new(vec![]);
-    if img.width().max(img.height()) > 1024 {
-        img.thumbnail(1024, 1024)
+    if img.width().max(img.height()) > edge {
+        img.thumbnail(edge, edge)
             .write_to(&mut png, ImageFormat::Png)
     } else {
         img.write_to(&mut png, ImageFormat::Png)
@@ -292,7 +308,7 @@ pub(super) async fn acquire(
             return Err("图片超过 1600 万像素".into());
         }
         let thumb = if a["preview"] != false {
-            Some(preview(&img)?)
+            Some(preview(&img, reference(&a).is_some())?)
         } else {
             None
         };
@@ -386,7 +402,7 @@ mod tests {
         let bytes = STANDARD.decode(zoom.split_once(',').unwrap().1).unwrap();
         let actual = transfer::decode(bytes.as_slice()).unwrap();
         let expected = crop(&picture, &json!({"x":500,"y":500,"w":500,"h":500})).unwrap();
-        assert_eq!(preview(&actual).unwrap(), preview(&expected).unwrap());
+        assert_eq!(preview(&actual, false).unwrap(), preview(&expected, false).unwrap());
         let mut zip = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
         let mut embedded = Vec::new();
         use std::io::Read;
@@ -411,13 +427,29 @@ mod tests {
                 acquire(&args, None, edits.clone(), Arc::new(AtomicBool::new(false))),
             ).unwrap();
             assert_eq!(fields["asset"], id);
-            assert_eq!(thumb.unwrap(), preview(&picture).unwrap());
+            assert_eq!(thumb.unwrap(), preview(&picture, false).unwrap());
         }
         assert!(picture.into_rgba8() == reference.into_rgba8());
         let saved = super::super::file_info::details(Path::new(&file), false).unwrap();
         let parts = &saved["pptx"]["slide_images"][slide.to_string()];
         assert!(label.ends_with(parts[0].as_str().unwrap()));
         assert!(read_file(Path::new(&file), None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn asset_labels_follow_the_id_across_handoffs_and_renames() {
+        let mut images = Images::default();
+        images.task = 1;
+        let id = images.store("web", "300×400".into(), vec![1]);
+        images.set_label(&id, "旧名");
+        images.store("web", "600×800".into(), vec![2]);
+        images.set_label(&id, "侧面图");
+        images.task = 2;
+        assert!(images.describe().is_empty());
+        images.sources.push(1);
+        let list = images.describe();
+        assert!(list.contains("img1 [web] \"侧面图\" 300×400\nimg2 [web] 600×800"));
+        assert!(!list.contains("旧名"));
     }
 
     #[test]
