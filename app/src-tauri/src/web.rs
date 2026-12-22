@@ -68,8 +68,9 @@ pub(crate) async fn public_get(raw: &str, accept: &str) -> Result<reqwest::Respo
         let host = url.domain().ok_or("需要公开域名。")?;
         let port = url.port_or_known_default().ok_or("网页端口无效。")?;
         let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await
-            .map_err(|_| "域名解析失败。")?.collect();
-        if addrs.is_empty() || !addrs.iter().all(|a| public_ip(a.ip()) || fake_ip(a.ip())) {
+            .map_err(|_| "域名解析失败。")?
+            .filter(|a| public_ip(a.ip()) || fake_ip(a.ip())).collect();
+        if addrs.is_empty() {
             return Err("仅允许读取公网地址。".into());
         }
         let client = reqwest::Client::builder().no_proxy()
