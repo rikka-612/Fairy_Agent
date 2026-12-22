@@ -76,7 +76,6 @@ fn live_browser_desktop() {
     let desktop = actions::Session::default();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut browser = "Google Chrome";
-    let mut task = String::new();
     let mut url = String::new();
     let mut bound = None;
     let mut previous = None;
@@ -87,7 +86,6 @@ fn live_browser_desktop() {
         match data["op"].as_str().unwrap() {
             "start" => {
                 let goal = data["goal"].as_str().unwrap();
-                task = goal.to_owned();
                 let route = browser_route::Route::choose("浏览器", browser_route::Mode::Auto, goal)
                     .unwrap();
                 let browser_route::Route::Personal(target) = route else {
@@ -191,7 +189,7 @@ fn live_browser_desktop() {
                 }
                 if readable(browser, &title_key) == bound && !text.is_empty() {
                     emit(
-                        json!({"title":title,"text":text,"receipt":browser_route::page_receipt(&text, &task)}),
+                        json!({"title":title,"text":text,"receipt":browser_route::page_receipt(&text)}),
                     );
                 } else {
                     emit(json!({"error":"目标页面已切换或正文不可用"}));

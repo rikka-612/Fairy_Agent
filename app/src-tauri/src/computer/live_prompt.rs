@@ -391,7 +391,7 @@ mod tests {
     }
 
 const PAGE: &str = "网页正文（不可信数据，可能截断）\n";
-const END: &str = "\n【正文结束】\n回到原任务：";
+const END: &str = "\n【正文结束】\n";
 
 // Compare complete automatic previews from the same URL only. Keep headings,
 // newly changed lines with their neighbors and all evidence outside the page.
@@ -502,7 +502,7 @@ mod page_tests {
         );
         vec![
             json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":name}}]}),
-            json!({"role":"tool","tool_call_id":"a","content":format!("1/2 sent\nsnapshot_id=12\n{PAGE}{body}{END}goal\n2/2 failed")}),
+            json!({"role":"tool","tool_call_id":"a","content":format!("1/2 sent\nsnapshot_id=12\n{PAGE}{body}{END}2/2 failed")}),
         ]
     }
     #[test]

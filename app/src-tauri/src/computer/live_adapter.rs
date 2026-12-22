@@ -39,7 +39,7 @@ pub(crate) struct LiveCheckpoint {
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
     switching_to: Option<String>,
-    pub(super) visited: std::collections::HashMap<String, WindowTarget>,
+    pub(crate) visited: std::collections::HashMap<String, WindowTarget>,
     pub(super) messages: Vec<Value>,
     pub(super) completed_prefix: usize,
     pub(super) generation: u64,
@@ -63,24 +63,45 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
-        // Remember where to return, never what to execute or which window to start on.
         *self = Self {
             visited: std::mem::take(&mut self.visited),
-            completed_prefix: self.messages.len(),
-            messages: std::mem::take(&mut self.messages),
-            generation: self.generation,
-            turn: Turn { starts: std::mem::take(&mut self.turn.starts), ..Default::default() },
-            #[cfg(any(windows, target_os = "macos"))]
-            edits: self.edits.clone(),
+            deliveries: std::mem::take(&mut self.deliveries),
+            todo: std::mem::take(&mut self.todo),
             ..Default::default()
         };
+    }
+
+    pub(crate) fn resources(&self) -> String {
+        self.deliveries.describe()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn use_resources(&mut self, sources: &[usize], shared: &str) {
+        let mut edits = self.edits.lock().unwrap();
+        edits.images.task = self.todo.task;
+        edits.images.sources = sources.to_vec();
+        edits.images.views.task = self.todo.task;
+        self.todo.shared = shared.to_owned();
+    }
+
+    // The dialogue reads live progress while the executor owns the desktop.
+    pub(crate) fn take_for_run(&mut self) -> Self {
+        let run = std::mem::take(self);
+        self.todo.items = run.todo.items.clone();
+        self.feedback.recent = run.feedback.recent.clone();
+        self.memory.notes = run.memory.notes.clone();
+        run
+    }
+
+    pub(crate) fn progress(&self) -> Value {
+        json!({"memo":self.memory.notes.lock().unwrap().back(),
+            "receipt":self.feedback.recent.lock().unwrap().back()})
     }
 
     pub(crate) fn receive(
         &mut self,
         goal: &str,
         target: Option<WindowTarget>,
-        items: Option<Vec<super::live_todo::Item>>,
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
@@ -90,8 +111,8 @@ impl LiveCheckpoint {
         }
         self.steps = 0;
         self.elapsed = Duration::ZERO;
-        self.feedback = Default::default();
-        self.todo.receive(goal, items);
+        self.feedback.requests = 0;
+        self.todo.goal = goal.to_owned();
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
@@ -254,7 +275,7 @@ pub(crate) async fn run_live(
     platform::check_permission()?;
     crate::live::wait_dispatch(app, &run.key).await?;
     run.checkpoint.visited.retain(|_, w| platform::window_geometry(*w).is_ok());
-    let target = run.checkpoint.turn.focus.or(run.checkpoint.window);
+    let target = run.checkpoint.turn.focus;
     let home = {
         let binding = tokio::task::spawn_blocking(move || front_binding(target))
             .await
@@ -287,7 +308,7 @@ pub(crate) async fn run_live(
                     json!({"from":"桌面","to":name,"window":trace_window(Some(w))}),
                 );
                 run.app = name.clone();
-                if run.checkpoint.report == Some(crate::live::Phase::Done) {
+                if matches!(run.checkpoint.report, Some(crate::live::Phase::Done | crate::live::Phase::Partial)) {
                     run.checkpoint.window = Some(w);
                     run.checkpoint.pid = Some(w.pid);
                     run.checkpoint.visited.insert(live_window::key(&name), w);
@@ -318,7 +339,7 @@ pub(crate) async fn run_live(
         run.checkpoint.switching_to = Some(current.clone());
         window = target;
         run.checkpoint.clear_surface();
-        if run.checkpoint.report == Some(crate::live::Phase::Done) {
+        if matches!(run.checkpoint.report, Some(crate::live::Phase::Done | crate::live::Phase::Partial)) {
             run.checkpoint
                 .visited
                 .insert(live_window::key(&current), window);
@@ -434,6 +455,30 @@ mod tests {
         assert!(resources.contains("img1 是未裁剪的原图"));
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn task_references_share_image_data_without_mixing_histories() {
+        let mut a = LiveCheckpoint::default();
+        a.todo.task = 1;
+        a.use_resources(&[], "");
+        let id = a.edits.lock().unwrap().images.store("file", "第一份素材".into(), vec![1]);
+        a.memory.note("第一份笔记", false);
+        a.record_reply("第一份回执");
+        let mut b = LiveCheckpoint { edits: a.edits.clone(), ..Default::default() };
+        b.todo.task = 2;
+        b.use_resources(&[], "");
+        assert!(live_context::handoff(&b.edits, &b.visited).0.is_empty());
+        assert!(b.messages.is_empty() && b.progress()["memo"].is_null());
+        b.use_resources(&[1], "");
+        assert!(live_context::handoff(&b.edits, &b.visited).0.contains(&id));
+        b.edits.lock().unwrap().images.store("file", "第二份素材".into(), vec![2]);
+        a.use_resources(&[], "");
+        let resources = live_context::handoff(&a.edits, &a.visited).0;
+        assert!(resources.contains(&id) && !resources.contains("第二份素材"));
+        assert_eq!(a.progress()["memo"], "第一份笔记");
+        assert_eq!(a.messages[0]["content"], "第一份回执");
+    }
+
     #[test]
     fn returning_to_an_app_does_not_resume_the_old_task() {
         let mut cp = LiveCheckpoint::default();
@@ -453,13 +498,13 @@ mod tests {
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"initial"}),
         ];
-        cp.receive("initial", None, None);
+        cp.receive("initial", None);
         cp.prepare(initial.clone());
         cp.messages
             .push(json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}));
         cp.messages
             .push(json!({"role":"tool","tool_call_id":"a","content":"receipt"}));
-        cp.receive("用户已挪动标题", None, None);
+        cp.receive("用户已挪动标题", None);
         cp.prepare(initial.clone());
         assert_eq!(cp.messages[..2], initial[..]);
         assert_eq!(cp.messages[3]["content"], "receipt");

@@ -1,22 +1,51 @@
-//! One plan shared by the dialogue and the current executor.
+//! The dialogue owns requirements. The executor reports completed IDs.
+use crate::live::Phase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Status {
-    #[default]
-    Pending,
-    InProgress,
-    #[serde(alias = "completed")]
-    Done,
+enum Status { Pending, Done, Unmet, Withdraw }
+
+#[derive(Serialize)]
+struct Item {
+    id: usize,
+    task: String,
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Item {
-    task: String,
-    #[serde(default)]
-    status: Status,
+pub(crate) struct Unmet {
+    id: usize,
+    reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct NewTask {
+    pub(crate) goal: String,
+    pub(crate) items: Vec<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Changes {
+    pub(crate) create: Option<NewTask>,
+    pub(crate) task: Option<usize>,
+    pub(crate) goal: Option<String>,
+    pub(crate) order: Vec<usize>,
+    pub(crate) references: Vec<usize>,
+    pub(crate) add: Vec<String>,
+    pub(crate) withdraw: Vec<usize>,
+    pub(crate) unmet: Vec<Unmet>,
+}
+
+impl Changes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.create.is_none() && self.goal.is_none() && self.order.is_empty() && self.references.is_empty()
+            && self.add.is_empty() && self.withdraw.is_empty() && self.unmet.is_empty()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -28,43 +57,67 @@ impl Serialize for Plan {
     }
 }
 
+impl Plan {
+    pub(crate) fn apply(&self, changes: Changes) {
+        let mut items = self.0.lock().unwrap();
+        for item in items.iter_mut().filter(|i| i.status == Status::Pending) {
+            if changes.withdraw.contains(&item.id) {
+                item.status = Status::Withdraw;
+            } else if let Some(u) = changes.unmet.iter().find(|u| u.id == item.id && !u.reason.trim().is_empty()) {
+                item.status = Status::Unmet;
+                item.reason = Some(u.reason.clone());
+            }
+        }
+        let first = items.len() + 1;
+        let added = changes.add.into_iter().filter(|s| !s.trim().is_empty()).enumerate()
+            .map(|(n, task)| Item { id: first + n, task, status: Status::Pending, reason: None });
+        items.extend(added);
+    }
+
+    pub(crate) fn pending(&self) -> String {
+        self.0.lock().unwrap().iter().filter(|i| i.status == Status::Pending)
+            .map(|i| i.task.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn report(&self, summary: &str) -> Result<(Phase, String), &'static str> {
+        let items = self.0.lock().unwrap();
+        if items.is_empty() || items.iter().any(|i| i.status == Status::Pending) {
+            return Err(OPEN);
+        }
+        if items.iter().any(|i| i.status == Status::Unmet) {
+            return Ok((Phase::Partial, items.iter().filter_map(|i| match i.status {
+                Status::Done => Some(format!("已完成：{}", i.task)),
+                Status::Unmet => Some(format!("未完成：{}（{}）", i.task, i.reason.as_deref().unwrap_or_default())),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n")));
+        }
+        Ok((Phase::Done, summary.to_owned()))
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
     pub(crate) responsive: bool,
-    goal: String,
+    pub(super) goal: String,
     pub(crate) items: Plan,
+    pub(crate) task: usize,
+    pub(crate) objective: String,
+    pub(crate) other_tasks: Vec<String>,
+    #[serde(skip)]
+    pub(super) shared: String,
 }
 
-pub(super) const OPEN: &str = "待办尚未全部完成。按已有回执用 update_plan 更新完整清单，继续未完成的工作，无需重做已完成项。";
+pub(super) const OPEN: &str = "仍有 pending 要求。按实际结果标记 done，继续剩余工作。做不了时保留 pending，说明原因并询问用户。";
 
 impl Todo {
-    pub(super) fn complete(&self) -> bool {
-        let items = self.items.0.lock().unwrap();
-        !items.is_empty() && items.iter().all(|item| item.status == Status::Done)
+    pub(super) fn finish(&self, args: &Value) -> Result<(Phase, String), &'static str> {
+        let summary = args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            .ok_or("请填写实际完成的结果。")?;
+        self.items.report(summary)
     }
 
-    pub(super) fn finish(&self, args: &Value) -> Result<String, &'static str> {
-        if !self.complete() || !matches!(args["status"].as_str(), None | Some("done"))
-            || args["incomplete"].as_str().is_some_and(|s| !s.trim().is_empty())
-            || args["all_done"] == false {
-            return Err(OPEN);
-        }
-        args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            .map(str::to_owned).ok_or("请填写实际完成的结果。")
-    }
-
-    // Apply only the item numbers the executor tied to this successful receipt.
-    pub(super) fn on_success(&mut self, ok: bool, args: &Value) -> bool {
-        let Some(done) = args["done"].as_array().filter(|ids| ok && !ids.is_empty()) else {
-            return false;
-        };
-        let mut items = self.items.0.lock().unwrap();
-        for (i, item) in items.iter_mut().enumerate() {
-            if done.iter().any(|id| id.as_u64() == Some(i as u64 + 1)) {
-                item.status = Status::Done;
-            }
-        }
-        true
+    pub(super) fn on_success(&self, ok: bool, args: &Value) -> bool {
+        ok && self.update(args).is_ok()
     }
 
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
@@ -74,60 +127,45 @@ impl Todo {
         }
     }
 
-    pub(crate) fn receive(&mut self, goal: &str, items: Option<Vec<Item>>) {
-        if self.goal != goal && self.complete() {
-            self.items.0.lock().unwrap().clear();
-        }
-        self.goal = goal.to_owned();
-        if let Some(items) = items {
-            self.items = Plan(std::sync::Arc::new(std::sync::Mutex::new(items)));
-        }
-    }
-
     pub(super) fn focus(&self) -> &str { &self.goal }
 
     pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
-        let all = args.as_array().or_else(|| args["items"].as_array()).ok_or("请提供完整的 items 清单")?;
-        let mut items = Vec::new();
-        for value in all {
-            let item = if let Some(s) = value.as_str() {
-                Item {
-                    task: s.into(),
-                    status: Status::Pending,
-                }
-            } else {
-                serde_json::from_value(value.clone())
-                    .map_err(|_| "每项需有 task，状态用 pending、in_progress 或 done")?
-            };
-            if !item.task.trim().is_empty() {
-                items.push(item);
+        let ids = args["done"].as_array().filter(|a| !a.is_empty()).ok_or("done 填已完成的要求 ID 数组")?;
+        let mut items = self.items.0.lock().unwrap();
+        for id in ids {
+            if !items.iter().any(|i| id.as_u64() == Some(i.id as u64) && matches!(i.status, Status::Pending | Status::Done)) {
+                return Err(format!("要求 {id} 不存在或已撤销、豁免"));
             }
         }
-        if items.is_empty() {
-            return Err("清单为空，保留原进度。".into());
+        for item in items.iter_mut().filter(|i| ids.iter().any(|id| id.as_u64() == Some(i.id as u64))) {
+            item.status = Status::Done;
         }
-        *self.items.0.lock().unwrap() = items;
-        Ok("已更新执行清单。".into())
+        Ok("已记录完成项。".into())
     }
 
-    // A reminder on the outgoing copy only. It must never be folded into old
-    // tool receipts or become the user's next instruction on resume.
     pub(super) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         if self.goal.is_empty() { return; }
-        let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n助手拟定的待办（仅供跟踪进度，不代表用户追加要求）：\n");
-        for (i,item) in self.items.0.lock().unwrap().iter().enumerate() {
-            let state = match item.status {
-                Status::Pending => "待办",
-                Status::InProgress => "进行中",
+        let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n");
+        let items = self.items.0.lock().unwrap();
+        body.push_str(&self.shared);
+        if !self.other_tasks.is_empty() {
+            body.push_str(&format!("其他任务（仅摘要）：{}\n", self.other_tasks.join("；")));
+        }
+        body.push_str(&format!("当前任务 {}：{}\n", self.task, self.objective));
+        for i in items.iter() {
+            let label = match i.status {
+                Status::Pending => "pending",
                 Status::Done => "已完成",
+                Status::Withdraw => "用户已撤销",
+                Status::Unmet => "用户已同意不做",
             };
-            body.push_str(&format!("{}. [{state}] {}\n", i+1, item.task));
+            body.push_str(&format!("{label} [{}] {}", i.id, i.task));
+            if let Some(reason) = &i.reason { body.push_str(&format!("（{reason}）")); }
+            body.push('\n');
         }
         if self.responsive {
             body.push_str("当前优先响应速度。一次发出能确定的一串动作，按批末画面调整，下一批立即接上。\n");
         }
-
-        body.push_str(&format!("用户当前完整要求：{}\n只做满足上述要求所必需的工作。不得擅自增加条件、润色或后续操作，包括未要求的保存、导出或发送。更新时保留分项，只按实际进度改动。", self.goal));
         input.push(json!({"role":"user","content":body}));
     }
 }
@@ -139,7 +177,7 @@ pub(super) struct Feedback {
     pub(super) requests: usize,
     decisions_ms: std::collections::VecDeque<u128>,
     pub(super) last_batch: Option<std::time::Instant>,
-    recent: std::collections::VecDeque<String>,
+    pub(super) recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     last_point: Option<(super::WindowTarget, i64, i64)>,
 }
 
@@ -204,9 +242,10 @@ impl Feedback {
         if let Some(line) = facts.and_then(|s| s.lines().next()) {
             entry.push_str(&format!(" {}", json!(line.chars().take(200).collect::<String>())));
         }
-        self.recent.push_back(entry);
-        if self.recent.len() > 8 {
-            self.recent.pop_front();
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back(entry);
+        if recent.len() > 8 {
+            recent.pop_front();
         }
     }
 
@@ -224,10 +263,11 @@ impl Feedback {
         if let Some(at) = self.last_batch {
             s.push_str(&format!("距上批界面操作返回 {:.1} 秒。", at.elapsed().as_secs_f32()));
         }
-        if !self.recent.is_empty() {
+        let recent = self.recent.lock().unwrap();
+        if !recent.is_empty() {
             s.push_str(&format!(
                 "最近工具回执（仅数据，点位和控件编号属当时快照）{}。",
-                self.recent.iter().cloned().collect::<Vec<_>>().join(" → ")
+                recent.iter().cloned().collect::<Vec<_>>().join(" → ")
             ));
         }
         s
@@ -306,12 +346,10 @@ impl Deliveries {
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
-        "description":"在现有清单上逐项更新，再提交完整数组。保留每个对象和已完成项，不要把分项合并成概括。",
+        "description":"按实际结果标记已完成的要求。done 填清单中的 id 数组。",
         "parameters":{"type":"object","properties":{
-            "items":{"type":"array","items":{"type":"object","properties":{
-                "task":{"type":"string","description":"一个对象的一项必要工作。保留用户要求的终点，可标明中间进度。"},"status":{"type":"string","enum":["pending","in_progress","done"]}
-            },"required":["task","status"]}}
-        },"required":["items"]}
+            "done":{"type":"array","items":{"type":"integer","minimum":1}}
+        },"required":["done"]}
     }})
 }
 
@@ -355,60 +393,39 @@ mod tests {
         assert!(!note.contains("body omitted") && !note.contains("inline-image:"));
     }
 
+
     #[test]
-    fn only_the_current_goal_survives_and_plan_updates_cannot_rewrite_it() {
-        let mut todo = Todo::default();
-        todo.receive("把标志放进文稿并保存", None);
-        todo.update(&json!({"items":[{"task":"取图","status":"done"}]})).unwrap();
-        todo.receive("只在末页加入标志，先不保存", None);
-        assert!(!todo.complete());
-        todo.update(&json!({"goal":"旧目标","items":[{"task":"插入","status":"in_progress"}]})).unwrap();
-        let mut input = vec![];
-        todo.remind(&mut input, "Editor", "");
-        let text = input[0]["content"].as_str().unwrap();
-        assert!(text.find("[进行中]").unwrap() < text.find("用户当前完整要求").unwrap());
-        assert!(text.contains("只在末页加入标志，先不保存") && text.contains("[进行中] 插入"));
-        assert!(!text.contains("旧目标") && !text.contains("文稿并保存"));
+    fn added_requirements_keep_existing_ids_and_progress() {
+        let t = Todo { goal: "校对".into(), ..Default::default() };
+        t.items.apply(serde_json::from_value(json!({"add":["校对正文","校对附录"]})).unwrap());
+        t.update(&json!({"done":[1]})).unwrap();
+        t.items.apply(serde_json::from_value(json!({"add":["先撰写摘要"]})).unwrap());
+        let input = || {
+            let mut messages = vec![];
+            t.remind(&mut messages, "Editor", "");
+            messages[0]["content"].as_str().unwrap().to_owned()
+        };
+        assert!(input().contains("pending [3] 先撰写摘要"));
+        assert!(input().contains("pending [2] 校对附录"));
+        t.update(&json!({"done":[3]})).unwrap();
+        assert!(input().contains("已完成 [3] 先撰写摘要"));
+        assert_eq!(t.items.pending(), "校对附录");
+        assert!(t.items.report("写完了").is_err());
     }
 
     #[test]
-    fn completion_requires_a_nonempty_finished_plan_even_with_a_summary() {
-        let mut todo = Todo::default();
-        let report = json!({"summary":"完成","all_done":true});
-        assert!(todo.finish(&report).is_err());
-        todo.update(&json!({"items":[{"task":"一","status":"in_progress"},"二"]})).unwrap();
-        assert!(todo.finish(&report).is_err());
-        assert!(!todo.on_success(true, &report));
-        assert!(todo.on_success(true, &json!({"done":[1]})));
-        assert!(todo.finish(&report).is_err());
-        assert!(!todo.on_success(false, &json!({"done":[2]})));
-        assert!(!todo.complete());
-        assert!(todo.on_success(true, &json!({"done":[2]})));
-        assert_eq!(todo.finish(&report).unwrap(), "完成");
-        for status in ["partial", "blocked"] {
-            assert!(todo.finish(&json!({"summary":"进展","status":status})).is_err());
-        }
-        assert!(todo.finish(&json!({"summary":"进展","incomplete":"未完成"})).is_err());
-    }
-
-    #[test]
-    fn completed_is_retained_as_done() {
-        let mut todo = Todo::default();
-        todo.update(&json!([{"task":"提取图片","status":"completed"}]))
-            .unwrap();
-        assert_eq!(json!(todo)["items"][0]["status"], "done");
-    }
-
-    #[test]
-    fn bad_update_does_not_damage_the_previous_plan() {
-        let mut todo = Todo::default();
-        todo.receive("保留原稿", None);
-        let before = json!(todo);
-        assert!(
-            todo.update(&json!({"goal":"bad","items":[{"task":"action","status":"unknown"}]}))
-                .is_err()
-        );
-        assert!(todo.update(&json!({"items":[]})).is_err());
-        assert_eq!(json!(todo), before);
+    fn partial_delivery_is_reported_even_if_summary_claims_success() {
+        let t = Todo::default();
+        assert!(t.items.report("完成").is_err());
+        t.items.apply(serde_json::from_value(json!({"add":["甲","乙","丙"]})).unwrap());
+        t.items.apply(serde_json::from_value(json!({"withdraw":[2],"unmet":[{"id":3,"reason":"无权限"}]})).unwrap());
+        assert!(t.update(&json!({"done":[2,3]})).is_err());
+        assert!(t.update(&json!({"items":[{"task":"改写","status":"done"}]})).is_err());
+        assert!(t.update(&json!({"unmet":[1]})).is_err());
+        assert!(t.items.report("完成").is_err());
+        assert!(!t.on_success(false, &json!({"done":[1]})));
+        assert!(t.finish(&json!({"summary":"完成"})).is_err());
+        assert!(t.on_success(true, &json!({"done":[1]})));
+        assert_eq!(t.items.report("全部完成").unwrap(), (Phase::Partial, "已完成：甲\n未完成：丙（无权限）".into()));
     }
 }

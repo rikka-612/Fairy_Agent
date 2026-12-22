@@ -417,14 +417,7 @@ fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String
         s.interactive = false;
         s.speaking = false;
         if message.trim().is_empty() { return Err("请输入指令".into()); }
-        if s.has_context() {
-            first = s.hear("keyboard", message, target);
-        } else {
-            Trace::session(session).record("input_received",
-                json!({"source":"keyboard","bytes":message.len(),"target":trace::window(target)}),
-                || json!({"text": message}));
-            s.enqueue_at(message, target)?;
-        }
+        first = s.hear("keyboard", message, target);
         Ok(())
     })?;
     if let Some(turn) = first {

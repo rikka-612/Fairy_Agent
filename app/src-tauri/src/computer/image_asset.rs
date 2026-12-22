@@ -16,6 +16,7 @@ use std::{
 };
 
 struct Entry {
+    task: usize,
     id: String,
     origin: &'static str,
     description: String,
@@ -24,6 +25,8 @@ struct Entry {
 
 #[derive(Default)]
 pub(super) struct Images {
+    pub(super) task: usize,
+    pub(super) sources: Vec<usize>,
     next: u64,
     list: VecDeque<Entry>,
     pub(super) views: super::live_memory::Views,
@@ -40,6 +43,7 @@ impl Images {
         self.next += 1;
         let id = format!("img{}", self.next);
         self.list.push_back(Entry {
+            task: self.task,
             id: id.clone(),
             origin,
             description,
@@ -62,11 +66,9 @@ impl Images {
             .ok_or_else(|| format!("会话里没有图片 {source}，请查阅当前素材清单。"))
     }
     pub(super) fn describe(&self) -> String {
-        if self.list.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from("已有图片（按取得顺序，编号不变）");
-        for e in &self.list {
+        let mut out = String::new();
+        for e in self.list.iter().filter(|e| e.task == self.task || self.sources.contains(&e.task)) {
+            if out.is_empty() { out.push_str("已有图片（按取得顺序，编号不变）"); }
             out.push_str(&format!("\n{} [{}] {}", e.id, e.origin, e.description));
         }
         out

@@ -9,6 +9,12 @@ fn begin() -> (Session, Run) {
     let run = s.poll().unwrap();
     (s, run)
 }
+fn replace(s: &mut Session, old: usize, input: &str, requirement: &str) {
+    let turn = s.hear("keyboard", input.into(), None).unwrap();
+    let changes = json!({"task":1,"goal":requirement,"withdraw":[old],"add":[requirement]}).to_string();
+    s.resolve_voice(turn.id, Ok(&changes));
+}
+
 fn phase(s: &Session, i: usize) -> Phase {
     s.view().tasks[i].phase
 }
@@ -19,13 +25,15 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
 
     s.enqueue("在报告里放一张图".into()).unwrap();
     let first = s.poll().unwrap();
-    s.enqueue("改到最后一页".into()).unwrap();
+    replace(&mut s, 1, "改到最后一页", "在报告的最后一页放一张图");
     assert!(first.stop.load(Ordering::SeqCst));
     s.finish(first, Err("interrupted".into()));
     let mut second = s.poll().unwrap();
     let state = json!(second.checkpoint.todo);
     assert!(state.get("requests").is_none());
-    assert_eq!(state["goal"], "改到最后一页");
+    assert_eq!(state["goal"], "在报告的最后一页放一张图");
+    assert_eq!(state["items"][0]["status"], "withdraw");
+    second.checkpoint.todo.update(&json!({"done":[2]})).unwrap();
     second.checkpoint.report = Some(Phase::Done);
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();
@@ -44,9 +52,10 @@ fn incomplete_deliveries_keep_the_users_goal() {
         s.finish(first, Ok("还缺出处".into()));
         assert_eq!(phase(&s, 0), status);
         assert_eq!(s.view().feedback, "还缺出处");
-        s.enqueue("查找出处并补全报告的数据和出处".into()).unwrap();
+        let turn = s.hear("mic", "继续".into(), None).unwrap();
+        s.resolve_voice(turn.id, Ok(r#"{"action":"resume"}"#));
         let second = s.poll().unwrap();
-        assert_eq!(json!(second.checkpoint.todo)["goal"], "查找出处并补全报告的数据和出处");
+        assert_eq!(json!(second.checkpoint.todo)["goal"], "给报告补上数据和出处");
     }
 }
 
@@ -148,8 +157,8 @@ fn speech_detection_holds_the_executor_without_enqueuing_partial_text() {
 #[test]
 fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
     let (mut s, run) = begin();
-    s.enqueue("改成蓝色".into()).unwrap();
-    s.enqueue("只把标题改成蓝色".into()).unwrap();
+    replace(&mut s, 1, "改成蓝色", "报告改成蓝色");
+    replace(&mut s, 2, "只把标题改成蓝色", "只把标题改成蓝色");
     assert!(s.poll().is_none());
     assert!(s.dispatch_ready(&run.key).is_err());
     s.finish(run, Ok("已经完成".into()));
@@ -164,6 +173,7 @@ fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
 #[test]
 fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     let (mut s, run) = begin();
+    run.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     s.finish(run, Ok("报告已修改".into()));
     let view = s.view();
     assert_eq!(phase(&s, 0), Phase::Done);
@@ -173,4 +183,49 @@ fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     let next = s.poll().unwrap();
     assert_eq!(json!(next.checkpoint.todo)["goal"], "查找资料");
     assert!(s.view().tasks[0].steps.is_empty());
+}
+
+
+#[test]
+fn interruption_keeps_progress_then_returns_to_the_original_requirement() {
+    let (mut s, mut run) = begin();
+    run.checkpoint.record_reply("已校对第一节");
+    let a = s.hear("mic", "先查找资料".into(), None).unwrap();
+    s.resolve_voice(a.id, Ok(r#"{"create":{"goal":"查找资料","items":["查找资料"]}}"#));
+    s.step(&run.key, "旧操作回执", Some(true));
+    s.finish(run, Err("已中断".into()));
+    let mut next = s.poll().unwrap();
+    assert_eq!(next.goal, "查找资料");
+    assert_eq!(next.checkpoint.todo.other_tasks, ["编辑报告"]);
+    assert!(!s.view().tasks[0].steps.iter().any(|x| x.contains("旧操作")));
+    assert!(next.checkpoint.todo.update(&json!({"done":[2]})).is_err());
+    next.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
+    next.checkpoint.report = Some(Phase::Done);
+    s.finish(next, Ok("查到资料".into()));
+    let resumed = s.poll().unwrap();
+    assert_eq!(resumed.goal, "编辑报告");
+    assert_eq!(resumed.checkpoint.todo.task, 1);
+    assert_eq!(resumed.checkpoint.todo.items.pending(), "编辑报告");
+    resumed.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
+    s.finish(resumed, Ok("报告已完成".into()));
+    assert!(s.poll().is_none());
+    assert!(s.view().current.is_none());
+}
+
+#[test]
+fn background_edit_and_reorder_keep_the_right_checkpoint() {
+    let (mut s, old) = begin();
+    s.enqueue("准备材料".into()).unwrap();
+    s.finish(old, Err("中断".into()));
+    let current = s.poll().unwrap();
+    let turn = s.hear("mic", "报告加个摘要".into(), None).unwrap();
+    s.resolve_voice(turn.id,Ok(r#"{"task":1,"add":["补充摘要"]}"#));
+    assert_eq!(s.dispatch_ready(&current.key),Ok(true));
+    let turn = s.hear("mic", "先写报告".into(), None).unwrap();
+    s.resolve_voice(turn.id,Ok(r#"{"order":[1,2]}"#));
+    assert!(current.stop.load(Ordering::SeqCst));
+    s.finish(current,Err("中断".into()));
+    let resumed = s.poll().unwrap();
+    assert_eq!(resumed.goal,"编辑报告\n补充摘要");
+    assert_eq!(s.view().order,["1","2"]);
 }

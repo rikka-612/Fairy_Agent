@@ -1449,6 +1449,14 @@ async fn execute_loop(
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
+        if is_live && !checkpoint.todo.other_tasks.is_empty()
+            && let Ok((status, summary)) = checkpoint.todo.items.report(&checkpoint.todo.objective)
+        {
+            checkpoint.report = Some(status);
+            trace.record("finish_reported", json!({"status":status,"resume_next":true}),
+                || json!({"summary":summary,"todo":checkpoint.todo}));
+            return Ok(summary);
+        }
         if (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused) >= MAX_RUNTIME {
             return Err(format!("已运行超过 {} 分钟仍未完成，已自动停止", MAX_RUNTIME.as_secs() / 60));
         }
@@ -1739,17 +1747,17 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
-                    if !checkpoint.todo.complete() {
+                    let Ok((status, answer)) = checkpoint.todo.items.report(answer) else {
                         trace.event("answer_deferred", json!({"reason":"open_items"}));
                         msgs.push(json!({"role":"assistant","content":answer}));
                         msgs.push(json!({"role":"user","content":live_todo::OPEN}));
                         round += 1;
                         continue;
-                    }
-                    checkpoint.report = Some(crate::live::Phase::Done);
-                    trace.record("finish_reported", json!({"status":"done","direct":true}),
+                    };
+                    checkpoint.report = Some(status);
+                    trace.record("finish_reported", json!({"status":status,"direct":true}),
                         || json!({"summary":answer,"todo":checkpoint.todo}));
-                    return Ok(answer.to_owned());
+                    return Ok(answer);
                 }
                 let verdict = progress.review(answer)?;
                 let Some(hint) = verdict else { return Ok(answer.to_string()) };
@@ -2036,7 +2044,7 @@ async fn execute_loop(
                             if is_live {
                                 let result = checkpoint.todo.finish(&args);
                                 end_step(app, task_id, &step_id, result.is_ok(), started.elapsed().as_millis() as u64);
-                                let text = match result {
+                                let (status, text) = match result {
                                     Ok(text) => text,
                                     Err(reason) => {
                                         terminal(false, reason);
@@ -2047,8 +2055,8 @@ async fn execute_loop(
                                 };
                                 terminal(true,&text);
                                 step.reply(msgs,"本轮已结束。");
-                                checkpoint.report = Some(crate::live::Phase::Done);
-                                trace.record("finish_reported", json!({"id": c.id, "status":"done", "incomplete":false}),
+                                checkpoint.report = Some(status);
+                                trace.record("finish_reported", json!({"id": c.id, "status":status, "incomplete":status==crate::live::Phase::Partial}),
                                     || json!({"summary": text, "todo":checkpoint.todo}));
                                 return Ok(text);
                             }
@@ -2630,7 +2638,7 @@ async fn execute_loop(
                             #[cfg(any(target_os = "macos", windows))]
                             Ok(obs) => {
                                 let page = if personal && !dialog {
-                                    browser_route::read_extension_page(&st.workflows, obs, false, goal, &mut listed_page, trace).await
+                                    browser_route::read_extension_page(&st.workflows, obs, false, &mut listed_page, trace).await
                                 } else { Err(String::new()) };
                                 if let Ok(page) = page {
                                     if let Some(listed)=&listed_page {
@@ -2662,7 +2670,7 @@ async fn execute_loop(
                                             snapshot_id += 1;
                                             fresh.snapshot_id = snapshot_id;
                                             if page.is_none() && !text.is_empty() { fields["text"]=json!(text); }
-                                            let text = page.map(|body| browser_route::page_receipt(&body, goal)).unwrap_or(text);
+                                            let text = page.as_deref().map(browser_route::page_receipt).unwrap_or(text);
                                             let controls = format_observation(&fresh);
                                             observer.window(&fresh);
                                             next_image = fresh.image_data_url.take();
@@ -2670,7 +2678,7 @@ async fn execute_loop(
                                             (true, format!("窗口文字\n{text}\n{warning}\n最新快照（旧编号已失效）\n{controls}"))
                                         }
                                         Err(e) => match page {
-                                            Some(page) => (true, format!("{}\n{warning}\n没有可用的新控件快照。点击前请重新 observe。", browser_route::page_receipt(&page,goal))),
+                                            Some(page) => (true, format!("{}\n{warning}\n没有可用的新控件快照。点击前请重新 observe。", browser_route::page_receipt(&page))),
                                             None => (false, e),
                                         },
                                     }
@@ -2810,7 +2818,7 @@ async fn execute_loop(
                         && (matches!(c.name.as_str(), "run_steps"|"open_url") || c.name == "observe" && args["query"].is_null())
                         && let Some(obs) = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot)
                     {
-                        let page = browser_route::read_extension_page(&st.workflows, obs, true, goal, &mut listed_page, trace).await;
+                        let page = browser_route::read_extension_page(&st.workflows, obs, true, &mut listed_page, trace).await;
                         if let Ok(page) = page {
                             if let Some(listed) = &listed_page {
                                 if is_live { checkpoint.deliveries.page(&obs.app_name, listed); }
@@ -2825,7 +2833,7 @@ async fn execute_loop(
                             #[cfg(windows)]
                             if c.name == "observe" && let Some(body) = platform::browser_text(obs, 4000).await {
                                 trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
-                                tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body, goal)));
+                                tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body)));
                             }
                         }
                     }
@@ -2977,15 +2985,15 @@ async fn execute_loop(
                         }
                         return Ok(String::new());
                     }
-                    if is_live && flight.is_none() && pending.peek().is_none() && idx+1==calls.len()
+                    if is_live && flight.is_none()
                         && let Some(report)=step.success().filter(|v| !v.is_null()) {
                         crate::live::wait_dispatch(app,task_id).await?;
                         if stop.load(Ordering::SeqCst) {return Err("已中断".into());}
                         if checkpoint.todo.on_success(ok, &report) {
                             trace.record("plan_updated",json!({"id":c.id,"conditional":true}),||json!({"todo":checkpoint.todo}));
-                            if let Ok(summary) = checkpoint.todo.finish(&report) {
-                                checkpoint.report = Some(crate::live::Phase::Done);
-                                trace.record("finish_reported",json!({"id":c.id,"conditional":true,"status":"done","incomplete":false}),
+                            if pending.peek().is_none() && let Ok((status, summary)) = checkpoint.todo.finish(&report) {
+                                checkpoint.report = Some(status);
+                                trace.record("finish_reported",json!({"id":c.id,"conditional":true,"status":status,"incomplete":status==crate::live::Phase::Partial}),
                                     ||json!({"summary":summary,"todo":checkpoint.todo}));
                                 return Ok(summary);
                             }

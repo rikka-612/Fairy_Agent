@@ -444,11 +444,11 @@ pub(super) fn describe(tools: &mut Value) {
     for entry in list.iter_mut() {
         let f = &mut entry["function"];
         if let Some(props) = f["parameters"]["properties"].as_object_mut() {
-            props.insert("memo".into(), json!({"type":"string","description":"可选。对已有结果的简短判断，可注明对象或素材编号。本任务跨窗口保留。"}));
+            props.insert("memo".into(), json!({"type":"string","description":"工作笔记，简记已做、还差什么或受阻原因。"}));
             props.insert("on_success".into(), json!({
-                "type":"object","description":"本次成功即可交付时填写。done 是本次成功后可标为完成的待办编号，从 1 开始。",
+                "type":"object","description":"done 只填本次操作成功后就能完整满足的要求 id。全部处理完可附 summary。",
                 "properties":{"summary":{"type":"string"},"done":{"type":"array","items":{"type":"integer","minimum":1}}},
-                "required":["summary","done"]
+                "required":["done"]
             }));
         }
     }

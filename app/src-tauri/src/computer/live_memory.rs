@@ -11,7 +11,8 @@ pub(super) fn reference_schema() -> Value {
 #[derive(Default)]
 pub(super) struct Views {
     next: u64,
-    frames: VecDeque<(String, String, Arc<str>)>,
+    pub(super) task: usize,
+    frames: VecDeque<(usize, String, String, Arc<str>)>,
 }
 
 impl Views {
@@ -21,14 +22,14 @@ impl Views {
             || self
                 .frames
                 .back()
-                .is_some_and(|(_, a, data)| a == app && data.as_ref() == url)
+                .is_some_and(|(task, _, a, data)| *task == self.task && a == app && data.as_ref() == url)
         {
             return;
         }
         self.next += 1;
         self.frames
-            .push_back((format!("view{}", self.next), app.to_owned(), url.into()));
-        while self.frames.len() > 12 || self.frames.iter().map(|v| v.2.len()).sum::<usize>() > LIMIT
+            .push_back((self.task, format!("view{}", self.next), app.to_owned(), url.into()));
+        while self.frames.len() > 12 || self.frames.iter().map(|v| v.3.len()).sum::<usize>() > LIMIT
         {
             self.frames.pop_front();
         }
@@ -37,20 +38,21 @@ impl Views {
     pub(super) fn get(&self, id: &str) -> Result<Arc<str>, String> {
         self.frames
             .iter()
-            .find(|v| v.0 == id)
-            .map(|v| v.2.clone())
+            .find(|v| v.1 == id)
+            .map(|v| v.3.clone())
             .ok_or_else(|| format!("历史画面 {id} 已不可用。"))
     }
 
     pub(super) fn describe(&self) -> String {
-        if self.frames.len() < 2 {
+        let frames = self.frames.iter().filter(|v| v.0 == self.task);
+        if frames.clone().count() < 2 {
             return String::new();
         }
         let mut text = String::from(
             "\n历史画面（旧→新，仅在需要回看时用 image_asset(source=view编号)，不可沿用坐标）",
         );
         let mut previous = "";
-        for (id, app, _) in &self.frames {
+        for (_, id, app, _) in frames {
             if previous != app {
                 text.push_str(&format!(" {app}"));
                 previous = app;
@@ -71,7 +73,7 @@ struct Reference {
 #[derive(Default)]
 pub(super) struct Memory {
     references: VecDeque<Reference>,
-    notes: VecDeque<String>,
+    pub(super) notes: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl Memory {
@@ -89,10 +91,11 @@ impl Memory {
         }
         if !text.is_empty() {
             let note = text.chars().take(800).collect::<String>();
-            self.notes.retain(|s| s != &note);
-            self.notes.push_back(note.clone());
-            if self.notes.len() > 6 {
-                self.notes.pop_front();
+            let mut notes = self.notes.lock().unwrap();
+            notes.retain(|s| s != &note);
+            notes.push_back(note.clone());
+            if notes.len() > 6 {
+                notes.pop_front();
             }
             (true, format!("已记下：{note}"))
         } else if clear {
@@ -125,10 +128,11 @@ impl Memory {
         resources: &mut String,
         trace: crate::live::trace::Trace<'_>,
     ) {
-        if !self.notes.is_empty() {
+        let notes = self.notes.lock().unwrap();
+        if !notes.is_empty() {
             resources.push_str(&format!(
                 "\n本任务的笔记和判断（仅供参考）：{}\n",
-                json!(self.notes)
+                json!(*notes)
             ));
         }
         if self.references.is_empty() {
@@ -146,7 +150,7 @@ impl Memory {
             .rposition(|m| m["role"] == "user" && m["content"].is_array())
             .unwrap_or(input.len());
         input.insert(i, json!({"role":"user", "content":parts}));
-        trace.event("visual_references", json!({"assets":self.references.iter().map(|r|&r.asset).collect::<Vec<_>>(),"notes":self.notes.len()}));
+        trace.event("visual_references", json!({"assets":self.references.iter().map(|r|&r.asset).collect::<Vec<_>>(),"notes":notes.len()}));
     }
 }
 
@@ -171,7 +175,7 @@ mod tests {
         assert_eq!(input[1], current);
         assert!(resources.contains("source"));
         cp.release_task();
-        assert!(cp.memory.references.is_empty() && cp.memory.notes.is_empty());
+        assert!(cp.memory.references.is_empty() && cp.memory.notes.lock().unwrap().is_empty());
     }
     #[test]
     fn bounded_view_history_never_reassigns_handles() {
