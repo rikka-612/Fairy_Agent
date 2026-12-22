@@ -19,7 +19,6 @@ pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
 #[derive(Default)]
 struct Turn {
     input: Option<String>,
-    starts: VecDeque<usize>,
     focus: Option<WindowTarget>,
 }
 #[derive(Default)]
@@ -41,7 +40,6 @@ pub(crate) struct LiveCheckpoint {
     switching_to: Option<String>,
     pub(crate) visited: std::collections::HashMap<String, WindowTarget>,
     pub(super) messages: Vec<Value>,
-    pub(super) completed_prefix: usize,
     pub(super) generation: u64,
     pub(super) steps: usize,
     pub(super) elapsed: Duration,
@@ -129,24 +127,12 @@ impl LiveCheckpoint {
     pub(super) fn prepare(&mut self, initial: Vec<Value>) {
         self.generation += 1;
         self.close_open_calls();
-        let state = &mut self.turn;
-        // Keep only complete turns, never split function calls from their results.
         if self.messages.is_empty() {
             self.messages.push(initial[0].clone());
         } else {
             self.messages[0] = initial[0].clone();
         }
-        if let Some(line) = state.input.take() {
-            state.starts.push_back(self.messages.len());
-            while state.starts.len() > 12 || (state.starts.len() > 2 && self.messages.len() > 128) {
-                state.starts.pop_front();
-                let trim = state.starts[0] - 1;
-                self.messages.drain(1..1 + trim);
-                self.completed_prefix = self.completed_prefix.saturating_sub(trim);
-                for start in &mut state.starts {
-                    *start -= trim;
-                }
-            }
+        if let Some(line) = self.turn.input.take() {
             self.messages.push(json!({"role":"user","content":line}));
         }
         self.drop_old_images();
@@ -446,7 +432,7 @@ mod tests {
             json!({"role":"user","_live_asset":"img1","content":[{"type":"image_url","image_url":{"url":"asset"}}]}),
         ];
         cp.drop_old_images();
-        let mut input = live_prompt::project(&cp.messages, Default::default(), None, 0, false, None, None);
+        let mut input = live_prompt::project(&cp.messages, Default::default(), None, false, None, None);
         let mut resources = String::new();
         cp.memory.project(&mut input, &mut resources, Default::default());
         assert_eq!(input.len(), 2);
@@ -489,6 +475,21 @@ mod tests {
         cp.release_task();
         assert_eq!(cp.visited.get(&live_window::key("Google Chrome")), Some(&w));
         assert!(cp.window.is_none() && cp.next_window.is_none());
+    }
+
+    #[test]
+    fn followups_keep_the_earliest_receipt_until_task_release() {
+        let mut cp = LiveCheckpoint::default();
+        let initial = vec![json!({"role":"system","content":"rules"})];
+        for i in 0..16 {
+            cp.receive("继续", None);
+            cp.prepare(initial.clone());
+            cp.messages.push(json!({"role":"assistant","tool_calls":[{"id":i}]}));
+            cp.messages.push(json!({"role":"tool","tool_call_id":i,"content":i.to_string()}));
+        }
+        assert_eq!(cp.messages[3]["content"], "0");
+        cp.release_task();
+        assert!(cp.messages.is_empty());
     }
 
     #[test]

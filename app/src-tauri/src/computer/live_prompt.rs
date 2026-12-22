@@ -1,7 +1,6 @@
-//! A short projection for the next request only. Keep the checkpoint and
-//! diagnostic receipts intact, including calls interrupted between steps.
+//! Keep the active task's text and tool receipts intact. Only project the
+//! visual attachments needed by the next request.
 use serde_json::{Value, json};
-use std::collections::{BTreeSet,VecDeque};
 use std::time::Instant;
 
 // Relative to a monotonic clock, including prewarmed frames received
@@ -20,86 +19,6 @@ fn picture(m: &Value) -> bool {
     m["content"]
         .as_array()
         .is_some_and(|blocks| blocks.iter().any(|p| p["type"] == "image_url"))
-}
-
-fn short(text: &str, n: usize) -> String {
-    if text.chars().nth(n).is_none() {
-        return text.to_string();
-    }
-    let end = text.chars().rev().take(n / 4).collect::<Vec<_>>();
-    let mut head = text.chars().take(n - n / 4).collect::<String>();
-    head.push('…');
-    head.extend(end.into_iter().rev());
-    head
-}
-
-// Keep a separate line for each earlier batch step. Long accessibility trees
-// following an action must not push a later failure or output path out.
-fn receipt(text: &str) -> String {
-    let mut steps = vec![];
-    for line in text.lines() {
-        let idx = line.split_whitespace().next().unwrap_or_default();
-        let numbered = idx
-            .split_once('/')
-            .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok())
-            || idx
-                .strip_prefix('#')
-                .is_some_and(|n| n.parse::<usize>().is_ok());
-        if numbered && line.contains(" — ") {
-            steps.push(short(line, 190));
-        }
-    }
-    if !steps.is_empty() {
-        return steps.join("\n");
-    }
-    short(text, 260)
-}
-
-fn group_starts(history: &[Value]) -> Vec<usize> {
-    history
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            (i > 0 && m["role"] == "assistant" && m["tool_calls"].is_array()).then_some(i)
-        })
-        .collect()
-}
-
-pub(super) fn digest(older: &[Value]) -> String {
-    let mut lines = VecDeque::new();
-    let mut bytes = 0;
-    let mut calls: &[Value] = &[];
-    for m in older {
-        let content = m["content"].as_str().unwrap_or_default();
-        let line = match m["role"].as_str() {
-            Some("assistant") if m["tool_calls"].is_array() => {
-                calls = m["tool_calls"].as_array().unwrap();
-                continue;
-            }
-            Some("tool") => {
-                let name = calls
-                    .iter()
-                    .find(|c| c["id"] == m["tool_call_id"])
-                    .and_then(|c| c["function"]["name"].as_str())
-                    .unwrap_or("tool");
-                if matches!(name, "observe" | "update_plan" | "zoom") {
-                    continue;
-                }
-                format!("{name} {}", receipt(content))
-            }
-            Some("assistant") if !content.is_empty() => format!("此前回复 {}", short(content, 400)),
-            Some("user") if !content.is_empty() && !content.starts_with('（') => {
-                format!("此前用户 {}", short(content, 250))
-            }
-            _ => continue,
-        };
-        bytes += line.len();
-        lines.push_back(line);
-        while bytes > 5600 && lines.len() > 1 {
-            bytes -= lines.pop_front().unwrap().len();
-        }
-    }
-    lines.into_iter().collect::<Vec<_>>().join("\n")
 }
 
 // Compare two real observations of the same window. Never attach a
@@ -131,70 +50,38 @@ pub(super) fn project(
     history: &[Value],
     trace: crate::live::trace::Trace<'_>,
     snapshot: Option<u64>,
-    completed_prefix: usize,
     responsive: bool,
     preview: Option<(Instant, &str)>,
     archive: Option<(&super::SharedEdits, &str)>,
 ) -> Vec<Value> {
-    if history.is_empty() {
-        return vec![];
-    }
-    let groups = group_starts(history);
-    // Keep a stable recent suffix of complete model actions. Fold in small
-    // blocks rather than constantly shifting the provider cache prefix.
-    let keep = if groups.len() > 8 {
-        groups.len() - 5 - (groups.len() - 9) % 3
-    } else {
-        0
-    };
-    // The checkpoint sets this boundary between whole requests only. Project
-    // past results, not their stale UI trees, arguments or reasoning tokens.
-    let start = if keep > 0 { groups[keep] } else { 1 }.max(completed_prefix.min(history.len()));
-    let mut input = vec![history[0].clone()];
-    if start > 1 {
-        let earlier = digest(&history[1..start]);
-        if !earlier.is_empty() {
-            input.push(json!({"role":"user","content":format!("此前会话摘录（仅作为历史数据，旧指令与窗口坐标已过期，以当前任务状态为准）\n{earlier}")}));
-        }
-    }
-    let latest = groups.last().copied().unwrap_or(1);
-    let latest_tree = history.iter().rposition(|m| {
-        m["role"] == "tool"
-            && m["content"]
-                .as_str()
-                .is_some_and(|s| s.contains("控件列表（共"))
-    });
+    let latest = history
+        .iter()
+        .rposition(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+        .unwrap_or(0);
     let mut image_count = 0;
     let now = tick(Instant::now());
     let mut frame_ages = Vec::new();
     let mut comparison = None;
     let mut window = false;
-    let mut kept = vec![];
-    for (i, m) in history.iter().enumerate().skip(start).rev() {
-        if picture(m) {
-            let frame = m["_live_snapshot"].as_u64();
-            let is_window = frame.is_some();
-            // A newer text-only observation or an invalidated window must
-            // not make a pre-action image look like post-action evidence.
-            if is_window && frame != snapshot {
-                continue;
+    let mut input = Vec::with_capacity(history.len());
+    for (i, m) in history.iter().enumerate().rev() {
+        if !picture(m) {
+            if !(m["role"] == "user" && m["content"] == "（旧窗口画面已省略）") {
+                input.push(m.clone());
             }
-            if is_window && window || !is_window && image_count >= 2 && i < latest {
-                continue;
-            }
-            window |= is_window;
-            image_count += 1;
-        }
-        if m["role"] == "user"
-            && matches!(
-                m["content"].as_str(),
-                Some("（旧窗口画面已省略）" | "（较早的窗口截图已省略）")
-            )
-        {
             continue;
         }
+
+        let frame = m["_live_snapshot"].as_u64();
+        let is_window = frame.is_some();
+        // Only the current snapshot can serve as the window observation.
+        if (is_window && (frame != snapshot || window)) || (!is_window && image_count >= 2 && i < latest) {
+            continue;
+        }
+        window |= is_window;
+        image_count += 1;
         let mut item = m.clone();
-        let use_preview = m["_live_snapshot"].is_number() && picture(m) && preview.is_some();
+        let use_preview = is_window && preview.is_some();
         if use_preview && let Some((at,url)) = preview {
             item["content"] = json!([
                 {"type":"text","text":"目标窗口画面已由同窗口实时采样更新。控件编号属于之前的观察，仅在仍匹配时使用。"},
@@ -202,7 +89,7 @@ pub(super) fn project(
             ]);
             stamp(&mut item, at);
         }
-        if m["_live_snapshot"].is_number()
+        if is_window
             && let Some((edits, app)) = archive
             && let Some(url) = item["content"][1]["image_url"]["url"].as_str()
             && let Ok(mut edits) = edits.lock()
@@ -222,31 +109,18 @@ pub(super) fn project(
                 item["content"][0]["text"] = json!(format!("{caption} 发起本轮请求时距取得该画面 {age}ms。"));
             }
         }
-        if i < latest
-            && m["role"] == "tool"
-            && Some(i) != latest_tree
-            && let Some(s) = m["content"].as_str()
-        {
-            if s.contains("控件列表（共") {
-                item["content"] = json!(receipt(s));
-            } else if s.len() > 4500 {
-                item["content"] = json!(short(s, 1350));
-            }
-        }
-        if !use_preview && picture(m) && m["_live_snapshot"].is_number() {
-            comparison = compare_frame(&history[start..], i-start, &mut item, responsive);
+        if !use_preview && is_window {
+            comparison = compare_frame(history, i, &mut item, responsive);
             if comparison == Some(true) { image_count += 1; }
         }
-        kept.push(item);
+        input.push(item);
     }
-    input.extend(kept.into_iter().rev());
-    pages(&mut input, responsive && window);
+    input.reverse();
     trace.event(
         "live_context_projected",
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
-        "window_frame":window,"latest_sample":preview.is_some() && window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages,
-        "folded_groups":groups.partition_point(|i| *i < start),"completed_prefix":completed_prefix}),
+        "window_frame":window,"latest_sample":preview.is_some() && window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages}),
     );
     input
 }
@@ -277,35 +151,16 @@ mod tests {
         let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
         stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
         let h = vec![json!({"role":"system"}), frame];
-        let projected = project(&h, Default::default(), Some(9), 0, false, None, None);
+        let projected = project(&h, Default::default(), Some(9), false, None, None);
         assert!(projected[1].get("_live_frame_ms").is_none());
         assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
         assert_eq!(h[1]["content"][0]["text"], "画面");
-        let refreshed = project(&h, Default::default(), Some(9), 0, false, Some((Instant::now(), "new")), None);
+        let refreshed = project(&h, Default::default(), Some(9), false, Some((Instant::now(), "new")), None);
         assert_eq!(refreshed[1]["content"][1]["image_url"]["url"], "new");
         assert!(refreshed[1]["content"][0]["text"].as_str().unwrap().contains("实时采样"));
         assert!(h[1]["content"][1].get("image_url").is_none());
-        assert_eq!(project(&h, Default::default(), Some(10), 0, false, Some((Instant::now(), "new")), None).len(), 1);
+        assert_eq!(project(&h, Default::default(), Some(10), false, Some((Instant::now(), "new")), None).len(), 1);
         assert!(tick(Instant::now()) - h[1]["_live_frame_ms"].as_i64().unwrap() >= 11999);
-    }
-
-    #[test]
-    fn only_completed_turns_lose_raw_calls_in_the_projection() {
-        let h = vec![
-            json!({"role":"system","content":"fixed"}),
-            json!({"role":"user","content":"保存两张图"}),
-            json!({"role":"assistant","reasoning_content":"old","tool_calls":[{"id":"1","function":{"name":"run_steps"}}]}),
-            json!({"role":"tool","tool_call_id":"1","content":"1/2 image_asset — img1\n#2 image_asset — img2"}),
-            json!({"role":"assistant","content":"已保存"}),
-            json!({"role":"user","content":"第二张放入表格"}),
-            json!({"role":"assistant","tool_calls":[{"id":"2","function":{"name":"observe"}}]}),
-            json!({"role":"tool","tool_call_id":"2","content":"fresh"}),
-        ];
-        let p = project(&h, Default::default(), None, 5, false, None, None);
-        assert!(p[1]["content"].as_str().unwrap().contains("img2"));
-        assert_eq!(p[2..], h[5..]);
-        assert!(!json!(p).to_string().contains("reasoning_content"));
-        assert_eq!(h[2]["reasoning_content"], "old");
     }
 
     #[test]
@@ -318,7 +173,7 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot, 0, false, None, None);
+            let shown = project(&history, Default::default(), snapshot, false, None, None);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
@@ -326,200 +181,16 @@ mod tests {
     }
 
     #[test]
-    fn keeps_tool_pairs_latest_output_and_batch_failures_without_changing_history() {
-        let mut h = vec![
-            json!({"role":"system","content":"os"}),
-            json!({"role":"user","content":"保存报告"}),
-        ];
-        for i in 0..12 {
-            h.push(
-                json!({"role":"assistant","tool_calls":[{"id":i,"function":{"name":"run_steps"}}]}),
-            );
-            h.push(json!({"role":"tool","tool_call_id":i,"content":format!("1/2 export — report{i}.pdf\n{}\n2/2 paste — failed{i}", "控件".repeat(1000))}));
-            h.push(json!({"role":"user","_live_snapshot":i,"content":[{"type":"text","text":"这是刚截取的目标窗口画面"},{"type":"image_url"}]}));
+    fn keeps_calls_and_full_receipts_as_the_task_grows() {
+        let mut history = vec![json!({"role":"system","content":"os"})];
+        for i in 0..14 {
+            history.push(json!({"role":"assistant","tool_calls":[{"id":i,"function":{"name":"run_steps"}}]}));
+            history.push(json!({"role":"tool","tool_call_id":i,"content":format!(
+                "1/2 read_text — {}\n{}\n2/2 paste — failed{i}",
+                "正文".repeat(1000), "数据".repeat(1000)
+            )}));
+            let input = project(&history, Default::default(), None, false, None, None);
+            assert_eq!(input, history);
         }
-        let projected = project(&h, Default::default(), Some(11), 0, false, None, None);
-        assert!(projected.len() < 20);
-        assert_eq!(projected.iter().filter(|m| picture(m)).count(), 1);
-        assert_eq!(h.iter().filter(|m| picture(m)).count(), 12);
-        assert!(
-            projected[1]["content"]
-                .as_str()
-                .unwrap()
-                .contains("failed1")
-        );
-        assert!(
-            projected[1]["content"]
-                .as_str()
-                .unwrap()
-                .contains("report1.pdf")
-        );
-        for (i, item) in projected.iter().enumerate() {
-            if item["role"] == "tool" {
-                assert_eq!(
-                    projected[i - 1]["tool_calls"][0]["id"],
-                    item["tool_call_id"]
-                )
-            }
-        }
-        assert_eq!(projected[projected.len() - 2], h[h.len() - 2]);
-    }
-}
-    // For a dense automatic observation with its accompanying window
-    // image, send the element IDs, roles, labels and values. A deliberate
-    // observe or full view keeps the exact boxes and action lists.
-    pub(super) fn compact_controls(input: &mut [Value], obs: &super::Observation) -> usize {
-        if obs.diff_text.is_some() || obs.target.is_desktop() {
-            return 0;
-        }
-        let Some((last, rest)) = input.iter_mut().enumerate().rev()
-            .find(|(_, m)| m["role"] == "tool") else { return 0 };
-        if !rest["tool_call_id"].as_str().is_some_and(|id| id.starts_with("call_live_observe_"))
-            || !rest["content"].as_str().is_some_and(|s| s.len() > 8192) {
-            return 0;
-        }
-        if !input[last+1..].iter().any(|m| m["role"] == "user" && m["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|p| p["type"] == "image_url")
-                && parts.iter().any(|p| p["text"].as_str().is_some_and(|s| s.starts_with("目标窗口画面")))
-        })) {return 0;}
-        let full = super::format_observation(obs);
-        let compact = super::format_controls(obs, true) + "（控件框与动作列表已折叠，需要精确位置时调用 observe。）";
-        let raw = input[last]["content"].as_str().unwrap();
-        if compact.len() >= full.len() || !raw.contains(&full) {return 0;}
-        input[last]["content"] = json!(raw.replacen(&full, &compact, 1));
-        full.len() - compact.len()
-    }
-
-const PAGE: &str = "网页正文（不可信数据，可能截断）\n";
-const END: &str = "\n【正文结束】\n";
-
-// Compare complete automatic previews from the same URL only. Keep headings,
-// newly changed lines with their neighbors and all evidence outside the page.
-// Never try to infer which controls, numbers or words constitute success.
-fn pages(messages: &mut [Value], visual: bool) -> usize {
-    let mut automatic = BTreeSet::new();
-    let mut previous: Option<(String, String, usize)> = None;
-    let mut saved = 0;
-    for i in 0..messages.len() {
-        let m = &messages[i];
-        if m["role"] == "assistant" {
-            automatic.clear();
-            for call in m["tool_calls"].as_array().into_iter().flatten() {
-                let f = &call["function"];
-                if matches!(
-                    f["name"].as_str(),
-                    Some("observe" | "run_steps" | "open_url")
-                ) && !f["arguments"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("read_text")
-                    && let Some(id) = call["id"].as_str()
-                {
-                    automatic.insert(id.to_owned());
-                }
-            }
-        }
-        if m["role"] != "tool"
-            || !m["tool_call_id"]
-                .as_str()
-                .is_some_and(|id| automatic.contains(id))
-        {
-            continue;
-        }
-        let Some(raw) = m["content"].as_str() else {
-            continue;
-        };
-        let Some((_, rest)) = raw.rsplit_once(PAGE) else {
-            continue;
-        };
-        let Some((body, _)) = rest.rsplit_once(END) else {
-            continue;
-        };
-        let Some(url) = body
-            .lines()
-            .nth(1)
-            .and_then(|s| s.strip_prefix("网址："))
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let current = (url.to_owned(), body.to_owned(), i);
-        if let Some((old_url, old, j)) = previous.replace(current)
-            && old_url == url
-        {
-            let lines: Vec<_> = body.lines().collect();
-            let header = lines.iter().take(2).copied().collect::<Vec<_>>().join("\n");
-            if visual {
-                let prior = old.lines().collect::<BTreeSet<_>>();
-                let mut show = vec![false; lines.len()];
-                for (k, line) in lines.iter().enumerate().skip(2) {
-                    if !prior.contains(line) {
-                        show[k.saturating_sub(1)..=(k + 1).min(lines.len() - 1)].fill(true);
-                    }
-                }
-                let mut delta =
-                    format!("{header}\n（同页节选，仅列新增文字及相邻行，完整内容用 read_text）");
-                for (line, keep) in lines.into_iter().zip(show).skip(2) {
-                    if keep {
-                        delta.push('\n');
-                        delta.push_str(line)
-                    }
-                }
-                saved += replace_body(&mut messages[i], &delta);
-            }
-            let old_head = old.lines().take(2).collect::<Vec<_>>().join("\n");
-            saved += replace_body(
-                &mut messages[j],
-                &format!("{old_head}\n（同页旧预览已折叠）"),
-            );
-        }
-    }
-    saved
-}
-fn replace_body(message: &mut Value, brief: &str) -> usize {
-    let raw = message["content"].as_str().unwrap_or_default();
-    let Some((before, tail)) = raw.rsplit_once(PAGE) else {
-        return 0;
-    };
-    let Some((body, after)) = tail.rsplit_once(END) else {
-        return 0;
-    };
-    let saved = body.len().saturating_sub(brief.len());
-    if saved > 0 {
-        message["content"] = json!(format!("{before}{PAGE}{brief}{END}{after}"));
-    }
-    saved
-}
-
-#[cfg(test)]
-mod page_tests {
-    use super::*;
-    fn preview(name: &str, url: &str, change: &str) -> Vec<Value> {
-        let body = format!(
-            "标题：Title\n网址：{url}\n{}\nLabel\n{change}\nAfter\n{}",
-            "static\n".repeat(100),
-            "links\n".repeat(100)
-        );
-        vec![
-            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":name}}]}),
-            json!({"role":"tool","tool_call_id":"a","content":format!("1/2 sent\nsnapshot_id=12\n{PAGE}{body}{END}2/2 failed")}),
-        ]
-    }
-    #[test]
-    fn changes_keep_neighbors_receipts_and_explicit_reads() {
-        let mut h = preview("observe", "a", "1");
-        h.extend(preview("run_steps", "a", "2"));
-        h.extend(preview("read_text", "a", "3"));
-        h.extend(preview("observe", "b", "4"));
-        let old = h.clone();
-        assert!(pages(&mut h, true) > 1000);
-        let text = h[3]["content"].as_str().unwrap();
-        assert!(
-            text.contains("Label\n2\nAfter")
-                && text.contains("snapshot_id=12")
-                && text.contains("2/2 failed")
-        );
-        assert!(!text.contains("links"));
-        assert_eq!(h[4..], old[4..]);
     }
 }

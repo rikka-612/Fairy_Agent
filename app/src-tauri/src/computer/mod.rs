@@ -1593,7 +1593,7 @@ async fn execute_loop(
             let mut input = if is_live {
                 let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                     .map(|o| o.snapshot_id);
-                live_prompt::project(msgs, trace, snapshot, checkpoint.completed_prefix, checkpoint.todo.responsive,
+                live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
@@ -1624,10 +1624,6 @@ async fn execute_loop(
                 }
                 let elapsed = (checkpoint.elapsed + started_at.elapsed()).saturating_sub(paused);
                 resources.push_str(&checkpoint.feedback.describe(elapsed));
-                if let Some(obs) = &last_obs && Some(obs.target) == surface {
-                    let saved = live_prompt::compact_controls(&mut input, obs);
-                    if saved > 0 {trace.event("controls_projected", json!({"bytes_saved":saved,"snapshot":snapshot_id}));}
-                }
                 #[cfg(windows)]
                 if let Some(catalog)=&checkpoint.preloaded && !dialog {
                     resources.push_str(&catalog.hint);
@@ -2923,8 +2919,7 @@ async fn execute_loop(
                         }), || json!({"result": tool_out, "output_fields": fields,
                             "window_title": observed.map(|obs| &obs.window_title)}));
                     }
-                    // Keep the raw receipt in diagnostics and the full page in read_text.
-                    if personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
+                    if !is_live && personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
                         tool_out = browser_route::compact_preview(tool_out);
                     }
                     if is_live {
