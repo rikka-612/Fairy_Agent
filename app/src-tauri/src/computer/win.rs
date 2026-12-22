@@ -26,8 +26,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
-    GetShellWindow, GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint,
-    SC_HOTKEY, WM_SYSCOMMAND,
+    GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
     GW_HWNDPREV, GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
@@ -677,18 +676,26 @@ pub(crate) fn raise_window(target: WindowTarget) -> Result<(), String> {
             let _ = ShowWindow(window, SW_RESTORE);
         }
         if !SetForegroundWindow(window).as_bool() {
-            // Ask the desktop shell to activate this HWND without sending a key to the old window.
-            PostMessageW(Some(GetShellWindow()), WM_SYSCOMMAND, WPARAM(SC_HOTKEY as usize), LPARAM(target.id as isize))
-                .map_err(|e| e.to_string())?;
+            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let focus = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .and_then(|ui| ui.ElementFromHandle(window))
+                .and_then(|element| element.SetFocus());
+            if initialized {
+                CoUninitialize();
+            }
+            focus.map_err(|e| format!("窗口 {} 无法获得焦点：{e}", target.id))?;
         }
     }
-    for _ in 0..10 {
-        if is_foreground(target) {
-            return Ok(());
+    // Cross-thread activation is asynchronous. Let the target process its messages.
+    let start = std::time::Instant::now();
+    super::win_edit::send(window, WM_NULL, 0, 0);
+    while !is_foreground(target) {
+        if start.elapsed() >= std::time::Duration::from_millis(400) {
+            return Err(format!("未能激活窗口 {}，实际前台 {:?}", target.id, foreground_window()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Err(format!("未能激活窗口 {}，实际前台 {:?}", target.id, foreground_window()))
+    Ok(())
 }
 
 /// The primary screen in physical pixels (the app is per-monitor DPI aware).
