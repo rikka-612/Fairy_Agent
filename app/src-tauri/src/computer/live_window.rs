@@ -300,7 +300,7 @@ pub(super) async fn navigate(
         Binding::Window(w) => {
             before_tool(app, task, Some(w), None, stop).await?;
             if active(w) != w { return Err("浏览器有待处理的对话框。".into()); }
-            let obs = desktop.observe_target(w, None, None, false, None, stop).await?;
+            let obs = desktop.capture_frame(w, stop).await?;
             before_tool(app, task, Some(w), Some(obs.target), stop).await?;
             let result = desktop.run_guarded_steps(&obs, &tab_steps(url.as_str()), app, stop,
                 Some((task, w)), None).await?;
@@ -419,11 +419,12 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("观察当前窗口，未绑定窗口时观察桌面。query 只过滤窗口控件，不读取网页图片清单。");
+                f["description"] = json!("默认截取当前窗口，未绑定窗口时观察桌面。窗口控件可按需读取，query 只过滤控件，不读取网页图片清单。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
+                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"设为 true 读取窗口控件。指定 query、since 或关闭截图时默认读取。"}));
                 }
             }
             Some("window_control") if cfg!(windows) => {

@@ -1419,8 +1419,7 @@ async fn execute_loop(
         // A file-backed adapter uses the driver's identity to scope native commands.
         // Unsaved documents and folders can bind independently via COM.
         if checkpoint.document.as_ref().is_some_and(|p| p.is_file()) {
-            refresh = Some(LiveCheckpoint::read_window(format!("call_live_observe_{}",checkpoint.generation),
-                target_app, json!({"include_screenshot":false})));
+            refresh = Some(LiveCheckpoint::observe(checkpoint.generation, target_app));
         } else if let Ok(mut doc) = window_ops::LiveDoc::inspect(w,snapshot_id+1,checkpoint.edits.clone(),stop).await {
             snapshot_id += 1;
             document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
@@ -1959,7 +1958,7 @@ async fn execute_loop(
                     if window_bound && needs_view && args["snapshot_id"].is_null()
                         && let Some(w) = surface {
                         if last_obs.is_none()
-                            && let Ok(mut fresh) = desktop.observe_target(w,None,None,false,None,stop).await
+                            && let Ok(mut fresh) = desktop.capture_frame(w,stop).await
                             && fresh.target == w && root.map(live_window::active) == surface {
                             snapshot_id += 1;
                             fresh.snapshot_id = snapshot_id;
@@ -2142,6 +2141,7 @@ async fn execute_loop(
                             let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
+                            let controls = !is_live || live_batch::controls(&args);
                             let res = if is_desktop_name(&name) && surface.is_none() {
                                 desktop.observe(name, query, stop).await
                             } else {
@@ -2161,7 +2161,13 @@ async fn execute_loop(
                                             let pinned: Option<WindowTarget>=None;
                                             let pinned = if is_live { surface } else { pinned };
                                             if let Some(t)=pinned {
-                                                let read=desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop);
+                                                let read = async {
+                                                    if controls {
+                                                        desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await
+                                                    } else {
+                                                        desktop.capture_frame(t,stop).await
+                                                    }
+                                                };
                                                 #[cfg(windows)]
                                                 let read=if is_live && !dialog && !native.inspection && !live_browser {
                                                     let (result,doc)=tokio::join!(read,window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop));
@@ -2190,7 +2196,7 @@ async fn execute_loop(
                                     }
                                 }
                             };
-                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),
+                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":controls,
                                 "duration_ms":started.elapsed().saturating_sub(dispatch_ready).as_millis()}));}
                             match res {
                                 Ok(mut obs) => {
@@ -2198,10 +2204,12 @@ async fn execute_loop(
                                     if !dialog && native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
-                                    let text = format_observation(&obs);
+                                    let text = if controls || obs.target.is_desktop() { format_observation(&obs) } else {
+                                        format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,platform::window_status(obs.target))
+                                    };
                                     #[cfg(windows)]
                                     let text = if obs.capture.native {
-                                        format!("已通过 Windows 辅助功能读取当前前台窗口。可用 ax_press、click、send_hotkey 等单步工具操作，run_steps 驱动未识别此窗口。\n{text}")
+                                        format!("已通过 Windows 读取当前前台窗口。可用 ax_press、click、send_hotkey 等单步工具操作，run_steps 驱动未识别此窗口。\n{text}")
                                     } else { text };
                                     #[cfg(windows)]
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
@@ -2831,7 +2839,8 @@ async fn execute_loop(
                         } else {
                             tool_out.push_str(&format!("\n{}",page.unwrap_err()));
                             #[cfg(windows)]
-                            if c.name == "observe" && let Some(body) = platform::browser_text(obs, 4000).await {
+                            if c.name == "observe" && (!is_live || live_batch::controls(&args))
+                                && let Some(body) = platform::browser_text(obs, 4000).await {
                                 trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
                                 tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body)));
                             }

@@ -970,6 +970,9 @@ fn parse_observation(
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tree { Skip, Controls, FullText }
+
 impl Driver {
     // Start the transport while Live is opening. No observation, focus change
     // or user action is sent. An interrupted or failed launch can retry lazily.
@@ -1075,7 +1078,7 @@ impl Driver {
         .await
         .map_err(|e| e.to_string())??;
         let prev_obs = prev.filter(|p| p.target == target);
-        self.capture_target(target, query, false, since, include_screenshot, prev_obs, stop)
+        self.capture_target(target, query, Tree::Controls, since, include_screenshot, prev_obs, stop)
             .await
             .map(|(obs, _)| obs)
     }
@@ -1119,8 +1122,21 @@ impl Driver {
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<Observation, String> {
+        self.read_target(target, query, since, include_screenshot, Tree::Controls, prev, stop).await
+    }
+
+    pub(in crate::computer) async fn capture_frame(
+        &self, target: WindowTarget, stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        self.read_target(target, None, None, true, Tree::Skip, None, stop).await
+    }
+
+    async fn read_target(
+        &self, target: WindowTarget, query: Option<String>, since: Option<String>,
+        include_screenshot: bool, tree: Tree, prev: Option<&Observation>, stop: &AtomicBool,
+    ) -> Result<Observation, String> {
         let prev_obs = prev.filter(|p| p.target == target);
-        let result = self.capture_target(target, query.clone(), false, since, include_screenshot, prev_obs, stop)
+        let result = self.capture_target(target, query.clone(), tree, since, include_screenshot, prev_obs, stop)
             .await.map(|(obs, _)| obs);
         // Some visible shell windows cannot be enumerated by the CUA driver.
         // Retry the read via UI Automation, never replay an input.
@@ -1129,7 +1145,7 @@ impl Driver {
             && platform::is_foreground(target)
         {
             let native = tokio::task::spawn_blocking(move || {
-                platform::observe_foreground(target, query.as_deref(), include_screenshot)
+                platform::observe_foreground(target, query.as_deref(), include_screenshot, tree != Tree::Skip)
             }).await;
             if let Ok(Ok(mut obs)) = native && !stop.load(Ordering::SeqCst) {
                 obs.capture.native = true;
@@ -1143,12 +1159,13 @@ impl Driver {
         &self,
         target: WindowTarget,
         query: Option<String>,
-        full: bool,
+        tree: Tree,
         since: Option<String>,
         include_screenshot: bool,
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
+        let full = tree == Tree::FullText;
         let geometry = platform::window_geometry(target)?;
         let reply = if target.is_desktop() {
             self.call("get_desktop_state", json!({"max_image_dimension":1440}), stop).await?
@@ -1156,7 +1173,9 @@ impl Driver {
             let mut args = target_args(target);
             args["max_image_dimension"] = json!(1440);
             args["include_screenshot"] = json!(include_screenshot);
-            if let Some(since) = since {
+            if tree == Tree::Skip {
+                args["include_accessibility_tree"] = json!(false);
+            } else if let Some(since) = since {
                 args["since"] = json!(since);
                 args["tree_format"] = json!("both");
             } else {
@@ -1196,7 +1215,7 @@ impl Driver {
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
         window_for_read(obs.target, obs.geometry, false).map_err(|e| e.message)?;
-        self.capture_target(obs.target, None, true, None, true, Some(obs), stop).await
+        self.capture_target(obs.target, None, Tree::FullText, None, true, Some(obs), stop).await
     }
 
     pub(crate) async fn zoom(&self, obs: &Observation, args: &Value, stop: &AtomicBool) -> Result<String, String> {
@@ -1245,7 +1264,7 @@ impl Driver {
             // A text-only observation has no pixel space. A previous frame,
             // the window's screen bounds and its DPI are not substitutes.
             if obs.capture.pixel_size().is_none() && fresh.is_none() {
-                let (read, _) = self.capture_target(obs.target, None, false, None, true, Some(obs), stop).await?;
+                let read = self.capture_frame(obs.target, stop).await?;
                 if read.geometry != obs.geometry {
                     return Err("窗口或显示缩放已变化，请重新观察。".into());
                 }
@@ -1284,7 +1303,13 @@ impl Driver {
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
-        let observe = fields.remove("observe");
+        let mut observe = fields.remove("observe");
+        if live.is_some() && let Some(options) = &mut observe {
+            options["include_accessibility_tree"] = json!(super::super::live_batch::controls(&args["observe"]));
+            if args["observe"]["include_screenshot"].is_null() {
+                options["include_screenshot"] = json!(true);
+            }
+        }
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();
         let (cadence, more) = stream.unwrap_or((&mut local, false));
@@ -1323,7 +1348,7 @@ impl Driver {
                 let src = &original.as_ref().unwrap()["steps"][i];
                 let source = src.get("click").or_else(|| src.get("args")).and_then(Value::as_object)
                     .ok_or_else(|| not_sent("无效的坐标参数"))?;
-                let (fresh, _) = self.capture_target(obs.target, None, false, None, true, Some(obs), stop)
+                let fresh = self.capture_frame(obs.target, stop)
                     .await.map_err(|e| not_sent(&e))?;
                 if fresh.geometry != obs.geometry { return Err(not_sent("窗口或缩放已变化。")); }
                 let (x, y) = pixels(&fresh.capture, source, "click", "").map_err(|e| not_sent(&e.message))?;

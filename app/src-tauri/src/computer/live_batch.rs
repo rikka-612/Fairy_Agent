@@ -32,9 +32,14 @@ fn report(call: &ToolCall) -> Value {
     value
 }
 
+pub(super) fn controls(options: &Value) -> bool {
+    options["include_accessibility_tree"].as_bool()
+        .or_else(|| options["include_controls"].as_bool())
+        .unwrap_or(options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false)
+}
+
 impl Step {
-    // Waiting changes when the batch result should be sampled. Keep the
-    // driver's intermediate control refresh; defer the screen until the end.
+    // Sample the requested view once, after the wait.
     pub fn after_wait(&self, image: bool) -> Option<Value> {
         if self.call.name != "wait" {
             return None;
@@ -47,7 +52,7 @@ impl Step {
             return None;
         }
         let mut read = json!({"include_screenshot":image});
-        for field in ["include_screenshot", "query"] {
+        for field in ["include_screenshot", "include_accessibility_tree", "query", "since"] {
             if let Some(v) = parent["observe"].get(field) {
                 read[field] = v.clone();
             }
@@ -315,8 +320,8 @@ fn parts(call: &ToolCall, _tools: &Value) -> Result<Option<Vec<ToolCall>>, Strin
             _ => {
                 let mut ui = args.clone();
                 ui["steps"] = json!([step]);
-                if ends_waiting && ui["observe"].is_object() {
-                    ui["observe"]["include_screenshot"] = json!(false);
+                if ends_waiting {
+                    ui["observe"] = json!(false);
                 }
                 ("run_steps".into(), ui)
             }
@@ -460,7 +465,7 @@ pub(super) fn describe(tools: &mut Value) {
     };
     let f = &mut batch["function"];
     f["description"] = json!("按序执行工具并返回各步回执，失败即停。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。");
-    f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步自动返回画面和控件变化。只需文本可设 include_screenshot=false。");
+    f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步默认返回画面。include_accessibility_tree=true、query 或 since 可读取控件，include_screenshot=false 只读控件。");
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
     steps["description"] = json!(format!(
@@ -509,10 +514,22 @@ mod tests {
     }
 
     #[test]
+    fn live_controls_are_on_demand() {
+        assert!(!controls(&json!({})));
+        assert!(!controls(&json!({"include_screenshot":true})));
+        assert!(controls(&json!({"include_accessibility_tree":true})));
+        assert!(controls(&json!({"query":"标题"})));
+        assert!(controls(&json!({"since":"latest"})));
+        assert!(controls(&json!({"include_screenshot":false})));
+        assert!(!controls(&json!({"since":"latest","include_accessibility_tree":false})));
+    }
+
+    #[test]
     fn final_wait_moves_the_requested_view_and_preserves_explicit_opt_out() {
         let tools = json!([{"function":{"name":"wait"}}]);
         for observe in [
             json!({"query":"标题","include_screenshot":true}),
+            json!({"include_accessibility_tree":true,"include_screenshot":true,"since":"latest"}),
             json!(false),
         ] {
             let call = ToolCall {
@@ -524,7 +541,7 @@ mod tests {
             };
             let steps = dispatch(&[call], &tools, true);
             let args = steps[0].args(&[]).unwrap();
-            assert_ne!(args["observe"]["include_screenshot"], true);
+            assert_eq!(args["observe"], false);
             assert!(args.get("responsive").is_none());
             for default_image in [false, true] {
                 assert_eq!(
