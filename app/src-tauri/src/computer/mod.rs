@@ -1404,7 +1404,7 @@ async fn execute_loop(
     let mut dialog_trail=window_ops::dialog::Trail::default();
     // An explicit handoff with queued input or a spatial reference needs
     // a window snapshot. Ordinary turns can start from the binding alone.
-    let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
+    let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some() || checkpoint.todo.click_snapshot.is_some()
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
@@ -1449,7 +1449,7 @@ async fn execute_loop(
             return Err("已停止".into());
         }
         if is_live && !checkpoint.todo.other_tasks.is_empty()
-            && let Ok((status, summary)) = checkpoint.todo.items.report(&checkpoint.todo.objective)
+            && let Ok((status, summary)) = checkpoint.todo.report(&checkpoint.todo.objective)
         {
             checkpoint.report = Some(status);
             trace.record("finish_reported", json!({"status":status,"resume_next":true}),
@@ -1566,12 +1566,14 @@ async fn execute_loop(
                 return Ok(read);
             }
             let mut preview_frame = None;
+            let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
+                .map(|o| o.snapshot_id);
+            let frame = snapshot.filter(|id| is_live && msgs.iter().rev().any(|m|
+                m["_live_snapshot"].as_u64() == Some(*id) && m["content"].is_array()));
             if let (Some(v), Some(obs)) = (&vision, &last_obs)
                 && Some(obs.target) == surface && obs.snapshot_id != 0 {
                 decision_frame = live_view.or(obs.capture.received);
-                if is_live && let Some(since) = decision_frame
-                    && msgs.iter().rev().any(|m| m["_live_snapshot"].as_u64() == Some(obs.snapshot_id)
-                        && m["content"].is_array())
+                if frame.is_some() && let Some(since) = decision_frame
                     && let Some((at, image)) = v.preview(obs, since)
                 {
                     decision_frame = Some(at);
@@ -1591,8 +1593,7 @@ async fn execute_loop(
                 }
             }
             let mut input = if is_live {
-                let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
-                    .map(|o| o.snapshot_id);
+                checkpoint.todo.presented(frame);
                 live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
                     preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
@@ -1742,12 +1743,15 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
-                    let Ok((status, answer)) = checkpoint.todo.items.report(answer) else {
-                        trace.event("answer_deferred", json!({"reason":"open_items"}));
-                        msgs.push(json!({"role":"assistant","content":answer}));
-                        msgs.push(json!({"role":"user","content":live_todo::OPEN}));
-                        round += 1;
-                        continue;
+                    let (status, answer) = match checkpoint.todo.report(answer) {
+                        Ok(report) => report,
+                        Err(reason) => {
+                            trace.event("answer_deferred", json!({"reason":reason}));
+                            msgs.push(json!({"role":"assistant","content":answer}));
+                            msgs.push(json!({"role":"user","content":reason}));
+                            round += 1;
+                            continue;
+                        }
                     };
                     checkpoint.report = Some(status);
                     trace.record("finish_reported", json!({"status":status,"direct":true}),
@@ -2470,7 +2474,10 @@ async fn execute_loop(
                                     let result = actions::run(&desktop, Some(app.clone()), stop, &c.name, &args, obs).await;
                                     // A single input has no built-in post-action frame.
                                     // Coalesce refreshes until this model response ends.
-                                    if is_live { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
+                                    if is_live {
+                                        if c.name == "click" && result.0 { checkpoint.todo.click_snapshot = Some(snapshot_id); }
+                                        refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+                                    }
                                     if c.name == "window_control" || !result.0 {
                                         last_obs = None;
                                     }

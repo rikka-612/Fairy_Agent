@@ -157,10 +157,10 @@ pub(super) fn extend(
     if steps.get(done.checked_sub(1)?)?.number != done {
         return None;
     }
-    let plan = prior.json()["plan"]
-        .is_null()
-        .then(|| first.json().get("plan").filter(|v| !v.is_null()).cloned())
-        .flatten();
+    // An observe-only prefix hasn't applied its plan yet.
+    let plan = steps.first()?.plan().filter(|_| {
+        prior.json()["plan"].is_null() || steps[..done].iter().all(|s| s.call.name == "observe")
+    });
     let message = llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items);
     Some(Extension {
         calls,
@@ -230,6 +230,25 @@ mod tests {
             &head,
             &batch(json!({"interval_ms":80,"steps":[click,key]}))
         ));
+    }
+
+    #[test]
+    fn streamed_observations_can_finish_only_as_part_of_an_action_batch() {
+        let view = json!({"observe":{}});
+        let plan = json!({"done":[1]});
+        let report = json!({"done":[2],"summary":"完成"});
+        let extend_view = |prior, steps| {
+            let call = batch(json!({"steps":steps,"plan":plan,"on_success":report}));
+            extend(Outcome::Tools {
+                calls: vec![call], content: String::new(), reasoning: String::new(), response_items: vec![],
+            }, &prior, &json!([]), 1).unwrap()
+        };
+        let only = extend_view(batch(json!({"steps":[view]})), json!([view, view]));
+        assert!(only.plan.is_none() && only.steps[1].success().is_none());
+        let mixed = extend_view(batch(json!({"steps":[view],"plan":plan})),
+            json!([view, {"click":{"x":400,"y":500}}, view]));
+        assert_eq!(mixed.plan, Some(plan));
+        assert_eq!(mixed.steps[2].success(), Some(report));
     }
 
     #[test]

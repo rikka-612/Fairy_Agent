@@ -105,15 +105,29 @@ pub(crate) struct Todo {
     pub(crate) other_tasks: Vec<String>,
     #[serde(skip)]
     pub(super) shared: String,
+    #[serde(skip)]
+    pub(super) click_snapshot: Option<u64>,
 }
 
 pub(super) const OPEN: &str = "仍有 pending 要求。按实际结果标记 done，继续剩余工作。做不了时保留 pending，说明原因并询问用户。";
+const CLICK_PENDING: &str = "尚未收到单步点击后的窗口画面，不能确认完成。";
 
 impl Todo {
+    pub(super) fn presented(&mut self, frame: Option<u64>) {
+        if frame.is_some() && frame != self.click_snapshot {
+            self.click_snapshot = None;
+        }
+    }
+
+    pub(super) fn report(&self, summary: &str) -> Result<(Phase, String), &'static str> {
+        if self.click_snapshot.is_some() { return Err(CLICK_PENDING); }
+        self.items.report(summary)
+    }
+
     pub(super) fn finish(&self, args: &Value) -> Result<(Phase, String), &'static str> {
         let summary = args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty())
             .ok_or("请填写实际完成的结果。")?;
-        self.items.report(summary)
+        self.report(summary)
     }
 
     pub(super) fn on_success(&self, ok: bool, args: &Value) -> bool {
@@ -130,6 +144,7 @@ impl Todo {
     pub(super) fn focus(&self) -> &str { &self.goal }
 
     pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
+        if self.click_snapshot.is_some() { return Err(CLICK_PENDING.into()); }
         let ids = args["done"].as_array().filter(|a| !a.is_empty()).ok_or("done 填已完成的要求 ID 数组")?;
         let mut items = self.items.0.lock().unwrap();
         for id in ids {
@@ -411,6 +426,22 @@ mod tests {
         assert!(input().contains("已完成 [3] 先撰写摘要"));
         assert_eq!(t.items.pending(), "校对附录");
         assert!(t.items.report("写完了").is_err());
+    }
+
+    #[test]
+    fn click_waits_for_a_new_window_frame_before_done() {
+        let mut todo = Todo { click_snapshot: Some(7), ..Default::default() };
+        todo.items.apply(serde_json::from_value(json!({"add":["点击按钮"]})).unwrap());
+        let report = json!({"done":[1],"summary":"完成"});
+        for frame in [None, Some(7)] {
+            todo.presented(frame);
+            assert!(!todo.on_success(true, &report));
+            assert_eq!(todo.finish(&report), Err(CLICK_PENDING));
+        }
+        todo.presented(Some(8));
+        assert!(todo.finish(&report).is_err());
+        todo.update(&report).unwrap();
+        assert!(todo.finish(&report).is_ok());
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub(super) struct Step {
     pub index: usize,
     pub call: Box<ToolCall>,
     parent: Arc<ToolCall>,
+    can_report: bool,
     request_frame: bool,
     pub number: usize,
     pub total: usize,
@@ -63,7 +64,7 @@ impl Step {
     /// Inline bookkeeping belongs to the parent. It does not shift $ref
     /// indices, split a UI batch, or run twice for expanded tool sequences.
     pub fn plan(&self) -> Option<Value> {
-        if self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
+        if !self.can_report || self.number > 1 || !matches!(self.parent.name.as_str(), "run_steps" | "finish") {
             return None;
         }
         report(&self.parent)
@@ -73,7 +74,7 @@ impl Step {
     }
 
     pub fn success(&self) -> Option<Value> {
-        (self.number == 0 || self.number == self.total)
+        (self.can_report && (self.number == 0 || self.number == self.total))
             .then(|| self.parent.json().get("on_success").cloned())
             .flatten()
     }
@@ -399,6 +400,10 @@ impl Continuation {
     }
 }
 
+fn inline_report(name: &str) -> bool {
+    !matches!(name, "observe" | "click")
+}
+
 pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
     let mut out = Vec::with_capacity(calls.len());
     for (index, parent) in calls.iter().enumerate() {
@@ -411,6 +416,7 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             Ok(Some(children)) => {
                 let parent = Arc::new(parent.clone());
                 let total = children.len();
+                let can_report = children.iter().any(|c| c.name != "observe");
                 let last_ui = children
                     .iter()
                     .rposition(|c| c.name == "run_steps")
@@ -419,6 +425,7 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
                     out.push(Step {
                         index,
                         parent: parent.clone(),
+                        can_report,
                         request_frame: last_ui == Some(i),
                         call: Box::new(child),
                         number: i + 1,
@@ -430,6 +437,7 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             other => out.push(Step {
                 index,
                 parent: Arc::new(parent.clone()),
+                can_report: inline_report(&parent.name),
                 request_frame: direct && parent.name == "run_steps",
                 call: Box::new(parent.clone()),
                 number: 0,
@@ -448,8 +456,12 @@ pub(super) fn describe(tools: &mut Value) {
     };
     for entry in list.iter_mut() {
         let f = &mut entry["function"];
+        let can_report = inline_report(f["name"].as_str().unwrap_or_default());
         if let Some(props) = f["parameters"]["properties"].as_object_mut() {
             props.insert("memo".into(), json!({"type":"string","description":"工作笔记，简记已做、还差什么或受阻原因。"}));
+            if !can_report {
+                continue;
+            }
             props.insert("on_success".into(), json!({
                 "type":"object","description":"done 只填本次操作成功后就能完整满足的要求 id。全部处理完可附 summary。",
                 "properties":{"summary":{"type":"string"},"done":{"type":"array","items":{"type":"integer","minimum":1}}},
@@ -464,7 +476,7 @@ pub(super) fn describe(tools: &mut Value) {
         return;
     };
     let f = &mut batch["function"];
-    f["description"] = json!("按序执行工具并返回各步回执，失败即停。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。");
+    f["description"] = json!("按序执行工具并返回各步回执，失败即停。仅含 observe 时不更新清单。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。");
     f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步默认返回画面。include_accessibility_tree=true、query 或 since 可读取控件，include_screenshot=false 只读控件。");
     let steps = &mut f["parameters"]["properties"]["steps"];
     let ui = steps["description"].as_str().unwrap_or_default();
@@ -669,6 +681,43 @@ mod tests {
                 assert_eq!(args.unwrap()["observe"]["include_screenshot"], true);
             }
         }
+    }
+
+    #[test]
+    fn observations_and_standalone_clicks_return_before_completion() {
+        use super::super::{DesktopMode, desktop_request};
+        let mut tools = desktop_request("Edge", "", DesktopMode::Live { shared: vec![] }).1;
+        describe(&mut tools);
+        let props = |name: &str| {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
+            &tool["function"]["parameters"]["properties"]
+        };
+        for name in ["observe", "click"] {
+            assert!(props(name).get("on_success").is_none());
+            assert!(props(name).get("memo").is_some());
+        }
+        assert!(props("run_steps").get("on_success").is_some());
+        let report = json!({"done":[1],"summary":"完成"});
+        let calls = [
+            ToolCall { name:"observe".into(), args:json!({"on_success":report}).to_string(), ..Default::default() },
+            ToolCall { name:"run_steps".into(), args:json!({
+                "steps":[{"observe":{}},{"tool":"observe","args":{}}],
+                "plan":{"done":[1]},"on_success":report
+            }).to_string(), ..Default::default() },
+        ];
+        let steps = dispatch(&calls, &tools, true);
+        assert_eq!(steps.len(), 3);
+        for step in steps {
+            assert_eq!(step.call.name, "observe");
+            assert_eq!(step.args(&[]).unwrap(), json!({}));
+            assert!(step.plan().is_none() && step.success().is_none());
+        }
+        let click = ToolCall { name:"click".into(), args:json!({
+            "x":822,"y":550,"snapshot_id":1,"on_success":report
+        }).to_string(), ..Default::default() };
+        let steps = dispatch(&[click], &tools, true);
+        assert_eq!(steps[0].args(&[]).unwrap(), json!({"x":822,"y":550,"snapshot_id":1}));
+        assert!(steps[0].success().is_none());
     }
 
     #[test]
