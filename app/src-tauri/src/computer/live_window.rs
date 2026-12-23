@@ -425,7 +425,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
                 }
             }
             Some("click") => {
-                f["description"] = json!("在当前窗口按控件名称 name 或截图相对坐标 x、y（0..1000）点击。");
+                f["description"] = json!("在当前窗口点击。单步和 run_steps 中均优先用控件名称 name，名称不足以定位时可用截图相对坐标 x、y（0..1000）。");
                 let p = &mut f["parameters"];
                 p["required"] = json!(["snapshot_id"]);
                 p["properties"]["name"] = json!({"type":"string","description":"控件名称"});
