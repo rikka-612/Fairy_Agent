@@ -425,7 +425,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
                 }
             }
             Some("click") => {
-                f["description"] = json!("在当前窗口点击。单步和 run_steps 中均优先用控件名称 name，名称不足以定位时可用 x、y。");
+                f["description"] = json!(r#"在当前窗口点击。单步和 run_steps 中均优先直接用 click(name="控件名")，驱动会查找目标，无需先读控件树。名称不足以定位时可用 x、y。"#);
                 let p = &mut f["parameters"];
                 p["required"] = json!(["snapshot_id"]);
                 p["properties"]["name"] = json!({"type":"string","description":"控件名称"});
