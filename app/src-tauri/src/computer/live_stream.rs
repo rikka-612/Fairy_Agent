@@ -79,7 +79,7 @@ impl Flight {
         self.done
     }
 
-    pub async fn next(&mut self, tools: &Value, only_final: bool, trace: Trace<'_>) -> Outcome {
+    pub async fn next(&mut self, only_final: bool, trace: Trace<'_>) -> Outcome {
         loop {
             tokio::select! {
                 biased;
@@ -98,7 +98,7 @@ impl Flight {
                     }
                     let slot = self.rx.borrow_and_update();
                     let Some(prefix) = slot.as_ref() else {continue};
-                    let Some(call) = live_batch::stream_prefix(prefix.call.clone(), tools, prefix.has_next) else {continue};
+                    let Some(call) = live_batch::stream_prefix(prefix.call.clone(), prefix.has_next) else {continue};
                     // A closing bracket after a comma may describe exactly the
                     // same released UI prefix. Never finalize it twice.
                     let count = call.json()["steps"].as_array().map_or(0, Vec::len);
@@ -136,7 +136,6 @@ pub(super) struct Extension {
 pub(super) fn extend(
     out: Outcome,
     prior: &ToolCall,
-    tools: &Value,
     done: usize,
 ) -> Option<Extension> {
     let Outcome::Tools {
@@ -152,7 +151,7 @@ pub(super) fn extend(
     if !extends(prior, first) {
         return None;
     }
-    let steps = live_batch::dispatch(&calls, tools, true);
+    let steps = live_batch::dispatch(&calls, true);
     if steps.get(done.checked_sub(1)?)?.number != done {
         return None;
     }
@@ -176,23 +175,21 @@ mod tests {
         }
     }
     #[test]
-    fn pure_ui_releases_at_comma_and_keeps_final_readback_and_done() {
-        let tools = json!([]);
+    fn pure_ui_releases_at_comma_and_keeps_final_readback() {
         let key = json!({"press_key":{"key":"left"}});
         let click = json!({"tool":"click","args":{"x":123,"y":80}});
         let first = batch(json!({"interval_ms":80,"steps":[key]}));
-        assert!(live_batch::stream_prefix(first.clone(), &tools, false).is_none());
-        let head = live_batch::stream_prefix(first, &tools, true).unwrap();
+        assert!(live_batch::stream_prefix(first.clone(), false).is_none());
+        let head = live_batch::stream_prefix(first, true).unwrap();
         let full = batch(json!({"interval_ms":80,"steps":[key,click],
-            "observe":{"include_screenshot":true},"done":[1]}));
+            "observe":{"include_screenshot":true}}));
         let held = live_batch::stream_prefix(
             batch(json!({"interval_ms":80,"steps":[key,click]})),
-            &tools,
             false,
         )
         .unwrap();
         assert_eq!(held.json(), head.json());
-        let complete = live_batch::dispatch(std::slice::from_ref(&full), &tools, true);
+        let complete = live_batch::dispatch(std::slice::from_ref(&full), true);
         let ext = extend(
             Outcome::Tools {
                 calls: vec![full],
@@ -201,12 +198,9 @@ mod tests {
                 response_items: vec![],
             },
             &head,
-            &tools,
             1,
         )
         .unwrap();
-        assert!(ext.steps[0].success().is_none());
-        assert_eq!(ext.steps[1].success().unwrap()["done"], json!([1]));
         assert_eq!(complete.len(), 2);
         assert_eq!(complete.len(), ext.steps.len());
         for (a, b) in complete.iter().zip(&ext.steps) {
@@ -228,33 +222,13 @@ mod tests {
     }
 
     #[test]
-    fn streamed_observations_can_finish_only_as_part_of_an_action_batch() {
-        let view = json!({"observe":{}});
-        let report = json!({"done":[2],"summary":"完成"});
-        let extend_view = |prior, steps| {
-            let call = batch(json!({"steps":steps,"done":[2],"summary":"完成"}));
-            extend(Outcome::Tools {
-                calls: vec![call], content: String::new(), reasoning: String::new(), response_items: vec![],
-            }, &prior, &json!([]), 1).unwrap()
-        };
-        let only = extend_view(batch(json!({"steps":[view]})), json!([view, view]));
-        assert!(only.steps[1].success().is_none());
-        let mixed = extend_view(batch(json!({"steps":[view],"done":[2]})),
-            json!([view, {"click":{"x":400,"y":500}}, view]));
-        assert!(mixed.steps[0].success().is_none());
-        assert_eq!(mixed.steps[2].success(), Some(report));
-    }
-
-    #[test]
     fn late_metadata_and_suffix_are_accepted_without_replaying_the_prefix() {
         let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});
         let old = batch(json!({"steps":[step]}));
         let new = batch(
-            json!({"steps":[step,{"tool":"office_save","args":{}}],"done":[1],"summary":"ok"}),
+            json!({"steps":[step,{"tool":"office_save","args":{}}],"interval_ms":80}),
         );
-        let tools =
-            json!([{"function":{"name":"sheet_update"}},{"function":{"name":"office_save"}}]);
-        let complete = live_batch::dispatch(std::slice::from_ref(&new), &tools, true);
+        let complete = live_batch::dispatch(std::slice::from_ref(&new), true);
         let ext = extend(
             Outcome::Tools {
                 calls: vec![new],
@@ -263,12 +237,9 @@ mod tests {
                 response_items: vec![],
             },
             &old,
-            &tools,
             1,
         )
         .unwrap();
-        assert!(ext.steps[0].success().is_none());
-        assert_eq!(ext.steps[1].success().unwrap()["done"], json!([1]));
         assert_eq!(complete.len(), 2);
         assert_eq!(complete.len(), ext.steps.len());
         for (a, b) in complete.iter().zip(&ext.steps) {
@@ -278,7 +249,6 @@ mod tests {
         let mut tail = ext.steps.into_iter().skip(1);
         let save = tail.next().unwrap();
         assert_eq!(save.call.name, "office_save");
-        assert_eq!(save.success().unwrap()["summary"], "ok");
         assert!(tail.next().is_none());
     }
     #[test]
@@ -293,6 +263,6 @@ mod tests {
                 ..old.clone()
             }
         ));
-        assert!(extend(Outcome::Failed, &old, &json!([]), 1).is_none());
+        assert!(extend(Outcome::Failed, &old, 1).is_none());
     }
 }

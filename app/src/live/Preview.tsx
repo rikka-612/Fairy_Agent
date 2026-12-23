@@ -55,7 +55,7 @@ function Slide({slide:s, index}: {slide:typeof slides[number]; index:number}) {
     <div className="caption">{s.caption}</div>
   </div>;
 }
-const init:View = {session:1,sequence:0,activity:"waiting",recent:[],pending:0,current:null,
+const init:View = {session:1,sequence:0,activity:"waiting",feedback:"",pending:0,current:null,
   tasks:[],question:"",dispatch_held:false,board:{version:0,marks:[]}};
 const examples = ["把标题调大", "再换成红色", "圈出太阳", "写个检查清单"];
 function Demo() {
@@ -70,7 +70,7 @@ function Demo() {
   const slide=useRef<HTMLDivElement>(null);
   const serial=useRef(0);
   const timer=useRef(0);
-  const push=(text:string)=>set(s=>({...s,activity:"waiting",dispatch_held:false,recent:[...s.recent,"Fairy · "+text].slice(-8)}));
+  const push=(text:string)=>set(s=>({...s,activity:"waiting",dispatch_held:false,feedback:text}));
   const mark=(shape:Shape,user=false):Mark=>({...shape,user,id:String(++serial.current)});
   function change(marks:Mark[]) {
     set(s=>({...s,board:{marks,version:s.board.version+1}}));

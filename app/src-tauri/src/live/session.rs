@@ -1,5 +1,5 @@
 //! One serial desktop writer per session. Each task keeps its own execution checkpoint.
-use crate::computer::{LiveCheckpoint, live_todo::{Changes, NewTask}};
+use crate::computer::{LiveCheckpoint, live_todo::Changes};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -18,23 +18,16 @@ pub(crate) enum Phase {
     Paused,
     Question,
     Partial,
-    Blocked,
     Done,
     Failed,
     Cancelled,
 }
 
 #[derive(Serialize, Clone)]
-pub(crate) struct Brief {
+pub(crate) struct Card {
     pub id: String,
     pub app: String,
     pub objective: String,
-}
-
-#[derive(Serialize, Clone)]
-pub(crate) struct Card {
-    #[serde(flatten)]
-    pub task: Brief,
     pub revision: u64,
     pub phase: Phase,
     pub question: String,
@@ -51,15 +44,15 @@ struct Job {
 
 impl Job {
     fn terminal(&self) -> bool {
-        matches!(self.card.phase, Phase::Done | Phase::Cancelled)
-            || self.card.phase == Phase::Partial && self.history.todo.items.pending().is_empty()
+        matches!(self.card.phase, Phase::Done | Phase::Cancelled | Phase::Partial)
     }
 
-    fn new(id: usize, objective: String) -> Self {
-        let task = Brief { id: id.to_string(), app: String::new(), objective };
+    fn new(id: usize) -> Self {
         let card = Card {
-            task,
-            revision: 1,
+            id: id.to_string(),
+            app: String::new(),
+            objective: String::new(),
+            revision: 0,
             phase: Phase::Paused,
             question: String::new(),
             result: String::new(),
@@ -96,7 +89,6 @@ pub(crate) struct View {
     /// True synchronously on input, before the network can respond.
     pub dispatch_held: bool,
     pub executing: Option<String>,
-    pub recent: VecDeque<String>,
     pub question: String,
 }
 
@@ -156,19 +148,8 @@ pub(super) struct Session {
     sequence: u64,
     jobs: Vec<Job>,
     visited: std::collections::HashMap<String, crate::computer::WindowTarget>,
-    recent: VecDeque<String>,
     inbox: Option<Utterance>,
     running: Option<InFlight>,
-}
-
-fn short(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
-}
-fn remember(lines: &mut VecDeque<String>, line: String) {
-    if lines.len() == 8 {
-        lines.pop_front();
-    }
-    lines.push_back(short(&line, 480));
 }
 
 impl Session {
@@ -188,7 +169,6 @@ impl Session {
             sequence: 0,
             jobs: Vec::new(),
             visited: Default::default(),
-            recent: VecDeque::new(),
             inbox: None,
             running: None,
         }
@@ -209,14 +189,15 @@ impl Session {
     fn last_result(&self) -> Option<serde_json::Value> {
         self.jobs.iter().filter(|j| !j.card.result.is_empty())
             .max_by_key(|j| j.card.revision)
-            .map(|j| json!({"task":j.id,"goal":j.card.task.objective,"phase":j.card.phase,"result":j.card.result}))
+            .map(|j| json!({"task":j.id,"goal":j.card.objective,"phase":j.card.phase,"result":j.card.result}))
     }
     pub fn view(&self) -> View {
-        let current = self.current().map(|j| j.card.task.id.clone());
+        let current = self.current().map(|j| j.card.id.clone());
+        let dispatch_held = self.voice_busy() || self.inbox.is_some();
         View {
             board_version: self.board.version,
             feedback: self.feedback.clone(),
-            activity: if self.running.is_some() || self.inbox.is_some() {
+            activity: if self.running.is_some() || dispatch_held {
                 Activity::Working
             } else {
                 Activity::Waiting
@@ -224,12 +205,11 @@ impl Session {
             session: self.id,
             sequence: self.sequence,
             foreground: self.foreground.clone(),
-            order: self.jobs.iter().filter(|j| !j.terminal()).map(|j| j.card.task.id.clone()).collect(),
+            order: self.jobs.iter().filter(|j| !j.terminal()).map(|j| j.card.id.clone()).collect(),
             current,
             tasks: self.jobs.iter().map(|j| j.card.clone()).collect(),
-            recent: self.recent.clone(),
             pending: usize::from(self.inbox.is_some()),
-            dispatch_held: self.voice_busy() || self.inbox.is_some(),
+            dispatch_held,
             executing: self.running.as_ref().map(|r| r.task.to_string()),
             question: self.question().into(),
         }
@@ -248,17 +228,17 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.queue_goal(Changes { create: Some(NewTask { goal: text.into(), items: vec![text.into()] }), ..Default::default() }, window, None);
+        self.queue_goal(Changes { create: vec![text.into()], ..Default::default() }, window, None);
         Ok(())
     }
 
     fn queue_goal(&mut self, mut changes: Changes, window: Option<crate::computer::WindowTarget>,
                   responsive: Option<bool>) {
         let current = self.current().map(|j| j.id);
-        let target = if let Some(new) = changes.create.take() {
+        let target = if !changes.create.is_empty() {
             let id = self.jobs.len() + 1;
-            self.jobs.insert(0, Job::new(id, new.goal));
-            changes.add = new.items;
+            self.jobs.insert(0, Job::new(id));
+            changes.add = std::mem::take(&mut changes.create);
             Some(id)
         } else {
             changes.task.or(current)
@@ -267,10 +247,10 @@ impl Session {
             self.jobs.sort_by_key(|j| changes.order.iter().position(|id| *id == j.id).unwrap_or(usize::MAX));
         }
         if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == target) {
-            if let Some(goal) = changes.goal.take() { j.card.task.objective = goal; }
             if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
             if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }
             j.history.todo.items.apply(changes);
+            j.card.objective = j.history.todo.items.pending();
         }
         if target != current && self.current().map(|j| j.id) == current && current.is_some() {
             return;
@@ -287,22 +267,24 @@ impl Session {
         if self.interactive || self.voice_busy() || self.running.is_some() { return None; }
         let input = self.inbox.take()?;
         let window = input.window;
-        let index = loop {
-            let index = self.jobs.iter().position(|j| !j.terminal())?;
-            let j = &mut self.jobs[index];
-            let Ok((status, summary)) = j.history.todo.items.report("当前要求已处理。") else { break index };
+        let index = self.jobs.iter().position(|j| !j.terminal())?;
+        let j = &mut self.jobs[index];
+        self.serial += 1;
+        j.card.revision = self.serial;
+        if let Ok((status, summary)) = j.history.todo.items.report("当前要求已处理。") {
             j.card.phase = status;
             j.card.question.clear();
             j.card.result = summary.clone();
             j.history.release_task();
-            self.note(&summary);
-        };
+            self.feedback = summary;
+            return None;
+        }
         let others = self.jobs.iter().filter(|j| j.id != self.jobs[index].id && !j.terminal())
-            .map(|j| j.card.task.objective.clone()).collect();
+            .map(|j| j.card.objective.clone()).collect();
         let mut shared = self.jobs.iter().filter(|j| self.jobs[index].references.contains(&j.id))
             .map(|j| j.history.resources()).collect::<String>();
         if !self.dialogue.user_history.is_empty() {
-            shared.push_str(&format!("\n用户原话（时间正序，仅供理解意图变化，以当前清单为准）{}\n", json!(self.dialogue.user_history)));
+            shared.push_str(&format!("\n用户原话（时间正序）{}\n", json!(self.dialogue.user_history)));
         }
         if let Some(result) = self.last_result() {
             shared.push_str(&format!("最近执行结果（仅对应当时的任务）{result}\n"));
@@ -312,7 +294,6 @@ impl Session {
         let mut checkpoint = j.history.take_for_run();
         checkpoint.visited = std::mem::take(&mut self.visited);
         checkpoint.todo.task = j.id;
-        checkpoint.todo.objective = j.card.task.objective.clone();
         checkpoint.todo.other_tasks = others;
         checkpoint.receive(&goal, window);
         if let Some(fast) = input.responsive { checkpoint.todo.responsive = fast; }
@@ -322,11 +303,9 @@ impl Session {
             checkpoint.use_resources(&j.references, &shared);
             checkpoint.warmup = input.warmup;
         }
-        self.serial += 1;
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        j.card.revision = self.serial;
-        j.card.task.app = self.foreground.clone();
+        j.card.app = self.foreground.clone();
         j.card.phase = Phase::Running;
         j.card.result.clear();
         j.card.question.clear();
@@ -337,7 +316,7 @@ impl Session {
         });
         super::Trace::run(Some(&key)).record("run_scheduled",
             json!({"direct":true,"target":super::trace::window(window)}),
-            || json!({"input":goal,"task":j.id,"objective":j.card.task.objective}));
+            || json!({"input":goal,"task":j.id}));
         Some(Run {
             key,
             app: self.foreground.clone(),
@@ -347,25 +326,18 @@ impl Session {
         })
     }
 
-    fn note(&mut self, text: &str) {
-        self.feedback = text.to_owned();
-        remember(&mut self.recent, format!("Fairy · {text}"));
-    }
     fn interrupt(&mut self) {
         if let Some(run) = &self.running {
             run.stop.store(true, Ordering::SeqCst);
         }
     }
     fn park(&mut self, phase: Phase) {
+        self.inbox = None;
         self.interrupt();
-        if let Some(j) = self.jobs.iter_mut().find(|j| !j.terminal()) { j.card.phase = phase; }
-    }
-    fn retire(&mut self) {
-        self.interrupt();
-        for j in self.jobs.iter_mut().filter(|j| !j.terminal()) {
-            j.card.phase = Phase::Cancelled;
+        if let Some(j) = self.jobs.iter_mut().find(|j| !j.terminal()) {
+            j.card.phase = phase;
             j.card.question.clear();
-            j.history = LiveCheckpoint::default();
+            if phase == Phase::Cancelled { j.history = LiveCheckpoint::default(); }
         }
     }
 
@@ -374,19 +346,14 @@ impl Session {
         self.microphone = None;
         self.speaking = false;
         self.dialogue.reset_queue();
-        self.feedback = "已停止，等你继续。".into();
-        self.inbox = None;
-        self.interrupt();
-        if self.current().is_some() {
-            self.retire();
-            self.note("已取消当前工作。");
-        }
+        self.park(Phase::Cancelled);
+        self.feedback = "已停止。".into();
     }
 
     pub fn observed(&mut self, key: &str, name: &str) {
         if self.matches_run(key) && !name.is_empty() {
             self.foreground = name.into();
-            if let Some(j) = self.writer() { j.card.task.app = name.into(); }
+            if let Some(j) = self.writer() { j.card.app = name.into(); }
         }
     }
     pub fn matches_run(&self, key: &str) -> bool {
@@ -424,7 +391,8 @@ impl Session {
                 );
             }
         } else {
-            remember(steps, format!("进行中 {label}"));
+            if steps.len() == 8 { steps.pop_front(); }
+            steps.push_back(format!("进行中 {label}").chars().take(480).collect());
         }
     }
 
@@ -451,36 +419,17 @@ impl Session {
         if active.stop.load(Ordering::SeqCst) {
             return;
         }
-        {
-            let text = question.as_ref()
-                .unwrap_or_else(|| match &outcome {
-                    Ok(s) | Err(s) => s,
-                });
-            remember(&mut self.recent, format!("Fairy · {text}"));
-            j.history.record_reply(text);
-            j.card.phase = status;
-            if j.terminal() {
-                j.history.release_task();
-            }
+        let text = question.unwrap_or_else(|| outcome.unwrap_or_else(|error| error));
+        j.history.record_reply(&text);
+        j.card.phase = status;
+        if j.terminal() {
+            j.history.release_task();
         }
-        if let Some(q) = question {
-            j.card.phase = Phase::Question;
-            j.card.question = q;
-            return;
-        }
-        match outcome {
-            Ok(summary) => {
-                self.feedback = summary.clone();
-                j.card.result = summary;
-                if j.terminal() && self.current().is_some() {
-                    self.inbox = Some(Utterance::default());
-                }
-            }
-            Err(err) => {
-                j.card.phase = Phase::Failed;
-                self.feedback = err.clone();
-                j.card.result = err;
-            }
+        if status == Phase::Question {
+            j.card.question = text;
+        } else {
+            self.feedback = text.clone();
+            j.card.result = text;
         }
     }
 }

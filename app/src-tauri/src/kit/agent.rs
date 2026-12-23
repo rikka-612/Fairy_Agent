@@ -172,7 +172,7 @@ pub(super) async fn run(
             ..Default::default()
         });
     } else if super::is_shared(name) || DESKTOP.contains(&name) {
-        return Ok(super::run(app, name, args).await);
+        return super::run(app, name, args).await;
     } else {
         return Err(format!("没有这个工具：{name}"));
     };

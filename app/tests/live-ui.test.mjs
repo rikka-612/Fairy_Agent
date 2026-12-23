@@ -19,13 +19,13 @@ after(async () => server?.close());
 
 function render(view = {}) {
   return renderToStaticMarkup(createElement(Bar, {
-    view: {session:1, activity:"waiting",current:"work-1",tasks:[],question:"",recent:[],
+    view: {session:1, activity:"waiting",current:"work-1",tasks:[],question:"",feedback:"",
       board:{version:0,marks:[]},...view},
     tool:null, send:async()=>{}, side:"center",focus:0,escape:0,
   }));
 }
 it("Live can wait after an answer and escapes screen text",()=>{
-  const html = render({recent:["Fairy · <b>done</b>"]});
+  const html = render({feedback:"<b>done</b>"});
   assert.match(html,/Fairy Live/);
   assert.match(html,/&lt;b&gt;done/);
   assert.doesNotMatch(html,/停止任务|<b>done|麦克风/);
@@ -61,7 +61,7 @@ it("stroke decimation preserves endpoints and positions snap to the three anchor
 
 it("Live does not listen by default and makes continuous dictation explicit",()=>{
   const renderSpeech=(voice)=>renderToStaticMarkup(createElement(Bar,{
-    view:{session:1,activity:"waiting",tasks:[],recent:[],question:"",board:{version:0,marks:[]}},
+    view:{session:1,activity:"waiting",tasks:[],feedback:"",question:"",board:{version:0,marks:[]}},
     tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
   }));
   assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后判断是否在对 Fairy 说话/);
@@ -71,10 +71,12 @@ it("Live does not listen by default and makes continuous dictation explicit",()=
   assert.doesNotMatch(speaking,/停止任务/);
 });
 
-it("Live distinguishes unfinished deliveries and ordinary replies",()=>{
-  for (const [phase,label] of [["partial","部分完成"],["blocked","任务受阻"],["replied","已回复"]]) {
-    const tasks=[{id:"work-1",phase,result:"进度说明"}];
-    const html=render({tasks});
+it("Live shows the most recent result regardless of task order",()=>{
+  for (const [phase,label] of [["partial","部分完成"],["failed","执行失败"],["done","已完成"]]) {
+    const tasks=[{id:"work-2",revision:2,phase,result:"进度说明"},
+      {id:"work-1",revision:1,phase:"question",question:"之前的问题"}];
+    const html=render({tasks,feedback:"进度说明"});
+    assert.doesNotMatch(html,/之前的问题/);
     assert.ok(html.includes(label));
     assert.match(html,/进度说明/);
     assert.doesNotMatch(html,/停止任务/);

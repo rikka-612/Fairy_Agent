@@ -11,7 +11,7 @@ fn begin() -> (Session, Run) {
 }
 fn replace(s: &mut Session, old: usize, input: &str, requirement: &str) {
     let turn = s.hear("keyboard", input.into(), None).unwrap();
-    let changes = json!({"task":1,"goal":requirement,"withdraw":[old],"add":[requirement]}).to_string();
+    let changes = json!({"task":1,"withdraw":[old],"add":[requirement]}).to_string();
     s.resolve_voice(turn.id, Ok(&changes));
 }
 
@@ -31,32 +31,25 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
     let mut second = s.poll().unwrap();
     let state = json!(second.checkpoint.todo);
     assert!(state.get("requests").is_none());
-    assert_eq!(state["goal"], "在报告的最后一页放一张图");
+    assert_eq!(second.goal, "在报告的最后一页放一张图");
     assert_eq!(state["items"][0]["status"], "withdraw");
     second.checkpoint.todo.update(&json!({"done":[2]})).unwrap();
     second.checkpoint.report = Some(Phase::Done);
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();
     let third = s.poll().unwrap();
-    assert_eq!(json!(third.checkpoint.todo)["goal"], "找另一份文档");
+    assert_eq!(third.goal, "找另一份文档");
 }
 
 #[test]
 fn incomplete_deliveries_keep_the_users_goal() {
-    for status in [Phase::Partial, Phase::Blocked] {
-        let mut s = Session::new(9, "Writer".into());
-
-        s.enqueue("给报告补上数据和出处".into()).unwrap();
-        let mut first = s.poll().unwrap();
-        first.checkpoint.report = Some(status);
-        s.finish(first, Ok("还缺出处".into()));
-        assert_eq!(phase(&s, 0), status);
-        assert_eq!(s.view().feedback, "还缺出处");
-        let turn = s.hear("mic", "继续".into(), None).unwrap();
-        s.resolve_voice(turn.id, Ok(r#"{"action":"resume"}"#));
-        let second = s.poll().unwrap();
-        assert_eq!(json!(second.checkpoint.todo)["goal"], "给报告补上数据和出处");
-    }
+    let (mut s, first) = begin();
+    s.finish(first, Err("还缺出处".into()));
+    assert_eq!(phase(&s, 0), Phase::Failed);
+    assert_eq!(s.view().feedback, "还缺出处");
+    let turn = s.hear("mic", "继续".into(), None).unwrap();
+    s.resolve_voice(turn.id, Ok(r#"{"action":"resume"}"#));
+    assert_eq!(s.poll().unwrap().goal, "编辑报告");
 }
 
 fn ink_edit(v: Value) -> ink::Edit {
@@ -178,20 +171,20 @@ fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     let view = s.view();
     assert_eq!(phase(&s, 0), Phase::Done);
     assert!(view.current.is_none());
-    assert!(view.recent.back().unwrap().contains("报告已修改"));
+    assert_eq!(view.feedback, "报告已修改");
     s.enqueue("查找资料".into()).unwrap();
     let next = s.poll().unwrap();
-    assert_eq!(json!(next.checkpoint.todo)["goal"], "查找资料");
+    assert_eq!(next.goal, "查找资料");
     assert!(s.view().tasks[0].steps.is_empty());
 }
 
 
 #[test]
-fn interruption_keeps_progress_then_returns_to_the_original_requirement() {
+fn interruption_keeps_progress_until_the_user_resumes() {
     let (mut s, mut run) = begin();
     run.checkpoint.record_reply("已校对第一节");
     let a = s.hear("mic", "先查找资料".into(), None).unwrap();
-    s.resolve_voice(a.id, Ok(r#"{"create":{"goal":"查找资料","items":["查找资料"]}}"#));
+    s.resolve_voice(a.id, Ok(r#"{"create":["查找资料"]}"#));
     s.step(&run.key, "旧操作回执", Some(true));
     s.finish(run, Err("已中断".into()));
     let mut next = s.poll().unwrap();
@@ -202,6 +195,9 @@ fn interruption_keeps_progress_then_returns_to_the_original_requirement() {
     next.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     next.checkpoint.report = Some(Phase::Done);
     s.finish(next, Ok("查到资料".into()));
+    assert!(s.poll().is_none());
+    let a = s.hear("mic", "继续编辑报告".into(), None).unwrap();
+    s.resolve_voice(a.id, Ok(r#"{"action":"resume"}"#));
     let resumed = s.poll().unwrap();
     assert_eq!(resumed.goal, "编辑报告");
     assert_eq!(resumed.checkpoint.todo.task, 1);
@@ -228,4 +224,19 @@ fn background_edit_and_reorder_keep_the_right_checkpoint() {
     let resumed = s.poll().unwrap();
     assert_eq!(resumed.goal,"编辑报告\n补充摘要");
     assert_eq!(s.view().order,["1","2"]);
+}
+
+#[test]
+fn stopping_the_new_job_leaves_the_earlier_question_pending() {
+    let (mut s, mut run) = begin();
+    run.checkpoint.question = Some("用哪份报告？".into());
+    s.finish(run, Ok("等待回复".into()));
+    s.enqueue("查资料".into()).unwrap();
+    let second = s.poll().unwrap();
+    s.stop();
+    s.finish(second, Err("已停止".into()));
+    assert!(s.poll().is_none());
+    assert_eq!(phase(&s, 0), Phase::Cancelled);
+    assert_eq!(phase(&s, 1), Phase::Question);
+    assert_eq!(s.view().question, "用哪份报告？");
 }

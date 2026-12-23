@@ -2491,7 +2491,8 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                         } else if c.name == "install_tool" && form.is_some() {
                             "这一轮已经有一张卡片在等用户确认了，先别再装别的工具。".to_string()
                         } else {
-                            let out = crate::kit::run(&app, &c.name, &c.json()).await;
+                            let out = crate::kit::run(&app, &c.name, &c.json()).await
+                                .unwrap_or_else(|text| crate::kit::Outcome { text, ..Default::default() });
                             changed |= out.changed;
                             if out.form.is_some() {
                                 form = out.form;

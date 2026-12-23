@@ -31,7 +31,8 @@ pub(crate) struct LiveCheckpoint {
     pub(super) preloaded: Option<super::live_preload::Catalog>,
     pub(super) loaded_tools: std::collections::HashSet<String>,
     pub(crate) todo: super::live_todo::Todo,
-    pub(super) feedback: super::live_todo::Feedback,
+    pub(super) requested: bool,
+    pub(super) receipt: std::sync::Arc<std::sync::Mutex<Value>>,
     pub(super) deliveries: super::live_todo::Deliveries,
     pub(crate) report: Option<crate::live::Phase>,
     pub question: Option<String>,
@@ -87,14 +88,14 @@ impl LiveCheckpoint {
     pub(crate) fn take_for_run(&mut self) -> Self {
         let run = std::mem::take(self);
         self.todo.items = run.todo.items.clone();
-        self.feedback.recent = run.feedback.recent.clone();
+        self.receipt = run.receipt.clone();
         self.memory.notes = run.memory.notes.clone();
         run
     }
 
     pub(crate) fn progress(&self) -> Value {
         json!({"memo":self.memory.notes.lock().unwrap().back(),
-            "receipt":self.feedback.recent.lock().unwrap().back()})
+            "receipt":*self.receipt.lock().unwrap()})
     }
 
     pub(crate) fn receive(
@@ -110,8 +111,7 @@ impl LiveCheckpoint {
         }
         self.steps = 0;
         self.elapsed = Duration::ZERO;
-        self.feedback.requests = 0;
-        self.todo.goal = goal.to_owned();
+        self.requested = false;
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
@@ -295,12 +295,6 @@ pub(crate) async fn run_live(
                     json!({"from":"桌面","to":name,"window":trace_window(Some(w))}),
                 );
                 run.app = name.clone();
-                if matches!(run.checkpoint.report, Some(crate::live::Phase::Done | crate::live::Phase::Partial)) {
-                    run.checkpoint.window = Some(w);
-                    run.checkpoint.pid = Some(w.pid);
-                    run.checkpoint.visited.insert(live_window::key(&name), w);
-                    return result;
-                }
                 run.checkpoint.switching_to = Some(name);
                 w
             }
@@ -326,12 +320,6 @@ pub(crate) async fn run_live(
         run.checkpoint.switching_to = Some(current.clone());
         window = target;
         run.checkpoint.clear_surface();
-        if matches!(run.checkpoint.report, Some(crate::live::Phase::Done | crate::live::Phase::Partial)) {
-            run.checkpoint
-                .visited
-                .insert(live_window::key(&current), window);
-            break summary;
-        }
     };
     run.checkpoint.window = Some(window);
     run.checkpoint.pid = Some(window.pid);
@@ -417,16 +405,9 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn handoff_keeps_asset_and_model_note_without_replaying_old_screen() {
-        use super::super::{live_batch, live_prompt};
+        use super::super::live_prompt;
         let mut cp = LiveCheckpoint::default();
-        let calls = [crate::llm::ToolCall {
-            name: "switch_app".into(),
-            args: json!({"app_name":"Editor","memo":"img1 是未裁剪的原图"}).to_string(),
-            ..Default::default()
-        }];
-        cp.memory.record_memos(&calls);
-        let args = live_batch::dispatch(&calls, &json!([]), true)[0].args(&[]).unwrap();
-        assert_eq!(args, json!({"app_name":"Editor"}));
+        cp.memory.note("img1 是未裁剪的原图", false);
         cp.messages = vec![
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","_live_snapshot":1,"content":[{"type":"image_url","image_url":{"url":"screen"}}]}),
@@ -464,6 +445,10 @@ mod tests {
         assert!(resources.contains(&id) && !resources.contains("第二份素材"));
         assert_eq!(a.progress()["memo"], "第一份笔记");
         assert_eq!(a.messages[0]["content"], "第一份回执");
+        let run = a.take_for_run();
+        *run.receipt.lock().unwrap() = json!({"ok":false,"result":"保存失败"});
+        assert_eq!(a.progress()["receipt"]["result"], "保存失败");
+        assert!(b.progress()["receipt"].is_null());
     }
 
     #[test]

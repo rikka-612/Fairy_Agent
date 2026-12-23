@@ -267,16 +267,12 @@ fn builtin_tools() -> Vec<Value> {
     t
 }
 
-pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
-    let text = |r: Result<String, String>| r.unwrap_or_else(|e| e);
+pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Result<Outcome, String> {
     let blocking = |f: fn(&Value) -> Result<String, String>, args: Value| async move {
-        tokio::task::spawn_blocking(move || f(&args)).await.unwrap_or_else(|e| Err(e.to_string()))
+        tokio::task::spawn_blocking(move || f(&args)).await.map_err(|e| e.to_string())?
     };
-    let with_images = |r: Result<(String, Vec<String>), String>, changed: bool| match r {
-        Ok((text, images)) => Outcome { text, changed, images, form: None },
-        Err(e) => Outcome { text: e, ..Default::default() },
-    };
-    match name {
+    let with_images = |(text, images)| Outcome { text, changed: true, images, form: None };
+    Ok(match name {
         "report_missing_tool" => Outcome { text: gaps::report(app, "fairy", args, ""), ..Default::default() },
         "tool_gaps" => Outcome { text: gaps::list(app, args), ..Default::default() },
         "clipboard_history" => {
@@ -290,26 +286,20 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
                 let t = args["text"].as_str().unwrap_or_default();
                 if t.is_empty() { Err("缺少 text 或 image_path".into()) } else { clip::write_text(t).map(|_| "已放进剪贴板。".to_string()) }
             };
-            Outcome { changed: r.is_ok(), text: text(r), ..Default::default() }
+            Outcome { changed: true, text: r?, ..Default::default() }
         }
-        "paste_back" => {
-            let r = clip::paste_back(app, args["text"].as_str().unwrap_or_default()).await;
-            Outcome { changed: r.is_ok(), text: text(r), ..Default::default() }
-        }
-        "recent_files" => Outcome { text: text(blocking(files::recent_files, args.clone()).await), ..Default::default() },
-        "system_status" => Outcome { text: text(blocking(|_| system::status(), args.clone()).await), ..Default::default() },
+        "paste_back" => Outcome { changed: true, text: clip::paste_back(app, args["text"].as_str().unwrap_or_default()).await?, ..Default::default() },
+        "recent_files" => Outcome { text: blocking(files::recent_files, args.clone()).await?, ..Default::default() },
+        "system_status" => Outcome { text: blocking(|_| system::status(), args.clone()).await?, ..Default::default() },
         "notifications" => {
             let r = blocking(notify::notifications, args.clone()).await;
             if let Err(e) = &r {
                 gaps::record(app, gaps::Gap { at_ms: crate::tasks::now_ms(), source: "fairy".into(), want: "看最近的系统通知".into(),
                     missing: e.chars().take(200).collect(), category: "no_permission".into(), task_id: String::new() });
             }
-            Outcome { text: text(r), ..Default::default() }
+            Outcome { text: r?, ..Default::default() }
         }
-        "watch_folder" => {
-            let r = watch::manage(app, args);
-            Outcome { changed: r.is_ok() && args["action"] != "list", text: text(r), ..Default::default() }
-        }
+        "watch_folder" => Outcome { changed: args["action"] != "list", text: watch::manage(app, args)?, ..Default::default() },
         "browser_tab" => {
             use tauri::Manager;
             let list = args["action"] == "list";
@@ -329,28 +319,22 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
                         v["text"].as_str().unwrap_or_default())
                 }
             });
-            Outcome { text: text(r), ..Default::default() }
+            Outcome { text: r?, ..Default::default() }
         }
         "send_to_phone" => {
             let mut paths: Vec<String> = args["paths"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if paths.is_empty() {
                 if let Some(p) = args["path"].as_str().filter(|p| !p.trim().is_empty()) { paths.push(p.to_string()); }
             }
-            match crate::mobile::queue_delivery(app, &paths, args["caption"].as_str(), args["target"].as_str()) {
-                Ok(list) => {
-                    let names = list.iter().map(|d| format!("{}（{}）", d.name, d.kind)).collect::<Vec<_>>().join("、");
-                    Outcome { changed: true, text: format!("已发送 {} 个文件到手机：{}。手机端会收到通知和对话内文件卡片。", list.len(), names), ..Default::default() }
-                }
-                Err(e) => Outcome { text: format!("发送到手机失败：{e}"), ..Default::default() },
-            }
+            let list = crate::mobile::queue_delivery(app, &paths, args["caption"].as_str(), args["target"].as_str())
+                .map_err(|e| format!("发送到手机失败：{e}"))?;
+            let names = list.iter().map(|d| format!("{}（{}）", d.name, d.kind)).collect::<Vec<_>>().join("、");
+            Outcome { changed: true, text: format!("已发送 {} 个文件到手机：{}。手机端会收到通知和对话内文件卡片。", list.len(), names), ..Default::default() }
         }
-        "find_files" => Outcome { text: text(blocking(files::find_files, args.clone()).await), ..Default::default() },
-        "list_folder" => Outcome { text: text(blocking(files::list_folder, args.clone()).await), ..Default::default() },
-        "read_file" => Outcome { text: text(blocking(reader::read_file, args.clone()).await), ..Default::default() },
-        "open_path" => {
-            let r = files::open_path(args);
-            Outcome { changed: r.is_ok(), text: text(r), ..Default::default() }
-        }
+        "find_files" => Outcome { text: blocking(files::find_files, args.clone()).await?, ..Default::default() },
+        "list_folder" => Outcome { text: blocking(files::list_folder, args.clone()).await?, ..Default::default() },
+        "read_file" => Outcome { text: blocking(reader::read_file, args.clone()).await?, ..Default::default() },
+        "open_path" => Outcome { changed: true, text: files::open_path(args)?, ..Default::default() },
         "file_ops" | "file_undo" | "archive" | "convert_file" | "print_file" => {
             let f: fn(&Value) -> Result<String, String> = match name {
                 "file_ops" => files::file_ops,
@@ -360,7 +344,7 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
                 _ => shots::print_file,
             };
             let r = blocking(f, args.clone()).await;
-            let changed = r.is_ok() && !(name == "print_file" && args["path"].as_str().is_none_or(|p| p.trim().is_empty()));
+            let changed = !(name == "print_file" && args["path"].as_str().is_none_or(|p| p.trim().is_empty()));
             if let Err(e) = &r {
                 if name == "convert_file" && e.contains("没有") {
                     gaps::record(app, gaps::Gap {
@@ -370,34 +354,25 @@ pub async fn run(app: &AppHandle, name: &str, args: &Value) -> Outcome {
                     });
                 }
             }
-            Outcome { changed, text: text(r), ..Default::default() }
+            Outcome { changed, text: r?, ..Default::default() }
         }
-        "screenshot" => with_images(shots::screenshot(app, args).await, true),
+        "screenshot" => with_images(shots::screenshot(app, args).await?),
         "annotate_image" => {
             let a = args.clone();
-            with_images(tokio::task::spawn_blocking(move || shots::annotate_image(&a)).await.unwrap_or_else(|e| Err(e.to_string())), true)
+            with_images(tokio::task::spawn_blocking(move || shots::annotate_image(&a)).await.map_err(|e| e.to_string())??)
         }
-        "screen_record" => {
-            let r = shots::screen_record(app, args).await;
-            Outcome { changed: r.is_ok(), text: text(r), ..Default::default() }
-        }
-        "qr_scan" => Outcome { text: text(shots::qr_scan(app, args).await), ..Default::default() },
-        "qr_make" => with_images(shots::qr_make(args), true),
+        "screen_record" => Outcome { changed: true, text: shots::screen_record(app, args).await?, ..Default::default() },
+        "qr_scan" => Outcome { text: shots::qr_scan(app, args).await?, ..Default::default() },
+        "qr_make" => with_images(shots::qr_make(args)?),
         "paper_search" => Outcome { text: papers::run(args).await, ..Default::default() },
-        "install_tool" => match usertools::install(app, args).await {
-            Ok((text, form)) => Outcome { text, changed: form.is_some(), form, images: Vec::new() },
-            Err(e) => Outcome { text: format!("没能装上这个工具：{e}"), ..Default::default() },
-        },
-        "user_tools" => {
-            let r = usertools::manage(app, args);
-            Outcome { changed: r.is_ok() && args["action"] == "remove", text: text(r), ..Default::default() }
+        "install_tool" => {
+            let (text, form) = usertools::install(app, args).await.map_err(|e| format!("没能装上这个工具：{e}"))?;
+            Outcome { text, changed: form.is_some(), form, images: Vec::new() }
         }
-        n if usertools::is_user_tool(n) => {
-            let r = usertools::run(app, n, args).await;
-            Outcome { changed: true, text: text(r), ..Default::default() }
-        }
-        other => Outcome { text: format!("未知工具 {other}"), ..Default::default() },
-    }
+        "user_tools" => Outcome { changed: args["action"] == "remove", text: usertools::manage(app, args)?, ..Default::default() },
+        n if usertools::is_user_tool(n) => Outcome { changed: true, text: usertools::run(app, n, args).await?, ..Default::default() },
+        other => return Err(format!("未知工具 {other}")),
+    })
 }
 
 pub fn start(app: &AppHandle) {

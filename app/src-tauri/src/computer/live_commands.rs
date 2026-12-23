@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 type Command = (&'static str, &'static str);
 
-fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
+fn commands(exe: &str) -> Vec<Command> {
     let mut out = Vec::new();
     let exe = exe.to_ascii_lowercase();
     let app = exe.strip_suffix(".exe").unwrap_or(&exe);
@@ -153,7 +153,7 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
             ];
         }
         "sldworks" => {
-            let mut commands = vec![
+            return vec![
                 ("zoom_to_fit", "f"),
                 ("front_view", "ctrl+1"),
                 ("back_view", "ctrl+2"),
@@ -163,14 +163,11 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
                 ("bottom_view", "ctrl+6"),
                 ("isometric_view", "ctrl+7"),
                 ("normal_to", "ctrl+8"),
+                ("save", "ctrl+s"),
             ];
-            if file_requested {
-                commands.push(("save", "ctrl+s"));
-            }
-            return commands;
         }
         "acrord32" | "acrobat" => {
-            let mut commands = vec![
+            return vec![
                 ("find", "ctrl+f"),
                 ("advanced_search", "ctrl+shift+f"),
                 ("go_to_page", "ctrl+shift+n"),
@@ -179,11 +176,9 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
                 ("fit_width", "ctrl+2"),
                 ("previous_page", "pageup"),
                 ("next_page", "pagedown"),
+                ("save", "ctrl+s"),
+                ("save_as_dialog", "ctrl+shift+s"),
             ];
-            if file_requested {
-                commands.extend([("save", "ctrl+s"), ("save_as_dialog", "ctrl+shift+s")]);
-            }
-            return commands;
         }
         _ => return out,
     };
@@ -212,27 +207,25 @@ fn commands(exe: &str, file_requested: bool) -> Vec<Command> {
             ("center", "ctrl+e"),
         ]);
     }
-    if file_requested {
-        out.push(("save", "ctrl+s"));
-        out.push((
-            "save_as_dialog",
-            match app {
-                "winword" | "excel" | "powerpnt" | "mspaint" | "paintapp" => "f12",
-                _ => "ctrl+shift+s",
-            },
-        ));
-    }
+    out.push(("save", "ctrl+s"));
+    out.push((
+        "save_as_dialog",
+        match app {
+            "winword" | "excel" | "powerpnt" | "mspaint" | "paintapp" => "f12",
+            _ => "ctrl+shift+s",
+        },
+    ));
     out
 }
 
-fn available(w: WindowTarget, file: bool) -> Vec<Command> {
+fn available(w: WindowTarget) -> Vec<Command> {
     platform::exe_name(w.pid as u32)
-        .map(|exe| commands(&exe, file))
+        .map(|exe| commands(&exe))
         .unwrap_or_default()
 }
 
-pub(super) fn expose(tools: &mut Value, w: WindowTarget, file: bool) {
-    let names: Vec<_> = available(w, file).into_iter().map(|c| c.0).collect();
+pub(super) fn expose(tools: &mut Value, w: WindowTarget) {
+    let names: Vec<_> = available(w).into_iter().map(|c| c.0).collect();
     if names.is_empty() {
         return;
     }
@@ -243,8 +236,8 @@ pub(super) fn expose(tools: &mut Value, w: WindowTarget, file: bool) {
     }
 }
 
-pub(super) fn keys(w: WindowTarget, file: bool, args: &Value) -> Result<Value, String> {
-    let (_, combo) = available(w, file)
+pub(super) fn keys(w: WindowTarget, args: &Value) -> Result<Value, String> {
+    let (_, combo) = available(w)
         .into_iter()
         .find(|c| args["command"] == c.0)
         .ok_or("当前应用或任务不支持此命令")?;
@@ -257,8 +250,8 @@ pub(super) fn keys(w: WindowTarget, file: bool, args: &Value) -> Result<Value, S
 mod tests {
     use super::*;
     #[test]
-    fn commands_are_scoped_and_save_is_conditional() {
-        assert!(commands("unknown.exe", true).is_empty());
+    fn commands_are_scoped_to_the_application() {
+        assert!(commands("unknown.exe").is_empty());
         for app in [
             "illustrator",
             "photoshop",
@@ -277,11 +270,8 @@ mod tests {
             "acrord32",
             "acrobat",
         ] {
-            let basic = commands(app, false);
-            assert!(!basic.is_empty());
-            assert!(!basic.iter().any(|(name, combo)| name.starts_with("save")
-                || matches!(*combo, "ctrl+s" | "ctrl+shift+s" | "f12")));
-            let full = commands(app, true);
+            let full = commands(app);
+            assert!(!full.is_empty());
             for (i, (name, combo)) in full.iter().enumerate() {
                 assert!(!full[..i].iter().any(|c| c.0 == *name));
                 let mut parts = combo.rsplit('+');
@@ -289,7 +279,7 @@ mod tests {
                 assert!(parts.all(|v| matches!(v, "ctrl" | "alt" | "shift")));
             }
         }
-        assert!(commands("Illustrator.EXE", true).contains(&("save", "ctrl+s")));
-        assert!(!commands("excel", true).contains(&("make_clip", "ctrl+7")));
+        assert!(commands("Illustrator.EXE").contains(&("save", "ctrl+s")));
+        assert!(!commands("excel").contains(&("make_clip", "ctrl+7")));
     }
 }

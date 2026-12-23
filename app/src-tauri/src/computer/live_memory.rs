@@ -77,14 +77,6 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    pub(super) fn record_memos(&mut self, calls: &[crate::llm::ToolCall]) {
-        for call in calls {
-            if let Some(text) = call.json()["memo"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                self.note(text, false);
-            }
-        }
-    }
-
     pub(super) fn note(&mut self, text: &str, clear: bool) -> (bool, String) {
         if clear {
             self.references.clear();

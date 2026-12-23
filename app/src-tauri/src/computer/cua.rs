@@ -2220,19 +2220,6 @@ mod tests {
     }
 
     #[test]
-    fn feedback_tracks_points_in_their_window_and_omits_typed_content() {
-        let mut obs = sample_observation(WindowTarget {pid:7,id:42});
-        let mut f = crate::computer::live_todo::Feedback::default();
-        let a = json!({"steps":[{"tool":"click","args":{"x":342,"y":234}},
-            {"type_text":{"text":"private"}},{"press_key":{"key":"left","repeat":4}}]});
-        let description = f.gestures(&obs,&a);
-        assert!(description.contains("342,234") && description.contains("left×4") && !description.contains("private"));
-        assert!(f.gestures(&obs,&a).contains("再次点附近"));
-        obs.target.id += 1;
-        assert!(!f.gestures(&obs,&a).contains("再次点附近"));
-    }
-
-    #[test]
     fn key_fast_path_preserves_driver_preconditions_and_background_delivery() {
         let fg = json!("foreground");
         let step = json!({"press_key":{"key":"ArrowRight"}});

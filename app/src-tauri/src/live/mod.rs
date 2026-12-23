@@ -173,7 +173,7 @@ fn dispatch(app: &AppHandle, session: u64, run: Option<Run>) {
                 "duration_ms": started.elapsed().as_millis(), "ok": status == Phase::Done,
                 "status":status,"execution_ok":result.is_ok(),
                 "stopped": run.stop.load(std::sync::atomic::Ordering::SeqCst),
-                "question": run.checkpoint.question.is_some(), "blocked": status == Phase::Blocked,
+                "question": run.checkpoint.question.is_some(),
             }), || json!({"summary": result.as_ref().ok(), "error": result.as_ref().err(),
                 "question": run.checkpoint.question}));
             let _ = transact(&app, session, |s| {

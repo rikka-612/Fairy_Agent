@@ -1,4 +1,4 @@
-//! Expand a Live run_steps tool sequence into the normal dispatcher. The
+//! Expand a Live run_steps tool sequence into the normal dispatcher.
 //! Each window segment has a single reply in execution order.
 use crate::llm::ToolCall;
 use serde_json::{Value, json};
@@ -8,7 +8,6 @@ pub(super) struct Step {
     pub index: usize,
     pub call: Box<ToolCall>,
     parent: Arc<ToolCall>,
-    can_report: bool,
     request_frame: bool,
     pub number: usize,
     pub total: usize,
@@ -43,15 +42,6 @@ impl Step {
         Some(read)
     }
 
-    /// Only the final successful step carries the parent call's completion.
-    pub fn success(&self) -> Option<Value> {
-        if !self.can_report || self.number != 0 && self.number != self.total {
-            return None;
-        }
-        let args = self.parent.json();
-        (!args["done"].is_null()).then(|| json!({"done":args["done"],"summary":args["summary"]}))
-    }
-
     #[cfg(test)]
     pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
         self.arguments(outputs, true)
@@ -70,16 +60,7 @@ impl Step {
                 ("clipboard_write", "html" | "rtf" | "image_path" | "text") => !v.is_null() && v != "",
                 _ => true,
             });
-        }
-        if let Some(params) = args.as_object_mut() {
-            if self.can_report && inline_report(&self.call.name)
-                || matches!(self.call.name.as_str(), "observe" | "click")
-            {
-                params.remove("done");
-                params.remove("summary");
-            }
-            params.remove("memo");
-            params.remove("responsive");
+            fields.remove("responsive");
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
@@ -219,7 +200,7 @@ pub(super) fn ui_prefix(call: &ToolCall) -> bool {
         })
 }
 
-pub(super) fn stream_prefix(mut call: ToolCall, tools: &Value, has_next: bool) -> Option<ToolCall> {
+pub(super) fn stream_prefix(mut call: ToolCall, has_next: bool) -> Option<ToolCall> {
     if ui_prefix(&call) {
         let mut args = call.json();
         let steps = args["steps"].as_array_mut()?;
@@ -232,12 +213,12 @@ pub(super) fn stream_prefix(mut call: ToolCall, tools: &Value, has_next: bool) -
         call.args = args.to_string();
         return Some(call);
     }
-    matches!(parts(&call,tools), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
+    matches!(parts(&call), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
         !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user")))
     .then_some(call)
 }
 
-fn parts(call: &ToolCall, _tools: &Value) -> Result<Option<Vec<ToolCall>>, String> {
+fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
     if call.name != "run_steps" {
         return Ok(None);
     }
@@ -254,7 +235,7 @@ fn parts(call: &ToolCall, _tools: &Value) -> Result<Option<Vec<ToolCall>>, Strin
         }
     }
     // The UI driver also advertises {name:{...}}. Models generalize this
-    // notation to application tools. Normalize against the live catalog
+    // notation to application tools. Normalize these forms
     // before choosing a dispatcher so the UI driver never rejects them.
     let canonical = steps.iter().map(|step| {
         if let Some(m) = step.as_object().filter(|m| m.len() == 1)
@@ -372,15 +353,11 @@ impl Continuation {
     }
 }
 
-fn inline_report(name: &str) -> bool {
-    !matches!(name, "observe" | "click" | "update_plan" | "finish")
-}
-
-pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<Step> {
+pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
     let mut out = Vec::with_capacity(calls.len());
     for (index, parent) in calls.iter().enumerate() {
         let batch = if direct {
-            parts(parent, tools)
+            parts(parent)
         } else {
             Ok(None)
         };
@@ -388,7 +365,6 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             Ok(Some(children)) => {
                 let parent = Arc::new(parent.clone());
                 let total = children.len();
-                let can_report = children.iter().any(|c| c.name != "observe");
                 let last_ui = children
                     .iter()
                     .rposition(|c| c.name == "run_steps")
@@ -397,7 +373,6 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
                     out.push(Step {
                         index,
                         parent: parent.clone(),
-                        can_report,
                         request_frame: last_ui == Some(i),
                         call: Box::new(child),
                         number: i + 1,
@@ -409,7 +384,6 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
             other => out.push(Step {
                 index,
                 parent: Arc::new(parent.clone()),
-                can_report: direct && inline_report(&parent.name),
                 request_frame: direct && parent.name == "run_steps",
                 call: Box::new(parent.clone()),
                 number: 0,
@@ -421,49 +395,12 @@ pub(super) fn dispatch(calls: &[ToolCall], tools: &Value, direct: bool) -> Vec<S
     out
 }
 
-/// Describe Live batching without changing the underlying UI driver.
-pub(super) fn describe(tools: &mut Value) {
-    let Some(list) = tools.as_array_mut() else {
-        return;
-    };
-    for entry in list.iter_mut() {
-        let f = &mut entry["function"];
-        let name = f["name"].as_str().unwrap_or_default();
-        let action = inline_report(name);
-        let finish = name == "finish";
-        if let Some(props) = f["parameters"]["properties"].as_object_mut() {
-            props.insert("memo".into(), json!({"type":"string","description":"工作笔记，简记已做、还差什么或受阻原因。"}));
-            if action || finish {
-                props.insert("done".into(), super::live_todo::done_schema());
-            }
-            if action {
-                props.insert("summary".into(), json!({"type":"string","description":"操作成功后全部要求均已处理时，随 done 汇报结果。"}));
-            }
-        }
-    }
-    let Some(batch) = list
-        .iter_mut()
-        .find(|t| t["function"]["name"] == "run_steps")
-    else {
-        return;
-    };
-    let f = &mut batch["function"];
-    f["description"] = json!("按序执行工具并返回各步回执，失败即停。仅含 observe 时不更新清单。同文档沿用本轮 snapshot_id。换窗后可接目标工具，省略旧快照。");
-    f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步默认返回画面。include_accessibility_tree=true、query 或 since 可读取控件，include_screenshot=false 只读控件。");
-    let steps = &mut f["parameters"]["properties"]["steps"];
-    let ui = steps["description"].as_str().unwrap_or_default();
-    steps["description"] = json!(format!(
-        r#"每步 {{"tool":"工具名","args":{{...}}}}。可用 {{"$ref":"1.path"}} 引用第一步返回的 path，跨窗口也可用。界面简写如下。{ui}"#
-    ));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn inherits_only_a_missing_id_inside_the_original_batch() {
-        let tools = json!([{"function":{"name":"sheet_format"}}]);
         let calls = [
             ToolCall {
                 name: "run_steps".into(),
@@ -475,7 +412,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let batch = dispatch(&calls, &tools, true);
+        let batch = dispatch(&calls, true);
         let mut args = batch[0].args(&[]).unwrap();
         assert!(!batch[1].inherit_snapshot(&mut args, Some(9)));
         assert!(!batch[0].inherit_snapshot(&mut args, None));
@@ -493,7 +430,7 @@ mod tests {
             args: args.to_string(),
             ..Default::default()
         }];
-        let batch = dispatch(&calls, &json!([]), true);
+        let batch = dispatch(&calls, true);
         assert_eq!(batch[0].args(&[]).unwrap(), args);
     }
 
@@ -510,7 +447,6 @@ mod tests {
 
     #[test]
     fn final_wait_moves_the_requested_view_and_preserves_explicit_opt_out() {
-        let tools = json!([{"function":{"name":"wait"}}]);
         for observe in [
             json!({"query":"标题","include_screenshot":true}),
             json!({"include_accessibility_tree":true,"include_screenshot":true,"since":"latest"}),
@@ -523,7 +459,7 @@ mod tests {
                 .to_string(),
                 ..Default::default()
             };
-            let steps = dispatch(&[call], &tools, true);
+            let steps = dispatch(&[call], true);
             let args = steps[0].args(&[]).unwrap();
             assert_eq!(args["observe"], false);
             assert!(args.get("responsive").is_none());
@@ -538,7 +474,6 @@ mod tests {
 
     #[test]
     fn frame_defaults_to_end_of_live_batch_and_respects_explicit_choice() {
-        let tools = json!([{"function":{"name":"inspect_files"}}]);
         let call = |args: Value| ToolCall {
             name: "run_steps".into(),
             args: args.to_string(),
@@ -550,7 +485,7 @@ mod tests {
             call(json!({"steps":[{"click":{}}],"observe":false})),
             call(json!({"steps":[{"click":{}}]})),
         ];
-        let steps = dispatch(&calls, &tools, true);
+        let steps = dispatch(&calls, true);
         let args = |n: usize| steps[n].args(&[]).unwrap();
         assert!(args(0).get("observe").is_none());
         assert_eq!(args(2)["observe"]["include_screenshot"], true);
@@ -562,30 +497,28 @@ mod tests {
             false
         );
         let requested = call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":true}}));
-        let explicit = dispatch(&[requested], &tools, true);
+        let explicit = dispatch(&[requested], true);
         assert_eq!(
             explicit[0].arguments(&[], false).unwrap()["observe"]["include_screenshot"],
             true
         );
-        let standard = dispatch(&calls[3..], &tools, false);
+        let standard = dispatch(&calls[3..], false);
         assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
     }
 
     #[test]
     fn cross_window_batch_keeps_chronological_receipts_and_original_refs() {
-        let tools = json!([{"function":{"name":"switch_app"}},{"function":{"name":"web_image"}}]);
         let calls = [ToolCall {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "done":[1],"summary":"完成",
               "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
             .to_string(),
             ..Default::default()
         }];
-        let mut steps = dispatch(&calls, &tools, true).into_iter();
+        let mut steps = dispatch(&calls, true).into_iter();
         let mut messages = vec![];
         let first = steps.next().unwrap();
         assert_eq!(first.args(&[]).unwrap(), json!({"action":"stage","index":1}));
@@ -602,16 +535,13 @@ mod tests {
         messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
         assert_ne!(batch.parent.id, calls[0].id);
         assert_eq!(batch.parent.json()["steps"].as_array().unwrap().len(), 2);
-        assert_eq!(batch.parent.json()["done"], json!([1]));
         let tail = batch.resume();
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].number, 3);
-        assert!(tail[0].success().is_none());
         assert!(tail[0].args(&[]).is_err());
         let mut args = tail[0].args(&batch.outputs).unwrap();
         assert_eq!(args["source"], "img3");
         assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
-        assert_eq!(tail[1].success().unwrap(), json!({"done":[1],"summary":"完成"}));
         for step in tail {
             step.reply(&mut messages, "ok");
         }
@@ -624,7 +554,6 @@ mod tests {
 
     #[test]
     fn handoff_only_invalidates_old_view_references() {
-        let tools = json!([{"function":{"name":"switch_app"}}]);
         for (action, stale) in [
             (json!({"click":{"x":1,"y":2}}), true),
             (json!({"tool":"click","args":{"ref_id":7}}), true),
@@ -642,7 +571,7 @@ mod tests {
                 .to_string(),
                 ..Default::default()
             }];
-            let mut steps = dispatch(&calls, &tools, true).into_iter();
+            let mut steps = dispatch(&calls, true).into_iter();
             let switch = steps.next().unwrap();
             let mut batch =
                 Continuation::after(&switch, steps, vec![json!({})]).unwrap();
@@ -656,56 +585,17 @@ mod tests {
     }
 
     #[test]
-    fn observations_and_standalone_clicks_return_before_completion() {
-        use super::super::{DesktopMode, desktop_request};
-        let mut tools = desktop_request("Edge", "", DesktopMode::Live { shared: vec![] }).1;
-        describe(&mut tools);
-        let props = |name: &str| {
-            let tool = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
-            &tool["function"]["parameters"]["properties"]
-        };
-        for name in ["observe", "click"] {
-            assert!(props(name).get("done").is_none() && props(name).get("summary").is_none());
-            assert!(props(name).get("memo").is_some());
+    fn progress_and_result_fields_belong_to_their_own_tools() {
+        use super::super::{desktop_request, DesktopMode};
+        let tools = desktop_request("Edge", "", DesktopMode::Live { shared: vec![] }).1;
+        for tool in tools.as_array().unwrap() {
+            let f = &tool["function"];
+            let name = f["name"].as_str().unwrap();
+            let props = &f["parameters"]["properties"];
+            assert!(props.get("memo").is_none(), "{name}");
+            assert_eq!(props.get("done").is_some(), matches!(name, "finish" | "update_plan"), "{name}");
+            assert_eq!(props.get("summary").is_some(), name == "finish", "{name}");
         }
-        for name in ["finish", "update_plan", "run_steps"] {
-            assert_eq!(props(name)["done"]["type"], "array");
-            assert!(props(name).get("plan").is_none() && props(name).get("on_success").is_none());
-        }
-        assert!(props("run_steps")["summary"].is_object());
-        let calls = [
-            ToolCall { name:"observe".into(), args:json!({"done":[1],"summary":"完成"}).to_string(), ..Default::default() },
-            ToolCall { name:"run_steps".into(), args:json!({
-                "steps":[{"observe":{}},{"tool":"observe","args":{}}],
-                "done":[1],"summary":"完成"
-            }).to_string(), ..Default::default() },
-        ];
-        let steps = dispatch(&calls, &tools, true);
-        assert_eq!(steps.len(), 3);
-        for step in steps {
-            assert_eq!(step.call.name, "observe");
-            assert_eq!(step.args(&[]).unwrap(), json!({}));
-            assert!(step.success().is_none());
-        }
-        let click = ToolCall { name:"click".into(), args:json!({
-            "x":822,"y":550,"snapshot_id":1,"done":[1],"summary":"完成"
-        }).to_string(), ..Default::default() };
-        let steps = dispatch(&[click], &tools, true);
-        assert_eq!(steps[0].args(&[]).unwrap(), json!({"x":822,"y":550,"snapshot_id":1}));
-        assert!(steps[0].success().is_none());
-    }
-
-    #[test]
-    fn ui_completion_follows_the_tool_result() {
-        let call = ToolCall {
-            name: "run_steps".into(),
-            args: json!({"steps":[{"click":{"x":10,"y":20}}],
-                "summary":"完成","done":[1]}).to_string(),
-            ..Default::default()
-        };
-        let steps = dispatch(&[call], &json!([]), true);
-        let report = steps.last().unwrap().success().unwrap();
-        assert_eq!(report, json!({"summary":"完成","done":[1]}));
     }
 
     #[test]
@@ -717,7 +607,7 @@ mod tests {
         for text in ["", "a b", " "] {
             call.args =
                 json!({"html":"","rtf":null,"files":[],"image_path":"","text":text}).to_string();
-            let steps = dispatch(&[call.clone()], &json!([]), true);
+            let steps = dispatch(&[call.clone()], true);
             let args = steps[0].args(&[]).unwrap();
             assert_eq!(
                 args.get("text").and_then(Value::as_str),
@@ -725,19 +615,6 @@ mod tests {
             );
             assert!(args.get("files").is_none() && args.get("rtf").is_none());
         }
-    }
-
-    #[test]
-    fn completion_is_separate_from_tool_arguments() {
-        let args = json!({"action":"copy","done":[1],"summary":"已复制"});
-        let calls = [ToolCall {
-            name: "web_image".into(),
-            args: args.to_string(),
-            ..Default::default()
-        }];
-        let steps = dispatch(&calls, &json!([]), true);
-        assert_eq!(steps[0].args(&[]).unwrap(), json!({"action":"copy"}));
-        assert_eq!(steps[0].success().unwrap(), json!({"done":[1],"summary":"已复制"}));
     }
 
     #[test]
@@ -749,7 +626,7 @@ mod tests {
                     "path":"","part":"","region":region}).to_string(),
                 ..Default::default()
             };
-            dispatch(&[call], &json!([]), true)[0].args(&[]).unwrap()
+            dispatch(&[call], true)[0].args(&[]).unwrap()
         };
         for region in [Value::Null, json!({}), json!({"x":0,"y":0,"w":0,"h":0}),
                        json!({"x":0,"y":0,"w":1000,"h":1000})] {
@@ -772,18 +649,8 @@ mod tests {
                 args: json!({"steps":[{"switch_app":{"app_name":"Editor"}},step]}).to_string(),
                 ..Default::default()
             };
-            assert!(super::parts(&call, &json!([{"function":{"name":"switch_app"}}])).is_err());
+            assert!(super::parts(&call).is_err());
         }
-    }
-
-    #[test]
-    fn handoff_surfaces_the_destination_and_preserves_general_tools() {
-        let general = ["read_text", "web_image", "switch_app", "run_steps", "insert_picture"];
-        let mut catalog = json!(general.map(|name| json!({"function":{"name":name}})));
-        describe(&mut catalog);
-        let names: Vec<_> = catalog.as_array().unwrap().iter()
-            .map(|t| t["function"]["name"].as_str().unwrap()).collect();
-        assert_eq!(names, general);
     }
 
     #[test]
@@ -791,33 +658,23 @@ mod tests {
         for name in ["finish", "update_plan"] {
             let args = if name == "finish" { json!({"done":[1],"summary":"完成"}) } else { json!({"done":[1]}) };
             let call = ToolCall { name:name.into(), args:args.to_string(), ..Default::default() };
-            let steps = dispatch(&[call], &json!([]), true);
+            let steps = dispatch(&[call], true);
             assert_eq!(steps[0].args(&[]).unwrap(), args);
-            assert!(steps[0].success().is_none());
         }
     }
 
     #[test]
-    fn completion_does_not_take_a_step_or_change_references() {
-        let tools =
-            json!([{"function":{"name":"image_asset"}},{"function":{"name":"insert_picture"}}]);
-        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"done":[1],"steps":[
+    fn asset_reference_survives_batch_expansion() {
+        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"steps":[
             {"tool":"image_asset","args":{"source":"file"}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
         ]}).to_string(),..Default::default()}];
-        let batch = dispatch(&calls, &tools, true);
+        let batch = dispatch(&calls, true);
         assert_eq!(batch.len(), 2);
-        assert!(batch[0].success().is_none());
-        assert_eq!(batch[1].success().unwrap()["done"], json!([1]));
-        assert_eq!(
-            batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"],
-            "img2"
-        );
+        assert_eq!(batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"], "img2");
     }
 
     #[test]
     fn appended_slide_number_is_a_numeric_batch_reference() {
-        let tools =
-            json!([{"function":{"name":"slide_action"}},{"function":{"name":"slide_draw"}}]);
         let call = ToolCall {
             name: "run_steps".into(),
             args: json!({"steps":[
@@ -827,7 +684,7 @@ mod tests {
             .to_string(),
             ..Default::default()
         };
-        let batch = dispatch(&[call], &tools, true);
+        let batch = dispatch(&[call], true);
         assert!(batch[0].args(&[]).unwrap().get("slide").is_none());
         assert_eq!(batch[1].args(&[json!({"slide":17})]).unwrap()["slide"], 17);
         assert!(batch[1].args(&[json!({})]).is_err());
@@ -835,8 +692,6 @@ mod tests {
 
     #[test]
     fn live_desktop_shorthand_reaches_native_tools_with_original_arguments() {
-        let tools = json!([{"function":{"name":"web_image"}},{"function":{"name":"slide_action"}},
-            {"function":{"name":"insert_picture"}},{"function":{"name":"office_save"}}]);
         let calls = [
             ToolCall {
                 name: "run_steps".into(),
@@ -854,7 +709,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let result = dispatch(&calls, &tools, true);
+        let result = dispatch(&calls, true);
         assert_eq!(
             result
                 .iter()
@@ -865,19 +720,17 @@ mod tests {
         assert_eq!(result[0].args(&[]).unwrap()["index"], 1);
         assert_eq!(result[1].args(&[]).unwrap()["color"], "#163C83");
         assert_eq!(result[3].number, 3);
-        assert_eq!(dispatch(&calls, &tools, false).len(), 2);
+        assert_eq!(dispatch(&calls, false).len(), 2);
     }
 
     #[test]
     fn plan_can_share_a_batch_with_work_and_a_switch() {
-        let tools = json!([{"function":{"name":"update_plan"}},{"function":{"name":"web_image"}},
-            {"function":{"name":"switch_app"}}]);
         let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
             {"tool":"update_plan","args":{"done":[1]}},
             {"tool":"web_image","args":{"action":"stage","index":1}},
             {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
         ]}).to_string(),..Default::default()}];
-        let batch = dispatch(&calls, &tools, true);
+        let batch = dispatch(&calls, true);
         let names: Vec<_> = batch.iter().map(|s| s.call.name.as_str()).collect();
         assert_eq!(names, ["update_plan", "web_image", "switch_app"]);
         assert_eq!(batch[2].args(&[]).unwrap()["app_name"], "PowerPoint");

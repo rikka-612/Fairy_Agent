@@ -28,8 +28,8 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const [expanded, showMore] = useState(false);
   const [visible, show] = useState(true);
   const [sending, setSending] = useState(false);
-  const current = view.tasks.find(t=>t.id===view.current);
-  const question = !view.dispatch_held && (view.question || current?.question);
+  const task = view.tasks.reduce((a,b)=>b.revision>a.revision ? b : a, view.tasks[0]);
+  const question = !view.dispatch_held && task?.question;
   const working = view.activity==="working";
   const marks = view.board.marks;
   const listening = voice && ["starting","recording","transcribing"].includes(voice.phase);
@@ -37,19 +37,17 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const micLabel=voice?.phase==="transcribing" ? "等待最后一句定稿" :
     listening ? "关闭麦克风并提交最后一句" : "开启豆包实时转写，定稿后判断是否在对 Fairy 说话";
   useEffect(()=>{if (voice?.error) setError(voice.error);},[voice?.error]);
-  const latest = view.recent[view.recent.length-1]?.replace(/^Fairy · /,"");
-  const reply = view.feedback ?? (current?.result || latest);
+  const reply = view.feedback;
   const message = error || notice || question || (working ? "" : reply);
-  const phase = current?.phase ?? view.tasks[view.tasks.length - 1]?.phase;
+  const phase = task?.phase;
   const outcome = phase==="partial" ? "部分完成" :
-    phase==="blocked" ? "任务受阻" :
     phase==="done" ? "已完成" :
     phase==="failed" ? "执行失败" : "Fairy Live";
   const status = voice?.partial || (voice?.phase==="starting" ? "正在打开麦克风…" :
     voice?.phase==="transcribing" ? "正在定稿…" :
     question ? "等你回复" :
     listening && !working ? "正在听…" :
-    view.dispatch_held ? "正在理解…" : working ? current?.objective || "正在处理…" : outcome);
+    view.dispatch_held ? "正在理解…" : working ? task?.objective || "正在处理…" : outcome);
 
   const act = useCallback(async (cmd: Command) => {
     setError("");
@@ -111,7 +109,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
     if (!message || question || error || notice) return;
     const timer = window.setTimeout(()=>show(false), 7000);
     return ()=>clearTimeout(timer);
-  },[message, question, error, notice, view.recent.length]);
+  },[message, question, error, notice]);
   const lastFocus=useRef(0);
   useEffect(()=>{
     if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }

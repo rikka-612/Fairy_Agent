@@ -95,69 +95,21 @@ pub(super) fn folder_path(location: &str) -> Res<PathBuf> {
     require(local(&path, true), "系统目录不可用")?;
     Ok(path)
 }
-fn safe_name(name: &str) -> bool {
-    folder::simple(name)
-        && !name.starts_with('.')
-        && name.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "gif"
-                    | "webp"
-                    | "avif"
-                    | "bmp"
-                    | "tif"
-                    | "tiff"
-                    | "heic"
-                    | "svg"
-                    | "ico"
-                    | "pdf"
-                    | "txt"
-                    | "md"
-                    | "csv"
-                    | "json"
-                    | "docx"
-                    | "pptx"
-                    | "xlsx"
-                    | "odt"
-                    | "rtf"
-                    | "ai"
-                    | "psd"
-                    | "zip"
-                    | "7z"
-                    | "rar"
-                    | "mp3"
-                    | "mp4"
-                    | "wav"
-                    | "mov"
-                    | "webm"
-                    | "m4a"
-            )
-        })
-}
 fn destination(root: &Path, kind: Picker, chosen: Option<&str>, suggested: &str) -> Res<PathBuf> {
     if kind == Picker::Folder {
         require(chosen.is_none(), "选择目录不能指定文件名")?;
         return Ok(root.to_owned());
     }
     let name = chosen.unwrap_or(suggested);
-    require(safe_name(name), "文件名或扩展名不受支持，不会修改保存格式")?;
+    require(folder::simple(name), "文件名无效")?;
     if kind == Picker::Open {
         require(local(&root.join(name), false), "要打开的本地文件不存在")?;
         return Ok(root.join(name));
     }
-    if let Some((_, ext)) = suggested.rsplit_once('.')
-        && !ext.is_empty()
-    {
-        require(
-            name.rsplit_once('.')
-                .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext)),
-            "请保留原扩展名，改后缀不能转换格式",
-        )?;
+    let (stem, ext) = name.rsplit_once('.').ok_or("保存文件名缺少扩展名")?;
+    if let Some((_, original)) = suggested.rsplit_once('.') && !original.is_empty() {
+        require(ext.eq_ignore_ascii_case(original), "改后缀不能转换格式")?;
     }
-    let (stem, ext) = name.rsplit_once('.').unwrap();
     for i in 0..=100 {
         let file = if i == 0 {
             name.to_string()
@@ -388,12 +340,12 @@ impl Dialog {
     }
     pub(in crate::computer) fn hint(&self) -> String {
         if overwrite(&self.title) {
-            return "正在确认是否覆盖已有文件，使用 dialog_button 选择否返回保存框。保留原件，按用户要求选择新名称。".into();
+            return "正在确认是否覆盖已有文件。".into();
         }
         let mode = match self.picker {
             Some(Picker::Folder) => "选择文件夹，只传 location，不要附加文件名",
-            Some(Picker::Open) => "打开指定文件，传目录 location 和含扩展名的 filename",
-            Some(Picker::Save) => "另存为，未要求改名时省略 filename",
+            Some(Picker::Open) => "打开文件，location 为目录，filename 为文件名",
+            Some(Picker::Save) => "另存为，省略 filename 时沿用原名",
             None => "其他提示",
         };
         let buttons = self.buttons.iter().map(|(_, _, s)| s).collect::<Vec<_>>();
@@ -410,9 +362,9 @@ impl Dialog {
         if let Some(kind) = self.picker {
             let mut props = json!({"snapshot_id":snapshot,"location":{"type":"string","description":"downloads、desktop、documents、pictures 或已有绝对目录"},"subfolder":{"type":"string","description":"已存在的子目录，使用 / 分隔"}});
             if kind != Picker::Folder {
-                props["filename"] = json!({"type":"string","description":"含扩展名。保存时用户未指定名称就省略，自动避免覆盖。"});
+                props["filename"] = json!({"type":"string","description":"文件名。保存时包含原扩展名。"});
             }
-            list.push(json!({"type":"function","function":{"name":"dialog_file","description":"在已绑定系统对话框填入完整路径，回读后确认。适用于保存、打开或选择文件夹。已存在的目标文件可通过应用自己的确认框处理。","parameters":{"type":"object","properties":props,"required":["snapshot_id","location"],"additionalProperties":false}}}));
+            list.push(json!({"type":"function","function":{"name":"dialog_file","description":"在已绑定系统对话框填入完整路径，回读后确认。适用于保存、打开或选择文件夹。保存时默认名重复会自动编号，指定重名会报错。","parameters":{"type":"object","properties":props,"required":["snapshot_id","location"],"additionalProperties":false}}}));
         }
         let choices = self.buttons.iter().map(|(_, _, s)| s).collect::<Vec<_>>();
         if !choices.is_empty() {
@@ -550,6 +502,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!("fairy-dialog-test-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("花.png"), b"keep").unwrap();
+        std::fs::write(root.join("图.dxf"), b"data").unwrap();
+        assert_eq!(destination(&root, Picker::Open, Some("图.dxf"), "").unwrap(), root.join("图.dxf"));
+        assert!(destination(&root, Picker::Open, Some("../图.dxf"), "").is_err());
         std::fs::write(root.join("花 (1).png.crdownload"), b"busy").unwrap();
         assert_eq!(
             destination(&root, Picker::Save, None, "花.png").unwrap(),

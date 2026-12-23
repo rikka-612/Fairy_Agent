@@ -114,7 +114,6 @@ pub(super) enum Binding {
 pub(super) fn prepare(
     app: &str,
     saved: Option<WindowTarget>,
-    marked: bool,
 ) -> Result<Binding, String> {
     if let Some(w) = resolve(app, saved).map_err(|reason| {
         if let Ok((name, windows)) = platform::app_windows(app) && !windows.is_empty() {
@@ -123,9 +122,6 @@ pub(super) fn prepare(
         reason
     })? {
         return Ok(Binding::Window(w));
-    }
-    if marked {
-        return Err("没有找到标注所在的窗口。".into());
     }
     // A registered display name and its actual executable can differ. Look
     // again with the verified identity before starting another instance.
@@ -284,7 +280,7 @@ pub(super) async fn navigate(
     let browser = browser_route::brand(browser)
         .ok_or("请用 app_name 指定要打开网址的浏览器。")?;
     let saved = visited.get(&key(browser)).copied().filter(|w| platform::window_geometry(*w).is_ok());
-    let binding = tokio::task::spawn_blocking(move || prepare(browser, saved, false))
+    let binding = tokio::task::spawn_blocking(move || prepare(browser, saved))
         .await.map_err(|e| e.to_string())??;
     crate::live::wait_dispatch(app, task).await?;
     let w = match binding {
@@ -351,7 +347,7 @@ pub(super) async fn destination(
             }
             return platform::named_target(&label, &title).map(Binding::Window);
         }
-        prepare(&label, saved, false)
+        prepare(&label, saved)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -415,7 +411,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         if cfg!(windows) && let Some(name) = f["name"].as_str()
             && name != "hover" && let Some(field) = input_field(name) {
             f["parameters"]["properties"][field]["description"] =
-                json!("默认 foreground。组合键用前台输入。需要后台操作时可指定 background。");
+                json!("默认 foreground。background 指后台投递，仍受窗口焦点和可见性限制。组合键用前台输入。");
         }
         match f["name"].as_str() {
             Some("observe") => {
@@ -525,10 +521,7 @@ mod tests {
         assert_eq!(reopened.resolve("Chrome", Some(saved)).unwrap(), Some(current));
         assert_eq!(resolve("Firefox", Some(current)).unwrap(), Some(current));
         assert!(
-            matches!(prepare("Writer", Some(saved), false), Ok(Binding::Window(w)) if w == saved)
-        );
-        assert!(
-            matches!(prepare("FairyLiveMissingFixture", None, true), Err(e) if e.contains("标注"))
+            matches!(prepare("Writer", Some(saved)), Ok(Binding::Window(w)) if w == saved)
         );
         for bad in [
             "",
@@ -557,7 +550,7 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         let previous = platform::foreground_window();
-        let Binding::Launch { program, identity } = prepare("charmap", None, false).unwrap() else {
+        let Binding::Launch { program, identity } = prepare("charmap", None).unwrap() else {
             panic!("requires Character Map to be closed");
         };
         let w = launch(&program, &identity, &stop).unwrap();
@@ -586,7 +579,7 @@ mod tests {
         }
         assert!(!visible(w));
         assert!(
-            matches!(prepare("charmap.exe", None, false), Ok(Binding::Window(found)) if found == w)
+            matches!(prepare("charmap.exe", None), Ok(Binding::Window(found)) if found == w)
         );
         ensure(w, &stop).unwrap();
         assert!(visible(w));
@@ -595,7 +588,7 @@ mod tests {
             platform::raise_window(front).unwrap();
             assert!(!visible(w));
             assert!(
-                matches!(prepare("charmap", None, false), Ok(Binding::Window(found)) if found == w)
+                matches!(prepare("charmap", None), Ok(Binding::Window(found)) if found == w)
             );
             ensure(w, &stop).unwrap();
             assert!(visible(w));

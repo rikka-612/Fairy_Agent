@@ -17,11 +17,11 @@ export type Edit =
   | { op: "pin" | "remove"; id: string };
 export type Task = {
   id: string; app: string; objective: string; phase: string; question: string;
-  result: string; steps: string[]; acceptance: string[]; target?: string;
+  revision: number; result: string; steps: string[];
 };
 export type View = {
   session: number; sequence: number; current: string | null;
-  feedback?: string; tasks: Task[]; recent: string[]; question: string; pending: number;
+  feedback: string; tasks: Task[]; question: string; pending: number;
   dispatch_held: boolean; activity: "waiting" | "working";
   board: Board;
 };
