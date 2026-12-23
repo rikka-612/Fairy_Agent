@@ -1,11 +1,11 @@
-//! The dialogue owns requirements. The executor reports completed IDs.
+//! The dialogue owns current requirements. The executor reads the session memo.
 use crate::live::Phase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Status { Pending, Done, Unmet, Withdraw }
+enum Status { Pending, Unmet, Withdraw }
 
 #[derive(Serialize)]
 struct Item {
@@ -83,7 +83,6 @@ impl Plan {
     pub(crate) fn summary(&self, result: Option<&str>) -> String {
         let items = self.0.lock().unwrap();
         let lines = result.map(str::to_owned).into_iter().chain(items.iter().filter_map(|i| match i.status {
-            Status::Done if result.is_none() => Some(format!("已完成：{}", i.task)),
             Status::Unmet => Some(format!("未完成：{}（{}）", i.task, i.reason.as_deref().unwrap_or_default())),
             _ => None,
         })).collect::<Vec<_>>();
@@ -109,20 +108,6 @@ impl Todo {
         }
     }
 
-    pub(crate) fn update(&self, args: &Value) -> Result<String, String> {
-        let ids = args["done"].as_array().filter(|a| !a.is_empty()).ok_or("done 填已完成的要求 ID 数组")?;
-        let mut items = self.items.0.lock().unwrap();
-        for id in ids {
-            if !items.iter().any(|i| id.as_u64() == Some(i.id as u64) && matches!(i.status, Status::Pending | Status::Done)) {
-                return Err(format!("要求 {id} 不存在或已撤销、豁免"));
-            }
-        }
-        for item in items.iter_mut().filter(|i| ids.iter().any(|id| id.as_u64() == Some(i.id as u64))) {
-            item.status = Status::Done;
-        }
-        Ok("已记录完成项。".into())
-    }
-
     pub(crate) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
         let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n");
         let items = self.items.0.lock().unwrap();
@@ -134,7 +119,6 @@ impl Todo {
         for i in items.iter() {
             let label = match i.status {
                 Status::Pending => "pending",
-                Status::Done => "已完成",
                 Status::Withdraw => "用户已撤销",
                 Status::Unmet => "用户已同意不做",
             };
@@ -218,16 +202,6 @@ impl Deliveries {
     }
 }
 
-pub(super) fn tool() -> Value {
-    json!({"type":"function","function":{
-        "name":"update_plan",
-        "description":"按实际结果更新清单。",
-        "parameters":{"type":"object","properties":{
-            "done":{"type":"array","items":{"type":"integer","minimum":1},"description":"当前任务中已完成的子项编号。"}
-        },"required":["done"]}
-    }})
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,35 +230,12 @@ mod tests {
 
 
     #[test]
-    fn added_requirements_keep_existing_ids_and_progress() {
-        let t = Todo::default();
-        t.items.apply(serde_json::from_value(json!({"add":["校对正文","校对附录"]})).unwrap());
-        t.update(&json!({"done":[1]})).unwrap();
-        t.items.apply(serde_json::from_value(json!({"add":["先撰写摘要"]})).unwrap());
-        let input = || {
-            let mut messages = vec![];
-            t.remind(&mut messages, "Editor", "");
-            messages[0]["content"].as_str().unwrap().to_owned()
-        };
-        assert!(input().contains("pending [3] 先撰写摘要"));
-        assert!(input().contains("pending [2] 校对附录"));
-        t.update(&json!({"done":[3]})).unwrap();
-        assert!(input().contains("已完成 [3] 先撰写摘要"));
-        assert_eq!(t.items.pending(), "校对附录");
-        assert_eq!(t.items.summary(Some("写完了")), "写完了");
-    }
-
-    #[test]
     fn user_agreed_omissions_keep_their_reason_and_the_actual_result() {
         let t = Todo::default();
         t.items.apply(serde_json::from_value(json!({"add":["甲","乙","丙"]})).unwrap());
         t.items.apply(serde_json::from_value(json!({"withdraw":[2],"unmet":[{"id":3,"reason":"无权限"}]})).unwrap());
-        assert!(t.update(&json!({"done":[2,3]})).is_err());
-        assert!(t.update(&json!({"items":[{"task":"改写","status":"done"}]})).is_err());
-        assert!(t.update(&json!({"unmet":[1]})).is_err());
+        assert_eq!(t.items.pending(), "甲");
         assert_eq!(t.items.phase(), Phase::Partial);
         assert_eq!(t.items.summary(Some("已保存甲")), "已保存甲\n未完成：丙（无权限）");
-        t.update(&json!({"done":[1]})).unwrap();
-        assert_eq!(t.items.summary(None), "已完成：甲\n未完成：丙（无权限）");
     }
 }

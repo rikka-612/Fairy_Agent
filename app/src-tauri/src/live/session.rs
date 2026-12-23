@@ -1,7 +1,7 @@
 //! One serial desktop writer per session. Each task keeps its own execution checkpoint.
 use crate::computer::{LiveCheckpoint, live_todo::Changes};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     sync::{
@@ -138,6 +138,8 @@ pub(super) struct Session {
     pub(super) microphone: Option<String>,
     pub(super) speaking: bool,
     pub(super) dialogue: speech::Dialogue,
+    pub(super) memo: Vec<String>,
+    pub(super) memo_events: VecDeque<Value>,
     pub id: u64,
     foreground: String,
     feedback: String,
@@ -160,6 +162,8 @@ impl Session {
             microphone: None,
             speaking: false,
             dialogue: Default::default(),
+            memo: Default::default(),
+            memo_events: Default::default(),
             foreground,
             feedback: String::new(),
             serial: 0,
@@ -169,6 +173,19 @@ impl Session {
             inbox: None,
             running: None,
         }
+    }
+
+    pub(super) fn memo_input(&self) -> Option<Value> {
+        Some(json!({"备忘录":self.memo,"变化":self.memo_events.front()?}))
+    }
+
+    pub(super) fn finish_memo(&mut self, next: Option<Vec<String>>) {
+        self.memo_events.pop_front();
+        if let Some(next) = next { self.memo = next; }
+    }
+
+    pub(super) fn current_memo(&self) -> &[String] {
+        if self.memo_events.is_empty() { &self.memo } else { &[] }
     }
 
     fn current(&self) -> Option<&Job> {
@@ -225,11 +242,11 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.queue_goal(Changes { create: vec![text.into()], ..Default::default() }, window, None)
+        self.queue_goal(Changes { create: vec![text.into()], ..Default::default() }, window, None).map(|_| ())
     }
 
     fn queue_goal(&mut self, mut changes: Changes, window: Option<crate::computer::WindowTarget>,
-                  responsive: Option<bool>) -> Result<(), String> {
+                  responsive: Option<bool>) -> Result<usize, String> {
         let current = self.current().map(|j| j.id);
         if !changes.order.is_empty() {
             self.jobs.sort_by_key(|j| changes.order.iter().position(|id| *id == j.id).unwrap_or(usize::MAX));
@@ -248,15 +265,17 @@ impl Session {
         if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }
         j.history.todo.items.apply(changes);
         j.card.objective = j.history.todo.items.pending();
+        j.card.result.clear();
+        let id = j.id;
         if target != current && self.current().map(|j| j.id) == current && current.is_some() {
-            return Ok(());
+            return Ok(id);
         }
         self.interrupt();
         if let Some(j) = self.writer() { j.card.phase = Phase::Paused; }
         self.feedback.clear();
         self.board.expire();
         self.inbox = Some(Utterance { responsive, window, ..Default::default() });
-        Ok(())
+        Ok(id)
     }
 
     pub fn poll(&mut self) -> Option<Run> {
@@ -305,7 +324,6 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         j.card.app = self.foreground.clone();
         j.card.phase = Phase::Running;
-        j.card.result.clear();
         j.card.question.clear();
         self.running = Some(InFlight {
             task: j.id,
@@ -345,7 +363,13 @@ impl Session {
         self.microphone = None;
         self.speaking = false;
         self.dialogue.reset_queue();
-        self.park(self.current().map(|j| j.id), Phase::Cancelled);
+        if let Some(j) = self.current() {
+            let task = j.id;
+            self.memo_events.push_back(json!({
+                "任务":task, "本轮目标":j.card.objective, "操作":Phase::Cancelled
+            }));
+            self.park(Some(task), Phase::Cancelled);
+        }
         self.feedback = "已停止。".into();
     }
 
@@ -419,6 +443,10 @@ impl Session {
             return;
         }
         let text = question.unwrap_or_else(|| outcome.unwrap_or_else(|error| error));
+        self.memo_events.push_back(json!({
+            "任务":j.id, "本轮目标":run.goal, "执行端报告":text,
+            "操作记录":j.card.steps, "最近回执":j.history.progress()["receipt"]
+        }));
         j.history.record_reply(&text);
         j.card.phase = status;
         if j.terminal() {

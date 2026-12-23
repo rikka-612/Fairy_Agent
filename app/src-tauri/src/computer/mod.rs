@@ -1408,6 +1408,7 @@ async fn execute_loop(
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
+    let system_one_finish = std::env::var("FAIRY_LIVE_SYSTEMONE_FINISH").as_deref() == Ok("1");
     let mut last_plan = None;
     let mut last_obs: Option<Observation> = None;
     let mut listed_page = None;
@@ -1616,6 +1617,7 @@ async fn execute_loop(
                 }
                 checkpoint.requested = true;
                 checkpoint.memory.project(&mut input, &mut resources, trace);
+                crate::live::append_memo(app, task_id, &mut resources);
                 checkpoint.todo.remind(&mut input, target_app, &resources);
             }
             let menu = if is_live {
@@ -1649,7 +1651,7 @@ async fn execute_loop(
                             ("operation", "根据当前画面和回执，用户要求的操作还有没做完的吗？"),
                             ("reply", "用户是否要求提供具体信息或回答问题？"),
                         ], "否",
-                        || live_prompt::effect(goal, &msgs[previous?..], snapshot)) =>
+                        || live_prompt::effect(goal, &msgs[previous?..], snapshot)), if system_one_finish =>
                             Outcome::Answer("已完成。".into()),
                 };
                 return observer.unguided(output);
@@ -2608,15 +2610,6 @@ async fn execute_loop(
                             if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
-                        "update_plan" if is_live => {
-                            match checkpoint.todo.update(&args) {
-                                Ok(message) => {
-                                    trace.record("plan_updated",json!({"id":c.id}), || json!({"todo":checkpoint.todo}));
-                                    (true, message)
-                                }
-                                Err(e) => (false,e)
-                            }
-                        }
                         "request_advice" if is_live => {
                             let receipts=msgs.iter().rev().filter(|m|m["role"]=="tool")
                                 .filter_map(|m|m["content"].as_str()).take(6)
@@ -2807,7 +2800,7 @@ async fn execute_loop(
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
                         *checkpoint.receipt.lock().unwrap() = json!({
                             "app":target_app, "tool":c.name, "ok":ok,
-                            "result":tool_out.lines().next().map(|line| line.chars().take(200).collect::<String>())
+                            "result":tool_out.chars().take(200).collect::<String>()
                         });
                     }
                     if step.number != 0 && ok {

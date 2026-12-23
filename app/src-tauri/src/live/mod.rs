@@ -85,6 +85,42 @@ impl Host {
     }
 }
 
+pub(crate) fn append_memo(app: &AppHandle, key: &str, resources: &mut String) {
+    let service = app.state::<Service>();
+    let host = service.0.lock().unwrap();
+    if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
+        let memo = s.current_memo();
+        if !memo.is_empty() {
+            resources.push_str(&format!("\n会话备忘录\n{}", memo.join("\n")));
+        }
+    }
+}
+
+// The event being processed stays at the front until its result is applied.
+async fn maintain_memo(app: AppHandle, session: u64, mut input: serde_json::Value) {
+    let st = app.state::<App>();
+    let service = app.state::<Service>();
+    loop {
+        let cfg = st.turn_cfg.lock().unwrap().clone();
+        let started = std::time::Instant::now();
+        let messages = vec![
+            json!({"role":"system","content":r#"维护 Fairy 的备忘录。根据用户意图和实际操作回执，列出仍需跨轮完成的用户任务及原要求。即时操作通常无需记录。返回 JSON {"memo":["任务及要求"]}，无待办为 {"memo":[]}。"#}),
+            json!({"role":"user","content":input.to_string()}),
+        ];
+        let next = st.llm.complete_json(&cfg, &cfg.model, messages).await
+            .and_then(|mut v| serde_json::from_value(v["memo"].take()).ok());
+        let ok = next.is_some();
+        let mut host = service.0.lock().unwrap();
+        let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
+        s.finish_memo(next);
+        Trace::session(session).record("memo_updated", json!({
+            "ok":ok,"duration_ms":started.elapsed().as_millis()
+        }), || json!({"event":input["变化"],"memo":s.memo}));
+        let Some(next) = s.memo_input() else { return };
+        input = next;
+    }
+}
+
 /// Ask for a different route inside the same job. Only the executor can act;
 /// this advice cannot replace the user's goal or enqueue another job.
 pub(crate) async fn replan(
@@ -135,13 +171,14 @@ fn transact(
     update: impl FnOnce(&mut Session) -> Result<(), String>,
 ) -> Result<View, String> {
     let service = app.state::<Service>();
-    let (view, run) = {
+    let (view, run, memo) = {
         let mut host = service.0.lock().unwrap();
         let s = host
             .session
             .as_mut()
             .filter(|s| s.id == session)
             .ok_or("协作会话已结束")?;
+        let idle = s.memo_events.is_empty();
         update(s)?;
         let run = s.poll();
         let view = s.view();
@@ -152,11 +189,14 @@ fn transact(
                 && app.get_webview_window("live-bar").is_some(),
             std::sync::atomic::Ordering::Release,
         );
-        (view, run)
+        (view, run, if idle { s.memo_input() } else { None })
     };
     service.1.notify_waiters();
     let _ = app.emit("live:state", &view);
     dispatch(app, session, run);
+    if let Some(input) = memo {
+        tauri::async_runtime::spawn(maintain_memo(app.clone(), session, input));
+    }
     Ok(view)
 }
 

@@ -33,7 +33,6 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
     assert!(state.get("requests").is_none());
     assert_eq!(second.goal, "在报告的最后一页放一张图");
     assert_eq!(state["items"][0]["status"], "withdraw");
-    second.checkpoint.todo.update(&json!({"done":[2]})).unwrap();
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();
     let third = s.poll().unwrap();
@@ -190,8 +189,6 @@ fn interruption_keeps_progress_until_the_user_resumes() {
     assert_eq!(next.goal, "查找资料");
     assert_eq!(next.checkpoint.todo.other_tasks, ["编辑报告"]);
     assert!(!s.view().tasks[0].steps.iter().any(|x| x.contains("旧操作")));
-    assert!(next.checkpoint.todo.update(&json!({"done":[2]})).is_err());
-    next.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     s.finish(next, Ok("查到资料".into()));
     assert!(s.poll().is_none());
     let a = s.hear("mic", "继续编辑报告".into(), None).unwrap();
@@ -200,7 +197,6 @@ fn interruption_keeps_progress_until_the_user_resumes() {
     assert_eq!(resumed.goal, "编辑报告");
     assert_eq!(resumed.checkpoint.todo.task, 1);
     assert_eq!(resumed.checkpoint.todo.items.pending(), "编辑报告");
-    resumed.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     s.finish(resumed, Ok("报告已完成".into()));
     assert!(s.poll().is_none());
     assert!(s.view().current.is_none());
@@ -217,7 +213,6 @@ fn new_and_resumed_tasks_keep_their_own_target() {
     s.enqueue("查资料".into()).unwrap();
     s.finish(new, Err("中断".into()));
     let other = s.poll().unwrap();
-    other.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     s.finish(other, Ok("查完".into()));
     assert_eq!(s.view().order, ["2", "1"]);
     let input = s.hear("mic", "继续编辑报告".into(), None).unwrap();

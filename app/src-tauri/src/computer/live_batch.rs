@@ -537,7 +537,7 @@ mod tests {
             let name = f["name"].as_str().unwrap();
             let props = &f["parameters"]["properties"];
             assert!(props.get("memo").is_none(), "{name}");
-            assert_eq!(props.get("done").is_some(), name == "update_plan", "{name}");
+            assert!(props.get("done").is_none(), "{name}");
             assert_eq!(props.get("summary").is_some(), name == "finish", "{name}");
         }
     }
@@ -594,15 +594,6 @@ mod tests {
                 ..Default::default()
             };
             assert!(super::parts(&call).is_err());
-        }
-    }
-
-    #[test]
-    fn finish_and_update_plan_have_independent_arguments() {
-        for (name, args) in [("finish", json!({"summary":"完成"})), ("update_plan", json!({"done":[1]}))] {
-            let call = ToolCall { name:name.into(), args:args.to_string(), ..Default::default() };
-            let steps = dispatch(&[call], true);
-            assert_eq!(steps[0].args(&[]).unwrap(), args);
         }
     }
 
@@ -667,15 +658,14 @@ mod tests {
     }
 
     #[test]
-    fn plan_can_share_a_batch_with_work_and_a_switch() {
+    fn work_and_a_switch_can_share_a_batch() {
         let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
-            {"tool":"update_plan","args":{"done":[1]}},
             {"tool":"web_image","args":{"action":"stage","index":1}},
             {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
         ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, true);
         let names: Vec<_> = batch.iter().map(|s| s.call.name.as_str()).collect();
-        assert_eq!(names, ["update_plan", "web_image", "switch_app"]);
-        assert_eq!(batch[2].args(&[]).unwrap()["app_name"], "PowerPoint");
+        assert_eq!(names, ["web_image", "switch_app"]);
+        assert_eq!(batch[1].args(&[]).unwrap()["app_name"], "PowerPoint");
     }
 }

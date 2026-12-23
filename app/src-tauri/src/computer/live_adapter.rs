@@ -91,7 +91,7 @@ impl LiveCheckpoint {
     }
 
     pub(crate) fn progress(&self) -> Value {
-        json!({"memo":self.memory.notes.lock().unwrap().back(),
+        json!({"note":self.memory.notes.lock().unwrap().back(),
             "receipt":*self.receipt.lock().unwrap()})
     }
 
@@ -393,14 +393,14 @@ mod tests {
         b.todo.task = 2;
         b.use_resources(&[], "");
         assert!(live_context::handoff(&b.edits, &b.visited).0.is_empty());
-        assert!(b.messages.is_empty() && b.progress()["memo"].is_null());
+        assert!(b.messages.is_empty() && b.progress()["note"].is_null());
         b.use_resources(&[1], "");
         assert!(live_context::handoff(&b.edits, &b.visited).0.contains(&id));
         b.edits.lock().unwrap().images.store("file", "第二份素材".into(), vec![2]);
         a.use_resources(&[], "");
         let resources = live_context::handoff(&a.edits, &a.visited).0;
         assert!(resources.contains(&id) && !resources.contains("第二份素材"));
-        assert_eq!(a.progress()["memo"], "第一份笔记");
+        assert_eq!(a.progress()["note"], "第一份笔记");
         assert_eq!(a.messages[0]["content"], "第一份回执");
         let run = a.take_for_run();
         *run.receipt.lock().unwrap() = json!({"ok":false,"result":"保存失败"});

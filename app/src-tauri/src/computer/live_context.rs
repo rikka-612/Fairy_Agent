@@ -70,7 +70,6 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
-    tools.push(super::live_todo::tool());
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
@@ -160,7 +159,7 @@ mod tests {
         let menu = super::menu(&mut all, &cp.loaded_tools);
         let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
         assert!(has(&menu, "observe") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
-        assert!(has(&menu, "update_plan"));
+        assert!(!has(&all, "update_plan"));
         assert!(!has(&menu, "qr_make"));
         let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
         let batch = &tool("run_steps")["function"];
@@ -193,7 +192,6 @@ mod tests {
         for browser in [false, true] {
             let tools = super::super::desktop_request(if browser {"Chrome"} else {"Editor"}, "read",
                 super::super::DesktopMode::Live {shared:crate::kit::shared_builtins()}).1;
-            assert!(tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "update_plan"));
             for tool in tools.as_array().unwrap() {
                 let params = &tool["function"]["parameters"];
                 for key in params["required"].as_array().into_iter().flatten() {

@@ -22,7 +22,7 @@ struct Decision {
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话，桌面执行器负责操作电脑。语音转写可能有误，保留用户指定的数字、标识和原文。
 只输出本次变化的 JSON。旁聊和噪声返回 {}。reply 是直接给用户的答复，不会执行操作。
 新任务 {"create":["用户要求"]} 排在前面。修改任务 {"task":任务编号,"add":["新增要求"],"withdraw":[撤销的要求编号]}。未改动的项保留。unmet 为用户已同意不做的项 [{"id":要求编号,"reason":"原因"}]。
-order 调整已有任务的编号顺序，references 是素材来源任务编号。action 的 pause、cancel 暂停或取消当前任务，resume 继续 task 指定的任务，省略编号则继续当前任务。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
+order 调整已有任务的编号顺序，references 是素材来源任务编号。action 是字符串，pause 暂停、cancel 取消、resume 继续。task 是独立的任务编号字段，省略时指当前任务。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
 
 #[derive(Default)]
 pub(in crate::live) struct Dialogue {
@@ -138,7 +138,8 @@ impl Session {
                     json!({"task":j.id,"phase":j.card.phase,"plan":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
-        json!({"current":task,"other_tasks":others,"waiting_for":self.question(),"last_result":self.last_result()})
+        json!({"current":task,"other_tasks":others,"waiting_for":self.question(),
+            "last_result":self.last_result(),"memo":self.current_memo()})
     }
     fn voice_input(&self) -> Option<Input> {
         let q = &self.dialogue;
@@ -221,13 +222,25 @@ impl Session {
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
         }
-        if !d.changes.is_empty() || d.action == Some(Action::Resume) {
-            if let Err(error) = self.queue_goal(d.changes, turn.target, d.responsive) {
-                self.feedback = error.clone();
-                return Some(error);
-            }
+        let task = if !d.changes.is_empty() || d.action == Some(Action::Resume) {
+            let id = match self.queue_goal(d.changes, turn.target, d.responsive) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.feedback = error.clone();
+                    return Some(error);
+                }
+            };
             #[cfg(any(windows, target_os = "macos"))]
             if let Some(line) = self.inbox.as_mut() { line.warmup = turn.warmup.take(); }
+            Some(id)
+        } else {
+            d.action.and(current)
+        };
+        if let Some(j) = task.and_then(|id| self.jobs.iter().find(|j| j.id == id)) {
+            self.memo_events.push_back(json!({
+                "用户":turn.text, "任务":j.id, "本轮目标":j.card.objective,
+                "操作":d.action, "原任务":current
+            }));
         }
         let reply = match d.action {
             Some(Action::Pause | Action::Cancel) if current.is_none() => "当前没有进行中的任务。",
@@ -262,7 +275,7 @@ fn omni_settings() -> Value {
             "description":"把用户的任务变化交给桌面执行器。要求可以包含画面中指代的对象。回执是任务状态。",
             "parameters":{"type":"object","properties":{
                 "create":list("新任务的要求","string"),
-                "task":{"description":"要修改或恢复的任务编号，省略时指 current。任务结束后 current 为空。","type":"integer"},
+                "task":{"description":"要修改或恢复的任务编号，省略时指 current。","type":"integer"},
                 "add":list("给 task 指定的已有任务追加要求","string"),
                 "withdraw":list("撤回的要求编号","integer"),
                 "order":list("任务编号顺序","integer"),
@@ -517,6 +530,39 @@ mod tests {
     }
 
     #[test]
+    fn memo_follows_accepted_turns_without_holding_or_restarting_the_writer() {
+        let mut s = Session::new(1, "PowerPoint".into());
+        let a = s.hear("keyboard", "做十页".into(), None).unwrap();
+        let revision = omni_output(&call(r#"{"withdraw":[1],"add":["做五页课件"]}"#)).0;
+        s.queue_turn("mic", "改成五页".into(), None, revision);
+        s.apply_ready();
+        assert!(s.memo_input().is_none());
+        s.resolve_voice(a.id, Ok(r#"{"create":["做十页课件"]}"#));
+        let run = s.poll().unwrap();
+        assert_eq!(run.goal, "做五页课件");
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        assert_eq!(s.memo_input().unwrap()["变化"]["本轮目标"], "做十页课件");
+        s.finish_memo(Some(vec!["十页课件".into()]));
+        let next = s.memo_input().unwrap();
+        assert_eq!(next["变化"]["用户"], "改成五页");
+        assert_eq!(next["备忘录"], json!(["十页课件"]));
+        assert!(s.current_memo().is_empty());
+        s.finish_memo(Some(vec!["五页科普讲义".into()]));
+        assert_eq!(s.task_context()["memo"], json!(["五页科普讲义"]));
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        s.step(&run.key, "新建演示文稿", None);
+        s.step(&run.key, "新建演示文稿", Some(true));
+        s.finish(run, Ok("已完成".into()));
+        let report = &s.memo_input().unwrap()["变化"];
+        assert_eq!(report["操作记录"][0], "工具返回成功 新建演示文稿");
+        assert_eq!(report["执行端报告"], "已完成");
+        s.finish_memo(None);
+        assert_eq!(s.task_context()["memo"], json!(["五页科普讲义"]));
+        assert!(s.poll().is_none());
+        assert!(Session::new(2, String::new()).current_memo().is_empty());
+    }
+
+    #[test]
     fn omni_combines_text_and_tool_and_reports_when_nothing_was_paused() {
         let mut output = call(r#"{"action":"pause","task":1}"#);
         output.as_array_mut().unwrap().insert(0,json!({"type":"message","content":[{"text":"好，暂停。"}]}));
@@ -559,7 +605,6 @@ mod tests {
     #[test]
     fn a_change_after_completion_reports_missing_target_or_updates_the_named_task() {
         let (mut s, r) = start();
-        r.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
         s.finish(r, Ok("已完成".into()));
         let missing = omni_output(&call(r#"{"add":["改成 PDF"]}"#)).0;
         s.queue_turn("mic", "改成 PDF".into(), None, missing);
@@ -571,6 +616,9 @@ mod tests {
         let next = s.poll().unwrap();
         assert_eq!(next.checkpoint.todo.task, 1);
         assert_eq!(next.goal, "改成 PDF");
+        let mut input = vec![];
+        next.checkpoint.todo.remind(&mut input, "PowerPoint", "");
+        assert!(!input[0]["content"].as_str().unwrap().contains("已完成"));
     }
 
     #[test]
@@ -688,7 +736,6 @@ mod tests {
         s.resolve_voice(first.id, Ok(r#"{"create":["打开清华邮箱"]}"#));
         let r = s.poll().unwrap();
         assert_eq!(r.goal, "打开清华邮箱");
-        r.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
         s.finish(r, Ok("已打开邮箱页面".into()));
         let ask = s.hear("mic", "登录吧".into(), None).unwrap();
         s.resolve_voice(ask.id, Ok(r#"{"reply":"我这就点登录"}"#));
