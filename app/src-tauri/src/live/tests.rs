@@ -183,8 +183,8 @@ fn final_answer_closes_only_the_task_and_preserves_dialogue() {
 fn interruption_keeps_progress_until_the_user_resumes() {
     let (mut s, mut run) = begin();
     run.checkpoint.record_reply("已校对第一节");
-    let a = s.hear("mic", "先查找资料".into(), None).unwrap();
-    s.resolve_voice(a.id, Ok(r#"{"create":["查找资料"]}"#));
+    let a = s.hear("mic", "暂停编辑，先查找资料".into(), None).unwrap();
+    s.resolve_voice(a.id, Ok(r#"{"action":"pause","create":["查找资料"]}"#));
     s.step(&run.key, "旧操作回执", Some(true));
     s.finish(run, Err("已中断".into()));
     let mut next = s.poll().unwrap();

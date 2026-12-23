@@ -331,10 +331,12 @@ impl Session {
             run.stop.store(true, Ordering::SeqCst);
         }
     }
-    fn park(&mut self, phase: Phase) {
-        self.inbox = None;
-        self.interrupt();
-        if let Some(j) = self.jobs.iter_mut().find(|j| !j.terminal()) {
+    fn park(&mut self, task: Option<usize>, phase: Phase) {
+        if self.current().map(|j| j.id) == task {
+            self.inbox = None;
+            self.interrupt();
+        }
+        if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == task) {
             j.card.phase = phase;
             j.card.question.clear();
             if phase == Phase::Cancelled { j.history = LiveCheckpoint::default(); }
@@ -346,7 +348,7 @@ impl Session {
         self.microphone = None;
         self.speaking = false;
         self.dialogue.reset_queue();
-        self.park(Phase::Cancelled);
+        self.park(self.current().map(|j| j.id), Phase::Cancelled);
         self.feedback = "已停止。".into();
     }
 

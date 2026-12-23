@@ -190,23 +190,19 @@ impl Session {
             self.dialogue.last_reply = Some(json!({"turn":turn.id,"reply":reply}));
             self.feedback = reply.to_owned();
         }
+        let current = self.current().map(|j| j.id);
         if !d.changes.is_empty() || d.action == Some(Action::Resume) {
             self.queue_goal(d.changes, turn.target, d.responsive);
             #[cfg(any(windows, target_os = "macos"))]
             if let Some(line) = self.inbox.as_mut() { line.warmup = turn.warmup; }
         }
-        match d.action {
-            Some(Action::Pause) => {
-                self.park(Phase::Paused);
-                return Some("已暂停，进度已保留。".into());
-            }
-            Some(Action::Cancel) => {
-                self.park(Phase::Cancelled);
-                return Some("已取消当前任务。".into());
-            }
-            _ => {}
-        }
-        (!reply.is_empty()).then(|| reply.to_owned())
+        let (phase, notice) = match d.action {
+            Some(Action::Pause) => (Phase::Paused, "已暂停，进度已保留。"),
+            Some(Action::Cancel) => (Phase::Cancelled, "已取消当前任务。"),
+            _ => return (!reply.is_empty()).then(|| reply.to_owned()),
+        };
+        self.park(current, phase);
+        Some(notice.into())
     }
 }
 
@@ -221,11 +217,7 @@ mod tests {
     }
     fn send(s: &mut Session, text: &str, action: &str) -> Option<String> {
         let input = s.hear("mic", text.into(), None).unwrap();
-        s.resolve_voice(
-            input.id,
-            Ok(&json!({"action":action}).to_string()),
-        )
-        .1
+        s.resolve_voice(input.id, Ok(&json!({"action":action}).to_string())).1
     }
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
