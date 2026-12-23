@@ -1008,32 +1008,38 @@ impl Llm {
     /// chooses directly, without a client-side probability threshold.
     pub(crate) async fn system_one(
         &self, cfg: &Config, trace: crate::live::trace::Trace<'_>,
-        question: &str, state: impl FnOnce() -> Option<Value>,
+        questions: &[(&str, &str)], expected: &str, state: impl FnOnce() -> Option<Value>,
     ) -> Option<()> {
         let route = cfg.providers.get("systemone")?;
-        let choice = self.system_choice(route, trace, question, state()?, json!({"是":null,"否":null})).await.ok()?;
-        (choice == "是").then_some(())
+        let answers = self.system_choices(route, trace, questions, state()?, json!({"是":null,"否":null})).await.ok()?;
+        questions.iter().all(|&(name, _)| answers[name] == expected).then_some(())
     }
 
-    pub(crate) async fn system_choice(
+    pub(crate) async fn system_choices(
         &self, route: &ProviderAccount, trace: crate::live::trace::Trace<'_>,
-        question: &str, state: Value, criteria: Value,
-    ) -> Result<String, String> {
+        questions: &[(&str, &str)], state: Value, criteria: Value,
+    ) -> Result<Value, String> {
         let started = std::time::Instant::now();
+        let mut prompts = json!({});
+        for &(name, instructions) in questions {
+            prompts[name] = json!({"type":"choice","instructions":instructions,"criteria":criteria});
+        }
         let result = async {
             self.http(route).post(format!("{}/systemone", route.base_url.trim_end_matches('/')))
                 .bearer_auth(&route.api_key).header("ark-beta-systemone-api", "true")
                 .json(&json!({
-                    "model":"doubao-seed-2-1-lite-260915", "state":state,
-                    "questions":{"proposal":{"type":"choice","instructions":question,
-                        "criteria":criteria}}
+                    "model":"doubao-seed-2-1-lite-260915", "state":state, "questions":prompts
                 })).send().await?.error_for_status()?.json::<Value>().await
         }.await;
-        let choice = result.as_ref().ok().and_then(|v| v["answers"]["proposal"]["choice"].as_str());
+        let mut choices = json!({});
+        if let Ok(response) = &result {
+            for &(name, _) in questions {
+                choices[name] = response["answers"][name]["choice"].clone();
+            }
+        }
         trace.event("system_one", json!({"duration_ms":started.elapsed().as_millis(),
-            "choice":choice, "error":result.as_ref().err().map(ToString::to_string)}));
-        result.as_ref().map_err(|e| e.to_string())?;
-        choice.map(str::to_owned).ok_or_else(|| "SystemOne 未返回选择".into())
+            "choice":choices.get("proposal").unwrap_or(&choices), "error":result.as_ref().err().map(ToString::to_string)}));
+        result.map(|_| choices).map_err(|e| e.to_string())
     }
 
     /// Open (or refresh) a pooled TLS connection while the user is still typing.

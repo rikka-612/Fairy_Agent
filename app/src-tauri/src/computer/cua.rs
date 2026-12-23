@@ -1234,8 +1234,9 @@ impl Driver {
         for e in &elements {
             criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
         }
-        let choice = st.llm.system_choice(&route, crate::live::trace::Trace::run(Some(task)),
-            "哪个控件与目标匹配？", json!({"name":name,"role":params.get("role")}), criteria).await?;
+        let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)),
+            &[("proposal", "哪个控件与目标匹配？")], json!({"name":name,"role":params.get("role")}), criteria).await?;
+        let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
         let id = choice.parse::<usize>().ok();
         let selected = elements.iter().find(|e| Some(e.id) == id)
             .ok_or_else(|| format!("没有匹配的控件「{name}」"))?;

@@ -359,7 +359,7 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
                 _=>Err("provider")
             },
             Some(())=st.llm.system_one(&cfg, Trace::session(session).request(id),
-                "结合对话和当前任务，用户这句原话可以完整地作为交给 Fairy 的独立新桌面任务吗？",
+                &[("proposal", "结合对话和当前任务，用户这句原话可以完整地作为交给 Fairy 的独立新桌面任务吗？")], "是",
                 || Some(input.context.clone())) => Ok(json!({"create":[input.context["speech"]]}).to_string()),
         };
         let mut outcome = (None, None);

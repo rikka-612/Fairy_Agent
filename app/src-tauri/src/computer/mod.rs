@@ -1645,7 +1645,10 @@ async fn execute_loop(
                         output
                     },
                     Some(()) = st.llm.system_one(&cfg, trace,
-                        "依据回执和当前画面，用户要求的结果是否都已实际生效，且回复「已完成。」就足够？",
+                        &[
+                            ("operation", "根据当前画面和回执，用户要求的操作还有没做完的吗？"),
+                            ("reply", "用户是否要求提供具体信息或回答问题？"),
+                        ], "否",
                         || live_prompt::effect(goal, &msgs[previous?..], snapshot)) =>
                             Outcome::Answer("已完成。".into()),
                 };
