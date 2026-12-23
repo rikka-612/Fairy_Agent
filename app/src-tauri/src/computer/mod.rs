@@ -1542,9 +1542,10 @@ async fn execute_loop(
         let mut resume = None;
         let mut flight = None;
         let mut decision_frame = None;
+        let automatic_read = refresh.is_some();
         let stream = async {
             if let Some(read) = refresh.take() {
-                trace.event("forced_observation", json!({"snapshot": snapshot_id}));
+                trace.event("window_refresh", json!({"snapshot": snapshot_id}));
                 return Ok(read);
             }
             #[cfg(windows)]
@@ -1660,7 +1661,7 @@ async fn execute_loop(
                 return Err("已停止".into());
             }
         };
-        if is_live && resume.is_none() {
+        if is_live && !automatic_read && resume.is_none() {
             let status = match &result {
                 Ok(Outcome::Answer(_)) => "answer",
                 Ok(Outcome::Tools { .. }) => "tools",
@@ -1747,7 +1748,7 @@ async fn execute_loop(
                 let assistant_index=msgs.len();
                 let model_started=started;
                 failures = 0;
-                if resume.is_none() && checkpoint.pending_batch.is_none() {
+                if !automatic_read && resume.is_none() {
                     if is_live { checkpoint.todo.pace(&calls); }
                     msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                     observer.ahead.start(&st, &calls, &msgs, &round_tools);
@@ -1773,7 +1774,9 @@ async fn execute_loop(
                 } else { live_batch::dispatch(&calls, is_live) }.into_iter().peekable();
                 while let Some(mut step) = pending.next() {
                     // A read between inputs belongs to the original tool receipt.
-                    if let Some(batch) = &checkpoint.pending_batch { step.parent = batch.parent.clone(); }
+                    if automatic_read {
+                        step.parent = checkpoint.pending_batch.as_ref().map(|b| b.parent.clone());
+                    }
                     // The total is unknown until the final envelope arrives.
                     if flight.is_some() {step.total=0;}
                     let idx = step.index;
@@ -1826,7 +1829,7 @@ async fn execute_loop(
                     if stop.load(Ordering::SeqCst) {
                         return Err("已停止".into());
                     }
-                    if !ui_part || step.number == 1 { steps += 1; }
+                    if !automatic_read && (!ui_part || step.number == 1) { steps += 1; }
                     checkpoint.steps = steps;
                     if steps > MAX_STEPS {
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
@@ -1844,10 +1847,15 @@ async fn execute_loop(
                         step.readback(&mut args)
                     } else { None };
                     observer.before_tool();
-                    let step_id = execution_step("cu", round, &c.id);
-                    let step_label = format_step(&c.name, &args);
                     let started = std::time::Instant::now();
-                    push_step(app, task_id, &step_id, &step_label);
+                    let step_id = (!automatic_read).then(|| {
+                        let id = execution_step("cu", round, &c.id);
+                        push_step(app, task_id, &id, &format_step(&c.name, &args));
+                        id
+                    });
+                    let finish_step = |ok, ms| {
+                        if let Some(id) = &step_id { end_step(app, task_id, id, ok, ms); }
+                    };
 
                     let mut next_image: Option<String> = None;
                     let reference = if is_live && matches!(c.name.as_str(), "web_image" | "image_asset") {
@@ -1862,7 +1870,7 @@ async fn execute_loop(
                     let mut native_receipt = false;
                     if tool.is_none() || (interrupted && (!is_live || step.number > 1 || window_bound)) {
                         interrupted = true;
-                        end_step(app, task_id, &step_id, false, 0);
+                        finish_step(false, 0);
                         if tool.is_none() {
                             skipped("tool_unavailable", None);
                             step.reply(msgs, "该工具当前不可用。");
@@ -1879,7 +1887,7 @@ async fn execute_loop(
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
                     {
                         skipped("foreground_changed", None);
-                        end_step(app, task_id, &step_id, false, 0);
+                        finish_step(false, 0);
                         step.reply(msgs, format!("前台窗口已变为 {name}，本步未执行。"));
                         checkpoint.next_window = Some((name, w));
                         interrupted = true;
@@ -1887,7 +1895,7 @@ async fn execute_loop(
                     }
                     if window_bound
                         && let Err(e) = live_window::before_tool(app, task_id, surface, last_obs.as_ref().map(|o|o.target), stop).await {
-                        end_step(app, task_id, &step_id, false, started.elapsed().as_millis() as u64);
+                        finish_step(false, started.elapsed().as_millis() as u64);
                         skipped("window_guard", Some(&e));
                         if root.map(live_window::active) != surface && !stop.load(Ordering::SeqCst) {
                             interrupted = true;
@@ -1900,7 +1908,7 @@ async fn execute_loop(
                     }
                     if window_bound && root.map(live_window::active) != surface {
                         interrupted = true;
-                        end_step(app, task_id, &step_id, false, 0);
+                        finish_step(false, 0);
                         skipped("dialog_changed_during_focus", None);
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
@@ -1995,7 +2003,7 @@ async fn execute_loop(
                             if is_live {
                                 let status = checkpoint.todo.items.phase();
                                 let text = checkpoint.todo.items.summary(Some(summary));
-                                end_step(app, task_id, &step_id, true, started.elapsed().as_millis() as u64);
+                                finish_step(true, started.elapsed().as_millis() as u64);
                                 terminal(true, &text);
                                 step.reply(msgs, "本轮已结束。");
                                 trace.record("finish_reported", json!({"id": c.id, "status":status}),
@@ -2003,7 +2011,7 @@ async fn execute_loop(
                                 return Ok(text);
                             }
                             let verdict = progress.review(summary);
-                            end_step(app, task_id, &step_id, matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
+                            finish_step(matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
                             let Some(hint) = verdict? else { return Ok(summary.to_owned()); };
                             step.reply(msgs, hint);
                             interrupted = true;
@@ -2363,7 +2371,7 @@ async fn execute_loop(
                                 checkpoint.question = Some(question.to_owned());
                                 terminal(true, question);
                                 step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
-                                end_step(app, task_id, &step_id, true, 0);
+                                finish_step(true, 0);
                                 return Ok(question.to_owned());
                             }
                             (false, "请明确需要用户回答的问题。".into())
@@ -2756,7 +2764,7 @@ async fn execute_loop(
                     }
                     // Keep failed batches and old window actions stopped across independent calls.
                     interrupted |= !ok || switched;
-                    end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
+                    finish_step(ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
                     observer.annotate(&c.name, &mut tool_out);
                     if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
@@ -2792,7 +2800,7 @@ async fn execute_loop(
                     if !is_live && personal && !dialog && matches!(c.name.as_str(), "observe" | "run_steps") {
                         tool_out = browser_route::compact_preview(tool_out);
                     }
-                    if is_live {
+                    if is_live && !automatic_read {
                         if ok { checkpoint.deliveries.record(&c.name, &args, &fields); }
                         *checkpoint.receipt.lock().unwrap() = json!({
                             "app":target_app, "tool":c.name, "ok":ok,

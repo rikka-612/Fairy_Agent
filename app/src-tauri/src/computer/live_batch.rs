@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub(super) struct Step {
     pub index: usize,
     pub call: Box<ToolCall>,
-    pub parent: Arc<ToolCall>,
+    pub parent: Option<Arc<ToolCall>>,
     pub number: usize,
     pub total: usize,
     error: Option<String>,
@@ -23,7 +23,7 @@ impl Step {
     // Read once, after the last input or wait, on the resulting window.
     pub fn readback(&self, args: &mut Value) -> Option<Value> {
         let requested = match self.call.name.as_str() {
-            "wait" => self.parent.json().get("observe").cloned(),
+            "wait" => self.parent.as_ref()?.json().get("observe").cloned(),
             "run_steps" if self.number > 0 => args.as_object_mut()?.insert("observe".into(), json!(false)),
             _ => return None,
         };
@@ -75,8 +75,12 @@ impl Step {
     }
 
     pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
-        let id = &self.parent.id;
         let text = content.as_ref();
+        let Some(parent) = &self.parent else {
+            messages.push(json!({"role":"user","content":format!("窗口状态（数据）\n{text}")}));
+            return;
+        };
+        let id = &parent.id;
         let line = match (self.number, self.total) {
             _ if self.call.id == *id || (self.number, self.total) == (1, 1) => {
                 messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
@@ -132,7 +136,7 @@ fn resolve(v: &mut Value, outputs: &[Value]) -> Result<(), String> {
 
 // UI-only batches keep the driver's selectors, waits, assertions and diff.
 // Explicit tool calls can also use the same ordered list as ordinary actions.
-fn ui_action(name: &str) -> bool {
+pub(super) fn ui_action(name: &str) -> bool {
     matches!(
         name,
         "click"
@@ -194,14 +198,10 @@ fn action(step: &Value) -> Option<&str> {
 }
 
 fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
-    if !matches!(call.name.as_str(), "run_steps" | "click" | "set_value") {
+    if call.name != "run_steps" {
         return Ok(None);
     }
     let mut args = call.json();
-    if call.name != "run_steps" {
-        if !args["name"].is_string() { return Ok(None); }
-        args = json!({"steps":[{(call.name.as_str()):args}]});
-    }
     let Some(Value::Array(steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
         return Ok(None);
     };
@@ -281,7 +281,7 @@ impl Continuation {
         if tail.len() + outputs.len() != step.total {
             return None;
         }
-        Some(Self { parent: step.parent.clone(), outputs, tail })
+        Some(Self { parent: step.parent.clone()?, outputs, tail })
     }
 
     pub fn resume(&mut self) -> Vec<Step> {
@@ -313,7 +313,7 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
                         index,
-                        parent: parent.clone(),
+                        parent: Some(parent.clone()),
                         call: Box::new(child),
                         number: i + 1,
                         total,
@@ -322,19 +322,10 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
                 }
             }
             other => {
-                let mut call = parent.clone();
-                if direct {
-                    match parent.name.as_str() {
-                        "click" if parent.json()["ref_id"].is_u64() => call.name = "ax_press".into(),
-                        "set_value" => call.name = "ax_set_value".into(),
-                        "hotkey" => call.name = "send_hotkey".into(),
-                        _ => {}
-                    }
-                }
                 out.push(Step {
                     index,
-                    parent: Arc::new(parent.clone()),
-                    call: Box::new(call),
+                    parent: Some(Arc::new(parent.clone())),
+                    call: Box::new(parent.clone()),
                     number: 0,
                     total: 1,
                     error: other.err(),
@@ -429,39 +420,30 @@ mod tests {
     }
 
     #[test]
-    fn named_click_uses_the_batch_selector_and_pixel_click_stays_direct() {
-        let click = |args: Value| ToolCall { name: "click".into(), args: args.to_string(), ..Default::default() };
-        let target = json!({"name":"确定","role":"button","snapshot_id":7});
-        let calls = [click(target.clone()), click(json!({"x":100,"y":300}))];
-        let steps = dispatch(&calls, true);
-        assert_eq!(steps[0].call.name, "run_steps");
-        let mut args = steps[0].args(&[]).unwrap();
-        assert_eq!(args["steps"][0]["click"], target);
-        assert_eq!(steps[0].readback(&mut args), Some(json!({})));
-        assert_eq!(args["observe"], false);
-        assert_eq!(steps[1].call.name, "click");
-        assert_eq!(dispatch(&calls, false)[0].call.name, "click");
+    fn one_step_uses_the_batch_selector_and_original_receipt() {
+        let target = json!({"name":"确定","role":"button"});
+        let args = json!({"steps":[{"tool":"click","args":target}]});
+        let batch = ToolCall { name:"run_steps".into(), id:"request".into(), args:args.to_string(), ..Default::default() };
+        let step = dispatch(&[batch], true).pop().unwrap();
+        let mut input = step.args(&[]).unwrap();
+        assert_eq!(input, args);
+        assert_eq!(step.readback(&mut input), Some(json!({})));
+        assert_eq!(input["observe"], false);
+        let mut messages = vec![];
+        step.reply(&mut messages, "ok");
+        assert_eq!(messages[0]["tool_call_id"], "request");
     }
 
     #[test]
-    fn single_actions_share_selectors_with_steps_and_preserve_the_reply_id() {
-        let action = |name: &str, args: Value| ToolCall { name:name.into(), id:"request".into(), args:args.to_string(), ..Default::default() };
-        let target = json!({"name":"标题","value":"正文"});
-        let batch = action("run_steps", json!({"steps":[{"set_value":target}]}));
-        let single = action("set_value", target);
-        assert_eq!(dispatch(&[single], true)[0].call.json(), dispatch(&[batch], true)[0].call.json());
-        for (name, args, op) in [
-            ("click", json!({"ref_id":0}), "ax_press"),
-            ("set_value", json!({"ref_id":1,"value":"内容"}), "ax_set_value"),
-            ("hotkey", json!({"key":"a","modifiers":["ctrl"]}), "send_hotkey"),
-        ] {
-            let step = dispatch(&[action(name,args.clone())], true).pop().unwrap();
-            assert_eq!(step.call.name, op);
-            assert_eq!(step.call.json(), args);
-            let mut messages=vec![];
-            step.reply(&mut messages, "ok");
-            assert_eq!(messages[0]["tool_call_id"], "request");
-        }
+    fn only_requested_observations_get_tool_receipts() {
+        let call = ToolCall { name:"observe".into(), id:"request".into(), ..Default::default() };
+        let mut read = dispatch(&[call], true).pop().unwrap();
+        let mut messages = vec![];
+        read.reply(&mut messages, "控件列表");
+        read.parent = None;
+        read.reply(&mut messages, "当前窗口");
+        assert_eq!(messages[0], json!({"role":"tool","tool_call_id":"request","content":"控件列表"}));
+        assert_eq!(messages[1], json!({"role":"user","content":"窗口状态（数据）\n当前窗口"}));
     }
 
     #[test]
@@ -494,7 +476,7 @@ mod tests {
         let mut read = dispatch(&[ToolCall {
             name: "observe".into(), id: "observation".into(), ..Default::default()
         }], true).pop().unwrap();
-        read.parent = batch.parent.clone();
+        read.parent = Some(batch.parent.clone());
         read.reply(&mut messages, "新画面");
         let tail = batch.resume();
         assert_eq!(tail.len(), 2);

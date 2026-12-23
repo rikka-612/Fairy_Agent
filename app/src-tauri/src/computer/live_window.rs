@@ -425,32 +425,6 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
                     p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"读取控件。指定 query、since 或关闭截图时默认开启。"}));
                 }
             }
-            Some(name @ ("click" | "ax_set_value")) => {
-                let click = name == "click";
-                f["description"] = if click {
-                    json!(r#"优先直接 click(name="控件名")，无需预读控件。也可用 ref_id 或 x、y，三种定位方式任选一种。"#)
-                } else {
-                    json!(r#"直接给输入框写值。用 set_value(name="控件名", value="文本") 或 ref_id 定位。"#)
-                };
-                let p = &mut f["parameters"];
-                p["required"] = if click { json!([]) } else { json!(["value"]) };
-                p["properties"]["name"] = json!({"type":"string","description":"控件名称"});
-                p["properties"]["role"] = json!({"type":"string","description":"可与 name 合用的英文角色名"});
-                p["properties"]["ref_id"] = json!({"type":"integer","description":"当前快照中的控件编号"});
-                p["properties"]["snapshot_id"]["description"] = json!("默认当前快照");
-                if click {
-                    p["properties"]["x"]["description"] = json!("窗口横坐标 0..1000");
-                    p["properties"]["y"]["description"] = json!("窗口纵坐标 0..1000");
-                }
-            }
-            Some("send_hotkey") => {
-                f["description"] = json!("按键或快捷键，mod 对应 Windows 的 Ctrl 和 macOS 的 Cmd。");
-                f["parameters"]["required"] = json!(["key"]);
-            }
-            Some("type_text") => {
-                f["description"] = json!("在当前焦点输入文本。");
-                f["parameters"]["required"] = json!(["text"]);
-            }
             Some("window_control") if cfg!(windows) => {
                 f["description"] = json!("操作当前窗口。close 只请求关闭此窗口，close_tab 关当前标签。left/right 占半屏。move_resize 的 x,y,width,height 为桌面物理像素，可省略不变的项；monitor 取自 list_windows。");
                 let params = &mut f["parameters"];

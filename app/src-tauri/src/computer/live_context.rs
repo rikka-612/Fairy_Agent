@@ -42,19 +42,11 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
     for tool in all.iter() {
         let f = &tool["function"];
         let name = f["name"].as_str().unwrap_or_default();
+        if super::live_batch::ui_action(name) || matches!(name, "hover" | "wait") {
+            continue;
+        }
         if preset(name) || loaded.contains(name) {
-            let mut entry = tool.clone();
-            let f = &mut entry["function"];
-            match name {
-                "ax_press" => continue,
-                "ax_set_value" => f["name"] = json!("set_value"),
-                "send_hotkey" => f["name"] = json!("hotkey"),
-                _ => {}
-            }
-            if matches!(name, "send_hotkey" | "type_text") {
-                f["parameters"]["properties"].as_object_mut().unwrap().remove("snapshot_id");
-            }
-            shown.push(entry);
+            shown.push(tool.clone());
             continue;
         }
         let params = &f["parameters"];
@@ -100,13 +92,21 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         let f = &mut tool["function"];
         match f["name"].as_str() {
             Some("run_steps") => {
-                f["description"] = json!("按序执行 1–64 步，失败即停。动作与单步同名同参。按名称定位会等待控件出现，可跨窗口和对话框。");
+                f["description"] = json!("按序执行 1–64 个界面动作或工具，失败即停。每步按名称定位时会等待控件出现，可跨窗口和对话框。");
                 let p = &mut f["parameters"]["properties"];
                 p.as_object_mut().unwrap().remove("delay_ms");
-                p["steps"]["description"] = json!("流式界面动作使用 steps 前的参数。");
+                p["steps"]["description"] = json!("每步用 tool 指定动作或工具名，args 传参数。流式执行使用 steps 前的参数。");
                 p["steps"]["items"]["properties"] = json!({
-                    "tool":{"type":"string","description":"工具名"},
-                    "args":{"type":"object","description":r#"参数。{"$ref":"1.path"} 引用第一步返回的 path。"#}
+                    "tool":{"type":"string","description":concat!(
+                        "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
+                        "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
+                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(from_x,from_y,to_x,to_y)、wait(ms) 或当前工具名。"
+                    )},
+                    "args":{"type":"object","description":concat!(
+                        "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标相对窗口 0–1000。",
+                        "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
+                        r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
+                    )}
                 });
                 p["observe"]["description"] = json!("批次结束后的窗口观察，默认截图。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
@@ -128,7 +128,6 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 f["description"] = json!("复制文字、图片或文件。选 text、image_path、files、html、rtf 之一，富文本可附纯文本。");
             }
             Some("verify_state") => f["description"] = json!("按条件检查窗口或控件，返回 satisfied、unsatisfied 或 unknown。"),
-            Some("wait") => f["description"] = json!("暂停 100–5000 毫秒。"),
             Some("wait_for") => f["description"] = json!("等待文字 text 或窗口标题 window_title 出现或消失。"),
             Some("browser_tab") => f["description"] = json!("操作当前浏览器标签页和导航。select 选第 1 至 8 页，last 选末页。"),
             Some("file_dialog") => {
@@ -160,7 +159,7 @@ mod tests {
         let mut all = tools.clone();
         let menu = super::menu(&mut all, &cp.loaded_tools);
         let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
-        assert!(has(&menu, "click") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
+        assert!(has(&menu, "observe") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
         assert!(has(&menu, "update_plan"));
         assert!(!has(&menu, "qr_make"));
         let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
@@ -168,16 +167,12 @@ mod tests {
         let props = &batch["parameters"]["properties"];
         assert!(props.get("delay_ms").is_none() && props.get("interval_ms").is_some());
         assert!(!batch.to_string().contains("wait_for"));
-        for old in ["ax_press", "ax_set_value", "send_hotkey"] {
-            assert!(has(&all, old) && !has(&menu, old));
+        for name in ["click", "ax_press", "ax_set_value", "send_hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
+            assert!(has(&all, name) && !has(&menu, name), "{name}");
         }
-        for action in ["click", "set_value"] {
-            let p = &tool(action)["function"]["parameters"];
-            assert!(p["properties"]["name"].is_object() && p["properties"]["ref_id"].is_object());
-            assert_eq!(p["required"], if action == "click" { serde_json::json!([]) } else { serde_json::json!(["value"]) });
-        }
-        for action in ["hotkey", "type_text"] {
-            assert!(tool(action)["function"]["parameters"]["properties"].get("snapshot_id").is_none());
+        let actions = props["steps"]["items"]["properties"]["tool"]["description"].as_str().unwrap();
+        for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
+            assert!(!has(&menu, name) && actions.contains(&format!("{name}(")), "{name}");
         }
         let more = tool(crate::kit::MORE);
         for name in crate::kit::SHARED {

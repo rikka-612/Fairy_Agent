@@ -46,12 +46,14 @@ fn compare_frame(history: &[Value], i: usize, current: &mut Value, responsive: b
     Some(true)
 }
 
-// Only the receipts and current window image since the last planner call.
+// Receipts and window state since the last planner call, with the current frame.
 pub(super) fn effect(goal: &str, recent: &[Value], snapshot: Option<u64>) -> Option<Value> {
     let id = snapshot?;
     let frame = recent.iter().rev().find(|m| m["_live_snapshot"] == id)?;
     let url = frame["content"][1]["image_url"]["url"].as_str()?;
-    let receipts: Vec<_> = recent.iter().filter(|m| m["role"] == "tool").map(|m| &m["content"]).collect();
+    let receipts: Vec<_> = recent.iter()
+        .filter(|m| m["role"] == "tool" || m["role"] == "user")
+        .filter_map(|m| m["content"].as_str()).collect();
     Some(json!([
         {"type":"text","text":{"任务":goal,"本轮回执":receipts}},
         {"type":"image","image_url":url}
@@ -135,15 +137,17 @@ mod tests {
     #[test]
     fn completion_uses_this_rounds_receipts_and_bound_frame() {
         let recent = [
+            json!({"role":"assistant","content":"正在输入"}),
             json!({"role":"tool","content":"已输入"}),
+            json!({"role":"user","content":"窗口状态（数据）\n窗口：编辑"}),
             json!({"role":"user","_live_snapshot":7,"content":[{},{"image_url":{"url":"after"}}]}),
             json!({"role":"user","_live_reference":true,"content":[{},{"image_url":{"url":"other"}}]}),
         ];
         assert!(effect("目标", &recent, None).is_none());
         assert!(effect("目标", &recent, Some(8)).is_none());
-        assert!(effect("目标", &recent[2..], Some(7)).is_none());
+        assert!(effect("目标", &recent[4..], Some(7)).is_none());
         let state = effect("目标", &recent, Some(7)).unwrap();
-        assert_eq!(state[0]["text"]["本轮回执"], json!(["已输入"]));
+        assert_eq!(state[0]["text"]["本轮回执"], json!(["已输入", "窗口状态（数据）\n窗口：编辑"]));
         assert_eq!(state[1]["image_url"], "after");
     }
 
