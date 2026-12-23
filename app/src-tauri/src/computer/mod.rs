@@ -1451,9 +1451,6 @@ async fn execute_loop(
         }
         let current = root.map(live_window::active);
         if current != surface {
-            if checkpoint.pending_batch.take().is_some() {
-                trace.event("batch_discarded",json!({"reason":"surface_changed"}));
-            }
             trace.event("window_transition", json!({
                 "from": trace_window(surface), "to": trace_window(current), "dialog": current != root,
             }));
@@ -1474,7 +1471,7 @@ async fn execute_loop(
             };
             msgs.push(json!({"role":"user","content":reason}));
             snapshot_id += 1;
-            refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+            refresh.get_or_insert_with(|| LiveCheckpoint::observe(snapshot_id, target_app));
         }
         let dialog = surface != root;
         let mut round_tools = tools.clone();
@@ -1555,9 +1552,9 @@ async fn execute_loop(
                 .map(|o| o.snapshot_id);
             if is_live {
                 if let Some(batch)=checkpoint.pending_batch.take() {
-                    if !dialog && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
+                    if snapshot.is_some() {
                         trace.event("batch_resumed",json!({"id":batch.parent.id,"completed":batch.outputs.len(),"snapshot":snapshot_id}));
-                        let call=batch.parent.clone();
+                        let call=(*batch.parent).clone();
                         resume=Some(batch);
                         return Ok(Outcome::Tools {calls:vec![call],content:String::new(),reasoning:String::new(),response_items:vec![]});
                     }
@@ -1650,7 +1647,7 @@ async fn execute_loop(
                 return Err("已停止".into());
             }
         };
-        if is_live {
+        if is_live && resume.is_none() {
             let status = match &result {
                 Ok(Outcome::Answer(_)) => "answer",
                 Ok(Outcome::Tools { .. }) => "tools",
@@ -1737,11 +1734,9 @@ async fn execute_loop(
                 let assistant_index=msgs.len();
                 let model_started=started;
                 failures = 0;
-                if is_live && resume.is_none() {
-                    checkpoint.todo.pace(&calls);
-                }
-                msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
-                if resume.is_none() {
+                if resume.is_none() && checkpoint.pending_batch.is_none() {
+                    if is_live { checkpoint.todo.pace(&calls); }
+                    msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                     observer.ahead.start(&st, &calls, &msgs, &round_tools);
                 }
                 let mut nudge: Option<&'static str> = None;
@@ -1764,6 +1759,8 @@ async fn execute_loop(
                     tail
                 } else { live_batch::dispatch(&calls, is_live) }.into_iter().peekable();
                 while let Some(mut step) = pending.next() {
+                    // A read between inputs belongs to the original tool receipt.
+                    if let Some(batch) = &checkpoint.pending_batch { step.parent = batch.parent.clone(); }
                     // The total is unknown until the final envelope arrives.
                     if flight.is_some() {step.total=0;}
                     let idx = step.index;
@@ -1782,7 +1779,7 @@ async fn execute_loop(
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
                     if is_live { crate::live::wait_dispatch(app,task_id).await?; }
                     let tool = round_tools.as_array().into_iter().flatten().find(|t| t["function"]["name"] == c.name);
-                    let mut args = match step.arguments(&outputs, true) {
+                    let mut args = match step.args(&outputs) {
                         Ok(args) => args,
                         Err(error) => {
                             interrupted = true;
@@ -1806,12 +1803,6 @@ async fn execute_loop(
                             | "menu_select" | "file_dialog" | "wait_for" | "app_command"));
                     #[cfg(windows)]
                     let window_bound = window_bound || (is_live && native.direct(&c.name));
-                    if window_bound && root.map(live_window::active) != surface {
-                        interrupted = true;
-                        skipped("window_changed", None);
-                        step.reply(msgs, "窗口已切换，本步未执行。等待新快照。");
-                        continue;
-                    }
                     if observer.hold(&c.name,idx) {
                         interrupted = true;
                         observer.ahead.discard("checkpoint");
@@ -1836,6 +1827,9 @@ async fn execute_loop(
                         live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
                     if more_ui { args["observe"] = json!(false); }
+                    let tail_read = if is_live && pending.peek().is_none() && flight.is_none() {
+                        step.readback(&mut args)
+                    } else { None };
                     observer.before_tool();
                     let step_id = execution_step("cu", round, &c.id);
                     let step_label = format_step(&c.name, &args);
@@ -2076,8 +2070,7 @@ async fn execute_loop(
                             let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
-                            let details = if is_live { live_batch::control_details(&args) } else { Some(true) };
-                            let controls = details != Some(false);
+                            let controls = !is_live || live_batch::controls(&args);
                             let res = if is_desktop_name(&name) && surface.is_none() {
                                 desktop.observe(name, query, stop).await
                             } else {
@@ -2141,7 +2134,7 @@ async fn execute_loop(
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
                                     let text = if controls || obs.target.is_desktop() {
-                                        format_controls(&obs, details.is_none() && !obs.target.is_desktop())
+                                        format_observation(&obs)
                                     } else {
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,platform::window_status(obs.target))
                                     };
@@ -2676,10 +2669,11 @@ async fn execute_loop(
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
                     {
                         trace.event("focus_transferred",json!({"from":trace_window(surface),"to":trace_window(Some(w))}));
-                        tool_out.push_str(&format!("\n前台已变为 {name}，将重新观察，未发送的旧动作不再继续。"));
+                        tool_out.push_str(&format!("\n前台已变为 {name}。"));
                         checkpoint.next_window = Some((name, w));
                     }
-                    let switched = view_changed || checkpoint.next_window.is_some() || root.map(live_window::active) != surface;
+                    let handoff = checkpoint.next_window.is_some() || root.map(live_window::active) != surface;
+                    let switched = view_changed || handoff;
                     let readback = if !switched && (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
@@ -2700,7 +2694,7 @@ async fn execute_loop(
                         } else {
                             tool_out.push_str(&format!("\n{}",page.unwrap_err()));
                             #[cfg(windows)]
-                            if c.name == "observe" && (!is_live || live_batch::control_details(&args) == Some(true))
+                            if c.name == "observe" && (!is_live || live_batch::controls(&args))
                                 && let Some(body) = platform::browser_text(obs, 4000).await {
                                 trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
                                 tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body)));
@@ -2837,18 +2831,17 @@ async fn execute_loop(
                         live_doc = Some(doc);
                         refresh = None;
                     }
-                    if is_live && ok && !switched && pending.peek().is_none() && flight.is_none()
-                        && surface.is_some() && let Some(options) = step.after_wait(true) {
+                    if ok && surface.is_some() && let Some(options) = tail_read {
                         refresh = Some(LiveCheckpoint::read_window(
-                            format!("call_live_after_wait_{}_{steps}", checkpoint.generation), target_app, options));
+                            format!("call_live_readback_{}_{steps}", checkpoint.generation), target_app, options));
                     }
-                    if is_live && ok && checkpoint.next_window.is_some() && step.number>0
+                    if is_live && ok && handoff && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
                         if let Some(batch)=live_batch::Continuation::after(step,pending,outputs) {
                             trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
                             checkpoint.pending_batch=Some(batch);
                         }
-                        return Ok(String::new());
+                        break;
                     }
                     // Choose the pixels after controls, document and browser data are ready.
                     // A plain observation can use samples taken during the read. An input

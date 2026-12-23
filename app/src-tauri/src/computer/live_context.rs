@@ -94,8 +94,8 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         let f = &mut tool["function"];
         match f["name"].as_str() {
             Some("run_steps") => {
-                f["description"] = json!("按序执行并返回各步回执，失败即停。同文档沿用本轮 snapshot_id，换窗后旧快照失效。");
-                f["parameters"]["properties"]["observe"]["description"] = json!("界面批次末步返回截图和控件。include_accessibility_tree=false 跳过控件，include_screenshot=false 跳过截图。");
+                f["description"] = json!("按序执行并返回各步回执，失败即停。可跨窗口和对话框按名称定位，旧窗口的快照、编号和坐标不通用。");
+                f["parameters"]["properties"]["observe"]["description"] = json!("界面批次结束后默认截取当前窗口。include_accessibility_tree、query 或 since 可读取控件。");
                 let steps = &mut f["parameters"]["properties"]["steps"];
                 let ui = steps["description"].as_str().unwrap_or_default();
                 steps["description"] = json!(format!(

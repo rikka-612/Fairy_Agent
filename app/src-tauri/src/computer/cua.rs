@@ -1272,8 +1272,9 @@ impl Driver {
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
         let mut observe = fields.remove("observe");
-        if live.is_some() && args["observe"]["include_screenshot"].is_null() && let Some(options) = &mut observe {
-            options["include_screenshot"] = json!(true);
+        if live.is_some() && let Some(options) = &mut observe {
+            options["include_accessibility_tree"] = json!(super::super::live_batch::controls(&args["observe"]));
+            options["include_screenshot"] = json!(args["observe"]["include_screenshot"] != false);
         }
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();

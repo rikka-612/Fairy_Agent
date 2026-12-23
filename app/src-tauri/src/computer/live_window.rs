@@ -416,13 +416,20 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("读取当前窗口截图和控件。浮窗和窗口共用本次快照的控件编号。未绑定窗口时观察桌面。query 只过滤控件。");
+                f["description"] = json!("默认截取当前窗口，未绑定窗口时观察桌面。query 可查控件，窗口和浮窗共用本次快照的编号。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
-                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"true 返回控件详情，false 跳过控件读取。"}));
+                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"读取控件。指定 query、since 或关闭截图时默认开启。"}));
                 }
+            }
+            Some("click") => {
+                f["description"] = json!("在当前窗口按控件名称 name 或截图相对坐标 x、y（0..1000）点击。");
+                let p = &mut f["parameters"];
+                p["required"] = json!(["snapshot_id"]);
+                p["properties"]["name"] = json!({"type":"string","description":"控件名称"});
+                p["properties"]["role"] = json!({"type":"string","description":"控件树中的英文角色名"});
             }
             Some("window_control") if cfg!(windows) => {
                 f["description"] = json!("操作当前窗口。close 只请求关闭此窗口，close_tab 关当前标签。left/right 占半屏。move_resize 的 x,y,width,height 为桌面物理像素，可省略不变的项；monitor 取自 list_windows。");
@@ -633,8 +640,7 @@ mod tests {
 }
 
 /// Observe a focus transfer without bringing the old window back to the front.
-/// A new foreground is a new observation boundary, never an input destination
-/// for the unfinished tail. Owned dialogs stay with the original document.
+/// Owned dialogs stay with the original document.
 #[cfg(windows)]
 pub(super) async fn transferred(
     root: WindowTarget, previous: WindowTarget, stop: &AtomicBool,

@@ -7,49 +7,34 @@ use std::{borrow::Cow, sync::Arc};
 pub(super) struct Step {
     pub index: usize,
     pub call: Box<ToolCall>,
-    parent: Arc<ToolCall>,
-    request_frame: bool,
+    pub parent: Arc<ToolCall>,
     pub number: usize,
     pub total: usize,
     error: Option<String>,
 }
 
-// None keeps the compact list of numbered controls in a screenshot read.
-pub(super) fn control_details(options: &Value) -> Option<bool> {
+pub(super) fn controls(options: &Value) -> bool {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
-        .or_else(|| {
-            (options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false).then_some(true)
-        })
+        .unwrap_or(options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false)
 }
 
 impl Step {
-    // Sample the requested view once, after the wait.
-    pub fn after_wait(&self, image: bool) -> Option<Value> {
-        if self.call.name != "wait" {
-            return None;
+    // Read once, after the last input or wait, on the resulting window.
+    pub fn readback(&self, args: &mut Value) -> Option<Value> {
+        let requested = match self.call.name.as_str() {
+            "wait" => self.parent.json().get("observe").cloned(),
+            "run_steps" if self.number > 0 => args.as_object_mut()?.insert("observe".into(), json!(false)),
+            _ => return None,
+        };
+        match requested {
+            Some(Value::Bool(false) | Value::Null) => None,
+            Some(options @ Value::Object(_)) => Some(options),
+            _ => Some(json!({})),
         }
-        let parent = self.parent.json();
-        if matches!(
-            parent.get("observe"),
-            Some(Value::Bool(false) | Value::Null)
-        ) {
-            return None;
-        }
-        let mut read = json!({"include_screenshot":image});
-        for field in ["include_screenshot", "include_accessibility_tree", "query", "since"] {
-            if let Some(v) = parent["observe"].get(field) {
-                read[field] = v.clone();
-            }
-        }
-        Some(read)
     }
 
-    #[cfg(test)]
     pub fn args(&self, outputs: &[Value]) -> Result<Value, String> {
-        self.arguments(outputs, true)
-    }
-    pub fn arguments(&self, outputs: &[Value], image: bool) -> Result<Value, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -70,23 +55,6 @@ impl Step {
         }
         if self.call.name == "image_asset" {
             super::image_asset::normalize(&mut args);
-        }
-        // The driver observes only once after the last UI action. A mixed
-        // batch can contain several single-action fragments. Only its tail
-        // needs an automatic frame. Respect explicit observation settings.
-        if self.request_frame && args.is_object() {
-            // The native one-step shorthand uses a document snapshot and
-            // supplies its own readback. Driver options do not belong there.
-            #[cfg(windows)]
-            if super::window_ops::Channel::intended(&args) {
-                return Ok(args);
-            }
-            if args.get("observe").is_none() || args["observe"] == true {
-                args["observe"] = json!({});
-            }
-            if let Some(obs) = args.get_mut("observe").and_then(Value::as_object_mut) {
-                obs.entry("include_screenshot").or_insert(json!(image));
-            }
         }
         Ok(args)
     }
@@ -109,22 +77,18 @@ impl Step {
     pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
         let id = &self.parent.id;
         let text = content.as_ref();
-        if self.number == 0 {
-            messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
-            return;
-        }
-        let line = if self.total == 0 {
-            format!("#{} {} — {}", self.number, self.call.name, text)
-        } else {
-            format!(
-                "{}/{} {} — {}",
-                self.number, self.total, self.call.name, text
-            )
+        let line = match (self.number, self.total) {
+            (0, _) if self.call.id == *id => {
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
+                return;
+            }
+            (0, _) => format!("{} — {text}", self.call.name),
+            (n, 0) => format!("#{n} {} — {text}", self.call.name),
+            (n, total) => format!("{n}/{total} {} — {text}", self.call.name),
         };
-        if self.number > 1
-            && let Some(last) = messages.last_mut()
-            && last["role"] == "tool" && last["tool_call_id"].as_str() == Some(id)
-            && let Value::String(s) = &mut last["content"]
+        if self.number != 1
+            && let Some(reply) = messages.iter_mut().rev().find(|m| m["tool_call_id"].as_str() == Some(id))
+            && let Value::String(s) = &mut reply["content"]
         {
             s.push('\n');
             s.push_str(&line);
@@ -187,8 +151,7 @@ fn ui_action(name: &str) -> bool {
     )
 }
 
-// Keep the tail in the driver until the model closes the envelope. Only that
-// action needs a post-input capture, even if observe follows the steps array.
+// Hold the last input until the stream supplies its observation options.
 pub(super) fn ui_prefix(call: &ToolCall) -> bool {
     call.name == "run_steps"
         && call.json()["steps"].as_array().is_some_and(|steps| {
@@ -222,10 +185,14 @@ pub(super) fn stream_prefix(mut call: ToolCall, has_next: bool) -> Option<ToolCa
 }
 
 fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
-    if call.name != "run_steps" {
+    if !matches!(call.name.as_str(), "run_steps" | "click") {
         return Ok(None);
     }
-    let args = call.json();
+    let mut args = call.json();
+    if call.name == "click" {
+        if !args["name"].is_string() { return Ok(None); }
+        args = json!({"steps":[{"click":args}]});
+    }
     let Some(steps) = args["steps"].as_array() else {
         return Ok(None);
     };
@@ -258,7 +225,6 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
         return Err("单批最多 64 步。".into());
     }
     let mut calls = Vec::with_capacity(steps.len());
-    let ends_waiting = steps.last().is_some_and(|step| step["tool"] == "wait");
     for (i, step) in steps.iter().enumerate() {
         let (tool, params) = match name(step) {
             Some(n) if !ui_action(&n) => {
@@ -278,7 +244,7 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
             _ => {
                 let mut ui = args.clone();
                 ui["steps"] = json!([step]);
-                if ends_waiting {
+                if steps.get(i + 1).is_some_and(|next| next["tool"] == "wait") {
                     ui["observe"] = json!(false);
                 }
                 ("run_steps".into(), ui)
@@ -294,7 +260,7 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
     Ok(Some(calls))
 }
 
-// A keyboard action can follow a window handoff without referring to the old view.
+// Names and keystrokes can be resolved on the destination. Points and IDs belong to the old view.
 fn uses_view(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(uses_view),
@@ -308,7 +274,7 @@ fn uses_view(value: &Value) -> bool {
 
 // The executor queues a suffix only after an actual window handoff.
 pub(super) struct Continuation {
-    pub parent: ToolCall,
+    pub parent: Arc<ToolCall>,
     pub outputs: Vec<Value>,
     tail: Vec<Step>,
 }
@@ -326,25 +292,12 @@ impl Continuation {
         if tail.len() + outputs.len() != step.total {
             return None;
         }
-        // The destination is observed between segments. Give the suffix its
-        // own receipt after that observation, keeping original step numbers.
-        let mut args = step.parent.json();
-        let steps = args["steps"].as_array_mut()?;
-        steps.drain(..steps.len() - tail.len());
-        let parent = ToolCall {
-            id: step.call.id.clone(),
-            name: step.parent.name.clone(),
-            args: args.to_string(),
-            ..Default::default()
-        };
-        Some(Self { parent, outputs, tail })
+        Some(Self { parent: step.parent.clone(), outputs, tail })
     }
 
     pub fn resume(&mut self) -> Vec<Step> {
-        let parent = Arc::new(self.parent.clone());
         for step in &mut self.tail {
             step.index = 0;
-            step.parent = parent.clone();
             let call = &step.call;
             let args = call.json();
             let stale = args.get("snapshot_id").is_some()
@@ -368,15 +321,10 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
             Ok(Some(children)) => {
                 let parent = Arc::new(parent.clone());
                 let total = children.len();
-                let last_ui = children
-                    .iter()
-                    .rposition(|c| c.name == "run_steps")
-                    .filter(|_| !children.last().is_some_and(|c| c.name == "wait"));
                 for (i, child) in children.into_iter().enumerate() {
                     out.push(Step {
                         index,
                         parent: parent.clone(),
-                        request_frame: last_ui == Some(i),
                         call: Box::new(child),
                         number: i + 1,
                         total,
@@ -387,7 +335,6 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
             other => out.push(Step {
                 index,
                 parent: Arc::new(parent.clone()),
-                request_frame: direct && parent.name == "run_steps",
                 call: Box::new(parent.clone()),
                 number: 0,
                 total: 1,
@@ -438,76 +385,57 @@ mod tests {
     }
 
     #[test]
-    fn screenshots_keep_references_and_details_are_on_demand() {
-        assert_eq!(control_details(&json!({})), None);
-        assert_eq!(control_details(&json!({"include_screenshot":true})), None);
-        assert_eq!(control_details(&json!({"include_accessibility_tree":true})), Some(true));
-        assert_eq!(control_details(&json!({"query":"标题"})), Some(true));
-        assert_eq!(control_details(&json!({"since":"latest"})), Some(true));
-        assert_eq!(control_details(&json!({"include_screenshot":false})), Some(true));
-        assert_eq!(control_details(&json!({"include_controls":false})), Some(false));
-        assert_eq!(control_details(&json!({"since":"latest","include_accessibility_tree":false})), Some(false));
+    fn controls_are_on_demand() {
+        assert!(!controls(&json!({})));
+        assert!(!controls(&json!({"include_screenshot":true})));
+        assert!(controls(&json!({"include_accessibility_tree":true})));
+        assert!(controls(&json!({"query":"标题"})));
+        assert!(controls(&json!({"since":"latest"})));
+        assert!(controls(&json!({"include_screenshot":false})));
+        assert!(!controls(&json!({"since":"latest","include_accessibility_tree":false})));
     }
 
     #[test]
-    fn final_wait_moves_the_requested_view_and_preserves_explicit_opt_out() {
+    fn read_once_after_input_or_final_wait() {
         for observe in [
-            json!({"query":"标题","include_screenshot":true}),
-            json!({"include_accessibility_tree":true,"include_screenshot":true,"since":"latest"}),
+            json!({"query":"标题","include_screenshot":false}),
+            json!({"include_accessibility_tree":true,"since":"latest"}),
             json!(false),
         ] {
-            let call = ToolCall {
-                name: "run_steps".into(),
-                args: json!({"steps":[{"click":{}},{"wait":{"ms":700}}],
-                    "observe":observe,"responsive":true})
-                .to_string(),
-                ..Default::default()
-            };
-            let steps = dispatch(&[call], true);
-            let args = steps[0].args(&[]).unwrap();
-            assert_eq!(args["observe"], false);
-            assert!(args.get("responsive").is_none());
-            for default_image in [false, true] {
-                assert_eq!(
-                    steps[1].after_wait(default_image),
-                    observe.is_object().then_some(observe.clone())
-                );
+            for steps in [
+                json!([{"click":{}}]),
+                json!([{"click":{}},{"wait":{"ms":700}}]),
+                json!([{"click":{}},{"wait":{"ms":700}},{"click":{"name":"确定"}}]),
+            ] {
+                let call = ToolCall {
+                    name: "run_steps".into(),
+                    args: json!({"steps":steps,"observe":observe,"responsive":true}).to_string(),
+                    ..Default::default()
+                };
+                let batch = dispatch(&[call], true);
+                let last = batch.last().unwrap();
+                let mut args = last.args(&[]).unwrap();
+                assert_eq!(last.readback(&mut args), observe.is_object().then_some(observe.clone()));
+                let input = if batch.len() == 1 { args } else { batch[0].args(&[]).unwrap() };
+                assert_eq!(input["observe"], false);
+                assert!(input.get("responsive").is_none());
             }
         }
     }
 
     #[test]
-    fn frame_defaults_to_end_of_live_batch_and_respects_explicit_choice() {
-        let call = |args: Value| ToolCall {
-            name: "run_steps".into(),
-            args: args.to_string(),
-            ..Default::default()
-        };
-        let calls = [
-            call(json!({"steps":[{"click":{}},{"tool":"inspect_files","args":{}},{"click":{}}]})),
-            call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":false}})),
-            call(json!({"steps":[{"click":{}}],"observe":false})),
-            call(json!({"steps":[{"click":{}}]})),
-        ];
+    fn named_click_uses_the_batch_selector_and_pixel_click_stays_direct() {
+        let click = |args: Value| ToolCall { name: "click".into(), args: args.to_string(), ..Default::default() };
+        let target = json!({"name":"确定","role":"button","snapshot_id":7});
+        let calls = [click(target.clone()), click(json!({"x":100,"y":300}))];
         let steps = dispatch(&calls, true);
-        let args = |n: usize| steps[n].args(&[]).unwrap();
-        assert!(args(0).get("observe").is_none());
-        assert_eq!(args(2)["observe"]["include_screenshot"], true);
-        assert_eq!(args(3)["observe"]["include_screenshot"], false);
-        assert_eq!(args(4)["observe"], false);
-        assert_eq!(args(5)["observe"]["include_screenshot"], true);
-        assert_eq!(
-            steps[5].arguments(&[], false).unwrap()["observe"]["include_screenshot"],
-            false
-        );
-        let requested = call(json!({"steps":[{"click":{}}],"observe":{"include_screenshot":true}}));
-        let explicit = dispatch(&[requested], true);
-        assert_eq!(
-            explicit[0].arguments(&[], false).unwrap()["observe"]["include_screenshot"],
-            true
-        );
-        let standard = dispatch(&calls[3..], false);
-        assert!(standard[0].args(&[]).unwrap().get("observe").is_none());
+        assert_eq!(steps[0].call.name, "run_steps");
+        let mut args = steps[0].args(&[]).unwrap();
+        assert_eq!(args["steps"][0]["click"], target);
+        assert_eq!(steps[0].readback(&mut args), Some(json!({})));
+        assert_eq!(args["observe"], false);
+        assert_eq!(steps[1].call.name, "click");
+        assert_eq!(dispatch(&calls, false)[0].call.name, "click");
     }
 
     #[test]
@@ -536,9 +464,12 @@ mod tests {
             vec![json!({"asset":"img3"}), json!({})],
         )
         .unwrap();
-        messages.push(json!({"role":"tool","tool_call_id":"observation","content":"新画面"}));
-        assert_ne!(batch.parent.id, calls[0].id);
-        assert_eq!(batch.parent.json()["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(batch.parent.id, calls[0].id);
+        let mut read = dispatch(&[ToolCall {
+            name: "observe".into(), id: "observation".into(), ..Default::default()
+        }], true).pop().unwrap();
+        read.parent = batch.parent.clone();
+        read.reply(&mut messages, "新画面");
         let tail = batch.resume();
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].number, 3);
@@ -549,11 +480,11 @@ mod tests {
         for step in tail {
             step.reply(&mut messages, "ok");
         }
-        assert_eq!(messages.len(), 3);
-        assert!(messages[0]["content"].as_str().unwrap().ends_with("已换窗"));
-        assert_eq!(messages[1]["content"], "新画面");
-        assert_eq!(messages[2]["tool_call_id"], batch.parent.id);
-        assert!(messages[2]["content"].as_str().unwrap().contains("4/4 office_save"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["tool_call_id"], calls[0].id);
+        let receipt = messages[0]["content"].as_str().unwrap();
+        assert!(receipt.contains("已换窗\nobserve — 新画面\n3/4 insert_picture"));
+        assert!(receipt.ends_with("4/4 office_save — ok"));
     }
 
     #[test]
@@ -567,6 +498,7 @@ mod tests {
             (json!({"tool":"send_hotkey","args":{"key":"v","modifiers":["ctrl"]}}), false),
             (json!({"hotkey":{"keys":["ctrl","a"]}}), false),
             (json!({"type_text":{"text":"hello"}}), false),
+            (json!({"click":{"role":"button","name":"确认"}}), false),
         ] {
             let calls = [ToolCall {
                 name: "run_steps".into(),
@@ -583,7 +515,7 @@ mod tests {
             let args = tail[0].args(&batch.outputs);
             assert_eq!(args.is_err(), stale);
             if !stale {
-                assert_eq!(args.unwrap()["observe"]["include_screenshot"], true);
+                assert_eq!(tail[0].readback(&mut args.unwrap()), Some(json!({})));
             }
         }
     }
