@@ -13,9 +13,14 @@ pub(super) struct Step {
     error: Option<String>,
 }
 
-pub(super) fn controls(options: &Value) -> bool {
+// An omitted flag reads window text without listing the controls.
+pub(super) fn tree(options: &Value) -> Option<bool> {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
+}
+
+pub(super) fn controls(options: &Value) -> bool {
+    tree(options)
         .unwrap_or(options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false)
 }
 
@@ -379,7 +384,10 @@ mod tests {
     }
 
     #[test]
-    fn controls_are_on_demand() {
+    fn window_text_is_default_and_control_list_is_on_demand() {
+        assert_eq!(tree(&json!({})), None);
+        assert_eq!(tree(&json!({"include_controls":false})), Some(false));
+        assert_eq!(tree(&json!({"include_accessibility_tree":true,"include_controls":false})), Some(true));
         assert!(!controls(&json!({})));
         assert!(!controls(&json!({"include_screenshot":true})));
         assert!(controls(&json!({"include_accessibility_tree":true})));

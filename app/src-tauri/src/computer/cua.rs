@@ -1977,11 +1977,16 @@ mod tests {
             "content":[{"mimeType":"image/png","data":"AA=="}],
             "structuredContent":{"pid":7,"window_id":42,"capture_id":"frame",
                 "screenshot_width":800,"screenshot_height":400,
-                "elements":[{"element_index":0,"role":"Button","element_token":"token"},
+                "observations":[{"label":"当前模式","value":"编辑"}],
+                "elements":[{"element_index":0,"role":"Button","label":"保存","element_token":"token"},
                             {"element_index":8,"role":"MenuItem","element_token":"s1:8"}]}
         });
         assert!(parse_observation(WindowTarget { pid: 7, id: 41 }, geometry, reply.clone(), None, true).is_err());
         let obs = parse_observation(target, geometry, reply, None, true).unwrap();
+        let state = crate::computer::window_state(&obs);
+        assert!(state.contains("当前模式\n编辑"));
+        assert!(!state.contains("保存"));
+        assert!(crate::computer::format_observation(&obs).contains("#0 [Button] \"保存\""));
         let steps = plan(&obs, "ax_press", &json!({"ref_id":0,"window_id":13}), false).ok().unwrap();
         assert_eq!(steps[0].1, json!({"pid":7,"window_id":42,"delivery_mode":"background","element_token":"token"}));
         let press = plan(&obs, "ax_press", &json!({"ref_id":8,"button":"right","count":1}), true).ok().unwrap();

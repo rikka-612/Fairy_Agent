@@ -2096,7 +2096,7 @@ async fn execute_loop(
                             let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
-                            let controls = !is_live || live_batch::controls(&args);
+                            let read_tree = !is_live || live_batch::tree(&args) != Some(false);
                             let res = if is_desktop_name(&name) && surface.is_none() {
                                 desktop.observe(name, query, stop).await
                             } else {
@@ -2117,7 +2117,7 @@ async fn execute_loop(
                                             let pinned = if is_live { surface } else { pinned };
                                             if let Some(t)=pinned {
                                                 let read = async {
-                                                    if controls {
+                                                    if read_tree {
                                                         desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await
                                                     } else {
                                                         desktop.capture_frame(t,stop).await
@@ -2151,7 +2151,7 @@ async fn execute_loop(
                                     }
                                 }
                             };
-                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":controls,
+                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":read_tree,
                                 "duration_ms":started.elapsed().saturating_sub(dispatch_ready).as_millis()}));}
                             match res {
                                 Ok(mut obs) => {
@@ -2159,10 +2159,10 @@ async fn execute_loop(
                                     if !dialog && native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
-                                    let text = if controls || obs.target.is_desktop() {
+                                    let text = if !is_live || obs.target.is_desktop() || live_batch::controls(&args) {
                                         format_observation(&obs)
                                     } else {
-                                        format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,platform::window_status(obs.target))
+                                        format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,window_state(&obs))
                                     };
                                     #[cfg(windows)]
                                     let text = if obs.capture.native {
@@ -4115,6 +4115,15 @@ fn format_observation(obs: &Observation) -> String {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn window_state(obs: &Observation) -> String {
+    let mut s = platform::window_status(obs.target);
+    if !obs.visible_text.is_empty() {
+        s.push_str(&format!("\n只读文字\n{}\n", obs.visible_text));
+    }
+    s
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn format_controls(obs: &Observation, concise: bool) -> String {
     if let Some(diff) = obs.diff_text.as_deref() {
         let mut s = format!("snapshot_id: {}\n", obs.snapshot_id);
@@ -4140,10 +4149,7 @@ fn format_controls(obs: &Observation, concise: bool) -> String {
     if let Some(driver_id) = obs.driver_snapshot_id.as_deref() {
         s.push_str(&format!("driver_snapshot_id: {driver_id}\n"));
     }
-    s.push_str(&platform::window_status(obs.target));
-    if !obs.visible_text.is_empty() {
-        s.push_str(&format!("\n只读文字\n{}\n", obs.visible_text));
-    }
+    s.push_str(&window_state(obs));
     for e in &obs.elements {
         let mut line = format!("#{} [{}]", e.id, e.role);
         if !e.label.is_empty() {

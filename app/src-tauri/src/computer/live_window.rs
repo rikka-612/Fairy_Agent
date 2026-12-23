@@ -415,14 +415,14 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("默认截图。query 查控件，窗口和浮窗共用当前快照的编号。");
+                f["description"] = json!("默认返回截图和窗口文字。query 查控件，窗口和浮窗共用当前快照的编号。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
                     p.insert("include_screenshot".into(), json!({"type":"boolean","description":"默认 true"}));
                     p.insert("since".into(), json!({"type":"string","description":"latest 返回控件变化"}));
-                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"读取控件。指定 query、since 或关闭截图时默认开启。"}));
+                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"true 列出控件，false 跳过控件树。query、since 或关闭截图时默认列出。"}));
                 }
             }
             Some("window_control") if cfg!(windows) => {
