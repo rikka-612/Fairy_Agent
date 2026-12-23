@@ -225,12 +225,11 @@ impl Session {
         if text.is_empty() {
             return Err("请输入指令".into());
         }
-        self.queue_goal(Changes { create: vec![text.into()], ..Default::default() }, window, None);
-        Ok(())
+        self.queue_goal(Changes { create: vec![text.into()], ..Default::default() }, window, None)
     }
 
     fn queue_goal(&mut self, mut changes: Changes, window: Option<crate::computer::WindowTarget>,
-                  responsive: Option<bool>) {
+                  responsive: Option<bool>) -> Result<(), String> {
         let current = self.current().map(|j| j.id);
         if !changes.order.is_empty() {
             self.jobs.sort_by_key(|j| changes.order.iter().position(|id| *id == j.id).unwrap_or(usize::MAX));
@@ -243,20 +242,21 @@ impl Session {
         } else {
             changes.task.or(current)
         };
-        if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == target) {
-            if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
-            if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }
-            j.history.todo.items.apply(changes);
-            j.card.objective = j.history.todo.items.pending();
-        }
+        let j = self.jobs.iter_mut().find(|j| Some(j.id) == target)
+            .ok_or("没有找到要修改或继续的任务。")?;
+        if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
+        if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }
+        j.history.todo.items.apply(changes);
+        j.card.objective = j.history.todo.items.pending();
         if target != current && self.current().map(|j| j.id) == current && current.is_some() {
-            return;
+            return Ok(());
         }
         self.interrupt();
         if let Some(j) = self.writer() { j.card.phase = Phase::Paused; }
         self.feedback.clear();
         self.board.expire();
         self.inbox = Some(Utterance { responsive, window, ..Default::default() });
+        Ok(())
     }
 
     pub fn poll(&mut self) -> Option<Run> {

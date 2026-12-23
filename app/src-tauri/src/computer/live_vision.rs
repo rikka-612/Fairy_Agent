@@ -153,6 +153,14 @@ impl Vision {
         }
     }
 
+    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<String> {
+        let (target, _, _, image) = self.data.lock().unwrap().current.clone()?;
+        if target != window { return None; }
+        let jpeg = encode(&image, 768)?;
+        // Omni accepts up to 256 KiB after Base64 encoding, without a data URL prefix.
+        (jpeg.len() <= 192 * 1024).then(|| STANDARD.encode(jpeg))
+    }
+
     // The driver may have pixels even if a local sample is unavailable.
     // Use that observation as a dated key only. Its control IDs stay local
     // to the observation and never enter the history tool.
@@ -418,6 +426,21 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_preview_uses_only_the_requested_window_and_keeps_the_original() {
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        let w = WindowTarget { pid: 8, id: 9 };
+        let g = WindowGeometry { rect: (0.,0.,1536.,960.), scale: 1. };
+        let source = Arc::new(DynamicImage::new_rgba8(1536,960));
+        v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
+        assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
+        let frame = v.speech_frame(w).unwrap();
+        assert!(frame.len() <= 256 * 1024);
+        let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap();
+        assert_eq!((jpg.width(),jpg.height()), (768,480));
+        assert_eq!((source.width(),source.height()), (1536,960));
+    }
 
     #[cfg(windows)]
     #[test]

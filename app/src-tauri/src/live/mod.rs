@@ -10,6 +10,7 @@ mod smoke;
 mod tests;
 pub(crate) mod trace;
 pub(crate) use session::{Phase, Run};
+pub(crate) use session::speech::omni;
 use session::{Session, View};
 use trace::Trace;
 
@@ -371,14 +372,15 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
         {
             return;
         }
-        if let Some(notice) = outcome.1 {
-            let _ = app.emit(
-                "live:voice_reply",
-                json!({"session": session, "message":notice}),
-            );
-        }
+        voice_reply(&app, session, outcome.1);
         let Some(next) = outcome.0 else { return };
         input = next;
+    }
+}
+
+fn voice_reply(app: &AppHandle, session: u64, notice: Option<String>) {
+    if let Some(message) = notice {
+        let _ = app.emit("live:voice_reply", json!({"session": session, "message":message}));
     }
 }
 

@@ -1,7 +1,7 @@
 //! Resolve complete user turns before handing work to the executor. Keep ignored turns
 //! out of executor prompts and dialogue history. Only accepted turns log the original text.
 use super::*;
-use crate::live::{Trace, trace};
+use crate::live::{self, Trace, trace};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -9,7 +9,7 @@ use serde_json::Value;
 #[serde(rename_all = "snake_case")]
 enum Action { Pause, Resume, Cancel }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Decision {
     responsive: Option<bool>,
     action: Option<Action>,
@@ -41,6 +41,7 @@ struct Final {
     text: String,
     target: Option<crate::computer::WindowTarget>,
     at: Instant,
+    ready: Vec<Decision>,
 }
 pub(in crate::live) struct Input {
     pub(in crate::live) id: u64,
@@ -93,6 +94,16 @@ impl Session {
         text: String,
         target: Option<crate::computer::WindowTarget>,
     ) -> Option<Input> {
+        self.queue_turn(recording, text, target, Vec::new());
+        (self.dialogue.queue.len() == 1).then(|| self.voice_input()).flatten()
+    }
+    fn queue_turn(
+        &mut self,
+        recording: &str,
+        text: String,
+        target: Option<crate::computer::WindowTarget>,
+        ready: Vec<Decision>,
+    ) {
         let q = &mut self.dialogue;
         q.next += 1;
         Trace::session(self.id).event(
@@ -110,12 +121,10 @@ impl Session {
             text,
             target,
             at: Instant::now(),
+            ready,
         });
-        (q.queue.len() == 1).then(|| self.voice_input()).flatten()
     }
-    fn voice_input(&self) -> Option<Input> {
-        let q = &self.dialogue;
-        let turn = q.queue.front()?;
+    fn task_context(&self) -> Value {
         let current = self.current();
         let task = current.map(|j| {
             json!({"task":j.id,"plan":j.history.todo.items,"phase":j.card.phase,
@@ -129,11 +138,20 @@ impl Session {
                     json!({"task":j.id,"phase":j.card.phase,"plan":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
+        json!({"current":task,"other_tasks":others,"waiting_for":self.question(),"last_result":self.last_result()})
+    }
+    fn voice_input(&self) -> Option<Input> {
+        let q = &self.dialogue;
+        let turn = q.queue.front()?;
         let front = crate::context::probe_ambient();
         let foreground = if front.is_self || front.app.is_empty() { &self.foreground } else { &front.app };
-        let context = json!({"current":task,"other_tasks":others,"foreground":foreground,"waiting_for":self.question(),
-            "user_history":q.user_history,"last_reply":q.last_reply,"last_result":self.last_result(),
-            "turn":turn.id,"source":if turn.recording=="keyboard" {"keyboard"} else {"voice"},"speech":turn.text});
+        let mut context = self.task_context();
+        context["foreground"] = json!(foreground);
+        context["user_history"] = json!(q.user_history);
+        context["last_reply"] = json!(q.last_reply);
+        context["turn"] = json!(turn.id);
+        context["source"] = json!(if turn.recording == "keyboard" { "keyboard" } else { "voice" });
+        context["speech"] = json!(turn.text);
         Trace::session(self.id).event("voice_decision_started", json!({
             "ticket":turn.id,"bytes":turn.text.len(),"waiting":!self.question().is_empty(),
             "queue_ms":turn.at.elapsed().as_millis(),"slot":"agent","requested_effort":"low"
@@ -151,20 +169,14 @@ impl Session {
         if !self.has_turn(id) {
             return (None, None);
         }
-        let turn = self.dialogue.queue.pop_front().unwrap();
+        let turn = self.dialogue.queue.front_mut().unwrap();
         let log = Trace::session(self.id);
-        let mut notice = None;
         if let Some(d) = raw.ok().and_then(parse) {
             log.record("voice_decision", json!({"ticket":id,"action":d.action,
                 "elapsed_ms":turn.at.elapsed().as_millis()}), || json!({
                 "raw":trace::raw_decision(raw.ok())
             }));
-            if d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty() {
-                log.record("input_received", json!({"source":if turn.recording=="keyboard" {"keyboard"} else {"voice"},
-                    "bytes":turn.text.len(),"target":trace::window(turn.target),"recording":turn.recording,
-                    "ticket":id,"action":d.action}), ||json!({"text":turn.text,"changes":d.changes}));
-                notice = self.apply_voice(d, turn);
-            }
+            turn.ready.push(d);
         } else {
             log.record(
                 "voice_decision_failed",
@@ -172,41 +184,293 @@ impl Session {
                 "elapsed_ms":turn.at.elapsed().as_millis()}),
                 || json!({"raw":trace::raw_decision(raw.ok())}),
             );
-            notice = Some("刚才那句没听明白，没有执行新指令，请再说一次。".into());
+            self.dialogue.queue.pop_front();
+            let notice = self.apply_ready().or_else(|| Some("刚才那句没听明白，没有执行新指令，请再说一次。".into()));
+            return (self.voice_input(), notice);
         }
-        log.record(
-            "voice_decision_applied",
-            json!({"ticket":id,"pending":usize::from(self.inbox.is_some()),
-            "notice":notice.is_some()}),
-            || json!({"notice":notice}),
-        );
+        let notice = self.apply_ready();
         (self.voice_input(), notice)
     }
-    fn apply_voice(&mut self, mut d: Decision, turn: Final) -> Option<String> {
-        let reply = d.reply.trim();
-        let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
-        self.dialogue.user_history.push(json!({"turn":turn.id,"source":source,"text":turn.text}));
-        if !reply.is_empty() {
-            self.dialogue.last_reply = Some(json!({"turn":turn.id,"reply":reply}));
-            self.feedback = reply.to_owned();
+
+    // A native call can arrive while an earlier keyboard turn is still being routed.
+    fn apply_ready(&mut self) -> Option<String> {
+        let mut notice = None;
+        let log = Trace::session(self.id);
+        while self.dialogue.queue.front().is_some_and(|t| !t.ready.is_empty()) {
+            let mut turn = self.dialogue.queue.pop_front().unwrap();
+            let id = turn.id;
+            turn.ready.retain(|d| d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty());
+            if !turn.ready.is_empty() {
+                let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
+                self.dialogue.user_history.push(json!({"turn":id,"source":source,"text":turn.text}));
+            }
+            for d in std::mem::take(&mut turn.ready) {
+                log.record("input_received", json!({"source":if turn.recording=="keyboard" {"keyboard"} else {"voice"},
+                    "bytes":turn.text.len(),"target":trace::window(turn.target),"recording":turn.recording,
+                    "ticket":id,"action":d.action}), ||json!({"text":turn.text,"changes":d.changes}));
+                notice = self.apply_voice(d, &mut turn).or(notice);
+            }
+            log.record("voice_decision_applied", json!({"ticket":id,"pending":usize::from(self.inbox.is_some()),
+                "notice":notice.is_some()}), || json!({"notice":notice}));
         }
+        notice
+    }
+
+    fn apply_voice(&mut self, mut d: Decision, turn: &mut Final) -> Option<String> {
         let current = self.current().map(|j| j.id);
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
         }
         if !d.changes.is_empty() || d.action == Some(Action::Resume) {
-            self.queue_goal(d.changes, turn.target, d.responsive);
+            if let Err(error) = self.queue_goal(d.changes, turn.target, d.responsive) {
+                self.feedback = error.clone();
+                return Some(error);
+            }
             #[cfg(any(windows, target_os = "macos"))]
-            if let Some(line) = self.inbox.as_mut() { line.warmup = turn.warmup; }
+            if let Some(line) = self.inbox.as_mut() { line.warmup = turn.warmup.take(); }
         }
-        let (phase, notice) = match d.action {
-            Some(Action::Pause) => (Phase::Paused, "已暂停，进度已保留。"),
-            Some(Action::Cancel) => (Phase::Cancelled, "已取消当前任务。"),
-            _ => return (!reply.is_empty()).then(|| reply.to_owned()),
+        let reply = match d.action {
+            Some(Action::Pause | Action::Cancel) if current.is_none() => "当前没有进行中的任务。",
+            Some(Action::Pause) => {
+                self.park(current, Phase::Paused);
+                "已暂停，进度已保留。"
+            }
+            Some(Action::Cancel) => {
+                self.park(current, Phase::Cancelled);
+                "已取消当前任务。"
+            }
+            _ => d.reply.trim(),
         };
-        self.park(current, phase);
-        Some(notice.into())
+        if reply.is_empty() { return None; }
+        self.dialogue.last_reply = Some(json!({"turn":turn.id,"reply":reply}));
+        self.feedback = reply.to_owned();
+        Some(reply.into())
     }
+}
+
+fn omni_settings() -> Value {
+    let list = |description: &str, kind: &str| json!({
+        "description":description,"type":"array","items":{"type":kind}
+    });
+    json!({"type":"session.update","session":{
+        "modalities":["text"],
+        "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
+        "turn_detection":{"type":"server_vad"},
+        "video":{"input":{"representation_compact":"normal"}},
+        "tools":[{"type":"function","function":{
+            "name":"update_tasks",
+            "description":"把用户的任务变化交给桌面执行器。要求可以包含画面中指代的对象。回执是任务状态。",
+            "parameters":{"type":"object","properties":{
+                "create":list("新任务的要求","string"),
+                "task":{"description":"要修改或恢复的任务编号，省略时指 current。任务结束后 current 为空。","type":"integer"},
+                "add":list("给 task 指定的已有任务追加要求","string"),
+                "withdraw":list("撤回的要求编号","integer"),
+                "order":list("任务编号顺序","integer"),
+                "references":list("素材来源任务编号","integer"),
+                "unmet":{"description":"用户同意不做的要求","type":"array","items":{"type":"object",
+                    "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
+                "action":{"description":"暂停、继续或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
+            }}
+        }}]
+    }})
+}
+
+// Transcription and the model response may finish in either order. A new
+// speech_started retires the previous response, not the desktop task.
+#[derive(Default)]
+struct OmniTurn {
+    item: String,
+    speaking: bool,
+    transcript: Option<String>,
+    response_id: String,
+    response: Option<Value>,
+    target: Option<crate::computer::WindowTarget>,
+}
+
+impl OmniTurn {
+    fn receive(&mut self, event: &Value) -> Result<bool, String> {
+        let same = event["item_id"] == self.item;
+        match event["type"].as_str().unwrap_or_default() {
+            "input_audio_buffer.speech_started" => {
+                *self = Self { item: event["item_id"].as_str().unwrap_or_default().into(),
+                    speaking: true, ..Self::default() };
+            }
+            "input_audio_buffer.speech_stopped" if same => self.speaking = false,
+            "conversation.item.input_audio_transcription.completed" if same => {
+                self.transcript = Some(event["transcript"].as_str().unwrap_or_default().into());
+            }
+            "conversation.item.input_audio_transcription.failed" if same => {
+                return Err(format!("千问语音转写失败：{}", event["error"]["message"]));
+            }
+            "response.created" if !self.speaking => {
+                self.response_id = event["response"]["id"].as_str().unwrap_or_default().into();
+            }
+            "response.done" if event["response"]["id"] == self.response_id => {
+                let response = &event["response"];
+                match response["status"].as_str() {
+                    Some("completed") => self.response = Some(response.clone()),
+                    Some("cancelled") => return Ok(true),
+                    _ => return Err(format!("千问响应失败：{}", response["status_details"])),
+                }
+            }
+            "error" => return Err(format!("千问实时接口：{}", event["error"]["message"])),
+            _ => {}
+        }
+        Ok(self.transcript.is_some() && self.response.is_some())
+    }
+}
+
+fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) {
+    let mut decisions = Vec::new();
+    let mut receipts = Vec::new();
+    let mut reply = String::new();
+    for item in output.as_array().into_iter().flatten() {
+        if item["type"] == "function_call" {
+            let result = match item["arguments"].as_str().and_then(parse) {
+                Some(d) if item["name"] == "update_tasks" && (d.action.is_some() || !d.changes.is_empty()) => {
+                    decisions.push(d);
+                    None
+                }
+                _ => Some(json!({"error":"工具名或参数无效，未接收任务变化。"})),
+            };
+            receipts.push((&item["call_id"], result));
+        } else if item["type"] == "message" {
+            for part in item["content"].as_array().into_iter().flatten() {
+                if let Some(text) = part["text"].as_str() {
+                    reply.push_str(text);
+                }
+            }
+        }
+    }
+    if !reply.is_empty() {
+        if decisions.is_empty() { decisions.push(Decision::default()); }
+        decisions.last_mut().unwrap().reply = reply;
+    }
+    (decisions, receipts)
+}
+
+pub(crate) async fn omni(
+    app: &tauri::AppHandle, session: u64, id: &str, key: String,
+    mut audio: tokio::sync::mpsc::Receiver<Vec<u8>>, events: tauri::ipc::Channel<crate::voice::Event>,
+) -> Result<(), String> {
+    use crate::voice::Event;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use futures_util::{SinkExt, StreamExt};
+    use tauri::Manager;
+    use tokio_tungstenite::{connect_async, tungstenite::{Message, client::IntoClientRequest, http::HeaderValue}};
+
+    const ENDPOINT: &str = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime";
+    let mut request = ENDPOINT.into_client_request().map_err(|e| e.to_string())?;
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|_| "千问密钥格式无效")?;
+    auth.set_sensitive(true);
+    request.headers_mut().insert("Authorization", auth);
+    let (mut socket, _) = connect_async(request).await.map_err(|e| e.to_string())?;
+    let send = |e| events.send(e).map_err(|_| "语音输入窗口已关闭");
+    let log = Trace::session(session);
+    let mut ready = false;
+    let mut closing = false;
+    let mut turn = OmniTurn::default();
+    let mut last_frame = String::new();
+    let mut next_frame = Instant::now();
+
+    macro_rules! write {
+        ($event:expr) => {
+            socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
+        };
+    }
+    write!(omni_settings());
+    loop {
+        let msg = tokio::select! {
+            msg = socket.next() => msg.ok_or("千问实时连接已结束")?.map_err(|e| e.to_string())?,
+            packet = audio.recv(), if ready && !closing => {
+                let pcm = match packet {
+                    Some(pcm) => pcm,
+                    None => {
+                        closing = true;
+                        if turn.item.is_empty() { break; }
+                        if !turn.speaking { continue; }
+                        // Let server VAD finalize the last utterance when the microphone stops.
+                        vec![0; 32000]
+                    }
+                };
+                write!(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)}));
+                #[cfg(any(windows, target_os = "macos"))]
+                if turn.speaking && Instant::now() >= next_frame
+                    && let Some(w) = crate::computer::live_front()
+                    && let Some(frame) = live::vision(app).and_then(|v| v.speech_frame(w))
+                {
+                    next_frame = Instant::now() + std::time::Duration::from_secs(1);
+                    if frame != last_frame {
+                        write!(json!({"type":"input_image_buffer.append","image":frame}));
+                        log.event("omni_frame",json!({"bytes":frame.len(),"target":trace::window(Some(w))}));
+                        last_frame = frame;
+                        turn.target = Some(w);
+                    }
+                }
+                continue;
+            }
+        };
+        let Message::Text(raw) = msg else { continue };
+        let event: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let finished = turn.receive(&event)?;
+        match event["type"].as_str().unwrap_or_default() {
+            "session.updated" => ready = true,
+            "input_audio_buffer.speech_started" => {
+                live::speech_started(app, session, id)?;
+                let context = app.state::<live::Service>().0.lock().unwrap().session.as_ref()
+                    .ok_or("协作会话已结束")?.task_context();
+                write!(json!({"type":"session.update","session":{"instructions":
+                    format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。当前任务状态 {context}")}}));
+                #[cfg(any(windows, target_os = "macos"))]
+                { turn.target = crate::computer::live_front().filter(|w| w.pid != std::process::id() as i64); }
+                last_frame.clear();
+                next_frame = Instant::now();
+            }
+            "input_audio_buffer.speech_stopped" => {
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(v) = live::vision(app) { v.pulse(true); }
+                log.event("omni_speech_stopped", json!({"item":turn.item}));
+            }
+            "conversation.item.input_audio_transcription.delta" if event["item_id"] == turn.item => {
+                let text = format!("{}{}",event["text"].as_str().unwrap_or_default(),event["stash"].as_str().unwrap_or_default());
+                live::speech_partial(app,session,id,&text);
+                send(Event::Partial(text))?;
+            }
+            "response.done" => log.event("omni_response",json!({
+                "status":event["response"]["status"], "usage":event["response"]["usage"]
+            })),
+            _ => {}
+        }
+        if !finished { continue; }
+        let (decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
+        let text = turn.transcript.take().unwrap_or_default();
+        send(Event::Final(text.clone()))?;
+        let mut notice = None;
+        let view = live::transact(app, session, |s| {
+            if s.microphone.as_deref() != Some(id) { return Err("语音会话已结束".into()); }
+            s.speaking = false;
+            if !decisions.is_empty() {
+                #[cfg(any(windows, target_os = "macos"))]
+                s.prepare_voice(app, &text, false);
+                s.queue_turn(id, text, turn.target, decisions);
+                notice = s.apply_ready();
+            } else {
+                #[cfg(any(windows, target_os = "macos"))]
+                s.dialogue.clear_partial();
+            }
+            Ok(())
+        })?;
+        live::voice_reply(app, session, notice);
+        for (call_id, error) in receipts {
+            let output = error.unwrap_or_else(|| json!({"current":view.current,"feedback":view.feedback}));
+            write!(json!({"type":"conversation.item.create","item":{
+                "type":"function_call_output","call_id":call_id,"output":output.to_string()
+            }}));
+        }
+        if closing { break; }
+        turn = OmniTurn::default();
+    }
+    socket.close(None).await.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -221,6 +485,116 @@ mod tests {
     fn send(s: &mut Session, text: &str, action: &str) -> Option<String> {
         let input = s.hear("mic", text.into(), None).unwrap();
         s.resolve_voice(input.id, Ok(&json!({"action":action}).to_string())).1
+    }
+
+    #[test]
+    fn omni_joins_only_the_current_transcript_and_complete_response() {
+        for transcript_first in [true, false] {
+            let mut turn = OmniTurn::default();
+            for item in ["old", "new"] {
+                for event in [
+                    json!({"type":"input_audio_buffer.speech_started","item_id":item}),
+                    json!({"type":"input_audio_buffer.speech_stopped","item_id":item}),
+                    json!({"type":"response.created","response":{"id":item}}),
+                ] { assert!(!turn.receive(&event).unwrap()); }
+            }
+            let text = |id| json!({"type":"conversation.item.input_audio_transcription.completed",
+                "item_id":id,"transcript":"搜一下他的视频"});
+            let done = |id| json!({"type":"response.done","response":{"id":id,"status":"completed"}});
+            assert!(!turn.receive(&text("old")).unwrap());
+            assert!(!turn.receive(&done("old")).unwrap());
+            let mut pair = [text("new"), done("new")];
+            if !transcript_first { pair.reverse(); }
+            assert!(!turn.receive(&pair[0]).unwrap());
+            assert!(turn.receive(&pair[1]).unwrap());
+            assert_eq!(turn.transcript.unwrap(), "搜一下他的视频");
+            assert_eq!(turn.response.unwrap()["id"], "new");
+        }
+    }
+
+    fn call(args: &str) -> Value {
+        json!([{"type":"function_call","name":"update_tasks","arguments":args,"call_id":"c"}])
+    }
+
+    #[test]
+    fn omni_combines_text_and_tool_and_reports_when_nothing_was_paused() {
+        let mut output = call(r#"{"action":"pause","task":1}"#);
+        output.as_array_mut().unwrap().insert(0,json!({"type":"message","content":[{"text":"好，暂停。"}]}));
+        let (changes, _) = omni_output(&output);
+        assert_eq!(changes.len(), 1);
+        let mut s = Session::new(1, "计算器".into());
+        s.queue_turn("mic", "先暂停".into(), None, changes);
+        assert_eq!(s.apply_ready().unwrap(), "当前没有进行中的任务。");
+        assert!(s.poll().is_none());
+        assert_eq!(s.dialogue.user_history.len(), 1);
+    }
+
+    #[test]
+    fn cancelled_response_does_not_apply_a_partial_tool_call() {
+        let mut turn = OmniTurn { response_id: "reply".into(), ..Default::default() };
+        let done = json!({"type":"response.done","response":{"id":"reply","status":"cancelled",
+            "output":call(r#"{"action":"cancel"}"#)}});
+        assert!(turn.receive(&done).unwrap());
+        assert!(turn.response.is_none());
+    }
+
+    #[test]
+    fn omni_orders_keyboard_and_voice_changes_and_preserves_originals() {
+        let mut s = Session::new(1, "Edge".into());
+        let a = s.hear("keyboard", "搜他的原神视频".into(), None).unwrap();
+        let output = call(r#"{"task":1,"withdraw":[1],"add":["搜索 HOPICO 的星铁视频"]}"#);
+        let (changes, receipts) = omni_output(&output);
+        assert_eq!(receipts[0].0, "c");
+        let window = crate::computer::WindowTarget { id: 9, pid: 7 };
+        s.queue_turn("mic", "换成星铁".into(), Some(window), changes);
+        s.apply_ready();
+        assert!(s.poll().is_none());
+        assert!(s.resolve_voice(a.id, Ok(r#"{"create":["搜他的原神视频"]}"#)).0.is_none());
+        let run = s.poll().unwrap();
+        assert_eq!(run.goal, "搜索 HOPICO 的星铁视频");
+        assert_eq!(s.dialogue.user_history[1]["text"], "换成星铁");
+        assert_eq!(s.task_context()["current"]["plan"][0]["status"], "withdraw");
+    }
+
+    #[test]
+    fn a_change_after_completion_reports_missing_target_or_updates_the_named_task() {
+        let (mut s, r) = start();
+        r.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
+        s.finish(r, Ok("已完成".into()));
+        let missing = omni_output(&call(r#"{"add":["改成 PDF"]}"#)).0;
+        s.queue_turn("mic", "改成 PDF".into(), None, missing);
+        assert_eq!(s.apply_ready(), Some("没有找到要修改或继续的任务。".into()));
+        assert!(s.inbox.is_none());
+        let change = omni_output(&call(r#"{"task":1,"add":["改成 PDF"]}"#)).0;
+        s.queue_turn("mic", "刚才那个".into(), None, change);
+        s.apply_ready();
+        let next = s.poll().unwrap();
+        assert_eq!(next.checkpoint.todo.task, 1);
+        assert_eq!(next.goal, "改成 PDF");
+    }
+
+    #[test]
+    fn omni_reply_error_pause_and_resume_do_not_create_new_tasks() {
+        let (mut s, r) = start();
+        s.speaking = true;
+        assert!(!s.dispatch_ready(&r.key).unwrap());
+        let output = call("{");
+        let (bad, receipts) = omni_output(&output);
+        assert!(bad.is_empty() && receipts[0].1.is_some());
+        let reply = omni_output(&json!([{"type":"message","content":[{"type":"text","text":"正在保存"}]}])).0;
+        s.speaking = false;
+        s.queue_turn("mic", "怎么样了".into(), None, reply);
+        assert_eq!(s.apply_ready().unwrap(), "正在保存");
+        assert!(s.dispatch_ready(&r.key).unwrap());
+        s.queue_turn("mic", "先停下".into(), None, omni_output(&call(r#"{"action":"pause"}"#)).0);
+        s.apply_ready();
+        assert!(s.dispatch_ready(&r.key).is_err());
+        s.finish(r, Ok("过期答复".into()));
+        assert!(s.poll().is_none());
+        s.queue_turn("mic", "接着做".into(), None, omni_output(&call(r#"{"action":"resume"}"#)).0);
+        s.apply_ready();
+        assert_eq!(s.poll().unwrap().goal, "保存这份文稿");
+        assert_eq!(s.jobs.len(), 1);
     }
     #[cfg(any(windows, target_os = "macos"))]
     #[test]

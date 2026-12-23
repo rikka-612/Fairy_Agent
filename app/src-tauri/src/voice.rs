@@ -1,4 +1,4 @@
-//! Native microphone capture. With a Doubao key, stream PCM directly from Rust.
+//! Native microphone capture. Cloud recognition streams PCM directly from Rust.
 //! Unconfigured ordinary chat keeps the existing offline Whisper backend.
 mod doubao;
 pub(crate) mod settings;
@@ -602,13 +602,18 @@ pub enum Event {
 
 type Events = tauri::ipc::Channel<Event>;
 
+enum Cloud {
+    Doubao(doubao::Key),
+    Omni(u64, String),
+}
+
 // Each recording has its own channel, owner and cancellation signal. A closing
 // Live bar can never stop a hold-to-talk recording in the main panel.
 async fn capture(
     app: AppHandle,
     live: Option<u64>,
     id: String,
-    cloud: Option<doubao::Key>,
+    cloud: Option<Cloud>,
     stop: std::sync::mpsc::Receiver<()>,
     events: Events,
 ) -> Result<String, String> {
@@ -620,7 +625,12 @@ async fn capture(
             .await
             .map_err(|_| "麦克风线程已结束".to_string())?
     };
-    if let Some(key) = cloud {
+    if let Some(Cloud::Omni(session, key)) = cloud {
+        let worker = crate::live::omni(&app, session, &id, key, rx, events);
+        tokio::try_join!(reader, worker)?;
+        return Ok(String::new());
+    }
+    if let Some(Cloud::Doubao(key)) = cloud {
         let mut prior = String::new();
         let worker = doubao::recognize(key, rx, |update| {
             use doubao::Update::*;
@@ -679,11 +689,14 @@ pub fn voice_start(
         return Err("语音输入窗口无效".into());
     }
     let st = app.state::<crate::App>();
-    let cloud = st.voice.key()?;
+    let cloud = match (session, std::env::var("FAIRY_OMNI_API_KEY")) {
+        (Some(s), Ok(key)) if !key.trim().is_empty() => Some(Cloud::Omni(s, key)),
+        _ => st.voice.key()?.map(Cloud::Doubao),
+    };
     if session.is_some() && cloud.is_none() {
         return Err("请在 Fairy 输入 /key voice 配置豆包语音。".into());
     }
-    if !st.voice.ready() {
+    if cloud.is_none() && !st.voice.ready() {
         return Err("本地语音模型尚未就绪".into());
     }
     let (tx, rx) = std::sync::mpsc::channel();
