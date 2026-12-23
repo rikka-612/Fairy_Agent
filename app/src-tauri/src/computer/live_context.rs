@@ -3,9 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) const AGENT: &str = r#"按用户当前要求操作，私密内容不外传。
-画面可能变化。操作已投递不代表界面已改变。换窗后旧坐标、控件和图号失效，已取得的素材仍可引用。
-纯界面 run_steps 可边生成边执行，delivery_mode 和 interval_ms 写在 steps 前。"#;
+pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧坐标和控件编号失效，素材编号仍有效。";
 
 pub(super) fn handoff(
     edits: &super::SharedEdits,
@@ -56,13 +54,10 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
         }).collect::<Vec<_>>();
         catalog.push(format!("{name}({})", args.join(",")));
     }
-    if !catalog.is_empty() && let Some(batch) = shown.iter_mut().find(|t| t["function"]["name"] == "run_steps") {
-        let desc = &mut batch["function"]["description"];
-        *desc = json!(format!("{} 其他可用工具（? 表示可选参数）：{}。",
-            desc.as_str().unwrap_or_default(), catalog.join("、")));
+    if !catalog.is_empty() {
         let more = json!({"type":"function","function":{
             "name":crate::kit::MORE,
-            "description":"按名称展开简表中的完整工具定义。",
+            "description":format!("按名称展开工具定义（? 为可选参数）：{}。", catalog.join("、")),
             "parameters":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}},"required":["names"]}
         }});
         all.push(more.clone());
@@ -94,15 +89,17 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         let f = &mut tool["function"];
         match f["name"].as_str() {
             Some("run_steps") => {
-                f["description"] = json!("按序执行并返回各步回执，失败即停。可跨窗口和对话框按名称定位，旧窗口的快照、编号和坐标不通用。");
-                f["parameters"]["properties"]["observe"]["description"] = json!("界面批次结束后默认截取当前窗口。include_accessibility_tree、query 或 since 可读取控件。");
-                let steps = &mut f["parameters"]["properties"]["steps"];
-                let ui = steps["description"].as_str().unwrap_or_default();
-                steps["description"] = json!(format!(
-                    r#"每步 {{"tool":"工具名","args":{{...}}}}。可用 {{"$ref":"1.path"}} 引用第一步返回的 path，跨窗口也可用。界面简写如下。{ui}"#
-                ));
-                f["parameters"]["properties"]["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗界面动作间隔毫秒，含上步耗时，优先于 delay_ms。整批限时 65 秒。"});
-                f["parameters"]["properties"]["responsive"] = json!({"type":"boolean","description":"true 为轻量推理，false 为常规推理，省略时沿用当前设置。"});
+                f["description"] = json!("按序执行 1–64 步，返回各步结果，失败即停。按 name 定位会等待控件出现，支持 role，可跨窗口和对话框。");
+                let p = &mut f["parameters"]["properties"];
+                p.as_object_mut().unwrap().remove("delay_ms");
+                p["steps"]["description"] = json!("流式界面动作使用 steps 前的参数。");
+                p["steps"]["items"]["properties"] = json!({
+                    "tool":{"type":"string","description":"当前工具名或 right_click、double_click、set_value(value)、press_key(key,modifiers)、hotkey(keys)、move_cursor。"},
+                    "args":{"type":"object","description":r#"动作参数。{"$ref":"1.path"} 引用第一步返回的 path。"#}
+                });
+                p["observe"]["description"] = json!("批次结束后的窗口观察，默认截图。");
+                p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
+                p["responsive"] = json!({"type":"boolean","description":"是否使用轻量推理，省略时沿用当前设置。"});
             }
             Some("web_image" | "image_asset") => {
                 f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
@@ -120,7 +117,8 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 f["description"] = json!("复制文字、图片或文件。选 text、image_path、files、html、rtf 之一，富文本可附纯文本。");
             }
             Some("verify_state") => f["description"] = json!("按条件检查窗口或控件，返回 satisfied、unsatisfied 或 unknown。"),
-            Some("wait_for") => f["description"] = json!("等待文字出现、消失或窗口标题匹配，满足条件或超时即返回。"),
+            Some("wait") => f["description"] = json!("暂停 100–5000 毫秒。"),
+            Some("wait_for") => f["description"] = json!("等待文字 text 或窗口标题 window_title 出现或消失。"),
             Some("browser_tab") => f["description"] = json!("操作当前浏览器标签页和导航。select 选第 1 至 8 页，last 选末页。"),
             Some("file_dialog") => {
                 f["description"] = json!("填写已弹出的文件选择、打开或保存对话框。path 传完整路径，保存时包含文件名。");
@@ -154,9 +152,14 @@ mod tests {
         assert!(has(&menu, "click") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
         assert!(has(&menu, "update_plan"));
         assert!(!has(&menu, "qr_make"));
-        let batch = menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == "run_steps").unwrap();
+        let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
+        let batch = &tool("run_steps")["function"];
+        let props = &batch["parameters"]["properties"];
+        assert!(props.get("delay_ms").is_none() && props.get("interval_ms").is_some());
+        assert!(!batch.to_string().contains("wait_for"));
+        let more = tool(crate::kit::MORE);
         for name in crate::kit::SHARED {
-            assert!(batch["function"]["description"].as_str().unwrap().contains(&format!("{name}(")));
+            assert!(more["function"]["description"].as_str().unwrap().contains(&format!("{name}(")));
         }
         let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
         assert_eq!(live_batch::dispatch(&[batch], true)[0].call.name, "qr_make");

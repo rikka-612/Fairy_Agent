@@ -134,7 +134,7 @@ impl LiveCheckpoint {
         }
         self.drop_old_images();
         if let Some(name) = self.switching_to.take() {
-            self.messages.push(json!({"role":"user","content":format!("（系统）已切换到 {name}。原窗口坐标和控件已失效。已获取的素材编号仍可直接使用。")}));
+            self.messages.push(json!({"role":"user","content":format!("（系统）已切换到 {name}。")}));
         }
     }
 

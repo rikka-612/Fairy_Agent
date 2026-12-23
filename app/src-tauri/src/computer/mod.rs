@@ -1271,8 +1271,7 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
                 live_window::add_live_tools(list);
                 live_context::agent_tools(list);
             }
-            (false, tools, live_context::AGENT,
-                format!("当前应用为 {target_app}。"))
+            (false, tools, live_context::AGENT, String::new())
         }
         DesktopMode::Standard { direct_read, shared } => (
             direct_read,
@@ -1291,7 +1290,9 @@ fn desktop_request(target_app: &str, goal: &str, mode: DesktopMode) -> (Vec<Valu
     let system=if direct_read {
         format!("{system}\n同页独立操作可合批，跨页面或依赖回执时先读取。保留用户指定的数值、单位和精度。区间请核对两端点是否包含，勿擅自加减或取整。核验回执只证明对应动作，还需逐项对照用户要求。")
     } else {system};
-    let start = if multi { "完成整个任务后调用 finish。"} else if personal { "核实页面结果后调用 finish。" } else { "请先确认目标状态，完成后调用 finish。" };
+    // LiveCheckpoint supplies the user turn and the current window.
+    if multi { return (vec![json!({"role":"system","content":system})], tools); }
+    let start = if personal { "核实页面结果后调用 finish。" } else { "请先确认目标状态，完成后调用 finish。" };
     let msgs = vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": format!("目标应用：{target_app}\n任务目标：{goal}\n{start}")}),
@@ -2589,7 +2590,7 @@ async fn execute_loop(
                                 .filter(|n| round_tools.as_array().is_some_and(|list| list.iter().any(|t| t["function"]["name"] == *n)))
                                 .collect();
                             checkpoint.loaded_tools.extend(names.iter().map(|n| (*n).to_owned()));
-                            if names.is_empty() { (false, "当前窗口没有这些工具。more_tools 只能展开本轮 run_steps 简表里的工具，换窗后工具列表会更新。".into()) }
+                            if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
                         "update_plan" if is_live => {

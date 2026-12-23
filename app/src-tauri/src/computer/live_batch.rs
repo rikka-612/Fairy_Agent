@@ -2,7 +2,7 @@
 //! Each window segment has a single reply in execution order.
 use crate::llm::ToolCall;
 use serde_json::{Value, json};
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 pub(super) struct Step {
     pub index: usize,
@@ -184,6 +184,15 @@ pub(super) fn stream_prefix(mut call: ToolCall, has_next: bool) -> Option<ToolCa
     .then_some(call)
 }
 
+// Read an action directly without rebuilding the batch in tool/args form.
+fn action(step: &Value) -> Option<&str> {
+    step["tool"].as_str().or_else(|| {
+        let fields = step.as_object()?;
+        let (name, params) = fields.iter().next()?;
+        (fields.len() == 1 && name != "tool" && params.is_object()).then_some(name.as_str())
+    })
+}
+
 fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
     if !matches!(call.name.as_str(), "run_steps" | "click") {
         return Ok(None);
@@ -193,31 +202,9 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
         if !args["name"].is_string() { return Ok(None); }
         args = json!({"steps":[{"click":args}]});
     }
-    let Some(steps) = args["steps"].as_array() else {
+    let Some(Value::Array(steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
         return Ok(None);
     };
-    // A switch may defer application tool lookup, never script execution.
-    for step in steps {
-        if step["tool"].as_str().is_some_and(super::live_context::script_tool)
-            || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
-        {
-            return Err("Live 没有脚本或命令执行工具。".into());
-        }
-    }
-    // The UI driver also advertises {name:{...}}. Models generalize this
-    // notation to application tools. Normalize these forms
-    // before choosing a dispatcher so the UI driver never rejects them.
-    let canonical = steps.iter().map(|step| {
-        if let Some(m) = step.as_object().filter(|m| m.len() == 1)
-            && let Some((name, params)) = m.iter().next()
-            && name != "tool" && params.is_object() && !ui_action(name)
-        {
-            return Cow::Owned(json!({"tool": name, "args": params}));
-        }
-        Cow::Borrowed(step)
-    }).collect::<Vec<_>>();
-    let steps = &canonical;
-    let name = |s: &Value| s["tool"].as_str().map(str::to_owned);
     if steps.is_empty() {
         return Err("steps 不能为空".into());
     }
@@ -226,33 +213,35 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
     }
     let mut calls = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
-        let (tool, params) = match name(step) {
-            Some(n) if !ui_action(&n) => {
-                let params = step.get("args").cloned().unwrap_or_else(|| json!({}));
-                if !params.is_object()
-                    || step
-                        .as_object()
-                        .is_some_and(|s| s.keys().any(|k| k != "tool" && k != "args"))
-                {
-                    return Err(format!(
-                        "第 {} 步请把 {n} 参数放入 args，整批尚未执行。",
-                        i + 1
-                    ));
+        // A switch may defer application tool lookup, never script execution.
+        let name = action(step);
+        if name.is_some_and(super::live_context::script_tool)
+            || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
+        {
+            return Err("Live 没有脚本或命令执行工具。".into());
+        }
+        let (tool, params) = if let Some(n) = name.filter(|n| !ui_action(n)) {
+            let params = if step["tool"].is_string() {
+                let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() || step.as_object().unwrap().keys().any(|k| k != "tool" && k != "args") {
+                    return Err(format!("第 {} 步 {n} 参数格式错误，整批尚未执行。", i + 1));
                 }
-                (n, params)
+                args
+            } else {
+                step[n].clone()
+            };
+            (n, params)
+        } else {
+            let mut ui = args.clone();
+            ui["steps"] = json!([step]);
+            if steps.get(i + 1).and_then(action) == Some("wait") {
+                ui["observe"] = json!(false);
             }
-            _ => {
-                let mut ui = args.clone();
-                ui["steps"] = json!([step]);
-                if steps.get(i + 1).is_some_and(|next| next["tool"] == "wait") {
-                    ui["observe"] = json!(false);
-                }
-                ("run_steps".into(), ui)
-            }
+            ("run_steps", ui)
         };
         calls.push(ToolCall {
             id: format!("{}-{}", call.id, i + 1),
-            name: tool,
+            name: tool.into(),
             args: params.to_string(),
             ..Default::default()
         });
@@ -405,6 +394,7 @@ mod tests {
             for steps in [
                 json!([{"click":{}}]),
                 json!([{"click":{}},{"wait":{"ms":700}}]),
+                json!([{"tool":"click","args":{}},{"tool":"wait","args":{"ms":700}}]),
                 json!([{"click":{}},{"wait":{"ms":700}},{"click":{"name":"确定"}}]),
             ] {
                 let call = ToolCall {
@@ -413,6 +403,10 @@ mod tests {
                     ..Default::default()
                 };
                 let batch = dispatch(&[call], true);
+                if batch.len() > 1 {
+                    assert_eq!(batch[1].call.name, "wait");
+                    assert_eq!(batch[1].args(&[]).unwrap(), json!({"ms":700}));
+                }
                 let last = batch.last().unwrap();
                 let mut args = last.args(&[]).unwrap();
                 assert_eq!(last.readback(&mut args), observe.is_object().then_some(observe.clone()));
