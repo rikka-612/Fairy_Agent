@@ -552,7 +552,7 @@ fn cua_background_live() -> Result<(), String> {
     assert_eq!(front, front_app(), "foreground changed during test");
     assert_eq!((mouse().x, mouse().y), (at.x, at.y), "pointer moved during test");
     let obs = observe(&mut agent)?;
-    let image = agent.rt.block_on(agent.session.zoom(&obs, &json!({"x":20,"y":20,"w":300,"h":200}), &agent.stop))?;
+    let image = agent.rt.block_on(super::image_asset::zoom(&obs, &json!({"x":20,"y":20,"w":300,"h":200})))?;
     assert!(image.starts_with("data:image/"));
     let (fresh, text) = agent.rt.block_on(agent.session.read_text(&obs, &agent.stop))?;
     assert_eq!(fresh.target, obs.target);

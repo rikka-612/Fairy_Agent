@@ -27,8 +27,6 @@ struct Key {
 #[derive(Default)]
 struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
-    // A completed encode can be newer than the frame a slow caller is encoding.
-    ready: Option<(WindowTarget, WindowGeometry, Instant, Arc<String>)>,
     keys: VecDeque<Key>,
     input: Vec<Key>,
     anchor: Option<Instant>,
@@ -40,8 +38,8 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn latest(&self, w: WindowTarget, g: WindowGeometry, now: Instant) -> Option<(Instant, Arc<String>)> {
-        let (target, geometry, at, image) = self.ready.as_ref()?;
+    fn latest(&self, w: WindowTarget, g: WindowGeometry, now: Instant) -> Option<(Instant, Arc<DynamicImage>)> {
+        let (target, geometry, at, image) = self.current.as_ref()?;
         if *target != w || *geometry != g || now.saturating_duration_since(*at) > FRESH {
             return None;
         }
@@ -183,23 +181,11 @@ impl Vision {
         let data = self.data.lock().unwrap();
         json!({"samples":data.samples,"errors":data.errors,"preview_skips":data.preview_skips,
             "preview_ms":data.preview_ms,
-            "ready_age_ms":data.ready.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis()),
             "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
     }
 
-    pub(super) fn preview(&self, obs: &super::Observation, since: Instant) -> Option<(Instant, Arc<String>)> {
-        let latest = self.data.lock().unwrap().latest(obs.target, obs.geometry, Instant::now())?;
-        (latest.0 > since && platform::is_foreground(obs.target)
-            && platform::window_geometry(obs.target).ok() == Some(obs.geometry)).then_some(latest)
-    }
-
-    pub(super) async fn read(
-        &self,
-        w: WindowTarget,
-        ms: Option<u64>,
-        not_before: Option<Instant>,
-    ) -> Result<(String, String, Instant, &'static str), String> {
+    pub(super) async fn recent(&self, w: WindowTarget, ms: Option<u64>) -> Result<(String, String, Instant), String> {
         if let Some(ms) = ms {
             let data = self.data.lock().unwrap();
             let (key, age) = data.history(w, ms).ok_or("该时间没有此窗口的画面")?;
@@ -215,61 +201,47 @@ impl Vision {
                     "输入前 {age} ms 的历史画面，来自内存。可用时间点（毫秒）{times:?}。相邻请求可能命中同一帧。"
                 ),
                 key.preview.as_ref().clone(),
-                key.at, "history",
+                key.at,
             ));
         }
+        let (image, at, _, _) = self.frame(w, None).await?;
+        Ok(("当前窗口画面。".into(), image, at))
+    }
+
+    // Keep the original pixels with the preview selected for this observation.
+    pub(super) async fn frame(&self, w: WindowTarget, not_before: Option<Instant>)
+        -> Result<(String, Instant, &'static str, Arc<DynamicImage>), String>
+    {
         let geometry = platform::window_geometry(w)?;
         if w.is_desktop() || !platform::is_foreground(w) {
-            return Err("窗口或画面已变，请 observe".into());
+            return Err("窗口或画面已变".into());
         }
-        let usable = |at: Instant| not_before.is_none_or(|min| at >= min);
-        if let Some((at, image)) = self.data.lock().unwrap().latest(w, geometry, Instant::now())
-            && usable(at) {
-            return Ok(("当前窗口画面，来自本地采样。".into(), image.as_ref().clone(), at, "preview"));
+        let cached = self.data.lock().unwrap().latest(w, geometry, Instant::now())
+            .filter(|(at, _)| not_before.is_none_or(|min| *at >= min));
+        let frame = tokio::task::spawn_blocking(move || {
+            let (at, image, source) = if let Some((at, image)) = cached {
+                (at, image, "sample")
+            } else {
+                let at = Instant::now();
+                #[cfg(windows)]
+                let image = crate::context::foreground_bgra(w.id, w.pid)?;
+                #[cfg(target_os = "macos")]
+                let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
+                (at, Arc::new(image), "capture")
+            };
+            let bytes = encode(&image, 1600).ok_or("截图编码失败")?;
+            Ok::<_, String>((url(&bytes), at, source, image))
+        }).await.map_err(|e| e.to_string())??;
+        if !platform::is_foreground(w) || platform::window_geometry(w)? != geometry {
+            return Err("窗口或画面已变".into());
         }
-        // The idle sampling interval can exceed FRESH. On a cache miss,
-        // read this same window once without replacing driver control IDs.
-        let cached = self.data.lock().unwrap().current.clone()
-            .filter(|(target, g, at, _)| *target == w && *g == geometry && usable(*at) && at.elapsed() <= FRESH);
-        let capture = tokio::task::spawn_blocking(move || {
-            if let Some((_, _, at, image)) = cached
-                && let Some(bytes) = encode(&image, 1600)
-                && at.elapsed() <= FRESH
-            {
-                return Some((at, url(&bytes), "sample"));
-            }
-            if !platform::is_foreground(w) || platform::window_geometry(w).ok() != Some(geometry) {
-                return None;
-            }
-            let at = Instant::now();
-            #[cfg(windows)]
-            let image = url(&encode(&crate::context::foreground_bgra(w.id, w.pid).ok()?, 1600)?);
-            #[cfg(target_os = "macos")]
-            let image = url(&encode(&crate::context::macos::window_image_by_id(w.id as u32)?, 1600)?);
-            Some((at, image, "capture"))
-        })
-            .await
-            .map_err(|e| e.to_string())?;
-        if !platform::is_foreground(w)
-            || platform::window_geometry(w)? != geometry
-        {
-            return Err("窗口或画面已变，请 observe".into());
-        }
-        let (at, image, source) = capture.filter(|(at, ..)| at.elapsed() <= FRESH)
-            .or_else(|| self.data.lock().unwrap().latest(w, geometry, Instant::now())
-                .map(|(at, data)| (at, data.as_ref().clone(), "preview")))
-            .filter(|(at,..)| usable(*at)).ok_or("未能取得足够新的窗口画面")?;
-        Ok((
-            "调用时的窗口画面，仅供阅读。".into(),
-            image,
-            at, source,
-        ))
+        Ok(frame)
     }
 }
 
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{"name":"recent_view",
-        "description":"查看当前窗口的本地实时画面。若用户提到刚才，传 before_input_ms 回看输入前 5 秒内该窗口的关键帧，0 表示输入前最后一张。仅供阅读，操作定位用 observe。",
+        "description":"查看当前窗口画面，不改变快照。before_input_ms 回看输入前 5 秒内的关键帧，0 表示输入前最后一张。",
         "parameters":{"type":"object","properties":{"before_input_ms":{"type":"integer","minimum":0,"maximum":5000}}}}})
 }
 
@@ -337,7 +309,6 @@ fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Ve
 
 struct Preview {
     window: WindowTarget,
-    geometry: WindowGeometry,
     at: Instant,
     image: Arc<DynamicImage>,
 }
@@ -353,11 +324,6 @@ impl Preview {
         };
         let mut state = data.lock().unwrap();
         state.preview_ms = Some(key.at.elapsed().as_millis());
-        if key.at.elapsed() <= FRESH && state.current.as_ref().is_some_and(|(w,g,at,_)|
-            *w == self.window && *g == self.geometry && *at >= self.at)
-        {
-            state.ready = Some((self.window, self.geometry, self.at, key.preview.clone()));
-        }
         // A driver read may already have supplied a newer frame.
         if key.at.elapsed() <= HISTORY && state.keys.back().is_none_or(|k| k.at < key.at) {
             state.keys.push_back(key);
@@ -382,7 +348,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
-            state.ready = None;
             active = now + Duration::from_secs(2);
         }
         let mut failed = false;
@@ -403,7 +368,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     let mut state = data.lock().unwrap();
                     state.samples += 1;
                     state.current = Some((w, g, now, img.clone()));
-                    let frame = Preview { window: w, geometry: g, at: now, image: img };
+                    let frame = Preview { window: w, at: now, image: img };
                     if previews.try_send(frame).is_err() {
                         state.preview_skips += 1;
                     }
@@ -412,7 +377,6 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     let mut state = data.lock().unwrap();
                     state.errors += 1;
                     state.current = None;
-                    state.ready = None;
                     if state.errors.is_power_of_two() {
                         trace.event(
                             "vision_unavailable",
@@ -468,11 +432,11 @@ mod tests {
     }
 
     #[test]
-    fn ready_preview_is_bound_to_the_window_geometry_and_age() {
+    fn sample_is_bound_to_the_window_geometry_and_age() {
         let now = Instant::now();
         let w = WindowTarget { pid: 1, id: 2 };
         let g = WindowGeometry { rect:(0.,0.,900.,600.),scale:1. };
-        let state = Timeline { ready:Some((w,g,now,Arc::new("frame".into()))), ..Default::default() };
+        let state = Timeline { current:Some((w,g,now,Arc::new(DynamicImage::new_rgb8(4,2)))), ..Default::default() };
         assert!(state.latest(w,g,now).is_some());
         assert!(state.latest(w,g,now + FRESH * 2).is_none());
         assert!(state.latest(WindowTarget {id:3,..w},g,now).is_none());
@@ -485,8 +449,7 @@ mod tests {
         let image = Arc::new(DynamicImage::new_rgba8(32, 32));
         let window = WindowTarget { pid: 3, id: 42 };
         for age in [50,100,40] {
-            Preview { window, geometry: WindowGeometry {rect:(0.,0.,32.,32.),scale:1.},
-                at: now - Duration::from_millis(age), image: image.clone() }
+            Preview { window, at: now - Duration::from_millis(age), image: image.clone() }
                 .publish(&data);
         }
         let state = data.lock().unwrap();

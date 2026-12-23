@@ -232,6 +232,9 @@ impl Session {
     fn queue_goal(&mut self, mut changes: Changes, window: Option<crate::computer::WindowTarget>,
                   responsive: Option<bool>) {
         let current = self.current().map(|j| j.id);
+        if !changes.order.is_empty() {
+            self.jobs.sort_by_key(|j| changes.order.iter().position(|id| *id == j.id).unwrap_or(usize::MAX));
+        }
         let target = if !changes.create.is_empty() {
             let id = self.jobs.len() + 1;
             self.jobs.insert(0, Job::new(id));
@@ -240,9 +243,6 @@ impl Session {
         } else {
             changes.task.or(current)
         };
-        if !changes.order.is_empty() {
-            self.jobs.sort_by_key(|j| changes.order.iter().position(|id| *id == j.id).unwrap_or(usize::MAX));
-        }
         if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == target) {
             if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
             if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }

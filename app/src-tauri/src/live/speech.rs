@@ -22,7 +22,7 @@ struct Decision {
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话，桌面执行器负责操作电脑。语音转写可能有误，保留用户指定的数字、标识和原文。
 只输出本次变化的 JSON。旁聊和噪声返回 {}。reply 是直接给用户的答复，不会执行操作。
 新任务 {"create":["用户要求"]} 排在前面。修改任务 {"task":任务编号,"add":["新增要求"],"withdraw":[撤销的要求编号]}。未改动的项保留。unmet 为用户已同意不做的项 [{"id":要求编号,"reason":"原因"}]。
-order 是任务编号顺序，references 是素材来源任务编号。暂停、继续、取消当前任务分别用 action 的 pause、resume、cancel。任务的 responsive 为 true 时用轻量推理，false 时用常规推理。"#;
+order 调整已有任务的编号顺序，references 是素材来源任务编号。action 的 pause、cancel 暂停或取消当前任务，resume 继续 task 指定的任务，省略编号则继续当前任务。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
 
 #[derive(Default)]
 pub(in crate::live) struct Dialogue {
@@ -182,7 +182,7 @@ impl Session {
         );
         (self.voice_input(), notice)
     }
-    fn apply_voice(&mut self, d: Decision, turn: Final) -> Option<String> {
+    fn apply_voice(&mut self, mut d: Decision, turn: Final) -> Option<String> {
         let reply = d.reply.trim();
         let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
         self.dialogue.user_history.push(json!({"turn":turn.id,"source":source,"text":turn.text}));
@@ -191,6 +191,9 @@ impl Session {
             self.feedback = reply.to_owned();
         }
         let current = self.current().map(|j| j.id);
+        if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
+            d.changes.order.insert(0, id);
+        }
         if !d.changes.is_empty() || d.action == Some(Action::Resume) {
             self.queue_goal(d.changes, turn.target, d.responsive);
             #[cfg(any(windows, target_os = "macos"))]

@@ -51,7 +51,6 @@ pub(super) fn project(
     trace: crate::live::trace::Trace<'_>,
     snapshot: Option<u64>,
     responsive: bool,
-    preview: Option<(Instant, &str)>,
     archive: Option<(&super::SharedEdits, &str)>,
 ) -> Vec<Value> {
     let latest = history
@@ -81,14 +80,6 @@ pub(super) fn project(
         window |= is_window;
         image_count += 1;
         let mut item = m.clone();
-        let use_preview = is_window && preview.is_some();
-        if use_preview && let Some((at,url)) = preview {
-            item["content"] = json!([
-                {"type":"text","text":"目标窗口画面已由同窗口实时采样更新。控件编号属于之前的观察，仅在仍匹配时使用。"},
-                {"type":"image_url","image_url":{"url":url}}
-            ]);
-            stamp(&mut item, at);
-        }
         if is_window
             && let Some((edits, app)) = archive
             && let Some(url) = item["content"][1]["image_url"]["url"].as_str()
@@ -109,7 +100,7 @@ pub(super) fn project(
                 item["content"][0]["text"] = json!(format!("{caption} 发起本轮请求时距取得该画面 {age}ms。"));
             }
         }
-        if !use_preview && is_window {
+        if is_window {
             comparison = compare_frame(history, i, &mut item, responsive);
             if comparison == Some(true) { image_count += 1; }
         }
@@ -120,7 +111,7 @@ pub(super) fn project(
         "live_context_projected",
         json!({"before":history.len(),"after":input.len(),
         "images_before":history.iter().filter(|m|picture(m)).count(),"images_after":image_count,
-        "window_frame":window,"latest_sample":preview.is_some() && window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages}),
+        "window_frame":window,"comparison_frame":comparison,"snapshot":snapshot,"frame_ages_ms_newest_first":frame_ages}),
     );
     input
 }
@@ -148,18 +139,15 @@ mod tests {
 
     #[test]
     fn projection_dates_the_original_frame_without_rewriting_history() {
-        let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url"}]});
+        let mut frame = json!({"role":"user","_live_snapshot":9,"content":[{"type":"text","text":"画面"},{"type":"image_url","image_url":{"url":"observed"}}]});
         stamp(&mut frame, Instant::now() - std::time::Duration::from_secs(12));
         let h = vec![json!({"role":"system"}), frame];
-        let projected = project(&h, Default::default(), Some(9), false, None, None);
+        let projected = project(&h, Default::default(), Some(9), false, None);
         assert!(projected[1].get("_live_frame_ms").is_none());
         assert!(projected[1]["content"][0]["text"].as_str().unwrap().contains("ms"));
         assert_eq!(h[1]["content"][0]["text"], "画面");
-        let refreshed = project(&h, Default::default(), Some(9), false, Some((Instant::now(), "new")), None);
-        assert_eq!(refreshed[1]["content"][1]["image_url"]["url"], "new");
-        assert!(refreshed[1]["content"][0]["text"].as_str().unwrap().contains("实时采样"));
-        assert!(h[1]["content"][1].get("image_url").is_none());
-        assert_eq!(project(&h, Default::default(), Some(10), false, Some((Instant::now(), "new")), None).len(), 1);
+        assert_eq!(projected[1]["content"][1], h[1]["content"][1]);
+        assert_eq!(project(&h, Default::default(), Some(10), false, None).len(), 1);
         assert!(tick(Instant::now()) - h[1]["_live_frame_ms"].as_i64().unwrap() >= 11999);
     }
 
@@ -173,7 +161,7 @@ mod tests {
         ];
         history[1]["_live_snapshot"] = json!(41);
         for (snapshot, count) in [(None, 1), (Some(41), 2), (Some(42), 1)] {
-            let shown = project(&history, Default::default(), snapshot, false, None, None);
+            let shown = project(&history, Default::default(), snapshot, false, None);
             assert_eq!(shown.iter().filter(|m| picture(m)).count(), count);
             assert_eq!(shown.last(), history.last());
             assert!(shown.iter().all(|m| m.get("_live_snapshot").is_none()));
@@ -189,7 +177,7 @@ mod tests {
                 "1/2 read_text — {}\n{}\n2/2 paste — failed{i}",
                 "正文".repeat(1000), "数据".repeat(1000)
             )}));
-            let input = project(&history, Default::default(), None, false, None, None);
+            let input = project(&history, Default::default(), None, false, None);
             assert_eq!(input, history);
         }
     }

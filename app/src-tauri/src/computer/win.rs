@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGe
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
     IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_PATTERN_ID,
     UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
@@ -926,9 +926,9 @@ fn observe_entry(w: EnumEntry, query: Option<&str>, screenshot: bool, controls: 
     let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let elements = if controls { walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS) } else { Vec::new() };
+    let elements = if controls { walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS, IUIAutomation::ControlViewWalker) } else { Vec::new() };
     let image_data_url = if screenshot {
-        crate::context::screen::capture_window(target.id, None).map(|s| s.data_url())
+        crate::context::screen::capture_window(target.id).map(|s| s.data_url())
     } else { None };
     if window_geometry(target)? != geometry {
         return Err("观察期间窗口位置或 DPI 已变化，请重新 observe".into());
@@ -964,18 +964,18 @@ pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String
             .find(|w| w.hwnd == front.0 as isize)
             .map(|w| if w.exe.is_empty() { w.title } else { format!("{}（{}）", w.title, w.exe) })
             .unwrap_or_default();
-        elements = walk_uia(front.0 as isize, geometry.rect, query.as_deref(), MAX_ELEMENTS - 25);
+        elements = walk_uia(front.0 as isize, geometry.rect, query.as_deref(), MAX_ELEMENTS - 25, IUIAutomation::ControlViewWalker);
     }
     let class = wide("Shell_TrayWnd");
     let taskbar = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     if !taskbar.0.is_null() && taskbar != front {
         let room = MAX_ELEMENTS.saturating_sub(elements.len());
-        elements.extend(walk_uia(taskbar.0 as isize, geometry.rect, query.as_deref(), room));
+        elements.extend(walk_uia(taskbar.0 as isize, geometry.rect, query.as_deref(), room, IUIAutomation::ControlViewWalker));
     }
     for (i, element) in elements.iter_mut().enumerate() {
         element.id = i + 1;
     }
-    let image_data_url = crate::context::screen::capture_window(0, None).map(|s| s.data_url());
+    let image_data_url = crate::context::screen::capture_window(0).map(|s| s.data_url());
     Ok(Observation {
         capture: Default::default(),
         target: WindowTarget::DESKTOP,
@@ -1009,7 +1009,8 @@ pub(super) async fn popup_controls(target: WindowTarget, geometry: WindowGeometr
             if !unsafe { IsWindowVisible(hwnd) }.as_bool() || !owns_window(target, hwnd) {
                 continue;
             }
-            for item in walk_uia(hwnd.0 as isize, geometry.rect, None, MAX_ELEMENTS) {
+            // Control view can flatten the popup root and include the owner's siblings.
+            for item in walk_uia(hwnd.0 as isize, geometry.rect, None, MAX_ELEMENTS, IUIAutomation::RawViewWalker) {
                 if let Some((x, y, w, h)) = item.frame && !item.label.is_empty() {
                     text.push_str(&format!("\n{} {:?} 中心 ({},{})", item.role, item.label, x + w/2, y + h/2));
                 }
@@ -1020,7 +1021,8 @@ pub(super) async fn popup_controls(target: WindowTarget, geometry: WindowGeometr
     }).await.unwrap_or_default()
 }
 
-fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize) -> Vec<UiElement> {
+fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize,
+            view: unsafe fn(&IUIAutomation) -> windows::core::Result<IUIAutomationTreeWalker>) -> Vec<UiElement> {
     let mut out = Vec::new();
     let started = std::time::Instant::now();
     // Searching looks through far more of the tree (a long web page), listing only matches.
@@ -1030,7 +1032,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, li
         let _ = (|| -> windows::core::Result<()> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let root = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
-            let walker = uia.ControlViewWalker()?;
+            let walker = view(&uia)?;
             let mut queue: VecDeque<(IUIAutomationElement, Vec<usize>, usize)> = VecDeque::new();
             queue.push_back((root, Vec::new(), 0));
             let mut visits = 0usize;

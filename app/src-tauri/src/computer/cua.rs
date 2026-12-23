@@ -276,9 +276,9 @@ fn unsupported(message: &str) -> ActionResult {
 #[derive(Clone, Default)]
 pub(crate) struct Capture {
     pub(crate) received: Option<std::time::Instant>,
+    pub(crate) original: Option<Arc<image::DynamicImage>>,
     #[cfg(windows)]
     pub(crate) native: bool,
-    pub(crate) png: Arc<Vec<u8>>,
     id: String,
     width: u64,
     height: u64,
@@ -298,7 +298,7 @@ fn image(reply: &Value) -> Result<String, String> {
         .find_map(|part| {
             let mime = part["mimeType"].as_str()?;
             let data = part["data"].as_str()?;
-            matches!(mime, "image/png" | "image/jpeg").then(|| format!("data:{mime};base64,{data}"))
+            (!data.is_empty() && matches!(mime, "image/png" | "image/jpeg")).then(|| format!("data:{mime};base64,{data}"))
         })
         .ok_or_else(|| "Cua Driver 未返回截图，请检查 Fairy 的屏幕录制权限".into())
 }
@@ -868,22 +868,19 @@ fn parse_observation(
     // A failed screenshot can accompany a valid AX tree. Never keep an old
     // frame or use pixels that the driver cannot bind to this observation.
     let frame = (|| {
-        use base64::Engine;
         if state["screenshot_frame_valid"] == false { return None; }
         let url = image(&reply).ok()?;
-        let raw = url.split_once(',')?.1;
-        let png = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
         let dimension = |key: &str| state[key].as_u64().filter(|&n| n > 0);
         let capture = Capture {
             received: Some(std::time::Instant::now()),
-            png: Arc::new(png),
+            original: None,
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
             width: dimension("screenshot_width")?,
             height: dimension("screenshot_height")?,
             #[cfg(windows)]
             native: false,
         };
-        (!capture.png.is_empty()).then_some((capture, Some(url)))
+        Some((capture, Some(url)))
     })();
     let (capture, image_data_url) = frame.unwrap_or_default();
     let diff_text = if state.get("since_status").is_some() || state.get("tree_diff").is_some() {
@@ -1209,34 +1206,7 @@ impl Driver {
         obs: &Observation,
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
-        window_for_read(obs.target, obs.geometry, false).map_err(|e| e.message)?;
         self.capture_target(obs.target, None, Tree::FullText, None, true, Some(obs), stop).await
-    }
-
-    pub(crate) async fn zoom(&self, obs: &Observation, args: &Value, stop: &AtomicBool) -> Result<String, String> {
-        window_for_read(obs.target, obs.geometry, true).map_err(|e| e.message)?;
-        if obs.capture.png.is_empty() {
-            return Err("放大前需先 observe(include_screenshot:true) 获取有效截图".into());
-        }
-        let mut params = target_args(obs.target);
-        for (k, extent, dim) in [("x", "w", obs.capture.width), ("y", "h", obs.capture.height)] {
-            let start = args[k].as_f64().unwrap_or(0.);
-            let end = start + args[extent].as_f64().unwrap_or(300.);
-            if !(0.0..1000.).contains(&start) || end <= start {
-                return Err("放大区域无效".into());
-            }
-            params[format!("{k}1")] = json!((start * dim as f64 / 1000.).floor() as u64);
-            params[format!("{k}2")] = json!((end.min(1000.) * dim as f64 / 1000.).ceil() as u64);
-        }
-        let reply = self.call("zoom", params, stop).await?;
-        if let Ok(data) = image(&reply) { return Ok(data); }
-        // Some drivers return only text for zoom. Use the exact frame that
-        // owns these normalized coordinates, never a fresh unrelated window.
-        if stop.load(Ordering::SeqCst) { return Err("已停止".into()); }
-        let frame = obs.capture.png.clone();
-        let region = args.clone();
-        tokio::task::spawn_blocking(move || crate::computer::image_asset::zoom_frame(&frame, &region))
-            .await.map_err(|e| e.to_string())?
     }
 
     // Both batch paths send the driver's native tool arguments. Bind points
@@ -1950,12 +1920,36 @@ mod tests {
     }
 
     #[test]
+    fn zoom_uses_the_observed_image_without_changing_click_coordinates() {
+        use crate::computer::image_asset;
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.capture = Capture { id: "driver".into(), width: 800, height: 400, ..Default::default() };
+        let mut view = image::DynamicImage::new_rgb8(4, 2);
+        view.as_mut_rgb8().unwrap().put_pixel(2, 1, image::Rgb([10, 20, 30]));
+        obs.image_data_url = Some(image_asset::preview(&view, false).unwrap());
+        let crop = tauri::async_runtime::block_on(image_asset::zoom(&obs,
+            &json!({"x":500,"y":500,"w":500,"h":500}))).unwrap();
+        assert_eq!(crop, image_asset::preview(&view.crop_imm(2, 1, 2, 1), false).unwrap());
+        let mut original = image::DynamicImage::new_rgba8(8, 4);
+        original.as_mut_rgba8().unwrap().put_pixel(4, 2, image::Rgba([10,20,30,255]));
+        obs.capture.original = Some(Arc::new(original));
+        let raw = tauri::async_runtime::block_on(obs.screenshot()).unwrap().to_rgba8();
+        assert_eq!(raw.dimensions(), (8, 4));
+        assert_eq!(raw.get_pixel(4, 2).0, if cfg!(windows) { [30,20,10,255] } else { [10,20,30,255] });
+        let steps = plan(&obs, "click", &json!({"x":500,"y":500}), true).ok().unwrap();
+        assert_eq!(steps[0].1["x"], 400);
+        assert_eq!(steps[0].1["y"], 200);
+        assert_eq!(steps[0].1["capture_id"], "driver");
+    }
+
+    #[test]
     fn script_invalidation_drops_both_pixels_and_element_handles() {
         let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
-        obs.capture = Capture { id: "old".into(), width: 10, height: 10, png: Arc::new(vec![1]), ..Default::default() };
+        obs.capture = Capture { id: "old".into(), width: 10, height: 10, ..Default::default() };
+        obs.image_data_url = Some("data:image/png;base64,AQ==".into());
         obs.driver_snapshot_id = Some("before".into());
         obs.invalidate_snapshot();
-        assert!(obs.capture.png.is_empty() && obs.elements.is_empty() && obs.driver_snapshot_id.is_none());
+        assert!(obs.image_data_url.is_none() && obs.elements.is_empty() && obs.driver_snapshot_id.is_none());
         assert!(plan(&obs, "click", &json!({"x":1,"y":1}), false).is_err());
         assert!(plan(&obs, "ax_press", &json!({"ref_id":1}), false).is_err());
         assert!(prepare_run_steps(&obs, &json!({"steps":[{"click":{"role":"button","name":"OK"}}]})).is_ok());
@@ -1970,7 +1964,7 @@ mod tests {
         let parse = |reply| parse_observation(obs.target, obs.geometry, reply, Some(&obs), true);
         let text = parse(reply.clone()).unwrap();
         assert_eq!(text.visible_text, "Ready");
-        assert!(text.image_data_url.is_none() && text.capture.png.is_empty());
+        assert!(text.image_data_url.is_none());
         assert!(plan(&text, "click", &json!({"x":1,"y":1}), false).is_err());
         reply["structuredContent"]["observations"] = json!([]);
         reply["structuredContent"]["capture_id"] = json!("bad");
@@ -1984,8 +1978,8 @@ mod tests {
         let target = WindowTarget { pid: 7, id: 42 };
         let geometry = WindowGeometry { rect: (5., 6., 400., 200.), scale: 2. };
         let mut prev_obs = sample_observation(target);
+        prev_obs.image_data_url = Some("data:image/png;base64,AQID".into());
         prev_obs.capture = Capture {
-            png: Arc::new(vec![1, 2, 3]),
             id: "prev-frame".into(),
             width: 320,
             height: 200,
@@ -1998,7 +1992,6 @@ mod tests {
                 "snapshot_id":"s00000002","tree_diff":"no change"}
         });
         let obs = parse_observation(target, geometry, reply, Some(&prev_obs), false).unwrap();
-        assert!(obs.capture.png.is_empty());
         assert_eq!(obs.capture.width, 0);
         assert!(obs.image_data_url.is_none());
         assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s00000002"));

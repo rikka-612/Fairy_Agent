@@ -619,7 +619,7 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "zoom",
-            "description": "把当前窗口的一块区域（0..1000 归一化坐标的矩形）以原始清晰度放大截图，用来看清小字、图表、公式或密集的界面。需先 observe。",
+            "description": "放大最近一次窗口截图中的矩形区域，坐标相对整张截图归一化到 0..1000。",
             "parameters": {"type": "object", "properties": {
                 "x": {"type": "number"}, "y": {"type": "number"},
                 "w": {"type": "number", "description": "宽，0..1000"}, "h": {"type": "number", "description": "高，0..1000"}
@@ -1408,7 +1408,6 @@ async fn execute_loop(
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
     let mut last_obs: Option<Observation> = None;
-    let mut live_view = None;
     let mut listed_page = None;
     let mut snapshot_id = checkpoint.generation * 1_000_000;
     #[cfg(windows)]
@@ -1462,7 +1461,6 @@ async fn execute_loop(
             if surface==root {dialog_trail.enter();}
             surface = current;
             last_obs = None;
-            live_view = None;
             listed_page = None;
             undo.clear();
             observer.invalidate();
@@ -1553,21 +1551,8 @@ async fn execute_loop(
                 && let Some(read)=observer::initial_read(target_app,&round_tools) {
                 return Ok(read);
             }
-            let mut preview_frame = None;
             let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                 .map(|o| o.snapshot_id);
-            let frame = snapshot.filter(|id| is_live && msgs.iter().rev().any(|m|
-                m["_live_snapshot"].as_u64() == Some(*id) && m["content"].is_array()));
-            if let (Some(v), Some(obs)) = (&vision, &last_obs)
-                && Some(obs.target) == surface && obs.snapshot_id != 0 {
-                decision_frame = live_view.or(obs.capture.received);
-                if frame.is_some() && let Some(since) = decision_frame
-                    && let Some((at, image)) = v.preview(obs, since)
-                {
-                    decision_frame = Some(at);
-                    preview_frame = Some((at, image));
-                }
-            }
             if is_live {
                 if let Some(batch)=checkpoint.pending_batch.take() {
                     if !dialog && last_obs.as_ref().is_some_and(|o|Some(o.target)==root && o.snapshot_id!=0) {
@@ -1582,14 +1567,14 @@ async fn execute_loop(
             }
             let mut input = if is_live {
                 live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
-                    preview_frame.as_ref().map(|(at, image)| (*at, image.as_str())), Some((&checkpoint.edits, target_app)))
+                    Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
                 // A browser can supply an actual visible page without walking
                 // its accessibility tree. Bind UI controls only if used.
                 if personal && !dialog && round == 0 && last_obs.is_none()
                     && let (Some(v),Some(w))=(&vision,surface)
-                    && let Ok((_,frame,at,source))=v.read(w,None,None).await {
+                    && let Ok((frame,at,source,_))=v.frame(w,None).await {
                     trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
                     decision_frame=Some(at);
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器画面。坐标相对窗口 0..1000，控件和页面详情可按需读取。"},
@@ -2065,7 +2050,6 @@ async fn execute_loop(
                                                     refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                                 }
                                             }
-                                            next_image = last_obs.as_mut().and_then(|obs|obs.image_data_url.take());
                                             result
                                         }
                                         Err(e)=>{last_obs=None;(false,e)}
@@ -2191,7 +2175,6 @@ async fn execute_loop(
                                     }else{text};
                                     observer.window(&obs);
                                     obs_hash = Some(ui_fingerprint(&obs));
-                                    next_image = obs.image_data_url.take();
                                     if is_live { refresh = None; }
                                     last_obs = Some(obs);
                                     (true, text)
@@ -2323,7 +2306,6 @@ async fn execute_loop(
                                     }
                                     if result.0 && checked { observer.checked_batch(&args); }
                                     obs_hash = last_obs.as_ref().map(ui_fingerprint);
-                                    next_image = last_obs.as_mut().and_then(|obs| obs.image_data_url.take());
                                     if is_live && result.0 && last_obs.is_none() && args["observe"]["include_screenshot"] == true {
                                         refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                     }
@@ -2423,9 +2405,8 @@ async fn execute_loop(
                         }
                         "recent_view" => {
                             if let (Some(v),Some(w))=(&vision,surface) {
-                                match v.read(w,args["before_input_ms"].as_u64(),None).await {
-                                    Ok((note,image,at,_))=>{
-                                        if args["before_input_ms"].is_null() { live_view = Some(at); }
+                                match v.recent(w,args["before_input_ms"].as_u64()).await {
+                                    Ok((note,image,at))=>{
                                         view_at=Some(at);
                                         view_caption=Some(note.clone());
                                         next_image=Some(image);
@@ -2489,44 +2470,15 @@ async fn execute_loop(
                                 Err(e) => (false, e.to_string()),
                             }
                         }
-                        #[cfg(any(target_os = "macos", windows))]
                         "zoom" => match actions::snapshot(last_obs.as_ref(), &args) {
-                            Ok(obs) => match desktop.zoom(obs, &args, stop).await {
+                            Ok(obs) => match image_asset::zoom(obs, &args).await {
                                 Ok(image) => {
                                     next_image = Some(image);
-                                    (true, "放大图仅供阅读，输入仍使用全窗口坐标".into())
+                                    (true, "已截取快照局部。".into())
                                 }
-                                Err(e) => (false,e),
+                                Err(e) => (false, e),
                             },
                             Err(e) => e.tool_output(),
-                        },
-                        #[cfg(not(any(target_os = "macos", windows)))]
-                        "zoom" => match actions::snapshot(last_obs.as_ref(), &args) {
-                            Ok(obs) => {
-                                let region = (
-                                    args["x"].as_f64().unwrap_or(0.0),
-                                    args["y"].as_f64().unwrap_or(0.0),
-                                    args["w"].as_f64().unwrap_or(300.0),
-                                    args["h"].as_f64().unwrap_or(300.0),
-                                );
-                                let target = obs.target;
-                                let geometry = obs.geometry;
-                                match tokio::task::spawn_blocking(move || {
-                                    actions::window_for_read(target, geometry, true)?;
-                                    let shot = crate::context::screen::capture_window(target.id, Some(region));
-                                    actions::window_for_read(target, geometry, true)?;
-                                    Ok::<_, actions::ActionResult>(shot)
-                                }).await {
-                                    Ok(Ok(Some(shot))) => {
-                                        next_image = Some(shot.data_url());
-                                        (true, "放大图仅供阅读，输入坐标仍使用 observe 的全窗口 0..1000 坐标".into())
-                                    }
-                                    Ok(Ok(None)) => (false, "放大截图失败，请检查窗口状态或屏幕录制权限".into()),
-                                    Ok(Err(error)) => error.tool_output(),
-                                    Err(error) => (false, error.to_string()),
-                                }
-                            }
-                            Err(error) => error.tool_output(),
                         },
                         "inspect_files" => {
                             let args = args.clone();
@@ -2572,7 +2524,6 @@ async fn execute_loop(
                         }
                         "read_text" => match actions::snapshot(last_obs.as_ref(), &args) {
                             Ok(obs) if obs.target.is_desktop() => (false, "桌面观察不能 read_text：先 observe 具体应用再读".into()),
-                            #[cfg(any(target_os = "macos", windows))]
                             Ok(obs) => {
                                 let page = if personal && !dialog {
                                     browser_route::read_extension_page(&st.workflows, obs, false, &mut listed_page, trace).await
@@ -2610,7 +2561,6 @@ async fn execute_loop(
                                             let text = page.as_deref().map(browser_route::page_receipt).unwrap_or(text);
                                             let controls = format_observation(&fresh);
                                             observer.window(&fresh);
-                                            next_image = fresh.image_data_url.take();
                                             last_obs = Some(fresh);
                                             (true, format!("窗口文字\n{text}\n{warning}\n最新快照（旧编号已失效）\n{controls}"))
                                         }
@@ -2619,24 +2569,6 @@ async fn execute_loop(
                                             None => (false, e),
                                         },
                                     }
-                                }
-                            }
-                            #[cfg(not(any(target_os = "macos", windows)))]
-                            Ok(obs) => {
-                                let target = obs.target;
-                                let geometry = obs.geometry;
-                                match tokio::task::spawn_blocking(move || {
-                                    actions::window_for_read(target, geometry, false)?;
-                                    Ok::<_, actions::ActionResult>(platform::read_text(target, 20_000))
-                                }).await {
-                                    Ok(Ok(Ok(text))) if text.trim().is_empty() => (false, "当前窗口没有可读文字。".into()),
-                                    Ok(Ok(Ok(text))) => {
-                                        let count = text.chars().count();
-                                        (true, format!("窗口文字（{count} 字{}）：\n{text}", if count >= 20_000 { "，已截断" } else { "" }))
-                                    }
-                                    Ok(Ok(Err(error))) => (false, error),
-                                    Ok(Err(error)) => error.tool_output(),
-                                    Err(error) => (false, error.to_string()),
                                 }
                             }
                             Err(error) => error.tool_output(),
@@ -2717,14 +2649,12 @@ async fn execute_loop(
                     };
 
                     let applied_at = started.elapsed();
-                    if snapshot_id != prior_snapshot || last_obs.is_none() { live_view = None; }
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
                     checkpoint.pid = scope.pid;
                     let view_changed = is_live && last_obs.as_ref().is_some_and(|o|o.target != surface.unwrap_or(WindowTarget::DESKTOP));
                     if view_changed {
                         trace.event("observation_discarded", json!({"id":c.id,"tool":c.name,"reason":"observation_target_changed"}));
                         last_obs = None;
-                        live_view = None;
                         listed_page = None;
                         next_image = None;
                         tool_out.push_str("\n回读画面属于另一个窗口，已丢弃。");
@@ -2924,38 +2854,44 @@ async fn execute_loop(
                     // Choose the pixels after controls, document and browser data are ready.
                     // A plain observation can use samples taken during the read. An input
                     // batch must use a frame taken after its last action, never its start.
-                    let wanted_frame = match c.name.as_str() {
-                        "observe" => args["include_screenshot"] != false,
-                        "run_steps" => !more_ui && args["observe"]["include_screenshot"] == true,
-                        _ => false,
-                    };
-                    if is_live && ok && !switched && snapshot_id != prior_snapshot
+                    let window_image = snapshot_id != prior_snapshot
+                        && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url");
+                    if is_live && ok && !switched && window_image
                         && !stop.load(Ordering::SeqCst)
-                        && let (Some(v),Some(obs)) = (&vision,&last_obs)
+                        && let (Some(v),Some(obs)) = (&vision,&mut last_obs)
                         && Some(obs.target) == surface && !obs.target.is_desktop()
                     {
+                        let captured = obs.image_data_url.is_some();
+                        let wanted_frame = match c.name.as_str() {
+                            "observe" => args["include_screenshot"] != false,
+                            "run_steps" => !more_ui && (captured || args["observe"]["include_screenshot"] == true),
+                            _ => captured,
+                        };
                         let begin = std::time::Instant::now();
                         let since = if c.name == "observe" { started }
                             else { obs.capture.received.unwrap_or(started + applied_at) };
-                        if wanted_frame && (next_image.is_none() || (cfg!(windows) && args["delivery_mode"] != "background" && args["mode"] != "background"))
-                            && let Ok((_,image,at,source)) = v.read(obs.target,None,Some(since)).await
+                        if wanted_frame && (!captured || (cfg!(windows) && args["delivery_mode"] != "background" && args["mode"] != "background"))
+                            && let Ok((image,at,source,original)) = v.frame(obs.target,Some(since)).await
                             && platform::window_geometry(obs.target).ok() == Some(obs.geometry)
                         {
-                            let event = if next_image.is_some() { "foreground_frame" } else { "window_image_recovered" };
+                            let event = if captured { "foreground_frame" } else { "window_image_recovered" };
                             trace.event(event,json!({"snapshot":snapshot_id,"tool":c.name,"source":source,
                                 "age_ms":at.elapsed().as_millis(),"duration_ms":begin.elapsed().as_millis()}));
-                            next_image = Some(image);
-                            view_at = Some(at);
+                            obs.capture.original = Some(original);
+                            obs.image_data_url = Some(image);
+                            obs.capture.received = Some(at);
                         }
-                        if readback.is_empty() && let Some(url) = &next_image { v.observed(obs.target,url); }
+                        if readback.is_empty() && let Some(url) = &obs.image_data_url { v.observed(obs.target,url); }
+                    }
+                    if window_image {
+                        next_image = last_obs.as_ref().and_then(|o| o.image_data_url.clone());
                     }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据，非窗口坐标）",fields["asset"]),
                             "recent_view" => view_caption.unwrap_or_default(),
-                            "zoom" => "局部放大图，输入仍用完整窗口的坐标。".to_owned(),
-                            _ if matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") =>
-                                format!("目标窗口画面 snapshot_id={snapshot_id}。与同编号快照一起核对可见结果。窗口相对坐标 0..1000，左上角 0,0，右下角 1000,1000。"),
+                            "zoom" => format!("snapshot_id={snapshot_id} 的局部，坐标相对完整窗口。"),
+                            _ if window_image => format!("窗口截图 snapshot_id={snapshot_id}。左上角 (0,0)，右下角 (1000,1000)。"),
                             _ => format!("{} 返回的图片，仅供查看内容。", c.name),
                         };
                         let mut attachment = json!({
@@ -2968,15 +2904,14 @@ async fn execute_loop(
                         if is_live && fields["asset"].is_string() {
                             attachment["_live_asset"] = fields["asset"].clone();
                         }
-                        if is_live && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url") {
+                        if is_live && window_image {
                             attachment["_live_snapshot"] = json!(snapshot_id);
                             if let Some(obs) = &last_obs && obs.snapshot_id == snapshot_id {
                                 attachment["_live_window"] = json!([obs.target.pid, obs.target.id, obs.geometry.rect, obs.geometry.scale]);
                             }
                         }
                         if is_live && (attachment["_live_snapshot"].is_number() || c.name=="zoom") {
-                            if let Some(at) = view_at { live_view = Some(at); }
-                            else { view_at = last_obs.as_ref().and_then(|obs|obs.capture.received); }
+                            view_at = last_obs.as_ref().and_then(|obs|obs.capture.received);
                         }
                         if is_live && let Some(at) = view_at {
                             live_prompt::stamp(&mut attachment,at);
@@ -2989,13 +2924,7 @@ async fn execute_loop(
                                     prior["content"]=json!("（旧窗口画面已省略）");
                                 }
                             }
-                            if args["before_input_ms"].is_null() && let Some(obs) = &last_obs
-                                && obs.snapshot_id == snapshot_id && Some(obs.target) == surface {
-                                attachment["_live_snapshot"] = json!(snapshot_id);
-                                attachment["_live_window"] = json!([obs.target.pid,obs.target.id,obs.geometry.rect,obs.geometry.scale]);
-                            } else {
-                                attachment["_live_reference"]=json!(true);
-                            }
+                            attachment["_live_reference"]=json!(true);
                         }
                         images.push(attachment);
                     }

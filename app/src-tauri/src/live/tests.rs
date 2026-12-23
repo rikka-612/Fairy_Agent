@@ -207,6 +207,26 @@ fn interruption_keeps_progress_until_the_user_resumes() {
 }
 
 #[test]
+fn new_and_resumed_tasks_keep_their_own_target() {
+    let (mut s, old) = begin();
+    let input = s.hear("mic", "另开一个任务".into(), None).unwrap();
+    s.resolve_voice(input.id, Ok(r#"{"create":["准备材料"],"order":[1,2],"reply":"好的"}"#));
+    s.finish(old, Err("中断".into()));
+    let new = s.poll().unwrap();
+    assert_eq!(new.goal, "准备材料");
+    s.enqueue("查资料".into()).unwrap();
+    s.finish(new, Err("中断".into()));
+    let other = s.poll().unwrap();
+    other.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
+    s.finish(other, Ok("查完".into()));
+    assert_eq!(s.view().order, ["2", "1"]);
+    let input = s.hear("mic", "继续编辑报告".into(), None).unwrap();
+    s.resolve_voice(input.id, Ok(r#"{"action":"resume","task":1}"#));
+    assert_eq!(s.poll().unwrap().goal, "编辑报告");
+    assert_eq!(s.view().order, ["1", "2"]);
+}
+
+#[test]
 fn background_edit_and_reorder_keep_the_right_checkpoint() {
     let (mut s, old) = begin();
     s.enqueue("准备材料".into()).unwrap();

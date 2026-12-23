@@ -26,7 +26,7 @@ pub(super) fn desktop_tools() -> Vec<Value> {
         }}),
         json!({"type": "function", "function": {
             "name": "find_text",
-            "description": "对最近一次 observe 的窗口截图做文字识别（OCR），返回每行文字和它的中心坐标（0..1000，可直接拿去 click）。控件列表里看不到、但截图上有字的界面用它：微信/QQ/飞书这类 Electron 或自绘界面、画布、远程桌面、图片里的字。给 text 只返回含这段字的行。",
+            "description": "识别当前快照中的文字，返回每行文字、中心和边界框。坐标相对整张截图归一化到 0..1000。",
             "parameters": {"type": "object", "properties": {
                 "text": {"type": "string", "description": "只找含这段文字的行；不填返回全部"}
             }}
@@ -290,21 +290,8 @@ async fn present(
 }
 
 async fn recognize(obs: &Observation) -> Result<Vec<ocr::Line>,String> {
-    let (target, geometry) = (obs.target, obs.geometry);
-    #[cfg(target_os = "macos")]
-    let png = obs.capture.png.clone();
-    #[cfg(target_os = "macos")]
-    if png.is_empty() {
-        return Err("识别文字前需先 observe(include_screenshot:true) 获取有效截图".into());
-    }
-    blocking(move || {
-        actions::window_for_read(target, geometry, true).map_err(|e| e.tool_output().1)?;
-        #[cfg(target_os = "macos")]
-        let img = image::load_from_memory(&png).map_err(|e|e.to_string())?;
-        #[cfg(windows)]
-        let img = crate::context::screen::raw_window(target.id).ok_or("截不到这个窗口")?;
-        ocr::recognize(&img)
-    }).await
+    let frame = obs.screenshot().await?;
+    blocking(move || ocr::recognize(&frame)).await
 }
 
 #[cfg(test)]
@@ -328,12 +315,12 @@ async fn find_text(last_obs: Option<&Observation>, args: &Value) -> Result<Strin
     };
     if hits.is_empty() {
         return Err(match want {
-            Some(w) => format!("截图上没识别到「{w}」（共识别出 {} 行字）。可能不在这一屏、字太小或写法不同，可以不带 text 看全部", lines.len()),
+            Some(w) => format!("截图上没识别到「{w}」（共识别出 {} 行字）", lines.len()),
             None => "截图上没识别到文字".into(),
         });
     }
     let n = |v: f64| (v * 1000.0).round() as i64;
-    let mut out = format!("识别到 {} 行（坐标对应 snapshot_id {snapshot}，中心点可直接 click）：", hits.len());
+    let mut out = format!("识别到 {} 行（snapshot_id {snapshot}）", hits.len());
     for l in hits.iter().take(200) {
         out += &format!("\n「{}」 中心 ({}, {}) 框 x{} y{} 宽{} 高{}", l.text, n(l.x + l.w / 2.0), n(l.y + l.h / 2.0), n(l.x), n(l.y), n(l.w), n(l.h));
     }

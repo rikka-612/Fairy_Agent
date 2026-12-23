@@ -371,7 +371,7 @@ mod tests {
             json!({"role":"user","_live_asset":"img1","content":[{"type":"image_url","image_url":{"url":"asset"}}]}),
         ];
         cp.drop_old_images();
-        let mut input = live_prompt::project(&cp.messages, Default::default(), None, false, None, None);
+        let mut input = live_prompt::project(&cp.messages, Default::default(), None, false, None);
         let mut resources = String::new();
         cp.memory.project(&mut input, &mut resources, Default::default());
         assert_eq!(input.len(), 2);

@@ -109,24 +109,10 @@ pub(crate) fn capture_with_backup(front: super::PrevFocus, backup: Option<Hotkey
     Some(shot)
 }
 
-/// Capture an HWND (0 for the main screen), optionally cropping before encoding.
+/// Capture an HWND (0 for the main screen).
 #[cfg(windows)]
-pub(crate) fn capture_window(id: i64, region: Option<(f64, f64, f64, f64)>) -> Option<Screenshot> {
-    let img = if id == 0 { super::win::screen_image()? } else { super::win::window_image(id as isize)? };
-    let Some(region) = region else { return encode(img) };
-    let (w, h) = (img.width() as f64, img.height() as f64);
-    let (nx, ny, nw, nh) = region;
-    let x = ((nx.clamp(0.0, 1000.0) / 1000.0 * w).floor() as u32).min(img.width() - 1);
-    let y = ((ny.clamp(0.0, 1000.0) / 1000.0 * h).floor() as u32).min(img.height() - 1);
-    let cw = ((nw.clamp(10.0, 1000.0) / 1000.0 * w).ceil() as u32).min(img.width().saturating_sub(x)).max(1);
-    let ch = ((nh.clamp(10.0, 1000.0) / 1000.0 * h).ceil() as u32).min(img.height().saturating_sub(y)).max(1);
-    encode(img.crop_imm(x, y, cw, ch))
-}
-
-/// A window (0: the whole main screen) at full size, for reading text off it.
-#[cfg(windows)]
-pub(crate) fn raw_window(id: i64) -> Option<DynamicImage> {
-    return if id == 0 { super::win::screen_image() } else { super::win::window_image(id as isize) };
+pub(crate) fn capture_window(id: i64) -> Option<Screenshot> {
+    encode(if id == 0 { super::win::screen_image()? } else { super::win::window_image(id as isize)? })
 }
 
 /// The whole main screen at full size.

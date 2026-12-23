@@ -207,14 +207,50 @@ fn crop(img: &DynamicImage, region: &Value) -> Result<DynamicImage, String> {
     Ok(img.crop_imm(x, y, w, h))
 }
 
-pub(super) fn zoom_frame(frame: &[u8], args: &Value) -> Result<String, String> {
+fn decode_view(url: &str) -> Result<DynamicImage, String> {
+    let (_, data) = url.split_once(',').ok_or("截图格式错误")?;
+    let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
+    transfer::decode(bytes.as_slice())
+}
+
+impl Observation {
+    pub(super) async fn screenshot(&self) -> Result<DynamicImage, String> {
+        let original = self.capture.original.clone();
+        let view = self.image_data_url.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(image) = original else {
+                return decode_view(view.as_deref().ok_or("当前快照不含截图")?);
+            };
+            #[cfg(windows)]
+            {
+                // Live's native Windows frames are BGRA. Convert only when reading pixels.
+                let mut pixels = image.to_rgba8();
+                for p in pixels.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                    p[3] = 255;
+                }
+                Ok(DynamicImage::ImageRgba8(pixels))
+            }
+            #[cfg(target_os = "macos")]
+            Ok((*image).clone())
+        }).await.map_err(|e| e.to_string())?
+    }
+}
+
+pub(super) async fn zoom(obs: &Observation, args: &Value) -> Result<String, String> {
+    let frame = obs.screenshot().await?;
+    let region = args.clone();
+    tokio::task::spawn_blocking(move || zoom_frame(&frame, &region)).await.map_err(|e| e.to_string())?
+}
+
+fn zoom_frame(frame: &DynamicImage, args: &Value) -> Result<String, String> {
     let mut region = json!({});
     for (coordinate, size) in [("x", "w"), ("y", "h")] {
         let start = args[coordinate].as_f64().unwrap_or(0.);
         region[coordinate] = json!(start);
         region[size] = json!(args[size].as_f64().unwrap_or(300.).min(1000. - start));
     }
-    preview(&crop(&transfer::decode(frame)?, &region)?, false)
+    preview(&crop(frame, &region)?, false)
 }
 
 pub(super) fn reference(args: &Value) -> Option<&str> {
@@ -245,12 +281,7 @@ pub(super) async fn acquire(
 ) -> Result<(String, Value, Option<String>), String> {
     let a = args.clone();
     let capture = if args["source"] == "window" {
-        let o = actions::snapshot(obs, args).map_err(|e| e.tool_output().1)?;
-        actions::window_for_read(o.target, o.geometry, true).map_err(|e| e.tool_output().1)?;
-        if o.capture.png.is_empty() {
-            return Err("请先 observe(include_screenshot=true) 获取窗口截图".into());
-        }
-        Some(o.capture.png.clone())
+        Some(actions::snapshot(obs, args).map_err(|e| e.tool_output().1)?.screenshot().await?)
     } else {
         None
     };
@@ -283,15 +314,13 @@ pub(super) async fn acquire(
                 "clipboard",
             ),
             "window" => (
-                transfer::decode(capture.as_deref().ok_or("没有截图")?.as_slice())?,
+                capture.ok_or("没有截图")?,
                 "窗口截图（非原图）".into(),
                 "window",
             ),
             id if id.starts_with("view") => {
                 let url = edits.lock().map_err(|_| "会话已结束")?.images.views.get(id)?;
-                let data = url.split_once(',').ok_or("历史画面格式错误")?.1;
-                let bytes = STANDARD.decode(data).map_err(|_| "无法读取历史画面")?;
-                (transfer::decode(bytes.as_slice())?, format!("历史截图 {id}（非当前画面）"), "history")
+                (decode_view(&url)?, format!("历史截图 {id}（非当前画面）"), "history")
             }
             _ => {
                 let png = edits.lock().map_err(|_| "会话已结束")?.images.get(src)?;
@@ -398,7 +427,7 @@ mod tests {
         let (picture, label, original) = read_file(Path::new(&file), None, Some(slide)).unwrap();
         let original = original.unwrap();
         let reference = transfer::decode(File::open(png).unwrap()).unwrap();
-        let zoom = zoom_frame(&original, &json!({"x":500,"y":500,"w":600,"h":500})).unwrap();
+        let zoom = zoom_frame(&picture, &json!({"x":500,"y":500,"w":600,"h":500})).unwrap();
         let bytes = STANDARD.decode(zoom.split_once(',').unwrap().1).unwrap();
         let actual = transfer::decode(bytes.as_slice()).unwrap();
         let expected = crop(&picture, &json!({"x":500,"y":500,"w":500,"h":500})).unwrap();

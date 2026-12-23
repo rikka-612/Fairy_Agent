@@ -124,16 +124,6 @@ fn current_geometry(target: WindowTarget, geometry: WindowGeometry) -> Result<Wi
     Ok(current)
 }
 
-pub(super) fn window_for_read(target: WindowTarget, geometry: WindowGeometry, needs_geometry: bool) -> Result<(), ActionResult> {
-    if needs_geometry {
-        current_geometry(target, geometry)?;
-    } else {
-        platform::window_geometry(target)
-            .map_err(|error| ActionResult::refused(Reason::WindowUnavailable, error))?;
-    }
-    Ok(())
-}
-
 struct ForegroundLease<'a> {
     _overlay: Option<crate::cu_overlay::ForegroundOverlay<'a>>,
     restore: Option<(WindowTarget, WindowTarget)>,
