@@ -2076,7 +2076,8 @@ async fn execute_loop(
                             let mut preflight=None;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
-                            let controls = !is_live || live_batch::controls(&args);
+                            let details = if is_live { live_batch::control_details(&args) } else { Some(true) };
+                            let controls = details != Some(false);
                             let res = if is_desktop_name(&name) && surface.is_none() {
                                 desktop.observe(name, query, stop).await
                             } else {
@@ -2139,7 +2140,9 @@ async fn execute_loop(
                                     if !dialog && native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
-                                    let text = if controls || obs.target.is_desktop() { format_observation(&obs) } else {
+                                    let text = if controls || obs.target.is_desktop() {
+                                        format_controls(&obs, details.is_none() && !obs.target.is_desktop())
+                                    } else {
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,platform::window_status(obs.target))
                                     };
                                     #[cfg(windows)]
@@ -2697,7 +2700,7 @@ async fn execute_loop(
                         } else {
                             tool_out.push_str(&format!("\n{}",page.unwrap_err()));
                             #[cfg(windows)]
-                            if c.name == "observe" && (!is_live || live_batch::controls(&args))
+                            if c.name == "observe" && (!is_live || live_batch::control_details(&args) == Some(true))
                                 && let Some(body) = platform::browser_text(obs, 4000).await {
                                 trace.event("browser_page_read", json!({"source": "uia", "tool": c.name}));
                                 tool_out.push_str(&format!("\n{}", browser_route::page_receipt(&body)));
@@ -2746,10 +2749,6 @@ async fn execute_loop(
                     interrupted |= !ok || switched;
                     end_step(app, task_id, &step_id, ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
-                    #[cfg(windows)]
-                    if !switched && let Some(obs) = last_obs.as_ref().filter(|o| o.snapshot_id != prior_snapshot) {
-                        tool_out.push_str(&platform::popup_controls(obs.target, obs.geometry).await);
-                    }
                     observer.annotate(&c.name, &mut tool_out);
                     if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
                         && let Some(preview) = next_image.take() {
@@ -4111,7 +4110,8 @@ fn format_controls(obs: &Observation, concise: bool) -> String {
         obs.app_name,
         obs.window_title,
         if obs.target.is_desktop() { "0..1000 整个主屏幕相对坐标（左上角 0,0，右下角 1000,1000）；只能按坐标操作" }
-        else { "0..1000 窗口相对归一化坐标，run_steps 同样适用。@(左,上,宽x高) 为控件框。选择单项用该项的编号或文字框中心，父容器的中心可能落在其他项上。" },
+        else if concise { "窗口相对坐标 0..1000。" }
+        else { "窗口相对坐标 0..1000，@(左,上,宽x高) 为控件框。" },
         obs.elements.len()
     );
     if let Some(driver_id) = obs.driver_snapshot_id.as_deref() {

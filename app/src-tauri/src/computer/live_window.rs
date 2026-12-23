@@ -416,12 +416,12 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("默认截取当前窗口，未绑定窗口时观察桌面。窗口控件可按需读取，query 只过滤控件，不读取网页图片清单。");
+                f["description"] = json!("读取当前窗口截图和控件。浮窗和窗口共用本次快照的控件编号。未绑定窗口时观察桌面。query 只过滤控件。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
-                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"设为 true 读取窗口控件。指定 query、since 或关闭截图时默认读取。"}));
+                    p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"true 返回控件详情，false 跳过控件读取。"}));
                 }
             }
             Some("window_control") if cfg!(windows) => {

@@ -14,10 +14,13 @@ pub(super) struct Step {
     error: Option<String>,
 }
 
-pub(super) fn controls(options: &Value) -> bool {
+// None keeps the compact list of numbered controls in a screenshot read.
+pub(super) fn control_details(options: &Value) -> Option<bool> {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
-        .unwrap_or(options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false)
+        .or_else(|| {
+            (options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false).then_some(true)
+        })
 }
 
 impl Step {
@@ -435,14 +438,15 @@ mod tests {
     }
 
     #[test]
-    fn live_controls_are_on_demand() {
-        assert!(!controls(&json!({})));
-        assert!(!controls(&json!({"include_screenshot":true})));
-        assert!(controls(&json!({"include_accessibility_tree":true})));
-        assert!(controls(&json!({"query":"标题"})));
-        assert!(controls(&json!({"since":"latest"})));
-        assert!(controls(&json!({"include_screenshot":false})));
-        assert!(!controls(&json!({"since":"latest","include_accessibility_tree":false})));
+    fn screenshots_keep_references_and_details_are_on_demand() {
+        assert_eq!(control_details(&json!({})), None);
+        assert_eq!(control_details(&json!({"include_screenshot":true})), None);
+        assert_eq!(control_details(&json!({"include_accessibility_tree":true})), Some(true));
+        assert_eq!(control_details(&json!({"query":"标题"})), Some(true));
+        assert_eq!(control_details(&json!({"since":"latest"})), Some(true));
+        assert_eq!(control_details(&json!({"include_screenshot":false})), Some(true));
+        assert_eq!(control_details(&json!({"include_controls":false})), Some(false));
+        assert_eq!(control_details(&json!({"since":"latest","include_accessibility_tree":false})), Some(false));
     }
 
     #[test]

@@ -1272,11 +1272,8 @@ impl Driver {
         let steps = steps.as_array().ok_or("缺少步骤")?;
         let fields = payload.as_object_mut().unwrap();
         let mut observe = fields.remove("observe");
-        if live.is_some() && let Some(options) = &mut observe {
-            options["include_accessibility_tree"] = json!(super::super::live_batch::controls(&args["observe"]));
-            if args["observe"]["include_screenshot"].is_null() {
-                options["include_screenshot"] = json!(true);
-            }
+        if live.is_some() && args["observe"]["include_screenshot"].is_null() && let Some(options) = &mut observe {
+            options["include_screenshot"] = json!(true);
         }
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();
@@ -1894,17 +1891,18 @@ mod tests {
             "content":[{"mimeType":"image/png","data":"AA=="}],
             "structuredContent":{"pid":7,"window_id":42,"capture_id":"frame",
                 "screenshot_width":800,"screenshot_height":400,
-                "elements":[{"element_index":0,"element_token":"token"},
-                            {"element_index":1,"element_token":"next"}]}
+                "elements":[{"element_index":0,"role":"Button","element_token":"token"},
+                            {"element_index":8,"role":"MenuItem","element_token":"s1:8"}]}
         });
         assert!(parse_observation(WindowTarget { pid: 7, id: 41 }, geometry, reply.clone(), None, true).is_err());
         let obs = parse_observation(target, geometry, reply, None, true).unwrap();
         let steps = plan(&obs, "ax_press", &json!({"ref_id":0,"window_id":13}), false).ok().unwrap();
         assert_eq!(steps[0].1, json!({"pid":7,"window_id":42,"delivery_mode":"background","element_token":"token"}));
-        let press = plan(&obs, "ax_press", &json!({"ref_id":1}), true).ok().unwrap();
+        let press = plan(&obs, "ax_press", &json!({"ref_id":8}), true).ok().unwrap();
         assert_eq!(press[0].1["delivery_mode"], "foreground");
-        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[{"ax_press":{"ref_id":1}}]})).unwrap();
-        assert_eq!(batch["steps"][0]["click"]["element_token"], "next");
+        assert_eq!(press[0].1["element_token"], "s1:8");
+        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[{"ax_press":{"ref_id":8}}]})).unwrap();
+        assert_eq!(batch["steps"][0]["click"]["element_token"], "s1:8");
         assert!(plan(&obs, "ax_press", &json!({"ref_id":2}), false).is_err());
         let steps = plan(&obs, "click", &json!({"x":1000,"y":500}), false).ok().unwrap();
         assert_eq!(steps[0].1["x"], 799);

@@ -18,7 +18,7 @@ use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGe
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_PATTERN_ID,
     UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_HWNDPREV, GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
@@ -926,7 +926,7 @@ fn observe_entry(w: EnumEntry, query: Option<&str>, screenshot: bool, controls: 
     let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let elements = if controls { walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS, IUIAutomation::ControlViewWalker) } else { Vec::new() };
+    let elements = if controls { walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS) } else { Vec::new() };
     let image_data_url = if screenshot {
         crate::context::screen::capture_window(target.id).map(|s| s.data_url())
     } else { None };
@@ -964,13 +964,13 @@ pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String
             .find(|w| w.hwnd == front.0 as isize)
             .map(|w| if w.exe.is_empty() { w.title } else { format!("{}（{}）", w.title, w.exe) })
             .unwrap_or_default();
-        elements = walk_uia(front.0 as isize, geometry.rect, query.as_deref(), MAX_ELEMENTS - 25, IUIAutomation::ControlViewWalker);
+        elements = walk_uia(front.0 as isize, geometry.rect, query.as_deref(), MAX_ELEMENTS - 25);
     }
     let class = wide("Shell_TrayWnd");
     let taskbar = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
     if !taskbar.0.is_null() && taskbar != front {
         let room = MAX_ELEMENTS.saturating_sub(elements.len());
-        elements.extend(walk_uia(taskbar.0 as isize, geometry.rect, query.as_deref(), room, IUIAutomation::ControlViewWalker));
+        elements.extend(walk_uia(taskbar.0 as isize, geometry.rect, query.as_deref(), room));
     }
     for (i, element) in elements.iter_mut().enumerate() {
         element.id = i + 1;
@@ -999,30 +999,7 @@ fn element_label(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default(), 60)
 }
 
-// Owned popups have their own accessibility tree, outside the driver's snapshot.
-pub(super) async fn popup_controls(target: WindowTarget, geometry: WindowGeometry) -> String {
-    tokio::task::spawn_blocking(move || {
-        let mut text = String::new();
-        let mut hwnd = HWND(target.id as *mut _);
-        while let Ok(above) = unsafe { GetWindow(hwnd, GW_HWNDPREV) } {
-            hwnd = above;
-            if !unsafe { IsWindowVisible(hwnd) }.as_bool() || !owns_window(target, hwnd) {
-                continue;
-            }
-            // Control view can flatten the popup root and include the owner's siblings.
-            for item in walk_uia(hwnd.0 as isize, geometry.rect, None, MAX_ELEMENTS, IUIAutomation::RawViewWalker) {
-                if let Some((x, y, w, h)) = item.frame && !item.label.is_empty() {
-                    text.push_str(&format!("\n{} {:?} 中心 ({},{})", item.role, item.label, x + w/2, y + h/2));
-                }
-            }
-        }
-        if !text.is_empty() { text.insert_str(0, "\n浮窗控件（主窗口坐标 0..1000）"); }
-        text
-    }).await.unwrap_or_default()
-}
-
-fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize,
-            view: unsafe fn(&IUIAutomation) -> windows::core::Result<IUIAutomationTreeWalker>) -> Vec<UiElement> {
+fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize) -> Vec<UiElement> {
     let mut out = Vec::new();
     let started = std::time::Instant::now();
     // Searching looks through far more of the tree (a long web page), listing only matches.
@@ -1032,7 +1009,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, li
         let _ = (|| -> windows::core::Result<()> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let root = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
-            let walker = view(&uia)?;
+            let walker = uia.ControlViewWalker()?;
             let mut queue: VecDeque<(IUIAutomationElement, Vec<usize>, usize)> = VecDeque::new();
             queue.push_back((root, Vec::new(), 0));
             let mut visits = 0usize;
