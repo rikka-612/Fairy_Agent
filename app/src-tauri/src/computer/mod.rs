@@ -799,7 +799,7 @@ fn computer_tools() -> Value {
             } else {
                 json!({
                     "type": "string", "enum": ["background", "foreground"],
-                    "description": "默认 background，通过 Cua Driver 操作目标窗口。后台替换请用 ax_set_value，回车单独发送。拒绝后可显式 foreground，效果未知先 observe。"
+                    "description": "默认 background，通过 Cua Driver 操作目标窗口。foreground 使用前台输入。"
                 })
             };
         }
@@ -1470,11 +1470,11 @@ async fn execute_loop(
             #[cfg(windows)]
             { native.window_changed(); live_doc = None; document_context=None; live_dialog=None; }
             let reason = if surface == root {
-                "对话框已关闭，已回到原窗口。核实现状后继续，不重复之前的操作。"
+                "对话框已关闭，已回到原窗口。"
             } else {
-                "当前目标是已绑定应用的对话框。先观察并按任务处理，误开的取消。不能用它证明主窗口内容已修改。"
+                "当前目标是已绑定应用的对话框。"
             };
-            msgs.push(json!({"role":"user","content":format!("{reason} 使用最新窗口中的坐标和控件。")}));
+            msgs.push(json!({"role":"user","content":reason}));
             snapshot_id += 1;
             refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
         }
@@ -1724,17 +1724,8 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
-                    let (status, answer) = match checkpoint.todo.items.report(answer) {
-                        Ok(report) => report,
-                        Err(reason) => {
-                            trace.event("answer_deferred", json!({"reason":reason}));
-                            msgs.push(json!({"role":"assistant","content":answer}));
-                            msgs.push(json!({"role":"user","content":reason}));
-                            round += 1;
-                            continue;
-                        }
-                    };
-                    checkpoint.report = Some(status);
+                    let status = checkpoint.todo.items.phase();
+                    let answer = checkpoint.todo.items.summary(Some(answer));
                     trace.record("finish_reported", json!({"status":status,"direct":true}),
                         || json!({"summary":answer,"todo":checkpoint.todo}));
                     return Ok(answer);
@@ -2004,27 +1995,21 @@ async fn execute_loop(
                                 Err(e) => (false, e),
                             }
                         }
+                        "finish" if is_live && args["summary"].as_str().is_none_or(|s| s.trim().is_empty()) => {
+                            (false, "缺少结果摘要。".into())
+                        }
                         "finish" => {
+                            let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let result = checkpoint.todo.finish(&args);
-                                end_step(app, task_id, &step_id, result.is_ok(), started.elapsed().as_millis() as u64);
-                                let (status, text) = match result {
-                                    Ok(text) => text,
-                                    Err(reason) => {
-                                        terminal(false, &reason);
-                                        step.reply(msgs, reason);
-                                        interrupted = true;
-                                        continue;
-                                    }
-                                };
-                                terminal(true,&text);
-                                step.reply(msgs,"本轮已结束。");
-                                checkpoint.report = Some(status);
-                                trace.record("finish_reported", json!({"id": c.id, "status":status, "incomplete":status==crate::live::Phase::Partial}),
+                                let status = checkpoint.todo.items.phase();
+                                let text = checkpoint.todo.items.summary(Some(summary));
+                                end_step(app, task_id, &step_id, true, started.elapsed().as_millis() as u64);
+                                terminal(true, &text);
+                                step.reply(msgs, "本轮已结束。");
+                                trace.record("finish_reported", json!({"id": c.id, "status":status}),
                                     || json!({"summary": text, "todo":checkpoint.todo}));
                                 return Ok(text);
                             }
-                            let summary = args["summary"].as_str().unwrap_or("").trim();
                             let verdict = progress.review(summary);
                             end_step(app, task_id, &step_id, matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
                             let Some(hint) = verdict? else { return Ok(summary.to_owned()); };
@@ -2224,9 +2209,9 @@ async fn execute_loop(
                                 let declined=matches!(checkpoint.dialog_result,Some(window_ops::dialog::Submission::Declined(owner)) if surface.is_some_and(|s|s.id==owner));
                                 let result=d.apply(w,c.name.clone(),args.clone(),declined,dialog_trail.opening(),stop.clone()).await;
                                 snapshot_id+=1;
-                                refresh=Some(LiveCheckpoint::observe(snapshot_id,target_app));
                                 match result{
                                     Ok((msg,file))=>{
+                                        refresh=Some(LiveCheckpoint::observe(snapshot_id,target_app));
                                         checkpoint.dialog_result=file;
                                         (true,msg)
                                     }
@@ -2269,7 +2254,6 @@ async fn execute_loop(
                                 last_obs = None;
                                 // A native change consumes the document snapshot.
                                 snapshot_id += 1;
-                                refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                 native.window_changed();
                                 let follow = pending.peek().is_none_or(|s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
@@ -2285,7 +2269,7 @@ async fn execute_loop(
                                     }
                                     Err(e)=>(false,e)
                                 }
-                            } else { (false,"文档快照已失效，请重新 observe。".into()) }
+                            } else { (false,"文档快照已失效。".into()) }
                         }
                         #[cfg(windows)]
                         "form_fill" if native.adaptive => {
@@ -2321,13 +2305,7 @@ async fn execute_loop(
                         }
                         #[cfg(any(target_os = "macos", windows))]
                         "run_steps" => match last_obs.as_ref() {
-                            None if is_live && surface.is_some() => {
-                                refresh = Some(LiveCheckpoint::read_window(
-                                    format!("call_live_rebind_{}_{steps}", checkpoint.generation),
-                                    target_app,json!({"include_screenshot":true})));
-                                (false,"窗口快照不可用，操作未发送。已安排重新观察，请依据新画面继续。".into())
-                            }
-                            None => (false, "请先 observe 目标窗口后再调用 run_steps".into()),
+                            None => (false, "窗口快照不可用，操作未发送。".into()),
                             Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)),
                                 ui_part.then_some((&mut cadence,more_ui))).await {
                                 Ok(batch) if more_ui && batch.ok => (true,batch.text),
@@ -2346,14 +2324,13 @@ async fn execute_loop(
                                     if result.0 && checked { observer.checked_batch(&args); }
                                     obs_hash = last_obs.as_ref().map(ui_fingerprint);
                                     next_image = last_obs.as_mut().and_then(|obs| obs.image_data_url.take());
-                                    if is_live && last_obs.is_none() && args["observe"]["include_screenshot"] == true {
+                                    if is_live && result.0 && last_obs.is_none() && args["observe"]["include_screenshot"] == true {
                                         refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                     }
                                     result
                                 }
                                 Err(e) => {
                                     last_obs = None;
-                                    if is_live { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                                     (false, e)
                                 }
                             },
@@ -2377,10 +2354,6 @@ async fn execute_loop(
                                 .await;
                             if let Some(obs) = last_obs.as_mut() {
                                 obs.invalidate_snapshot();
-                            }
-                            if is_live && !matches!(&result, Ok((true, _))) && !stop.load(Ordering::SeqCst) {
-                                snapshot_id += 1;
-                                refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                             }
                             match result {
                                 Ok((ok, text)) => (ok, text),
@@ -2412,7 +2385,7 @@ async fn execute_loop(
                                 (Ok(obs), Ok(keys)) if !obs.target.is_desktop() && scope.pid == Some(obs.target.pid) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, "send_hotkey", &keys, obs).await;
                                     last_obs = None;
-                                    if is_live { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
+                                    if is_live && result.0 { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                                     result
                                 }
                                 (_, Err(error)) => (false, error),
@@ -2437,9 +2410,7 @@ async fn execute_loop(
                             match actions::snapshot(last_obs.as_ref(), &args) {
                                 Ok(obs) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, &c.name, &args, obs).await;
-                                    // A single input has no built-in post-action frame.
-                                    // Coalesce refreshes until this model response ends.
-                                    if is_live {
+                                    if is_live && result.0 {
                                         refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
                                     }
                                     if c.name == "window_control" || !result.0 {
@@ -2459,15 +2430,6 @@ async fn execute_loop(
                                         view_caption=Some(note.clone());
                                         next_image=Some(image);
                                         (true,note)
-                                    }
-                                    Err(e) if is_live && args["before_input_ms"].is_null() => {
-                                        trace.record("recent_view_fallback",json!({"snapshot":snapshot_id}),
-                                            ||json!({"reason":e}));
-                                        refresh = Some(LiveCheckpoint::read_window(
-                                            format!("call_live_recover_{}_{steps}", checkpoint.generation),
-                                            target_app,json!({"include_screenshot":true})));
-                                        last_obs = None;
-                                        (false,"实时采样暂不可用，系统已切换到同窗口观察。紧随其后的 observe 若返回截图，就是本次请求的当前画面，直接使用即可。".into())
                                     }
                                     Err(e)=>(false,e),
                                 }
@@ -2827,7 +2789,7 @@ async fn execute_loop(
                         });
                         native.after(&c.name,ok,current);
                         if is_live {
-                            if !switched && !dialog && last_obs.is_none() && document_context.is_none()
+                            if ok && !switched && !dialog && last_obs.is_none() && document_context.is_none()
                                 && (live_doc.is_some() || native_receipt) && refresh.is_none() && chained_doc.is_none()
                             {
                                 snapshot_id += 1;
@@ -2918,7 +2880,7 @@ async fn execute_loop(
                         let Some(mut ext)=live_stream::extend(next,&calls[0],step.number) else {
                             trace.event("stream_tail_discarded",json!({"completed":step.number,"id":c.id,"ok":ok}));
                             flight.take();
-                            if ui_part { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
+                            if ui_part && ok { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                             msgs.push(json!({"role":"user","content":"（系统）流中断或最终参数与已执行步骤不符。后续步骤已取消，依据以上回执继续，勿重复执行。"}));
                             break;
                         };

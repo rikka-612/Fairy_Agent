@@ -345,7 +345,9 @@ mod tests {
             if explicit { assert_eq!(a.context["current"]["plan"][0]["task"], "保存这份文稿"); }
             assert_eq!(a.context["waiting_for"], if explicit {q} else {""});
             if !explicit { assert_eq!(a.context["last_result"]["result"], q); }
-            s.resolve_voice(a.id, Ok(r#"{"withdraw":[1],"add":["将当前文稿保存为 PDF"]}"#));
+            let changes = if explicit { r#"{"withdraw":[1],"add":["将当前文稿保存为 PDF"]}"# }
+                else { r#"{"create":["将当前文稿保存为 PDF"]}"# };
+            s.resolve_voice(a.id, Ok(changes));
             let next = s.poll().unwrap();
             assert_eq!(next.goal, "将当前文稿保存为 PDF");
             assert!(s.question().is_empty());

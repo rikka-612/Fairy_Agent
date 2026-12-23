@@ -71,7 +71,7 @@ impl BatchOutcome {
             fresh.snapshot_id = *snapshot_id;
             text.push_str(&format!("\n最新 snapshot_id: {snapshot_id}"));
         } else {
-            text.push_str("\n没有可用的新快照，请先 observe 确认现状，勿重放已执行步骤。");
+            text.push_str("\n没有附带新快照。");
         }
         (self.ok, text)
     }
@@ -566,9 +566,7 @@ fn prepare_run_steps(
     obs: &Observation,
     args: &Value,
 ) -> Result<(Value, bool), String> {
-    if obs.target.is_desktop() {
-        return Err("run_steps 仅支持具体应用窗口，请先 observe 目标应用".into());
-    }
+    let desktop = obs.target.is_desktop();
     if !args["steps"].as_array().is_some_and(|steps| (1..=64).contains(&steps.len())) {
         return Err("steps 必须包含 1 到 64 个步骤".into());
     }
@@ -628,7 +626,7 @@ fn prepare_run_steps(
     }
     args["steps"] = Value::Array(expanded);
 
-    let top_foreground = args["delivery_mode"] == "foreground" || args["mode"] == "foreground";
+    let top_foreground = desktop || args["delivery_mode"] == "foreground" || args["mode"] == "foreground";
     if let Some(obj) = args.as_object_mut() {
         obj.remove("mode");
     }
@@ -636,13 +634,10 @@ fn prepare_run_steps(
     let mut needs_foreground = top_foreground || foreground_fallback || cursor_foreground;
     bind_batch(&mut args, obs, &mut needs_foreground)?;
 
-    let mut payload = json!({
-        "pid": obs.target.pid,
-        "window_id": obs.target.id,
-        "steps": args["steps"].take(),
-        "delivery_mode": if top_foreground { "foreground" } else { "background" },
-        "foreground_fallback": foreground_fallback,
-    });
+    let mut payload = if desktop { json!({}) } else { target_args(obs.target) };
+    payload["steps"] = args["steps"].take();
+    payload["delivery_mode"] = json!(if top_foreground { "foreground" } else { "background" });
+    payload["foreground_fallback"] = json!(foreground_fallback);
     if let Some(delay) = args.get("delay_ms").and_then(Value::as_u64) {
         payload["delay_ms"] = json!(delay.min(2000));
     }
@@ -650,7 +645,7 @@ fn prepare_run_steps(
         Some(Value::Bool(false)) | Some(Value::Null) => false,
         _ => true,
     };
-    if had_observe {
+    if had_observe && !desktop {
         let mut observe = args
             .get("observe")
             .filter(|value| value.is_object())
@@ -1254,6 +1249,9 @@ impl Driver {
         let mut fresh = None;
         for step in payload["steps"].as_array_mut().unwrap() {
             let Some((tool, params)) = step_tool_and_params(step)? else { continue };
+            if obs.target.is_desktop() {
+                params.insert("scope".into(), json!("desktop"));
+            }
             let prefixes: &[&str] = match tool.as_str() {
                 "drag" => &["from_", "to_"],
                 "move_cursor" => &[""],
@@ -1453,7 +1451,11 @@ impl Driver {
         }
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));
-            Some(ForegroundLease::enter(app, None, escape).map_err(|e| e.message)?)
+            let mut lease = ForegroundLease::enter(app, None, escape).map_err(|e| e.message)?;
+            if obs.target.is_desktop() {
+                lease.raise(obs.target, false).map_err(|e| e.message)?;
+            }
+            Some(lease)
         } else {
             None
         };
@@ -1729,18 +1731,15 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
             }
         }
         "type_text" => {
-            let replace = args["replace"] == true;
-            let enter = args["press_enter"] == true;
-            if !foreground && (replace || enter) {
-                return Err(unsupported("后台替换请用 ax_set_value，回车单独发送"));
+            if args["replace"] == true {
+                steps.push(key("a", json!([MOD_KEY])));
             }
-
             let mut text = p.clone();
             text["delivery_mode"] = json!(mode);
             text["text"] = json!(args["text"].as_str().ok_or_else(|| invalid("缺少文本"))?);
             text["literal"] = json!(true);
             steps.push(("type_text", text));
-            if enter {
+            if args["press_enter"] == true {
                 steps.push(key("return", json!([])));
             }
         }
@@ -1884,9 +1883,6 @@ async fn execute(
             let (x, y) = point(name, args, current, x, y).map_err(invalid)?;
             platform::verify_hit(input, x, y).map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
         }
-        if name == "type_text" && args["replace"] == true && !platform::select_all_focused(target) {
-            return Err(ActionResult::refused(Reason::ActionFailed, "无法确认目标输入框已全选，请用 ax_set_value"));
-        }
     }
     let mut result = None;
     for (tool, params) in steps {
@@ -1944,7 +1940,13 @@ mod tests {
         assert_eq!(steps[0].1["x"], 799);
         assert_eq!(steps[0].1["y"], 200);
         assert_eq!(steps[0].1["capture_id"], "frame");
-        assert!(plan(&obs, "type_text", &json!({"text":"abc","press_enter":true}), false).is_err());
+        for foreground in [true, false] {
+            let steps = plan(&obs, "type_text", &json!({"text":"abc","replace":true,"press_enter":true}), foreground).ok().unwrap();
+            assert_eq!(steps[0].1["modifiers"], json!([MOD_KEY]));
+            assert_eq!(steps[0].1["key"], "a");
+            assert_eq!(steps[1].1["text"], "abc");
+            assert_eq!(steps[2].1["key"], "return");
+        }
     }
 
     #[test]
@@ -2171,11 +2173,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn desktop_batch_uses_the_foreground_without_a_window_id() {
+        let obs = sample_observation(WindowTarget::DESKTOP);
+        let args = json!({"steps":[{"type_text":{"text":"abc","replace":true}}]});
+        let (payload, foreground) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert!(foreground && payload.get("pid").is_none() && payload.get("window_id").is_none());
+        assert_eq!(payload["steps"][0]["hotkey"]["scope"], "desktop");
+        assert_eq!(payload["steps"][1]["type_text"]["scope"], "desktop");
+    }
+
     #[test]
     fn prepare_run_steps_enforces_scope_and_translates_ref_id() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
-        let desktop = sample_observation(WindowTarget::DESKTOP);
-        assert!(prepare_run_steps(&desktop, &json!({"steps": [{}]})).is_err());
         assert!(prepare_run_steps(&obs, &json!({"pid": 8, "steps": [{}]})).is_err());
         assert!(prepare_run_steps(&obs, &json!({"window_id": 43, "steps": [{}]})).is_err());
         assert!(prepare_run_steps(&obs, &json!({"app": "Finder", "steps": [{}]})).is_err());

@@ -109,6 +109,7 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetApplicationUserModelId(process: windows::Win32::Foundation::HANDLE, len: *mut u32, id: *mut u16) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
     fn GlobalFree(mem: *mut c_void) -> *mut c_void;
     fn GlobalLock(mem: *mut c_void) -> *mut c_void;
@@ -189,11 +190,15 @@ struct EnumEntry {
 }
 
 // Hosted apps own the CoreWindow, while activation and input address its outer frame.
-fn window_exe(hwnd: HWND, pid: u32) -> Option<String> {
+fn content_pid(hwnd: HWND, pid: u32) -> u32 {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
     use windows::core::{PCWSTR, w};
     let content = unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()) };
-    exe_name(content.map(window_pid).unwrap_or(pid))
+    content.map(window_pid).unwrap_or(pid)
+}
+
+fn window_exe(hwnd: HWND, pid: u32) -> Option<String> {
+    exe_name(content_pid(hwnd, pid))
 }
 
 pub(super) fn window_app(w: WindowTarget) -> Option<String> {

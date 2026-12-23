@@ -34,7 +34,6 @@ pub(crate) struct LiveCheckpoint {
     pub(super) requested: bool,
     pub(super) receipt: std::sync::Arc<std::sync::Mutex<Value>>,
     pub(super) deliveries: super::live_todo::Deliveries,
-    pub(crate) report: Option<crate::live::Phase>,
     pub question: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
@@ -62,11 +61,9 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
-        self.todo.shared.clear();
         *self = Self {
             visited: std::mem::take(&mut self.visited),
             deliveries: std::mem::take(&mut self.deliveries),
-            todo: std::mem::take(&mut self.todo),
             ..Default::default()
         };
     }
@@ -115,7 +112,6 @@ impl LiveCheckpoint {
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
-        self.report = None;
         self.question = None;
     }
 
@@ -263,48 +259,15 @@ pub(crate) async fn run_live(
     crate::live::wait_dispatch(app, &run.key).await?;
     run.checkpoint.visited.retain(|_, w| platform::window_geometry(*w).is_ok());
     let target = run.checkpoint.turn.focus;
-    let home = {
-        let binding = tokio::task::spawn_blocking(move || front_binding(target))
-            .await
-            .map_err(|e| e.to_string())?;
-        run.checkpoint.clear_surface();
-        match binding.filter(|&(_, w)| live_window::visible(live_window::active(w))) {
-            Some((name, w)) => {
-                run.app = name;
-                w
-            }
-            None => {
-                // Start with the normal catalog. The agent can answer, inspect
-                // applications or switch to one even when no window is focused.
-                run.checkpoint.window = None;
-                run.checkpoint.pid = None;
-                let result = execute_loop(
-                    app,
-                    &run.key,
-                    "桌面",
-                    &run.goal,
-                    &run.stop,
-                    Some(&mut run.checkpoint),
-                )
-                .await;
-                let Some((name, w)) = run.checkpoint.next_window.take() else {
-                    return result;
-                };
-                trace.event(
-                    "app_switch",
-                    json!({"from":"桌面","to":name,"window":trace_window(Some(w))}),
-                );
-                run.app = name.clone();
-                run.checkpoint.switching_to = Some(name);
-                w
-            }
-        }
+    let binding = tokio::task::spawn_blocking(move || front_binding(target))
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut current, mut window) = match binding.filter(|&(_, w)| live_window::visible(live_window::active(w))) {
+        Some((name, w)) => (name, Some(w)),
+        None => ("桌面".into(), None),
     };
-    // Keep the desktop lease and cumulative budgets through every handoff.
-    // Recreate all window-local adapters, snapshot IDs and tools on each hop.
-    let mut window = home;
-    let mut current = run.app.clone();
     let result = loop {
+        run.checkpoint.clear_surface();
         let summary = run_segment(app, run, window, &current).await;
         if summary.is_err() {
             break summary;
@@ -318,17 +281,11 @@ pub(crate) async fn run_live(
         );
         current = name;
         run.checkpoint.switching_to = Some(current.clone());
-        window = target;
-        run.checkpoint.clear_surface();
+        window = Some(target);
     };
-    run.checkpoint.window = Some(window);
-    run.checkpoint.pid = Some(window.pid);
     run.checkpoint.next_window = None;
     run.checkpoint.pending_batch = None;
     run.checkpoint.switching_to = None;
-    if window != home {
-        run.checkpoint.clear_surface();
-    }
     #[cfg(windows)]
     let _ = tokio::task::spawn_blocking(platform::release).await;
     result
@@ -338,39 +295,39 @@ pub(crate) async fn run_live(
 async fn run_segment(
     app: &AppHandle,
     run: &mut crate::live::Run,
-    window: WindowTarget,
+    window: Option<WindowTarget>,
     current: &str,
 ) -> Result<String, String> {
     use crate::live::trace::{Trace, window as trace_window};
     let trace = Trace::run(Some(&run.key));
-    run.checkpoint
-        .visited
-        .insert(live_window::key(current), window);
-    run.checkpoint.pid = Some(window.pid);
-    run.checkpoint.window = Some(window);
+    run.checkpoint.window = window;
+    run.checkpoint.pid = window.map(|w| w.pid);
     crate::live::wait_dispatch(app, &run.key).await?;
-    let active = live_window::active(window);
-    trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
-    #[cfg(windows)]
-    if active == window && live_window::browser_name(current).is_none() {
-        // The starting window provides context. Input tools handle focus.
-        // COM has no general cancellation support. The worker only reads identity.
-        let expected_app = current.to_owned();
-        let fresh = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::task::spawn_blocking(move || window_ops::live_object(window, &expected_app)),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-        run.checkpoint.document = fresh;
-        trace.record(
-            "document_bound",
-            json!({"identified": run.checkpoint.document.is_some()}),
-            || json!({"path": run.checkpoint.document}),
-        );
-        crate::live::wait_dispatch(app, &run.key).await?;
+    if let Some(window) = window {
+        run.checkpoint.visited.insert(live_window::key(current), window);
+        let active = live_window::active(window);
+        trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
+        #[cfg(windows)]
+        if active == window && live_window::browser_name(current).is_none() {
+            // The starting window provides context. Input tools handle focus.
+            // COM has no general cancellation support. The worker only reads identity.
+            let expected_app = current.to_owned();
+            let fresh = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || window_ops::live_object(window, &expected_app)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+            run.checkpoint.document = fresh;
+            trace.record(
+                "document_bound",
+                json!({"identified": run.checkpoint.document.is_some()}),
+                || json!({"path": run.checkpoint.document}),
+            );
+            crate::live::wait_dispatch(app, &run.key).await?;
+        }
     }
     trace.event("overlay_starting", json!({}));
     crate::cu_overlay::start(app, &run.key, current, true);

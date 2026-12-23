@@ -231,7 +231,7 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
         if step["tool"].as_str().is_some_and(super::live_context::script_tool)
             || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
         {
-            return Err("Live 不支持脚本或命令，请使用界面操作或应用工具。".into());
+            return Err("Live 没有脚本或命令执行工具。".into());
         }
     }
     // The UI driver also advertises {name:{...}}. Models generalize this
@@ -593,7 +593,7 @@ mod tests {
             let name = f["name"].as_str().unwrap();
             let props = &f["parameters"]["properties"];
             assert!(props.get("memo").is_none(), "{name}");
-            assert_eq!(props.get("done").is_some(), matches!(name, "finish" | "update_plan"), "{name}");
+            assert_eq!(props.get("done").is_some(), name == "update_plan", "{name}");
             assert_eq!(props.get("summary").is_some(), name == "finish", "{name}");
         }
     }
@@ -654,9 +654,8 @@ mod tests {
     }
 
     #[test]
-    fn finish_and_update_plan_receive_top_level_ids() {
-        for name in ["finish", "update_plan"] {
-            let args = if name == "finish" { json!({"done":[1],"summary":"完成"}) } else { json!({"done":[1]}) };
+    fn finish_and_update_plan_have_independent_arguments() {
+        for (name, args) in [("finish", json!({"summary":"完成"})), ("update_plan", json!({"done":[1]}))] {
             let call = ToolCall { name:name.into(), args:args.to_string(), ..Default::default() };
             let steps = dispatch(&[call], true);
             assert_eq!(steps[0].args(&[]).unwrap(), args);

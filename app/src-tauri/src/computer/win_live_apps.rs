@@ -33,13 +33,27 @@ fn matches_exe(expected: &str, actual: &str) -> bool {
         )
 }
 
+fn app_id(pid: u32) -> Option<String> {
+    let mut id = [0u16; 256];
+    let mut len = id.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let status = GetApplicationUserModelId(process, &mut len, id.as_mut_ptr());
+        let _ = CloseHandle(process);
+        (status == 0).then(|| String::from_utf16_lossy(&id[..len as usize - 1]))
+    }
+}
+
 pub(in crate::computer) fn live_target(app: &str) -> Option<WindowTarget> {
     let exe = executable(app);
     enum_visible_windows().into_iter().find_map(|w| {
-        if !matches_exe(&exe, &w.exe) || super::super::browser_route::brand(&w.exe).is_some() {
+        let hwnd = HWND(w.hwnd as *mut _);
+        if super::super::browser_route::brand(&w.exe).is_some()
+            || !(matches_exe(&exe, &w.exe)
+                || app_id(content_pid(hwnd, w.pid)).is_some_and(|id| id.eq_ignore_ascii_case(app)))
+        {
             return None;
         }
-        let hwnd = HWND(w.hwnd as *mut _);
         let mut class = [0u16; 128];
         let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
@@ -90,75 +104,49 @@ fn valid_program(path: &Path) -> bool {
         && path.is_file()
 }
 
-// Match the installed display name, then read its actual executable. Neither
-// shortcut arguments nor document associations are passed to the launcher.
-fn shortcuts(dir: &Path, name: &str, depth: u8, hits: &mut Vec<PathBuf>) {
-    let Ok(entries) = dir.read_dir() else { return };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() && depth > 0 {
-            shortcuts(&path, name, depth - 1, hits);
-        } else if kind.is_file()
-            && path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("lnk"))
-            && path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| super::super::norm_app(s) == name)
-        {
-            hits.push(path);
-        }
-    }
-}
+// AppsFolder covers both Start menu shortcuts and packaged applications.
+fn start_menu(app: &str) -> Result<PathBuf, String> {
+    use windows::Win32::System::Variant::VariantToString;
+    use windows::Win32::UI::Shell::{FolderItem2, IShellDispatch, Shell};
 
-fn shortcut_program(path: &Path) -> Option<PathBuf> {
-    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
-        file.Load(PCWSTR(wide(path.to_str()?).as_ptr()), STGM_READ)
-            .ok()?;
-        let mut buf = [0u16; 4096];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let exe = PathBuf::from(String::from_utf16_lossy(
-            &buf[..buf.iter().position(|c| *c == 0)?],
-        ));
-        valid_program(&exe).then_some(exe)
-    }
-}
-
-fn start_menu(app: &str) -> Result<Option<PathBuf>, String> {
-    let mut links = Vec::new();
     let name = super::super::norm_app(app);
-    for dir in ["APPDATA", "ProgramData"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-    {
-        let root = PathBuf::from(dir).join(r"Microsoft\Windows\Start Menu\Programs");
-        shortcuts(&root, &name, 4, &mut links);
-    }
-    if links.is_empty() {
-        return Ok(None);
-    }
+    let mut found = Vec::new();
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let mut paths: Vec<_> = links
-        .iter()
-        .filter_map(|path| shortcut_program(path))
-        .collect();
+    let result = (|| -> windows::core::Result<()> {
+        unsafe {
+            let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+            let apps = shell.NameSpace(&"shell:AppsFolder".into())?.Items()?;
+            for i in 0..apps.Count()? {
+                let item = apps.Item(&i.into())?;
+                let id = item.Path()?.to_string();
+                if !id.eq_ignore_ascii_case(app) && super::super::norm_app(&item.Name()?.to_string()) != name {
+                    continue;
+                }
+                let target = item.cast::<FolderItem2>()?
+                    .ExtendedProperty(&"System.Link.TargetParsingPath".into())?;
+                let mut path = [0u16; 4096];
+                VariantToString(&target, &mut path)?;
+                let path = PathBuf::from(PCWSTR(path.as_ptr()).to_string()?);
+                if valid_program(&path) {
+                    found.push(path);
+                } else if path.as_os_str().is_empty() && !id.is_empty() {
+                    found.push(PathBuf::from(format!(r"shell:AppsFolder\{id}")));
+                }
+            }
+        }
+        Ok(())
+    })();
     if init.is_ok() {
         unsafe { CoUninitialize() };
     }
-    paths.sort();
-    paths.dedup();
-    if paths.len() > 1 {
-        return Err(format!("找到多个名为「{app}」的程序，请指定要使用的版本。"));
+    result.map_err(|e| e.to_string())?;
+    found.sort();
+    found.dedup();
+    match found.len() {
+        0 => Err(format!("未找到已安装的「{app}」。")),
+        1 => Ok(found.pop().unwrap()),
+        _ => Err(format!("找到多个名为「{app}」的程序。")),
     }
-    Ok(paths.pop())
 }
 
 pub(in crate::computer) fn live_program(app: &str) -> Result<(String, String), String> {
@@ -168,7 +156,7 @@ pub(in crate::computer) fn live_program(app: &str) -> Result<(String, String), S
         _ => executable(app),
     };
     let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
-    let installed = registered(&exe)
+    let installed = || registered(&exe)
         .or_else(|| {
             windows
                 .as_ref()
@@ -181,24 +169,18 @@ pub(in crate::computer) fn live_program(app: &str) -> Result<(String, String), S
                 .map(|d| PathBuf::from(d).join(r"Microsoft\WindowsApps").join(&exe))
                 .filter(|p| valid_program(p))
         });
-    let path = match installed {
-        Some(p) => p,
-        None => start_menu(app)?
-            .ok_or_else(|| format!("未找到已安装的「{app}」，请告诉我开始菜单里的应用名称。"))?,
+    // Some Windows-generated Start IDs contain a directory separator.
+    let path = match (!app.contains('\\')).then(installed).flatten() {
+        Some(path) => path,
+        None => start_menu(app)?,
     };
-    let identity = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("无法识别应用程序名")?;
+    let identity = path.file_name().and_then(|s| s.to_str()).ok_or("无法识别应用程序名")?;
     if super::super::live_window::browser_name(identity)
         != super::super::live_window::browser_name(app)
     {
         return Err("程序与指定的浏览器不匹配。".into());
     }
-    Ok((
-        path.to_str().ok_or("无法识别应用路径")?.to_owned(),
-        identity.to_owned(),
-    ))
+    Ok((path.to_string_lossy().into_owned(), identity.to_owned()))
 }
 
 pub(in crate::computer) fn launch_live(program: &str, url: Option<&reqwest::Url>) -> Result<(), String> {

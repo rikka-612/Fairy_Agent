@@ -95,7 +95,7 @@ pub(super) fn resolve(
         || name.starts_with('-')
         || name
             .chars()
-            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+            .any(|c| c.is_control() || "/:*?\"<>|".contains(c) || !cfg!(windows) && c == '\\')
         || is_desktop_name(name)
     {
         return Err("请填写应用名称。".into());
@@ -400,7 +400,8 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         "title":{"type":"string","description":"已有窗口的唯一标题或片段"}
     },"required":["app_name"]});
     if cfg!(windows) {
-        switch["properties"]["window_id"] = json!({"type":"integer","description":"按应用名或标题切换填 0。指定编号时只用 list_windows 返回的目标窗口 ID"});
+        switch["properties"]["app_name"]["description"] = json!("应用名称或开始菜单中的应用 ID");
+        switch["properties"]["window_id"] = json!({"type":"integer","description":"list_windows 返回的窗口 ID，0 表示按应用名或标题查找。"});
         switch["properties"]["maximize"] = json!({"type":"boolean","description":"切换时一并最大化，默认保留窗口布局"});
         switch["required"] = json!([]);
     }
@@ -411,7 +412,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         if cfg!(windows) && let Some(name) = f["name"].as_str()
             && name != "hover" && let Some(field) = input_field(name) {
             f["parameters"]["properties"][field]["description"] =
-                json!("默认 foreground。background 指后台投递，仍受窗口焦点和可见性限制。组合键用前台输入。");
+                json!("默认 foreground。background 指后台投递，仍受窗口焦点和可见性限制。");
         }
         match f["name"].as_str() {
             Some("observe") => {

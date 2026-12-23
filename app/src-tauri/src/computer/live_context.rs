@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 pub(super) const AGENT: &str = r#"按用户当前要求操作，私密内容不外传。
-当前任务的清单列出各项要求和状态。done 对应实际完成的子项编号，unmet 是用户已同意不做的项。
 画面可能变化。操作已投递不代表界面已改变。换窗后旧坐标、控件和图号失效，已取得的素材仍可引用。
-只用界面和提供的结构化工具，禁止执行脚本或命令，也不要通过终端、地址栏等界面代为运行代码。
 纯界面 run_steps 可边生成边执行，delivery_mode 和 interval_ms 写在 steps 前。"#;
 
 pub(super) fn handoff(
@@ -129,10 +127,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             }
             Some("ask_user") => f["description"] = json!("向用户提问，保留当前进度并等待答复。"),
             Some("report_missing_tool") => f["description"] = json!("记录缺少的能力。"),
-            Some("finish") => {
-                f["description"] = json!("汇报实际结果。done 可同时标记完成项，仍有 pending 时无法结束。");
-                f["parameters"]["properties"]["done"] = super::live_todo::done_schema();
-            }
+            Some("finish") => f["description"] = json!("结束当前任务，汇报实际结果。"),
             Some("open_url") => {
                 f["parameters"]["properties"]["app_name"]["description"] =
                     json!("浏览器名称。在浏览器内可省略以使用当前浏览器，从其他应用打开时需指定。");

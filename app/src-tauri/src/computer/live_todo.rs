@@ -72,19 +72,22 @@ impl Plan {
             .map(|i| i.task.as_str()).collect::<Vec<_>>().join("\n")
     }
 
-    pub(crate) fn report(&self, summary: &str) -> Result<(Phase, String), &'static str> {
+    pub(crate) fn phase(&self) -> Phase {
+        if self.0.lock().unwrap().iter().any(|i| i.status == Status::Unmet) {
+            Phase::Partial
+        } else {
+            Phase::Done
+        }
+    }
+
+    pub(crate) fn summary(&self, result: Option<&str>) -> String {
         let items = self.0.lock().unwrap();
-        if items.is_empty() || items.iter().any(|i| i.status == Status::Pending) {
-            return Err(OPEN);
-        }
-        if items.iter().any(|i| i.status == Status::Unmet) {
-            return Ok((Phase::Partial, items.iter().filter_map(|i| match i.status {
-                Status::Done => Some(format!("已完成：{}", i.task)),
-                Status::Unmet => Some(format!("未完成：{}（{}）", i.task, i.reason.as_deref().unwrap_or_default())),
-                _ => None,
-            }).collect::<Vec<_>>().join("\n")));
-        }
-        Ok((Phase::Done, summary.to_owned()))
+        let lines = result.map(str::to_owned).into_iter().chain(items.iter().filter_map(|i| match i.status {
+            Status::Done if result.is_none() => Some(format!("已完成：{}", i.task)),
+            Status::Unmet => Some(format!("未完成：{}（{}）", i.task, i.reason.as_deref().unwrap_or_default())),
+            _ => None,
+        })).collect::<Vec<_>>();
+        if lines.is_empty() { "当前要求已处理。".into() } else { lines.join("\n") }
     }
 }
 
@@ -98,18 +101,7 @@ pub(crate) struct Todo {
     pub(super) shared: String,
 }
 
-const OPEN: &str = "清单仍有 pending 要求。";
-
 impl Todo {
-    pub(super) fn finish(&self, args: &Value) -> Result<(Phase, String), String> {
-        let summary = args["summary"].as_str().map(str::trim).filter(|s| !s.is_empty())
-            .ok_or("请填写实际完成的结果。")?;
-        if !args["done"].is_null() {
-            self.update(args)?;
-        }
-        self.items.report(summary).map_err(String::from)
-    }
-
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
         if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
@@ -226,16 +218,12 @@ impl Deliveries {
     }
 }
 
-pub(super) fn done_schema() -> Value {
-    json!({"type":"array","items":{"type":"integer","minimum":1},"description":"当前任务中已完成的子项编号。"})
-}
-
 pub(super) fn tool() -> Value {
     json!({"type":"function","function":{
         "name":"update_plan",
         "description":"按实际结果更新清单。",
         "parameters":{"type":"object","properties":{
-            "done":done_schema()
+            "done":{"type":"array","items":{"type":"integer","minimum":1},"description":"当前任务中已完成的子项编号。"}
         },"required":["done"]}
     }})
 }
@@ -283,20 +271,20 @@ mod tests {
         t.update(&json!({"done":[3]})).unwrap();
         assert!(input().contains("已完成 [3] 先撰写摘要"));
         assert_eq!(t.items.pending(), "校对附录");
-        assert!(t.items.report("写完了").is_err());
+        assert_eq!(t.items.summary(Some("写完了")), "写完了");
     }
 
     #[test]
-    fn partial_delivery_is_reported_even_if_summary_claims_success() {
+    fn user_agreed_omissions_keep_their_reason_and_the_actual_result() {
         let t = Todo::default();
-        assert!(t.items.report("完成").is_err());
         t.items.apply(serde_json::from_value(json!({"add":["甲","乙","丙"]})).unwrap());
         t.items.apply(serde_json::from_value(json!({"withdraw":[2],"unmet":[{"id":3,"reason":"无权限"}]})).unwrap());
         assert!(t.update(&json!({"done":[2,3]})).is_err());
         assert!(t.update(&json!({"items":[{"task":"改写","status":"done"}]})).is_err());
         assert!(t.update(&json!({"unmet":[1]})).is_err());
-        assert!(t.items.report("完成").is_err());
-        assert!(t.finish(&json!({"summary":"完成"})).is_err());
-        assert_eq!(t.finish(&json!({"done":[1],"summary":"全部完成"})).unwrap(), (Phase::Partial, "已完成：甲\n未完成：丙（无权限）".into()));
+        assert_eq!(t.items.phase(), Phase::Partial);
+        assert_eq!(t.items.summary(Some("已保存甲")), "已保存甲\n未完成：丙（无权限）");
+        t.update(&json!({"done":[1]})).unwrap();
+        assert_eq!(t.items.summary(None), "已完成：甲\n未完成：丙（无权限）");
     }
 }

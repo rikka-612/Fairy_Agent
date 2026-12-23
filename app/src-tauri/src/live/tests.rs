@@ -28,13 +28,12 @@ fn direct_todo_survives_interruption_but_a_completed_turn_releases_it() {
     replace(&mut s, 1, "改到最后一页", "在报告的最后一页放一张图");
     assert!(first.stop.load(Ordering::SeqCst));
     s.finish(first, Err("interrupted".into()));
-    let mut second = s.poll().unwrap();
+    let second = s.poll().unwrap();
     let state = json!(second.checkpoint.todo);
     assert!(state.get("requests").is_none());
     assert_eq!(second.goal, "在报告的最后一页放一张图");
     assert_eq!(state["items"][0]["status"], "withdraw");
     second.checkpoint.todo.update(&json!({"done":[2]})).unwrap();
-    second.checkpoint.report = Some(Phase::Done);
     s.finish(second, Ok("图片已添加到末页".into()));
     s.enqueue("找另一份文档".into()).unwrap();
     let third = s.poll().unwrap();
@@ -166,13 +165,13 @@ fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
 #[test]
 fn final_answer_closes_only_the_task_and_preserves_dialogue() {
     let (mut s, run) = begin();
-    run.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
     s.finish(run, Ok("报告已修改".into()));
     let view = s.view();
     assert_eq!(phase(&s, 0), Phase::Done);
     assert!(view.current.is_none());
     assert_eq!(view.feedback, "报告已修改");
-    s.enqueue("查找资料".into()).unwrap();
+    let turn = s.hear("keyboard", "继续查找资料".into(), None).unwrap();
+    s.resolve_voice(turn.id, Ok(r#"{"task":1,"add":["查找资料"]}"#));
     let next = s.poll().unwrap();
     assert_eq!(next.goal, "查找资料");
     assert!(s.view().tasks[0].steps.is_empty());
@@ -187,13 +186,12 @@ fn interruption_keeps_progress_until_the_user_resumes() {
     s.resolve_voice(a.id, Ok(r#"{"action":"pause","create":["查找资料"]}"#));
     s.step(&run.key, "旧操作回执", Some(true));
     s.finish(run, Err("已中断".into()));
-    let mut next = s.poll().unwrap();
+    let next = s.poll().unwrap();
     assert_eq!(next.goal, "查找资料");
     assert_eq!(next.checkpoint.todo.other_tasks, ["编辑报告"]);
     assert!(!s.view().tasks[0].steps.iter().any(|x| x.contains("旧操作")));
     assert!(next.checkpoint.todo.update(&json!({"done":[2]})).is_err());
     next.checkpoint.todo.update(&json!({"done":[1]})).unwrap();
-    next.checkpoint.report = Some(Phase::Done);
     s.finish(next, Ok("查到资料".into()));
     assert!(s.poll().is_none());
     let a = s.hear("mic", "继续编辑报告".into(), None).unwrap();

@@ -101,7 +101,6 @@ struct Utterance {
 }
 pub(crate) struct Run {
     pub key: String,
-    pub app: String,
     pub goal: String,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
@@ -118,9 +117,7 @@ impl Run {
         if result.is_err() {
             return Phase::Failed;
         }
-        self.checkpoint.report.unwrap_or_else(|| {
-            if self.checkpoint.todo.items.pending().is_empty() { Phase::Done } else { Phase::Paused }
-        })
+        self.checkpoint.todo.items.phase()
     }
 }
 
@@ -271,8 +268,10 @@ impl Session {
         let j = &mut self.jobs[index];
         self.serial += 1;
         j.card.revision = self.serial;
-        if let Ok((status, summary)) = j.history.todo.items.report("当前要求已处理。") {
-            j.card.phase = status;
+        let goal = j.history.todo.items.pending();
+        if goal.is_empty() {
+            let summary = j.history.todo.items.summary(None);
+            j.card.phase = j.history.todo.items.phase();
             j.card.question.clear();
             j.card.result = summary.clone();
             j.history.release_task();
@@ -290,7 +289,6 @@ impl Session {
             shared.push_str(&format!("最近执行结果（仅对应当时的任务）{result}\n"));
         }
         let j = &mut self.jobs[index];
-        let goal = j.history.todo.items.pending();
         let mut checkpoint = j.history.take_for_run();
         checkpoint.visited = std::mem::take(&mut self.visited);
         checkpoint.todo.task = j.id;
@@ -319,7 +317,6 @@ impl Session {
             || json!({"input":goal,"task":j.id}));
         Some(Run {
             key,
-            app: self.foreground.clone(),
             goal,
             stop,
             checkpoint,
