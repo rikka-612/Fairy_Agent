@@ -154,7 +154,7 @@ impl Vision {
     }
 
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<String> {
-        const EDGE: u32 = 768;
+        const EDGE: u32 = 512;
         let (target, _, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
         // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
@@ -449,8 +449,8 @@ mod tests {
         let frame = v.speech_frame(w).unwrap();
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
-        assert_eq!(jpg.dimensions(), (768, 32));
-        assert!(jpg.get_pixel(384, 10)[0] > 240 && jpg.get_pixel(384, 30)[0] < 15);
+        assert_eq!(jpg.dimensions(), (512, 32));
+        assert!(jpg.get_pixel(256, 8)[0] > 240 && jpg.get_pixel(256, 24)[0] < 15);
         assert_eq!((source.width(),source.height()), (3200,96));
     }
 

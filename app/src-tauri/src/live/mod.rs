@@ -113,6 +113,7 @@ async fn maintain_memo(app: AppHandle, session: u64, mut input: serde_json::Valu
         let mut host = service.0.lock().unwrap();
         let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
         s.finish_memo(next);
+        service.1.notify_waiters();
         Trace::session(session).record("memo_updated", json!({
             "ok":ok,"duration_ms":started.elapsed().as_millis()
         }), || json!({"event":input["变化"],"memo":s.memo}));

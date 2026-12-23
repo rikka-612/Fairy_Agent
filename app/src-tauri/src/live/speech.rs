@@ -272,11 +272,11 @@ fn omni_settings() -> Value {
         "video":{"input":{"representation_compact":"normal"}},
         "tools":[{"type":"function","function":{
             "name":"update_tasks",
-            "description":"把用户的任务变化交给桌面执行器。要求可以包含画面中指代的对象。回执是任务状态。",
+            "description":"向桌面执行器提交任务变化，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
-                "create":list("新任务的要求","string"),
-                "task":{"description":"要修改或恢复的任务编号，省略时指 current。","type":"integer"},
-                "add":list("给 task 指定的已有任务追加要求","string"),
+                "create":list("新任务要求","string"),
+                "task":{"description":"修改或恢复的任务编号，省略指 current","type":"integer"},
+                "add":list("追加到 task 的要求","string"),
                 "withdraw":list("撤回的要求编号","integer"),
                 "order":list("任务编号顺序","integer"),
                 "references":list("素材来源任务编号","integer"),
@@ -362,6 +362,59 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     (decisions, receipts)
 }
 
+#[derive(Default)]
+struct OmniHistory {
+    // All server items in a turn, including assistant calls and their receipts.
+    recent: VecDeque<(Vec<String>, String)>,
+    earlier: String,
+    new_chars: usize,
+}
+
+impl OmniHistory {
+    fn created(&mut self, item: &Value) {
+        if item["role"] == "user" {
+            self.recent.push_back(Default::default());
+        }
+        if let (Some((ids, _)), Some(id)) = (self.recent.back_mut(), item["id"].as_str()) {
+            ids.push(id.into());
+        }
+    }
+
+    fn finish(&mut self, transcript: &str, reply: &str) -> Vec<String> {
+        if let Some((_, line)) = self.recent.back_mut() {
+            if !transcript.is_empty() { line.push_str(&format!("用户 {transcript}\n")); }
+            if !reply.is_empty() { line.push_str(&format!("Fairy {reply}\n")); }
+        }
+        let mut expired = Vec::new();
+        while self.recent.len() > 2 {
+            let (ids, line) = self.recent.pop_front().unwrap();
+            expired.extend(ids);
+            self.new_chars += line.chars().count();
+            self.earlier.push_str(&line);
+        }
+        expired
+    }
+
+    fn apply_summary(&mut self, bytes: usize, summary: Option<String>) {
+        // More turns can have arrived while the model was working on this prefix.
+        if let Some(s) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty() && s.len() < bytes) {
+            self.earlier.replace_range(..bytes, &format!("摘要 {s}\n"));
+        }
+    }
+}
+
+async fn summarize_dialogue(app: &tauri::AppHandle, text: String) -> (usize, Option<String>) {
+    use tauri::Manager;
+    let st = app.state::<crate::App>();
+    let cfg = st.turn_cfg.lock().unwrap().clone();
+    let messages = vec![
+        json!({"role":"system","content":r#"将早先的对话和已有摘要合并为简短的上下文，保留后续指代需要的事实。返回 JSON {"summary":"摘要"}。"#}),
+        json!({"role":"user","content":text}),
+    ];
+    let result = st.llm.complete_json_once(&cfg, &cfg.model, messages).await;
+    (text.len(), result.and_then(|v| v["summary"].as_str().map(str::to_owned)))
+}
+
 pub(crate) async fn omni(
     app: &tauri::AppHandle, session: u64, id: &str, key: String,
     mut audio: tokio::sync::mpsc::Receiver<Vec<u8>>, events: tauri::ipc::Channel<crate::voice::Event>,
@@ -383,17 +436,48 @@ pub(crate) async fn omni(
     let mut ready = false;
     let mut closing = false;
     let mut turn = OmniTurn::default();
+    let mut history = OmniHistory::default();
+    let mut summaries = futures_util::stream::FuturesUnordered::new();
     let mut last_frame = String::new();
     let mut next_frame = Instant::now();
+    let service = app.state::<live::Service>();
+    let mut instructions = String::new();
+    let mut refresh = true;
 
     macro_rules! write {
         ($event:expr) => {
             socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
         };
     }
-    write!(omni_settings());
     loop {
+        // Omni takes the instructions at voice onset, before speech_started is delivered.
+        let changed = service.1.notified();
+        if refresh && turn.item.is_empty() && !closing {
+            refresh = false;
+            let mut context = service.0.lock().unwrap().session.as_ref()
+                .filter(|s| s.id == session).ok_or("协作会话已结束")?.task_context();
+            context.as_object_mut().unwrap().retain(|_, v|
+                !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty));
+            if !history.earlier.is_empty() {
+                context["早先对话"] = json!(history.earlier);
+            }
+            let next = format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。上下文 {context}");
+            if instructions != next {
+                let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
+                instructions = next;
+                update["session"]["instructions"] = json!(instructions);
+                write!(update);
+            }
+        }
         let msg = tokio::select! {
+            _ = changed => { refresh = true; continue; }
+            Some((bytes, result)) = summaries.next() => {
+                let before = history.earlier.len();
+                history.apply_summary(bytes, result);
+                refresh = true;
+                log.event("omni_summary", json!({"before":before,"after":history.earlier.len()}));
+                continue;
+            }
             msg = socket.next() => msg.ok_or("千问实时连接已结束")?.map_err(|e| e.to_string())?,
             packet = audio.recv(), if ready && !closing => {
                 let pcm = match packet {
@@ -428,12 +512,9 @@ pub(crate) async fn omni(
         let finished = turn.receive(&event)?;
         match event["type"].as_str().unwrap_or_default() {
             "session.updated" => ready = true,
+            "conversation.item.created" => history.created(&event["item"]),
             "input_audio_buffer.speech_started" => {
                 live::speech_started(app, session, id)?;
-                let context = app.state::<live::Service>().0.lock().unwrap().session.as_ref()
-                    .ok_or("协作会话已结束")?.task_context();
-                write!(json!({"type":"session.update","session":{"instructions":
-                    format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。当前任务状态 {context}")}}));
                 #[cfg(any(windows, target_os = "macos"))]
                 { turn.target = crate::computer::live_front().filter(|w| w.pid != std::process::id() as i64); }
                 last_frame.clear();
@@ -457,6 +538,7 @@ pub(crate) async fn omni(
         if !finished { continue; }
         let (decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         let text = turn.transcript.take().unwrap_or_default();
+        let expired = history.finish(&text, decisions.last().map_or("", |d| d.reply.as_str()));
         send(Event::Final(text.clone()))?;
         let mut notice = None;
         let view = live::transact(app, session, |s| {
@@ -481,7 +563,15 @@ pub(crate) async fn omni(
             }}));
         }
         if closing { break; }
+        for item in expired {
+            write!(json!({"type":"conversation.item.delete","item_id":item}));
+        }
+        if history.new_chars >= 1000 && summaries.is_empty() {
+            history.new_chars = 0;
+            summaries.push(summarize_dialogue(app, history.earlier.clone()));
+        }
         turn = OmniTurn::default();
+        refresh = true;
     }
     socket.close(None).await.map_err(|e| e.to_string())
 }
@@ -498,6 +588,31 @@ mod tests {
     fn send(s: &mut Session, text: &str, action: &str) -> Option<String> {
         let input = s.hear("mic", text.into(), None).unwrap();
         s.resolve_voice(input.id, Ok(&json!({"action":action}).to_string())).1
+    }
+
+    #[test]
+    fn omni_keeps_two_turns_and_folds_only_the_summarized_prefix() {
+        let mut h = OmniHistory::default();
+        h.created(&json!({"role":"user","id":"u1"}));
+        h.created(&json!({"role":"assistant","id":"a1"}));
+        h.created(&json!({"type":"function_call","id":"call"}));
+        h.created(&json!({"type":"function_call_output","id":"receipt"}));
+        assert!(h.finish("这个是多少", "1728").is_empty());
+        h.created(&json!({"role":"user","id":"u2"}));
+        assert!(h.finish("加一呢", "1729").is_empty());
+        assert!(h.earlier.is_empty());
+        h.created(&json!({"role":"user","id":"u3"}));
+        assert_eq!(h.finish("换成三页", ""), ["u1", "a1", "call", "receipt"]);
+        let sent = h.earlier.clone();
+        assert!(sent.contains("这个是多少") && sent.contains("1728") && !sent.contains("1729"));
+        h.created(&json!({"role":"user","id":"u4"}));
+        assert_eq!(h.finish("暂停", "好的"), ["u2"]);
+        let pending = h.earlier.clone();
+        h.apply_summary(sent.len(), None);
+        h.apply_summary(sent.len(), Some("  ".into()));
+        assert_eq!(h.earlier, pending);
+        h.apply_summary(sent.len(), Some("数字1728".into()));
+        assert_eq!(h.earlier, "摘要 数字1728\n用户 加一呢\nFairy 1729\n");
     }
 
     #[test]
