@@ -486,6 +486,17 @@ fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>
         }
     }
     match tool {
+        "click" => {
+            // Windows draws access keys like 新增节(A) outside the UIA name.
+            if let Some(Value::String(name)) = params.get_mut("name")
+                && let Some((label, key)) = [('(', ')'), ('（', '）')].into_iter()
+                    .find_map(|(open, close)| name.trim_end().strip_suffix(close)?.rsplit_once(open))
+                && matches!(key.as_bytes(), [k] if k.is_ascii_alphabetic())
+                && !label.trim_end().is_empty()
+            {
+                name.truncate(label.trim_end().len());
+            }
+        }
         "hotkey" => {
             params.remove("repeat");
             if !params.contains_key("keys") {
@@ -1208,6 +1219,39 @@ impl Driver {
         self.capture_target(obs.target, None, Tree::FullText, None, true, Some(obs), stop).await
     }
 
+    async fn resolve_click(
+        &self, app: &AppHandle, task: &str, obs: &Observation, after_input: bool,
+        params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
+    ) -> Result<(), String> {
+        use tauri::Manager;
+        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(()) };
+        let st = app.state::<crate::App>();
+        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+        let Some(route) = route else { return Ok(()) };
+
+        // A preceding input can open a menu in the same window.
+        let fresh;
+        let elements = if after_input || obs.elements.is_empty() {
+            fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
+            &fresh.elements
+        } else {
+            &obs.elements
+        };
+        let mut criteria = json!({"none":"无匹配控件"});
+        for e in elements.iter().filter(|e| !e.label.is_empty()) {
+            criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
+        }
+        let choice = st.llm.system_choice(&route, crate::live::trace::Trace::run(Some(task)),
+            "哪个控件与目标匹配？", json!({"name":name,"role":params.get("role")}), criteria).await?;
+        let id = choice.parse::<usize>().ok();
+        let selected = elements.iter().find(|e| Some(e.id) == id)
+            .ok_or_else(|| format!("没有匹配的控件「{name}」"))?;
+        params.remove("name");
+        params.remove("role");
+        params.insert("element_token".into(), json!(selected.identity.token()));
+        Ok(())
+    }
+
     // Both batch paths send the driver's native tool arguments. Bind points
     // before sending anything. Subsequent clicks also need a fresh binding
     // immediately before dispatch because a driver input invalidates its ID.
@@ -1322,6 +1366,10 @@ impl Driver {
                 dest[k]["capture_id"] = json!(fresh.capture.id);
             }
             if let (Some(app), Some((key, _))) = (app, live) {
+                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
+                    self.resolve_click(app, key, obs, cadence.count > 0, params, stop).await
+                        .map_err(|e| not_sent(&e))?;
+                }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
             }
             if stop.load(Ordering::SeqCst) {
@@ -2367,6 +2415,26 @@ mod tests {
         assert_eq!(batch["steps"][13], json!({"hotkey":{"keys":["shift","tab"]}}));
         assert!(!batch.to_string().contains("repeat"));
         assert!(prepare_run_steps(&obs, &json!({"steps":vec![repeated; 6]})).is_err());
+    }
+
+    #[test]
+    fn named_click_strips_only_a_trailing_access_key() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[
+            {"click":{"name":"新增节(A)"}},
+            {"tool":"click","args":{"name":"重命名 （R）","role":"Button"}},
+            {"click":{"name":"方案(A)说明 (PDF)"}},
+            {"click":{"name":"版本(2)"}},
+            {"click":{"name":"(A)"}},
+            {"set_value":{"name":"节名称","value":"计划(A)"}}
+        ]})).unwrap();
+        let steps = &batch["steps"];
+        assert_eq!(steps[0]["click"]["name"], "新增节");
+        assert_eq!(steps[1]["args"]["name"], "重命名");
+        assert_eq!(steps[2]["click"]["name"], "方案(A)说明 (PDF)");
+        assert_eq!(steps[3]["click"]["name"], "版本(2)");
+        assert_eq!(steps[4]["click"]["name"], "(A)");
+        assert_eq!(steps[5]["set_value"]["value"], "计划(A)");
     }
 
     #[test]

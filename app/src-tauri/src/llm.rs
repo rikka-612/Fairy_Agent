@@ -1011,7 +1011,14 @@ impl Llm {
         question: &str, state: impl FnOnce() -> Option<Value>,
     ) -> Option<()> {
         let route = cfg.providers.get("systemone")?;
-        let state = state()?;
+        let choice = self.system_choice(route, trace, question, state()?, json!({"是":null,"否":null})).await.ok()?;
+        (choice == "是").then_some(())
+    }
+
+    pub(crate) async fn system_choice(
+        &self, route: &ProviderAccount, trace: crate::live::trace::Trace<'_>,
+        question: &str, state: Value, criteria: Value,
+    ) -> Result<String, String> {
         let started = std::time::Instant::now();
         let result = async {
             self.http(route).post(format!("{}/systemone", route.base_url.trim_end_matches('/')))
@@ -1019,13 +1026,14 @@ impl Llm {
                 .json(&json!({
                     "model":"doubao-seed-2-1-lite-260915", "state":state,
                     "questions":{"proposal":{"type":"choice","instructions":question,
-                        "criteria":{"是":null,"否":null}}}
+                        "criteria":criteria}}
                 })).send().await?.error_for_status()?.json::<Value>().await
         }.await;
         let choice = result.as_ref().ok().and_then(|v| v["answers"]["proposal"]["choice"].as_str());
         trace.event("system_one", json!({"duration_ms":started.elapsed().as_millis(),
             "choice":choice, "error":result.as_ref().err().map(ToString::to_string)}));
-        (choice == Some("是")).then_some(())
+        result.as_ref().map_err(|e| e.to_string())?;
+        choice.map(str::to_owned).ok_or_else(|| "SystemOne 未返回选择".into())
     }
 
     /// Open (or refresh) a pooled TLS connection while the user is still typing.
