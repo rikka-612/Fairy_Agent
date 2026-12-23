@@ -48,9 +48,7 @@ impl Views {
         if frames.clone().count() < 2 {
             return String::new();
         }
-        let mut text = String::from(
-            "\n历史画面（旧→新，仅在需要回看时用 image_asset(source=view编号)，不可沿用坐标）",
-        );
+        let mut text = String::from("\n历史画面（旧→新，image_asset(source=view编号)）");
         let mut previous = "";
         for (_, id, app, _) in frames {
             if previous != app {
@@ -126,7 +124,7 @@ impl Memory {
         }
         let mut parts = vec![];
         for r in &self.references {
-            parts.push(json!({"type":"text","text":format!("历史参考图 {}（仅作对照，不是当前画面，不可按图中坐标操作）：{}", r.asset, json!(r.label))}));
+            parts.push(json!({"type":"text","text":format!("历史参考图 {}（仅作对照）：{}", r.asset, json!(r.label))}));
             parts.push(json!({"type":"image_url","image_url":{"url":r.url}}));
         }
         // Place immediately before the newest user image, after its complete

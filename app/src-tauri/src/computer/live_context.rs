@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧坐标和控件编号失效，素材编号仍有效。";
+pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧快照失效，素材编号仍有效。";
 
 pub(super) fn handoff(
     edits: &super::SharedEdits,
