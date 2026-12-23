@@ -3,7 +3,7 @@
 use super::{WindowGeometry, WindowTarget, actions, platform};
 use crate::live::trace::Trace;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::DynamicImage;
+use image::{DynamicImage, GenericImage};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -154,9 +154,19 @@ impl Vision {
     }
 
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<String> {
+        const EDGE: u32 = 768;
         let (target, _, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
-        let jpeg = encode(&image, 768)?;
+        // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
+        let (w, h) = (image.width(), image.height());
+        let min = (w.max(h).max(EDGE) * 32).div_ceil(EDGE);
+        let jpeg = if w.min(h) < min {
+            let mut padded = image::RgbaImage::new(w.max(min), h.max(min));
+            padded.copy_from(&image.to_rgba8(), 0, 0).ok()?;
+            encode(&padded.into(), EDGE)
+        } else {
+            encode(&image, EDGE)
+        }?;
         // Omni accepts up to 256 KiB after Base64 encoding, without a data URL prefix.
         (jpeg.len() <= 192 * 1024).then(|| STANDARD.encode(jpeg))
     }
@@ -431,15 +441,17 @@ mod tests {
     fn speech_preview_uses_only_the_requested_window_and_keeps_the_original() {
         let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
         let w = WindowTarget { pid: 8, id: 9 };
-        let g = WindowGeometry { rect: (0.,0.,1536.,960.), scale: 1. };
-        let source = Arc::new(DynamicImage::new_rgba8(1536,960));
+        let g = WindowGeometry { rect: (0.,0.,3200.,96.), scale: 1. };
+        let pixels = image::RgbaImage::from_pixel(3200, 96, image::Rgba([255; 4]));
+        let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
         let frame = v.speech_frame(w).unwrap();
         assert!(frame.len() <= 256 * 1024);
-        let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap();
-        assert_eq!((jpg.width(),jpg.height()), (768,480));
-        assert_eq!((source.width(),source.height()), (1536,960));
+        let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
+        assert_eq!(jpg.dimensions(), (768, 32));
+        assert!(jpg.get_pixel(384, 10)[0] > 240 && jpg.get_pixel(384, 30)[0] < 15);
+        assert_eq!((source.width(),source.height()), (3200,96));
     }
 
     #[cfg(windows)]
