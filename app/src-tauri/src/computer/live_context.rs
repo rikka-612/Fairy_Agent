@@ -43,7 +43,18 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
         let f = &tool["function"];
         let name = f["name"].as_str().unwrap_or_default();
         if preset(name) || loaded.contains(name) {
-            shown.push(tool.clone());
+            let mut entry = tool.clone();
+            let f = &mut entry["function"];
+            match name {
+                "ax_press" => continue,
+                "ax_set_value" => f["name"] = json!("set_value"),
+                "send_hotkey" => f["name"] = json!("hotkey"),
+                _ => {}
+            }
+            if matches!(name, "send_hotkey" | "type_text") {
+                f["parameters"]["properties"].as_object_mut().unwrap().remove("snapshot_id");
+            }
+            shown.push(entry);
             continue;
         }
         let params = &f["parameters"];
@@ -89,13 +100,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         let f = &mut tool["function"];
         match f["name"].as_str() {
             Some("run_steps") => {
-                f["description"] = json!("按序执行 1–64 步，返回各步结果，失败即停。按 name 定位会等待控件出现，支持 role，可跨窗口和对话框。");
+                f["description"] = json!("按序执行 1–64 步，失败即停。动作与单步同名同参。按名称定位会等待控件出现，可跨窗口和对话框。");
                 let p = &mut f["parameters"]["properties"];
                 p.as_object_mut().unwrap().remove("delay_ms");
                 p["steps"]["description"] = json!("流式界面动作使用 steps 前的参数。");
                 p["steps"]["items"]["properties"] = json!({
-                    "tool":{"type":"string","description":"当前工具名或 right_click、double_click、set_value(value)、press_key(key,modifiers)、hotkey(keys)、move_cursor。"},
-                    "args":{"type":"object","description":r#"动作参数。{"$ref":"1.path"} 引用第一步返回的 path。"#}
+                    "tool":{"type":"string","description":"工具名"},
+                    "args":{"type":"object","description":r#"参数。{"$ref":"1.path"} 引用第一步返回的 path。"#}
                 });
                 p["observe"]["description"] = json!("批次结束后的窗口观察，默认截图。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
@@ -157,6 +168,17 @@ mod tests {
         let props = &batch["parameters"]["properties"];
         assert!(props.get("delay_ms").is_none() && props.get("interval_ms").is_some());
         assert!(!batch.to_string().contains("wait_for"));
+        for old in ["ax_press", "ax_set_value", "send_hotkey"] {
+            assert!(has(&all, old) && !has(&menu, old));
+        }
+        for action in ["click", "set_value"] {
+            let p = &tool(action)["function"]["parameters"];
+            assert!(p["properties"]["name"].is_object() && p["properties"]["ref_id"].is_object());
+            assert_eq!(p["required"], if action == "click" { serde_json::json!([]) } else { serde_json::json!(["value"]) });
+        }
+        for action in ["hotkey", "type_text"] {
+            assert!(tool(action)["function"]["parameters"]["properties"].get("snapshot_id").is_none());
+        }
         let more = tool(crate::kit::MORE);
         for name in crate::kit::SHARED {
             assert!(more["function"]["description"].as_str().unwrap().contains(&format!("{name}(")));

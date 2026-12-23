@@ -78,7 +78,7 @@ impl Step {
         let id = &self.parent.id;
         let text = content.as_ref();
         let line = match (self.number, self.total) {
-            (0, _) if self.call.id == *id => {
+            _ if self.call.id == *id || (self.number, self.total) == (1, 1) => {
                 messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
                 return;
             }
@@ -194,13 +194,13 @@ fn action(step: &Value) -> Option<&str> {
 }
 
 fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
-    if !matches!(call.name.as_str(), "run_steps" | "click") {
+    if !matches!(call.name.as_str(), "run_steps" | "click" | "set_value") {
         return Ok(None);
     }
     let mut args = call.json();
-    if call.name == "click" {
+    if call.name != "run_steps" {
         if !args["name"].is_string() { return Ok(None); }
-        args = json!({"steps":[{"click":args}]});
+        args = json!({"steps":[{(call.name.as_str()):args}]});
     }
     let Some(Value::Array(steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
         return Ok(None);
@@ -321,14 +321,25 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
                     });
                 }
             }
-            other => out.push(Step {
-                index,
-                parent: Arc::new(parent.clone()),
-                call: Box::new(parent.clone()),
-                number: 0,
-                total: 1,
-                error: other.err(),
-            }),
+            other => {
+                let mut call = parent.clone();
+                if direct {
+                    match parent.name.as_str() {
+                        "click" if parent.json()["ref_id"].is_u64() => call.name = "ax_press".into(),
+                        "set_value" => call.name = "ax_set_value".into(),
+                        "hotkey" => call.name = "send_hotkey".into(),
+                        _ => {}
+                    }
+                }
+                out.push(Step {
+                    index,
+                    parent: Arc::new(parent.clone()),
+                    call: Box::new(call),
+                    number: 0,
+                    total: 1,
+                    error: other.err(),
+                });
+            }
         }
     }
     out
@@ -430,6 +441,27 @@ mod tests {
         assert_eq!(args["observe"], false);
         assert_eq!(steps[1].call.name, "click");
         assert_eq!(dispatch(&calls, false)[0].call.name, "click");
+    }
+
+    #[test]
+    fn single_actions_share_selectors_with_steps_and_preserve_the_reply_id() {
+        let action = |name: &str, args: Value| ToolCall { name:name.into(), id:"request".into(), args:args.to_string(), ..Default::default() };
+        let target = json!({"name":"标题","value":"正文"});
+        let batch = action("run_steps", json!({"steps":[{"set_value":target}]}));
+        let single = action("set_value", target);
+        assert_eq!(dispatch(&[single], true)[0].call.json(), dispatch(&[batch], true)[0].call.json());
+        for (name, args, op) in [
+            ("click", json!({"ref_id":0}), "ax_press"),
+            ("set_value", json!({"ref_id":1,"value":"内容"}), "ax_set_value"),
+            ("hotkey", json!({"key":"a","modifiers":["ctrl"]}), "send_hotkey"),
+        ] {
+            let step = dispatch(&[action(name,args.clone())], true).pop().unwrap();
+            assert_eq!(step.call.name, op);
+            assert_eq!(step.call.json(), args);
+            let mut messages=vec![];
+            step.reply(&mut messages, "ok");
+            assert_eq!(messages[0]["tool_call_id"], "request");
+        }
     }
 
     #[test]

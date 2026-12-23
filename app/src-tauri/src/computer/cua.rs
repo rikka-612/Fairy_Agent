@@ -34,7 +34,7 @@ impl BatchOutcome {
         let state = &reply["structuredContent"];
         if text.is_empty() {
             text = state.to_string();
-        } else if let Some(steps) = state["steps"].as_array().filter(|steps| !steps.is_empty()) {
+        } else if let Some(steps) = state["steps"].as_array().filter(|steps| steps.len() > 1) {
             use std::fmt::Write;
             text.push_str("\n驱动返回的逐步明细");
             for (i, step) in steps.iter().enumerate() {
@@ -70,8 +70,6 @@ impl BatchOutcome {
             *snapshot_id += 1;
             fresh.snapshot_id = *snapshot_id;
             text.push_str(&format!("\n最新 snapshot_id: {snapshot_id}"));
-        } else {
-            text.push_str("\n没有附带新快照。");
         }
         (self.ok, text)
     }
@@ -135,6 +133,7 @@ impl GuardedBatchReceipts {
     }
 
     fn finish(mut self, tool: &str, mut result: BatchOutcome) -> BatchOutcome {
+        if self.total == 1 { return result; }
         let had_prior_input = self.reported > 0;
         self.record_reply(tool, &result);
         result.text = self.into_text();
@@ -1288,8 +1287,6 @@ impl Driver {
             >= Duration::from_secs(65)) {
             return Err("计划的间隔超出单批执行时限，请分批。尚未发送操作。".into());
         }
-        let mut offsets = Vec::new();
-        let mut first = None;
         let mut receipts = GuardedBatchReceipts::new(steps.len());
         let mut lease = None;
         let mut original = None;
@@ -1346,10 +1343,8 @@ impl Driver {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
-            let now = tokio::time::Instant::now();
-            cadence.sent = Some(now);
+            cadence.sent = Some(tokio::time::Instant::now());
             cadence.count += 1;
-            offsets.push(now.duration_since(*first.get_or_insert(now)).as_millis());
             #[cfg(windows)]
             if live.is_some() && let Some((key, mods)) = system_chord(step) {
                 if step.get("expect").is_some() || step.get("wait_for").is_some() {
@@ -1391,11 +1386,7 @@ impl Driver {
             let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
             let result = BatchOutcome::parse(obs, geometry, reply);
             if !result.ok || last {
-                let mut batch = receipts.finish(tool, result);
-                if !offsets.is_empty() {
-                    batch.text.push_str(&format!("\n驱动请求相对首步的发送时间（ms）{offsets:?}。应用实际生效时间以回读为准。"));
-                }
-                return Ok(batch);
+                return Ok(receipts.finish(tool, result));
             }
             receipts.record_reply(tool, &result);
             if escape { lease.take(); }
@@ -1663,6 +1654,9 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
                 .ok_or_else(|| invalid("请用最新 observe 的控件编号"))?;
             p["element_token"] = json!(element.identity.token());
             if name == "ax_press" {
+                for key in ["button", "count"] {
+                    if let Some(v) = args.get(key) { p[key] = v.clone(); }
+                }
                 p["delivery_mode"] = json!(mode);
                 steps.push(("click", p));
             } else {
@@ -1899,9 +1893,11 @@ mod tests {
         let obs = parse_observation(target, geometry, reply, None, true).unwrap();
         let steps = plan(&obs, "ax_press", &json!({"ref_id":0,"window_id":13}), false).ok().unwrap();
         assert_eq!(steps[0].1, json!({"pid":7,"window_id":42,"delivery_mode":"background","element_token":"token"}));
-        let press = plan(&obs, "ax_press", &json!({"ref_id":8}), true).ok().unwrap();
+        let press = plan(&obs, "ax_press", &json!({"ref_id":8,"button":"right","count":1}), true).ok().unwrap();
         assert_eq!(press[0].1["delivery_mode"], "foreground");
         assert_eq!(press[0].1["element_token"], "s1:8");
+        assert_eq!(press[0].1["button"], "right");
+        assert_eq!(press[0].1["count"], 1);
         let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[{"ax_press":{"ref_id":8}}]})).unwrap();
         assert_eq!(batch["steps"][0]["click"]["element_token"], "s1:8");
         assert!(plan(&obs, "ax_press", &json!({"ref_id":2}), false).is_err());

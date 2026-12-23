@@ -1415,6 +1415,8 @@ async fn execute_loop(
     #[cfg(windows)]
     let mut document_context = None;
     #[cfg(windows)]
+    let mut last_document_hint = String::new();
+    #[cfg(windows)]
     if let Some(w) = root && !live_browser && refresh.is_none() && live_window::active(w) == w {
         // A file-backed adapter uses the driver's identity to scope native commands.
         // Unsaved documents and folders can bind independently via COM.
@@ -2151,7 +2153,7 @@ async fn execute_loop(
                                     };
                                     #[cfg(windows)]
                                     let text = if obs.capture.native {
-                                        format!("已通过 Windows 读取当前前台窗口。可用 ax_press、click、send_hotkey 等单步工具操作，run_steps 驱动未识别此窗口。\n{text}")
+                                        format!("Windows 已读取前台窗口，仅支持单步操作，run_steps 驱动未识别此窗口。\n{text}")
                                     } else { text };
                                     #[cfg(windows)]
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
@@ -2165,8 +2167,10 @@ async fn execute_loop(
                                             || json!({"error":inspection.as_ref().err(),"window_title":obs.window_title}));
                                         document_context=None;
                                         live_doc = inspection.ok();
-                                        if let Some(doc) = &mut live_doc {
-                                            format!("{}\n{text}",doc.hint(&mut native))
+                                        let hint = live_doc.as_mut().map(|doc| doc.hint(&mut native)).unwrap_or_default();
+                                        if hint != last_document_hint {
+                                            last_document_hint = hint;
+                                            format!("{last_document_hint}\n{text}")
                                         } else { text }
                                     } else { text };
                                     #[cfg(windows)]

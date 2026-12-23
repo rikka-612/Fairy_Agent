@@ -411,25 +411,45 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         let f = &mut t["function"];
         if cfg!(windows) && let Some(name) = f["name"].as_str()
             && name != "hover" && let Some(field) = input_field(name) {
-            f["parameters"]["properties"][field]["description"] =
-                json!("默认 foreground。background 指后台投递，仍受窗口焦点和可见性限制。");
+            f["parameters"]["properties"][field]["description"] = json!("默认 foreground。");
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("默认截取当前窗口，未绑定窗口时观察桌面。query 可查控件，窗口和浮窗共用本次快照的编号。");
+                f["description"] = json!("默认截图。query 查控件，窗口和浮窗共用当前快照的编号。");
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");
                     p.remove("title");
+                    p.insert("include_screenshot".into(), json!({"type":"boolean","description":"默认 true"}));
+                    p.insert("since".into(), json!({"type":"string","description":"latest 返回控件变化"}));
                     p.insert("include_accessibility_tree".into(), json!({"type":"boolean","description":"读取控件。指定 query、since 或关闭截图时默认开启。"}));
                 }
             }
-            Some("click") => {
-                f["description"] = json!(r#"在当前窗口点击。单步和 run_steps 中均优先直接用 click(name="控件名")，驱动会查找目标，无需先读控件树。名称不足以定位时可用 x、y。"#);
+            Some(name @ ("click" | "ax_set_value")) => {
+                let click = name == "click";
+                f["description"] = if click {
+                    json!(r#"优先直接 click(name="控件名")，无需预读控件。也可用 ref_id 或 x、y，三种定位方式任选一种。"#)
+                } else {
+                    json!(r#"直接给输入框写值。用 set_value(name="控件名", value="文本") 或 ref_id 定位。"#)
+                };
                 let p = &mut f["parameters"];
-                p["required"] = json!(["snapshot_id"]);
+                p["required"] = if click { json!([]) } else { json!(["value"]) };
                 p["properties"]["name"] = json!({"type":"string","description":"控件名称"});
-                p["properties"]["role"] = json!({"type":"string","description":"控件树中的英文角色名"});
+                p["properties"]["role"] = json!({"type":"string","description":"可与 name 合用的英文角色名"});
+                p["properties"]["ref_id"] = json!({"type":"integer","description":"当前快照中的控件编号"});
+                p["properties"]["snapshot_id"]["description"] = json!("默认当前快照");
+                if click {
+                    p["properties"]["x"]["description"] = json!("窗口横坐标 0..1000");
+                    p["properties"]["y"]["description"] = json!("窗口纵坐标 0..1000");
+                }
+            }
+            Some("send_hotkey") => {
+                f["description"] = json!("按键或快捷键，mod 对应 Windows 的 Ctrl 和 macOS 的 Cmd。");
+                f["parameters"]["required"] = json!(["key"]);
+            }
+            Some("type_text") => {
+                f["description"] = json!("在当前焦点输入文本。");
+                f["parameters"]["required"] = json!(["text"]);
             }
             Some("window_control") if cfg!(windows) => {
                 f["description"] = json!("操作当前窗口。close 只请求关闭此窗口，close_tab 关当前标签。left/right 占半屏。move_resize 的 x,y,width,height 为桌面物理像素，可省略不变的项；monitor 取自 list_windows。");
