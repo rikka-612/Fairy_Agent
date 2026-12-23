@@ -1130,7 +1130,7 @@ impl CdpSession {
                 let mods: Vec<String> = hk["modifiers"].as_array()
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                let repeat = hk["repeat"].as_u64().unwrap_or(1);
+                let repeat = super::key_repeat(hk);
                 self.send_hotkey(key, &mods, repeat)
             } else if let Some(sc) = step.get("scroll") {
                 let x = sc["x"].as_f64().unwrap_or(500.0);
@@ -1294,7 +1294,7 @@ impl CdpSession {
         if !commands.is_empty() {
             down["commands"] = json!(commands);
         }
-        for _ in 0..repeat.clamp(1, 30) {
+        for _ in 0..repeat {
             self.call("Input.dispatchKeyEvent", down.clone())?;
             self.call("Input.dispatchKeyEvent", json!({
                 "type": "keyUp", "key": dom_key, "code": code,

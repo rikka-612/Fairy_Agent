@@ -304,7 +304,10 @@ impl Channel {
         }
     }
     pub(super) fn after(&mut self, name: &str, ok: bool, current: Option<(i64, i64, u64)>) {
-        if !(ok
+        // A tool lookup or file operation leaves the same Live snapshot usable.
+        let unchanged = current.is_some() && self.view.as_ref()
+            .is_none_or(|v| current == Some((v.pid, v.id, v.epoch)));
+        if !unchanged && !(ok
             && (name == "observe"
                 || self.view.as_ref().is_some_and(|s| s.kind.adapter().read_only && s.kind.tool() == name)
                 || self.routing
@@ -317,14 +320,7 @@ impl Channel {
                             | "browser_open_url"
                     )))
         {
-            // A file lookup (including a missing destination) says nothing
-            // about the observed Office document. Keep its tool tied to the
-            // exact live snapshot. apply() still consumes and rechecks it.
-            let bound = self.view.take().filter(|v| {
-                v.memory && current == Some((v.pid, v.id, v.epoch))
-            });
             self.clear();
-            self.view = bound;
         }
         self.probe = None;
     }
@@ -725,7 +721,7 @@ impl Channel {
         args: &Value,
         stop: &AtomicBool,
     ) -> Res<String> {
-        let scope = self.view.take().ok_or("需要先观察当前原生窗口")?;
+        let scope = self.view.as_ref().ok_or("需要先观察当前原生窗口")?;
         self.attempts += 1;
         require(
             scope.id == target.id && scope.pid == target.pid && scope.epoch == epoch,
@@ -757,17 +753,17 @@ impl Channel {
                         && scope.kind == Kind::Folder
                         && let Some(c) = list[0].get("folder_organize")
                     {
-                        return folder::organize(&scope, c, stop);
+                        return folder::organize(scope, c, stop);
                     }
                     let command = list[0].get(scope.kind.tool()).ok_or("操作与窗口不匹配")?;
-                    (scope.kind.adapter().run)(&scope, command, stop)
+                    (scope.kind.adapter().run)(scope, command, stop)
                 })
                 .join()
         })
         .map_err(|_| "窗口线程异常，请核对实际状态")??;
         self.verified += 1;
-        if scope.kind.adapter().read_only {
-            self.view = Some(scope);
+        if !scope.kind.adapter().read_only {
+            self.view = None;
         }
         Ok(result)
     }
@@ -808,6 +804,8 @@ mod tests {
     #[test]
     fn office_view_survives_external_results_only_on_the_same_snapshot() {
         let mut c = scoped();
+        c.after(crate::kit::MORE, true, Some((1, 2, 1)));
+        assert!(c.direct("document_replace"));
         let scope = c.view.as_mut().unwrap();
         scope.kind = Kind::Sheet;
         scope.memory = true;

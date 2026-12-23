@@ -507,7 +507,7 @@ fn parse_background<'a>(name: &str, args: &'a Value, geometry: WindowGeometry) -
         "send_hotkey" => BackgroundAction::Hotkey {
             key: hotkey(args)?,
             modifiers: modifiers(args),
-            repeat: args["repeat"].as_u64().unwrap_or(1).clamp(1, 30),
+            repeat: super::key_repeat(args),
         },
         _ => return Err("未知后台工具".into()),
     })
@@ -560,8 +560,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
         "send_hotkey" => {
             let key = hotkey(args)?;
             let modifiers = modifiers(args);
-            let repeat = args["repeat"].as_u64().unwrap_or(1).clamp(1, 30);
-            for i in 0..repeat {
+            for i in 0..super::key_repeat(args) {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(45));
                 }

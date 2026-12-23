@@ -109,7 +109,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 });
                 p["observe"]["description"] = json!("批次结束后的窗口观察，默认截图。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
-                p["responsive"] = json!({"type":"boolean","description":"是否使用轻量推理，省略时沿用当前设置。"});
+                p["responsive"] = super::live_todo::responsive_schema();
             }
             Some("web_image" | "image_asset") => {
                 f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();

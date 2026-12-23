@@ -9,12 +9,11 @@ use serde_json::json;
 use std::time::Instant;
 use tokio::{sync::watch, task::JoinHandle};
 
-/// The driver's timing and expansion budget span all prefixes of one UI call.
+/// The driver's timing spans all prefixes of one UI call.
 #[derive(Default)]
 pub(super) struct Cadence {
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
-    pub count: usize,
 }
 
 pub(super) struct Flight {

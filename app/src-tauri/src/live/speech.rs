@@ -275,14 +275,15 @@ fn omni_settings() -> Value {
             "description":"向桌面执行器提交任务变化，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
                 "create":list("新任务要求","string"),
-                "task":{"description":"修改或恢复的任务编号，省略指 current","type":"integer"},
-                "add":list("追加到 task 的要求","string"),
+                "task":{"type":"integer"},
+                "responsive":crate::computer::live_todo::responsive_schema(),
+                "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
                 "withdraw":list("撤回的要求编号","integer"),
                 "order":list("任务编号顺序","integer"),
                 "references":list("素材来源任务编号","integer"),
                 "unmet":{"description":"用户同意不做的要求","type":"array","items":{"type":"object",
                     "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
-                "action":{"description":"暂停、继续或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
+                "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
             }}
         }}]
     }})
@@ -461,7 +462,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。上下文 {context}");
+            let next = format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -715,6 +716,30 @@ mod tests {
         assert_eq!(run.goal, "搜索 HOPICO 的星铁视频");
         assert_eq!(s.dialogue.user_history[1]["text"], "换成星铁");
         assert_eq!(s.task_context()["current"]["plan"][0]["status"], "withdraw");
+    }
+
+    #[test]
+    fn omni_can_update_a_completed_task_while_another_is_paused() {
+        let (mut s, ppt) = start();
+        assert!(ppt.checkpoint.todo.responsive);
+        let mail = omni_output(&call(r#"{"create":["打开邮箱"],"responsive":false}"#)).0;
+        s.queue_turn("mic", "打开邮箱".into(), None, mail);
+        s.apply_ready();
+        s.finish(ppt, Err("已中断".into()));
+        let mail = s.poll().unwrap();
+        assert!(!mail.checkpoint.todo.responsive);
+        s.finish(mail, Ok("已打开邮箱".into()));
+        let before = s.task_context()["current"].clone();
+        assert_eq!(before["task"], 1);
+        let login = omni_output(&call(r#"{"task":2,"add":["登录"]}"#)).0;
+        s.queue_turn("mic", "登录吧".into(), None, login);
+        s.apply_ready();
+        let run = s.poll().unwrap();
+        assert_eq!(run.checkpoint.todo.task, 2);
+        assert_eq!(run.goal, "登录");
+        assert!(!run.checkpoint.todo.responsive);
+        s.finish(run, Ok("已登录".into()));
+        assert_eq!(s.task_context()["current"], before);
     }
 
     #[test]

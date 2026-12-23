@@ -48,6 +48,8 @@ impl Job {
     }
 
     fn new(id: usize) -> Self {
+        let mut history = LiveCheckpoint::default();
+        history.todo.responsive = true;
         let card = Card {
             id: id.to_string(),
             app: String::new(),
@@ -62,7 +64,7 @@ impl Job {
             id,
             references: Vec::new(),
             card,
-            history: LiveCheckpoint::default(),
+            history,
         }
     }
 }

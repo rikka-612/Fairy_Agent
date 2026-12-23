@@ -180,7 +180,7 @@ fn slide_action(live: &LiveDoc, doc: &Dispatch, args: &Value, fields: &mut Value
             .as_i64()
             .filter(|v| (1..=i64::from(n)).contains(v))
             .map(|v| v as i32)
-            .ok_or("页号超出范围")
+            .ok_or_else(|| format!("{key} 需填写已有页号（1–{n}）"))
     };
     if args["action"] == "blank" {
         let end = i64::from(n) + 1;
@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn live_tools_cannot_publish_a_file() {
+    fn live_edits_keep_file_output_separate_and_canvas_save_optional() {
         let mut channel = Channel {
             live: true,
             ..Default::default()
@@ -1015,13 +1015,14 @@ mod tests {
             }
             doc.expose(&mut tools);
             assert!(tools.as_array().unwrap().len() > 1);
-            for field in ["save", "save_as", "export_pdf", "png", "last_copy", "path"] {
-                for f in tools.as_array().unwrap() {
-                    assert!(
-                        f["function"]["parameters"]["properties"]
-                            .get(field)
-                            .is_none()
-                    );
+            for tool in tools.as_array().unwrap() {
+                let f = &tool["function"];
+                let params = &f["parameters"];
+                let props = &params["properties"];
+                assert_eq!(props.get("save").is_some(), f["name"] == "canvas_update");
+                assert!(!params["required"].as_array().is_some_and(|r| r.iter().any(|k| k == "save")));
+                for field in ["save_as", "export_pdf", "png", "last_copy", "path"] {
+                    assert!(props.get(field).is_none(), "{}: {field}", f["name"]);
                 }
             }
         }

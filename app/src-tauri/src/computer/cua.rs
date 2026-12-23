@@ -88,7 +88,7 @@ impl GuardedBatchReceipts {
 
     fn record(&mut self, tool: &str, status: &str, detail: &str) {
         use std::fmt::Write;
-        if self.reported > 0 {
+        if !self.text.is_empty() {
             self.text.push('\n');
         }
         self.reported += 1;
@@ -498,7 +498,6 @@ fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>
             }
         }
         "hotkey" => {
-            params.remove("repeat");
             if !params.contains_key("keys") {
                 if let Some(key) = params.remove("key").and_then(|v| v.as_str().map(str::to_string)) {
                     let mut keys: Vec<Value> = params
@@ -522,9 +521,6 @@ fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>
         "type_text" => {
             params.remove("replace");
             params.remove("press_enter");
-        }
-        "press_key" => {
-            params.remove("repeat");
         }
         _ => {}
     }
@@ -587,11 +583,6 @@ fn prepare_run_steps(
         if let Some((tool, params)) = step_tool_and_params(&mut step)? {
             let replace = params.get("replace").and_then(Value::as_bool).unwrap_or(false);
             let press_enter = params.get("press_enter").and_then(Value::as_bool).unwrap_or(false);
-            let repeat = params.get("repeat")
-                .filter(|_| matches!(tool.as_str(), "hotkey" | "press_key"))
-                .and_then(Value::as_u64)
-                .filter(|&count| count >= 2)
-                .map(|count| count.min(30) as usize);
             normalize_step_params(&tool, params);
             let delivery_mode = params.get("delivery_mode").cloned();
 
@@ -619,10 +610,6 @@ fn prepare_run_steps(
                         press["press_key"]["delivery_mode"] = mode.clone();
                     }
                     expanded.push(press);
-                }
-            } else if let Some(count) = repeat {
-                for _ in 0..count {
-                    expanded.push(step.clone());
                 }
             } else {
                 expanded.push(step);
@@ -1251,15 +1238,21 @@ impl Driver {
     // immediately before dispatch because a driver input invalidates its ID.
     async fn driver_steps(
         &self, obs: &Observation, args: &Value, stop: &AtomicBool,
-    ) -> Result<(Value, bool), String> {
+    ) -> Result<(Value, bool, Vec<usize>), String> {
         let (mut payload, foreground) = prepare_run_steps(obs, args)?;
         let mut fresh = None;
-        for step in payload["steps"].as_array_mut().unwrap() {
+        let steps = payload["steps"].as_array_mut().unwrap();
+        let mut repeats = vec![1; steps.len()];
+        for (i, step) in steps.iter_mut().enumerate() {
             let Some((tool, params)) = step_tool_and_params(step)? else { continue };
             if obs.target.is_desktop() {
                 params.insert("scope".into(), json!("desktop"));
             }
             let prefixes: &[&str] = match tool.as_str() {
+                "hotkey" | "press_key" => {
+                    repeats[i] = params.remove("repeat").and_then(|n| n.as_u64()).unwrap_or(1).max(1) as usize;
+                    continue;
+                }
                 "drag" => &["from_", "to_"],
                 "move_cursor" => &[""],
                 "click" | "double_click" | "right_click" | "scroll"
@@ -1286,7 +1279,7 @@ impl Driver {
                 params.insert("capture_id".into(), json!(frame.id));
             }
         }
-        Ok((payload, foreground))
+        Ok((payload, foreground, repeats))
     }
 
     /// A single driver batch cannot see an owned dialog appear or disappear
@@ -1303,7 +1296,7 @@ impl Driver {
     async fn checked_steps(
         &self, obs: &Observation, args: &Value, app: Option<&AppHandle>, stop: &AtomicBool,
         live: Option<(&str, WindowTarget)>,
-        stream: Option<(&mut Cadence, bool)>, (mut payload, foreground): (Value, bool),
+        stream: Option<(&mut Cadence, bool)>, (mut payload, foreground, repeats): (Value, bool, Vec<usize>),
     ) -> Result<BatchOutcome, String> {
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
@@ -1316,20 +1309,26 @@ impl Driver {
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();
         let (cadence, more) = stream.unwrap_or((&mut local, false));
-        if cadence.count + steps.len() > 64 {
-            return Err("展开后超过 64 步。后续操作未发送，之前的回执仍有效。".into());
-        }
+        let total = repeats.iter().copied().fold(0, usize::saturating_add);
         let deadline = *cadence.deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(65));
         let interval = args["interval_ms"].as_u64().map(Duration::from_millis);
-        if interval.is_some_and(|d| d.saturating_mul(steps.len().saturating_sub(1) as u32)
+        if interval.is_some_and(|d| d.saturating_mul(u32::try_from(total - 1).unwrap_or(u32::MAX))
             >= Duration::from_secs(65)) {
             return Err("计划的间隔超出单批执行时限，请分批。尚未发送操作。".into());
         }
-        let mut receipts = GuardedBatchReceipts::new(steps.len());
+        let mut receipts = GuardedBatchReceipts::new(total);
         let mut lease = None;
         let mut original = None;
-        for (i, step) in steps.iter().enumerate() {
+        // Repeat at dispatch, keeping one logical step and its original coordinate index.
+        let inputs = steps.iter().enumerate().zip(repeats)
+            .flat_map(|(step, n)| (1..=n).map(move |k| (step, k, n)));
+        for ((i, step), k, n) in inputs {
             let tool = step.as_object().and_then(step_tool).unwrap_or("界面核对");
+            let label;
+            let tool = if n > 1 {
+                label = format!("{tool}，第 {k}/{n} 次连按");
+                label.as_str()
+            } else { tool };
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
             if let Some(at) = cadence.sent {
                 let gap = next_gap(interval, Duration::from_millis(delay), at.elapsed());
@@ -1341,7 +1340,7 @@ impl Driver {
                 }
             }
             payload["steps"] = json!([step]);
-            if cadence.count > 0 && bound_click(step) {
+            if cadence.sent.is_some() && bound_click(step) {
                 // Recompute from the original 0..1000 point, never rounded pixels.
                 if original.is_none() {
                     original = Some(prepare_run_steps(obs, args).map_err(|e| not_sent(&e))?.0);
@@ -1374,7 +1373,7 @@ impl Driver {
                 || platform::window_geometry(obs.target).map_err(|e| not_sent(&e))? != obs.geometry {
                 return Err(not_sent("窗口或对话框已变化，请重新观察当前状态。"));
             }
-            let last = i+1 == steps.len();
+            let last = receipts.reported + 1 == total;
             if last && let Some(request) = &observe { payload["observe"] = request.clone(); }
             // Hold the overlay across a burst, but release the Escape shortcut
             // only for the individual action that sends it.
@@ -1386,7 +1385,6 @@ impl Driver {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             cadence.sent = Some(tokio::time::Instant::now());
-            cadence.count += 1;
             #[cfg(windows)]
             if live.is_some() && let Some((key, mods)) = system_chord(step) {
                 if step.get("expect").is_some() || step.get("wait_for").is_some() {
@@ -1416,6 +1414,10 @@ impl Driver {
             {
                 platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &[])
                     .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+                if k < n {
+                    receipts.reported += 1;
+                    continue;
+                }
                 receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
                 if last {
                     return Ok(BatchOutcome { ok:true, text:receipts.into_text(),
@@ -1430,7 +1432,7 @@ impl Driver {
             if !result.ok || last {
                 return Ok(receipts.finish(tool, result));
             }
-            receipts.record_reply(tool, &result);
+            if k < n { receipts.reported += 1; } else { receipts.record_reply(tool, &result); }
             if escape { lease.take(); }
         }
         Err("缺少可执行步骤".into())
@@ -1446,9 +1448,9 @@ impl Driver {
         if let Some(err) = cancellation(stop) {
             return Err(err.message);
         }
-        let (payload, needs_foreground) = self.driver_steps(obs, args, stop).await?;
-        if payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
-            return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground)).await;
+        let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop).await?;
+        if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
+            return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground, repeats)).await;
         }
         let _lease = if needs_foreground {
             let escape=payload["steps"].as_array().is_some_and(|steps|steps.iter().any(sends_escape));
@@ -1760,7 +1762,7 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
                     _ => return Err(invalid("未知修饰键")),
                 });
             }
-            steps.resize(args["repeat"].as_u64().unwrap_or(1).clamp(1, 30) as usize, key(k, json!(mods)));
+            steps.push(key(k, json!(mods)));
         }
         "window_control" if !desktop => steps.push(match args["action"].as_str() {
             Some("focus") => ("bring_to_front", p),
@@ -1889,7 +1891,8 @@ async fn execute(
         }
     }
     let mut result = None;
-    for (tool, params) in steps {
+    let repeat = if name == "send_hotkey" { super::super::key_repeat(args) as usize } else { 1 };
+    for (tool, params) in steps.into_iter().flat_map(|step| std::iter::repeat_n(step, repeat)) {
         if let Some(err) = cancellation(stop) {
             return Err(if result.is_some() { err.after_partial_delivery() } else { err });
         }
@@ -2207,7 +2210,7 @@ mod tests {
     async fn desktop_batch_uses_the_foreground_without_a_window_id() {
         let obs = sample_observation(WindowTarget::DESKTOP);
         let args = json!({"steps":[{"type_text":{"text":"abc","replace":true}}]});
-        let (payload, foreground) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (payload, foreground, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
         assert!(foreground && payload.get("pid").is_none() && payload.get("window_id").is_none());
         assert_eq!(payload["steps"][0]["hotkey"]["scope"], "desktop");
         assert_eq!(payload["steps"][1]["type_text"]["scope"], "desktop");
@@ -2316,7 +2319,7 @@ mod tests {
         ]});
         for (id, width, height) in [("first", 1440, 862), ("second", 1568, 938), ("small", 720, 431)] {
             obs.capture = Capture { id: id.into(), width, height, ..Default::default() };
-            let (batch, _) = driver.driver_steps(&obs, &args, &stop).await.unwrap();
+            let (batch, _, _) = driver.driver_steps(&obs, &args, &stop).await.unwrap();
             let single = plan(&obs, "click", &point, true).ok().unwrap();
             let steps = &batch["steps"];
             for p in [&steps[0]["click"], &steps[1]["args"], &steps[5]["scroll"], &steps[6]["move_cursor"]] {
@@ -2341,7 +2344,7 @@ mod tests {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         let args = json!({"steps":[{"ax_press":{"ref_id":1}},{"click":{"role":"button","name":"Ready"}},
             {"scroll":{"direction":"down"}}]});
-        let (batch, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
         assert_eq!(batch["steps"][0], json!({"click":{"element_token":"token-1"}}));
         assert_eq!(batch["steps"][1], args["steps"][1]);
         assert_eq!(batch["steps"][2], args["steps"][2]);
@@ -2396,19 +2399,21 @@ mod tests {
         assert_eq!(next_gap(Some(ms(800)), ms(0), ms(890)), ms(0));
     }
 
-    #[test]
-    fn repeated_keyboard_steps_are_expanded_once_and_consume_repeat() {
+    #[tokio::test]
+    async fn key_repeats_do_not_consume_the_step_budget() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
-        let repeated = json!({"tool":"send_hotkey","args":{"key":"tab","repeat":12}});
-        let (batch, _) = prepare_run_steps(&obs, &json!({"steps":[
+        let repeated = json!({"tool":"send_hotkey","args":{"key":"right","repeat":83}});
+        let args = json!({"steps":[
             repeated, {"hotkey":{"keys":["shift","tab"],"repeat":2}},
-            {"press_key":{"key":"enter","repeat":1}}
-        ]})).unwrap();
-        assert_eq!(batch["steps"].as_array().unwrap().len(), 15);
-        assert_eq!(batch["steps"][11], json!({"tool":"hotkey","args":{"keys":["tab"]}}));
-        assert_eq!(batch["steps"][13], json!({"hotkey":{"keys":["shift","tab"]}}));
+            {"press_key":{"key":"left","repeat":42}}, {"press_key":{"key":"enter"}}
+        ]});
+        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(batch["steps"].as_array().unwrap().len(), 4);
+        assert_eq!(batch["steps"][0], json!({"tool":"hotkey","args":{"keys":["right"]}}));
+        assert_eq!(batch["steps"][1], json!({"hotkey":{"keys":["shift","tab"]}}));
+        assert_eq!(repeats, [83, 2, 42, 1]);
         assert!(!batch.to_string().contains("repeat"));
-        assert!(prepare_run_steps(&obs, &json!({"steps":vec![repeated; 6]})).is_err());
+        assert!(prepare_run_steps(&obs, &json!({"steps":vec![repeated; 65]})).is_err());
     }
 
     #[test]
@@ -2450,7 +2455,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_run_steps_expands_type_text_and_press_key() {
+    fn prepare_run_steps_expands_type_text() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         let (payload, _) = prepare_run_steps(
             &obs,
@@ -2468,17 +2473,5 @@ mod tests {
         assert!(steps[1]["type_text"].get("press_enter").is_none());
         assert_eq!(steps[2]["press_key"]["key"], json!("return"));
         assert_eq!(steps[2]["press_key"]["delivery_mode"], json!("background"));
-
-        let (payload, _) = prepare_run_steps(
-            &obs,
-            &json!({"steps": [{"press_key": {"key": "tab", "repeat": 3}}]}),
-        )
-        .unwrap();
-        let steps = payload["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 3);
-        for step in steps {
-            assert_eq!(step["press_key"]["key"], json!("tab"));
-            assert!(step["press_key"].get("repeat").is_none());
-        }
     }
 }

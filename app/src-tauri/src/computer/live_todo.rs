@@ -90,6 +90,10 @@ impl Plan {
     }
 }
 
+pub(crate) fn responsive_schema() -> Value {
+    json!({"type":"boolean","description":"新任务默认轻量推理（true），需要深入推理时可切回常规档（false）。省略沿用当前档。"})
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Todo {
     pub(crate) responsive: bool,

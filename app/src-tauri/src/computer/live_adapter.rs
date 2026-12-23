@@ -61,11 +61,13 @@ pub(crate) struct LiveCheckpoint {
 
 impl LiveCheckpoint {
     pub(crate) fn release_task(&mut self) {
+        let responsive = self.todo.responsive;
         *self = Self {
             visited: std::mem::take(&mut self.visited),
             deliveries: std::mem::take(&mut self.deliveries),
             ..Default::default()
         };
+        self.todo.responsive = responsive;
     }
 
     pub(crate) fn resources(&self) -> String {

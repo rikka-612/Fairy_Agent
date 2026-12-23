@@ -720,7 +720,7 @@ fn computer_tools() -> Value {
             "parameters": {"type": "object", "properties": {
                 "key": {"type": "string", "description": "按键名：a-z, 0-9, return, escape, tab, space, delete, backspace, up, down, left, right, home, end, pageup, pagedown, f1-f12"},
                 "modifiers": {"type": "array", "items": {"type": "string", "enum": ["mod", "cmd", "ctrl", "alt", "shift"]}},
-                "repeat": {"type": "integer", "description": "连按几次（如 tab 跳 5 个控件、down 选第 3 项），默认 1，最多 30"}
+                "repeat": {"type": "integer", "minimum": 1, "description": "连按次数，默认 1"}
             }, "required": ["key"]}
         }},
         {"type": "function", "function": {
@@ -2211,14 +2211,15 @@ async fn execute_loop(
                         }
                         #[cfg(windows)]
                         "dialog_file"|"dialog_button" if is_live && dialog => {
-                            if let (Some(d),Some(w),Ok(_))=(live_dialog.take(),root,actions::snapshot(last_obs.as_ref(),&args)){
+                            if let Some(w) = root && actions::snapshot(last_obs.as_ref(), &args).is_ok()
+                                && let Some(d) = live_dialog.take() {
                                 last_obs=None;
                                 let declined=matches!(checkpoint.dialog_result,Some(window_ops::dialog::Submission::Declined(owner)) if surface.is_some_and(|s|s.id==owner));
                                 let result=d.apply(w,c.name.clone(),args.clone(),declined,dialog_trail.opening(),stop.clone()).await;
                                 snapshot_id+=1;
+                                refresh=Some(LiveCheckpoint::observe(snapshot_id,target_app));
                                 match result{
                                     Ok((msg,file))=>{
-                                        refresh=Some(LiveCheckpoint::observe(snapshot_id,target_app));
                                         checkpoint.dialog_result=file;
                                         (true,msg)
                                     }
@@ -2233,6 +2234,7 @@ async fn execute_loop(
                                     match live_commands::keys(obs.target,&args) {
                                         Ok(keys) => {
                                             live_doc=None;
+                                            document_context=None;
                                             native.window_changed();
                                             let result=actions::run(&desktop,Some(app.clone()),stop,"send_hotkey",&keys,obs).await;
                                             last_obs=None;
@@ -2247,10 +2249,10 @@ async fn execute_loop(
                         #[cfg(windows)]
                         name if is_live && !dialog && window_ops::LiveDoc::handles(name) => {
                             undo.clear();
-                            let doc=if let Some(next)=chained_doc.take() {
-                                next.continues(surface,&args).then_some(next)
+                            let doc=if chained_doc.is_some() {
+                                chained_doc.take_if(|next| next.continues(surface,&args))
                             }else{
-                                live_doc.take().filter(|doc| if document_context.take().is_some() {
+                                live_doc.take_if(|doc| if document_context.is_some() {
                                     doc.continues(surface,&args)
                                 } else {last_obs.as_ref().is_some_and(|o| {
                                     doc.matches(o, &args) || prior_ui.is_some_and(|before|
@@ -2259,13 +2261,13 @@ async fn execute_loop(
                             };
                             if let Some(doc)=doc {
                                 last_obs = None;
+                                document_context = None;
                                 // A native change consumes the document snapshot.
                                 snapshot_id += 1;
                                 native.window_changed();
-                                let follow = pending.peek().is_none_or(|s|window_ops::LiveDoc::handles(&s.call.name));
+                                let follow = pending.peek().map_or(flight.is_some(), |s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
                                     Ok((text, data, next)) => {
-                                        native_receipt = true;
                                         chained_doc=next;
                                         fields = data;
                                         if chained_doc.is_some() { fields["snapshot_id"]=args["snapshot_id"].clone(); }
@@ -2281,12 +2283,14 @@ async fn execute_loop(
                         #[cfg(windows)]
                         "form_fill" if native.adaptive => {
                             progress_recorded=true;
+                            native_receipt=true;
                             undo.clear();
                             native.execute_form(last_obs.take(),&args,stop,&mut progress,is_live)
                         }
                         #[cfg(windows)]
                         "editor_update" | "editor_patch" if native.adaptive => {
                             progress_recorded=true;
+                            native_receipt=true;
                             undo.clear();
                             native.execute_editor(&desktop,last_obs.take(),&args,c.name=="editor_patch",Some(app),stop,&mut observer,&mut progress).await
                         }
@@ -2302,9 +2306,9 @@ async fn execute_loop(
                             native_receipt = true;
                             // Rebind the verified native edit before the next in-batch
                             // document action, regardless of which Office adapter ran.
-                            if is_live && result.0 && last_obs.is_none()
-                                && pending.peek().is_none_or(|s| window_ops::LiveDoc::handles(&s.call.name))
+                            if is_live && last_obs.is_none()
                                 && let Some(doc) = live_doc.take()
+                                && result.0 && pending.peek().map_or(flight.is_some(), |s| window_ops::LiveDoc::handles(&s.call.name))
                             {
                                 chained_doc = doc.after_native_edit(stop.clone()).await;
                             }
@@ -2733,10 +2737,10 @@ async fn execute_loop(
                             surface.filter(|_| document_context.is_some() && !switched && !dialog)
                                 .map(|w| (w.pid,w.id,snapshot_id))
                         });
-                        native.after(&c.name,ok,current);
+                        native.after(&c.name,ok,current.filter(|_| snapshot_id == prior_snapshot));
                         if is_live {
-                            if ok && !switched && !dialog && last_obs.is_none() && document_context.is_none()
-                                && (live_doc.is_some() || native_receipt) && refresh.is_none() && chained_doc.is_none()
+                            if native_receipt && document_snapshot.is_none() && !switched && !dialog
+                                && last_obs.is_none() && refresh.is_none()
                             {
                                 snapshot_id += 1;
                                 refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
@@ -2841,15 +2845,6 @@ async fn execute_loop(
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
-                    #[cfg(windows)]
-                    if is_live && !switched && !dialog && pending.peek().is_none() && flight.is_none()
-                        && native_receipt && last_obs.is_none() && let Some(mut doc) = chained_doc.take()
-                    {
-                        doc.snapshot = snapshot_id;
-                        document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
-                        live_doc = Some(doc);
-                        refresh = None;
-                    }
                     if ok && surface.is_some() && let Some(options) = tail_read {
                         refresh = Some(LiveCheckpoint::read_window(
                             format!("call_live_readback_{}_{steps}", checkpoint.generation), target_app, options));
@@ -2971,6 +2966,17 @@ async fn execute_loop(
                 if checkpoint.next_window.is_some() {
                     return Ok(String::new());
                 }
+                // A failed edit may already have changed the document. Rebind once
+                // for the next round, including the native tools, without replaying it.
+                #[cfg(windows)]
+                if let (Some(before), Some(w)) = (document_snapshot, surface)
+                    && live_doc.as_ref().is_none_or(|d| d.snapshot != snapshot_id || last_obs.is_none() && document_context.is_none())
+                    && refresh.is_none() && live_window::active(w) == w
+                {
+                    if snapshot_id == before && last_obs.is_none() { snapshot_id += 1; }
+                    live_doc = window_ops::LiveDoc::inspect(w, snapshot_id, checkpoint.edits.clone(), stop).await.ok();
+                    document_context = live_doc.as_mut().map(|doc| format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
+                }
                 msgs.extend(images);
                 if let Some(hint) = nudge {
                     observer.ahead.discard("guard");
@@ -2981,6 +2987,10 @@ async fn execute_loop(
             }
         }
     }
+}
+
+fn key_repeat(args: &Value) -> u64 {
+    args["repeat"].as_u64().unwrap_or(1).max(1)
 }
 
 fn cdp_tools() -> Value {
@@ -3088,7 +3098,7 @@ fn cdp_tool_list() -> Value {
             "parameters": {"type": "object", "properties": {
                 "key": {"type": "string"},
                 "modifiers": {"type": "array", "items": {"type": "string"}},
-                "repeat": {"type": "integer", "minimum": 1, "maximum": 30}
+                "repeat": {"type": "integer", "minimum": 1}
             }, "required": ["key"]}
         }},
         {"type": "function", "function": {
@@ -3555,7 +3565,7 @@ async fn execute_cdp_loop(
                                 .as_array()
                                 .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
                                 .unwrap_or_default();
-                            let repeat = args["repeat"].as_u64().unwrap_or(1).clamp(1, 30);
+                            let repeat = key_repeat(&args);
                             match tokio::task::spawn_blocking(move || sess.lock().unwrap().send_hotkey(&key, &mods, repeat)).await {
                                 Ok(Ok(msg)) => (true, msg),
                                 Ok(Err(e)) => (false, e),
