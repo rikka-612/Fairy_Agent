@@ -1220,7 +1220,7 @@ impl Driver {
     }
 
     async fn resolve_click(
-        &self, app: &AppHandle, task: &str, obs: &Observation, after_input: bool,
+        &self, app: &AppHandle, task: &str, target: WindowTarget,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
     ) -> Result<(), String> {
         use tauri::Manager;
@@ -1229,16 +1229,9 @@ impl Driver {
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(()) };
 
-        // A preceding input can open a menu in the same window.
-        let fresh;
-        let elements = if after_input || obs.elements.is_empty() {
-            fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
-            &fresh.elements
-        } else {
-            &obs.elements
-        };
+        let elements = self.observe_target(target, None, None, false, None, stop).await?.elements;
         let mut criteria = json!({"none":"无匹配控件"});
-        for e in elements.iter().filter(|e| !e.label.is_empty()) {
+        for e in &elements {
             criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
         }
         let choice = st.llm.system_choice(&route, crate::live::trace::Trace::run(Some(task)),
@@ -1367,7 +1360,7 @@ impl Driver {
             }
             if let (Some(app), Some((key, _))) = (app, live) {
                 if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
-                    self.resolve_click(app, key, obs, cadence.count > 0, params, stop).await
+                    self.resolve_click(app, key, obs.target, params, stop).await
                         .map_err(|e| not_sent(&e))?;
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
