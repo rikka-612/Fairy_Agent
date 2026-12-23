@@ -1407,6 +1407,7 @@ async fn execute_loop(
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
+    let mut last_plan = None;
     let mut last_obs: Option<Observation> = None;
     let mut listed_page = None;
     let mut snapshot_id = checkpoint.generation * 1_000_000;
@@ -1633,8 +1634,17 @@ async fn execute_loop(
                     "todo": checkpoint.todo}));
                 let mut job=live_stream::Flight::start(app.clone(),task_id.to_owned(),checkpoint.generation,round,
                     input,menu,sink.clone(),responsive);
-                let output=job.next(false,trace).await;
-                if !job.done() {flight=Some(job);}
+                let previous = last_plan.replace(msgs.len());
+                let output = tokio::select! {
+                    output = job.next(false, trace) => {
+                        if !job.done() { flight = Some(job); }
+                        output
+                    },
+                    Some(()) = st.llm.system_one(&cfg, trace,
+                        "依据回执和当前画面，用户要求的结果是否都已实际生效，且回复「已完成。」就足够？",
+                        || live_prompt::effect(goal, &msgs[previous?..], snapshot)) =>
+                            Outcome::Answer("已完成。".into()),
+                };
                 return observer.unguided(output);
             }
             trace.model(llm::LIVE_RESPONSIVE.scope(responsive,

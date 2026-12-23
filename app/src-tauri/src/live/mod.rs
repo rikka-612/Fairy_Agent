@@ -321,9 +321,10 @@ pub(crate) fn speech_final(
 
 async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::Input) {
     let service = app.state::<Service>();
+    let st = app.state::<App>();
     loop {
         let id = input.id;
-        let cfg = app.state::<App>().turn_cfg.lock().unwrap().clone();
+        let cfg = st.turn_cfg.lock().unwrap().clone();
         let model = service.4.get_or_init(|| llm::Llm::new(&cfg));
         let messages = vec![
             json!({"role":"system","content":session::speech::PROMPT}),
@@ -356,7 +357,10 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
             r=trace::speech(session,id,model.stream_slot(&cfg,llm::Slot::Agent,"low",messages,None,&quiet))=>match r{
                 llm::Outcome::Answer(raw)=>Ok(raw),
                 _=>Err("provider")
-            }
+            },
+            Some(())=st.llm.system_one(&cfg, Trace::session(session).request(id),
+                "结合对话和当前任务，用户这句原话可以完整地作为交给 Fairy 的独立新桌面任务吗？",
+                || Some(input.context.clone())) => Ok(json!({"create":[input.context["speech"]]}).to_string()),
         };
         let mut outcome = (None, None);
         if transact(&app, session, |s| {
