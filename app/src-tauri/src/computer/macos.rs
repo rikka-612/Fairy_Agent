@@ -35,6 +35,9 @@ struct CGSize {
 
 type CGEventRef = *mut c_void;
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_FLAG_SHIFT: u64 = 1 << 17;
@@ -762,8 +765,24 @@ fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerH
 pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
     let point = CGPoint { x, y };
     check_pointer(input, point)?;
+    post_mouse(K_CG_EVENT_MOUSE_MOVED, point)
+}
+
+pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
+    let mut point = CGPoint { x: path[0].0, y: path[0].1 };
+    hover(input, point.x, point.y)?;
+    post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, point)?;
+    let movement = path[1..].iter().try_for_each(|&(x, y)| {
+        input.check()?;
+        point = CGPoint { x, y };
+        post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, point)
+    });
+    movement.and(post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, point))
+}
+
+fn post_mouse(kind: u32, point: CGPoint) -> Result<(), String> {
     unsafe {
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, point, K_CG_MOUSE_BUTTON_LEFT);
+        let mv = CGEventCreateMouseEvent(std::ptr::null(), kind, point, K_CG_MOUSE_BUTTON_LEFT);
         if mv.is_null() {
             return Err("创建鼠标事件失败".into());
         }

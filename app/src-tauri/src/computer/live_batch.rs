@@ -255,7 +255,7 @@ fn uses_view(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(uses_view),
         Value::Object(fields) => fields.iter().any(|(k, v)| {
             matches!(k.as_str(), "snapshot_id" | "capture_id" | "ref_id" | "element_token"
-                | "x" | "y" | "from_x" | "from_y" | "to_x" | "to_y") || uses_view(v)
+                | "x" | "y" | "points" | "from_x" | "from_y" | "to_x" | "to_y") || uses_view(v)
         }),
         _ => false,
     }
@@ -363,16 +363,19 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn native_shorthand_never_inherits_driver_options() {
-        let args = json!({"snapshot_id":7,"steps":[{"sheet_update":{"values":{"C1":"官网"}}}]});
+        let drag = json!({"drag":{"points":[[10,20],[15,35],[20,10]]}});
+        let update = json!({"values":{"C1":"官网"}});
+        let args = json!({"snapshot_id":7,"steps":[drag,{"sheet_update":update}]});
         let calls = [ToolCall {
             name: "run_steps".into(),
             args: args.to_string(),
             ..Default::default()
         }];
         let batch = dispatch(&calls, true);
-        assert_eq!(batch[0].args(&[]).unwrap(), args);
+        assert_eq!(batch[0].args(&[]).unwrap(), json!({"snapshot_id":7,"steps":[drag]}));
+        assert_eq!(batch[1].call.name, "sheet_update");
+        assert_eq!(batch[1].args(&[]).unwrap(), update);
     }
 
     #[test]
@@ -499,6 +502,7 @@ mod tests {
     fn handoff_only_invalidates_old_view_references() {
         for (action, stale) in [
             (json!({"click":{"x":1,"y":2}}), true),
+            (json!({"tool":"drag","args":{"points":[[10,20],[30,40],[50,60]]}}), true),
             (json!({"tool":"click","args":{"ref_id":7}}), true),
             (json!({"web_image":{"index":4}}), true),
             (json!({"office_save":{"snapshot_id":123}}), true),

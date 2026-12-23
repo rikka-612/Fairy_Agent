@@ -28,7 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_OWNER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
@@ -36,6 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // Direct user32 / shell32 / kernel32 FFI so no extra windows crate features are required.
 const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
+const MOUSEEVENTF_MOVE: u32 = 0x0001;
+const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
+const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
 const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
 const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
@@ -1415,13 +1420,33 @@ fn open_receipt(path: &str) -> String {
     receipt
 }
 
-pub(crate) fn drag(input: ForegroundInput<'_>, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
+pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
+    let (fx, fy) = path[0];
     check_pointer(input, fx, fy)?;
     move_pointer(fx, fy)?;
     std::thread::sleep(std::time::Duration::from_millis(25));
     check_cursor(input, fx, fy)?;
     send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
     let movement = (|| {
+        if path.len() > 2 {
+            // Keep every turn even when the app drains several moves in one frame.
+            let (left, top, w, h) = unsafe {
+                (GetSystemMetrics(SM_XVIRTUALSCREEN.0), GetSystemMetrics(SM_YVIRTUALSCREEN.0),
+                 GetSystemMetrics(SM_CXVIRTUALSCREEN.0), GetSystemMetrics(SM_CYVIRTUALSCREEN.0))
+            };
+            let absolute = |p: f64, origin: i32, size: i32|
+                ((p.round() - origin as f64 + 0.5) * 65536.0 / size as f64) as i32;
+            let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+                | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
+            for &(x, y) in &path[1..] {
+                check_pointer(input, x, y)?;
+                event.u.mi.dx = absolute(x, left, w);
+                event.u.mi.dy = absolute(y, top, h);
+                send_inputs(&[event])?;
+            }
+            return Ok(());
+        }
+        let (tx, ty) = path[1];
         let mut previous = (fx, fy);
         let steps = 12;
         for i in 1..=steps {

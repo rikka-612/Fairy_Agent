@@ -521,9 +521,13 @@ fn point(name: &str, args: &Value, geometry: WindowGeometry, x: &str, y: &str) -
             .ok_or_else(|| format!("{axis} 必须是 0..1000 的窗口相对坐标")),
         None => Err(format!("缺少坐标 {axis}")),
     };
-    let (sx, sy) = norm_to_screen(geometry.rect, coordinate(x)?, coordinate(y)?);
+    Ok(screen_point(geometry, coordinate(x)?, coordinate(y)?))
+}
+
+fn screen_point(geometry: WindowGeometry, x: f64, y: f64) -> (f64, f64) {
+    let (sx, sy) = norm_to_screen(geometry.rect, x, y);
     let (wx, wy, ww, wh) = geometry.rect;
-    Ok((sx.min(wx + (ww - 1.0).max(0.0)), sy.min(wy + (wh - 1.0).max(0.0))))
+    (sx.min(wx + (ww - 1.0).max(0.0)), sy.min(wy + (wh - 1.0).max(0.0)))
 }
 
 #[cfg(windows)]
@@ -537,9 +541,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
             platform::click(input, x, y, button, count)?;
         }
         "drag" => {
-            let (fx, fy) = position("from_x", "from_y")?;
-            let (tx, ty) = position("to_x", "to_y")?;
-            platform::drag(input, fx, fy, tx, ty)?;
+            platform::drag_path(input, &[position("from_x", "from_y")?, position("to_x", "to_y")?])?;
         }
         "hover" => {
             let (x, y) = position("x", "y")?;

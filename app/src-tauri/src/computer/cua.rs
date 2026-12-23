@@ -365,6 +365,11 @@ fn bound_click(step: &Value) -> bool {
         && step.get("click").or_else(|| step.get("args")).is_some_and(|p| p.get("capture_id").is_some())
 }
 
+fn path_drag(step: &Value) -> Option<&Value> {
+    if step_tool(step.as_object()?)? != "drag" { return None; }
+    step.get("drag").or_else(|| step.get("args")).filter(|p| p.get("points").is_some())
+}
+
 fn sends_escape(step: &Value) -> bool {
     let Some(tool) = step.as_object().and_then(step_tool) else {
         return false;
@@ -1253,7 +1258,19 @@ impl Driver {
                     repeats[i] = params.remove("repeat").and_then(|n| n.as_u64()).unwrap_or(1).max(1) as usize;
                     continue;
                 }
-                "drag" => &["from_", "to_"],
+                "drag" => {
+                    // Two points use the driver's ordinary drag. A longer path stays
+                    // in window coordinates until the single foreground gesture.
+                    if let Some(points) = params.get("points") {
+                        let Some([a, b]) = points.as_array().map(Vec::as_slice) else { continue };
+                        let coords = [a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone()];
+                        params.remove("points");
+                        for (key, v) in ["from_x", "from_y", "to_x", "to_y"].into_iter().zip(coords) {
+                            params.insert(key.into(), v);
+                        }
+                    }
+                    &["from_", "to_"]
+                }
                 "move_cursor" => &[""],
                 "click" | "double_click" | "right_click" | "scroll"
                     if params.contains_key("x") || params.contains_key("y") => &[""],
@@ -1407,21 +1424,36 @@ impl Driver {
                 return Ok(BatchOutcome {ok:true,text:receipts.into_text(),
                     rejected_before_execution:false,expect_passed:false,observation:None});
             }
-            #[cfg(windows)]
-            if live.is_some() && (!last || more) && !escape && foreground
-                && let Some(key) = simple_key(step, &payload["delivery_mode"])
-                && platform::vk_code(&key).is_some() && platform::is_foreground(obs.target)
-            {
-                platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &[])
-                    .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+            let input = ForegroundInput { target: obs.target, stop };
+            let local = match path_drag(step) {
+                Some(params) => {
+                    if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
+                        return Err(not_sent("多点拖动需要 foreground。"));
+                    }
+                    let path = screen_path(&params["points"], obs.geometry).map_err(not_sent)?;
+                    Some(platform::drag_path(input, &path))
+                }
+                #[cfg(windows)]
+                None if live.is_some() && (!last || more) && !escape && foreground =>
+                    simple_key(step, &payload["delivery_mode"])
+                        .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
+                        .map(|key| platform::send_hotkey(input, &key, &[])),
+                None => None,
+            };
+            if let Some(sent) = local {
+                sent.map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
                 if k < n {
                     receipts.reported += 1;
                     continue;
                 }
                 receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
                 if last {
+                    let observation = if let Some(options) = &observe {
+                        self.observe_target(obs.target, options["query"].as_str().map(str::to_owned), None,
+                            options["include_screenshot"] == true, Some(obs), stop).await.ok()
+                    } else { None };
                     return Ok(BatchOutcome { ok:true, text:receipts.into_text(),
-                        rejected_before_execution:false, expect_passed:false, observation:None });
+                        rejected_before_execution:false, expect_passed:false, observation });
                 }
                 continue;
             }
@@ -1449,7 +1481,8 @@ impl Driver {
             return Err(err.message);
         }
         let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop).await?;
-        if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().skip(1).any(bound_click) {
+        if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().enumerate()
+            .any(|(i, s)| path_drag(s).is_some() || i > 0 && bound_click(s)) {
             return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground, repeats)).await;
         }
         let _lease = if needs_foreground {
@@ -1654,6 +1687,19 @@ fn outcome(reply: &Value) -> ActionResult {
         }
     }
     ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
+}
+
+fn screen_path(points: &Value, geometry: WindowGeometry) -> Result<Vec<(f64, f64)>, &'static str> {
+    use serde::Deserialize;
+    let mut path = Vec::<(f64, f64)>::deserialize(points).map_err(|_| "points 应为 [[x,y],…]")?;
+    if path.len() < 2 { return Err("拖动至少需要两个点"); }
+    for p in &mut path {
+        if !(0.0..=1000.0).contains(&p.0) || !(0.0..=1000.0).contains(&p.1) {
+            return Err("坐标必须在 0..1000");
+        }
+        *p = screen_point(geometry, p.0, p.1);
+    }
+    Ok(path)
 }
 
 fn pixels(
@@ -2302,6 +2348,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drag_keeps_one_path_in_window_coordinates() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry.rect = (-300., 30., 800., 500.);
+        obs.capture = Capture::default();
+        let points = json!([[0,0],[125,500],[1000,1000],[0,0]]);
+        let args = json!({"steps":[{"tool":"drag","args":{"points":points}}],"delivery_mode":"foreground"});
+        let (batch, fg, counts) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert!(fg);
+        assert_eq!(counts, [1]);
+        let p = &path_drag(&batch["steps"][0]).unwrap()["points"];
+        assert_eq!(screen_path(p, obs.geometry).unwrap(), [
+            (-300.,30.), (-200.,280.), (499.,529.), (-300.,30.)
+        ]);
+        for bad in [json!([]), json!([[1,2]]), json!([[0,0],[1],[2,2]]), json!([[0,0],[1,-2],[2,2]])] {
+            assert!(screen_path(&bad, obs.geometry).is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn batch_points_match_single_actions_across_capture_sizes() {
         let driver = Driver::default();
         let stop = AtomicBool::new(false);
@@ -2315,7 +2380,8 @@ mod tests {
             {"right_click":{"x":0,"y":1000}},
             {"drag":{"from_x":80,"from_y":192,"to_x":1000,"to_y":1000}},
             {"scroll":{"x":80,"y":192,"direction":"down","amount":2}},
-            {"move_cursor":{"x":80,"y":192}}
+            {"move_cursor":{"x":80,"y":192}},
+            {"drag":{"points":[[80,192],[1000,1000]]}}
         ]});
         for (id, width, height) in [("first", 1440, 862), ("second", 1568, 938), ("small", 720, 431)] {
             obs.capture = Capture { id: id.into(), width, height, ..Default::default() };
@@ -2332,6 +2398,7 @@ mod tests {
             assert_eq!(steps[2]["double_click"], json!({"x":width-1,"y":0}));
             assert_eq!(steps[3]["right_click"], json!({"x":0,"y":height-1}));
             assert_eq!(steps[4]["drag"], json!({"from_x":width*80/1000,"from_y":height*192/1000,"to_x":width-1,"to_y":height-1}));
+            assert_eq!(steps[7], steps[4]);
             assert_eq!(steps[5]["scroll"]["amount"], 2);
         }
         for bad in [json!({"click":{"x":12}}), json!({"drag":{"from_x":0,"from_y":1,"to_x":1001,"to_y":0}})] {
