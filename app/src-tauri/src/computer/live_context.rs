@@ -96,14 +96,12 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 p.as_object_mut().unwrap().remove("delay_ms");
                 #[cfg(windows)]
                 { p["delivery_mode"]["description"] = json!("默认 foreground，background 不抢焦点。"); }
-                p["steps"]["description"] = json!("每步用 tool 指定动作或工具名，args 传参数。流式执行使用 steps 前的参数。");
+                p["steps"]["description"] = json!("每步的参数与 tool 同级。流式执行使用 steps 前的参数。");
                 p["steps"]["items"]["properties"] = json!({
                     "tool":{"type":"string","description":concat!(
                         "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
                         "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
-                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。"
-                    )},
-                    "args":{"type":"object","description":concat!(
+                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。",
                         "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标相对窗口 0–1000。",
                         "drag 的 points 为 [[x,y],…]，两点拖动，多点在前台按住鼠标依次经过各点，最后松开。",
                         "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
@@ -173,6 +171,7 @@ mod tests {
             assert!(has(&all, name) && !has(&menu, name), "{name}");
         }
         let actions = props["steps"]["items"]["properties"]["tool"]["description"].as_str().unwrap();
+        assert!(props["steps"]["items"]["properties"].get("args").is_none());
         assert!(actions.contains("drag(points)"));
         for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
             assert!(!has(&menu, name) && actions.contains(&format!("{name}(")), "{name}");

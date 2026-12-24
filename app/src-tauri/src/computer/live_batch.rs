@@ -167,7 +167,7 @@ pub(super) fn ui_prefix(call: &ToolCall) -> bool {
             !steps.is_empty()
                 && steps.iter().all(|s| {
                     if let Some(name) = s["tool"].as_str() {
-                        return ui_action(name) && s["args"].is_object();
+                        return ui_action(name) && s.get("args").is_none_or(Value::is_object);
                     }
                     s.as_object()
                         .is_some_and(|m| m.iter().any(|(k, v)| ui_action(k) && v.is_object()))
@@ -193,7 +193,6 @@ pub(super) fn stream_prefix(mut call: ToolCall, has_next: bool) -> Option<ToolCa
     .then_some(call)
 }
 
-// Read an action directly without rebuilding the batch in tool/args form.
 fn action(step: &Value) -> Option<&str> {
     step["tool"].as_str().or_else(|| {
         let fields = step.as_object()?;
@@ -207,7 +206,7 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
         return Ok(None);
     }
     let mut args = call.json();
-    let Some(Value::Array(steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
+    let Some(Value::Array(mut steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
         return Ok(None);
     };
     if steps.is_empty() {
@@ -217,15 +216,23 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
         return Err("单批最多 64 步。".into());
     }
     let mut calls = Vec::with_capacity(steps.len());
-    for (i, step) in steps.iter().enumerate() {
+    for i in 0..steps.len() {
+        let mut step = steps[i].take();
         // A switch may defer application tool lookup, never script execution.
-        let name = action(step);
-        if name.is_some_and(super::live_context::script_tool)
+        if action(&step).is_some_and(super::live_context::script_tool)
             || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
         {
             return Err("Live 没有脚本或命令执行工具。".into());
         }
-        let (tool, params) = if let Some(n) = name.filter(|n| !ui_action(n)) {
+        // Flat Live steps use the same shorthand as the driver and native tools.
+        if let Some(fields) = step.as_object_mut()
+            && !fields.contains_key("args")
+            && let Some(Value::String(name)) = fields.remove("tool")
+        {
+            let params = std::mem::take(fields);
+            fields.insert(name, Value::Object(params));
+        }
+        let (tool, params) = if let Some(n) = action(&step).filter(|n| !ui_action(n)) {
             let params = if step["tool"].is_string() {
                 let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
                 if !args.is_object() || step.as_object().unwrap().keys().any(|k| k != "tool" && k != "args") {
@@ -368,6 +375,25 @@ mod tests {
     }
 
     #[test]
+    fn flat_steps_share_driver_and_native_dispatch() {
+        let points = json!([[602,386],[586,440],[572,517]]);
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"tool":"drag","points":points},
+                {"tool":"click","name":"确定"},
+                {"tool":"insert_picture","source":{"$ref":"1.asset"}}
+            ]}).to_string(),
+            ..Default::default()
+        };
+        let batch = dispatch(&[call], true);
+        assert_eq!(batch[0].args(&[]).unwrap(), json!({"steps":[{"drag":{"points":points}}]}));
+        assert_eq!(batch[1].args(&[]).unwrap(), json!({"steps":[{"click":{"name":"确定"}}]}));
+        assert_eq!(batch[2].call.name, "insert_picture");
+        assert_eq!(batch[2].args(&[json!({"asset":"img2"})]).unwrap(), json!({"source":"img2"}));
+    }
+
+    #[test]
     fn native_shorthand_never_inherits_driver_options() {
         let drag = json!({"drag":{"points":[[10,20],[15,35],[20,10]]}});
         let update = json!({"values":{"C1":"官网"}});
@@ -407,6 +433,7 @@ mod tests {
             for steps in [
                 json!([{"click":{}}]),
                 json!([{"click":{}},{"wait":{"ms":700}}]),
+                json!([{"tool":"click","name":"确定"},{"tool":"wait","ms":700}]),
                 json!([{"tool":"click","args":{}},{"tool":"wait","args":{"ms":700}}]),
                 json!([{"click":{}},{"wait":{"ms":700}},{"click":{"name":"确定"}}]),
             ] {

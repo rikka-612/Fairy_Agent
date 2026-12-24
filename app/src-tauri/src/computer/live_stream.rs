@@ -175,15 +175,15 @@ mod tests {
     }
     #[test]
     fn pure_ui_releases_at_comma_and_keeps_final_readback() {
-        let key = json!({"press_key":{"key":"left"}});
+        let drag = json!({"tool":"drag","points":[[10,20],[20,30],[40,50]]});
         let click = json!({"tool":"click","args":{"x":123,"y":80}});
-        let first = batch(json!({"interval_ms":80,"steps":[key]}));
+        let first = batch(json!({"interval_ms":80,"steps":[drag]}));
         assert!(live_batch::stream_prefix(first.clone(), false).is_none());
         let head = live_batch::stream_prefix(first, true).unwrap();
-        let full = batch(json!({"interval_ms":80,"steps":[key,click],
+        let full = batch(json!({"interval_ms":80,"steps":[drag,click],
             "observe":{"include_screenshot":true}}));
         let held = live_batch::stream_prefix(
-            batch(json!({"interval_ms":80,"steps":[key,click]})),
+            batch(json!({"interval_ms":80,"steps":[drag,click]})),
             false,
         )
         .unwrap();
@@ -216,7 +216,7 @@ mod tests {
         assert!(tail.next().is_none());
         assert!(!extends(
             &head,
-            &batch(json!({"interval_ms":80,"steps":[click,key]}))
+            &batch(json!({"interval_ms":80,"steps":[click,drag]}))
         ));
     }
 
