@@ -1,48 +1,47 @@
-# Fetch pinned Cua Driver 0.73.7 for Windows x86_64 into app/src-tauri/cua-win/.
+# Build the pinned Windows driver with Fairy's UIA traversal fix.
 param([string]$ArchivePath = "")
 $ErrorActionPreference = "Stop"
-$ProgressPreference = "SilentlyContinue"
 
-$version = "0.73.7"
-$zipName = "cua-driver-rs-$version-windows-x86_64.zip"
-$expectedZipSha = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
-$expectedExeSha = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
 $dest = Join-Path (Split-Path -Parent $PSScriptRoot) "src-tauri\cua-win"
-$exeDest = Join-Path $dest "cua-driver.exe"
-
-if (-not $ArchivePath -and (Test-Path $exeDest) -and (Test-Path (Join-Path $dest "LICENSE")) -and (Test-Path (Join-Path $dest "THIRD_PARTY_NOTICES.md"))) {
-    $actual = (Get-FileHash $exeDest -Algorithm SHA256).Hash.ToLower()
-    if ($actual -eq $expectedExeSha) {
-        exit 0
-    }
-}
-
 $tmp = Join-Path $env:TEMP ("cua-win-" + [guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+New-Item -ItemType Directory -Force -Path $tmp,$dest | Out-Null
 try {
-    $zipFile = Join-Path $tmp $zipName
+    # Preserve the explicit offline install of the original 0.73.7 release.
     if ($ArchivePath) {
-        Copy-Item $ArchivePath $zipFile -Force
-    } else {
-        $url = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$version/$zipName"
-        Invoke-WebRequest -Uri $url -OutFile $zipFile -TimeoutSec 180
+        $sha = "d8a984cfad3207abab60fdf80e14b9aeefb81f7676d6f71941611efa264abf7c"
+        if ((Get-FileHash $ArchivePath -Algorithm SHA256).Hash -ne $sha) { throw "Archive SHA256 mismatch" }
+        Expand-Archive -Path $ArchivePath -DestinationPath $tmp
+        $dir = (Get-ChildItem $tmp -Filter "cua-driver.exe" -Recurse).DirectoryName
+        $exe = Join-Path $dir "cua-driver.exe"
+        $sha = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
+        if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $sha) { throw "Executable SHA256 mismatch" }
+        Write-Warning "Installing the unpatched upstream driver. Omit -ArchivePath for the UIA self-link fix."
+        Copy-Item $exe,(Join-Path $dir "LICENSE"),(Join-Path $dir "THIRD_PARTY_NOTICES.md") $dest -Force
+        return
     }
-    $zipHash = (Get-FileHash $zipFile -Algorithm SHA256).Hash.ToLower()
-    if ($zipHash -ne $expectedZipSha) {
-        throw "Archive SHA256 mismatch: expected $expectedZipSha, got $zipHash"
+
+    $revision = "fb3fb6b9a05ac64c9a3775e226814aab2718a0c9"
+    git clone --config core.autocrlf=false --depth 1 --filter=blob:none --sparse --branch cua-driver-rs-v0.73.7 https://github.com/trycua/cua.git $tmp
+    if ($LASTEXITCODE -or (git -C $tmp rev-parse HEAD) -ne $revision) { throw "Cannot verify Cua source revision" }
+    git -C $tmp sparse-checkout set --skip-checks libs/cua-driver/rust libs/cua/skills `
+        libs/cua/crates/cua-agent-setup libs/cua/crates/cua-home libs/cua/crates/cua-telemetry `
+        libs/cua/crates/cua-teleport/src/ux libs/images/sandbox-images.json
+    if ($LASTEXITCODE) { throw "Cannot check out Cua sources" }
+    git -C $tmp apply --ignore-space-change (Join-Path $PSScriptRoot "cua-win-uia.patch")
+    if ($LASTEXITCODE) { throw "Cannot apply the UIA fix" }
+
+    $driver = Join-Path $tmp "libs\cua-driver\rust"
+    $target = Join-Path (Split-Path $dest) "target\cua-driver"
+    Push-Location $driver
+    try {
+        cargo build --locked --release -p cua-driver --bin cua-driver --target-dir $target
+        if ($LASTEXITCODE) { throw "Cua Driver build failed" }
+    } finally {
+        Pop-Location
     }
-    $ext = Join-Path $tmp "ext"
-    Expand-Archive -Path $zipFile -DestinationPath $ext -Force
-    $inner = Get-ChildItem $ext -Directory | Select-Object -First 1
-    if (-not $inner) { $inner = Get-Item $ext }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    foreach ($fn in @("cua-driver.exe", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
-        Copy-Item (Join-Path $inner.FullName $fn) (Join-Path $dest $fn) -Force
-    }
-    $exeHash = (Get-FileHash $exeDest -Algorithm SHA256).Hash.ToLower()
-    if ($exeHash -ne $expectedExeSha) {
-        throw "Executable SHA256 mismatch: expected $expectedExeSha, got $exeHash"
-    }
+    Copy-Item "$target\release\cua-driver.exe" $dest -Force
+    Copy-Item "$tmp\LICENSE.md" "$dest\LICENSE" -Force
+    Copy-Item "$driver\THIRD_PARTY_NOTICES.md" $dest -Force
 } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

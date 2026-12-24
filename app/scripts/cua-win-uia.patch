@@ -1,0 +1,353 @@
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs b/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
+index 5b5efbe..95d2227 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/uia/mod.rs
+@@ -24,8 +24,8 @@ use windows::Win32::System::Com::{
+ };
+-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
++use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
+ use windows::Win32::UI::Accessibility::{
+     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+-    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
++    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off, ToggleState_On,
+-    TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
++    IUIAutomationTreeWalker, TreeScope_Element,
+     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+@@ -336,5 +336,3 @@ pub fn walk_tree_bounded(
+ /// [`walk_tree_bounded`] under a caller's [`WalkBudget`], checked per node of
+-/// the cached (and MSAA) walk. The bulk `BuildUpdatedCache` fetch before it is
+-/// setup the budget does not cover; the caller's backstop bounds it. Read the
+-/// outcome from `budget` afterwards.
++/// the UIA (and MSAA) walk. Read the outcome from `budget` afterwards.
+ pub fn walk_tree_budgeted(
+@@ -408,4 +406,4 @@ unsafe fn walk_tree_unsafe(
+
+-    // Build a cache request that fetches everything we need in ONE bulk RPC.
+-    let (cache_req, mut cache_request_complete) = match node_cache_request(&automation) {
++    // Fetch all properties in one request per element.
++    let (view, cache_request_complete) = match control_view(&automation) {
+         Ok(r) => r,
+@@ -420,11 +418,2 @@ unsafe fn walk_tree_unsafe(
+
+-    // Fetch entire subtree in one call.
+-    cache_request_complete &= cache_req.SetTreeScope(TreeScope_Subtree).is_ok();
+-
+-    // Apply control-view filter (same as ControlViewWalker).
+-    cache_request_complete &= automation
+-        .ControlViewCondition()
+-        .and_then(|condition| cache_req.SetTreeFilter(&condition))
+-        .is_ok();
+-
+     let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
+@@ -486,3 +475,3 @@ unsafe fn walk_tree_unsafe(
+         loop {
+-            match uncached.BuildUpdatedCache(&cache_req) {
++            match uncached.BuildUpdatedCache(&view.cache) {
+                 Ok(e) => break e,
+@@ -519,2 +508,3 @@ unsafe fn walk_tree_unsafe(
+     walk_cached_bounded(
++        &view,
+         &root_elem,
+@@ -565,5 +555,4 @@ unsafe fn walk_tree_unsafe(
+                 );
+-                walk_root_by_pid(
+-                    &automation,
+-                    &cache_req,
++                if let Err(error) = walk_root_by_pid(
++                    &view,
+                     target_pid,
+@@ -573,3 +562,5 @@ unsafe fn walk_tree_unsafe(
+                     &mut walk_state,
+-                );
++                ) {
++                    tracing::debug!(target: "uia", "pid walk failed: {error}");
++                }
+
+@@ -618,3 +609,3 @@ unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+ /// (filtered by `ProcessId == target_pid`) and walk descendants from there,
+-/// reusing the caller's `cache_req` so the same properties + patterns get
++/// reusing the caller's control view so the same properties + patterns get
+ /// pre-fetched as the primary path.
+@@ -622,4 +613,3 @@ unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+ unsafe fn walk_root_by_pid(
+-    automation: &IUIAutomation,
+-    cache_req: &IUIAutomationCacheRequest,
++    view: &View,
+     target_pid: u32,
+@@ -629,80 +619,20 @@ unsafe fn walk_root_by_pid(
+     walk_state: &mut WalkState<'_>,
+-) {
+-    let root = match automation.GetRootElement() {
+-        Ok(r) => r,
+-        Err(e) => {
+-            tracing::debug!(target: "uia", "GetRootElement failed: {e}");
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    let true_cond = match automation.CreateTrueCondition() {
+-        Ok(c) => c,
+-        Err(e) => {
+-            tracing::debug!(target: "uia", "CreateTrueCondition failed: {e}");
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    let kids = match root.FindAll(TreeScope_Children, &true_cond) {
+-        Ok(a) => a,
+-        Err(e) => {
+-            tracing::debug!(target: "uia", "root.FindAll(Children) failed: {e}");
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    let count = match kids.Length() {
+-        Ok(count) => count,
+-        Err(e) => {
+-            tracing::debug!(target: "uia", "root child count failed: {e}");
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    for i in 0..count {
+-        let elem = match kids.GetElement(i) {
+-            Ok(e) => e,
+-            Err(e) => {
+-                tracing::debug!(target: "uia", "root child {i} fetch failed: {e}");
+-                walk_state.mark_incomplete();
+-                continue;
+-            }
+-        };
+-        // Read ProcessId without a cache — root.FindAll didn't use one.
+-        // VARIANT for VT_I4 (UIA's ProcessId type) puts the int at
+-        // Anonymous.Anonymous.Anonymous.lVal; mirrors the read_cached_bool
+-        // pattern below for VT_BOOL.
+-        let pid: u32 = match elem.GetCurrentPropertyValue(UIA_ProcessIdPropertyId) {
+-            Ok(v) => {
+-                if v.vt() != VT_I4 {
+-                    walk_state.mark_incomplete();
+-                    continue;
+-                }
+-                v.Anonymous.Anonymous.Anonymous.lVal as u32
+-            }
+-            Err(e) => {
+-                tracing::debug!(target: "uia", "root child {i} ProcessId read failed: {e}");
+-                walk_state.mark_incomplete();
+-                continue;
++) -> windows::core::Result<()> {
++    let automation = view.automation;
++    let root = automation.GetRootElement()?;
++    let pid_cache = automation.CreateCacheRequest()?;
++    pid_cache.AddProperty(UIA_ProcessIdPropertyId)?;
++    let desktop = View { automation, walker: automation.RawViewWalker()?, cache: pid_cache };
++    desktop.walk_children(&root, |element| {
++        if element.CachedProcessId().ok() == Some(target_pid as i32) {
++            if let Ok(cached) = element.BuildUpdatedCache(&view.cache) {
++                walk_cached_bounded(
++                    view, &cached, 0, 0, None, false,
++                    nodes, lines, counter, walk_state,
++                );
+             }
+-        };
+-        if pid != target_pid {
+-            continue;
+         }
+-        // Match — pull a cached subtree from this element using the same
+-        // cache_req shape as the primary path so walk_cached_bounded sees the same
+-        // properties + patterns.
+-        let cached = match elem.BuildUpdatedCache(cache_req) {
+-            Ok(e) => e,
+-            Err(e) => {
+-                tracing::debug!(target: "uia", "BuildUpdatedCache on pid={target_pid} match failed: {e}");
+-                walk_state.mark_incomplete();
+-                continue;
+-            }
+-        };
+-        walk_cached_bounded(
+-            &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
+-        );
+-    }
++        walk_state.budget.outcome().stop.is_none()
++    })?;
++    Ok(())
+ }
+@@ -711,2 +641,3 @@ unsafe fn walk_root_by_pid(
+ unsafe fn walk_cached_bounded(
++    view: &View,
+     element: &IUIAutomationElement,
+@@ -744,32 +675,12 @@ unsafe fn walk_cached_bounded(
+
+-    let children = match cached_children(element) {
+-        Ok(Some(children)) => children,
+-        Ok(None) => return,
+-        Err(_) => {
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    let len = match children.Length() {
+-        Ok(len) => len,
+-        Err(_) => {
+-            walk_state.mark_incomplete();
+-            return;
+-        }
+-    };
+-    for i in 0..len {
+-        match children.GetElement(i) {
+-            Ok(child) => walk_cached_bounded(
+-                &child,
+-                child_depth,
+-                child_logical_depth,
+-                emitted.parent,
+-                in_web_content || control_type.eq_ignore_ascii_case("Document"),
+-                nodes,
+-                lines,
+-                counter,
+-                walk_state,
+-            ),
+-            Err(_) => walk_state.mark_incomplete(),
+-        }
++    let result = view.walk_children(element, |child| {
++        walk_cached_bounded(
++            view, child, child_depth, child_logical_depth, emitted.parent,
++            in_web_content || control_type.eq_ignore_ascii_case("Document"),
++            nodes, lines, counter, walk_state,
++        );
++        walk_state.budget.outcome().stop.is_none()
++    });
++    if !matches!(result, Ok(true)) {
++        walk_state.mark_incomplete();
+     }
+@@ -777,13 +688,31 @@ unsafe fn walk_cached_bounded(
+
+-unsafe fn cached_children(
+-    element: &IUIAutomationElement,
+-) -> windows::core::Result<Option<IUIAutomationElementArray>> {
+-    let mut raw = std::ptr::null_mut();
+-    let result =
+-        (Interface::vtable(element).GetCachedChildren)(Interface::as_raw(element), &mut raw);
+-    result.ok()?;
+-    if raw.is_null() {
+-        Ok(None)
+-    } else {
+-        Ok(Some(IUIAutomationElementArray::from_raw(raw)))
++struct View<'a> {
++    automation: &'a IUIAutomation,
++    walker: IUIAutomationTreeWalker,
++    cache: IUIAutomationCacheRequest,
++}
++
++impl View<'_> {
++    // A self-link would spin inside a bulk UIA fetch. Return false for an
++    // incomplete sibling list and let the caller continue with the parent.
++    unsafe fn walk_children(
++        &self,
++        parent: &IUIAutomationElement,
++        mut visit: impl FnMut(&IUIAutomationElement) -> bool,
++    ) -> windows::core::Result<bool> {
++        let mut current = parent.clone();
++        let mut next = self.walker.GetFirstChildElementBuildCache(parent, &self.cache);
++        loop {
++            let child = match next {
++                Ok(child) => child,
++                // windows-rs maps a successful null COM result to Error::empty.
++                Err(e) if e.code().is_ok() => return Ok(true),
++                Err(e) => return Err(e),
++            };
++            if self.automation.CompareElements(&current, &child)?.as_bool() || !visit(&child) {
++                return Ok(false);
++            }
++            current = child;
++            next = self.walker.GetNextSiblingElementBuildCache(&current, &self.cache);
++        }
+     }
+@@ -792,7 +721,6 @@ unsafe fn cached_children(
+ /// Cache request carrying every property and pattern the node projection
+-/// reads. Callers choose the tree scope and filter.
+-unsafe fn node_cache_request(
+-    automation: &IUIAutomation,
+-) -> windows::core::Result<(IUIAutomationCacheRequest, bool)> {
++/// reads. Navigation is separate so Windows never enumerates a subtree for us.
++unsafe fn control_view(automation: &IUIAutomation) -> windows::core::Result<(View<'_>, bool)> {
+     let cache_req = automation.CreateCacheRequest()?;
++    cache_req.SetTreeScope(TreeScope_Element)?;
+     let mut complete = true;
+@@ -825,3 +753,4 @@ unsafe fn node_cache_request(
+     }
+-    Ok((cache_req, complete))
++    let view = View { automation, walker: automation.ControlViewWalker()?, cache: cache_req };
++    Ok((view, complete))
+ }
+@@ -830,12 +759,3 @@ unsafe fn node_cache_request(
+ ///
+-/// [`walk_tree`] fetches the whole subtree in one `BuildUpdatedCache` call,
+-/// which includes the active tab's web document. When a Chromium renderer
+-/// stops answering UIA, that one call times out and the walk returns no
+-/// nodes at all, even though the browser's own tab strip, toolbar and
+-/// omnibox are still live (#4121: Edge 153 after a CDP session, about 10 s
+-/// per walk). This walker fetches one level per call and never descends
+-/// below a `Document`, so browser chrome stays observable. The `Document`
+-/// node itself is still reported, so callers can prove which page is
+-/// committed without trusting any renderer-owned descendant.
+-///
++/// Stop at each Document so an unresponsive renderer cannot block the browser UI.
+ /// Returns `Err` when any native level cannot be read. A partial native tree
+@@ -848,11 +768,7 @@ pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
+                 .map_err(|e| format!("UIA init failed: {e}"))?;
+-        let (cache_req, _) = node_cache_request(&automation)
++        let (view, _) = control_view(&automation)
+             .map_err(|e| format!("CreateCacheRequest failed: {e}"))?;
+-        let _ = cache_req.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0));
+-        if let Ok(ctrl_cond) = automation.ControlViewCondition() {
+-            let _ = cache_req.SetTreeFilter(&ctrl_cond);
+-        }
+         let root = automation
+             .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut _))
+-            .and_then(|element| element.BuildUpdatedCache(&cache_req))
++            .and_then(|element| element.BuildUpdatedCache(&view.cache))
+             .map_err(|e| format!("native UIA root could not be read: {e}"))?;
+@@ -863,4 +779,4 @@ pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
+         let walked = walk_native_level(
++            &view,
+             &root,
+-            &cache_req,
+             0,
+@@ -884,4 +800,4 @@ pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
+ unsafe fn walk_native_level(
++    view: &View,
+     element: &IUIAutomationElement,
+-    cache_req: &IUIAutomationCacheRequest,
+     depth: usize,
+@@ -907,22 +823,11 @@ unsafe fn walk_native_level(
+     }
+-    let Ok(children) = element.GetCachedChildren() else {
+-        return Ok(());
+-    };
+-    for i in 0..children.Length().unwrap_or(0) {
+-        let child = children
+-            .GetElement(i)
+-            .and_then(|child| child.BuildUpdatedCache(cache_req))
+-            .map_err(|e| format!("a native UIA level could not be read: {e}"))?;
+-        walk_native_level(
+-            &child,
+-            cache_req,
+-            depth + 1,
+-            emitted_parent,
+-            nodes,
+-            lines,
+-            counter,
+-            budget,
+-        )?;
+-    }
+-    Ok(())
++    let mut result = Ok(());
++    view.walk_children(element, |child| {
++        result = walk_native_level(
++            view, child, depth + 1, emitted_parent,
++            nodes, lines, counter, budget,
++        );
++        result.is_ok()
++    }).map_err(|e| format!("a native UIA level could not be read: {e}"))?;
++    result
+ }

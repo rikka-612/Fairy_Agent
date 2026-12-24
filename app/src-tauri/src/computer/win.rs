@@ -978,6 +978,14 @@ fn element_label(el: &IUIAutomationElement) -> String {
     clip(unsafe { el.CurrentName() }.map(|b| b.to_string()).unwrap_or_default(), 60)
 }
 
+// UIA providers can point back to the current element, even through a different COM proxy.
+fn distinct_neighbor(
+    uia: &IUIAutomation, current: &IUIAutomationElement, next: windows::core::Result<IUIAutomationElement>,
+) -> Option<IUIAutomationElement> {
+    let next = next.ok()?;
+    (!unsafe { uia.CompareElements(current, &next) }.ok()?.as_bool()).then_some(next)
+}
+
 fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, limit: usize) -> Vec<UiElement> {
     let mut out = Vec::new();
     let started = std::time::Instant::now();
@@ -1030,7 +1038,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, li
                     }
                 }
                 if depth < MAX_TREE_DEPTH {
-                    let mut child = walker.GetFirstChildElement(&el).ok();
+                    let mut child = distinct_neighbor(&uia, &el, walker.GetFirstChildElement(&el));
                     let mut idx = 0usize;
                     while let Some(c) = child {
                         if idx >= 40 {
@@ -1038,7 +1046,7 @@ fn walk_uia(hwnd: isize, win_rect: (f64, f64, f64, f64), query: Option<&str>, li
                         }
                         let mut np = path.clone();
                         np.push(idx);
-                        let next = walker.GetNextSiblingElement(&c).ok();
+                        let next = distinct_neighbor(&uia, &c, walker.GetNextSiblingElement(&c));
                         queue.push_back((c, np, depth + 1));
                         child = next;
                         idx += 1;
@@ -1121,9 +1129,9 @@ fn resolve_uia(uia: &IUIAutomation, hwnd: isize, snapshot: &UiElement) -> Result
         let mut cur = uia.ElementFromHandle(HWND(hwnd as *mut _)).map_err(|_| stale())?;
         let walker = uia.ControlViewWalker().map_err(|_| stale())?;
         for &idx in &snapshot.path {
-            let mut child = walker.GetFirstChildElement(&cur).map_err(|_| stale())?;
+            let mut child = distinct_neighbor(uia, &cur, walker.GetFirstChildElement(&cur)).ok_or_else(stale)?;
             for _ in 0..idx {
-                child = walker.GetNextSiblingElement(&child).map_err(|_| stale())?;
+                child = distinct_neighbor(uia, &child, walker.GetNextSiblingElement(&child)).ok_or_else(stale)?;
             }
             cur = child;
         }
