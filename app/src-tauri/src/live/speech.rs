@@ -5,12 +5,18 @@ use crate::live::{self, Trace, trace};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "realtime.rs"]
+pub(crate) mod realtime;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Action { Pause, Resume, Cancel }
 
 #[derive(Default, Deserialize)]
 struct Decision {
+    #[serde(skip)]
+    direct: realtime::Direct,
+    omni: Option<bool>,
     responsive: Option<bool>,
     action: Option<Action>,
     #[serde(default)]
@@ -63,7 +69,9 @@ impl Dialogue {
 
 fn parse(raw: &str) -> Option<Decision> {
     let raw = raw.trim().trim_start_matches("```json").trim_matches('`').trim();
-    serde_json::from_str(raw).ok()
+    let mut d: Decision = serde_json::from_str(raw).ok()?;
+    d.omni = None;
+    Some(d)
 }
 
 impl Session {
@@ -127,7 +135,7 @@ impl Session {
     fn task_context(&self) -> Value {
         let current = self.current();
         let task = current.map(|j| {
-            json!({"task":j.id,"requirements":j.history.todo.items,"phase":j.card.phase,
+            json!({"task":j.id,"omni":j.omni,"requirements":j.history.todo.items,"phase":j.card.phase,
                 "progress":j.history.progress(),"last_step":j.card.steps.back()})
         });
         let others = self.jobs.iter().filter(|j| Some(j.id) != current.map(|c| c.id))
@@ -135,7 +143,7 @@ impl Session {
                 if j.terminal() {
                     json!({"task":j.id,"phase":j.card.phase,"goal":j.card.objective})
                 } else {
-                    json!({"task":j.id,"phase":j.card.phase,"requirements":j.history.todo.items})
+                    json!({"task":j.id,"omni":j.omni,"phase":j.card.phase,"requirements":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
         json!({"current":task,"other_tasks":others,"waiting_for":self.question(),
@@ -200,7 +208,8 @@ impl Session {
         while self.dialogue.queue.front().is_some_and(|t| !t.ready.is_empty()) {
             let mut turn = self.dialogue.queue.pop_front().unwrap();
             let id = turn.id;
-            turn.ready.retain(|d| d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty());
+            turn.ready.retain(|d| d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty()
+                || !d.direct.calls.is_empty() || d.omni.is_some());
             if !turn.ready.is_empty() {
                 let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
                 self.dialogue.user_history.push(json!({"turn":id,"source":source,"text":turn.text}));
@@ -219,10 +228,14 @@ impl Session {
 
     fn apply_voice(&mut self, mut d: Decision, turn: &mut Final) -> Option<String> {
         let current = self.current().map(|j| j.id);
+        if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() && d.omni.is_none() {
+            d.changes.create.push(turn.text.clone());
+            d.direct.standalone = true;
+        }
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
         }
-        let task = if !d.changes.is_empty() || d.action == Some(Action::Resume) {
+        let task = if !d.changes.is_empty() || d.action == Some(Action::Resume) || d.omni.is_some() {
             let id = match self.queue_goal(d.changes, turn.target, d.responsive) {
                 Ok(id) => id,
                 Err(error) => {
@@ -230,8 +243,14 @@ impl Session {
                     return Some(error);
                 }
             };
-            #[cfg(any(windows, target_os = "macos"))]
-            if let Some(line) = self.inbox.as_mut() { line.warmup = turn.warmup.take(); }
+            if let Some(omni) = d.omni && let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                j.omni = omni;
+            }
+            if self.current().is_some_and(|j| j.id == id) && let Some(line) = self.inbox.as_mut() {
+                line.direct = d.direct;
+                #[cfg(any(windows, target_os = "macos"))]
+                { line.warmup = turn.warmup.take(); }
+            }
             Some(id)
         } else {
             d.action.and(current)
@@ -270,11 +289,12 @@ fn omni_settings() -> Value {
         "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
         "turn_detection":{"type":"server_vad"},
         "video":{"input":{"representation_compact":"normal"}},
-        "tools":[{"type":"function","function":{
+        "tools":[realtime::click(),realtime::scroll(),{"type":"function","function":{
             "name":"update_tasks",
-            "description":"向桌面执行器提交任务变化，可指代画面内容。返回任务状态。",
+            "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
                 "create":list("新任务要求","string"),
+                "omni":{"type":"boolean","description":"true 由千问持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
                 "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
                 "responsive":crate::computer::live_todo::responsive_schema(),
                 "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
@@ -299,6 +319,7 @@ struct OmniTurn {
     response_id: String,
     response: Option<Value>,
     target: Option<crate::computer::WindowTarget>,
+    screen: Option<realtime::Screen>,
 }
 
 impl OmniTurn {
@@ -336,29 +357,40 @@ impl OmniTurn {
 
 fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) {
     let mut decisions = Vec::new();
+    let mut calls = Vec::new();
     let mut receipts = Vec::new();
-    let mut reply = String::new();
+    let reply = realtime::message_text(output);
     for item in output.as_array().into_iter().flatten() {
         if item["type"] == "function_call" {
-            let result = match item["arguments"].as_str().and_then(parse) {
-                Some(d) if item["name"] == "update_tasks" && (d.action.is_some() || !d.changes.is_empty()) => {
+            let result = match realtime::pointer(item) {
+                Ok(Some(call)) => {
+                    calls.push(call);
+                    continue;
+                }
+                Ok(None) if item["name"] == "update_tasks" => {
+                    let args = item["arguments"].as_str().unwrap_or_default();
+                    let Ok(d) = serde_json::from_str::<Decision>(args) else {
+                        receipts.push((&item["call_id"], Some(json!({"error":"任务参数无效"}))));
+                        continue;
+                    };
+                    if d.action.is_none() && d.changes.is_empty() && d.omni.is_none() {
+                        receipts.push((&item["call_id"], Some(json!({"error":"没有任务变化"}))));
+                        continue;
+                    }
                     decisions.push(d);
                     None
                 }
-                _ => Some(json!({"error":"工具名或参数无效，未接收任务变化。"})),
+                Err(error) => Some(json!({"error":error})),
+                _ => Some(json!({"error":"未知工具"})),
             };
             receipts.push((&item["call_id"], result));
-        } else if item["type"] == "message" {
-            for part in item["content"].as_array().into_iter().flatten() {
-                if let Some(text) = part["text"].as_str() {
-                    reply.push_str(text);
-                }
-            }
         }
     }
-    if !reply.is_empty() {
+    if !reply.is_empty() || !calls.is_empty() {
         if decisions.is_empty() { decisions.push(Decision::default()); }
-        decisions.last_mut().unwrap().reply = reply;
+        let d = decisions.last_mut().unwrap();
+        d.reply = reply;
+        d.direct.calls = calls;
     }
     (decisions, receipts)
 }
@@ -424,14 +456,9 @@ pub(crate) async fn omni(
     use base64::{Engine, engine::general_purpose::STANDARD};
     use futures_util::{SinkExt, StreamExt};
     use tauri::Manager;
-    use tokio_tungstenite::{connect_async, tungstenite::{Message, client::IntoClientRequest, http::HeaderValue}};
+    use tokio_tungstenite::tungstenite::Message;
 
-    const ENDPOINT: &str = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime";
-    let mut request = ENDPOINT.into_client_request().map_err(|e| e.to_string())?;
-    let mut auth = HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|_| "千问密钥格式无效")?;
-    auth.set_sensitive(true);
-    request.headers_mut().insert("Authorization", auth);
-    let (mut socket, _) = connect_async(request).await.map_err(|e| e.to_string())?;
+    let mut socket = realtime::connect(&key).await?;
     let send = |e| events.send(e).map_err(|_| "语音输入窗口已关闭");
     let log = Trace::session(session);
     let mut ready = false;
@@ -439,6 +466,7 @@ pub(crate) async fn omni(
     let mut turn = OmniTurn::default();
     let mut history = OmniHistory::default();
     let mut summaries = futures_util::stream::FuturesUnordered::new();
+    let mut delivered = futures_util::stream::FuturesUnordered::new();
     let mut last_frame = String::new();
     let mut next_frame = Instant::now();
     let service = app.state::<live::Service>();
@@ -462,7 +490,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，和用户对话，桌面执行器负责操作电脑。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，和用户对话，可在所见窗口点击、滚动，或通过 update_tasks 调整任务、与执行 Agent 交接。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -472,6 +500,11 @@ pub(crate) async fn omni(
         }
         let msg = tokio::select! {
             _ = changed => { refresh = true; continue; }
+            Some(receipt) = delivered.next() => {
+                let receipt: Value = receipt;
+                write!(receipt);
+                continue;
+            }
             Some((bytes, result)) = summaries.next() => {
                 let before = history.earlier.len();
                 history.apply_summary(bytes, result);
@@ -495,14 +528,15 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame
                     && let Some(w) = crate::computer::live_front()
-                    && let Some(frame) = live::vision(app).and_then(|v| v.speech_frame(w))
+                    && let Some((frame, screen)) = live::vision(app).and_then(|v| v.speech_frame(w))
                 {
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
-                    if frame != last_frame {
+                    if frame != last_frame || turn.screen != Some(screen) {
                         write!(json!({"type":"input_image_buffer.append","image":frame}));
                         log.event("omni_frame",json!({"bytes":frame.len(),"target":trace::window(Some(w))}));
                         last_frame = frame;
                         turn.target = Some(w);
+                        turn.screen = Some(screen);
                     }
                 }
                 continue;
@@ -537,7 +571,13 @@ pub(crate) async fn omni(
             _ => {}
         }
         if !finished { continue; }
-        let (decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
+        let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
+        for d in &mut decisions {
+            d.direct.screen = turn.screen;
+            for call in &mut d.direct.calls {
+                delivered.push(call.receipt());
+            }
+        }
         let text = turn.transcript.take().unwrap_or_default();
         let expired = history.finish(&text, decisions.last().map_or("", |d| d.reply.as_str()));
         send(Event::Final(text.clone()))?;
@@ -547,7 +587,9 @@ pub(crate) async fn omni(
             s.speaking = false;
             if !decisions.is_empty() {
                 #[cfg(any(windows, target_os = "macos"))]
-                s.prepare_voice(app, &text, false);
+                if decisions.iter().any(|d| !d.changes.is_empty() && d.omni != Some(true)) {
+                    s.prepare_voice(app, &text, false);
+                }
                 s.queue_turn(id, text, turn.target, decisions);
                 notice = s.apply_ready();
             } else {
@@ -559,9 +601,7 @@ pub(crate) async fn omni(
         live::voice_reply(app, session, notice);
         for (call_id, error) in receipts {
             let output = error.unwrap_or_else(|| json!({"current_task":view.current,"feedback":view.feedback}));
-            write!(json!({"type":"conversation.item.create","item":{
-                "type":"function_call_output","call_id":call_id,"output":output.to_string()
-            }}));
+            write!(realtime::output(call_id, output));
         }
         if closing { break; }
         for item in expired {
@@ -643,6 +683,77 @@ mod tests {
 
     fn call(args: &str) -> Value {
         json!([{"type":"function_call","name":"update_tasks","arguments":args,"call_id":"c"}])
+    }
+
+    #[test]
+    fn omni_exposes_only_pointer_and_task_tools() {
+        for settings in [omni_settings(), realtime::local_settings("本轮目标")] {
+            let mut names = settings["session"]["tools"].as_array().unwrap().iter()
+                .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["click","scroll","update_tasks"]);
+        }
+        assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
+        assert!(realtime::local_settings("本轮目标")["session"]["turn_detection"].is_null());
+    }
+
+    #[test]
+    fn omni_pointer_uses_one_writer_and_cannot_replay_after_interruption() {
+        let (mut s, previous) = start();
+        let reply = json!([
+            {"type":"function_call","name":"scroll","arguments":r#"{"delta_y":-240}"#,"call_id":"s"},
+            {"type":"function_call","name":"click","arguments":r#"{"x":10,"y":55}"#,"call_id":"c"}
+        ]);
+        let (d, immediate) = omni_output(&reply);
+        assert!(immediate.is_empty());
+        s.queue_turn("mic","往上滚再点这里".into(),None,d);
+        s.apply_ready();
+        assert!(previous.stop.load(Ordering::SeqCst));
+        assert!(s.poll().is_none());
+        s.finish(previous, Ok("过期的结论".into()));
+        let run = s.poll().unwrap();
+        assert!(run.direct.standalone);
+        assert_eq!(run.direct.calls[0].args, json!({"delta_y":-240}));
+        assert_eq!(run.direct.calls[1].args, json!({"x":10,"y":55}));
+        assert_eq!(run.goal,"往上滚再点这里");
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        s.park(Some(run.checkpoint.todo.task), Phase::Paused);
+        assert!(s.dispatch_ready(&run.key).is_err());
+        s.finish(run, Err("已中断".into()));
+        s.queue_turn("mic","继续".into(),None,omni_output(&call(r#"{"action":"resume"}"#)).0);
+        s.apply_ready();
+        assert!(s.poll().unwrap().direct.calls.is_empty());
+    }
+
+    #[test]
+    fn omni_can_return_the_same_goal_to_the_executor() {
+        let mut s = Session::new(17,"Edge".into());
+        let window = crate::computer::WindowTarget {pid:2,id:4};
+        let local = omni_output(&call(r#"{"create":["看这行的进度"],"omni":true}"#)).0;
+        s.queue_turn("mic","看进度".into(),Some(window),local);
+        s.apply_ready();
+        let run = s.poll().unwrap();
+        assert!(run.omni);
+        let change = omni_output(&call(r#"{"task":1,"add":["比较结果"],"omni":false}"#)).0;
+        s.queue_turn("mic","再比较结果".into(),Some(window),change);
+        s.apply_ready();
+        assert!(run.stop.load(Ordering::SeqCst));
+        s.finish(run,Err("已中断".into()));
+        let agent = s.poll().unwrap();
+        assert!(!agent.omni);
+        assert_eq!(agent.goal,"看这行的进度\n比较结果");
+        assert_eq!(agent.checkpoint.todo.task,1);
+        assert_eq!(s.jobs.len(),1);
+    }
+
+    #[test]
+    fn omni_invalid_actions_never_reach_the_task_queue() {
+        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3}"#), ("run_steps","{}"), ("type_text","{}")] {
+            let calls = json!([{"type":"function_call","name":name,"arguments":args,"call_id":"bad"}]);
+            let (changes, receipts) = omni_output(&calls);
+            assert!(changes.is_empty());
+            assert!(receipts[0].1.as_ref().unwrap()["error"].is_string());
+        }
     }
 
     #[test]

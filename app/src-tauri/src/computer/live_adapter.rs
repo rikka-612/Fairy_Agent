@@ -270,7 +270,13 @@ pub(crate) async fn run_live(
     };
     let result = loop {
         run.checkpoint.clear_surface();
+        trace.event("overlay_starting", json!({}));
+        crate::cu_overlay::start(app, &run.key, &current, true);
+        trace.event("overlay_scheduled", json!({}));
+        let started = std::time::Instant::now();
         let summary = run_segment(app, run, window, &current).await;
+        run.checkpoint.elapsed += started.elapsed();
+        crate::cu_overlay::end(app);
         if summary.is_err() {
             break summary;
         }
@@ -301,11 +307,29 @@ async fn run_segment(
     current: &str,
 ) -> Result<String, String> {
     use crate::live::trace::{Trace, window as trace_window};
-    let trace = Trace::run(Some(&run.key));
     run.checkpoint.window = window;
     run.checkpoint.pid = window.map(|w| w.pid);
     crate::live::wait_dispatch(app, &run.key).await?;
+    let direct = std::mem::take(&mut run.direct);
+    if !direct.calls.is_empty() {
+        let mut results = Vec::new();
+        for call in direct.calls {
+            results.push(call.apply(app, &run.key, &run.stop, direct.screen, &run.checkpoint.receipt).await?);
+        }
+        let results = results.join("\n");
+        if direct.standalone { return Ok(results); }
+        run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
+    }
+    if run.omni {
+        let window = run.checkpoint.turn.focus.ok_or("没有千问任务对应的窗口")?;
+        let report = crate::live::realtime::local(app, &run.key, &run.stop, window,
+            &run.goal, &run.checkpoint.receipt).await?;
+        if !report.handoff { return Ok(report.result); }
+        run.handoff(app)?;
+        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
+    }
     if let Some(window) = window {
+        let trace = Trace::run(Some(&run.key));
         run.checkpoint.visited.insert(live_window::key(current), window);
         let active = live_window::active(window);
         trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
@@ -331,11 +355,7 @@ async fn run_segment(
             crate::live::wait_dispatch(app, &run.key).await?;
         }
     }
-    trace.event("overlay_starting", json!({}));
-    crate::cu_overlay::start(app, &run.key, current, true);
-    trace.event("overlay_scheduled", json!({}));
-    let started = std::time::Instant::now();
-    let result = execute_loop(
+    execute_loop(
         app,
         &run.key,
         current,
@@ -343,10 +363,7 @@ async fn run_segment(
         &run.stop,
         Some(&mut run.checkpoint),
     )
-    .await;
-    run.checkpoint.elapsed += started.elapsed();
-    crate::cu_overlay::end(app);
-    result
+    .await
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

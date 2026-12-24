@@ -1176,7 +1176,7 @@ fn clip_log(s: &str) -> String {
     if s.chars().count() > 300 { format!("{flat}…") } else { flat }
 }
 
-async fn until_stopped(stop: &AtomicBool) {
+pub(crate) async fn until_stopped(stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
@@ -1484,7 +1484,18 @@ async fn execute_loop(
         let mut round_tools = tools.clone();
         if let Some(v)=&vision && surface.is_some_and(|w|!w.is_desktop()) {
             trace.event("vision_state",v.status(surface));
-            if let Some(list)=round_tools.as_array_mut(){list.push(live_vision::schema());}
+            if let Some(list)=round_tools.as_array_mut(){
+                list.push(live_vision::schema());
+                if crate::live::realtime::api_key().is_some() {
+                    list.push(json!({"type":"function","function":{
+                        "name":"delegate_live",
+                        "description":"把当前窗口的局部目标交给千问。千问能持续看画面、点击和滚动，返回本段结果及操作回执。",
+                        "parameters":{"type":"object","properties":{
+                            "goal":{"type":"string","description":"本段目标及有关的要求"}
+                        },"required":["goal"]}
+                    }}));
+                }
+            }
         }
         // The ordinary Computer Use task can enter a verification-only round.
         if !is_live {
@@ -1822,7 +1833,7 @@ async fn execute_loop(
                         && (requested.is_empty() || live_window::key(requested) == live_window::key(target_app));
                     let needs_view = snapshot_arg || same_browser
                         || (c.name == "web_image" && transfer::uses_page(&args))
-                        || matches!(c.name.as_str(), "run_steps" | "live_marks");
+                        || matches!(c.name.as_str(), "run_steps" | "live_marks" | "delegate_live");
                     let window_bound = is_live && surface.is_some() && tool.is_some() && (needs_view
                         || matches!(c.name.as_str(), "observe" | "verify_state"
                             | "menu_select" | "file_dialog" | "wait_for" | "app_command"));
@@ -2646,6 +2657,18 @@ async fn execute_loop(
                             if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
+                        "delegate_live" if is_live => match (surface, args["goal"].as_str()) {
+                            (Some(w), Some(goal)) if !w.is_desktop() => {
+                                let result = crate::live::realtime::local(app, task_id, stop, w, goal, &checkpoint.receipt).await;
+                                last_obs = None;
+                                listed_page = None;
+                                match result {
+                                    Ok(report) => (!report.handoff, report.for_agent()),
+                                    Err(error) => (false, error),
+                                }
+                            }
+                            _ => (false, "缺少当前窗口或局部目标".into()),
+                        },
                         "request_advice" if is_live => {
                             let receipts=msgs.iter().rev().filter(|m|m["role"]=="tool")
                                 .filter_map(|m|m["content"].as_str()).take(6)

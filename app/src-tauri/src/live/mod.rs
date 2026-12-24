@@ -10,7 +10,7 @@ mod smoke;
 mod tests;
 pub(crate) mod trace;
 pub(crate) use session::{Phase, Run};
-pub(crate) use session::speech::omni;
+pub(crate) use session::speech::{omni, realtime};
 use session::{Session, View};
 use trace::Trace;
 

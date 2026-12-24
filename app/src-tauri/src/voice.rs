@@ -689,8 +689,8 @@ pub fn voice_start(
         return Err("语音输入窗口无效".into());
     }
     let st = app.state::<crate::App>();
-    let cloud = match (session, std::env::var("FAIRY_OMNI_API_KEY")) {
-        (Some(s), Ok(key)) if !key.trim().is_empty() => Some(Cloud::Omni(s, key)),
+    let cloud = match (session, crate::live::realtime::api_key()) {
+        (Some(s), Some(key)) => Some(Cloud::Omni(s, key)),
         _ => st.voice.key()?.map(Cloud::Doubao),
     };
     if session.is_some() && cloud.is_none() {

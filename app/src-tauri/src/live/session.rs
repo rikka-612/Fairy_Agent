@@ -37,6 +37,7 @@ pub(crate) struct Card {
 
 struct Job {
     id: usize,
+    omni: bool,
     references: Vec<usize>,
     card: Card,
     history: LiveCheckpoint,
@@ -62,6 +63,7 @@ impl Job {
         };
         Self {
             id,
+            omni: false,
             references: Vec::new(),
             card,
             history,
@@ -97,18 +99,34 @@ pub(crate) struct View {
 #[derive(Default)]
 struct Utterance {
     responsive: Option<bool>,
+    direct: speech::realtime::Direct,
     #[cfg(any(windows, target_os = "macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
     window: Option<crate::computer::WindowTarget>,
 }
 pub(crate) struct Run {
     pub key: String,
+    pub omni: bool,
+    pub direct: speech::realtime::Direct,
     pub goal: String,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
 }
 
 impl Run {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn handoff(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+        use tauri::Manager;
+        let service = app.state::<super::Service>();
+        let mut host = service.0.lock().unwrap();
+        let session = host.session.as_mut().ok_or("协作会话已结束")?;
+        session.dispatch_ready(&self.key)?;
+        session.writer().unwrap().omni = false;
+        self.omni = false;
+        service.1.notify_waiters();
+        Ok(())
+    }
+
     pub(super) fn status(&self, result: &Result<String, String>) -> Phase {
         if self.stop.load(Ordering::SeqCst) {
             return Phase::Cancelled;
@@ -337,6 +355,8 @@ impl Session {
             || json!({"input":goal,"task":j.id}));
         Some(Run {
             key,
+            omni: j.omni,
+            direct: input.direct,
             goal,
             stop,
             checkpoint,
