@@ -276,6 +276,8 @@ fn unsupported(message: &str) -> ActionResult {
 pub(crate) struct Capture {
     pub(crate) received: Option<std::time::Instant>,
     pub(crate) original: Option<Arc<image::DynamicImage>>,
+    #[cfg(windows)]
+    pub(crate) native: bool,
     id: String,
     width: u64,
     height: u64,
@@ -881,6 +883,8 @@ fn parse_observation(
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
             width: dimension("screenshot_width")?,
             height: dimension("screenshot_height")?,
+            #[cfg(windows)]
+            native: false,
         };
         Some((capture, Some(url)))
     })();
@@ -1071,7 +1075,10 @@ impl Driver {
         })
         .await
         .map_err(|e| e.to_string())??;
-        self.observe_target(target, query, since, include_screenshot, prev, stop).await
+        let prev_obs = prev.filter(|p| p.target == target);
+        self.capture_target(target, query, Tree::Controls, since, include_screenshot, prev_obs, stop)
+            .await
+            .map(|(obs, _)| obs)
     }
 
     pub(crate) async fn list_windows_driver(
@@ -1113,15 +1120,37 @@ impl Driver {
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<Observation, String> {
-        self.capture_target(target, query, Tree::Controls, since, include_screenshot,
-            prev.filter(|p| p.target == target), stop).await.map(|(obs, _)| obs)
+        self.read_target(target, query, since, include_screenshot, Tree::Controls, prev, stop).await
     }
 
     pub(in crate::computer) async fn capture_frame(
         &self, target: WindowTarget, stop: &AtomicBool,
     ) -> Result<Observation, String> {
-        self.capture_target(target, None, Tree::Skip, None, true, None, stop)
-            .await.map(|(obs, _)| obs)
+        self.read_target(target, None, None, true, Tree::Skip, None, stop).await
+    }
+
+    async fn read_target(
+        &self, target: WindowTarget, query: Option<String>, since: Option<String>,
+        include_screenshot: bool, tree: Tree, prev: Option<&Observation>, stop: &AtomicBool,
+    ) -> Result<Observation, String> {
+        let prev_obs = prev.filter(|p| p.target == target);
+        let result = self.capture_target(target, query.clone(), tree, since, include_screenshot, prev_obs, stop)
+            .await.map(|(obs, _)| obs);
+        // Some visible shell windows cannot be enumerated by the CUA driver.
+        // Retry the read via UI Automation, never replay an input.
+        #[cfg(windows)]
+        if result.is_err() && !target.is_desktop() && !stop.load(Ordering::SeqCst)
+            && platform::is_foreground(target)
+        {
+            let native = tokio::task::spawn_blocking(move || {
+                platform::observe_foreground(target, query.as_deref(), include_screenshot, tree != Tree::Skip)
+            }).await;
+            if let Ok(Ok(mut obs)) = native && !stop.load(Ordering::SeqCst) {
+                obs.capture.native = true;
+                return Ok(obs);
+            }
+        }
+        result
     }
 
     async fn capture_target(
@@ -1421,7 +1450,7 @@ impl Driver {
                     receipts.reported += 1;
                     continue;
                 }
-                receipts.record(tool, "本机前台输入", "已发送。");
+                receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
                 if last {
                     let observation = if let Some(options) = &observe {
                         self.observe_target(obs.target, options["query"].as_str().map(str::to_owned), None,
@@ -1815,6 +1844,40 @@ pub(crate) async fn run(
     args: &Value,
     obs: &Observation,
 ) -> (bool, String) {
+    #[cfg(windows)]
+    if obs.capture.native {
+        let target = obs.target;
+        let geometry = obs.geometry;
+        let stop = stop.clone();
+        let args = args.clone();
+        let name = name.to_owned();
+        let element = args["ref_id"].as_u64()
+            .and_then(|id| obs.elements.iter().find(|e| e.id as u64 == id)).cloned();
+        return dispatch(move || {
+            if let Some(cancelled) = cancellation(&stop) { return cancelled; }
+            let current = match current_geometry(target, geometry) {
+                Ok(current) => current,
+                Err(e) => return e,
+            };
+            if !platform::is_foreground(target) {
+                return ActionResult::refused(Reason::ForegroundUnavailable, "前台已切换，请重新观察");
+            }
+            if matches!(name.as_str(), "ax_press" | "ax_set_value") {
+                return match element {
+                    Some(e) => semantic_action(target, &name, &args, &e),
+                    None => invalid("找不到该控件，请重新观察"),
+                };
+            }
+            let sends_escape = args["key"].as_str()
+                .is_some_and(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape"));
+            let _lease = match ForegroundLease::enter(app.as_ref(), None, sends_escape) {
+                Ok(lease) => lease,
+                Err(e) => return e,
+            };
+            let input = ForegroundInput { target, stop: &stop };
+            action_result(input.check().and_then(|()| foreground_action(input, current, &name, &args)))
+        }).await;
+    }
     // UIA SetValue can reset EM_GETMODIFY. Verify the same edit changed
     // before restoring its dirty flag, even when no disk path was bound.
     #[cfg(windows)]

@@ -907,13 +907,34 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     let Some(w) = find_window(app_name) else {
         return Err(format!("未找到运行中的应用「{app_name}」，可以先调用 open_app 打开它。"));
     };
+    observe_entry(w, query, true, true)
+}
+
+/// A native read is only valid for the exact foreground HWND and process
+/// requested by the caller. Never redirect to a sibling window by app name.
+pub(super) fn observe_foreground(
+    target: WindowTarget, query: Option<&str>, screenshot: bool, controls: bool,
+) -> Result<Observation, String> {
+    let w = enum_visible_windows().into_iter()
+        .find(|w| w.active && w.hwnd as i64 == target.id && i64::from(w.pid) == target.pid)
+        .ok_or("目标窗口已离开前台")?;
+    let obs = observe_entry(w, query, screenshot, controls)?;
+    if !is_foreground(target) {
+        return Err("读取时前台发生变化，请重新观察".into());
+    }
+    Ok(obs)
+}
+
+fn observe_entry(w: EnumEntry, query: Option<&str>, screenshot: bool, controls: bool) -> Result<Observation, String> {
     let title = display_title(&w);
     let target = WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 };
     let geometry = window_geometry(target)?;
 
     let query = query.map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
-    let elements = walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS);
-    let image_data_url = crate::context::screen::capture_window(target.id).map(|s| s.data_url());
+    let elements = if controls { walk_uia(w.hwnd, geometry.rect, query.as_deref(), MAX_ELEMENTS) } else { Vec::new() };
+    let image_data_url = if screenshot {
+        crate::context::screen::capture_window(target.id).map(|s| s.data_url())
+    } else { None };
     if window_geometry(target)? != geometry {
         return Err("观察期间窗口位置或 DPI 已变化，请重新 observe".into());
     }
