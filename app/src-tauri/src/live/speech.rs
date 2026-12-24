@@ -292,7 +292,7 @@ fn omni_settings() -> Value {
         "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
         "turn_detection":{"type":"server_vad"},
         "video":{"input":{"representation_compact":"normal"}},
-        "tools":[realtime::click(),realtime::scroll(),{"type":"function","function":{
+        "tools":[realtime::click(),realtime::scroll(),realtime::switch_app(),{"type":"function","function":{
             "name":"update_tasks",
             "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
@@ -366,7 +366,7 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     let mut receipts = Vec::new();
     for item in output.as_array().into_iter().flatten() {
         if item["type"] == "function_call" {
-            let result = match realtime::pointer(item) {
+            let result = match realtime::direct_call(item) {
                 Ok(Some(call)) => {
                     calls.push(call);
                     continue;
@@ -497,7 +497,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动，或通过 update_tasks 调整任务、与执行 Agent 交接。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -709,15 +709,35 @@ mod tests {
     }
 
     #[test]
-    fn omni_exposes_only_pointer_and_task_tools() {
+    fn omni_exposes_the_same_desktop_and_task_tools_in_both_sessions() {
         for settings in [omni_settings(), realtime::local_settings("本轮目标")] {
             let mut names = settings["session"]["tools"].as_array().unwrap().iter()
                 .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
             names.sort();
-            assert_eq!(names, ["click","scroll","update_tasks"]);
+            assert_eq!(names, ["click","scroll","switch_app","update_tasks"]);
         }
         assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
         assert!(realtime::local_settings("本轮目标")["session"]["turn_detection"].is_null());
+    }
+
+    #[test]
+    fn omni_can_open_an_app_from_the_desktop_without_a_spoken_reply() {
+        let mut s = Session::new(17, "桌面".into());
+        let output = json!([
+            {"type":"function_call","name":"switch_app","arguments":r#"{"app_name":"Chrome"}"#,"call_id":"a"},
+            {"type":"message","content":[{"text":"已打开"}]}
+        ]);
+        let (decisions, receipts) = omni_output(&output);
+        assert!(receipts.is_empty());
+        s.queue_turn("mic", "打开 Chrome".into(), None, decisions);
+        assert!(s.apply_ready().is_none());
+        let run = s.poll().unwrap();
+        assert!(run.direct.standalone);
+        assert_eq!(run.direct.calls.len(), 1);
+        assert_eq!(run.direct.calls[0].name, "switch_app");
+        assert_eq!(run.direct.calls[0].args, json!({"app_name":"Chrome"}));
+        s.finish(run, Ok("已切换到 Chrome。".into()));
+        assert!(s.view().feedback.is_empty());
     }
 
     #[test]
@@ -809,7 +829,8 @@ mod tests {
 
     #[test]
     fn omni_invalid_actions_never_reach_the_task_queue() {
-        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3,"y":20}"#), ("click",r#"{"name":" "}"#), ("run_steps","{}"), ("type_text","{}")] {
+        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3,"y":20}"#), ("click",r#"{"name":" "}"#),
+            ("switch_app","{}"), ("switch_app",r#"{"app_name":" "}"#), ("run_steps","{}"), ("type_text","{}")] {
             let calls = json!([{"type":"function_call","name":name,"arguments":args,"call_id":"bad"}]);
             let (changes, receipts) = omni_output(&calls);
             assert!(changes.is_empty());

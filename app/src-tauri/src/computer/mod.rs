@@ -25,7 +25,7 @@ pub(crate) mod live_todo;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_asset;
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use live_adapter::SharedEdits;
+pub(crate) use live_adapter::{OmniDesktop, SharedEdits};
 mod live_review;
 #[cfg(any(target_os = "macos", windows))]
 mod live_context;
@@ -1489,7 +1489,7 @@ async fn execute_loop(
                 if crate::live::realtime::api_key().is_some() {
                     list.push(json!({"type":"function","function":{
                         "name":"delegate_live",
-                        "description":"把当前窗口的局部目标交给千问。千问能持续看画面、点击和滚动，返回本段结果及操作回执。",
+                        "description":"把局部目标交给千问。千问能持续看画面、点击、滚动、打开和切换应用，返回本段结果及操作回执。",
                         "parameters":{"type":"object","properties":{
                             "goal":{"type":"string","description":"本段目标及有关的要求"}
                         },"required":["goal"]}
@@ -2659,7 +2659,13 @@ async fn execute_loop(
                         }
                         "delegate_live" if is_live => match (surface, args["goal"].as_str()) {
                             (Some(w), Some(goal)) if !w.is_desktop() => {
-                                let result = crate::live::realtime::local(app, task_id, stop, w, goal, &checkpoint.receipt).await;
+                                let mut desktop = OmniDesktop {
+                                    target: Some(w),
+                                    visited: &mut checkpoint.visited,
+                                    switched: &mut checkpoint.next_window,
+                                    receipt: &checkpoint.receipt,
+                                };
+                                let result = crate::live::realtime::local(app, task_id, stop, goal, &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
@@ -2781,7 +2787,7 @@ async fn execute_loop(
                     }
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
                         && surface==Some(obs.target) && !obs.target.is_desktop() {
-                        crate::live::observed(app, task_id, obs);
+                        crate::live::observed(app, task_id, obs.target, &obs.app_name);
                     }
                     #[cfg(windows)]
                     {

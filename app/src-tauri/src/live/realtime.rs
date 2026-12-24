@@ -1,5 +1,6 @@
-//! The voice connection and a short, task-scoped visual turn share pointer tools.
-use crate::computer::WindowTarget;
+//! The voice connection and a short, task-scoped visual turn share desktop tools.
+#[cfg(any(windows, target_os = "macos"))]
+use crate::computer::OmniDesktop;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{
@@ -39,13 +40,22 @@ pub(super) fn scroll() -> Value {
     }})
 }
 
+pub(super) fn switch_app() -> Value {
+    json!({"type":"function","function":{
+        "name":"switch_app","description":"按名称打开应用或切换到已有窗口。",
+        "parameters":{"type":"object","properties":{
+            "app_name":{"type":"string","description":"应用名称"}
+        },"required":["app_name"]}
+    }})
+}
+
 #[derive(Default)]
 pub(crate) struct Direct {
-    pub calls: Vec<Pointer>,
+    pub calls: Vec<DirectCall>,
     pub standalone: bool,
 }
 
-pub(crate) struct Pointer {
+pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
     #[cfg(any(windows, target_os = "macos"))]
@@ -54,10 +64,11 @@ pub(crate) struct Pointer {
     reply: Option<oneshot::Sender<Value>>,
 }
 
-pub(super) fn pointer(item: &Value) -> Result<Option<Pointer>, String> {
+pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let name = match item["name"].as_str() {
         Some("click") => "click",
         Some("scroll") => "scroll",
+        Some("switch_app") => "switch_app",
         _ => return Ok(None),
     };
     let args: Value =
@@ -65,6 +76,9 @@ pub(super) fn pointer(item: &Value) -> Result<Option<Pointer>, String> {
     let params = if name == "click" {
         let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少控件名称")?;
         json!({"name":label})
+    } else if name == "switch_app" {
+        let app = args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少应用名称")?;
+        json!({"app_name":app})
     } else {
         let direction = args["direction"].as_str().ok_or("缺少滚动方向")?;
         let mut params = json!({"direction":direction});
@@ -73,7 +87,7 @@ pub(super) fn pointer(item: &Value) -> Result<Option<Pointer>, String> {
         }
         params
     };
-    Ok(Some(Pointer {
+    Ok(Some(DirectCall {
         name,
         args: params,
         id: item["call_id"].clone(),
@@ -134,8 +148,8 @@ pub(super) fn local_settings(goal: &str) -> Value {
     json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
         "video":{"input":{"representation_compact":"normal"}},
-        "instructions":format!("你是 Fairy，正在处理当前窗口的局部目标。每轮是当前画面。可按名称点击控件或按方向滚动，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
-        "tools":[click(),scroll(),{"type":"function","function":{
+        "instructions":format!("你是 Fairy，正在处理局部目标。每轮是当前画面。可按名称点击控件、按方向滚动或按名称打开和切换应用，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
+        "tools":[click(),scroll(),switch_app(),{"type":"function","function":{
             "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
             "parameters":{"type":"object","properties":{
                 "result":{"type":"string","description":"当前进度、已执行的操作或遇到的问题"},
@@ -151,10 +165,9 @@ pub(super) fn local_settings(goal: &str) -> Value {
 pub(crate) async fn local(
     app: &tauri::AppHandle,
     key: &str,
-    stop: &std::sync::atomic::AtomicBool,
-    target: WindowTarget,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
-    receipt: &std::sync::Mutex<Value>,
+    desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -178,7 +191,7 @@ pub(crate) async fn local(
         };
     }
     let settings = {
-        let previous = receipt.lock().unwrap();
+        let previous = desktop.receipt.lock().unwrap();
         if previous.is_null() {
             local_settings(goal)
         } else {
@@ -193,6 +206,7 @@ pub(crate) async fn local(
     let mut after = start;
     loop {
         live::wait_dispatch(app, key).await?;
+        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let capture = std::time::Instant::now();
         let image = vision.next_frame(target, after).await?;
         after = std::time::Instant::now();
@@ -248,12 +262,12 @@ pub(crate) async fn local(
                 send!(output(&item["call_id"], json!({"progress":report.result})));
                 continue;
             }
-            let result = match pointer(item) {
+            let result = match direct_call(item) {
                 Ok(Some(mut call)) => {
                     call.controls = controls.take();
-                    let result = call.apply(app, key, stop, Some(target), goal, receipt).await;
+                    let result = call.apply(app, key, stop, goal, desktop).await;
                     after = std::time::Instant::now();
-                    let value = receipt.lock().unwrap().clone();
+                    let value = desktop.receipt.lock().unwrap().clone();
                     if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
                         return Err("已停止".into());
                     }
@@ -271,7 +285,7 @@ pub(crate) async fn local(
     }
 }
 
-impl Pointer {
+impl DirectCall {
     // Keep listening to the microphone while the desktop writer is busy.
     pub(super) fn receipt(&mut self) -> impl Future<Output = Value> + use<> {
         let (tx, rx) = oneshot::channel();
@@ -287,26 +301,28 @@ impl Pointer {
         mut self,
         app: &tauri::AppHandle,
         key: &str,
-        stop: &std::sync::atomic::AtomicBool,
-        target: Option<WindowTarget>,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         goal: &str,
-        receipt: &std::sync::Mutex<Value>,
+        desktop: &mut OmniDesktop<'_>,
     ) -> Result<String, String> {
         use crate::live;
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
         trace.record("omni_action", json!({"tool":self.name}), || json!({"args":self.args}));
-        let result = match (live::vision(app), target) {
-            (Some(v), Some(target)) => v.pointer(app, key, stop, target, goal, &mut self).await,
-            _ => Err("本轮没有绑定前台窗口，操作未发送".into()),
+        let result = if self.name == "switch_app" {
+            desktop.switch_app(app, key, &self.args, stop).await
+        } else if let (Some(v), Some(target)) = (live::vision(app), desktop.target) {
+            v.pointer(app, key, stop, target, goal, &mut self).await
+        } else {
+            Err("本轮没有绑定前台窗口，操作未发送".into())
         };
         let ok = result.is_ok();
         let text = match &result {
             Ok(t) | Err(t) => t,
         };
         let value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
-        *receipt.lock().unwrap() = value.clone();
+        *desktop.receipt.lock().unwrap() = value.clone();
         trace.record(
             "omni_action_result",
             json!({"tool":self.name,"ok":ok,"duration_ms":started.elapsed().as_millis()}),
@@ -335,13 +351,15 @@ mod tests {
     #[test]
     fn targets_are_semantic_even_if_extra_coordinates_are_present() {
         let call = |name: &str, args: Value| {
-            pointer(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
+            direct_call(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
         };
         let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
         assert_eq!(click.args, json!({"name":"右侧的预览"}));
         let scroll = call("scroll", json!({"direction":"down","x":2,"y":3}));
         assert_eq!(scroll.args, json!({"direction":"down"}));
-        for schema in [super::click(), super::scroll()] {
+        let switch = call("switch_app", json!({"app_name":" Chrome ","window_id":3,"maximize":true}));
+        assert_eq!(switch.args, json!({"app_name":"Chrome"}));
+        for schema in [super::click(), super::scroll(), super::switch_app()] {
             let properties = &schema["function"]["parameters"]["properties"];
             assert!(properties.get("x").is_none() && properties.get("y").is_none());
         }
@@ -349,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_outputs_carry_real_receipts_and_report_dropped_work() {
-        let mut click = pointer(&json!({"name":"click","call_id":"p","arguments":r#"{"name":"确定"}"#}))
+        let mut click = direct_call(&json!({"name":"click","call_id":"p","arguments":r#"{"name":"确定"}"#}))
             .unwrap()
             .unwrap();
         let first = click.receipt();

@@ -203,7 +203,7 @@ impl Vision {
     }
 
     pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
-        target: WindowTarget, goal: &str, call: &mut crate::live::realtime::Pointer) -> Result<String, String>
+        target: WindowTarget, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<String, String>
     {
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }

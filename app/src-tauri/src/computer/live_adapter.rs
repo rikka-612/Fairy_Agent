@@ -299,6 +299,35 @@ pub(crate) async fn run_live(
     result
 }
 
+// Qwen acts on the visible window. The executor resumes from the application
+// root, which can differ from the visible window when a dialog is open.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) struct OmniDesktop<'a> {
+    pub target: Option<WindowTarget>,
+    pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
+    pub(super) switched: &'a mut Option<(String, WindowTarget)>,
+    pub receipt: &'a std::sync::Mutex<Value>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl OmniDesktop<'_> {
+    pub(crate) async fn switch_app(
+        &mut self,
+        app: &AppHandle,
+        key: &str,
+        args: &Value,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        let (name, root) = live_window::destination(app, key, args, self.visited, stop).await?;
+        self.target = Some(live_window::active(root));
+        self.visited.insert(live_window::key(&name), root);
+        crate::live::observed(app, key, root, &name);
+        let text = format!("已切换到 {name}。");
+        *self.switched = Some((name, root));
+        Ok(text)
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 async fn run_segment(
     app: &AppHandle,
@@ -310,24 +339,32 @@ async fn run_segment(
     run.checkpoint.window = window;
     run.checkpoint.pid = window.map(|w| w.pid);
     crate::live::wait_dispatch(app, &run.key).await?;
+    let mut switched = None;
+    let mut desktop = OmniDesktop {
+        target: run.checkpoint.turn.focus,
+        visited: &mut run.checkpoint.visited,
+        switched: &mut switched,
+        receipt: &run.checkpoint.receipt,
+    };
     let direct = std::mem::take(&mut run.direct);
     if !direct.calls.is_empty() {
         let mut results = Vec::new();
         for call in direct.calls {
-            results.push(call.apply(app, &run.key, &run.stop, run.checkpoint.turn.focus, &run.goal,
-                &run.checkpoint.receipt).await?);
+            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
         }
         let results = results.join("\n");
         if direct.standalone { return Ok(results); }
         run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
     }
     if run.omni {
-        let window = run.checkpoint.turn.focus.ok_or("没有千问任务对应的窗口")?;
-        let report = crate::live::realtime::local(app, &run.key, &run.stop, window,
-            &run.goal, &run.checkpoint.receipt).await?;
+        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
         if !report.handoff { return Ok(report.result); }
         run.handoff(app)?;
         run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
+    }
+    if switched.is_some() {
+        run.checkpoint.next_window = switched;
+        return Ok(String::new());
     }
     if let Some(window) = window {
         let trace = Trace::run(Some(&run.key));
