@@ -16,6 +16,28 @@ use std::{
 
 const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
+const FRAME_EDGE: u32 = 1600;
+
+fn scaled_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
+    let longest = w.max(h);
+    if longest <= edge { return (w, h); }
+    let scale = |n: u32| ((n * edge + longest / 2) / longest).max(1);
+    (scale(w), scale(h))
+}
+
+pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
+    scaled_size(image.width(), image.height(), FRAME_EDGE)
+}
+
+impl super::Observation {
+    // The foreground preview can differ from both the driver capture and the OS window.
+    pub(super) fn live_size(&self) -> (u32, u32) {
+        if let Some(image) = &self.capture.original { return frame_size(image); }
+        if let Some((w, h)) = self.capture.pixel_size() { return (w as u32, h as u32); }
+        let (_, _, w, h) = self.geometry.rect;
+        scaled_size(w as u32, h as u32, FRAME_EDGE)
+    }
+}
 
 #[derive(Clone)]
 struct Key {
@@ -247,7 +269,7 @@ impl Vision {
                 let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
             };
-            let bytes = encode(&image, 1600).ok_or("截图编码失败")?;
+            let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
             Ok::<_, String>((url(&bytes), at, source, image))
         }).await.map_err(|e| e.to_string())??;
         if !platform::is_foreground(w) || platform::window_geometry(w)? != geometry {
@@ -309,12 +331,11 @@ fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Ve
     let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &stream)?.get()?;
     encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
         w, h, 96., 96., pixels.as_raw())?;
-    let longest = w.max(h);
-    if longest > edge {
+    if w.max(h) > edge {
         let transform = encoder.BitmapTransform()?;
-        let scaled = |n: u32| ((n * edge + longest / 2) / longest).max(1);
-        transform.SetScaledWidth(scaled(w))?;
-        transform.SetScaledHeight(scaled(h))?;
+        let (w, h) = scaled_size(w, h, edge);
+        transform.SetScaledWidth(w)?;
+        transform.SetScaledHeight(h)?;
     }
     encoder.FlushAsync()?.get()?;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;

@@ -477,7 +477,7 @@ impl Channel {
             && note.is_some()
             && review.is_some();
         let base = if compact {
-            super::format_controls(obs, true)
+            super::format_controls(obs, true, false)
         } else {
             base
         };

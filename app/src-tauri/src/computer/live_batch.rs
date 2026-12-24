@@ -24,6 +24,47 @@ pub(super) fn controls(options: &Value) -> bool {
         .unwrap_or(options["query"].is_string() || options["since"].is_string() || options["include_screenshot"] == false)
 }
 
+// Live exposes screenshot pixels. The shared driver and overlay keep window-relative units.
+pub(super) fn scale_points(points: &mut Value, scale: [f64; 2], integer: bool) {
+    for point in points.as_array_mut().into_iter().flatten() {
+        for (n, factor) in point.as_array_mut().into_iter().flatten().zip(scale) {
+            if let Some(v) = n.as_f64() {
+                let v = v * factor;
+                *n = if integer { json!(v.round() as i64) } else { json!(v) };
+            }
+        }
+    }
+}
+
+pub(super) fn from_pixels(tool: &str, args: &mut Value, (w, h): (u32, u32)) {
+    let scale = [1000. / w as f64, 1000. / h as f64];
+    let convert = |fields: &mut serde_json::Map<String, Value>| {
+        for (keys, factor) in [(["x", "from_x", "to_x", "w"], scale[0]), (["y", "from_y", "to_y", "h"], scale[1])] {
+            for key in keys {
+                if let Some(n) = fields.get_mut(key) && let Some(v) = n.as_f64() {
+                    *n = json!(v * factor);
+                }
+            }
+        }
+        if let Some(points) = fields.get_mut("points") { scale_points(points, scale, false); }
+    };
+    match tool {
+        "run_steps" => for step in args["steps"].as_array_mut().into_iter().flatten() {
+            if let Ok(Some((_, fields))) = super::actions::step_tool_and_params(step) { convert(fields); }
+        },
+        "live_marks" => if let Some(shape) = args.get_mut("shape") {
+            scale_points(&mut shape["points"], scale, true);
+        },
+        "image_asset" if args["source"] == "window" => {
+            if let Some(Value::Object(region)) = args.get_mut("region") { convert(region); }
+        }
+        "zoom" | "hover" | "click" | "drag" | "scroll" => {
+            if let Some(fields) = args.as_object_mut() { convert(fields); }
+        }
+        _ => {}
+    }
+}
+
 impl Step {
     // Read once, after the last input or wait, on the resulting window.
     pub fn readback(&self, args: &mut Value) -> Option<Value> {
@@ -351,6 +392,25 @@ pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_pointer_actions_use_full_screenshot_pixels() {
+        let mut batch = json!({"steps":[
+            {"click":{"x":1200,"y":180}},
+            {"scroll":{"x":800,"y":450,"delta_y":120}},
+            {"drag":{"points":[[400,90],[800,450],[1520,810]]}},
+            {"click":{"name":"主页"}}
+        ]});
+        from_pixels("run_steps", &mut batch, (1600, 900));
+        let steps = &batch["steps"];
+        assert_eq!(steps[0]["click"], json!({"x":750.0,"y":200.0}));
+        assert_eq!(steps[1]["scroll"], json!({"x":500.0,"y":500.0,"delta_y":120}));
+        assert_eq!(steps[2]["drag"]["points"], json!([[250.0,100.0],[500.0,500.0],[950.0,900.0]]));
+        assert_eq!(steps[3]["click"], json!({"name":"主页"}));
+        let mut crop = json!({"x":400,"y":90,"w":1200,"h":810});
+        from_pixels("zoom", &mut crop, (1600, 900));
+        assert_eq!(crop, json!({"x":250.0,"y":100.0,"w":750.0,"h":900.0}));
+    }
 
     #[test]
     fn inherits_only_a_missing_id_inside_the_original_batch() {

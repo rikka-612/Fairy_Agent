@@ -109,6 +109,7 @@ pub(super) fn schema() -> Value {
 // Optional placeholders appear in direct tool calls as well as run_steps.
 // Normalize before classifying the effect, cropping or assigning a new asset ID.
 pub(super) fn normalize(args: &mut Value) {
+    let window = args["source"] == "window";
     let Some(fields) = args.as_object_mut() else { return };
     fields.retain(|key, value| match key.as_str() {
         "source" | "path" | "part" | "save_as" =>
@@ -117,8 +118,7 @@ pub(super) fn normalize(args: &mut Value) {
             let Some(region) = value.as_object() else { return !value.is_null() };
             if region.is_empty() { return false; }
             let axes = ["x", "y", "w", "h"].map(|k| value[k].as_f64());
-            !matches!(axes, [Some(0.0), Some(0.0), Some(0.0), Some(0.0)]
-                | [Some(0.0), Some(0.0), Some(1000.0), Some(1000.0)])
+            axes != [Some(0.0); 4] && (window || axes != [Some(0.0), Some(0.0), Some(1000.0), Some(1000.0)])
         }
         _ => true,
     });

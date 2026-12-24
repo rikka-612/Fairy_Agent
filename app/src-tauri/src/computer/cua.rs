@@ -281,6 +281,7 @@ pub(crate) struct Capture {
     id: String,
     width: u64,
     height: u64,
+    bounds: Option<(f64, f64, f64, f64)>,
 }
 
 impl Capture {
@@ -873,7 +874,10 @@ fn parse_observation(
         if state["screenshot_frame_valid"] == false { return None; }
         let url = image(&reply).ok()?;
         let dimension = |key: &str| state[key].as_u64().filter(|&n| n > 0);
+        let b = &state["window_bounds"];
         let capture = Capture {
+            bounds: (|| Some((b["x"].as_f64()?, b["y"].as_f64()?,
+                b["width"].as_f64()?, b["height"].as_f64()?)))(),
             received: Some(std::time::Instant::now()),
             original: None,
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
@@ -1287,7 +1291,7 @@ impl Driver {
             }
             let frame = fresh.as_ref().unwrap_or(&obs.capture);
             for prefix in prefixes {
-                let (x, y) = pixels(frame, params, &tool, prefix).map_err(|e| e.message)?;
+                let (x, y) = pixels(obs, frame, params, &tool, prefix).map_err(|e| e.message)?;
                 params.insert(format!("{prefix}x"), json!(x));
                 params.insert(format!("{prefix}y"), json!(y));
             }
@@ -1368,7 +1372,7 @@ impl Driver {
                 let fresh = self.capture_frame(obs.target, stop)
                     .await.map_err(|e| not_sent(&e))?;
                 if fresh.geometry != obs.geometry { return Err(not_sent("窗口或缩放已变化。")); }
-                let (x, y) = pixels(&fresh.capture, source, "click", "").map_err(|e| not_sent(&e.message))?;
+                let (x, y) = pixels(obs, &fresh.capture, source, "click", "").map_err(|e| not_sent(&e.message))?;
                 let dest = &mut payload["steps"][0];
                 let k = if dest.get("click").is_some() { "click" } else { "args" };
                 dest[k]["x"] = json!(x);
@@ -1695,7 +1699,7 @@ fn screen_path(points: &Value, geometry: WindowGeometry) -> Result<Vec<(f64, f64
     if path.len() < 2 { return Err("拖动至少需要两个点"); }
     for p in &mut path {
         if !(0.0..=1000.0).contains(&p.0) || !(0.0..=1000.0).contains(&p.1) {
-            return Err("坐标必须在 0..1000");
+            return Err("坐标超出截图范围");
         }
         *p = screen_point(geometry, p.0, p.1);
     }
@@ -1703,7 +1707,7 @@ fn screen_path(points: &Value, geometry: WindowGeometry) -> Result<Vec<(f64, f64
 }
 
 fn pixels(
-    frame: &Capture, args: &serde_json::Map<String, Value>, name: &str, prefix: &str,
+    obs: &Observation, frame: &Capture, args: &serde_json::Map<String, Value>, name: &str, prefix: &str,
 ) -> Result<(u64, u64), ActionResult> {
     let (width, height) = frame.pixel_size()
         .ok_or_else(|| invalid("当前快照未包含有效截图，请 observe(include_screenshot:true) 或改用控件操作"))?;
@@ -1712,11 +1716,18 @@ fn pixels(
         let n = match args.get(&key) {
             None if name == "scroll" => 500.,
             Some(v) => {
-                v.as_f64().filter(|v| (0.0..=1000.).contains(v)).ok_or_else(|| invalid("坐标必须在 0..1000"))?
+                v.as_f64().filter(|v| (0.0..=1000.).contains(v)).ok_or_else(|| invalid("坐标超出截图范围"))?
             }
             None => return Err(invalid(format!("缺少 {key}"))),
         };
-        Ok(((n * size as f64 / 1000.).floor() as u64).min(size.saturating_sub(1)))
+        // The foreground image includes the window borders the driver may crop.
+        let mut pixel = n * size as f64 / 1000.;
+        if obs.capture.original.is_some() && let Some((x,y,w,h)) = frame.bounds {
+            let (wx,wy,ww,wh) = obs.geometry.rect;
+            let (start, span, origin, extent) = if axis == "x" { (wx, ww, x, w) } else { (wy, wh, y, h) };
+            pixel = (start - origin + n * span / 1000.) * size as f64 / extent;
+        }
+        Ok((pixel.floor() as u64).min(size.saturating_sub(1)))
     };
     Ok((coordinate("x", width)?, coordinate("y", height)?))
 }
@@ -1759,13 +1770,13 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
             p["delivery_mode"] = json!(mode);
             if name == "drag" {
                 for prefix in ["from_", "to_"] {
-                    let (x, y) = pixels(&obs.capture, params, name, prefix)?;
+                    let (x, y) = pixels(obs, &obs.capture, params, name, prefix)?;
                     p[format!("{prefix}x")] = json!(x);
                     p[format!("{prefix}y")] = json!(y);
                 }
                 steps.push(("drag", p));
             } else {
-                let (x, y) = pixels(&obs.capture, params, name, "")?;
+                let (x, y) = pixels(obs, &obs.capture, params, name, "")?;
                 p["x"] = json!(x);
                 p["y"] = json!(y);
                 if name == "click" {
@@ -2343,6 +2354,26 @@ mod tests {
         assert_eq!(s[0]["wait_for"]["name"],"open");
         assert_eq!(s[1]["expect"]["name"],"done");
         assert_eq!(s[3]["scroll"]["amount"],50);
+    }
+
+    #[test]
+    fn live_preview_maps_the_same_point_to_driver_and_screen() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry.rect = (-1500., 30., 2400., 1350.);
+        obs.capture = Capture {
+            id: "frame".into(), width: 1192, height: 671,
+            bounds: Some((-1492., 30., 2384., 1342.)),
+            original: Some(Arc::new(image::DynamicImage::new_rgb8(2400, 1350))),
+            ..Default::default()
+        };
+        assert_eq!(obs.live_size(), (1600, 900));
+        let mut args = json!({"x":1200,"y":600});
+        crate::computer::live_batch::from_pixels("click", &mut args, obs.live_size());
+        let steps = plan(&obs, "click", &args, true).ok().unwrap();
+        assert_eq!(steps[0].1["x"], 896);
+        assert_eq!(steps[0].1["y"], 450);
+        let path = screen_path(&json!([[0,0],[args["x"],args["y"]]]), obs.geometry).unwrap();
+        assert_eq!((path[1].0.round(), path[1].1.round()), (300., 930.));
     }
 
     #[test]

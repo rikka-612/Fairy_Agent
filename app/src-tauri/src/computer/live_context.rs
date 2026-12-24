@@ -102,7 +102,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
                         "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
                         "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。",
-                        "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标相对窗口 0–1000。",
+                        "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标用完整截图的像素。",
                         "drag 的 points 为 [[x,y],…]，两点拖动，多点在前台按住鼠标依次经过各点，最后松开。",
                         "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
                         r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
@@ -112,7 +112,17 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
                 p["responsive"] = super::live_todo::responsive_schema();
             }
+            Some("zoom") => {
+                f["description"] = json!("按完整截图像素放大矩形区域 (x,y,w,h)。");
+                for axis in ["w", "h"] {
+                    f["parameters"]["properties"][axis] = json!({"type":"number"});
+                }
+            }
             Some("web_image" | "image_asset") => {
+                if f["name"] == "image_asset" {
+                    f["parameters"]["properties"]["region"]["description"] =
+                        json!("裁剪区域。window 用完整截图像素，其他来源按原图 0..1000 归一化。");
+                }
                 f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
             }
             Some("note") => {
