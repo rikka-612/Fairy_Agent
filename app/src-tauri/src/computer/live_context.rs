@@ -108,7 +108,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
                     )}
                 });
-                p["observe"]["description"] = json!("批次结束后的窗口观察，默认返回截图和窗口文字。");
+                p["observe"]["description"] = json!("批末默认只返回截图。传入观察参数可读取窗口文字和控件。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
                 p["responsive"] = super::live_todo::responsive_schema();
             }

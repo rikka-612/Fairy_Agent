@@ -65,9 +65,15 @@ pub(super) fn from_pixels(tool: &str, args: &mut Value, (w, h): (u32, u32)) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Readback {
+    Screenshot,
+    Observe(Value),
+}
+
 impl Step {
-    // Read once, after the last input or wait, on the resulting window.
-    pub fn readback(&self, args: &mut Value) -> Option<Value> {
+    // Only an explicit observation asks the driver to read the window.
+    pub fn readback(&self, args: &mut Value) -> Option<Readback> {
         let requested = match self.call.name.as_str() {
             "wait" => self.parent.as_ref()?.json().get("observe").cloned(),
             "run_steps" if self.number > 0 => args.as_object_mut()?.insert("observe".into(), json!(false)),
@@ -75,8 +81,9 @@ impl Step {
         };
         match requested {
             Some(Value::Bool(false) | Value::Null) => None,
-            Some(options @ Value::Object(_)) => Some(options),
-            _ => Some(json!({})),
+            Some(options @ Value::Object(_)) => Some(Readback::Observe(options)),
+            Some(Value::Bool(true)) => Some(Readback::Observe(json!({}))),
+            _ => Some(Readback::Screenshot),
         }
     }
 
@@ -486,10 +493,17 @@ mod tests {
     #[test]
     fn read_once_after_input_or_final_wait() {
         for observe in [
-            json!({"query":"标题","include_screenshot":false}),
-            json!({"include_accessibility_tree":true,"since":"latest"}),
-            json!(false),
+            None,
+            Some(json!(false)),
+            Some(json!({})),
+            Some(json!({"query":"标题","include_screenshot":false})),
+            Some(json!({"include_accessibility_tree":true,"since":"latest"})),
         ] {
+            let expected = match &observe {
+                None => Some(Readback::Screenshot),
+                Some(v) if v.is_object() => Some(Readback::Observe(v.clone())),
+                _ => None,
+            };
             for steps in [
                 json!([{"click":{}}]),
                 json!([{"click":{}},{"wait":{"ms":700}}]),
@@ -497,9 +511,11 @@ mod tests {
                 json!([{"tool":"click","args":{}},{"tool":"wait","args":{"ms":700}}]),
                 json!([{"click":{}},{"wait":{"ms":700}},{"click":{"name":"确定"}}]),
             ] {
+                let mut params = json!({"steps":steps,"responsive":true});
+                if let Some(value) = &observe { params["observe"] = value.clone(); }
                 let call = ToolCall {
                     name: "run_steps".into(),
-                    args: json!({"steps":steps,"observe":observe,"responsive":true}).to_string(),
+                    args: params.to_string(),
                     ..Default::default()
                 };
                 let batch = dispatch(&[call], true);
@@ -509,7 +525,7 @@ mod tests {
                 }
                 let last = batch.last().unwrap();
                 let mut args = last.args(&[]).unwrap();
-                assert_eq!(last.readback(&mut args), observe.is_object().then_some(observe.clone()));
+                assert_eq!(last.readback(&mut args), expected);
                 let input = if batch.len() == 1 { args } else { batch[0].args(&[]).unwrap() };
                 assert_eq!(input["observe"], false);
                 assert!(input.get("responsive").is_none());
@@ -525,7 +541,7 @@ mod tests {
         let step = dispatch(&[batch], true).pop().unwrap();
         let mut input = step.args(&[]).unwrap();
         assert_eq!(input, args);
-        assert_eq!(step.readback(&mut input), Some(json!({})));
+        assert_eq!(step.readback(&mut input), Some(Readback::Screenshot));
         assert_eq!(input["observe"], false);
         let mut messages = vec![];
         step.reply(&mut messages, "ok");
@@ -622,7 +638,7 @@ mod tests {
             let args = tail[0].args(&batch.outputs);
             assert_eq!(args.is_err(), stale);
             if !stale {
-                assert_eq!(tail[0].readback(&mut args.unwrap()), Some(json!({})));
+                assert_eq!(tail[0].readback(&mut args.unwrap()), Some(Readback::Screenshot));
             }
         }
     }

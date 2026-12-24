@@ -1398,6 +1398,7 @@ async fn execute_loop(
         live_preload::start(app,goal,target_app,checkpoint.generation)
     }else{None};
     let mut surface = root;
+    let mut frame_after = None;
     #[cfg(windows)]
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
     #[cfg(windows)]
@@ -1462,6 +1463,7 @@ async fn execute_loop(
             #[cfg(windows)]
             if surface==root {dialog_trail.enter();}
             surface = current;
+            frame_after = None;
             last_obs = None;
             listed_page = None;
             undo.clear();
@@ -1574,15 +1576,17 @@ async fn execute_loop(
                     Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
-                // A browser can supply an actual visible page without walking
-                // its accessibility tree. Bind UI controls only if used.
-                if personal && !dialog && round == 0 && last_obs.is_none()
+                // Use a post-input frame for the next decision without a driver read.
+                let after = frame_after.take();
+                let frame_start = std::time::Instant::now();
+                if last_obs.is_none() && (after.is_some() || (personal && !dialog && round == 0))
                     && let (Some(v),Some(w))=(&vision,surface)
-                    && let Ok((frame,at,source,original))=v.frame(w,None).await {
-                    trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
+                    && let Ok((frame,at,source,original))=v.frame(w,after).await {
+                    trace.event("foreground_frame",json!({"tool":if after.is_some() {"readback"} else {"initial"},
+                        "source":source,"age_ms":at.elapsed().as_millis(),"duration_ms":frame_start.elapsed().as_millis()}));
                     decision_frame=Some(at);
                     decision_image=Some(original);
-                    input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器截图。坐标用截图像素。控件和页面详情可按需读取。"},
+                    input.push(json!({"role":"user","content":[{"type":"text","text":"当前窗口截图。坐标用截图像素。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
                 }
                 let (mut resources, views) = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
@@ -1820,7 +1824,7 @@ async fn execute_loop(
                         && (requested.is_empty() || live_window::key(requested) == live_window::key(target_app));
                     let needs_view = snapshot_arg || same_browser
                         || (c.name == "web_image" && transfer::uses_page(&args))
-                        || matches!(c.name.as_str(), "run_steps" | "live_marks");
+                        || matches!(c.name.as_str(), "run_steps" | "live_marks" | "find_text");
                     let window_bound = is_live && surface.is_some() && tool.is_some() && (needs_view
                         || matches!(c.name.as_str(), "observe" | "verify_state"
                             | "menu_select" | "file_dialog" | "wait_for" | "app_command"));
@@ -1849,9 +1853,8 @@ async fn execute_loop(
                     if dialog || (cfg!(windows) && is_live) {
                         live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
-                    if more_ui { args["observe"] = json!(false); }
-                    let tail_read = if is_live && pending.peek().is_none() && flight.is_none() {
-                        step.readback(&mut args)
+                    let mut tail_read = if is_live {
+                        step.readback(&mut args).filter(|_| pending.peek().is_none() && flight.is_none())
                     } else { None };
                     observer.before_tool();
                     let started = std::time::Instant::now();
@@ -2196,10 +2199,6 @@ async fn execute_loop(
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,window_state(&obs))
                                     };
                                     #[cfg(windows)]
-                                    let text = if obs.capture.native {
-                                        format!("Windows 已读取前台窗口，仅支持单步操作，run_steps 驱动未识别此窗口。\n{text}")
-                                    } else { text };
-                                    #[cfg(windows)]
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
@@ -2365,9 +2364,6 @@ async fn execute_loop(
                                     }
                                     if result.0 && checked { observer.checked_batch(&args); }
                                     obs_hash = last_obs.as_ref().map(ui_fingerprint);
-                                    if is_live && result.0 && last_obs.is_none() && args["observe"]["include_screenshot"] == true {
-                                        refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
-                                    }
                                     result
                                 }
                                 Err(e) => {
@@ -2426,7 +2422,7 @@ async fn execute_loop(
                                 (Ok(obs), Ok(keys)) if !obs.target.is_desktop() && scope.pid == Some(obs.target.pid) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, "send_hotkey", &keys, obs).await;
                                     last_obs = None;
-                                    if is_live && result.0 { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
+                                    if is_live { tail_read = Some(live_batch::Readback::Screenshot); }
                                     result
                                 }
                                 (_, Err(error)) => (false, error),
@@ -2451,9 +2447,7 @@ async fn execute_loop(
                             match actions::snapshot(last_obs.as_ref(), &args) {
                                 Ok(obs) => {
                                     let result = actions::run(&desktop, Some(app.clone()), stop, &c.name, &args, obs).await;
-                                    if is_live && result.0 {
-                                        refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
-                                    }
+                                    if is_live { tail_read = Some(live_batch::Readback::Screenshot); }
                                     if c.name == "window_control" || !result.0 {
                                         last_obs = None;
                                     }
@@ -2882,9 +2876,15 @@ async fn execute_loop(
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
-                    if ok && surface.is_some() && let Some(options) = tail_read {
-                        refresh = Some(LiveCheckpoint::read_window(
-                            format!("call_live_readback_{}_{steps}", checkpoint.generation), target_app, options));
+                    if ok && surface.is_some() && let Some(read) = tail_read {
+                        match read {
+                            live_batch::Readback::Screenshot => {
+                                last_obs = None;
+                                frame_after = Some(started + applied_at);
+                            }
+                            live_batch::Readback::Observe(options) => refresh = Some(LiveCheckpoint::read_window(
+                                format!("call_live_readback_{}_{steps}", checkpoint.generation), target_app, options)),
+                        }
                     }
                     if is_live && ok && handoff && step.number>0
                         && step.number<step.total && idx+1==calls.len() {
