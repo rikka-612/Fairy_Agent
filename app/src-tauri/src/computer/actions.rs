@@ -534,10 +534,10 @@ fn screen_point(geometry: WindowGeometry, x: f64, y: f64) -> (f64, f64) {
 fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, String> {
     let position = |x, y| point(name, args, geometry, x, y);
     match name {
-        "click" => {
+        "click" | "double_click" | "right_click" => {
             let (x, y) = position("x", "y")?;
-            let button = args["button"].as_str().unwrap_or("left");
-            let count = args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32;
+            let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
+            let count = if name == "double_click" { 2 } else { args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32 };
             platform::click(input, x, y, button, count)?;
         }
         "drag" => {

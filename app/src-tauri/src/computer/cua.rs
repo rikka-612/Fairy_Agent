@@ -294,6 +294,14 @@ impl Capture {
     }
 }
 
+// A local preview spans the window. A driver screenshot can omit its borders.
+fn pointer_geometry(obs: &Observation, mut current: WindowGeometry) -> WindowGeometry {
+    if obs.capture.window_pixels().is_none() && let Some((x, y, w, h)) = obs.capture.bounds {
+        current.rect = (x + current.rect.0 - obs.geometry.rect.0, y + current.rect.1 - obs.geometry.rect.1, w, h);
+    }
+    current
+}
+
 fn image(reply: &Value) -> Result<String, String> {
     reply["content"]
         .as_array()
@@ -370,9 +378,24 @@ fn bound_click(step: &Value) -> bool {
         && step.get("click").or_else(|| step.get("args")).is_some_and(|p| p.get("capture_id").is_some())
 }
 
-fn path_drag(step: &Value) -> Option<&Value> {
-    if step_tool(step.as_object()?)? != "drag" { return None; }
-    step.get("drag").or_else(|| step.get("args")).filter(|p| p.get("points").is_some())
+fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Value)> {
+    let tool = step_tool(step.as_object()?)?;
+    let p = step.get(tool).or_else(|| step.get("args"))?;
+    if tool == "drag" && p.get("points").is_some_and(|v| v.as_array().is_none_or(|a| a.len() != 2)) {
+        return Some((tool, p));
+    }
+    // Selectors, conditions and extended gestures need the driver.
+    if !cfg!(windows) || p.get("delivery_mode").unwrap_or(mode) != "foreground"
+        || step.get("wait_for").is_some() || step.get("expect").is_some() || p.get("modifier").is_some() {
+        return None;
+    }
+    match tool {
+        "click" | "double_click" | "right_click" if p.get("x").is_some() && p.get("y").is_some()
+            && p.get("name").is_none() && p.get("element_token").is_none() => Some((tool, p)),
+        "drag" if p.get("duration_ms").is_none() && p.get("steps").is_none()
+            && p.get("button").is_none_or(|b| b == "left") => Some((tool, p)),
+        _ => None,
+    }
 }
 
 fn sends_escape(step: &Value) -> bool {
@@ -1226,17 +1249,17 @@ impl Driver {
         Ok(())
     }
 
-    // Both batch paths send the driver's native tool arguments. Bind points
-    // before sending anything. Subsequent clicks also need a fresh binding
-    // immediately before dispatch because a driver input invalidates its ID.
+    // Keep local input relative to the observed image throughout the batch.
     async fn driver_steps(
         &self, obs: &Observation, args: &Value, stop: &AtomicBool,
     ) -> Result<(Value, bool, Vec<usize>), String> {
         let (mut payload, foreground) = prepare_run_steps(obs, args)?;
         let mut fresh = None;
+        let mode = payload["delivery_mode"].clone();
         let steps = payload["steps"].as_array_mut().unwrap();
         let mut repeats = vec![1; steps.len()];
         for (i, step) in steps.iter_mut().enumerate() {
+            if local_pointer(step, &mode).is_some() { continue; }
             let Some((tool, params)) = step_tool_and_params(step)? else { continue };
             if obs.target.is_desktop() {
                 params.insert("scope".into(), json!("desktop"));
@@ -1247,8 +1270,6 @@ impl Driver {
                     continue;
                 }
                 "drag" => {
-                    // Two points use the driver's ordinary drag. A longer path stays
-                    // in window coordinates until the single foreground gesture.
                     if let Some(points) = params.get("points") {
                         let Some([a, b]) = points.as_array().map(Vec::as_slice) else { continue };
                         let coords = [a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone()];
@@ -1345,7 +1366,8 @@ impl Driver {
                 }
             }
             payload["steps"] = json!([step]);
-            if cadence.sent.is_some() && bound_click(step) {
+            let pointer = local_pointer(step, &payload["delivery_mode"]);
+            if cadence.sent.is_some() && pointer.is_none() && bound_click(step) {
                 // Recompute from the original 0..1000 point, never rounded pixels.
                 if original.is_none() {
                     original = Some(prepare_run_steps(obs, args).map_err(|e| not_sent(&e))?.0);
@@ -1413,12 +1435,12 @@ impl Driver {
                     rejected_before_execution:false,expect_passed:false,observation:None});
             }
             let input = ForegroundInput { target: obs.target, stop };
-            let local = match path_drag(step) {
-                Some(params) => {
+            let local = match pointer {
+                Some(("drag", params)) if params.get("points").is_some() => {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
                         return Err(not_sent("多点拖动需要 foreground。"));
                     }
-                    let path = screen_path(&params["points"], obs.geometry).map_err(not_sent)?;
+                    let path = screen_path(&params["points"], pointer_geometry(obs, obs.geometry)).map_err(not_sent)?;
                     Some(platform::drag_path(input, &path).map(|()| {
                         let (x, y) = path[0];
                         let (u, v) = path[path.len() - 1];
@@ -1426,11 +1448,13 @@ impl Driver {
                     }))
                 }
                 #[cfg(windows)]
+                Some((name, params)) => Some(foreground_action(input, pointer_geometry(obs, obs.geometry), name, params)),
+                #[cfg(windows)]
                 None if live.is_some() && (!last || more) && !escape && foreground =>
                     simple_key(step, &payload["delivery_mode"])
                         .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
                         .map(|key| platform::send_hotkey(input, &key, &[]).map(|()| "已发送。".into())),
-                None => None,
+                _ => None,
             };
             if let Some(sent) = local {
                 let detail = sent.map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
@@ -1474,7 +1498,7 @@ impl Driver {
         }
         let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop).await?;
         if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().enumerate()
-            .any(|(i, s)| path_drag(s).is_some() || i > 0 && bound_click(s)) {
+            .any(|(i, s)| local_pointer(s, &payload["delivery_mode"]).is_some() || i > 0 && bound_click(s)) {
             return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground, repeats)).await;
         }
         let _lease = if needs_foreground {
@@ -1881,6 +1905,13 @@ async fn execute(
         return Ok(action_result(
             platform::hover(ForegroundInput { target, stop }, x, y).map(|_| "已移动指针".into()),
         ));
+    }
+    #[cfg(windows)]
+    if let Some(lease) = lease.as_mut() && matches!(name, "click" | "drag") {
+        lease.raise(target, !target.is_desktop())?;
+        let current = current_geometry(target, geometry)?;
+        return Ok(action_result(foreground_action(ForegroundInput { target, stop },
+            pointer_geometry(obs, current), name, args)));
     }
     let steps = plan(obs, name, args, foreground)?;
     if let Some(lease) = lease.as_mut() {
@@ -2368,13 +2399,51 @@ mod tests {
         let (batch, fg, counts) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
         assert!(fg);
         assert_eq!(counts, [1]);
-        let p = &path_drag(&batch["steps"][0]).unwrap()["points"];
+        let p = &local_pointer(&batch["steps"][0], &batch["delivery_mode"]).unwrap().1["points"];
         assert_eq!(screen_path(p, obs.geometry).unwrap(), [
             (-300.,30.), (-200.,280.), (499.,529.), (-300.,30.)
         ]);
         for bad in [json!([]), json!([[1,2]]), json!([[0,0],[1],[2,2]]), json!([[0,0],[1,-2],[2,2]])] {
             assert!(screen_path(&bad, obs.geometry).is_err());
         }
+    }
+
+    #[test]
+    fn pointer_uses_the_bounds_of_the_displayed_frame() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry.rect = (475., 138., 2560., 1600.);
+        obs.capture = Capture { id: "crop".into(), width: 1568, height: 981,
+            bounds: Some((486., 138., 2538., 1589.)), ..Default::default() };
+        let mut args = json!({"steps":[{"click":{"x":765,"y":465}},
+            {"drag":{"points":[[765,465],[835,535]]}}]});
+        crate::computer::live_batch::from_pixels("run_steps", &mut args, obs.live_size());
+        let geometry = pointer_geometry(&obs, obs.geometry);
+        let start = point("click", &args["steps"][0]["click"], geometry, "x", "y").unwrap();
+        assert_eq!((start.0.round(), start.1.round()), (1724., 891.));
+        assert_eq!(screen_path(&args["steps"][1]["drag"]["points"], geometry).unwrap()[0], start);
+        obs.capture.bound_pixels = Some((1600, 1000));
+        assert_eq!(pointer_geometry(&obs, obs.geometry), obs.geometry);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn foreground_points_need_no_driver_frame_after_a_selector() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let args = json!({"delivery_mode":"foreground","steps":[
+            {"click":{"name":"Shape"}}, {"click":{"x":500,"y":100,"button":"right"}},
+            {"tool":"drag","args":{"points":[[10,20],[30,40]]}},
+            {"drag":{"points":[[10,20],[30,40],[90,80]]}},
+            {"drag":{"from_x":10,"from_y":20,"to_x":30,"to_y":40}},
+            {"double_click":{"x":500,"y":200}}, {"right_click":{"x":500,"y":300}}
+        ]});
+        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(batch["steps"], args["steps"]);
+        for (i, step) in batch["steps"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(local_pointer(step, &batch["delivery_mode"]).is_some(), i != 0);
+        }
+        assert!(local_pointer(&batch["steps"][2], &json!("background")).is_none());
+        assert!(local_pointer(&json!({"click":{"x":1,"y":2},"expect":{"text":"ok"}}),
+            &batch["delivery_mode"]).is_none());
     }
 
     #[tokio::test]

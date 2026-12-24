@@ -1,5 +1,5 @@
 //! Windows Computer Use backend: UI Automation (`IUIAutomation`), window-only screenshots
-//! (`context::win::window_image`), Win32 `SendInput` + `SetCursorPos` (DPI / multi-monitor safe),
+//! (`context::win::window_image`), Win32 `SendInput` (DPI / multi-monitor safe),
 //! clipboard, and app/URL launch.
 //!
 //! Nothing here goes through `cmd.exe` or PowerShell: apps and URLs are opened with
@@ -100,7 +100,6 @@ unsafe extern "system" {
     fn GetDpiForSystem() -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
-    fn SetCursorPos(x: i32, y: i32) -> i32;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
     fn IsIconic(hwnd: *mut c_void) -> i32;
@@ -783,11 +782,17 @@ fn check_cursor(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String
     check_pointer(input, x, y)
 }
 
-fn move_pointer(x: f64, y: f64) -> Result<(), String> {
-    if unsafe { SetCursorPos(x.round() as i32, y.round() as i32) } == 0 {
-        return Err("系统拒绝了指针移动".into());
-    }
-    Ok(())
+fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    check_pointer(input, x, y)?;
+    // Send the first move through the input queue too. Aim at the pixel center.
+    let absolute = |p: f64, origin, size| unsafe {
+        ((p.round() - GetSystemMetrics(origin) as f64 + 0.5) * 65536.0 / GetSystemMetrics(size) as f64) as i32
+    };
+    let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+        | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
+    event.u.mi.dx = absolute(x, SM_XVIRTUALSCREEN.0, SM_CXVIRTUALSCREEN.0);
+    event.u.mi.dy = absolute(y, SM_YVIRTUALSCREEN.0, SM_CYVIRTUALSCREEN.0);
+    send_inputs(&[event])
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -1340,8 +1345,7 @@ pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, co
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
-    check_pointer(input, x, y)?;
-    move_pointer(x, y)?;
+    move_pointer(input, x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     for _ in 0..count.max(1) {
         check_cursor(input, x, y)?;
@@ -1352,9 +1356,7 @@ pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, co
 }
 
 pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    check_pointer(input, x, y)?;
-    move_pointer(x, y)?;
-    Ok(())
+    move_pointer(input, x, y)
 }
 
 /// Prefer a running application, then resolve an installed one without changing the
@@ -1400,31 +1402,14 @@ fn open_receipt(path: &str) -> String {
 }
 
 pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
-    let multi = path.len() > 2;
-    let bounds = multi.then(|| unsafe {
-        (GetSystemMetrics(SM_XVIRTUALSCREEN.0), GetSystemMetrics(SM_YVIRTUALSCREEN.0),
-         GetSystemMetrics(SM_CXVIRTUALSCREEN.0), GetSystemMetrics(SM_CYVIRTUALSCREEN.0))
-    });
-    let move_to = |x, y| {
-        check_pointer(input, x, y)?;
-        let Some((left, top, w, h)) = bounds else { return move_pointer(x, y); };
-        // Paint can miss the first stroke when SetCursorPos moves onto the canvas.
-        let absolute = |p: f64, origin: i32, size: i32|
-            ((p.round() - origin as f64 + 0.5) * 65536.0 / size as f64) as i32;
-        let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
-            | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
-        event.u.mi.dx = absolute(x, left, w);
-        event.u.mi.dy = absolute(y, top, h);
-        send_inputs(&[event])
-    };
     let (fx, fy) = path[0];
-    move_to(fx, fy)?;
+    move_pointer(input, fx, fy)?;
     std::thread::sleep(std::time::Duration::from_millis(25));
     check_cursor(input, fx, fy)?;
     send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
     let movement = (|| {
-        if multi {
-            return path[1..].iter().try_for_each(|&(x, y)| move_to(x, y));
+        if path.len() > 2 {
+            return path[1..].iter().try_for_each(|&(x, y)| move_pointer(input, x, y));
         }
         let (tx, ty) = path[1];
         let mut previous = (fx, fy);
@@ -1434,7 +1419,7 @@ pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Resu
             let x = fx + (tx - fx) * t;
             let y = fy + (ty - fy) * t;
             check_cursor(input, previous.0, previous.1)?;
-            move_to(x, y)?;
+            move_pointer(input, x, y)?;
             previous = (x, y);
             std::thread::sleep(std::time::Duration::from_millis(14));
         }
@@ -1445,8 +1430,7 @@ pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Resu
 }
 
 pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
-    check_pointer(input, x, y)?;
-    move_pointer(x, y)?;
+    move_pointer(input, x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     // Positive `dy` scrolls down; Win32 WHEEL_DELTA is negative for scrolling down.
     if dy != 0 {
