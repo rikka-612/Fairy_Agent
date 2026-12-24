@@ -17,6 +17,7 @@ struct Decision {
     #[serde(skip)]
     direct: realtime::Direct,
     omni: Option<bool>,
+    answer: Option<bool>,
     responsive: Option<bool>,
     action: Option<Action>,
     #[serde(default)]
@@ -26,7 +27,7 @@ struct Decision {
 }
 
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话，桌面执行器负责操作电脑。语音转写可能有误，保留用户指定的数字、标识和原文。
-只输出本次变化的 JSON。旁聊和噪声返回 {}。reply 是直接给用户的答复，不会执行操作。
+只输出本次变化的 JSON。旁聊和噪声返回 {}。操作请求用行动回应，不复述安排或确认完成。只有用户确实提问时才用 reply 直接回答。需要执行任务才能回答的问题，可在任务中设置 answer 为 true，让结果作为答复。
 新任务 {"create":["用户要求"]} 排在前面。修改任务 {"task":任务编号,"add":["新增要求"],"withdraw":[撤销的要求编号]}。未改动的项保留。unmet 为用户已同意不做的项 [{"id":要求编号,"reason":"原因"}]。
 order 调整已有任务的编号顺序，references 是素材来源任务编号。action 是字符串，pause 暂停、cancel 取消、resume 继续。task 是任务编号，省略时指当前任务。requirement_id 是任务内的要求编号。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
 
@@ -243,8 +244,9 @@ impl Session {
                     return Some(error);
                 }
             };
-            if let Some(omni) = d.omni && let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
-                j.omni = omni;
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                if let Some(omni) = d.omni { j.omni = omni; }
+                if let Some(answer) = d.answer { j.answer = answer; }
             }
             if self.current().is_some_and(|j| j.id == id) && let Some(line) = self.inbox.as_mut() {
                 line.direct = d.direct;
@@ -265,12 +267,13 @@ impl Session {
             Some(Action::Pause | Action::Cancel) if current.is_none() => "当前没有进行中的任务。",
             Some(Action::Pause) => {
                 self.park(current, Phase::Paused);
-                "已暂停，进度已保留。"
+                ""
             }
             Some(Action::Cancel) => {
                 self.park(current, Phase::Cancelled);
-                "已取消当前任务。"
+                ""
             }
+            _ if task.is_some() => "",
             _ => d.reply.trim(),
         };
         if reply.is_empty() { return None; }
@@ -294,6 +297,7 @@ fn omni_settings() -> Value {
             "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
                 "create":list("新任务要求","string"),
+                "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
                 "omni":{"type":"boolean","description":"true 由千问持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
                 "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
                 "responsive":crate::computer::live_todo::responsive_schema(),
@@ -319,7 +323,6 @@ struct OmniTurn {
     response_id: String,
     response: Option<Value>,
     target: Option<crate::computer::WindowTarget>,
-    screen: Option<realtime::Screen>,
 }
 
 impl OmniTurn {
@@ -359,7 +362,6 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     let mut decisions = Vec::new();
     let mut calls = Vec::new();
     let mut receipts = Vec::new();
-    let reply = realtime::message_text(output);
     for item in output.as_array().into_iter().flatten() {
         if item["type"] == "function_call" {
             let result = match realtime::pointer(item) {
@@ -386,11 +388,14 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
             receipts.push((&item["call_id"], result));
         }
     }
-    if !reply.is_empty() || !calls.is_empty() {
+    if !calls.is_empty() {
         if decisions.is_empty() { decisions.push(Decision::default()); }
-        let d = decisions.last_mut().unwrap();
-        d.reply = reply;
-        d.direct.calls = calls;
+        decisions.last_mut().unwrap().direct.calls = calls;
+    } else if receipts.is_empty() {
+        let reply = realtime::message_text(output);
+        if !reply.trim().is_empty() {
+            decisions.push(Decision { reply, ..Default::default() });
+        }
     }
     (decisions, receipts)
 }
@@ -490,7 +495,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，和用户对话，可在所见窗口点击、滚动，或通过 update_tasks 调整任务、与执行 Agent 交接。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动，或通过 update_tasks 调整任务、与执行 Agent 交接。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -528,15 +533,14 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame
                     && let Some(w) = crate::computer::live_front()
-                    && let Some((frame, screen)) = live::vision(app).and_then(|v| v.speech_frame(w))
+                    && let Some(frame) = live::vision(app).and_then(|v| v.speech_frame(w))
                 {
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
-                    if frame != last_frame || turn.screen != Some(screen) {
+                    if frame != last_frame || turn.target != Some(w) {
                         write!(json!({"type":"input_image_buffer.append","image":frame}));
                         log.event("omni_frame",json!({"bytes":frame.len(),"target":trace::window(Some(w))}));
                         last_frame = frame;
                         turn.target = Some(w);
-                        turn.screen = Some(screen);
                     }
                 }
                 continue;
@@ -573,7 +577,6 @@ pub(crate) async fn omni(
         if !finished { continue; }
         let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         for d in &mut decisions {
-            d.direct.screen = turn.screen;
             for call in &mut d.direct.calls {
                 delivered.push(call.receipt());
             }
@@ -698,24 +701,62 @@ mod tests {
     }
 
     #[test]
+    fn action_receipts_stay_internal_and_failed_actions_still_surface() {
+        let mut s = Session::new(17, "Edge".into());
+        let output = json!([
+            {"type":"message","content":[{"text":"好，我现在帮你打开。"}]},
+            {"type":"function_call","name":"click","arguments":r#"{"name":"详情"}"#,"call_id":"click"}
+        ]);
+        s.queue_turn("mic","打开详情".into(),None,omni_output(&output).0);
+        assert!(s.apply_ready().is_none());
+        let run = s.poll().unwrap();
+        s.finish(run, Ok("已发送点击".into()));
+        assert!(s.view().feedback.is_empty());
+        let next = s.hear("keyboard","打开设置".into(),None).unwrap();
+        assert!(next.context["last_reply"].is_null());
+        assert_eq!(next.context["last_result"]["result"], "已发送点击");
+        let (_, notice) = s.resolve_voice(next.id, Ok(r#"{"create":["打开设置"],"reply":"好的"}"#));
+        assert!(notice.is_none());
+        let run = s.poll().unwrap();
+        s.finish(run, Err("没有匹配的控件".into()));
+        assert_eq!(s.view().feedback, "没有匹配的控件");
+    }
+
+    #[test]
+    fn delegated_question_shows_the_answer_without_acknowledging_the_work() {
+        let mut s = Session::new(17, "Edge".into());
+        let change = call(r#"{"create":["查询下载进度"],"answer":true}"#);
+        s.queue_turn("mic","下载到多少了？".into(),None,omni_output(&change).0);
+        assert!(s.apply_ready().is_none());
+        let run = s.poll().unwrap();
+        s.finish(run, Ok("进度是 60%".into()));
+        assert_eq!(s.view().feedback, "进度是 60%");
+        let next = s.hear("keyboard","暂停下载".into(),None).unwrap();
+        s.resolve_voice(next.id, Ok(r#"{"task":1,"add":["暂停下载"]}"#));
+        let run = s.poll().unwrap();
+        s.finish(run, Ok("下载已暂停".into()));
+        assert!(s.view().feedback.is_empty());
+    }
+
+    #[test]
     fn omni_pointer_uses_one_writer_and_cannot_replay_after_interruption() {
         let (mut s, previous) = start();
         let reply = json!([
-            {"type":"function_call","name":"scroll","arguments":r#"{"delta_y":-240}"#,"call_id":"s"},
-            {"type":"function_call","name":"click","arguments":r#"{"x":10,"y":55}"#,"call_id":"c"}
+            {"type":"function_call","name":"scroll","arguments":r#"{"direction":"up","amount":2}"#,"call_id":"s"},
+            {"type":"function_call","name":"click","arguments":r#"{"name":"下一页"}"#,"call_id":"c"}
         ]);
         let (d, immediate) = omni_output(&reply);
         assert!(immediate.is_empty());
-        s.queue_turn("mic","往上滚再点这里".into(),None,d);
+        s.queue_turn("mic","往上滚再点下一页".into(),None,d);
         s.apply_ready();
         assert!(previous.stop.load(Ordering::SeqCst));
         assert!(s.poll().is_none());
         s.finish(previous, Ok("过期的结论".into()));
         let run = s.poll().unwrap();
         assert!(run.direct.standalone);
-        assert_eq!(run.direct.calls[0].args, json!({"delta_y":-240}));
-        assert_eq!(run.direct.calls[1].args, json!({"x":10,"y":55}));
-        assert_eq!(run.goal,"往上滚再点这里");
+        assert_eq!(run.direct.calls[0].args, json!({"direction":"up","amount":2}));
+        assert_eq!(run.direct.calls[1].args, json!({"name":"下一页"}));
+        assert_eq!(run.goal,"往上滚再点下一页");
         assert!(s.dispatch_ready(&run.key).unwrap());
         s.park(Some(run.checkpoint.todo.task), Phase::Paused);
         assert!(s.dispatch_ready(&run.key).is_err());
@@ -748,7 +789,7 @@ mod tests {
 
     #[test]
     fn omni_invalid_actions_never_reach_the_task_queue() {
-        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3}"#), ("run_steps","{}"), ("type_text","{}")] {
+        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3,"y":20}"#), ("click",r#"{"name":" "}"#), ("run_steps","{}"), ("type_text","{}")] {
             let calls = json!([{"type":"function_call","name":name,"arguments":args,"call_id":"bad"}]);
             let (changes, receipts) = omni_output(&calls);
             assert!(changes.is_empty());
@@ -907,7 +948,7 @@ mod tests {
         assert_eq!(s.apply_ready().unwrap(), "正在保存");
         assert!(s.dispatch_ready(&r.key).unwrap());
         s.queue_turn("mic", "先停下".into(), None, omni_output(&call(r#"{"action":"pause"}"#)).0);
-        s.apply_ready();
+        assert!(s.apply_ready().is_none());
         assert!(s.dispatch_ready(&r.key).is_err());
         s.finish(r, Ok("过期答复".into()));
         assert!(s.poll().is_none());
@@ -1009,24 +1050,24 @@ mod tests {
         let r = s.poll().unwrap();
         assert_eq!(r.goal, "打开清华邮箱");
         s.finish(r, Ok("已打开邮箱页面".into()));
-        let ask = s.hear("mic", "登录吧".into(), None).unwrap();
-        s.resolve_voice(ask.id, Ok(r#"{"reply":"我这就点登录"}"#));
+        let ask = s.hear("mic", "打开了什么".into(), None).unwrap();
+        s.resolve_voice(ask.id, Ok(r#"{"reply":"清华邮箱的登录页"}"#));
         let next = s.hear("keyboard", "直接点登录".into(), None).unwrap();
         let history = &next.context["user_history"];
         assert_eq!(history[0]["text"], "打开清华油箱");
         assert!(history[0]["source"].as_str().unwrap().contains("识别错误"));
-        assert_eq!(history[1]["text"], "登录吧");
-        assert_eq!(next.context["last_reply"]["reply"], "我这就点登录");
+        assert_eq!(history[1]["text"], "打开了什么");
+        assert_eq!(next.context["last_reply"]["reply"], "清华邮箱的登录页");
         assert_eq!(next.context["last_result"]["result"], "已打开邮箱页面");
         s.resolve_voice(next.id, Ok(r#"{"create":["点击登录按钮"]}"#));
         let task = s.poll().unwrap();
         let mut input = vec![];
         task.checkpoint.todo.remind(&mut input, "Edge", "");
         let text = input[0]["content"].as_str().unwrap();
-        assert!(text.find("打开清华油箱").unwrap() < text.find("登录吧").unwrap());
-        assert!(text.find("登录吧").unwrap() < text.find("直接点登录").unwrap());
+        assert!(text.find("打开清华油箱").unwrap() < text.find("打开了什么").unwrap());
+        assert!(text.find("打开了什么").unwrap() < text.find("直接点登录").unwrap());
         assert!(text.contains("语音转写，可能存在识别错误") && text.contains("键盘输入"));
-        assert!(text.contains("已打开邮箱页面") && !text.contains("我这就点登录"));
+        assert!(text.contains("已打开邮箱页面") && !text.contains("清华邮箱的登录页"));
         assert_eq!(task.checkpoint.todo.items.pending(), "点击登录按钮");
     }
 

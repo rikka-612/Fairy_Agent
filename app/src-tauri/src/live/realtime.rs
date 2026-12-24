@@ -1,5 +1,5 @@
 //! The voice connection and a short, task-scoped visual turn share pointer tools.
-use crate::computer::{WindowGeometry, WindowTarget};
+use crate::computer::WindowTarget;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{
@@ -22,54 +22,26 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
 
 pub(super) fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"点击所见窗口。图片左上角为 (0,0)，右下角为 (1000,1000)。返回实际操作回执。",
+        "name":"click","description":"按名称或简短描述点击控件，返回操作回执。",
         "parameters":{"type":"object","properties":{
-            "x":{"type":"number"},"y":{"type":"number"}
-        },"required":["x","y"]}
+            "name":{"type":"string","description":"要操作的控件名称或描述"}
+        },"required":["name"]}
     }})
 }
 
 pub(super) fn scroll() -> Value {
     json!({"type":"function","function":{
-        "name":"scroll","description":"滚动所见窗口。delta_y 正数向下、负数向上，delta_x 正数向右、负数向左，120 为一格。可指定滚动位置，图片左上到右下各轴 0–1000。",
+        "name":"scroll","description":"滚动当前窗口。",
         "parameters":{"type":"object","properties":{
-            "delta_y":{"type":"integer"},"delta_x":{"type":"integer"},
-            "x":{"type":"number"},"y":{"type":"number"}
-        }}
+            "direction":{"type":"string","description":"滚动方向 up、down、left 或 right"},
+            "amount":{"type":"integer","description":"滚动格数，可省略"}
+        },"required":["direction"]}
     }})
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Screen {
-    pub target: WindowTarget,
-    pub geometry: WindowGeometry,
-    pub pixels: (u32, u32),
-    pub padded: (u32, u32),
-}
-
-impl Screen {
-    // Only the unpadded part of the transmitted preview maps to the window.
-    pub(crate) fn step(self, call: &Pointer) -> Result<Value, String> {
-        let mut args = call.args.clone();
-        for (axis, original, padded) in
-            [("x", self.pixels.0, self.padded.0), ("y", self.pixels.1, self.padded.1)]
-        {
-            if let Some(v) = args.get_mut(axis) {
-                let n = v.as_f64().ok_or("坐标无效")? * padded as f64 / original as f64;
-                if !(0.0..=1000.0).contains(&n) {
-                    return Err("坐标超出窗口画面".into());
-                }
-                *v = json!(n);
-            }
-        }
-        Ok(json!({(call.name):args}))
-    }
 }
 
 #[derive(Default)]
 pub(crate) struct Direct {
     pub calls: Vec<Pointer>,
-    pub screen: Option<Screen>,
     pub standalone: bool,
 }
 
@@ -88,19 +60,17 @@ pub(super) fn pointer(item: &Value) -> Result<Option<Pointer>, String> {
     };
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
-    let mut params = json!({"x":args["x"],"y":args["y"]});
-    if name == "click" {
-        if !(args["x"].is_number() && args["y"].is_number()) {
-            return Err("点击缺少坐标".into());
-        }
+    let params = if name == "click" {
+        let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少控件名称")?;
+        json!({"name":label})
     } else {
-        if args["delta_y"].as_i64().is_none() && args["delta_x"].as_i64().is_none() {
-            return Err("缺少滚动距离".into());
+        let direction = args["direction"].as_str().ok_or("缺少滚动方向")?;
+        let mut params = json!({"direction":direction});
+        if let Some(amount) = args.get("amount") {
+            params["amount"] = amount.clone();
         }
-        params["delta_x"] = args["delta_x"].clone();
-        params["delta_y"] = args["delta_y"].clone();
-    }
-    params.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        params
+    };
     Ok(Some(Pointer { name, args: params, id: item["call_id"].clone(), reply: None }))
 }
 
@@ -155,7 +125,7 @@ pub(super) fn local_settings(goal: &str) -> Value {
     json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
         "video":{"input":{"representation_compact":"normal"}},
-        "instructions":format!("你是 Fairy，正在处理当前窗口的局部目标。每轮是当前画面。点击、滚动返回输入回执和新画面，页面可能还在加载。纯文字答复是本段最终结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
+        "instructions":format!("你是 Fairy，正在处理当前窗口的局部目标。每轮是当前画面。可按名称点击控件或按方向滚动，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
         "tools":[click(),scroll(),{"type":"function","function":{
             "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
             "parameters":{"type":"object","properties":{
@@ -215,7 +185,7 @@ pub(crate) async fn local(
     loop {
         live::wait_dispatch(app, key).await?;
         let capture = std::time::Instant::now();
-        let (image, screen) = vision.next_frame(target, after).await?;
+        let image = vision.next_frame(target, after).await?;
         after = std::time::Instant::now();
         let capture_ms = capture.elapsed().as_millis();
         send!(silence);
@@ -270,7 +240,7 @@ pub(crate) async fn local(
             }
             let result = match pointer(item) {
                 Ok(Some(call)) => {
-                    let result = call.apply(app, key, stop, Some(screen), receipt).await;
+                    let result = call.apply(app, key, stop, Some(target), goal, receipt).await;
                     after = std::time::Instant::now();
                     let value = receipt.lock().unwrap().clone();
                     if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -307,16 +277,18 @@ impl Pointer {
         app: &tauri::AppHandle,
         key: &str,
         stop: &std::sync::atomic::AtomicBool,
-        screen: Option<Screen>,
+        target: Option<WindowTarget>,
+        goal: &str,
         receipt: &std::sync::Mutex<Value>,
     ) -> Result<String, String> {
         use crate::live;
         let trace = live::Trace::run(Some(key));
+        let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
         trace.record("omni_action", json!({"tool":self.name}), || json!({"args":self.args}));
-        let result = match (live::vision(app), screen) {
-            (Some(v), Some(screen)) => v.pointer(app, key, stop, screen, &self).await,
-            _ => Err("本轮未取得窗口画面，操作未发送".into()),
+        let result = match (live::vision(app), target) {
+            (Some(v), Some(target)) => v.pointer(app, key, stop, target, goal, &self).await,
+            _ => Err("本轮没有绑定前台窗口，操作未发送".into()),
         };
         let ok = result.is_ok();
         let text = match &result {
@@ -324,7 +296,11 @@ impl Pointer {
         };
         let value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
         *receipt.lock().unwrap() = value.clone();
-        trace.record("omni_action_result", json!({"tool":self.name,"ok":ok}), || value.clone());
+        trace.record(
+            "omni_action_result",
+            json!({"tool":self.name,"ok":ok,"duration_ms":started.elapsed().as_millis()}),
+            || value.clone(),
+        );
         live::step(app, key, self.name, Some(ok));
         if let Some(reply) = self.reply {
             let _ = reply.send(value);
@@ -336,12 +312,6 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn click_at(y: i32) -> Pointer {
-        pointer(&json!({"name":"click","call_id":"p","arguments":json!({"x":500,"y":y}).to_string()}))
-            .unwrap()
-            .unwrap()
-    }
-
     #[test]
     fn text_finishes_a_local_turn_unless_the_model_is_calling_a_tool() {
         let message = json!({"type":"message","content":[{"text":"已进入"},{"text":"入门页"}]});
@@ -352,27 +322,25 @@ mod tests {
     }
 
     #[test]
-    fn click_transmits_only_image_coordinates() {
-        let args = json!({"x":300,"y":720,"name":"下一个","role":"button"});
-        let call = pointer(&json!({"name":"click","arguments":args.to_string()})).unwrap().unwrap();
-        assert_eq!(call.args, json!({"x":300,"y":720}));
-    }
-
-    #[test]
-    fn thin_window_excludes_speech_preview_padding() {
-        let screen = Screen {
-            target: WindowTarget { pid: 4, id: 1 },
-            geometry: WindowGeometry { rect: (55., 10., 3200., 96.), scale: 1. },
-            pixels: (3200, 96),
-            padded: (3200, 200),
+    fn targets_are_semantic_even_if_extra_coordinates_are_present() {
+        let call = |name: &str, args: Value| {
+            pointer(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
         };
-        assert_eq!(screen.step(&click_at(240)).unwrap(), json!({"click":{"x":500.0,"y":500.0}}));
-        assert!(screen.step(&click_at(600)).is_err());
+        let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
+        assert_eq!(click.args, json!({"name":"右侧的预览"}));
+        let scroll = call("scroll", json!({"direction":"down","x":2,"y":3}));
+        assert_eq!(scroll.args, json!({"direction":"down"}));
+        for schema in [super::click(), super::scroll()] {
+            let properties = &schema["function"]["parameters"]["properties"];
+            assert!(properties.get("x").is_none() && properties.get("y").is_none());
+        }
     }
 
     #[tokio::test]
     async fn tool_outputs_carry_real_receipts_and_report_dropped_work() {
-        let mut click = click_at(350);
+        let mut click = pointer(&json!({"name":"click","call_id":"p","arguments":r#"{"name":"确定"}"#}))
+            .unwrap()
+            .unwrap();
         let first = click.receipt();
         let second = click.receipt();
         click.reply.take().unwrap().send(json!({"ok":false,"result":"窗口已切换"})).unwrap();

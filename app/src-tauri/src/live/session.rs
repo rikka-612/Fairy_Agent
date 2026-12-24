@@ -38,6 +38,7 @@ pub(crate) struct Card {
 struct Job {
     id: usize,
     omni: bool,
+    answer: bool,
     references: Vec<usize>,
     card: Card,
     history: LiveCheckpoint,
@@ -64,6 +65,7 @@ impl Job {
         Self {
             id,
             omni: false,
+            answer: false,
             references: Vec::new(),
             card,
             history,
@@ -282,7 +284,10 @@ impl Session {
         let j = self.jobs.iter_mut().find(|j| Some(j.id) == target)
             .ok_or("没有找到要修改或继续的任务。")?;
         if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
-        if !changes.add.is_empty() && j.terminal() { j.card.phase = Phase::Paused; }
+        if !changes.add.is_empty() && j.terminal() {
+            j.card.phase = Phase::Paused;
+            j.answer = false;
+        }
         j.history.todo.items.apply(changes);
         j.card.objective = j.history.todo.items.pending();
         j.card.result.clear();
@@ -314,7 +319,7 @@ impl Session {
             j.card.question.clear();
             j.card.result = summary.clone();
             j.history.release_task();
-            self.feedback = summary;
+            if j.card.phase == Phase::Partial { self.feedback = summary; }
             return None;
         }
         let others = self.jobs.iter().filter(|j| j.id != self.jobs[index].id && !j.terminal())
@@ -371,6 +376,7 @@ impl Session {
     fn park(&mut self, task: Option<usize>, phase: Phase) {
         if self.current().map(|j| j.id) == task {
             self.inbox = None;
+            self.feedback.clear();
             self.interrupt();
         }
         if let Some(j) = self.jobs.iter_mut().find(|j| Some(j.id) == task) {
@@ -392,7 +398,7 @@ impl Session {
             }));
             self.park(Some(task), Phase::Cancelled);
         }
-        self.feedback = "已停止。".into();
+        self.feedback.clear();
     }
 
     pub fn observed(&mut self, key: &str, name: &str) {
@@ -477,7 +483,9 @@ impl Session {
         if status == Phase::Question {
             j.card.question = text;
         } else {
-            self.feedback = text.clone();
+            if status != Phase::Done || j.answer {
+                self.feedback = text.clone();
+            }
             j.card.result = text;
         }
     }

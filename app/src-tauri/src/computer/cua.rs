@@ -1249,38 +1249,82 @@ impl Driver {
         self.capture_target(obs.target, None, Tree::FullText, None, true, Some(obs), stop).await
     }
 
-    async fn resolve_click(
-        &self, app: &AppHandle, task: &str, obs: &Observation, cadence: &Cadence,
-        params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
-    ) -> Result<(), String> {
+    pub(in crate::computer) async fn resolve_click(
+        &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
+        params: &mut serde_json::Map<String, Value>, stop: &AtomicBool, goal: Option<&str>,
+    ) -> Result<Option<Observation>, String> {
         use tauri::Manager;
-        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(()) };
+        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(None) };
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
-        let Some(route) = route else { return Ok(()) };
+        let Some(route) = route else { return Ok(None) };
 
         // A query or a previous input (including a streamed prefix) needs a fresh tree.
         let fresh;
-        let elements = if obs.capture.full_tree && cadence.sent.is_none() {
+        let elements = if obs.capture.full_tree && reuse {
             &obs.elements
         } else {
             fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
             &fresh.elements
         };
-        let mut criteria = json!({"none":"无匹配控件"});
-        for e in elements {
-            criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
+        // The Windows shell owns desktop icons, independently of the foreground window.
+        #[cfg(windows)]
+        let desktop = match goal.and_then(|_| platform::shell_window()).filter(|w| *w != obs.target) {
+            Some(w) => Some(self.observe_target(w, None, None, false, None, stop).await?),
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let desktop: Option<Observation> = None;
+        let mut state = json!({"name":name,"role":params.get("role")});
+        let mut questions = Vec::new();
+        // SystemOne allows 255 options per question. Each CUA tree contains at most 250
+        // elements. Keep tree-local IDs and ask for the click type in the same request.
+        let mut modes = std::collections::HashMap::new();
+        if let Some(goal) = goal {
+            state["goal"] = json!(goal);
+            let mut actions = json!({"none":"无匹配控件"});
+            for (scope, question, controls, shell) in [
+                ("window", "当前窗口中匹配点击目标的控件编号是什么？", Some(elements), false),
+                ("desktop", "Windows 桌面上匹配点击目标的控件编号是什么？", desktop.as_ref().map(|w| &w.elements), true),
+            ] {
+                let Some(controls) = controls else { continue };
+                let mut ids = json!({"none":"无匹配控件"});
+                for e in controls {
+                    let id = e.id.to_string();
+                    state[scope][&id] = json!(format!("{} {}", e.role, e.label));
+                    ids[id] = Value::Null;
+                }
+                questions.push((scope, question, ids));
+                for (count, action) in [(1, "单击"), (2, "双击")] {
+                    let id = modes.len().to_string();
+                    let surface = if shell { "Windows 桌面" } else { "当前窗口" };
+                    actions[&id] = json!(format!("{action}{surface}中的目标控件"));
+                    modes.insert(id, (scope, controls, Some(count), shell));
+                }
+            }
+            questions.push(("proposal", "与本次目标匹配的控件在哪里，用哪种点击方式？", actions));
+        } else {
+            let mut criteria = json!({"none":"无匹配控件"});
+            for e in elements {
+                criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
+            }
+            questions.push(("proposal", "哪个控件与目标匹配？", criteria));
         }
-        let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)),
-            &[("proposal", "哪个控件与目标匹配？")], json!({"name":name,"role":params.get("role")}), criteria).await?;
+        let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &questions, state).await?;
         let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
-        let id = choice.parse::<usize>().ok();
-        let selected = elements.iter().find(|e| Some(e.id) == id)
-            .ok_or_else(|| format!("没有匹配的控件「{name}」"))?;
+        let missing = || format!("没有匹配的控件「{name}」");
+        let (scope, controls, count, shell) = if goal.is_some() {
+            *modes.get(choice).ok_or_else(missing)?
+        } else {
+            ("proposal", elements, None, false)
+        };
+        let id = choices[scope].as_str().and_then(|s| s.parse().ok());
+        let selected = controls.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
+        if let Some(count) = count { params.insert("count".into(), json!(count)); }
         params.remove("name");
         params.remove("role");
         params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(())
+        Ok(desktop.filter(|_| shell))
     }
 
     // Keep local input relative to the observed image throughout the batch.
@@ -1430,7 +1474,7 @@ impl Driver {
             }
             if let (Some(app), Some((key, _))) = (app, live) {
                 if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])?
-                    && let Err(e) = self.resolve_click(app, key, obs, cadence, params, stop).await {
+                    && let Err(e) = self.resolve_click(app, key, obs, cadence.sent.is_none(), params, stop, None).await {
                     return Ok(rejected(&e));
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;

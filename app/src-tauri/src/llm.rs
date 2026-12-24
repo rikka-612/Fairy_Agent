@@ -1011,17 +1011,18 @@ impl Llm {
         questions: &[(&str, &str)], expected: &str, state: impl FnOnce() -> Option<Value>,
     ) -> Option<()> {
         let route = cfg.providers.get("systemone")?;
-        let answers = self.system_choices(route, trace, questions, state()?, json!({"是":null,"否":null})).await.ok()?;
+        let prompts: Vec<_> = questions.iter().map(|&(name, text)| (name, text, json!({"是":null,"否":null}))).collect();
+        let answers = self.system_choices(route, trace, &prompts, state()?).await.ok()?;
         questions.iter().all(|&(name, _)| answers[name] == expected).then_some(())
     }
 
     pub(crate) async fn system_choices(
         &self, route: &ProviderAccount, trace: crate::live::trace::Trace<'_>,
-        questions: &[(&str, &str)], state: Value, criteria: Value,
+        questions: &[(&str, &str, Value)], state: Value,
     ) -> Result<Value, String> {
         let started = std::time::Instant::now();
         let mut prompts = json!({});
-        for &(name, instructions) in questions {
+        for &(name, instructions, ref criteria) in questions {
             prompts[name] = json!({"type":"choice","instructions":instructions,"criteria":criteria});
         }
         let result = async {
@@ -1033,7 +1034,7 @@ impl Llm {
         }.await;
         let mut choices = json!({});
         if let Ok(response) = &result {
-            for &(name, _) in questions {
+            for &(name, _, _) in questions {
                 choices[name] = response["answers"][name]["choice"].clone();
             }
         }

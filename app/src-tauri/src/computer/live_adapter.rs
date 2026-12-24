@@ -314,7 +314,8 @@ async fn run_segment(
     if !direct.calls.is_empty() {
         let mut results = Vec::new();
         for call in direct.calls {
-            results.push(call.apply(app, &run.key, &run.stop, direct.screen, &run.checkpoint.receipt).await?);
+            results.push(call.apply(app, &run.key, &run.stop, run.checkpoint.turn.focus, &run.goal,
+                &run.checkpoint.receipt).await?);
         }
         let results = results.join("\n");
         if direct.standalone { return Ok(results); }

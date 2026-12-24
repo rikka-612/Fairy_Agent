@@ -181,44 +181,49 @@ impl Vision {
         }
     }
 
-    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<(String, crate::live::realtime::Screen)> {
-        let (target, geometry, _, image) = self.data.lock().unwrap().current.clone()?;
+    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<String> {
+        let (target, _, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
-        Self::preview(target, geometry, &image, 512)
+        Self::preview(&image, 512)
     }
 
     pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
-        screen: crate::live::realtime::Screen, call: &crate::live::realtime::Pointer) -> Result<String, String>
+        target: WindowTarget, goal: &str, call: &crate::live::realtime::Pointer) -> Result<String, String>
     {
-        let target = screen.target;
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
-        // This preview spans the whole window. The driver supplies its own
-        // capture when a step needs a driver-specific pixel space.
-        let mut capture = actions::Capture::default();
-        capture.bound_pixels = Some(screen.pixels);
         let obs = super::Observation {
-            target, geometry: screen.geometry, capture, snapshot_id: 0,
-            app_name: String::new(), window_title: String::new(), elements: vec![],
+            target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
+            snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
             image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
         };
-        let args = json!({"delivery_mode":"foreground","steps":[screen.step(call)?],"observe":false});
-        let outcome = self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?;
+        let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
+        let desktop = if let Some(click) = args["steps"][0]["click"].as_object_mut() {
+            self.driver.resolve_click(app, key, &obs, false, click, stop, Some(goal)).await?
+        } else { None };
+        let outcome = if let Some(desktop) = desktop {
+            crate::live::wait_dispatch(app, key).await?;
+            if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
+            args["delivery_mode"] = json!("background");
+            self.driver.run_steps(&desktop, &args, Some(app), stop).await?
+        } else {
+            self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?
+        };
         if outcome.ok && call.name == "scroll" { crate::live::scrolled(app, key, target); }
         if outcome.ok { Ok(outcome.text) } else { Err(outcome.text) }
     }
 
     pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant)
-        -> Result<(String, crate::live::realtime::Screen), String>
+        -> Result<String, String>
     {
         self.pulse(false);
-        self.read_frame(target, Some(after), move |geometry, _, image, _| {
-            Self::preview(target, geometry, &image, 1024).ok_or_else(|| "千问画面编码失败或超过大小限制".into())
+        self.read_frame(target, Some(after), |_, image, _| {
+            Self::preview(&image, 1024).ok_or_else(|| "千问画面编码失败或超过大小限制".into())
         }).await
     }
 
-    fn preview(target: WindowTarget, geometry: WindowGeometry, image: &DynamicImage, edge: u32)
-        -> Option<(String, crate::live::realtime::Screen)>
+    fn preview(image: &DynamicImage, edge: u32)
+        -> Option<String>
     {
         // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
         let (w, h) = (image.width(), image.height());
@@ -231,9 +236,7 @@ impl Vision {
             encode(image, edge)
         }?;
         // Omni accepts up to 256 KiB after Base64 encoding, without a data URL prefix.
-        (jpeg.len() <= 192 * 1024).then(|| (STANDARD.encode(jpeg), crate::live::realtime::Screen {
-            target, geometry, pixels: (w, h), padded: (w.max(min), h.max(min)),
-        }))
+        (jpeg.len() <= 192 * 1024).then(|| STANDARD.encode(jpeg))
     }
 
     // The driver may have pixels even if a local sample is unavailable.
@@ -295,14 +298,14 @@ impl Vision {
     pub(super) async fn frame(&self, w: WindowTarget, not_before: Option<Instant>)
         -> Result<(String, Instant, &'static str, Arc<DynamicImage>), String>
     {
-        self.read_frame(w, not_before, |_, at, image, source| {
+        self.read_frame(w, not_before, |at, image, source| {
             let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
             Ok((url(&bytes), at, source, image))
         }).await
     }
 
     async fn read_frame<T: Send + 'static>(&self, w: WindowTarget, not_before: Option<Instant>,
-        encode: impl FnOnce(WindowGeometry, Instant, Arc<DynamicImage>, &'static str) -> Result<T, String> + Send + 'static,
+        encode: impl FnOnce(Instant, Arc<DynamicImage>, &'static str) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String>
     {
         let geometry = platform::window_geometry(w)?;
@@ -322,7 +325,7 @@ impl Vision {
                 let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
             };
-            encode(geometry, at, image, source)
+            encode(at, image, source)
         }).await.map_err(|e| e.to_string())??;
         if !platform::is_foreground(w) || platform::window_geometry(w)? != geometry {
             return Err("窗口或画面已变".into());
@@ -519,10 +522,7 @@ mod tests {
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
-        let (frame, screen) = v.speech_frame(w).unwrap();
-        assert_eq!(screen.geometry, g);
-        assert_eq!(screen.pixels, (3200, 96));
-        assert_eq!(screen.padded, (3200, 200));
+        let frame = v.speech_frame(w).unwrap();
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
         assert_eq!(jpg.dimensions(), (512, 32));
