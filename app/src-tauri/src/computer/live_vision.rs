@@ -32,7 +32,7 @@ pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
 impl super::Observation {
     // The foreground preview can differ from both the driver capture and the OS window.
     pub(super) fn live_size(&self) -> (u32, u32) {
-        if let Some(image) = &self.capture.original { return frame_size(image); }
+        if let Some(size) = self.capture.window_pixels() { return size; }
         if let Some((w, h)) = self.capture.pixel_size() { return (w as u32, h as u32); }
         let (_, _, w, h) = self.geometry.rect;
         scaled_size(w as u32, h as u32, FRAME_EDGE)

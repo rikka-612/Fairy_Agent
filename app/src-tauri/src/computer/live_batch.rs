@@ -66,6 +66,12 @@ pub(super) fn from_pixels(tool: &str, args: &mut Value, (w, h): (u32, u32)) {
 }
 
 impl Step {
+    // A wait supplies no new image. The following input still uses this batch's pixels.
+    pub fn more_ui(&self, rest: &[Self]) -> bool {
+        rest.iter().find(|s| s.call.name != "wait")
+            .is_some_and(|s| s.index == self.index && s.call.name == "run_steps")
+    }
+
     // Read once, after the last input or wait, on the resulting window.
     pub fn readback(&self, args: &mut Value) -> Option<Value> {
         let requested = match self.call.name.as_str() {
@@ -481,6 +487,24 @@ mod tests {
         assert!(controls(&json!({"since":"latest"})));
         assert!(controls(&json!({"include_screenshot":false})));
         assert!(!controls(&json!({"since":"latest","include_accessibility_tree":false})));
+    }
+
+    #[test]
+    fn waits_keep_the_same_view_until_the_last_input() {
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"drag":{"points":[[800,480],[820,500],[800,480]]}},
+                {"wait":{"ms":1000}}, {"click":{"x":1161,"y":111}}, {"wait":{"ms":1000}}
+            ]}).to_string(),
+            ..Default::default()
+        };
+        let steps = dispatch(&[call.clone(),call], true);
+        assert!(steps[0].more_ui(&steps[1..]));
+        assert!(!steps[2].more_ui(&steps[3..]));
+        let mut click = steps[2].args(&[]).unwrap();
+        from_pixels("run_steps", &mut click, (1600,1000));
+        assert_eq!(click["steps"][0]["click"]["x"], 725.625);
     }
 
     #[test]

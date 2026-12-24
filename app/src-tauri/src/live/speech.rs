@@ -22,7 +22,7 @@ struct Decision {
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话，桌面执行器负责操作电脑。语音转写可能有误，保留用户指定的数字、标识和原文。
 只输出本次变化的 JSON。旁聊和噪声返回 {}。reply 是直接给用户的答复，不会执行操作。
 新任务 {"create":["用户要求"]} 排在前面。修改任务 {"task":任务编号,"add":["新增要求"],"withdraw":[撤销的要求编号]}。未改动的项保留。unmet 为用户已同意不做的项 [{"id":要求编号,"reason":"原因"}]。
-order 调整已有任务的编号顺序，references 是素材来源任务编号。action 是字符串，pause 暂停、cancel 取消、resume 继续。task 是独立的任务编号字段，省略时指当前任务。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
+order 调整已有任务的编号顺序，references 是素材来源任务编号。action 是字符串，pause 暂停、cancel 取消、resume 继续。task 是任务编号，省略时指当前任务。requirement_id 是任务内的要求编号。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
 
 #[derive(Default)]
 pub(in crate::live) struct Dialogue {
@@ -127,7 +127,7 @@ impl Session {
     fn task_context(&self) -> Value {
         let current = self.current();
         let task = current.map(|j| {
-            json!({"task":j.id,"plan":j.history.todo.items,"phase":j.card.phase,
+            json!({"task":j.id,"requirements":j.history.todo.items,"phase":j.card.phase,
                 "progress":j.history.progress(),"last_step":j.card.steps.back()})
         });
         let others = self.jobs.iter().filter(|j| Some(j.id) != current.map(|c| c.id))
@@ -135,7 +135,7 @@ impl Session {
                 if j.terminal() {
                     json!({"task":j.id,"phase":j.card.phase,"goal":j.card.objective})
                 } else {
-                    json!({"task":j.id,"phase":j.card.phase,"plan":j.history.todo.items})
+                    json!({"task":j.id,"phase":j.card.phase,"requirements":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
         json!({"current":task,"other_tasks":others,"waiting_for":self.question(),
@@ -275,13 +275,13 @@ fn omni_settings() -> Value {
             "description":"向桌面执行器提交任务变化，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
                 "create":list("新任务要求","string"),
-                "task":{"type":"integer"},
+                "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
                 "responsive":crate::computer::live_todo::responsive_schema(),
                 "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
-                "withdraw":list("撤回的要求编号","integer"),
+                "withdraw":list("撤回的 requirement_id","integer"),
                 "order":list("任务编号顺序","integer"),
                 "references":list("素材来源任务编号","integer"),
-                "unmet":{"description":"用户同意不做的要求","type":"array","items":{"type":"object",
+                "unmet":{"description":"用户同意不做的要求，id 为 requirement_id","type":"array","items":{"type":"object",
                     "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
                 "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
             }}
@@ -558,7 +558,7 @@ pub(crate) async fn omni(
         })?;
         live::voice_reply(app, session, notice);
         for (call_id, error) in receipts {
-            let output = error.unwrap_or_else(|| json!({"current":view.current,"feedback":view.feedback}));
+            let output = error.unwrap_or_else(|| json!({"current_task":view.current,"feedback":view.feedback}));
             write!(json!({"type":"conversation.item.create","item":{
                 "type":"function_call_output","call_id":call_id,"output":output.to_string()
             }}));
@@ -715,7 +715,28 @@ mod tests {
         let run = s.poll().unwrap();
         assert_eq!(run.goal, "搜索 HOPICO 的星铁视频");
         assert_eq!(s.dialogue.user_history[1]["text"], "换成星铁");
-        assert_eq!(s.task_context()["current"]["plan"][0]["status"], "withdraw");
+        assert_eq!(s.task_context()["current"]["requirements"][0]["status"], "withdraw");
+    }
+
+    #[test]
+    fn one_task_can_have_multiple_numbered_requirements() {
+        let mut s = Session::new(1, "画图".into());
+        let create = omni_output(&call(r#"{"create":["打开画图","画一朵花"]}"#)).0;
+        s.queue_turn("mic", "打开画图画一朵花".into(), None, create);
+        s.apply_ready();
+        let first = s.poll().unwrap();
+        let state = &s.task_context()["current"];
+        assert_eq!(state["task"], 1);
+        assert_eq!(state["requirements"][1], json!({
+            "requirement_id":2, "text":"画一朵花", "status":"pending"
+        }));
+        let edit = omni_output(&call(r#"{"task":1,"add":["用蜡笔画"]}"#)).0;
+        s.queue_turn("mic", "用蜡笔画".into(), None, edit);
+        s.apply_ready();
+        s.finish(first, Err("已中断".into()));
+        let next = s.poll().unwrap();
+        assert_eq!(next.checkpoint.todo.task, 1);
+        assert_eq!(next.goal, "打开画图\n画一朵花\n用蜡笔画");
     }
 
     #[test]
@@ -861,7 +882,7 @@ mod tests {
         let a = s.hear("mic", "你先吃饭，查光刻胶的折社率".into(), None).unwrap();
         assert!(s.hear("mic", "要可见光范围的".into(), None).is_none());
         let next = s.resolve_voice(a.id, Ok(r#"{"create":["查光刻胶的折射率"]}"#)).0.unwrap();
-        assert_eq!(next.context["current"]["plan"][0]["task"], "查光刻胶的折射率");
+        assert_eq!(next.context["current"]["requirements"][0]["text"], "查光刻胶的折射率");
         s.resolve_voice(next.id, Ok(r#"{"withdraw":[1],"add":["查询光刻胶在可见光范围的折射率"]}"#));
         let r = s.poll().unwrap();
         assert_eq!(r.goal, "查询光刻胶在可见光范围的折射率");
@@ -906,7 +927,7 @@ mod tests {
             if explicit { run.checkpoint.question = Some(q.into()); }
             s.finish(run, Ok(q.into()));
             let a = s.hear("mic", "对".into(), None).unwrap();
-            if explicit { assert_eq!(a.context["current"]["plan"][0]["task"], "保存这份文稿"); }
+            if explicit { assert_eq!(a.context["current"]["requirements"][0]["text"], "保存这份文稿"); }
             assert_eq!(a.context["waiting_for"], if explicit {q} else {""});
             if !explicit { assert_eq!(a.context["last_result"]["result"], q); }
             let changes = if explicit { r#"{"withdraw":[1],"add":["将当前文稿保存为 PDF"]}"# }
@@ -922,7 +943,7 @@ mod tests {
     fn plan_is_shared_and_new_goal_invalidates_unsent_work() {
         let (mut s, r) = start();
         let a = s.hear("mic", "在干嘛".into(), None).unwrap();
-        assert_eq!(a.context["current"]["plan"][0]["task"], "保存这份文稿");
+        assert_eq!(a.context["current"]["requirements"][0]["text"], "保存这份文稿");
         s.resolve_voice(a.id, Ok(r#"{"reply":"正在保存"}"#));
         assert!(s.dispatch_ready(&r.key).unwrap());
         let b = s.hear("mic", "先写一封信".into(), None).unwrap();
@@ -933,7 +954,7 @@ mod tests {
         assert_eq!(next.goal, "写信");
         assert_eq!(next.checkpoint.todo.other_tasks, ["保存这份文稿"]);
         let q = s.hear("mic", "进度".into(), None).unwrap();
-        assert_eq!(q.context["current"]["plan"], json!(next.checkpoint.todo.items));
+        assert_eq!(q.context["current"]["requirements"], json!(next.checkpoint.todo.items));
     }
 
     #[test]

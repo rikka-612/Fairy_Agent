@@ -9,8 +9,8 @@ enum Status { Pending, Unmet, Withdraw }
 
 #[derive(Serialize)]
 struct Item {
-    id: usize,
-    task: String,
+    requirement_id: usize,
+    text: String,
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -54,22 +54,22 @@ impl Plan {
     pub(crate) fn apply(&self, changes: Changes) {
         let mut items = self.0.lock().unwrap();
         for item in items.iter_mut().filter(|i| i.status == Status::Pending) {
-            if changes.withdraw.contains(&item.id) {
+            if changes.withdraw.contains(&item.requirement_id) {
                 item.status = Status::Withdraw;
-            } else if let Some(u) = changes.unmet.iter().find(|u| u.id == item.id && !u.reason.trim().is_empty()) {
+            } else if let Some(u) = changes.unmet.iter().find(|u| u.id == item.requirement_id && !u.reason.trim().is_empty()) {
                 item.status = Status::Unmet;
                 item.reason = Some(u.reason.clone());
             }
         }
         let first = items.len() + 1;
         let added = changes.add.into_iter().filter(|s| !s.trim().is_empty()).enumerate()
-            .map(|(n, task)| Item { id: first + n, task, status: Status::Pending, reason: None });
+            .map(|(n, text)| Item { requirement_id: first + n, text, status: Status::Pending, reason: None });
         items.extend(added);
     }
 
     pub(crate) fn pending(&self) -> String {
         self.0.lock().unwrap().iter().filter(|i| i.status == Status::Pending)
-            .map(|i| i.task.as_str()).collect::<Vec<_>>().join("\n")
+            .map(|i| i.text.as_str()).collect::<Vec<_>>().join("\n")
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -83,7 +83,7 @@ impl Plan {
     pub(crate) fn summary(&self, result: Option<&str>) -> String {
         let items = self.0.lock().unwrap();
         let lines = result.map(str::to_owned).into_iter().chain(items.iter().filter_map(|i| match i.status {
-            Status::Unmet => Some(format!("未完成：{}（{}）", i.task, i.reason.as_deref().unwrap_or_default())),
+            Status::Unmet => Some(format!("未完成：{}（{}）", i.text, i.reason.as_deref().unwrap_or_default())),
             _ => None,
         })).collect::<Vec<_>>();
         if lines.is_empty() { "当前要求已处理。".into() } else { lines.join("\n") }
@@ -126,7 +126,7 @@ impl Todo {
                 Status::Withdraw => "用户已撤销",
                 Status::Unmet => "用户已同意不做",
             };
-            body.push_str(&format!("{label} [{}] {}", i.id, i.task));
+            body.push_str(&format!("{label} [要求 {}] {}", i.requirement_id, i.text));
             if let Some(reason) = &i.reason { body.push_str(&format!("（{reason}）")); }
             body.push('\n');
         }

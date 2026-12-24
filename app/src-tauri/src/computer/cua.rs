@@ -276,8 +276,8 @@ fn unsupported(message: &str) -> ActionResult {
 pub(crate) struct Capture {
     pub(crate) received: Option<std::time::Instant>,
     pub(crate) original: Option<Arc<image::DynamicImage>>,
-    #[cfg(windows)]
-    pub(crate) native: bool,
+    // A silent driver refresh replaces the capture ID, not the model's pixel space.
+    pub(in crate::computer) bound_pixels: Option<(u32, u32)>,
     id: String,
     width: u64,
     height: u64,
@@ -285,6 +285,10 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    pub(in crate::computer) fn window_pixels(&self) -> Option<(u32, u32)> {
+        self.original.as_deref().map(crate::computer::live_vision::frame_size).or(self.bound_pixels)
+    }
+
     pub(in crate::computer) fn pixel_size(&self) -> Option<(u64, u64)> {
         (self.width > 0 && self.height > 0 && !self.id.is_empty()).then_some((self.width, self.height))
     }
@@ -880,11 +884,10 @@ fn parse_observation(
                 b["width"].as_f64()?, b["height"].as_f64()?)))(),
             received: Some(std::time::Instant::now()),
             original: None,
+            bound_pixels: None,
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
             width: dimension("screenshot_width")?,
             height: dimension("screenshot_height")?,
-            #[cfg(windows)]
-            native: false,
         };
         Some((capture, Some(url)))
     })();
@@ -945,8 +948,14 @@ fn parse_observation(
             }
         }
     }
-    let visible_text = state["observations"].as_array().into_iter().flatten()
-        .flat_map(row_text).collect::<Vec<_>>().join("\n").chars().take(2400).collect::<String>();
+    let selected = state["elements"].as_array().into_iter().flatten()
+        .filter(|e| e["selected"] == true).flat_map(row_text).collect::<Vec<_>>();
+    let mut lines = state["observations"].as_array().into_iter().flatten()
+        .flat_map(row_text).collect::<Vec<_>>();
+    lines.dedup();
+    let selection = format!("已选中：{}", selected.join("、"));
+    if !selected.is_empty() { lines.push(&selection); }
+    let visible_text = lines.join("\n").chars().take(2400).collect::<String>();
     if image_data_url.is_none() && (target.is_desktop() ||
         (elements.is_empty() && visible_text.is_empty() && diff_text.is_none())) {
         let reason = state["degraded_reason"].as_str().or_else(|| state["screenshot_error"].as_str())
@@ -1075,10 +1084,7 @@ impl Driver {
         })
         .await
         .map_err(|e| e.to_string())??;
-        let prev_obs = prev.filter(|p| p.target == target);
-        self.capture_target(target, query, Tree::Controls, since, include_screenshot, prev_obs, stop)
-            .await
-            .map(|(obs, _)| obs)
+        self.observe_target(target, query, since, include_screenshot, prev, stop).await
     }
 
     pub(crate) async fn list_windows_driver(
@@ -1120,37 +1126,15 @@ impl Driver {
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<Observation, String> {
-        self.read_target(target, query, since, include_screenshot, Tree::Controls, prev, stop).await
+        self.capture_target(target, query, Tree::Controls, since, include_screenshot,
+            prev.filter(|p| p.target == target), stop).await.map(|(obs, _)| obs)
     }
 
     pub(in crate::computer) async fn capture_frame(
         &self, target: WindowTarget, stop: &AtomicBool,
     ) -> Result<Observation, String> {
-        self.read_target(target, None, None, true, Tree::Skip, None, stop).await
-    }
-
-    async fn read_target(
-        &self, target: WindowTarget, query: Option<String>, since: Option<String>,
-        include_screenshot: bool, tree: Tree, prev: Option<&Observation>, stop: &AtomicBool,
-    ) -> Result<Observation, String> {
-        let prev_obs = prev.filter(|p| p.target == target);
-        let result = self.capture_target(target, query.clone(), tree, since, include_screenshot, prev_obs, stop)
-            .await.map(|(obs, _)| obs);
-        // Some visible shell windows cannot be enumerated by the CUA driver.
-        // Retry the read via UI Automation, never replay an input.
-        #[cfg(windows)]
-        if result.is_err() && !target.is_desktop() && !stop.load(Ordering::SeqCst)
-            && platform::is_foreground(target)
-        {
-            let native = tokio::task::spawn_blocking(move || {
-                platform::observe_foreground(target, query.as_deref(), include_screenshot, tree != Tree::Skip)
-            }).await;
-            if let Ok(Ok(mut obs)) = native && !stop.load(Ordering::SeqCst) {
-                obs.capture.native = true;
-                return Ok(obs);
-            }
-        }
-        result
+        self.capture_target(target, None, Tree::Skip, None, true, None, stop)
+            .await.map(|(obs, _)| obs)
     }
 
     async fn capture_target(
@@ -1435,22 +1419,26 @@ impl Driver {
                         return Err(not_sent("多点拖动需要 foreground。"));
                     }
                     let path = screen_path(&params["points"], obs.geometry).map_err(not_sent)?;
-                    Some(platform::drag_path(input, &path))
+                    Some(platform::drag_path(input, &path).map(|()| {
+                        let (x, y) = path[0];
+                        let (u, v) = path[path.len() - 1];
+                        format!("已发送，按下到松开的位移 ({}, {}) 屏幕像素。", u.round()-x.round(), v.round()-y.round())
+                    }))
                 }
                 #[cfg(windows)]
                 None if live.is_some() && (!last || more) && !escape && foreground =>
                     simple_key(step, &payload["delivery_mode"])
                         .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
-                        .map(|key| platform::send_hotkey(input, &key, &[])),
+                        .map(|key| platform::send_hotkey(input, &key, &[]).map(|()| "已发送。".into())),
                 None => None,
             };
             if let Some(sent) = local {
-                sent.map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+                let detail = sent.map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
                 if k < n {
                     receipts.reported += 1;
                     continue;
                 }
-                receipts.record(tool, "本机前台输入", "已发送，效果以批末回读为准。");
+                receipts.record(tool, "本机前台输入", &detail);
                 if last {
                     let observation = if let Some(options) = &observe {
                         self.observe_target(obs.target, options["query"].as_str().map(str::to_owned), None,
@@ -1722,7 +1710,7 @@ fn pixels(
         };
         // The foreground image includes the window borders the driver may crop.
         let mut pixel = n * size as f64 / 1000.;
-        if obs.capture.original.is_some() && let Some((x,y,w,h)) = frame.bounds {
+        if obs.capture.window_pixels().is_some() && let Some((x,y,w,h)) = frame.bounds {
             let (wx,wy,ww,wh) = obs.geometry.rect;
             let (start, span, origin, extent) = if axis == "x" { (wx, ww, x, w) } else { (wy, wh, y, h) };
             pixel = (start - origin + n * span / 1000.) * size as f64 / extent;
@@ -1844,40 +1832,6 @@ pub(crate) async fn run(
     args: &Value,
     obs: &Observation,
 ) -> (bool, String) {
-    #[cfg(windows)]
-    if obs.capture.native {
-        let target = obs.target;
-        let geometry = obs.geometry;
-        let stop = stop.clone();
-        let args = args.clone();
-        let name = name.to_owned();
-        let element = args["ref_id"].as_u64()
-            .and_then(|id| obs.elements.iter().find(|e| e.id as u64 == id)).cloned();
-        return dispatch(move || {
-            if let Some(cancelled) = cancellation(&stop) { return cancelled; }
-            let current = match current_geometry(target, geometry) {
-                Ok(current) => current,
-                Err(e) => return e,
-            };
-            if !platform::is_foreground(target) {
-                return ActionResult::refused(Reason::ForegroundUnavailable, "前台已切换，请重新观察");
-            }
-            if matches!(name.as_str(), "ax_press" | "ax_set_value") {
-                return match element {
-                    Some(e) => semantic_action(target, &name, &args, &e),
-                    None => invalid("找不到该控件，请重新观察"),
-                };
-            }
-            let sends_escape = args["key"].as_str()
-                .is_some_and(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape"));
-            let _lease = match ForegroundLease::enter(app.as_ref(), None, sends_escape) {
-                Ok(lease) => lease,
-                Err(e) => return e,
-            };
-            let input = ForegroundInput { target, stop: &stop };
-            action_result(input.check().and_then(|()| foreground_action(input, current, &name, &args)))
-        }).await;
-    }
     // UIA SetValue can reset EM_GETMODIFY. Verify the same edit changed
     // before restoring its dirty flag, even when no disk path was bound.
     #[cfg(windows)]
@@ -2055,6 +2009,21 @@ mod tests {
         assert!(plan(&obs, "click", &json!({"x":1,"y":1}), false).is_err());
         assert!(plan(&obs, "ax_press", &json!({"ref_id":1}), false).is_err());
         assert!(prepare_run_steps(&obs, &json!({"steps":[{"click":{"role":"button","name":"OK"}}]})).is_ok());
+    }
+
+    #[test]
+    fn window_text_includes_selected_controls_without_listing_alternatives() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let reply = json!({"structuredContent":{"pid":7,"window_id":42,
+            "observations":[{"label":"画布"}],
+            "elements":[
+                {"element_index":1,"element_token":"s1:1","label":"画笔","value":"画笔","selected":true},
+                {"element_index":2,"element_token":"s1:2","label":"颜色 1: 橙色","selected":true},
+                {"element_index":3,"element_token":"s1:3","label":"椭圆","selected":false}
+            ]}});
+        let read = parse_observation(obs.target, obs.geometry, reply, None, false).unwrap();
+        assert_eq!(read.visible_text, "画布\n已选中：画笔、颜色 1: 橙色");
+        assert_eq!(read.elements.len(), 3);
     }
 
     #[test]
@@ -2372,6 +2341,12 @@ mod tests {
         let steps = plan(&obs, "click", &args, true).ok().unwrap();
         assert_eq!(steps[0].1["x"], 896);
         assert_eq!(steps[0].1["y"], 450);
+        let size = obs.capture.window_pixels();
+        obs.capture.original = None;
+        obs.capture.bound_pixels = size;
+        assert_eq!(obs.live_size(), (1600, 900));
+        let rebound = plan(&obs, "click", &args, true).ok().unwrap();
+        assert_eq!(rebound[0].1, steps[0].1);
         let path = screen_path(&json!([[0,0],[args["x"],args["y"]]]), obs.geometry).unwrap();
         assert_eq!((path[1].0.round(), path[1].1.round()), (300., 930.));
     }

@@ -1411,6 +1411,7 @@ async fn execute_loop(
     let system_one_finish = std::env::var("FAIRY_LIVE_SYSTEMONE_FINISH").as_deref() == Ok("1");
     let mut last_plan = None;
     let mut last_obs: Option<Observation> = None;
+    let mut window_pixels = None;
     let mut listed_page = None;
     let mut snapshot_id = checkpoint.generation * 1_000_000;
     #[cfg(windows)]
@@ -1463,6 +1464,7 @@ async fn execute_loop(
             if surface==root {dialog_trail.enter();}
             surface = current;
             last_obs = None;
+            window_pixels = None;
             listed_page = None;
             undo.clear();
             observer.invalidate();
@@ -1581,6 +1583,7 @@ async fn execute_loop(
                     && let Ok((frame,at,source,original))=v.frame(w,None).await {
                     trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
                     decision_frame=Some(at);
+                    window_pixels=Some(live_vision::frame_size(&original));
                     decision_image=Some(original);
                     input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器截图。坐标用截图像素。控件和页面详情可按需读取。"},
                         {"type":"image_url","image_url":{"url":frame}}]}));
@@ -1778,7 +1781,7 @@ async fn execute_loop(
                     let tail=batch.resume();
                     outputs=batch.outputs;
                     tail
-                } else { live_batch::dispatch(&calls, is_live) }.into_iter().peekable();
+                } else { live_batch::dispatch(&calls, is_live) }.into_iter();
                 while let Some(mut step) = pending.next() {
                     // A read between inputs belongs to the original tool receipt.
                     if automatic_read {
@@ -1789,8 +1792,7 @@ async fn execute_loop(
                     let idx = step.index;
                     let c = step.call.as_ref();
                     let ui_part = step.number > 0 && c.name == "run_steps";
-                    let more_ui = ui_part && (flight.is_some() || pending.peek().is_some_and(|s|
-                        s.index == idx && s.call.name == "run_steps"));
+                    let more_ui = ui_part && (flight.is_some() || step.more_ui(pending.as_slice()));
                     #[cfg(windows)]
                     let prior_ui = batch_ui_snapshot.take().filter(|_| step.number > 1);
                     if step.number <= 1 { outputs.clear(); }
@@ -1850,7 +1852,7 @@ async fn execute_loop(
                         live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
                     if more_ui { args["observe"] = json!(false); }
-                    let tail_read = if is_live && pending.peek().is_none() && flight.is_none() {
+                    let tail_read = if is_live && pending.len() == 0 && flight.is_none() {
                         step.readback(&mut args)
                     } else { None };
                     observer.before_tool();
@@ -1929,6 +1931,7 @@ async fn execute_loop(
                             && fresh.target == w && root.map(live_window::active) == surface {
                             snapshot_id += 1;
                             fresh.snapshot_id = snapshot_id;
+                            fresh.capture.bound_pixels = window_pixels;
                             fresh.capture.original = decision_image.take();
                             last_obs = Some(fresh);
                             refresh = None;
@@ -2196,10 +2199,6 @@ async fn execute_loop(
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,window_state(&obs))
                                     };
                                     #[cfg(windows)]
-                                    let text = if obs.capture.native {
-                                        format!("Windows 已读取前台窗口，仅支持单步操作，run_steps 驱动未识别此窗口。\n{text}")
-                                    } else { text };
-                                    #[cfg(windows)]
                                     let text = if dialog { text } else { native.describe(&obs, stop, text, None, is_live && round==0) };
                                     #[cfg(windows)]
                                     let text = if is_live && !dialog && !native.inspection && !live_browser {
@@ -2296,7 +2295,7 @@ async fn execute_loop(
                                 // A native change consumes the document snapshot.
                                 snapshot_id += 1;
                                 native.window_changed();
-                                let follow = pending.peek().map_or(flight.is_some(), |s|window_ops::LiveDoc::handles(&s.call.name));
+                                let follow = pending.as_slice().first().map_or(flight.is_some(), |s|window_ops::LiveDoc::handles(&s.call.name));
                                 match doc.apply_with_fields(c.name.clone(),args.clone(),stop.clone(),follow).await {
                                     Ok((text, data, next)) => {
                                         chained_doc=next;
@@ -2339,7 +2338,7 @@ async fn execute_loop(
                             // document action, regardless of which Office adapter ran.
                             if is_live && last_obs.is_none()
                                 && let Some(doc) = live_doc.take()
-                                && result.0 && pending.peek().map_or(flight.is_some(), |s| window_ops::LiveDoc::handles(&s.call.name))
+                                && result.0 && pending.as_slice().first().map_or(flight.is_some(), |s| window_ops::LiveDoc::handles(&s.call.name))
                             {
                                 chained_doc = doc.after_native_edit(stop.clone()).await;
                             }
@@ -2854,7 +2853,7 @@ async fn execute_loop(
                     // Preserve the receipt before waiting. Never redispatch the
                     // prefix, even when an SSE connection closes mid-batch.
                     let mut updated=None;
-                    if let Some(job)=flight.as_mut() && (pending.peek().is_none() || switched || !ok) {
+                    if let Some(job)=flight.as_mut() && (pending.len() == 0 || switched || !ok) {
                         let next=tokio::select! {
                             _=until_stopped(stop)=>return Err("已中断".into()),
                             next=job.next( switched || !ok,trace)=>next,
@@ -2878,7 +2877,7 @@ async fn execute_loop(
                                 json!({"id":a.id,"tool":a.name,"args":a.json()})).collect::<Vec<_>>()}));
                         msgs[assistant_index]=ext.message;
                         calls=ext.calls;
-                        pending=ext.steps.split_off(step.number).into_iter().peekable();
+                        pending=ext.steps.split_off(step.number).into_iter();
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
@@ -2909,6 +2908,9 @@ async fn execute_loop(
                     }
                     if window_image {
                         next_image = last_obs.as_ref().and_then(|o| o.image_data_url.clone());
+                        if next_image.is_some() {
+                            window_pixels = last_obs.as_ref().and_then(|o| o.capture.window_pixels());
+                        }
                     }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {

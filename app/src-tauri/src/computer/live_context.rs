@@ -103,7 +103,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
                         "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。",
                         "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标用完整截图的像素。",
-                        "drag 的 points 为 [[x,y],…]，两点拖动，多点在前台按住鼠标依次经过各点，最后松开。",
+                        "drag 的 points 为 [[x,y],…]，首点按下，末点松开，多点需前台。画笔沿轨迹绘制。按外接框绘制的形状以首尾两点为对角，重合时大小为零。拖选框或手柄可移动或缩放已有对象。",
                         "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
                         r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
                     )}
