@@ -632,11 +632,6 @@ pub(crate) fn foreground_window() -> Option<WindowTarget> {
     (pid != 0).then_some(WindowTarget { pid: i64::from(pid), id: window.0 as i64 })
 }
 
-pub(super) fn shell_window() -> Option<WindowTarget> {
-    let window = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
-    checked_pin(window_pid(window).into(), window.0 as i64)
-}
-
 pub(crate) fn is_foreground(target: WindowTarget) -> bool {
     target.is_desktop() || foreground_window() == Some(target)
 }

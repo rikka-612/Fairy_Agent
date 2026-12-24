@@ -1267,33 +1267,21 @@ impl Driver {
     ) -> Result<ClickControls, String> {
         let start = std::time::Instant::now();
         let window = self.observe_target(target, None, None, false, None, stop).await?;
-        let window_ms = start.elapsed().as_millis();
-        // Windows desktop icons belong to a separate shell window.
-        #[cfg(windows)]
-        let desktop = match platform::shell_window().filter(|w| *w != target) {
-            Some(w) => Some(self.observe_target(w, None, None, false, None, stop).await?),
-            None => None,
-        };
-        #[cfg(not(windows))]
-        let desktop = None;
-        Ok(ClickControls {
-            window, desktop, window_ms, desktop_ms: start.elapsed().as_millis() - window_ms,
-        })
+        Ok(ClickControls { window, window_ms: start.elapsed().as_millis() })
     }
 
     pub(in crate::computer) async fn resolve_click(
         &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
         omni: Option<(&str, Option<ClickRead>)>,
-    ) -> Result<Option<Observation>, String> {
+    ) -> Result<(), String> {
         use tauri::Manager;
-        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(None) };
+        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(()) };
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
-        let Some(route) = route else { return Ok(None) };
+        let Some(route) = route else { return Ok(()) };
 
         let fresh;
-        let mut desktop = None;
         let goal = omni.as_ref().map(|(goal, _)| *goal);
         let elements = if let Some((_, read)) = omni {
             let start = std::time::Instant::now();
@@ -1304,13 +1292,12 @@ impl Driver {
             };
             crate::live::trace::Trace::run(Some(task)).event("omni_controls", json!({
                 "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),
-                "window_ms":controls.window_ms,"desktop_ms":controls.desktop_ms,
+                "window_ms":controls.window_ms,
             }));
             fresh = controls.window;
             if fresh.target != obs.target || fresh.geometry != obs.geometry {
                 return Err("前台窗口或布局已变化，操作未发送".into());
             }
-            desktop = controls.desktop;
             &fresh.elements
         } else if obs.capture.full_tree && reuse {
             &obs.elements
@@ -1321,32 +1308,17 @@ impl Driver {
         };
         let mut state = json!({"name":name,"role":params.get("role")});
         let mut questions = Vec::new();
-        // SystemOne allows 255 options per question. Each CUA tree contains at most 250
-        // elements. Keep tree-local IDs and ask for the click type in the same request.
-        let mut modes = std::collections::HashMap::new();
         if let Some(goal) = goal {
             state["goal"] = json!(goal);
-            let mut actions = json!({"none":"无匹配控件"});
-            for (scope, question, controls, shell) in [
-                ("window", "当前窗口中匹配点击目标的控件编号是什么？", Some(elements), false),
-                ("desktop", "Windows 桌面上匹配点击目标的控件编号是什么？", desktop.as_ref().map(|w| &w.elements), true),
-            ] {
-                let Some(controls) = controls else { continue };
-                let mut ids = json!({"none":"无匹配控件"});
-                for e in controls {
-                    let id = e.id.to_string();
-                    state[scope][&id] = json!(format!("{} {}", e.role, e.label));
-                    ids[id] = Value::Null;
-                }
-                questions.push((scope, question, ids));
-                for (count, action) in [(1, "单击"), (2, "双击")] {
-                    let id = modes.len().to_string();
-                    let surface = if shell { "Windows 桌面" } else { "当前窗口" };
-                    actions[&id] = json!(format!("{action}{surface}中的目标控件"));
-                    modes.insert(id, (scope, controls, Some(count), shell));
-                }
+            let mut ids = json!({"none":"无匹配控件"});
+            for e in elements {
+                let id = e.id.to_string();
+                state["window"][&id] = json!(format!("{} {}", e.role, e.label));
+                ids[id] = Value::Null;
             }
-            questions.push(("proposal", "与本次目标匹配的控件在哪里，用哪种点击方式？", actions));
+            questions.push(("window", "当前窗口中匹配点击目标的控件编号是什么？", ids));
+            questions.push(("proposal", "与本次目标匹配的点击方式是什么？",
+                json!({"none":"无匹配控件","0":"单击","1":"双击"})));
             // SystemOne bills fewer input tokens for the same tree as compact JSON text.
             state = Value::String(state.to_string());
         } else {
@@ -1359,18 +1331,23 @@ impl Driver {
         let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &questions, state).await?;
         let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
         let missing = || format!("没有匹配的控件「{name}」");
-        let (scope, controls, count, shell) = if goal.is_some() {
-            *modes.get(choice).ok_or_else(missing)?
+        let (scope, count) = if goal.is_some() {
+            let count = match choice {
+                "0" => 1,
+                "1" => 2,
+                _ => return Err(missing()),
+            };
+            ("window", Some(count))
         } else {
-            ("proposal", elements, None, false)
+            ("proposal", None)
         };
         let id = choices[scope].as_str().and_then(|s| s.parse().ok());
-        let selected = controls.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
+        let selected = elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
         if let Some(count) = count { params.insert("count".into(), json!(count)); }
         params.remove("name");
         params.remove("role");
         params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(desktop.filter(|_| shell))
+        Ok(())
     }
 
     // Keep local input relative to the observed image throughout the batch.

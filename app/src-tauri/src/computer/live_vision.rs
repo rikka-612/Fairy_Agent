@@ -20,9 +20,7 @@ const FRAME_EDGE: u32 = 1600;
 
 pub(crate) struct ClickControls {
     pub(super) window: super::Observation,
-    pub(super) desktop: Option<super::Observation>,
     pub(super) window_ms: u128,
-    pub(super) desktop_ms: u128,
 }
 
 pub(crate) type ClickRead = tokio::task::JoinHandle<Result<ClickControls, String>>;
@@ -215,18 +213,11 @@ impl Vision {
             image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
         };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
-        let desktop = if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?
-        } else { None };
+        if let Some(click) = args["steps"][0]["click"].as_object_mut() {
+            self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?;
+        }
         let dispatch = Instant::now();
-        let outcome = if let Some(desktop) = desktop {
-            crate::live::wait_dispatch(app, key).await?;
-            if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
-            args["delivery_mode"] = json!("background");
-            self.driver.run_steps(&desktop, &args, Some(app), stop).await?
-        } else {
-            self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?
-        };
+        let outcome = self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?;
         Trace::run(Some(key)).event("omni_dispatch", json!({
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
         }));
