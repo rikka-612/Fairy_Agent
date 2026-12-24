@@ -96,7 +96,11 @@ impl GuardedBatchReceipts {
             self.text.push('\n');
         }
         self.reported += 1;
-        let _ = writeln!(self.text, "第 {}/{} 步（{tool}，{status}）", self.reported, self.total);
+        if self.total == 1 {
+            let _ = write!(self.text, "{tool} {status} ");
+        } else {
+            let _ = writeln!(self.text, "第 {}/{} 步（{tool}，{status}）", self.reported, self.total);
+        }
         self.text.push_str(detail);
     }
 
@@ -280,6 +284,7 @@ fn unsupported(message: &str) -> ActionResult {
 pub(crate) struct Capture {
     pub(crate) received: Option<std::time::Instant>,
     pub(crate) original: Option<Arc<image::DynamicImage>>,
+    full_tree: bool,
     // A silent driver refresh replaces the capture ID, not the model's pixel space.
     pub(in crate::computer) bound_pixels: Option<(u32, u32)>,
     id: String,
@@ -304,6 +309,22 @@ fn pointer_geometry(obs: &Observation, mut current: WindowGeometry) -> WindowGeo
         current.rect = (x + current.rect.0 - obs.geometry.rect.0, y + current.rect.1 - obs.geometry.rect.1, w, h);
     }
     current
+}
+
+impl Observation {
+    // Inverse of the pointer mapping, including a driver image cropped to its client area.
+    fn screenshot_point(&self, (x, y): (f64, f64)) -> (i32, i32) {
+        let (left, top, width, height) = pointer_geometry(self, self.geometry).rect;
+        let (w, h) = self.live_size();
+        (((x - left) * w as f64 / width).round() as i32, ((y - top) * h as f64 / height).round() as i32)
+    }
+
+    pub(in crate::computer) fn live_rect(&self, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let point = |x, y| self.screenshot_point(norm_to_screen(self.geometry.rect, x as f64, y as f64));
+        let (left, top) = point(x, y);
+        let (right, bottom) = point(x + w, y + h);
+        (left, top, right - left, bottom - top)
+    }
 }
 
 fn image(reply: &Value) -> Result<String, String> {
@@ -910,11 +931,10 @@ fn parse_observation(
             bounds: (|| Some((b["x"].as_f64()?, b["y"].as_f64()?,
                 b["width"].as_f64()?, b["height"].as_f64()?)))(),
             received: Some(std::time::Instant::now()),
-            original: None,
-            bound_pixels: None,
             id: state["capture_id"].as_str().filter(|id| !id.is_empty())?.into(),
             width: dimension("screenshot_width")?,
             height: dimension("screenshot_height")?,
+            ..Default::default()
         };
         Some((capture, Some(url)))
     })();
@@ -1175,6 +1195,7 @@ impl Driver {
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
         let full = tree == Tree::FullText;
+        let full_tree = tree == Tree::Controls && query.is_none() && since.is_none();
         let geometry = platform::window_geometry(target)?;
         let reply = if target.is_desktop() {
             self.call("get_desktop_state", json!({"max_image_dimension":1440}), stop).await?
@@ -1213,7 +1234,9 @@ impl Driver {
         } else {
             String::new()
         };
-        Ok((parse_observation(target, geometry, reply, prev, include_screenshot)?, text))
+        let mut obs = parse_observation(target, geometry, reply, prev, include_screenshot)?;
+        obs.capture.full_tree = full_tree && !obs.elements.is_empty();
+        Ok((obs, text))
     }
 
     // Replace both the token tree and the image from the same response. Never
@@ -1227,7 +1250,7 @@ impl Driver {
     }
 
     async fn resolve_click(
-        &self, app: &AppHandle, task: &str, target: WindowTarget,
+        &self, app: &AppHandle, task: &str, obs: &Observation, cadence: &Cadence,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
     ) -> Result<(), String> {
         use tauri::Manager;
@@ -1236,9 +1259,16 @@ impl Driver {
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(()) };
 
-        let elements = self.observe_target(target, None, None, false, None, stop).await?.elements;
+        // A query or a previous input (including a streamed prefix) needs a fresh tree.
+        let fresh;
+        let elements = if obs.capture.full_tree && cadence.sent.is_none() {
+            &obs.elements
+        } else {
+            fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
+            &fresh.elements
+        };
         let mut criteria = json!({"none":"无匹配控件"});
-        for e in &elements {
+        for e in elements {
             criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
         }
         let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)),
@@ -1400,7 +1430,7 @@ impl Driver {
             }
             if let (Some(app), Some((key, _))) = (app, live) {
                 if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])?
-                    && let Err(e) = self.resolve_click(app, key, obs.target, params, stop).await {
+                    && let Err(e) = self.resolve_click(app, key, obs, cadence, params, stop).await {
                     return Ok(rejected(&e));
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
@@ -1440,7 +1470,7 @@ impl Driver {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 drop(lease);
-                receipts.record(tool, "系统组合键", "已发送，需根据前台窗口核对效果。");
+                receipts.record(tool, "系统组合键", "已发送");
                 if !last || more {
                     return Err(format!("{}\n系统操作后的剩余步骤未发送，请核对新焦点再继续。",receipts.into_text()));
                 }
@@ -1453,11 +1483,10 @@ impl Driver {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
                         return Ok(rejected("多点拖动需要 foreground。"));
                     }
-                    Some(screen_path(&params["points"], pointer_geometry(obs, obs.geometry)).map_err(invalid).and_then(|path| {
+                    let geometry = pointer_geometry(obs, obs.geometry);
+                    Some(screen_path(&params["points"], geometry).map_err(invalid).and_then(|path| {
                         platform::drag_path(input, &path).map_err(ActionResult::uncertain)?;
-                        let (x, y) = path[0];
-                        let (u, v) = path[path.len() - 1];
-                        Ok(format!("已发送，按下到松开的位移 ({}, {}) 屏幕像素。", u.round()-x.round(), v.round()-y.round()))
+                        Ok(drag_receipt(obs, &path))
                     }))
                 }
                 #[cfg(windows)]
@@ -1466,7 +1495,7 @@ impl Driver {
                 None if live.is_some() && (!last || more) && !escape && foreground =>
                     simple_key(step, &payload["delivery_mode"])
                         .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
-                        .map(|key| platform::send_hotkey(input, &key, &[]).map_err(ActionResult::uncertain).map(|()| "已发送。".into())),
+                        .map(|key| platform::send_hotkey(input, &key, &[]).map_err(ActionResult::uncertain).map(|()| "已发送".into())),
                 _ => None,
             };
             if let Some(sent) = local {
@@ -1479,7 +1508,7 @@ impl Driver {
                     receipts.reported += 1;
                     continue;
                 }
-                receipts.record(tool, "本机前台输入", &detail);
+                receipts.record(tool, "前台", &detail);
                 if last {
                     let observation = if let Some(options) = &observe {
                         self.observe_target(obs.target, options["query"].as_str().map(str::to_owned), None,
@@ -1495,10 +1524,21 @@ impl Driver {
             let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
             let mut result = BatchOutcome::parse(obs, geometry, reply);
             result.rejected_before_execution &= !sent_prefix;
-            if !result.ok || last {
+            if !result.ok || (last && live.is_none()) {
                 return Ok(receipts.finish(tool, result));
             }
-            if k < n { receipts.reported += 1; } else { receipts.record_reply(tool, &result); }
+            if k < n {
+                receipts.reported += 1;
+            } else if live.is_some() {
+                // The driver's prose numbers the same step again and uses desktop coordinates.
+                receipts.record(tool, "CUA", if result.expect_passed { "核对通过" } else { "已发送" });
+            } else {
+                receipts.record_reply(tool, &result);
+            }
+            if last {
+                result.text = receipts.into_text();
+                return Ok(result);
+            }
             if escape { lease.take(); }
         }
         Err("缺少可执行步骤".into())
@@ -1717,6 +1757,12 @@ fn outcome(reply: &Value) -> ActionResult {
         }
     }
     ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
+}
+
+fn drag_receipt(obs: &Observation, path: &[(f64, f64)]) -> String {
+    let (x, y) = obs.screenshot_point(path[0]);
+    let (u, v) = obs.screenshot_point(path[path.len() - 1]);
+    format!("已发送，首尾位移 ({},{}) 截图像素", u - x, v - y)
 }
 
 fn screen_path(points: &Value, geometry: WindowGeometry) -> Result<Vec<(f64, f64)>, &'static str> {
@@ -2461,6 +2507,24 @@ mod tests {
     }
 
     #[test]
+    fn live_index_and_drag_use_the_same_pixels_as_input() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry = WindowGeometry { rect: (475.,138.,2560.,1600.), scale: 2. };
+        obs.capture.bound_pixels = Some((1600, 1000));
+        obs.elements[0].frame = Some((300, 100, 25, 40));
+        let caption = crate::computer::live_caption(&obs, true);
+        assert!(caption.contains("#1 button OK x=500 y=120"));
+        assert!(!crate::computer::live_caption(&obs, false).contains("#1 "));
+        let mut args = json!({"points":[[806,327],[882,302]]});
+        crate::computer::live_batch::from_pixels("drag", &mut args, obs.live_size());
+        let path = screen_path(&args["points"], obs.geometry).unwrap();
+        assert_eq!(drag_receipt(&obs, &path), "已发送，首尾位移 (76,-25) 截图像素");
+        let mut report = GuardedBatchReceipts::new(1);
+        report.record("drag", "前台", &drag_receipt(&obs, &path));
+        assert_eq!(report.into_text(), "drag 前台 已发送，首尾位移 (76,-25) 截图像素");
+    }
+
+    #[test]
     fn pointer_uses_the_bounds_of_the_displayed_frame() {
         let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         obs.geometry.rect = (475., 138., 2560., 1600.);
@@ -2472,7 +2536,10 @@ mod tests {
         let geometry = pointer_geometry(&obs, obs.geometry);
         let start = point("click", &args["steps"][0]["click"], geometry, "x", "y").unwrap();
         assert_eq!((start.0.round(), start.1.round()), (1724., 891.));
-        assert_eq!(screen_path(&args["steps"][1]["drag"]["points"], geometry).unwrap()[0], start);
+        let path = screen_path(&args["steps"][1]["drag"]["points"], geometry).unwrap();
+        assert_eq!(path[0], start);
+        assert_eq!(obs.screenshot_point(start), (765, 465));
+        assert_eq!(drag_receipt(&obs, &path), "已发送，首尾位移 (70,70) 截图像素");
         obs.capture.bound_pixels = Some((1600, 1000));
         assert_eq!(pointer_geometry(&obs, obs.geometry), obs.geometry);
     }

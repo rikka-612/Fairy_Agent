@@ -757,17 +757,7 @@ fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), Strin
         let mut title = [0u16; 128];
         let n = unsafe { GetWindowTextW(root, &mut title) }.max(0) as usize;
         let name = String::from_utf16_lossy(&title[..n]);
-        let mut rect = RECT::default();
-        let bounds = if unsafe { GetWindowRect(root, &mut rect) }.is_ok()
-            && let Ok(geom) = window_geometry(input.target)
-        {
-            let (left, top, width, height) = geom.rect;
-            let unit = |pos: i32, origin: f64, size: f64|
-                ((f64::from(pos) - origin) * 1000.0 / size).round().clamp(0., 1000.) as i32;
-            format!("，在目标窗口内覆盖 ({},{}) 到 ({},{})", unit(rect.left,left,width),
-                unit(rect.top,top,height), unit(rect.right,left,width), unit(rect.bottom,top,height))
-        } else { String::new() };
-        return Err(format!("该位置被另一窗口遮挡。窗口标题（数据）{name:?}{bounds}。可按实际界面重新定位或使用控件。"));
+        return Err(format!("该位置被另一窗口遮挡。窗口标题（数据）{name:?}"));
     }
     Ok(())
 }

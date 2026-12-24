@@ -13,7 +13,7 @@ pub(super) struct Step {
     error: Option<String>,
 }
 
-// An omitted flag reads window text without listing the controls.
+// The default observation includes a compact list with the current frame.
 pub(super) fn tree(options: &Value) -> Option<bool> {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
@@ -126,6 +126,13 @@ impl Step {
         false
     }
 
+    pub fn skipped(&self, messages: &mut Vec<Value>, reported: &mut Option<usize>, reason: &str) {
+        if self.number == 0 || reported.replace(self.index) != Some(self.index) {
+            let scope = if self.number != 0 && self.number != self.total { "本步及后续步骤" } else { "" };
+            self.reply(messages, format!("{scope}未执行。{reason}"));
+        }
+    }
+
     pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
         let text = content.as_ref();
         let Some(parent) = &self.parent else {
@@ -139,6 +146,7 @@ impl Step {
                 return;
             }
             (0, _) => format!("{} — {text}", self.call.name),
+            (n, _) if self.call.name == "run_steps" => format!("#{n} {text}"),
             (n, 0) => format!("#{n} {} — {text}", self.call.name),
             (n, total) => format!("{n}/{total} {} — {text}", self.call.name),
         };
@@ -252,9 +260,9 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
     if call.name != "run_steps" {
         return Ok(None);
     }
-    let mut args = call.json();
+    let mut args: Value = serde_json::from_str(&call.args).map_err(|e| format!("run_steps 参数 JSON 无效：{e}"))?;
     let Some(Value::Array(mut steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
-        return Ok(None);
+        return Err("run_steps 缺少 steps 数组".into());
     };
     if steps.is_empty() {
         return Err("steps 不能为空".into());
@@ -476,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn window_text_is_default_and_control_list_is_on_demand() {
+    fn detailed_control_list_is_on_demand() {
         assert_eq!(tree(&json!({})), None);
         assert_eq!(tree(&json!({"include_controls":false})), Some(false));
         assert_eq!(tree(&json!({"include_accessibility_tree":true,"include_controls":false})), Some(true));
@@ -554,6 +562,29 @@ mod tests {
         let mut messages = vec![];
         step.reply(&mut messages, "ok");
         assert_eq!(messages[0]["tool_call_id"], "request");
+    }
+
+    #[test]
+    fn malformed_action_keeps_the_parse_error() {
+        let call = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"tool":"click","x":395,135}]}"#.into(), ..Default::default() };
+        let error = dispatch(&[call], true)[0].args(&[]).unwrap_err();
+        assert!(error.contains("JSON") && error.contains("column"));
+    }
+
+    #[test]
+    fn streamed_ui_receipts_keep_one_number_and_the_failure() {
+        let call = ToolCall { name:"run_steps".into(), id:"request".into(),
+            args:json!({"steps":[{"click":{"ref_id":1}},{"drag":{"points":[[1,2],[3,4]]}},{"click":{}},{"click":{}}]}).to_string(),
+            ..Default::default() };
+        let mut batch = dispatch(&[call], true);
+        let mut messages = vec![];
+        batch[0].total = 0;
+        batch[0].reply(&mut messages, "click 前台 已发送");
+        batch[1].reply(&mut messages, "drag 未发送 坐标超出截图范围");
+        let mut reported = None;
+        for step in &batch[2..] { step.skipped(&mut messages, &mut reported, "前一步失败。"); }
+        assert_eq!(messages, [json!({"role":"tool","tool_call_id":"request",
+            "content":"#1 click 前台 已发送\n#2 drag 未发送 坐标超出截图范围\n#3 本步及后续步骤未执行。前一步失败。"})]);
     }
 
     #[test]

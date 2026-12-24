@@ -1765,6 +1765,7 @@ async fn execute_loop(
                 let mut nudge: Option<&'static str> = None;
                 let mut images = Vec::new();
                 let mut interrupted = false;
+                let mut reported_skip = None;
                 let mut outputs = Vec::new();
                 #[cfg(windows)]
                 let mut chained_doc: Option<window_ops::LiveDoc> = None;
@@ -1808,7 +1809,7 @@ async fn execute_loop(
                         Err(error) => {
                             interrupted = true;
                             skipped("batch_arguments", Some(&error));
-                            step.reply(msgs, format!("未执行。{error}"));
+                            step.skipped(msgs, &mut reported_skip, &error);
                             continue;
                         }
                     };
@@ -1881,10 +1882,10 @@ async fn execute_loop(
                         finish_step(false, 0);
                         if tool.is_none() {
                             skipped("tool_unavailable", None);
-                            step.reply(msgs, "该工具当前不可用。");
+                            step.skipped(msgs, &mut reported_skip, "该工具当前不可用。");
                         } else {
                             skipped("batch_interrupted", None);
-                            step.reply(msgs, "前一步失败或窗口已切换，本步未执行。");
+                            step.skipped(msgs, &mut reported_skip, "前一步失败或窗口已切换。");
                         }
                         continue;
                     }
@@ -2192,7 +2193,7 @@ async fn execute_loop(
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
                                     select_frame(&mut obs, started).await;
-                                    let text = if !is_live || obs.target.is_desktop() || live_batch::controls(&args) {
+                                    let text = if !is_live || obs.target.is_desktop() || live_batch::controls(&args) || obs.image_data_url.is_none() {
                                         format_controls(&obs, false, is_live)
                                     } else {
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,window_state(&obs))
@@ -2918,10 +2919,8 @@ async fn execute_loop(
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据）",fields["asset"]),
                             "recent_view" => view_caption.unwrap_or_default(),
                             "zoom" => format!("snapshot_id={snapshot_id} 的局部，坐标相对完整窗口。"),
-                            _ if is_live && window_image && let Some(obs) = &last_obs => {
-                                let (w, h) = obs.live_size();
-                                format!("窗口截图 snapshot_id={snapshot_id}，{w}×{h}，坐标用截图像素。")
-                            }
+                            _ if is_live && window_image && let Some(obs) = &last_obs =>
+                                live_caption(obs, c.name == "observe" && !live_batch::controls(&args)),
                             _ if window_image => format!("窗口截图 snapshot_id={snapshot_id}。左上角 (0,0)，右下角 (1000,1000)。"),
                             _ => format!("{} 返回的图片，仅供查看内容。", c.name),
                         };
@@ -4148,6 +4147,25 @@ fn window_state(obs: &Observation) -> String {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn live_caption(obs: &Observation, include_controls: bool) -> String {
+    use std::fmt::Write;
+    let (w, h) = obs.live_size();
+    let mut s = format!("窗口截图 snapshot_id={}，{w}×{h}，坐标用截图像素。", obs.snapshot_id);
+    // Keep the compact index with its frame, so only current IDs accompany the image.
+    if include_controls && !obs.elements.is_empty() {
+        s.push_str("\n#编号 角色 名称 中心");
+        for e in &obs.elements {
+            let _ = write!(s, "\n#{} {} {}", e.id, e.role, e.label);
+            if let Some((x, y, w, h)) = e.frame.map(|f| obs.live_rect(f)) {
+                let _ = write!(s, " x={} y={}", x + w / 2, y + h / 2);
+            }
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn format_controls(obs: &Observation, concise: bool, live: bool) -> String {
     if let Some(diff) = obs.diff_text.as_deref() {
         let mut s = format!("snapshot_id: {}\n", obs.snapshot_id);
@@ -4175,7 +4193,6 @@ fn format_controls(obs: &Observation, concise: bool, live: bool) -> String {
         s.push_str(&format!("driver_snapshot_id: {driver_id}\n"));
     }
     s.push_str(&window_state(obs));
-    let size = live.then(|| obs.live_size());
     for e in &obs.elements {
         let mut line = format!("#{} [{}]", e.id, e.role);
         if !e.label.is_empty() {
@@ -4184,11 +4201,8 @@ fn format_controls(obs: &Observation, concise: bool, live: bool) -> String {
         if !e.value.is_empty() {
             line += &format!(" val=\"{}\"", e.value);
         }
-        if !concise && let Some((x, y, w, h)) = e.frame {
-            let (x, y, w, h) = if let Some((width, height)) = size {
-                let px = |n: i32, size: u32| (n * size as i32 + 500) / 1000;
-                (px(x,width), px(y,height), px(w,width), px(h,height))
-            } else { (x, y, w, h) };
+        if !concise && let Some(frame) = e.frame {
+            let (x, y, w, h) = if live { obs.live_rect(frame) } else { frame };
             line += &format!(" @({x},{y},{w}x{h})");
         }
         if !concise && !e.actions.is_empty() {

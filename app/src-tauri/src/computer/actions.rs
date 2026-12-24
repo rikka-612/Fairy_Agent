@@ -578,7 +578,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
         "window_control" => return platform::window_control(input.target, args["action"].as_str().unwrap_or_default(), input).map_err(ActionResult::uncertain),
         _ => return Err(invalid("未知前台工具")),
     }.map_err(ActionResult::uncertain)?;
-    Ok("已投递前台输入，效果未确认".into())
+    Ok("已发送".into())
 }
 
 #[cfg(test)]
