@@ -16,6 +16,15 @@ use tokio::{
 };
 
 const CUA_MAX_ELEMENTS: usize = 250;
+pub(in crate::computer) enum ClickTarget {
+    Window(Option<Value>),
+    Taskbar(WindowTarget, UiElement),
+    AlreadyApplied,
+}
+
+fn same_control(previous: &Value, selected: &Value) -> bool {
+    previous["control"] == *selected
+}
 #[cfg(target_os = "macos")]
 const MOD_KEY: &str = "cmd";
 #[cfg(windows)]
@@ -1283,12 +1292,13 @@ impl Driver {
         &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
         omni: Option<(&str, Option<ClickRead>)>,
-    ) -> Result<Option<(WindowTarget, UiElement)>, String> {
+        previous: Option<Value>,
+    ) -> Result<ClickTarget, String> {
         use tauri::Manager;
-        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(None) };
+        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(ClickTarget::Window(None)) };
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
-        let Some(route) = route else { return Ok(None) };
+        let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
 
         let mut state = json!({"name":name,"role":params.get("role")});
         let mut taskbar = Vec::new();
@@ -1360,7 +1370,7 @@ impl Driver {
         let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
         let missing = || format!("没有匹配的控件「{name}」");
         if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
-            return taskbar.into_iter().find(|(_, b)| b.id == id).map(Some).ok_or_else(missing);
+            return taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
         }
         let (scope, count) = if goal.is_some() {
             let count = match choice {
@@ -1374,11 +1384,25 @@ impl Driver {
         };
         let id = choices[scope].as_str().and_then(|s| s.parse().ok());
         let selected = elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
+        // Driver tokens and control numbers are local to a snapshot.
+        let control = || json!({"window":obs.target.id,"pid":obs.target.pid,"role":selected.role,
+            "label":selected.label,"frame":selected.frame});
+        // A previous label can bias the control match. Compare the actual
+        // selected control first and only ask about intent on a collision.
+        if let Some(mut prior) = previous.filter(|p| same_control(p, &control())) {
+            prior["本次点击"] = json!(name);
+            let cfg = st.turn_cfg.lock().unwrap().clone();
+            if st.llm.system_one(&cfg, crate::live::trace::Trace::run(Some(task)),
+                &[("covered","千问已点击 control。结合用户要求，本次点击是否重复了已完成的那次操作？")],
+                "是", || Some(prior)).await.is_some() {
+                return Ok(ClickTarget::AlreadyApplied);
+            }
+        }
         if let Some(count) = count { params.insert("count".into(), json!(count)); }
         params.remove("name");
         params.remove("role");
         params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(None)
+        Ok(ClickTarget::Window(goal.map(|_| control())))
     }
 
     // Keep local input relative to the observed image throughout the batch.
@@ -1527,9 +1551,21 @@ impl Driver {
                 dest[k]["capture_id"] = json!(fresh.capture.id);
             }
             if let (Some(app), Some((key, _))) = (app, live) {
-                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])?
-                    && let Err(e) = self.resolve_click(app, key, obs, cadence.sent.is_none(), params, stop, None).await {
-                    return Ok(rejected(&e));
+                let previous = cadence.previous_click.take();
+                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
+                    match self.resolve_click(app, key, obs, cadence.sent.is_none(), params, stop, None, previous).await {
+                        Err(e) => return Ok(rejected(&e)),
+                        Ok(ClickTarget::AlreadyApplied) => {
+                            crate::live::trace::Trace::run(Some(key)).event("omni_click_reused", json!({}));
+                            receipts.record(tool,"千问","已执行，本步没有再次发送");
+                            if receipts.reported == total {
+                                return Ok(BatchOutcome {ok:true,text:receipts.into_text(),
+                                    rejected_before_execution:false,expect_passed:false,observation:None});
+                            }
+                            continue;
+                        }
+                        Ok(_) => {}
+                    }
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
             }
@@ -2122,6 +2158,19 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_compares_the_actual_control_in_its_window() {
+        let control = json!({"window":42,"pid":7,"role":"Button","label":"清除","frame":[1,2,3,4]});
+        let prior = json!({"control":control});
+        assert!(same_control(&prior, &control));
+        for (key, value) in [("label",json!("四")),("window",json!(41)),("pid",json!(9)),
+            ("role",json!("MenuItem")),("frame",json!([4,3,2,1]))] {
+            let mut other = control.clone();
+            other[key] = value;
+            assert!(!same_control(&prior, &other));
+        }
+    }
 
     #[test]
     fn binds_actions_to_the_observed_window_and_capture() {

@@ -225,9 +225,10 @@ impl Vision {
             &current
         };
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, call.controls.take()))).await?;
+            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, call.controls.take())), None).await?;
+            if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
-            if let Some((bar, button)) = selected {
+            if let actions::ClickTarget::Taskbar(bar, button) = selected {
                 crate::live::wait_dispatch(app, key).await?;
                 super::ForegroundInput { target, stop }.check()?;
                 let dispatch = Instant::now();

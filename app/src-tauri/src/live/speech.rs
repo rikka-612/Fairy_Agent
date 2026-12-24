@@ -231,7 +231,7 @@ impl Session {
         let current = self.current().map(|j| j.id);
         if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() && d.omni.is_none() {
             d.changes.create.push(turn.text.clone());
-            d.direct.standalone = true;
+            d.direct.standalone = !d.direct.calls.iter().any(|call| call.parallel);
         }
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
@@ -284,6 +284,12 @@ impl Session {
 }
 
 fn omni_settings() -> Value {
+    let action = |mut tool: Value| {
+        tool["function"]["parameters"]["properties"]["parallel"] = json!({
+            "type":"boolean","description":"这只是整句任务的第一步时填 true，执行 Agent 同时收到用户原话并接着做。单独操作时省略。"
+        });
+        tool
+    };
     let list = |description: &str, kind: &str| json!({
         "description":description,"type":"array","items":{"type":kind}
     });
@@ -292,7 +298,7 @@ fn omni_settings() -> Value {
         "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
         "turn_detection":{"type":"server_vad"},
         "video":{"input":{"representation_compact":"normal"}},
-        "tools":[realtime::click(),realtime::scroll(),realtime::switch_app(),{"type":"function","function":{
+        "tools":[action(realtime::click()),action(realtime::scroll()),action(realtime::switch_app()),{"type":"function","function":{
             "name":"update_tasks",
             "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
             "parameters":{"type":"object","properties":{
@@ -497,7 +503,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true，执行 Agent 同时接收用户整句并处理后续。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -738,6 +744,52 @@ mod tests {
         assert_eq!(run.direct.calls[0].args, json!({"app_name":"Chrome"}));
         s.finish(run, Ok("已切换到 Chrome。".into()));
         assert!(s.view().feedback.is_empty());
+    }
+
+    #[test]
+    fn parallel_voice_actions_share_one_original_goal_and_clean_driver_arguments() {
+        let voice = omni_settings();
+        let local = realtime::local_settings("目标");
+        for (i, (name, params)) in [
+            ("click", json!({"name":"目录"})),
+            ("scroll", json!({"direction":"down","amount":2})),
+            ("switch_app", json!({"app_name":"Chrome"})),
+        ].into_iter().enumerate() {
+            assert_eq!(voice["session"]["tools"][i]["function"]["parameters"]["properties"]["parallel"]["type"], "boolean");
+            assert!(local["session"]["tools"][i]["function"]["parameters"]["properties"]["parallel"].is_null());
+            let mut arguments = params.clone();
+            arguments["parallel"] = json!(true);
+            let output = json!([{"type":"function_call","name":name,"arguments":arguments.to_string(),"call_id":"a"}]);
+            let mut s = Session::new(1,"桌面".into());
+            let original = "打开 Chrome，进入文档，查看版本号";
+            s.queue_turn("mic",original.into(),None,omni_output(&output).0);
+            assert!(s.apply_ready().is_none());
+            let run = s.poll().unwrap();
+            assert!(!run.omni && !run.direct.standalone);
+            assert_eq!(run.goal, original);
+            assert_eq!(run.direct.calls.len(),1);
+            assert_eq!(run.direct.calls[0].args,params);
+            assert_eq!(s.jobs.len(),1);
+            s.finish(run, Ok("已完成".into()));
+            assert!(s.poll().is_none());
+        }
+    }
+
+    #[test]
+    fn direct_call_and_explicit_task_in_one_response_still_share_one_run() {
+        let mut s = Session::new(2,"桌面".into());
+        let mut output = call(r#"{"create":["访问文档"]}"#);
+        output.as_array_mut().unwrap().insert(0,json!({"type":"function_call","name":"switch_app",
+            "arguments":r#"{"app_name":"Chrome","parallel":true}"#,"call_id":"a"}));
+        s.queue_turn("mic","打开 Chrome，访问文档".into(),None,omni_output(&output).0);
+        s.apply_ready();
+        let run = s.poll().unwrap();
+        assert!(!run.direct.standalone && !run.omni);
+        assert_eq!(run.direct.calls.len(), 1);
+        assert_eq!(s.jobs.len(),1);
+        let mut input = Vec::new();
+        run.checkpoint.todo.remind(&mut input,"桌面","");
+        assert!(input[0]["content"].as_str().unwrap().contains("打开 Chrome，访问文档"));
     }
 
     #[test]

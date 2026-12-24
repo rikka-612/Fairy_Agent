@@ -102,6 +102,8 @@ pub(crate) struct Todo {
     pub(crate) other_tasks: Vec<String>,
     #[serde(skip)]
     pub(super) shared: String,
+    #[serde(skip)]
+    pub(super) omni_receipts: Vec<Value>,
 }
 
 impl Todo {
@@ -122,6 +124,7 @@ impl Todo {
         body.push_str(&format!("当前任务 {}\n", self.task));
         for i in items.iter() {
             let label = match i.status {
+                Status::Pending if !self.omni_receipts.is_empty() => "整项要求（含已执行部分）",
                 Status::Pending => "pending",
                 Status::Withdraw => "用户已撤销",
                 Status::Unmet => "用户已同意不做",
@@ -132,6 +135,10 @@ impl Todo {
         }
         if self.responsive {
             body.push_str("当前为快速响应模式。\n");
+        }
+        if !self.omni_receipts.is_empty() {
+            body.push_str(&format!("本轮千问实际操作记录（时间正序）：{}。结合回执和当前画面接着做剩余部分，不要重复已完成的动作。\n",
+                json!(self.omni_receipts)));
         }
         input.push(json!({"role":"user","content":body}));
     }

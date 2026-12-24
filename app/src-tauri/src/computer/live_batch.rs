@@ -317,7 +317,7 @@ fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
 }
 
 // Names and keystrokes can be resolved on the destination. Points and IDs belong to the old view.
-fn uses_view(value: &Value) -> bool {
+pub(super) fn uses_view(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(uses_view),
         Value::Object(fields) => fields.iter().any(|(k, v)| {

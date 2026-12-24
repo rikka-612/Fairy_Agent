@@ -94,6 +94,8 @@ pub(crate) struct Direct {
 pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
+    pub(super) parallel: bool,
+    pub control: Option<Value>,
     #[cfg(any(windows, target_os = "macos"))]
     pub controls: Option<crate::computer::live_vision::ClickRead>,
     id: Value,
@@ -105,7 +107,10 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = desktop_call(item["name"].as_str().unwrap_or_default(), &args)?;
-    if let Some(c) = &mut call { c.id = item["call_id"].clone(); }
+    if let Some(c) = &mut call {
+        c.id = item["call_id"].clone();
+        c.parallel = args["parallel"] == true;
+    }
     Ok(call)
 }
 
@@ -355,7 +360,7 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, id: Value::Null, reply: None,
+            name, args, parallel: false, control: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             controls: None,
         }
@@ -396,7 +401,8 @@ impl DirectCall {
         let text = match &result {
             Ok(t) | Err(t) => t,
         };
-        let value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
+        let mut value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
+        if let Some(control) = self.control { value["control"] = control; }
         *desktop.receipt.lock().unwrap() = value.clone();
         trace.record(
             "omni_action_result",

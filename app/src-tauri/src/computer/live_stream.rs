@@ -1,6 +1,7 @@
 //! Overlap the chosen model's token stream with the existing single-writer
 //! dispatcher. Only that dispatcher owns the desktop and the receipt ledger.
-use super::{App, AppHandle, Manager, Value, computer_step, live_batch};
+use super::{App, AppHandle, DesktopMode, Manager, ModelErrors, Value, computer_step,
+    desktop_request, live_batch, live_context, live_window};
 use crate::{
     live::trace::Trace,
     llm::{self, Outcome, ToolCall},
@@ -14,6 +15,80 @@ use tokio::{sync::watch, task::JoinHandle};
 pub(super) struct Cadence {
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
+    pub previous_click: Option<Value>,
+}
+
+// A switch has a checkable postcondition. A pointer receipt only confirms
+// delivery, so its plan stays text until the executor sees the actual screen.
+pub(super) struct Parallel {
+    request: Flight,
+    destination: Option<String>,
+    started: Instant,
+}
+
+impl Parallel {
+    pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str) -> Self {
+        let checkpoint = &run.checkpoint;
+        let pending: Vec<_> = run.direct.calls.iter()
+            .map(|c| json!({"tool":c.name,"args":c.args})).collect();
+        let destination = match run.direct.calls.as_slice() {
+            [call] => call.args["app_name"].as_str(),
+            _ => None,
+        };
+        let (mut input, mut tools) = desktop_request(destination.unwrap_or(current), &run.goal,
+            DesktopMode::Live { shared: crate::kit::shared_builtins() });
+        input.push(json!({"role":"user","content":run.goal}));
+        let (menu, scope) = if let Some(target) = destination {
+            checkpoint.todo.remind(&mut input, target, "（以下以切换成功为条件）");
+            (live_context::menu(&mut tools, &checkpoint.loaded_tools),
+             "框架会自动读取操作后的截图和控件，收到成功回执并确认目标窗口在前台后才会执行你的调用。按这个条件决定后续操作，若依赖新画面，也可用文字说明还需确认什么。")
+        } else {
+            checkpoint.todo.remind(&mut input, current, "（操作前）");
+            (json!([]), "假设上述动作已完成，只简述余下的操作目标。")
+        };
+        input.push(json!({"role":"user","content":format!(
+            "千问正在执行 {}，尚无操作后的画面和回执。不要重复这些动作。{scope}", json!(pending))}));
+        let started = Instant::now();
+        Trace::run(Some(&run.key)).record("executor_parallel_started",
+            json!({"actions":pending.len()}), || json!({"messages":input}));
+        let request = Flight::start(app.clone(), run.key.clone(), checkpoint.generation + 1, 0,
+            input, menu, ModelErrors::default().channel(), checkpoint.todo.responsive);
+        Self { request, destination: destination.map(live_window::key), started }
+    }
+
+    pub async fn join(mut self, trace: Trace<'_>, target: &str, window: Option<super::WindowTarget>,
+        messages: &mut Vec<Value>) -> Option<Outcome>
+    {
+        // A speculative request must never hold up the actual screen.
+        if !self.request.job.is_finished() {
+            trace.event("executor_parallel_superseded", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
+            return None;
+        }
+        let waiting = Instant::now();
+        let out = self.request.next(true, trace).await;
+        let reuse = match &out {
+            Outcome::Tools { calls, .. } => self.destination.as_deref() == Some(&live_window::key(target))
+                && window.is_some_and(live_window::visible) && independent(calls, target),
+            Outcome::Answer(plan) => {
+                messages.push(json!({"role":"user","content":format!("依据操作前信息预估的剩余工作：{plan}")}));
+                false
+            }
+            Outcome::Failed => false,
+        };
+        trace.event("executor_parallel_joined", json!({"reused":reuse,
+            "elapsed_ms":self.started.elapsed().as_millis(),"wait_ms":waiting.elapsed().as_millis()}));
+        reuse.then_some(out)
+    }
+}
+
+// Inspect the whole proposed batch before releasing even its first action.
+fn independent(calls: &[ToolCall], target: &str) -> bool {
+    live_batch::dispatch(calls, true).iter().all(|step| {
+        let args = step.call.json();
+        !live_batch::uses_view(&args) && step.call.name != "finish"
+            && !(step.call.name == "switch_app" && args["app_name"].as_str()
+                .is_some_and(|app| live_window::key(app) == live_window::key(target)))
+    })
 }
 
 pub(super) struct Flight {
@@ -173,6 +248,21 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn parallel_turn_never_releases_a_repeat_or_a_view_from_before_the_switch() {
+        let app = "Chrome";
+        let open = json!({"tool":"open_url","url":"https://www.rust-lang.org/"});
+        let replay = json!({"tool":"switch_app","app_name":"Google Chrome"});
+        assert!(independent(&[batch(json!({"steps":[open]}))], app));
+        for bad in [replay, json!({"tool":"click","ref_id":2}), json!({"click":{"x":35,"y":14}}),
+                    json!({"tool":"finish","result":"完成"})] {
+            assert!(!independent(&[batch(json!({"steps":[open,bad]}))],app));
+        }
+        let switch = ToolCall { name:"switch_app".into(), args:json!({"app_name":"chrome"}).to_string(),
+            ..Default::default() };
+        assert!(!independent(&[switch],app));
+    }
+
     #[test]
     fn pure_ui_releases_at_comma_and_keeps_final_readback() {
         let drag = json!({"tool":"drag","points":[[10,20],[20,30],[40,50]]});

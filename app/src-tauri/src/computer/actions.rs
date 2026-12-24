@@ -226,7 +226,7 @@ async fn dispatch(action: impl FnOnce() -> ActionResult + Send + 'static) -> (bo
 mod cua;
 
 #[cfg(any(target_os = "macos", windows))]
-pub(super) use cua::{Driver as Session, Capture, run};
+pub(super) use cua::{Driver as Session, Capture, ClickTarget, run};
 #[cfg(any(target_os = "macos", windows))]
 pub(super) use cua::step_tool_and_params;
 

@@ -496,7 +496,7 @@ async fn execute_authorized(
                 let (ok, msg) = actions::launch(app, stop, move || platform::open_app(&name)).await;
                 if !ok { return Err(msg); }
             }
-            execute_loop(app, task_id, target_app, goal, stop, None).await
+            execute_loop(app, task_id, target_app, goal, stop, None, None).await
         }.await;
         crate::cu_overlay::end(app);
         #[cfg(windows)]
@@ -1308,6 +1308,7 @@ async fn execute_loop(
     goal: &str,
     stop: &Arc<AtomicBool>,
     live: Option<&mut LiveCheckpoint>,
+    mut parallel: Option<live_stream::Parallel>,
 ) -> Result<String, String> {
     let st = app.state::<App>();
     let is_live = live.is_some();
@@ -1380,6 +1381,9 @@ async fn execute_loop(
     let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
     use crate::live::trace::window as trace_window;
     let root = checkpoint.window.filter(|_| is_live);
+    let mut previous_click = checkpoint.todo.omni_receipts.last()
+        .filter(|r| !checkpoint.requested && r["ok"] == true && r["control"].is_object())
+        .map(|r| json!({"用户要求":goal,"control":r["control"]}));
     #[cfg(windows)]
     let mut warm=checkpoint.warmup.take().filter(|_| is_live && !checkpoint.requested && root.is_some());
     #[cfg(windows)]
@@ -1402,9 +1406,10 @@ async fn execute_loop(
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
     #[cfg(windows)]
     let mut dialog_trail=window_ops::dialog::Trail::default();
-    // An explicit handoff with queued input or a spatial reference needs
-    // a window snapshot. Ordinary turns can start from the binding alone.
+    // Read the actual post-action controls and pixels while the first Live
+    // request is in flight. The dispatcher never uses the speech warmup here.
     let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
+        || !checkpoint.requested && !checkpoint.todo.omni_receipts.is_empty()
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
@@ -1574,6 +1579,11 @@ async fn execute_loop(
                     trace.event("batch_discarded",json!({"id":batch.parent.id,"reason":"new_input_or_no_snapshot"}));
                     msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
+            }
+            if let Some(early) = parallel.take() && !dialog && snapshot.is_some()
+                && let Some(output) = early.join(trace, target_app, surface, msgs).await
+            {
+                return observer.unguided(output);
             }
             let mut input = if is_live {
                 live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
@@ -1797,6 +1807,7 @@ async fn execute_loop(
                     let idx = step.index;
                     let c = step.call.as_ref();
                     let ui_part = step.number > 0 && c.name == "run_steps";
+                    if ui_part && step.number == 1 { cadence.previous_click = previous_click.take(); }
                     let more_ui = ui_part && (flight.is_some() || step.more_ui(pending.as_slice()));
                     #[cfg(windows)]
                     let prior_ui = batch_ui_snapshot.take().filter(|_| step.number > 1);

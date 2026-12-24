@@ -111,6 +111,7 @@ impl LiveCheckpoint {
         self.steps = 0;
         self.elapsed = Duration::ZERO;
         self.requested = false;
+        self.todo.omni_receipts.clear();
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
         turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
@@ -133,6 +134,16 @@ impl LiveCheckpoint {
         }
         if let Some(line) = self.turn.input.take() {
             self.messages.push(json!({"role":"user","content":line}));
+            for (i, receipt) in self.todo.omni_receipts.iter().enumerate() {
+                let call = llm::ToolCall {
+                    id: format!("omni_{}_{i}", self.generation),
+                    name: receipt["tool"].as_str().unwrap_or_default().into(),
+                    args: receipt["args"].to_string(),
+                    ..Default::default()
+                };
+                self.messages.push(llm::tool_call_message(std::slice::from_ref(&call), "", ""));
+                self.messages.push(json!({"role":"tool","tool_call_id":call.id,"content":receipt.to_string()}));
+            }
         }
         self.drop_old_images();
         if let Some(name) = self.switching_to.take() {
@@ -268,13 +279,16 @@ pub(crate) async fn run_live(
         Some((name, w)) => (name, Some(w)),
         None => ("桌面".into(), None),
     };
+    // Keep the speculative request local to this run. Dropping a stopped run
+    // cancels the request even when a window switch is still in progress.
+    let mut parallel = None;
     let result = loop {
         run.checkpoint.clear_surface();
         trace.event("overlay_starting", json!({}));
         crate::cu_overlay::start(app, &run.key, &current, true);
         trace.event("overlay_scheduled", json!({}));
         let started = std::time::Instant::now();
-        let summary = run_segment(app, run, window, &current).await;
+        let summary = run_segment(app, run, window, &current, &mut parallel).await;
         run.checkpoint.elapsed += started.elapsed();
         crate::cu_overlay::end(app);
         if summary.is_err() {
@@ -350,11 +364,11 @@ async fn run_omni(
     if !direct.calls.is_empty() {
         let mut results = Vec::new();
         for call in direct.calls {
-            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
+            let result = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await;
+            run.checkpoint.todo.omni_receipts.push(desktop.receipt.lock().unwrap().clone());
+            results.push(result?);
         }
-        let results = results.join("\n");
-        if direct.standalone { return Ok(Some(results)); }
-        run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
+        if direct.standalone { return Ok(Some(results.join("\n"))); }
     }
     if run.omni {
         let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
@@ -368,31 +382,45 @@ async fn run_omni(
 async fn run_segment(
     app: &AppHandle,
     run: &mut crate::live::Run,
-    window: Option<WindowTarget>,
-    current: &str,
+    mut window: Option<WindowTarget>,
+    mut current: &str,
+    parallel: &mut Option<live_stream::Parallel>,
 ) -> Result<String, String> {
     use crate::live::trace::{Trace, window as trace_window};
-    run.checkpoint.window = window;
-    run.checkpoint.pid = window.map(|w| w.pid);
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni || !run.direct.calls.is_empty() {
         let mut switched = None;
+        if !run.omni && !run.direct.standalone {
+            *parallel = Some(live_stream::Parallel::start(app, run, current));
+        }
         match run_omni(app, run, &mut switched).await {
             Ok(Some(result)) => return Ok(result),
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
             Err(error) => {
+                *parallel = None;
                 run.checkpoint.todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
                 Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));
             }
             Ok(None) => {}
         }
+        run.checkpoint.warmup = None;
         if run.omni { run.handoff(app)?; }
         crate::live::wait_dispatch(app, &run.key).await?;
+        let front = platform::foreground_window();
+        if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
+            *parallel = None;
+            switched = front.and_then(|w| front_binding(Some(w)));
+            // The previous application can have closed or lost focus to the desktop.
+            window = None;
+            current = "桌面";
+        }
         if switched.is_some() {
             run.checkpoint.next_window = switched;
             return Ok(String::new());
         }
     }
+    run.checkpoint.window = window;
+    run.checkpoint.pid = window.map(|w| w.pid);
     if let Some(window) = window {
         let trace = Trace::run(Some(&run.key));
         run.checkpoint.visited.insert(live_window::key(current), window);
@@ -427,6 +455,7 @@ async fn run_segment(
         &run.goal,
         &run.stop,
         Some(&mut run.checkpoint),
+        parallel.take(),
     )
     .await
 }
@@ -502,6 +531,34 @@ mod tests {
         cp.release_task();
         assert_eq!(cp.visited.get(&live_window::key("Google Chrome")), Some(&w));
         assert!(cp.window.is_none() && cp.next_window.is_none());
+    }
+
+    #[test]
+    fn handoff_keeps_success_and_failure_in_order_once_and_retires_the_old_frame() {
+        let mut cp = LiveCheckpoint::default();
+        let initial = vec![json!({"role":"system","content":"rules"})];
+        cp.receive("打开应用再点下一页", None);
+        cp.messages = vec![initial[0].clone(),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"old"}}]})];
+        cp.todo.omni_receipts = vec![
+            json!({"tool":"switch_app","args":{"app_name":"浏览器"},"ok":true,"result":"已切换"}),
+            json!({"tool":"click","args":{"name":"下一页"},"ok":false,"result":"未找到"}),
+        ];
+        cp.prepare(initial.clone());
+        assert!(!cp.messages[1].to_string().contains("old"));
+        for (i, receipt) in cp.todo.omni_receipts.iter().enumerate() {
+            let call = &cp.messages[3 + 2*i]["tool_calls"][0];
+            let reply = &cp.messages[4 + 2*i];
+            assert_eq!(call["function"]["name"], receipt["tool"]);
+            assert_eq!(reply["tool_call_id"], call["id"]);
+            assert_eq!(reply["content"], receipt.to_string());
+        }
+        cp.prepare(initial.clone());
+        assert_eq!(cp.messages.len(), 7);
+        cp.receive("继续", None);
+        assert!(cp.todo.omni_receipts.is_empty());
+        cp.prepare(initial);
+        assert_eq!(cp.messages.len(), 8);
     }
 
     #[test]
