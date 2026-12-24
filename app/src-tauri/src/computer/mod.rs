@@ -1487,13 +1487,7 @@ async fn execute_loop(
             if let Some(list)=round_tools.as_array_mut(){
                 list.push(live_vision::schema());
                 if crate::live::realtime::api_key().is_some() {
-                    list.push(json!({"type":"function","function":{
-                        "name":"delegate_live",
-                        "description":"把局部目标交给千问。千问能持续看画面、点击、滚动、打开和切换应用，返回本段结果及操作回执。",
-                        "parameters":{"type":"object","properties":{
-                            "goal":{"type":"string","description":"本段目标及有关的要求"}
-                        },"required":["goal"]}
-                    }}));
+                    list.push(crate::live::realtime::delegate_tool());
                 }
             }
         }
@@ -2037,7 +2031,7 @@ async fn execute_loop(
                         "switch_app" if is_live => {
                             match live_window::destination(app, task_id, &args, &checkpoint.visited, stop).await {
                                 Ok((next, w)) => {
-                                    let text = format!("已切换到 {next}。");
+                                    let text = format!("已切换到 {next}，已核实目标窗口在前台可见。");
                                     checkpoint.next_window = Some((next, w));
                                     (true, text)
                                 }
@@ -2657,15 +2651,16 @@ async fn execute_loop(
                             if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
-                        "delegate_live" if is_live => match (surface, args["goal"].as_str()) {
-                            (Some(w), Some(goal)) if !w.is_desktop() => {
+                        "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args)) {
+                            (Some(w), Ok((condition, action))) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
                                     target: Some(w),
+                                    frame: last_obs.as_ref(),
                                     visited: &mut checkpoint.visited,
                                     switched: &mut checkpoint.next_window,
                                     receipt: &checkpoint.receipt,
                                 };
-                                let result = crate::live::realtime::local(app, task_id, stop, goal, &mut desktop).await;
+                                let result = crate::live::realtime::local(app, task_id, stop, condition, Some(action), &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
@@ -2673,7 +2668,8 @@ async fn execute_loop(
                                     Err(error) => (false, error),
                                 }
                             }
-                            _ => (false, "缺少当前窗口或局部目标".into()),
+                            (_, Err(error)) => (false, error),
+                            _ => (false, "没有可观察的当前窗口".into()),
                         },
                         "request_advice" if is_live => {
                             let receipts=msgs.iter().rev().filter(|m|m["role"]=="tool")

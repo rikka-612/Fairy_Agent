@@ -209,14 +209,23 @@ impl Vision {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
-        let obs = super::Observation {
-            target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
-            snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
-            image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
-        };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
+        let current;
+        let obs = if call.args["x"].is_number() {
+            // The executor's screenshot defines the click, independent of the watcher's preview.
+            let frame = desktop.frame.ok_or("没有执行 Agent 的窗口截图，操作未发送")?;
+            super::live_batch::from_pixels("run_steps", &mut args, frame.live_size());
+            frame
+        } else {
+            current = super::Observation {
+                target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
+                snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
+                image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
+            };
+            &current
+        };
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            let selected = self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?;
+            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, call.controls.take()))).await?;
             #[cfg(windows)]
             if let Some((bar, button)) = selected {
                 crate::live::wait_dispatch(app, key).await?;
@@ -241,7 +250,7 @@ impl Vision {
             let _ = selected;
         }
         let dispatch = Instant::now();
-        let outcome = self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?;
+        let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), None).await?;
         Trace::run(Some(key)).event("omni_dispatch", json!({
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
         }));

@@ -49,6 +49,42 @@ pub(super) fn switch_app() -> Value {
     }})
 }
 
+pub(crate) fn delegate_tool() -> Value {
+    json!({"type":"function","function":{
+        "name":"delegate_live",
+        "description":"千问观察当前窗口，画面条件满足时执行一次指定动作，随即返回操作回执。",
+        "parameters":{"type":"object","properties":{
+            "condition":{"type":"string","description":"等待出现的画面条件"},
+            "action":{"type":"object","description":"已确定的一个动作及参数",
+                "minProperties":1,"maxProperties":1,"additionalProperties":false,
+                "properties":{
+                    "click":{"type":"object","description":"可识别的控件优先按 name 点击。没有可识别控件的区域可用执行 Agent 当前完整窗口截图的像素坐标 x、y。",
+                        "properties":{"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},
+                        "anyOf":[{"required":["name"]},{"required":["x","y"]}]},
+                    "scroll":scroll()["function"]["parameters"],
+                    "switch_app":switch_app()["function"]["parameters"]
+                }}
+        },"required":["condition","action"]}
+    }})
+}
+
+pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
+    let condition = args["condition"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .ok_or("缺少画面条件 condition")?;
+    let action = args["action"].as_object().filter(|a| a.len() == 1)
+        .ok_or("action 需要一个动作及参数")?;
+    let (name, params) = action.iter().next().unwrap();
+    let call = if name == "click" && params["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        if !params["x"].is_number() || !params["y"].is_number() {
+            return Err("点击需要控件名或完整的截图坐标 x、y".into());
+        }
+        DirectCall::new("click", json!({"x":params["x"],"y":params["y"]}))
+    } else {
+        desktop_call(name, params)?.ok_or("未知的桌面动作")?
+    };
+    Ok((condition, call))
+}
+
 #[derive(Default)]
 pub(crate) struct Direct {
     pub calls: Vec<DirectCall>,
@@ -65,36 +101,35 @@ pub(crate) struct DirectCall {
 }
 
 pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
-    let name = match item["name"].as_str() {
-        Some("click") => "click",
-        Some("scroll") => "scroll",
-        Some("switch_app") => "switch_app",
-        _ => return Ok(None),
-    };
+    if item["name"] == "update_tasks" { return Ok(None); }
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
-    let params = if name == "click" {
-        let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少控件名称")?;
-        json!({"name":label})
-    } else if name == "switch_app" {
-        let app = args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少应用名称")?;
-        json!({"app_name":app})
-    } else {
-        let direction = args["direction"].as_str().ok_or("缺少滚动方向")?;
-        let mut params = json!({"direction":direction});
-        if let Some(amount) = args.get("amount") {
-            params["amount"] = amount.clone();
+    let mut call = desktop_call(item["name"].as_str().unwrap_or_default(), &args)?;
+    if let Some(c) = &mut call { c.id = item["call_id"].clone(); }
+    Ok(call)
+}
+
+fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
+    let (name, params) = match name {
+        "click" => {
+            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少控件名称")?;
+            ("click", json!({"name":label}))
         }
-        params
+        "switch_app" => {
+            let app = args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少应用名称")?;
+            ("switch_app", json!({"app_name":app}))
+        }
+        "scroll" => {
+            let direction = args["direction"].as_str().ok_or("缺少滚动方向")?;
+            let mut params = json!({"direction":direction});
+            if let Some(amount) = args.get("amount") {
+                params["amount"] = amount.clone();
+            }
+            ("scroll", params)
+        }
+        _ => return Ok(None),
     };
-    Ok(Some(DirectCall {
-        name,
-        args: params,
-        id: item["call_id"].clone(),
-        reply: None,
-        #[cfg(any(windows, target_os = "macos"))]
-        controls: None,
-    }))
+    Ok(Some(DirectCall::new(name, params)))
 }
 
 pub(super) fn output(id: &Value, value: Value) -> Value {
@@ -144,19 +179,41 @@ fn final_message(output: &Value) -> Option<Report> {
     (!result.trim().is_empty()).then_some(Report { result, handoff: false, action: None })
 }
 
-pub(super) fn local_settings(goal: &str) -> Value {
+fn visual_settings(instructions: String, tools: Value) -> Value {
     json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
         "video":{"input":{"representation_compact":"normal"}},
-        "instructions":format!("你是 Fairy，正在处理局部目标。每轮是当前画面。可按名称点击控件、按方向滚动或按名称打开和切换应用，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
-        "tools":[click(),scroll(),switch_app(),{"type":"function","function":{
+        "instructions":instructions,"tools":tools
+    }})
+}
+
+pub(super) fn local_settings(goal: &str) -> Value {
+    visual_settings(
+        format!("你是 Fairy，正在处理局部目标。每轮是当前画面。可按名称点击控件、按方向滚动或按名称打开和切换应用，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
+        json!([click(),scroll(),switch_app(),{"type":"function","function":{
             "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
             "parameters":{"type":"object","properties":{
                 "result":{"type":"string","description":"当前进度、已执行的操作或遇到的问题"},
                 "handoff":{"type":"boolean","description":"交给执行 Agent 继续处理"}
             },"required":["result"]}
-        }}]
-    }})
+        }}]),
+    )
+}
+
+fn watch_settings(condition: &str) -> Value {
+    visual_settings(
+        format!("判断最新一帧画面是否满足条件。条件：{condition}\n只输出一个数字。满足输出 1，尚未满足输出 0。"),
+        json!([]),
+    )
+}
+
+fn condition_met(output: &Value) -> Result<bool, String> {
+    let text = message_text(output);
+    match text.trim() {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        _ => Err(format!("未收到画面条件的判断，动作未执行。千问返回：{text}")),
+    }
 }
 
 // This connection has no microphone or conversation history. Manual turns let
@@ -167,6 +224,7 @@ pub(crate) async fn local(
     key: &str,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
+    delegated: Option<DirectCall>,
     desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
@@ -190,7 +248,9 @@ pub(crate) async fn local(
             socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
         };
     }
-    let settings = {
+    let settings = if delegated.is_some() {
+        watch_settings(goal)
+    } else {
         let previous = desktop.receipt.lock().unwrap();
         if previous.is_null() {
             local_settings(goal)
@@ -206,6 +266,9 @@ pub(crate) async fn local(
     let mut after = start;
     loop {
         live::wait_dispatch(app, key).await?;
+        for id in history.finish("", "") {
+            send!(json!({"type":"conversation.item.delete","item_id":id}));
+        }
         let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let capture = std::time::Instant::now();
         let image = vision.next_frame(target, after).await?;
@@ -215,7 +278,9 @@ pub(crate) async fn local(
         send!(json!({"type":"input_image_buffer.append","image":image}));
         send!(json!({"type":"input_audio_buffer.commit"}));
         send!(json!({"type":"response.create"}));
-        let mut controls = vision.prepare_click(app, target);
+        let mut controls = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
+            vision.prepare_click(app, target)
+        } else { None };
         trace.event(
             "omni_frame_sent",
             json!({"capture_ms":capture_ms,"send_ms":capture.elapsed().as_millis()-capture_ms}),
@@ -241,6 +306,14 @@ pub(crate) async fn local(
         );
         if response["status"] != "completed" {
             return Err(format!("千问画面响应未完成：{}", response["status_details"]));
+        }
+        if delegated.is_some() && !condition_met(&response["output"])? {
+            continue;
+        }
+        if let Some(mut call) = delegated {
+            call.controls = controls;
+            let result = call.apply(app, key, stop, goal, desktop).await?;
+            return Ok(Report { result, handoff: false, action: None });
         }
         if let Some(mut report) = final_message(&response["output"]) {
             report.action = last_action;
@@ -276,13 +349,18 @@ pub(crate) async fn local(
             };
             send!(output(&item["call_id"], result));
         }
-        for id in history.finish("", "") {
-            send!(json!({"type":"conversation.item.delete","item_id":id}));
-        }
     }
 }
 
 impl DirectCall {
+    fn new(name: &'static str, args: Value) -> Self {
+        Self {
+            name, args, id: Value::Null, reply: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            controls: None,
+        }
+    }
+
     // Keep listening to the microphone while the desktop writer is busy.
     pub(super) fn receipt(&mut self) -> impl Future<Output = Value> + use<> {
         let (tx, rx) = oneshot::channel();
@@ -336,6 +414,61 @@ impl DirectCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_action_is_bound_before_watching_and_uses_the_same_parameters() {
+        let schema = delegate_tool();
+        let parameters = &schema["function"]["parameters"];
+        assert_eq!(parameters["required"], json!(["condition", "action"]));
+        for (tool, params) in [
+            (click(), json!({"name":"继续"})),
+            (scroll(), json!({"direction":"down","amount":2})),
+            (switch_app(), json!({"app_name":"记事本"})),
+        ] {
+            let name = tool["function"]["name"].as_str().unwrap();
+            assert!(parameters["properties"]["action"]["properties"][name].is_object());
+            let args = json!({"condition":"进度条消失","action":{(name):params}});
+            let (condition, call) = delegation(&args).unwrap();
+            assert_eq!(call.name, name);
+            assert_eq!(call.args, params);
+            let session = &watch_settings(condition)["session"];
+            assert!(session["instructions"].as_str().unwrap().contains("进度条消失"));
+            assert_eq!(session["tools"], json!([]));
+        }
+    }
+
+    #[test]
+    fn watcher_returns_one_bit_and_cannot_replace_the_action() {
+        let answer = |s: &str| json!([{"type":"message","content":[{"text":s}]}]);
+        assert!(!condition_met(&answer("0")).unwrap());
+        assert!(condition_met(&answer("1")).unwrap());
+        assert!(condition_met(&answer("已完成")).is_err());
+        assert!(condition_met(&json!([{"type":"function_call","name":"click"}])).is_err());
+    }
+
+    #[test]
+    fn delegation_needs_a_condition_and_one_complete_desktop_action() {
+        for args in [
+            json!({"goal":"做完全部任务"}),
+            json!({"condition":" ","action":{"click":{"name":"继续"}}}),
+            json!({"condition":"加载完成","action":{"click":{"x":1}}}),
+            json!({"condition":"加载完成","action":{"click":{"name":"继续"},"scroll":{"direction":"up"}}}),
+            json!({"condition":"加载完成","action":{"update_tasks":{}}}),
+        ] {
+            assert!(delegation(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_executor_can_supply_a_point_and_a_named_target_takes_precedence() {
+        let point = json!({"x":320,"y":120});
+        let args = json!({"condition":"预览可见","action":{"click":point}});
+        assert_eq!(delegation(&args).unwrap().1.args, point);
+        let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120}}});
+        assert_eq!(delegation(&named).unwrap().1.args, json!({"name":"下载"}));
+        assert!(direct_call(&json!({"name":"click","arguments":point.to_string()})).is_err());
+    }
+
     #[test]
     fn text_finishes_a_local_turn_unless_the_model_is_calling_a_tool() {
         let message = json!({"type":"message","content":[{"text":"已进入"},{"text":"入门页"}]});

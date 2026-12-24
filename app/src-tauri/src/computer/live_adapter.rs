@@ -304,6 +304,7 @@ pub(crate) async fn run_live(
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) struct OmniDesktop<'a> {
     pub target: Option<WindowTarget>,
+    pub(super) frame: Option<&'a Observation>,
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
     pub(super) switched: &'a mut Option<(String, WindowTarget)>,
     pub receipt: &'a std::sync::Mutex<Value>,
@@ -340,6 +341,7 @@ async fn run_omni(
 ) -> Result<Option<String>, String> {
     let mut desktop = OmniDesktop {
         target: run.checkpoint.turn.focus,
+        frame: None,
         visited: &mut run.checkpoint.visited,
         switched,
         receipt: &run.checkpoint.receipt,
@@ -355,7 +357,7 @@ async fn run_omni(
         run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
     }
     if run.omni {
-        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
+        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
         if !report.handoff { return Ok(Some(report.result)); }
         run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
     }
@@ -378,7 +380,10 @@ async fn run_segment(
         match run_omni(app, run, &mut switched).await {
             Ok(Some(result)) => return Ok(result),
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
-            Err(error) => Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error})),
+            Err(error) => {
+                run.checkpoint.todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
+                Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));
+            }
             Ok(None) => {}
         }
         if run.omni { run.handoff(app)?; }

@@ -406,7 +406,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         switch["required"] = json!([]);
     }
     list.push(json!({"type":"function","function":{"name":"switch_app",
-        "description":"打开或切换应用。只给应用名返回本会话上次使用的窗口，指定标题可另选。可同批接目标操作。","parameters":switch}}));
+        "description":"按应用名启动未运行的应用或切换到已有窗口。只给应用名时沿用本会话上次使用的窗口，可用标题另选。成功时已核实目标窗口在前台可见。可同批接目标操作。","parameters":switch}}));
     for t in list {
         let f = &mut t["function"];
         if cfg!(windows) && let Some(name) = f["name"].as_str()
