@@ -2,6 +2,7 @@
 use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
 use super::*;
 use crate::computer::live_stream::Cadence;
+use crate::computer::live_vision::{ClickControls, ClickRead};
 use serde_json::json;
 use std::{
     io,
@@ -1032,8 +1033,20 @@ impl Driver {
     // or user action is sent. An interrupted or failed launch can retry lazily.
     pub(crate) async fn warm(&self) {
         let Ok(mut slot) = self.0.try_lock() else { return };
-        if slot.is_none() && let Some(path) = executable()
-            && let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), Client::start(&path)).await {
+        if slot.is_some() { return; }
+        let Some(path) = executable() else { return };
+        let start = async {
+            let client = Client::start(&path).await?;
+            // Live keeps the cursor visible without waiting for CUA's 600 ms glide.
+            #[cfg(windows)]
+            let client = {
+                let mut client = client;
+                client.call("set_agent_cursor_motion", json!({"glide_duration_ms":1,"dwell_after_click_ms":0})).await?;
+                client
+            };
+            Ok::<_, io::Error>(client)
+        };
+        if let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), start).await {
             *slot = Some(client);
         }
     }
@@ -1249,9 +1262,29 @@ impl Driver {
         self.capture_target(obs.target, None, Tree::FullText, None, true, Some(obs), stop).await
     }
 
+    pub(in crate::computer) async fn click_controls(
+        &self, target: WindowTarget, stop: &AtomicBool,
+    ) -> Result<ClickControls, String> {
+        let start = std::time::Instant::now();
+        let window = self.observe_target(target, None, None, false, None, stop).await?;
+        let window_ms = start.elapsed().as_millis();
+        // Windows desktop icons belong to a separate shell window.
+        #[cfg(windows)]
+        let desktop = match platform::shell_window().filter(|w| *w != target) {
+            Some(w) => Some(self.observe_target(w, None, None, false, None, stop).await?),
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let desktop = None;
+        Ok(ClickControls {
+            window, desktop, window_ms, desktop_ms: start.elapsed().as_millis() - window_ms,
+        })
+    }
+
     pub(in crate::computer) async fn resolve_click(
         &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
-        params: &mut serde_json::Map<String, Value>, stop: &AtomicBool, goal: Option<&str>,
+        params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
+        omni: Option<(&str, Option<ClickRead>)>,
     ) -> Result<Option<Observation>, String> {
         use tauri::Manager;
         let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(None) };
@@ -1259,22 +1292,33 @@ impl Driver {
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(None) };
 
-        // A query or a previous input (including a streamed prefix) needs a fresh tree.
         let fresh;
-        let elements = if obs.capture.full_tree && reuse {
+        let mut desktop = None;
+        let goal = omni.as_ref().map(|(goal, _)| *goal);
+        let elements = if let Some((_, read)) = omni {
+            let start = std::time::Instant::now();
+            let prefetched = read.is_some();
+            let controls = match read {
+                Some(read) => read.await.map_err(|e| e.to_string())??,
+                None => self.click_controls(obs.target, stop).await?,
+            };
+            crate::live::trace::Trace::run(Some(task)).event("omni_controls", json!({
+                "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),
+                "window_ms":controls.window_ms,"desktop_ms":controls.desktop_ms,
+            }));
+            fresh = controls.window;
+            if fresh.target != obs.target || fresh.geometry != obs.geometry {
+                return Err("前台窗口或布局已变化，操作未发送".into());
+            }
+            desktop = controls.desktop;
+            &fresh.elements
+        } else if obs.capture.full_tree && reuse {
             &obs.elements
         } else {
+            // A query or a previous input (including a streamed prefix) needs a fresh tree.
             fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
             &fresh.elements
         };
-        // The Windows shell owns desktop icons, independently of the foreground window.
-        #[cfg(windows)]
-        let desktop = match goal.and_then(|_| platform::shell_window()).filter(|w| *w != obs.target) {
-            Some(w) => Some(self.observe_target(w, None, None, false, None, stop).await?),
-            None => None,
-        };
-        #[cfg(not(windows))]
-        let desktop: Option<Observation> = None;
         let mut state = json!({"name":name,"role":params.get("role")});
         let mut questions = Vec::new();
         // SystemOne allows 255 options per question. Each CUA tree contains at most 250
@@ -1303,6 +1347,8 @@ impl Driver {
                 }
             }
             questions.push(("proposal", "与本次目标匹配的控件在哪里，用哪种点击方式？", actions));
+            // SystemOne bills fewer input tokens for the same tree as compact JSON text.
+            state = Value::String(state.to_string());
         } else {
             let mut criteria = json!({"none":"无匹配控件"});
             for e in elements {

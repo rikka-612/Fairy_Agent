@@ -323,6 +323,8 @@ struct OmniTurn {
     response_id: String,
     response: Option<Value>,
     target: Option<crate::computer::WindowTarget>,
+    #[cfg(any(windows, target_os = "macos"))]
+    controls: Option<crate::computer::live_vision::ClickRead>,
 }
 
 impl OmniTurn {
@@ -561,7 +563,10 @@ pub(crate) async fn omni(
             }
             "input_audio_buffer.speech_stopped" => {
                 #[cfg(any(windows, target_os = "macos"))]
-                if let Some(v) = live::vision(app) { v.pulse(true); }
+                if let Some(v) = live::vision(app) {
+                    v.pulse(true);
+                    turn.controls = turn.target.and_then(|target| v.prepare_click(app, target));
+                }
                 log.event("omni_speech_stopped", json!({"item":turn.item}));
             }
             "conversation.item.input_audio_transcription.delta" if event["item_id"] == turn.item => {
@@ -578,6 +583,9 @@ pub(crate) async fn omni(
         let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         for d in &mut decisions {
             for call in &mut d.direct.calls {
+                // Any input can change the controls. Only the first action shares this read.
+                #[cfg(any(windows, target_os = "macos"))]
+                { call.controls = turn.controls.take(); }
                 delivered.push(call.receipt());
             }
         }
@@ -682,6 +690,18 @@ mod tests {
             assert_eq!(turn.transcript.unwrap(), "搜一下他的视频");
             assert_eq!(turn.response.unwrap()["id"], "new");
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn a_new_utterance_discards_the_previous_control_read() {
+        let mut turn = OmniTurn {
+            item: "previous".into(),
+            controls: Some(tokio::spawn(async { Err("old control read".into()) })),
+            ..Default::default()
+        };
+        turn.receive(&json!({"type":"input_audio_buffer.speech_started","item_id":"next"})).unwrap();
+        assert!(turn.controls.is_none());
     }
 
     fn call(args: &str) -> Value {

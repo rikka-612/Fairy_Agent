@@ -18,6 +18,15 @@ const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
 
+pub(crate) struct ClickControls {
+    pub(super) window: super::Observation,
+    pub(super) desktop: Option<super::Observation>,
+    pub(super) window_ms: u128,
+    pub(super) desktop_ms: u128,
+}
+
+pub(crate) type ClickRead = tokio::task::JoinHandle<Result<ClickControls, String>>;
+
 fn scaled_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
     let longest = w.max(h);
     if longest <= edge { return (w, h); }
@@ -187,8 +196,16 @@ impl Vision {
         Self::preview(&image, 512)
     }
 
+    pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, target: WindowTarget) -> Option<ClickRead> {
+        use tauri::Manager;
+        app.state::<crate::App>().turn_cfg.lock().unwrap().providers.get("systemone")?;
+        let driver = self.driver.clone();
+        let stop = self.stop.clone();
+        Some(tokio::spawn(async move { driver.click_controls(target, &stop).await }))
+    }
+
     pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
-        target: WindowTarget, goal: &str, call: &crate::live::realtime::Pointer) -> Result<String, String>
+        target: WindowTarget, goal: &str, call: &mut crate::live::realtime::Pointer) -> Result<String, String>
     {
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
@@ -199,8 +216,9 @@ impl Vision {
         };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
         let desktop = if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            self.driver.resolve_click(app, key, &obs, false, click, stop, Some(goal)).await?
+            self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?
         } else { None };
+        let dispatch = Instant::now();
         let outcome = if let Some(desktop) = desktop {
             crate::live::wait_dispatch(app, key).await?;
             if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
@@ -209,6 +227,9 @@ impl Vision {
         } else {
             self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?
         };
+        Trace::run(Some(key)).event("omni_dispatch", json!({
+            "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
+        }));
         if outcome.ok && call.name == "scroll" { crate::live::scrolled(app, key, target); }
         if outcome.ok { Ok(outcome.text) } else { Err(outcome.text) }
     }

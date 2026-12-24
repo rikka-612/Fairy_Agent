@@ -48,6 +48,8 @@ pub(crate) struct Direct {
 pub(crate) struct Pointer {
     pub name: &'static str,
     pub args: Value,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub controls: Option<crate::computer::live_vision::ClickRead>,
     id: Value,
     reply: Option<oneshot::Sender<Value>>,
 }
@@ -71,7 +73,14 @@ pub(super) fn pointer(item: &Value) -> Result<Option<Pointer>, String> {
         }
         params
     };
-    Ok(Some(Pointer { name, args: params, id: item["call_id"].clone(), reply: None }))
+    Ok(Some(Pointer {
+        name,
+        args: params,
+        id: item["call_id"].clone(),
+        reply: None,
+        #[cfg(any(windows, target_os = "macos"))]
+        controls: None,
+    }))
 }
 
 pub(super) fn output(id: &Value, value: Value) -> Value {
@@ -192,6 +201,7 @@ pub(crate) async fn local(
         send!(json!({"type":"input_image_buffer.append","image":image}));
         send!(json!({"type":"input_audio_buffer.commit"}));
         send!(json!({"type":"response.create"}));
+        let mut controls = vision.prepare_click(app, target);
         trace.event(
             "omni_frame_sent",
             json!({"capture_ms":capture_ms,"send_ms":capture.elapsed().as_millis()-capture_ms}),
@@ -239,7 +249,8 @@ pub(crate) async fn local(
                 continue;
             }
             let result = match pointer(item) {
-                Ok(Some(call)) => {
+                Ok(Some(mut call)) => {
+                    call.controls = controls.take();
                     let result = call.apply(app, key, stop, Some(target), goal, receipt).await;
                     after = std::time::Instant::now();
                     let value = receipt.lock().unwrap().clone();
@@ -273,7 +284,7 @@ impl Pointer {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) async fn apply(
-        self,
+        mut self,
         app: &tauri::AppHandle,
         key: &str,
         stop: &std::sync::atomic::AtomicBool,
@@ -287,7 +298,7 @@ impl Pointer {
         live::step(app, key, self.name, None);
         trace.record("omni_action", json!({"tool":self.name}), || json!({"args":self.args}));
         let result = match (live::vision(app), target) {
-            (Some(v), Some(target)) => v.pointer(app, key, stop, target, goal, &self).await,
+            (Some(v), Some(target)) => v.pointer(app, key, stop, target, goal, &mut self).await,
             _ => Err("本轮没有绑定前台窗口，操作未发送".into()),
         };
         let ok = result.is_ok();

@@ -1039,6 +1039,7 @@ impl Llm {
             }
         }
         trace.event("system_one", json!({"duration_ms":started.elapsed().as_millis(),
+            "input_tokens":result.as_ref().ok().and_then(|r| r["usage"]["input_tokens"].as_u64()),
             "choice":choices.get("proposal").unwrap_or(&choices), "error":result.as_ref().err().map(ToString::to_string)}));
         result.map(|_| choices).map_err(|e| e.to_string())
     }
