@@ -1400,30 +1400,31 @@ fn open_receipt(path: &str) -> String {
 }
 
 pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
+    let multi = path.len() > 2;
+    let bounds = multi.then(|| unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN.0), GetSystemMetrics(SM_YVIRTUALSCREEN.0),
+         GetSystemMetrics(SM_CXVIRTUALSCREEN.0), GetSystemMetrics(SM_CYVIRTUALSCREEN.0))
+    });
+    let move_to = |x, y| {
+        check_pointer(input, x, y)?;
+        let Some((left, top, w, h)) = bounds else { return move_pointer(x, y); };
+        // Paint can miss the first stroke when SetCursorPos moves onto the canvas.
+        let absolute = |p: f64, origin: i32, size: i32|
+            ((p.round() - origin as f64 + 0.5) * 65536.0 / size as f64) as i32;
+        let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+            | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
+        event.u.mi.dx = absolute(x, left, w);
+        event.u.mi.dy = absolute(y, top, h);
+        send_inputs(&[event])
+    };
     let (fx, fy) = path[0];
-    check_pointer(input, fx, fy)?;
-    move_pointer(fx, fy)?;
+    move_to(fx, fy)?;
     std::thread::sleep(std::time::Duration::from_millis(25));
     check_cursor(input, fx, fy)?;
     send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
     let movement = (|| {
-        if path.len() > 2 {
-            // Keep every turn even when the app drains several moves in one frame.
-            let (left, top, w, h) = unsafe {
-                (GetSystemMetrics(SM_XVIRTUALSCREEN.0), GetSystemMetrics(SM_YVIRTUALSCREEN.0),
-                 GetSystemMetrics(SM_CXVIRTUALSCREEN.0), GetSystemMetrics(SM_CYVIRTUALSCREEN.0))
-            };
-            let absolute = |p: f64, origin: i32, size: i32|
-                ((p.round() - origin as f64 + 0.5) * 65536.0 / size as f64) as i32;
-            let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
-                | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
-            for &(x, y) in &path[1..] {
-                check_pointer(input, x, y)?;
-                event.u.mi.dx = absolute(x, left, w);
-                event.u.mi.dy = absolute(y, top, h);
-                send_inputs(&[event])?;
-            }
-            return Ok(());
+        if multi {
+            return path[1..].iter().try_for_each(|&(x, y)| move_to(x, y));
         }
         let (tx, ty) = path[1];
         let mut previous = (fx, fy);
@@ -1433,8 +1434,7 @@ pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Resu
             let x = fx + (tx - fx) * t;
             let y = fy + (ty - fy) * t;
             check_cursor(input, previous.0, previous.1)?;
-            check_pointer(input, x, y)?;
-            move_pointer(x, y)?;
+            move_to(x, y)?;
             previous = (x, y);
             std::thread::sleep(std::time::Duration::from_millis(14));
         }
