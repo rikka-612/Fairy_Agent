@@ -29,6 +29,10 @@ pub(crate) struct BatchOutcome {
 }
 
 impl BatchOutcome {
+    fn unsent(text: String, prior_input: bool) -> Self {
+        Self { ok: false, text, rejected_before_execution: !prior_input, expect_passed: false, observation: None }
+    }
+
     fn parse(obs: &Observation, geometry: WindowGeometry, mut reply: Value) -> Self {
         let mut text = content_text(&reply);
         let state = &reply["structuredContent"];
@@ -1316,7 +1320,13 @@ impl Driver {
         stream: Option<(&mut Cadence, bool)>,
     ) -> Result<BatchOutcome, String> {
         if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
-        self.checked_steps(obs, args, Some(app), stop, live, stream, self.driver_steps(obs, args, stop).await?).await
+        let prepared = match self.driver_steps(obs, args, stop).await {
+            Ok(p) => p,
+            Err(e) if platform::window_geometry(obs.target).ok() == Some(obs.geometry) =>
+                return Ok(BatchOutcome::unsent(format!("未发送。{e}"), stream.is_some_and(|(c, _)| c.sent.is_some()))),
+            Err(e) => return Err(e),
+        };
+        self.checked_steps(obs, args, Some(app), stop, live, stream, prepared).await
     }
 
     async fn checked_steps(
@@ -1335,6 +1345,8 @@ impl Driver {
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();
         let (cadence, more) = stream.unwrap_or((&mut local, false));
+        // A previous streamed step may already have changed the frame.
+        let sent_prefix = cadence.sent.is_some();
         let total = repeats.iter().copied().fold(0, usize::saturating_add);
         let deadline = *cadence.deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(65));
         let interval = args["interval_ms"].as_u64().map(Duration::from_millis);
@@ -1356,6 +1368,7 @@ impl Driver {
                 label.as_str()
             } else { tool };
             let not_sent = |reason: &str| receipts.stop_message(tool, "未发送", reason);
+            let rejected = |reason: &str| BatchOutcome::unsent(not_sent(reason), sent_prefix || receipts.reported > 0);
             if let Some(at) = cadence.sent {
                 let gap = next_gap(interval, Duration::from_millis(delay), at.elapsed());
                 if !gap.is_zero() {
@@ -1386,9 +1399,9 @@ impl Driver {
                 dest[k]["capture_id"] = json!(fresh.capture.id);
             }
             if let (Some(app), Some((key, _))) = (app, live) {
-                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
-                    self.resolve_click(app, key, obs.target, params, stop).await
-                        .map_err(|e| not_sent(&e))?;
+                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])?
+                    && let Err(e) = self.resolve_click(app, key, obs.target, params, stop).await {
+                    return Ok(rejected(&e));
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
             }
@@ -1438,13 +1451,13 @@ impl Driver {
             let local = match pointer {
                 Some(("drag", params)) if params.get("points").is_some() => {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
-                        return Err(not_sent("多点拖动需要 foreground。"));
+                        return Ok(rejected("多点拖动需要 foreground。"));
                     }
-                    let path = screen_path(&params["points"], pointer_geometry(obs, obs.geometry)).map_err(not_sent)?;
-                    Some(platform::drag_path(input, &path).map(|()| {
+                    Some(screen_path(&params["points"], pointer_geometry(obs, obs.geometry)).map_err(invalid).and_then(|path| {
+                        platform::drag_path(input, &path).map_err(ActionResult::uncertain)?;
                         let (x, y) = path[0];
                         let (u, v) = path[path.len() - 1];
-                        format!("已发送，按下到松开的位移 ({}, {}) 屏幕像素。", u.round()-x.round(), v.round()-y.round())
+                        Ok(format!("已发送，按下到松开的位移 ({}, {}) 屏幕像素。", u.round()-x.round(), v.round()-y.round()))
                     }))
                 }
                 #[cfg(windows)]
@@ -1453,11 +1466,15 @@ impl Driver {
                 None if live.is_some() && (!last || more) && !escape && foreground =>
                     simple_key(step, &payload["delivery_mode"])
                         .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
-                        .map(|key| platform::send_hotkey(input, &key, &[]).map(|()| "已发送。".into())),
+                        .map(|key| platform::send_hotkey(input, &key, &[]).map_err(ActionResult::uncertain).map(|()| "已发送。".into())),
                 _ => None,
             };
             if let Some(sent) = local {
-                let detail = sent.map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
+                let detail = match sent {
+                    Ok(detail) => detail,
+                    Err(e) if matches!(e.delivery, Delivery::Refused) => return Ok(rejected(&e.message)),
+                    Err(e) => return Err(receipts.stop_message(tool, "发送未确认", &e.message)),
+                };
                 if k < n {
                     receipts.reported += 1;
                     continue;
@@ -1476,7 +1493,8 @@ impl Driver {
             let reply = self.call_with_timeout("run_steps", payload.clone(), remaining, stop).await
                 .map_err(|e| receipts.stop_message(tool, "结果未知，先核对再决定是否重试", &e))?;
             let geometry = platform::window_geometry(obs.target).unwrap_or(obs.geometry);
-            let result = BatchOutcome::parse(obs, geometry, reply);
+            let mut result = BatchOutcome::parse(obs, geometry, reply);
+            result.rejected_before_execution &= !sent_prefix;
             if !result.ok || last {
                 return Ok(receipts.finish(tool, result));
             }
@@ -1670,10 +1688,6 @@ impl Driver {
         let text = content_text(&reply);
         Ok(if text.is_empty() { format!("已触发菜单：{}", path.join(" → ")) } else { text })
     }
-}
-
-fn invalid(msg: impl Into<String>) -> ActionResult {
-    ActionResult::refused(Reason::InvalidArguments, msg)
 }
 
 fn outcome(reply: &Value) -> ActionResult {
@@ -1910,8 +1924,8 @@ async fn execute(
     if let Some(lease) = lease.as_mut() && matches!(name, "click" | "drag") {
         lease.raise(target, !target.is_desktop())?;
         let current = current_geometry(target, geometry)?;
-        return Ok(action_result(foreground_action(ForegroundInput { target, stop },
-            pointer_geometry(obs, current), name, args)));
+        let detail = foreground_action(ForegroundInput { target, stop }, pointer_geometry(obs, current), name, args)?;
+        return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
     let steps = plan(obs, name, args, foreground)?;
     if let Some(lease) = lease.as_mut() {
@@ -2200,6 +2214,42 @@ mod tests {
     }
 
     #[test]
+    fn rejected_input_reuses_the_frame_only_before_the_first_send() {
+        let frame = json!({"role":"user","_live_snapshot":1,"content":[
+            {"type":"text","text":"窗口截图"},{"type":"image_url","image_url":{"url":"original"}}]});
+        for prior in [false, true] {
+            let mut last = Some(sample_observation(WindowTarget { pid: 7, id: 42 }));
+            let mut id = 1;
+            let batch = BatchOutcome::unsent("未发送".into(), prior);
+            assert!(!batch.apply(&mut Default::default(), &mut last, &mut id).0);
+            assert_eq!(id, 1);
+            let shown = crate::computer::live_prompt::project(std::slice::from_ref(&frame), Default::default(),
+                last.as_ref().map(|o| o.snapshot_id), false, None);
+            if prior { assert!(shown.is_empty()); }
+            else { assert_eq!(shown[0]["content"][1]["image_url"]["url"], "original"); }
+        }
+    }
+
+    #[test]
+    fn out_of_frame_input_does_not_expose_internal_coordinates() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.capture.bound_pixels = Some((1600, 1000));
+        let mut args = json!({"steps":[{"click":{"x":1654,"y":987}},
+            {"drag":{"points":[[1200,805],[1700,1110]]}}]});
+        crate::computer::live_batch::from_pixels("run_steps", &mut args, obs.live_size());
+        let click = &args["steps"][0]["click"];
+        let err = point("click", click, obs.geometry, "x", "y").unwrap_err();
+        assert!(err.contains("截图范围") && !err.contains("0..1000"));
+        assert_eq!(screen_path(&args["steps"][1]["drag"]["points"], obs.geometry).unwrap_err(), "坐标超出截图范围");
+        #[cfg(windows)]
+        {
+            let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
+            let err = foreground_action(input, obs.geometry, "click", click).unwrap_err();
+            assert!(matches!(err.delivery, Delivery::Refused));
+        }
+    }
+
+    #[test]
     fn guarded_batch_keeps_each_receipt_and_the_final_observation() {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         let first = BatchOutcome::parse(&obs, obs.geometry, json!({
@@ -2363,9 +2413,11 @@ mod tests {
         obs.capture = Capture {
             id: "frame".into(), width: 1192, height: 671,
             bounds: Some((-1492., 30., 2384., 1342.)),
-            original: Some(Arc::new(image::DynamicImage::new_rgb8(2400, 1350))),
             ..Default::default()
         };
+        obs.image_data_url = Some("driver".into());
+        obs.set_live_frame("preview".into(), std::time::Instant::now(), Arc::new(image::DynamicImage::new_rgb8(2400, 1350)));
+        assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
         assert_eq!(obs.live_size(), (1600, 900));
         let mut args = json!({"x":1200,"y":600});
         crate::computer::live_batch::from_pixels("click", &mut args, obs.live_size());

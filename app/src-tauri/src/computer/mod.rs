@@ -1545,7 +1545,6 @@ async fn execute_loop(
         let mut resume = None;
         let mut flight = None;
         let mut decision_frame = None;
-        let mut decision_image = None;
         let automatic_read = refresh.is_some();
         let stream = async {
             if let Some(read) = refresh.take() {
@@ -1582,11 +1581,11 @@ async fn execute_loop(
                     && let (Some(v),Some(w))=(&vision,surface)
                     && let Ok((frame,at,source,original))=v.frame(w,None).await {
                     trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
-                    decision_frame=Some(at);
-                    window_pixels=Some(live_vision::frame_size(&original));
-                    decision_image=Some(original);
-                    input.push(json!({"role":"user","content":[{"type":"text","text":"当前浏览器截图。坐标用截图像素。控件和页面详情可按需读取。"},
+                    let (w, h) = live_vision::frame_size(&original);
+                    window_pixels = Some((w, h));
+                    input.push(json!({"role":"user","content":[{"type":"text","text":format!("当前浏览器截图 {w}×{h}，坐标用截图像素。控件和页面详情可按需读取。")},
                         {"type":"image_url","image_url":{"url":frame}}]}));
+                    decision_frame = Some((frame, at, original));
                 }
                 let (mut resources, views) = live_context::handoff(&checkpoint.edits, &checkpoint.visited);
                 resources.push_str(&checkpoint.deliveries.describe());
@@ -1932,7 +1931,9 @@ async fn execute_loop(
                             snapshot_id += 1;
                             fresh.snapshot_id = snapshot_id;
                             fresh.capture.bound_pixels = window_pixels;
-                            fresh.capture.original = decision_image.take();
+                            if let Some((url, at, original)) = decision_frame.take() {
+                                fresh.set_live_frame(url, at, original);
+                            }
                             last_obs = Some(fresh);
                             refresh = None;
                             trace.event("snapshot_acquired",json!({"snapshot":snapshot_id,"for":c.name}));
@@ -1948,7 +1949,7 @@ async fn execute_loop(
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
                         "frame_px":frame_size,
-                        "frame_received_ago_ms":decision_frame.or_else(||last_obs.as_ref().and_then(|o|o.capture.received)).map(|t|t.elapsed().as_millis()),
+                        "frame_received_ago_ms":decision_frame.as_ref().map(|f| f.1).or_else(||last_obs.as_ref().and_then(|o|o.capture.received)).map(|t|t.elapsed().as_millis()),
                         "batch_index": step.number, "batch_size": step.total,"streaming":flight.is_some(),
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     if is_live && let Some(size) = frame_size {
@@ -1972,9 +1973,7 @@ async fn execute_loop(
                             let event = if captured { "foreground_frame" } else { "window_image_recovered" };
                             trace.event(event,json!({"snapshot":obs.snapshot_id,"tool":c.name,"source":source,
                                 "age_ms":at.elapsed().as_millis(),"duration_ms":begin.elapsed().as_millis()}));
-                            obs.capture.original = Some(original);
-                            obs.image_data_url = Some(image);
-                            obs.capture.received = Some(at);
+                            obs.set_live_frame(image, at, original);
                         }
                     };
                     // Terminal actions return before the normal receipt path.
@@ -2665,7 +2664,7 @@ async fn execute_loop(
                             _ => (false,"请先观察已授权窗口，再用相对该窗口的坐标标注。".into()),
                         },
                         n if extra::is_extra(n) => {
-                            let ctx = extra::Ctx { desktop: &desktop, app, task_id, stop, target_app, scope: &scope, last_obs: &mut last_obs, paused: &mut paused };
+                            let ctx = extra::Ctx { desktop: &desktop, app, task_id, stop, target_app, scope: &scope, last_obs: &mut last_obs, paused: &mut paused, is_live };
                             match extra::run_desktop(ctx, n, &args).await {
                                 Some(Ok(r)) => {
                                     if !r.ok {
@@ -2908,8 +2907,10 @@ async fn execute_loop(
                     }
                     if window_image {
                         next_image = last_obs.as_ref().and_then(|o| o.image_data_url.clone());
-                        if next_image.is_some() {
-                            window_pixels = last_obs.as_ref().and_then(|o| o.capture.window_pixels());
+                        if next_image.is_some() && let Some(obs) = &mut last_obs {
+                            // A visible frame replaces any dimensions inherited by a silent capture.
+                            obs.capture.bound_pixels = None;
+                            window_pixels = obs.capture.window_pixels();
                         }
                     }
                     if let Some(url) = next_image {
@@ -2917,7 +2918,10 @@ async fn execute_loop(
                             "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据）",fields["asset"]),
                             "recent_view" => view_caption.unwrap_or_default(),
                             "zoom" => format!("snapshot_id={snapshot_id} 的局部，坐标相对完整窗口。"),
-                            _ if is_live && window_image => format!("窗口截图 snapshot_id={snapshot_id}。坐标用截图像素。"),
+                            _ if is_live && window_image && let Some(obs) = &last_obs => {
+                                let (w, h) = obs.live_size();
+                                format!("窗口截图 snapshot_id={snapshot_id}，{w}×{h}，坐标用截图像素。")
+                            }
                             _ if window_image => format!("窗口截图 snapshot_id={snapshot_id}。左上角 (0,0)，右下角 (1000,1000)。"),
                             _ => format!("{} 返回的图片，仅供查看内容。", c.name),
                         };

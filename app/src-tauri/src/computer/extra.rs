@@ -110,6 +110,7 @@ pub(super) struct Ctx<'a> {
     pub target_app: &'a str,
     pub scope: &'a Scope,
     pub last_obs: &'a mut Option<Observation>,
+    pub is_live: bool,
     /// Time spent waiting on the user, which does not count against the run time.
     pub paused: &'a mut Duration,
 }
@@ -127,7 +128,7 @@ pub(super) async fn run_desktop(mut ctx: Ctx<'_>, name: &str, args: &Value) -> O
     let app_arg = || args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(target_app).to_string();
     let r = match name {
         "wait_for" => wait_for(&mut ctx, app_arg(), args).await,
-        "find_text" => Ok(reply(find_text(ctx.last_obs.as_ref(), args).await)),
+        "find_text" => Ok(reply(find_text(ctx.last_obs.as_ref(), args, ctx.is_live).await)),
         "ask_user" => super::ask::ask_user(ctx.app, ctx.task_id, ctx.stop, args, &mut *ctx.paused).await,
         "list_windows" => {
             let n = app_arg();
@@ -301,7 +302,7 @@ fn present_live(app_name: &str, text: Option<&str>, title: Option<&str>, ocr: bo
 
 // ---------- find_text ----------
 
-async fn find_text(last_obs: Option<&Observation>, args: &Value) -> Result<String, String> {
+async fn find_text(last_obs: Option<&Observation>, args: &Value, live: bool) -> Result<String, String> {
     let obs = last_obs.ok_or("先 observe 目标窗口，再识别它上面的字")?;
     let snapshot = obs.snapshot_id;
     let lines = recognize(obs).await?;
@@ -319,10 +320,12 @@ async fn find_text(last_obs: Option<&Observation>, args: &Value) -> Result<Strin
             None => "截图上没识别到文字".into(),
         });
     }
-    let n = |v: f64| (v * 1000.0).round() as i64;
+    let (width, height) = if live { obs.live_size() } else { (1000, 1000) };
+    let x = |v: f64| (v * width as f64).round() as i64;
+    let y = |v: f64| (v * height as f64).round() as i64;
     let mut out = format!("识别到 {} 行（snapshot_id {snapshot}）", hits.len());
     for l in hits.iter().take(200) {
-        out += &format!("\n「{}」 中心 ({}, {}) 框 x{} y{} 宽{} 高{}", l.text, n(l.x + l.w / 2.0), n(l.y + l.h / 2.0), n(l.x), n(l.y), n(l.w), n(l.h));
+        out += &format!("\n「{}」 中心 ({}, {}) 框 x{} y{} 宽{} 高{}", l.text, x(l.x + l.w / 2.0), y(l.y + l.h / 2.0), x(l.x), y(l.y), x(l.w), y(l.h));
     }
     if hits.len() > 200 {
         out += &format!("\n……还有 {} 行没列出，用 text 缩小范围", hits.len() - 200);

@@ -112,6 +112,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
                 p["responsive"] = super::live_todo::responsive_schema();
             }
+            Some("find_text") => f["description"] = json!("识别当前截图中的文字，返回每行文字、中心和边界框，单位为截图像素。"),
             Some("zoom") => {
                 f["description"] = json!("按完整截图像素放大矩形区域 (x,y,w,h)。");
                 for axis in ["w", "h"] {
@@ -173,6 +174,7 @@ mod tests {
         assert!(!has(&all, "update_plan"));
         assert!(!has(&menu, "qr_make"));
         let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
+        assert!(tool("find_text")["function"]["description"].as_str().unwrap().contains("截图像素"));
         let batch = &tool("run_steps")["function"];
         let props = &batch["parameters"]["properties"];
         assert!(props.get("delay_ms").is_none() && props.get("interval_ms").is_some());

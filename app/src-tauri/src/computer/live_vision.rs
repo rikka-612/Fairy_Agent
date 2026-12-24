@@ -30,6 +30,12 @@ pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
 }
 
 impl super::Observation {
+    pub(super) fn set_live_frame(&mut self, url: String, at: Instant, original: Arc<DynamicImage>) {
+        self.image_data_url = Some(url);
+        self.capture.received = Some(at);
+        self.capture.original = Some(original);
+    }
+
     // The foreground preview can differ from both the driver capture and the OS window.
     pub(super) fn live_size(&self) -> (u32, u32) {
         if let Some(size) = self.capture.window_pixels() { return size; }

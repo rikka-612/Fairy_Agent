@@ -513,12 +513,19 @@ fn parse_background<'a>(name: &str, args: &'a Value, geometry: WindowGeometry) -
     })
 }
 
+fn invalid(msg: impl Into<String>) -> ActionResult {
+    ActionResult::refused(Reason::InvalidArguments, msg)
+}
+
 fn point(name: &str, args: &Value, geometry: WindowGeometry, x: &str, y: &str) -> Result<(f64, f64), String> {
     // Keep the rounded right/bottom edge inside the observed window.
     let coordinate = |axis: &str| match args.get(axis) {
         None if name == "scroll" => Ok(500.0),
-        Some(value) => value.as_f64().filter(|v| (0.0..=1000.0).contains(v))
-            .ok_or_else(|| format!("{axis} 必须是 0..1000 的窗口相对坐标")),
+        Some(value) => match value.as_f64() {
+            Some(n) if (0.0..=1000.0).contains(&n) => Ok(n),
+            Some(_) => Err(format!("坐标 {axis} 超出截图范围")),
+            None => Err(format!("坐标 {axis} 必须是数字")),
+        },
         None => Err(format!("缺少坐标 {axis}")),
     };
     Ok(screen_point(geometry, coordinate(x)?, coordinate(y)?))
@@ -531,47 +538,46 @@ fn screen_point(geometry: WindowGeometry, x: f64, y: f64) -> (f64, f64) {
 }
 
 #[cfg(windows)]
-fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, String> {
-    let position = |x, y| point(name, args, geometry, x, y);
+fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, ActionResult> {
+    let position = |x, y| point(name, args, geometry, x, y).map_err(invalid);
     match name {
         "click" | "double_click" | "right_click" => {
             let (x, y) = position("x", "y")?;
             let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
             let count = if name == "double_click" { 2 } else { args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32 };
-            platform::click(input, x, y, button, count)?;
+            platform::click(input, x, y, button, count)
         }
-        "drag" => {
-            platform::drag_path(input, &[position("from_x", "from_y")?, position("to_x", "to_y")?])?;
-        }
+        "drag" => platform::drag_path(input, &[position("from_x", "from_y")?, position("to_x", "to_y")?]),
         "hover" => {
             let (x, y) = position("x", "y")?;
-            platform::hover(input, x, y)?;
+            platform::hover(input, x, y)
         }
         "scroll" => {
             let (x, y) = position("x", "y")?;
-            platform::scroll(input, x, y, scroll_delta(args, "delta_x", 0), scroll_delta(args, "delta_y", 400))?;
+            platform::scroll(input, x, y, scroll_delta(args, "delta_x", 0), scroll_delta(args, "delta_y", 400))
         }
         "type_text" => {
-            let text = args["text"].as_str().ok_or("text 必须是文本")?;
+            let text = args["text"].as_str().ok_or_else(|| invalid("text 必须是文本"))?;
             if args["replace"].as_bool() == Some(true) && !platform::select_all_focused(input.target) {
-                platform::send_hotkey(input, "a", &["mod".into()])?;
+                platform::send_hotkey(input, "a", &["mod".into()]).map_err(ActionResult::uncertain)?;
                 std::thread::sleep(Duration::from_millis(60));
             }
-            platform::type_text(input, text, args["press_enter"].as_bool().unwrap_or(false))?;
+            platform::type_text(input, text, args["press_enter"].as_bool().unwrap_or(false))
         }
         "send_hotkey" => {
-            let key = hotkey(args)?;
+            let key = hotkey(args).map_err(invalid)?;
             let modifiers = modifiers(args);
             for i in 0..super::key_repeat(args) {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(45));
                 }
-                platform::send_hotkey(input, key, &modifiers)?;
+                platform::send_hotkey(input, key, &modifiers).map_err(ActionResult::uncertain)?;
             }
+            Ok(())
         }
-        "window_control" => return platform::window_control(input.target, args["action"].as_str().unwrap_or_default(), input),
-        _ => return Err("未知前台工具".into()),
-    }
+        "window_control" => return platform::window_control(input.target, args["action"].as_str().unwrap_or_default(), input).map_err(ActionResult::uncertain),
+        _ => return Err(invalid("未知前台工具")),
+    }.map_err(ActionResult::uncertain)?;
     Ok("已投递前台输入，效果未确认".into())
 }
 
