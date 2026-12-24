@@ -19,8 +19,9 @@ const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
 
 pub(crate) struct ClickControls {
-    pub(super) window: super::Observation,
+    pub(super) window: Result<super::Observation, String>,
     pub(super) window_ms: u128,
+    pub(super) taskbar: Vec<(WindowTarget, super::UiElement)>,
 }
 
 pub(crate) type ClickRead = tokio::task::JoinHandle<Result<ClickControls, String>>;
@@ -203,8 +204,9 @@ impl Vision {
     }
 
     pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
-        target: WindowTarget, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<String, String>
+        desktop: &mut super::OmniDesktop<'_>, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<String, String>
     {
+        let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
         let obs = super::Observation {
@@ -214,7 +216,29 @@ impl Vision {
         };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?;
+            let selected = self.driver.resolve_click(app, key, &obs, false, click, stop, Some((goal, call.controls.take()))).await?;
+            #[cfg(windows)]
+            if let Some((bar, button)) = selected {
+                crate::live::wait_dispatch(app, key).await?;
+                super::ForegroundInput { target, stop }.check()?;
+                let dispatch = Instant::now();
+                let result = tokio::task::spawn_blocking(move || {
+                    platform::ax_press(bar, &button, "invoke")
+                        .map(|_| format!("已调用任务栏按钮「{}」", button.label))
+                        .map_err(|err| err.tool_output().1)
+                }).await.map_err(|e| e.to_string())?;
+                Trace::run(Some(key)).event("omni_dispatch", json!({
+                    "tool":"click","scope":"taskbar","duration_ms":dispatch.elapsed().as_millis(),"ok":result.is_ok()
+                }));
+                if result.is_ok() && let Some(w) = platform::foreground_window() && w != target
+                    && let Some((name, root)) = super::live_adapter::front_binding(Some(w))
+                {
+                    desktop.bind(app, key, name, root);
+                }
+                return result;
+            }
+            #[cfg(not(windows))]
+            let _ = selected;
         }
         let dispatch = Instant::now();
         let outcome = self.driver.run_guarded_steps(&obs, &args, app, stop, Some((key, target)), None).await?;

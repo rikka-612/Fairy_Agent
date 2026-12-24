@@ -265,12 +265,9 @@ pub(crate) async fn local(
             let result = match direct_call(item) {
                 Ok(Some(mut call)) => {
                     call.controls = controls.take();
-                    let result = call.apply(app, key, stop, goal, desktop).await;
+                    call.apply(app, key, stop, goal, desktop).await?;
                     after = std::time::Instant::now();
                     let value = desktop.receipt.lock().unwrap().clone();
-                    if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err("已停止".into());
-                    }
                     last_action = Some(value.clone());
                     value
                 }
@@ -312,10 +309,10 @@ impl DirectCall {
         trace.record("omni_action", json!({"tool":self.name}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await
-        } else if let (Some(v), Some(target)) = (live::vision(app), desktop.target) {
-            v.pointer(app, key, stop, target, goal, &mut self).await
+        } else if let Some(v) = live::vision(app) {
+            v.pointer(app, key, stop, desktop, goal, &mut self).await
         } else {
-            Err("本轮没有绑定前台窗口，操作未发送".into())
+            Err("当前 Live 会话已关闭".into())
         };
         let ok = result.is_ok();
         let text = match &result {

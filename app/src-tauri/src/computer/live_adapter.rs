@@ -319,13 +319,47 @@ impl OmniDesktop<'_> {
         stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         let (name, root) = live_window::destination(app, key, args, self.visited, stop).await?;
+        let text = format!("已切换到 {name}。");
+        self.bind(app, key, name, root);
+        Ok(text)
+    }
+
+    pub(super) fn bind(&mut self, app: &AppHandle, key: &str, name: String, root: WindowTarget) {
         self.target = Some(live_window::active(root));
         self.visited.insert(live_window::key(&name), root);
         crate::live::observed(app, key, root, &name);
-        let text = format!("已切换到 {name}。");
         *self.switched = Some((name, root));
-        Ok(text)
     }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn run_omni(
+    app: &AppHandle,
+    run: &mut crate::live::Run,
+    switched: &mut Option<(String, WindowTarget)>,
+) -> Result<Option<String>, String> {
+    let mut desktop = OmniDesktop {
+        target: run.checkpoint.turn.focus,
+        visited: &mut run.checkpoint.visited,
+        switched,
+        receipt: &run.checkpoint.receipt,
+    };
+    let direct = std::mem::take(&mut run.direct);
+    if !direct.calls.is_empty() {
+        let mut results = Vec::new();
+        for call in direct.calls {
+            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
+        }
+        let results = results.join("\n");
+        if direct.standalone { return Ok(Some(results)); }
+        run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
+    }
+    if run.omni {
+        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
+        if !report.handoff { return Ok(Some(report.result)); }
+        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
+    }
+    Ok(None)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -339,32 +373,20 @@ async fn run_segment(
     run.checkpoint.window = window;
     run.checkpoint.pid = window.map(|w| w.pid);
     crate::live::wait_dispatch(app, &run.key).await?;
-    let mut switched = None;
-    let mut desktop = OmniDesktop {
-        target: run.checkpoint.turn.focus,
-        visited: &mut run.checkpoint.visited,
-        switched: &mut switched,
-        receipt: &run.checkpoint.receipt,
-    };
-    let direct = std::mem::take(&mut run.direct);
-    if !direct.calls.is_empty() {
-        let mut results = Vec::new();
-        for call in direct.calls {
-            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
+    if run.omni || !run.direct.calls.is_empty() {
+        let mut switched = None;
+        match run_omni(app, run, &mut switched).await {
+            Ok(Some(result)) => return Ok(result),
+            Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
+            Err(error) => Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error})),
+            Ok(None) => {}
         }
-        let results = results.join("\n");
-        if direct.standalone { return Ok(results); }
-        run.checkpoint.todo.shared.push_str(&format!("\n千问操作回执：{results}\n"));
-    }
-    if run.omni {
-        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
-        if !report.handoff { return Ok(report.result); }
-        run.handoff(app)?;
-        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
-    }
-    if switched.is_some() {
-        run.checkpoint.next_window = switched;
-        return Ok(String::new());
+        if run.omni { run.handoff(app)?; }
+        crate::live::wait_dispatch(app, &run.key).await?;
+        if switched.is_some() {
+            run.checkpoint.next_window = switched;
+            return Ok(String::new());
+        }
     }
     if let Some(window) = window {
         let trace = Trace::run(Some(&run.key));

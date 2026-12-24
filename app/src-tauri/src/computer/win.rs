@@ -928,6 +928,18 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     })
 }
 
+pub(super) fn taskbar_buttons() -> Vec<(WindowTarget, UiElement)> {
+    let bar = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+    if bar.0.is_null() { return Vec::new(); }
+    let target = WindowTarget { pid: i64::from(window_pid(bar)), id: bar.0 as i64 };
+    let Ok(geometry) = window_geometry(target) else { return Vec::new() };
+    walk_uia(target.id as isize, geometry.rect, None, MAX_ELEMENTS)
+        .into_iter()
+        .filter(|el| el.actions.iter().any(|a| a == "invoke"))
+        .map(|el| (target, el))
+        .collect()
+}
+
 /// The whole primary screen: a screenshot, then the controls of the window in front
 /// and of the taskbar, framed relative to the screen.
 pub(crate) fn observe_desktop(query: Option<&str>) -> Result<Observation, String> {

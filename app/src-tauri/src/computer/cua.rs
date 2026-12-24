@@ -1266,24 +1266,35 @@ impl Driver {
         &self, target: WindowTarget, stop: &AtomicBool,
     ) -> Result<ClickControls, String> {
         let start = std::time::Instant::now();
-        let window = self.observe_target(target, None, None, false, None, stop).await?;
-        Ok(ClickControls { window, window_ms: start.elapsed().as_millis() })
+        #[cfg(windows)]
+        let taskbar = tokio::task::spawn_blocking(platform::taskbar_buttons);
+        let window = self.observe_target(target, None, None, false, None, stop).await;
+        Ok(ClickControls {
+            window,
+            window_ms: start.elapsed().as_millis(),
+            #[cfg(windows)]
+            taskbar: taskbar.await.map_err(|e| e.to_string())?,
+            #[cfg(not(windows))]
+            taskbar: Vec::new(),
+        })
     }
 
     pub(in crate::computer) async fn resolve_click(
         &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
         omni: Option<(&str, Option<ClickRead>)>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(WindowTarget, UiElement)>, String> {
         use tauri::Manager;
-        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(()) };
+        let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(None) };
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
-        let Some(route) = route else { return Ok(()) };
+        let Some(route) = route else { return Ok(None) };
 
+        let mut state = json!({"name":name,"role":params.get("role")});
+        let mut taskbar = Vec::new();
         let fresh;
         let goal = omni.as_ref().map(|(goal, _)| *goal);
-        let elements = if let Some((_, read)) = omni {
+        let elements: &[UiElement] = if let Some((_, read)) = omni {
             let start = std::time::Instant::now();
             let prefetched = read.is_some();
             let controls = match read {
@@ -1292,13 +1303,24 @@ impl Driver {
             };
             crate::live::trace::Trace::run(Some(task)).event("omni_controls", json!({
                 "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),
-                "window_ms":controls.window_ms,
+                "window_ms":controls.window_ms,"window_ok":controls.window.is_ok(),
+                "taskbar_count":controls.taskbar.len(),
             }));
-            fresh = controls.window;
-            if fresh.target != obs.target || fresh.geometry != obs.geometry {
-                return Err("前台窗口或布局已变化，操作未发送".into());
+            taskbar = controls.taskbar;
+            match controls.window {
+                Ok(window) => {
+                    fresh = window;
+                    if fresh.target != obs.target || fresh.geometry != obs.geometry {
+                        return Err("前台窗口或布局已变化，操作未发送".into());
+                    }
+                    &fresh.elements
+                }
+                Err(error) if taskbar.is_empty() => return Err(error),
+                Err(error) => {
+                    state["window_error"] = json!(error);
+                    &[]
+                }
             }
-            &fresh.elements
         } else if obs.capture.full_tree && reuse {
             &obs.elements
         } else {
@@ -1306,19 +1328,25 @@ impl Driver {
             fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
             &fresh.elements
         };
-        let mut state = json!({"name":name,"role":params.get("role")});
         let mut questions = Vec::new();
         if let Some(goal) = goal {
             state["goal"] = json!(goal);
-            let mut ids = json!({"none":"无匹配控件"});
-            for e in elements {
-                let id = e.id.to_string();
-                state["window"][&id] = json!(format!("{} {}", e.role, e.label));
-                ids[id] = Value::Null;
+            let mut actions = json!({"none":"无匹配控件"});
+            if !elements.is_empty() {
+                let mut ids = json!({"none":"无匹配控件"});
+                for e in elements {
+                    let id = e.id.to_string();
+                    state["window"][&id] = json!(format!("{} {}", e.role, e.label));
+                    ids[id] = Value::Null;
+                }
+                questions.push(("window", "当前窗口中匹配点击目标的控件编号是什么？", ids));
+                actions["0"] = json!("单击当前窗口控件");
+                actions["1"] = json!("双击当前窗口控件");
             }
-            questions.push(("window", "当前窗口中匹配点击目标的控件编号是什么？", ids));
-            questions.push(("proposal", "与本次目标匹配的点击方式是什么？",
-                json!({"none":"无匹配控件","0":"单击","1":"双击"})));
+            for (_, button) in &taskbar {
+                actions[format!("t{}", button.id)] = json!(format!("按下任务栏按钮「{}」", button.label));
+            }
+            questions.push(("proposal", "与本次目标匹配的操作是什么？", actions));
             // SystemOne bills fewer input tokens for the same tree as compact JSON text.
             state = Value::String(state.to_string());
         } else {
@@ -1331,6 +1359,9 @@ impl Driver {
         let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &questions, state).await?;
         let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
         let missing = || format!("没有匹配的控件「{name}」");
+        if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
+            return taskbar.into_iter().find(|(_, b)| b.id == id).map(Some).ok_or_else(missing);
+        }
         let (scope, count) = if goal.is_some() {
             let count = match choice {
                 "0" => 1,
@@ -1347,7 +1378,7 @@ impl Driver {
         params.remove("name");
         params.remove("role");
         params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(())
+        Ok(None)
     }
 
     // Keep local input relative to the observed image throughout the batch.
