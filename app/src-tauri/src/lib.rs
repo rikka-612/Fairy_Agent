@@ -2879,6 +2879,10 @@ pub fn run() {
                 db,
                 embedder,
             });
+            // WebView2 can dispatch the first window's IPC while creating the second.
+            for window in &app.config().app.windows {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
+            }
             context::ensure_permissions();
             wechat::start(app.handle());
             qq::start(app.handle());
