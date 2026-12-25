@@ -561,10 +561,8 @@ pub(in crate::computer) fn step_tool_and_params(
     Ok(Some((tool, params)))
 }
 
-// Window-manager key chords can change the destination asynchronously.
-// Never let a following streamed key fall through into the previous app.
 #[cfg(any(windows, test))]
-fn system_chord(step: &Value) -> Option<(String, Vec<String>)> {
+fn step_key(step: &Value) -> Option<(String, Vec<String>, Duration)> {
     let fields = step.as_object()?;
     let tool = step_tool(fields)?;
     if !matches!(tool,"hotkey" | "press_key") {return None;}
@@ -573,33 +571,36 @@ fn system_chord(step: &Value) -> Option<(String, Vec<String>)> {
         let (key, rest) = p["keys"].as_array()?.split_last()?;
         (key.as_str()?, rest)
     } else {
-        (p["key"].as_str()?, p["modifiers"].as_array()?.as_slice())
+        (p["key"].as_str()?, p["modifiers"].as_array().map_or(&[][..], Vec::as_slice))
     };
     let mods = mods.iter().map(|v| v.as_str().map(str::to_lowercase)).collect::<Option<Vec<_>>>()?;
-    mods.iter().any(|m| matches!(m.as_str(), "cmd"|"command"|"meta"|"win"|"windows"|"super")
-        || m=="alt" && key.eq_ignore_ascii_case("tab")).then(||(key.to_owned(),mods))
+    Some((key_name(key).to_owned(), mods, hold_duration(p)))
 }
 
-// Only bare foreground keys can reuse our local input path. Driver-only
-// fields (selectors, conditions, duration, modifiers) must keep their semantics.
+// Window-manager key chords can change the destination asynchronously.
+// Never let a following streamed key fall through into the previous app.
 #[cfg(any(windows, test))]
-fn simple_key(step: &Value, mode: &Value) -> Option<String> {
+fn system_chord(step: &Value) -> Option<(String, Vec<String>, Duration)> {
+    step_key(step).filter(|(key, mods, _)| mods.iter().any(|m|
+        matches!(m.as_str(), "cmd"|"command"|"meta"|"win"|"windows"|"super")
+        || m=="alt" && key.eq_ignore_ascii_case("tab")))
+}
+
+// Selectors and conditions still need the driver.
+#[cfg(any(windows, test))]
+fn local_key(step: &Value, mode: &Value) -> Option<(String, Vec<String>, Duration)> {
     let fields = step.as_object()?;
     let tool = step_tool(fields)?;
     if fields.keys().any(|k| k != tool && k != "args" && k != "tool") { return None; }
     let p = fields.get(tool).or_else(|| fields.get("args"))?.as_object()?;
     if p.get("delivery_mode").unwrap_or(mode) != "foreground" { return None; }
-    let field = match tool { "press_key" => "key", "hotkey" => "keys", _ => return None };
-    if p.keys().any(|k| k != field && k != "delivery_mode") { return None; }
-    let key = if field == "key" { p.get(field)? } else {
-        let [k] = p.get(field)?.as_array()?.as_slice() else { return None };
-        k
-    };
-    let key = key.as_str()?.to_ascii_lowercase();
-    Some(match key.as_str() {
-        "arrowleft" | "arrowright" | "arrowdown" | "arrowup" => key[5..].to_string(),
-        _ => key,
-    })
+    if p.keys().any(|k| !matches!(k.as_str(), "key" | "keys" | "modifiers" | "hold_ms" | "delivery_mode" | "scope")) {
+        return None;
+    }
+    let press = step_key(step)?;
+    #[cfg(windows)]
+    platform::vk_code(&press.0)?;
+    Some(press)
 }
 
 fn normalize_step_params(tool: &str, params: &mut serde_json::Map<String, Value>) {
@@ -1660,14 +1661,14 @@ impl Driver {
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             cadence.sent = Some(tokio::time::Instant::now());
             #[cfg(windows)]
-            if live.is_some() && let Some((key, mods)) = system_chord(step) {
+            if live.is_some() && let Some((key, mods, hold)) = system_chord(step) {
                 if step.get("expect").is_some() || step.get("wait_for").is_some() {
                     return Err(not_sent("跨窗口组合键不能沿用旧窗口条件，请分批观察。"));
                 }
                 if lease.is_none() {
                     lease = Some(ForegroundLease::enter(app, None, escape).map_err(|e| not_sent(&e.message))?);
                 }
-                platform::send_hotkey(ForegroundInput {target:obs.target, stop}, &key, &mods)
+                platform::send_hotkey_for(ForegroundInput {target:obs.target, stop}, &key, &mods, hold)
                     .map_err(|e| receipts.stop_message(tool, "发送未确认", &e))?;
                 for _ in 0..32 {
                     if stop.load(Ordering::SeqCst) || !platform::is_foreground(obs.target) {break;}
@@ -1696,10 +1697,9 @@ impl Driver {
                 #[cfg(windows)]
                 Some((name, params)) => Some(foreground_action(input, pointer_geometry(obs, obs.geometry), name, params)),
                 #[cfg(windows)]
-                None if live.is_some() && (!last || more) && !escape && foreground =>
-                    simple_key(step, &payload["delivery_mode"])
-                        .filter(|key| platform::vk_code(key).is_some() && platform::is_foreground(obs.target))
-                        .map(|key| platform::send_hotkey(input, &key, &[]).map_err(ActionResult::uncertain).map(|()| "已发送".into())),
+                None if foreground => local_key(step, &payload["delivery_mode"])
+                    .map(|(key, mods, hold)| platform::send_hotkey_for(input, &key, &mods, hold)
+                        .map_err(ActionResult::uncertain).map(|()| "已发送".into())),
                 _ => None,
             };
             if let Some(sent) = local {
@@ -1765,7 +1765,11 @@ impl Driver {
         }
         let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop).await?;
         if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().enumerate()
-            .any(|(i, s)| local_pointer(s, &payload["delivery_mode"]).is_some() || i > 0 && bound_click(s)) {
+            .any(|(i, s)| {
+                #[cfg(windows)]
+                if local_key(s, &payload["delivery_mode"]).is_some() { return true; }
+                local_pointer(s, &payload["delivery_mode"]).is_some() || i > 0 && bound_click(s)
+            }) {
             return self.checked_steps(obs, args, app, stop, None, None, (payload, needs_foreground, repeats)).await;
         }
         let _lease = if needs_foreground {
@@ -2176,7 +2180,8 @@ async fn execute(
         ));
     }
     #[cfg(windows)]
-    if let Some(lease) = lease.as_mut() && matches!(name, "click" | "drag") {
+    if let Some(lease) = lease.as_mut() && (matches!(name, "click" | "drag")
+        || name == "send_hotkey" && platform::vk_code(hotkey(args).map_err(invalid)?).is_some()) {
         lease.raise(target, !target.is_desktop())?;
         let current = current_geometry(target, geometry)?;
         let detail = foreground_action(ForegroundInput { target, stop }, pointer_geometry(obs, current), name, args)?;
@@ -2690,11 +2695,13 @@ mod tests {
     fn key_fast_path_preserves_driver_preconditions_and_background_delivery() {
         let fg = json!("foreground");
         let step = json!({"press_key":{"key":"ArrowRight"}});
-        assert_eq!(simple_key(&step, &fg).as_deref(), Some("right"));
-        assert!(simple_key(&step, &json!("background")).is_none());
-        assert!(simple_key(&json!({"press_key":{"key":"a"},"wait_for":{}}), &fg).is_none());
-        assert!(simple_key(&json!({"hotkey":{"keys":["ctrl","a"]}}), &fg).is_none());
-        assert!(simple_key(&json!({"hotkey":{"keys":["a"],"delivery_mode":"background"}}), &fg).is_none());
+        assert_eq!(local_key(&step, &fg), Some(("right".into(), vec![], MIN_HOLD)));
+        assert!(local_key(&step, &json!("background")).is_none());
+        assert!(local_key(&json!({"press_key":{"key":"a"},"wait_for":{}}), &fg).is_none());
+        assert!(local_key(&json!({"hotkey":{"keys":["a"],"delivery_mode":"background"}}), &fg).is_none());
+        assert!(local_key(&json!({"press_key":{"key":"a","element_token":"t"}}), &fg).is_none());
+        assert_eq!(local_key(&json!({"hotkey":{"keys":["ctrl","a"],"hold_ms":320}}), &fg),
+            Some(("a".into(), vec!["ctrl".into()], Duration::from_millis(320))));
         assert!(bound_click(&json!({"tool":"click","args":{"capture_id":"i"}})));
         assert!(!bound_click(&json!({"click":{"element_token":"t"}})));
     }
@@ -2946,6 +2953,22 @@ mod tests {
         assert_eq!(repeats, [83, 2, 42, 1]);
         assert!(!batch.to_string().contains("repeat"));
         assert!(prepare_run_steps(&obs, &json!({"steps":vec![repeated; 65]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn press_duration_survives_batch_normalization_and_repeat_expansion() {
+        let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let args = json!({"delivery_mode":"foreground","steps":[
+            {"tool":"send_hotkey","args":{"key":"d","repeat":3,"hold_ms":180}},
+            {"press_key":{"key":"tab","modifiers":["alt"],"hold_ms":-2}},
+            {"hotkey":{"key":"a","hold_ms":0}}
+        ]});
+        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(repeats, [3, 1, 1]);
+        let mode = &batch["delivery_mode"];
+        assert_eq!(local_key(&batch["steps"][0], mode).unwrap().2, Duration::from_millis(180));
+        assert_eq!(system_chord(&batch["steps"][1]).unwrap().2, MIN_HOLD);
+        assert_eq!(local_key(&batch["steps"][2], mode).unwrap().2, MIN_HOLD);
     }
 
     #[test]

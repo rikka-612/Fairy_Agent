@@ -50,6 +50,8 @@ pub(super) fn switch_app() -> Value {
 }
 
 pub(crate) fn delegate_tool() -> Value {
+    let mut click = json!({"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}});
+    if cfg!(windows) { click["hold_ms"] = crate::computer::hold_ms_schema(); }
     json!({"type":"function","function":{
         "name":"delegate_live",
         "description":"千问观察当前窗口，画面条件满足时执行一次指定动作，随即返回操作回执。",
@@ -59,7 +61,7 @@ pub(crate) fn delegate_tool() -> Value {
                 "minProperties":1,"maxProperties":1,"additionalProperties":false,
                 "properties":{
                     "click":{"type":"object","description":"可识别的控件优先按 name 点击。没有可识别控件的区域可用执行 Agent 当前完整窗口截图的像素坐标 x、y。",
-                        "properties":{"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},
+                        "properties":click,
                         "anyOf":[{"required":["name"]},{"required":["x","y"]}]},
                     "scroll":scroll()["function"]["parameters"],
                     "switch_app":switch_app()["function"]["parameters"]
@@ -78,7 +80,9 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
         if !params["x"].is_number() || !params["y"].is_number() {
             return Err("点击需要目标名称或完整的截图坐标 x、y".into());
         }
-        DirectCall::new("click", json!({"x":params["x"],"y":params["y"]}))
+        let mut point = json!({"x":params["x"],"y":params["y"]});
+        if cfg!(windows) && let Some(hold) = params.get("hold_ms") { point["hold_ms"] = hold.clone(); }
+        DirectCall::new("click", point)
     } else {
         desktop_call(name, params)?.ok_or("未知的桌面动作")?
     };
@@ -554,7 +558,8 @@ mod tests {
 
     #[test]
     fn only_the_executor_can_supply_a_point_and_a_named_target_takes_precedence() {
-        let point = json!({"x":320,"y":120});
+        let mut point = json!({"x":320,"y":120});
+        if cfg!(windows) { point["hold_ms"] = json!(525); }
         let args = json!({"condition":"预览可见","action":{"click":point}});
         assert_eq!(delegation(&args).unwrap().1.args, point);
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120}}});

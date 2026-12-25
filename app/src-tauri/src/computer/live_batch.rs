@@ -437,14 +437,14 @@ mod tests {
     #[test]
     fn live_pointer_actions_use_full_screenshot_pixels() {
         let mut batch = json!({"steps":[
-            {"click":{"x":1200,"y":180}},
+            {"click":{"x":1200,"y":180,"hold_ms":450}},
             {"scroll":{"x":800,"y":450,"delta_y":120}},
             {"drag":{"points":[[400,90],[800,450],[1520,810]]}},
             {"click":{"name":"主页"}}
         ]});
         from_pixels("run_steps", &mut batch, (1600, 900));
         let steps = &batch["steps"];
-        assert_eq!(steps[0]["click"], json!({"x":750.0,"y":200.0}));
+        assert_eq!(steps[0]["click"], json!({"x":750.0,"y":200.0,"hold_ms":450}));
         assert_eq!(steps[1]["scroll"], json!({"x":500.0,"y":500.0,"delta_y":120}));
         assert_eq!(steps[2]["drag"]["points"], json!([[250.0,100.0],[500.0,500.0],[950.0,900.0]]));
         assert_eq!(steps[3]["click"], json!({"name":"主页"}));

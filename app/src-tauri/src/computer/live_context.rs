@@ -105,6 +105,8 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
                     )}
                 });
+                #[cfg(windows)]
+                { p["steps"]["items"]["properties"]["hold_ms"] = super::hold_ms_schema(); }
                 p["observe"]["description"] = json!("批次结束后的窗口观察，参数同 observe。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
                 p["responsive"] = super::live_todo::responsive_schema();

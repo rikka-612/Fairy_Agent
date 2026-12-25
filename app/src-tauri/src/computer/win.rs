@@ -6,10 +6,11 @@
 //! `ShellExecuteW` (no shell parsing of `&`, `|`, …) and the clipboard uses the Win32 API
 //! directly (UTF-16, so Chinese text survives regardless of the console code page).
 
-use super::actions::{background_unsupported, verify_value, ActionResult, BackgroundAction, BackgroundInput, Effect, Reason};
+use super::actions::{background_unsupported, verify_value, ActionResult, BackgroundAction, BackgroundInput, Effect, MIN_HOLD, Reason};
 use super::{screen_rect_to_norm, Observation, RunningApp, ForegroundInput, WindowGeometry, WindowTarget, UiElement, MAX_ELEMENTS, MAX_TREE_DEPTH, MAX_VISITS, OBSERVE_BUDGET};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL, BSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -148,6 +149,21 @@ fn send_inputs(inputs: &[WinInput]) -> Result<(), String> {
     } else {
         Err("系统拒绝了模拟输入（目标窗口可能以管理员权限运行）".into())
     }
+}
+
+// The second half releases the same buttons or keys in reverse order.
+fn send_press(input: ForegroundInput<'_>, events: &[WinInput], hold: Duration) -> Result<(), String> {
+    let (down, up) = events.split_at(events.len() / 2);
+    send_inputs(down)?;
+    let start = Instant::now();
+    while let Some(left) = hold.checked_sub(start.elapsed()) {
+        if input.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            send_inputs(up)?;
+            return Err("已停止，已松开按键".into());
+        }
+        std::thread::sleep(left.min(MIN_HOLD));
+    }
+    send_inputs(up)
 }
 
 fn mouse_event(flags: u32, data: u32) -> WinInput {
@@ -1378,7 +1394,7 @@ fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<
     }
 }
 
-pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32) -> Result<(), String> {
+pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32, hold: Duration) -> Result<(), String> {
     let (down, up) = match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -1388,7 +1404,7 @@ pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, co
     std::thread::sleep(std::time::Duration::from_millis(20));
     for _ in 0..count.max(1) {
         check_cursor(input, x, y)?;
-        send_inputs(&[mouse_event(down, 0), mouse_event(up, 0)])?;
+        send_press(input, &[mouse_event(down, 0), mouse_event(up, 0)], hold)?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
@@ -1581,6 +1597,10 @@ pub(crate) fn type_text(input: ForegroundInput<'_>, text: &str, press_enter: boo
 }
 
 pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[String]) -> Result<(), String> {
+    send_hotkey_for(input, key, modifiers, MIN_HOLD)
+}
+
+pub(super) fn send_hotkey_for(input: ForegroundInput<'_>, key: &str, modifiers: &[String], hold: Duration) -> Result<(), String> {
     let Some(vk) = vk_code(key) else {
         return Err(format!("不支持的按键：{key}"));
     };
@@ -1604,7 +1624,7 @@ pub(crate) fn send_hotkey(input: ForegroundInput<'_>, key: &str, modifiers: &[St
     for &mv in mod_vks.iter().rev() {
         seq.push(key_event(mv, KEYEVENTF_KEYUP));
     }
-    send_inputs(&seq)
+    send_press(input, &seq, hold)
 }
 
 /// Open the clipboard, retrying briefly while another app holds it.

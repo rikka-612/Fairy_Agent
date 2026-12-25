@@ -467,19 +467,30 @@ pub(super) enum BackgroundAction<'a> {
 }
 
 fn hotkey(args: &Value) -> Result<&str, String> {
-    let key = args["key"].as_str().ok_or("key 必须是文本")?;
-    Ok(match key.to_ascii_lowercase().as_str() {
+    args["key"].as_str().map(key_name).ok_or_else(|| "key 必须是文本".into())
+}
+
+fn key_name(key: &str) -> &str {
+    match key.to_ascii_lowercase().as_str() {
         "arrowleft" => "left",
         "arrowright" => "right",
         "arrowup" => "up",
         "arrowdown" => "down",
         _ => key,
-    })
+    }
 }
 
 fn modifiers(args: &Value) -> Vec<String> {
     args["modifiers"].as_array().into_iter().flatten()
         .filter_map(|value| value.as_str().map(str::to_owned)).collect()
+}
+
+#[cfg(any(windows, test))]
+pub(super) const MIN_HOLD: Duration = Duration::from_millis(20);
+
+#[cfg(any(windows, test))]
+fn hold_duration(args: &Value) -> Duration {
+    Duration::from_millis(args["hold_ms"].as_u64().unwrap_or_default()).max(MIN_HOLD)
 }
 
 fn scroll_delta(args: &Value, axis: &str, default: i64) -> i32 {
@@ -545,7 +556,7 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
             let (x, y) = position("x", "y")?;
             let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
             let count = if name == "double_click" { 2 } else { args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32 };
-            platform::click(input, x, y, button, count)
+            platform::click(input, x, y, button, count, hold_duration(args))
         }
         "drag" => platform::drag_path(input, &[position("from_x", "from_y")?, position("to_x", "to_y")?]),
         "hover" => {
@@ -567,11 +578,12 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
         "send_hotkey" => {
             let key = hotkey(args).map_err(invalid)?;
             let modifiers = modifiers(args);
+            let hold = hold_duration(args);
             for i in 0..super::key_repeat(args) {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(45));
                 }
-                platform::send_hotkey(input, key, &modifiers).map_err(ActionResult::uncertain)?;
+                platform::send_hotkey_for(input, key, &modifiers, hold).map_err(ActionResult::uncertain)?;
             }
             Ok(())
         }
@@ -585,6 +597,14 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn press_duration_defaults_to_twenty_ms_and_allows_longer_holds() {
+        assert_eq!(hold_duration(&json!({})), Duration::from_millis(20));
+        for ms in [-1, 0, 1, 19, 20, 21, 850] {
+            assert_eq!(hold_duration(&json!({"hold_ms":ms})), Duration::from_millis(ms.max(20) as u64));
+        }
+    }
 
     #[test]
     fn partial_event_delivery_requires_observation_before_retry() {
