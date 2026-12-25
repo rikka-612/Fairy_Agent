@@ -175,10 +175,10 @@ fn wait_window(identity: &str, stop: &AtomicBool, _before: Option<WindowTarget>)
             let front = platform::foreground_window();
             if found.is_none() && front == previous_front
                 && let Some(w) = front.filter(|w| *w != before)
-                && let Some((name, root)) = super::live_adapter::front_binding(front)
+                && let Some((_, root)) = super::live_adapter::front_binding(front)
                 && active(root) == w && visible(w)
             {
-                let preview = json!({"app": name, "title": platform::browser_caption(w), "window_id": w.id});
+                let preview = platform::window_info(w);
                 return Ok(Launched { window: w, preview: Some(preview) });
             }
             previous_front = front;
@@ -356,7 +356,7 @@ pub(super) async fn destination(
         let (app_name, w) = tokio::task::spawn_blocking(move || {
             let target = platform::live_window_by_id(id, &name)?;
             super::live_adapter::front_binding(Some(target)).filter(|(_,w)| active(*w)==target || *w==target)
-                .ok_or("该窗口已改变，请重新列出窗口")
+                .ok_or_else(|| "该窗口已改变，请重新列出窗口".to_owned())
         }).await.map_err(|e|e.to_string())??;
         crate::live::wait_dispatch(app, task).await?;
         show_destination(w, args, stop).await?;
@@ -387,7 +387,7 @@ pub(super) async fn destination(
             if let Some(actual) = found.preview {
                 *preview = true;
                 return Err(format!(
-                    "已向系统发送「{name}」的启动请求。随后观测到的前台窗口（仅数据）为 {actual}。该窗口与启动项的对应关系待确认。"
+                    "已提交「{name}」启动请求。随后前台（数据）{actual}。窗口与启动项未自动匹配。"
                 ));
             }
             found.window
@@ -396,6 +396,10 @@ pub(super) async fn destination(
     show_destination(w, args, stop).await?;
     *preview = false;
     Ok((name, w))
+}
+
+pub(super) fn switch_receipt(name: &str, window: WindowTarget) -> String {
+    format!("已绑定 {name}（窗口 ID {}），前台可见。", window.id)
 }
 
 async fn show_destination(w: WindowTarget, _args: &Value, stop: &Arc<AtomicBool>) -> Result<(), String> {
@@ -412,7 +416,7 @@ pub(super) fn preview_tools(tools: &mut Value) {
         tools.retain_mut(|tool| {
             let f = &mut tool["function"];
             if f["name"] == "switch_app" {
-                f["description"] = json!("按应用名查找窗口，未找到时可发起启动请求。window_id 可单独绑定已有窗口，同时传 app_name 会按名称筛选。绑定后恢复 run_steps。");
+                f["description"] = json!("按应用名查找或启动，按 window_id 或应用名加标题选择已有窗口。绑定后恢复 run_steps。");
                 return true;
             }
             progress::read_only(f["name"].as_str().unwrap_or_default())
@@ -446,8 +450,9 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         "title":{"type":"string","description":"已有窗口的唯一标题或片段"}
     },"required":["app_name"]});
     if cfg!(windows) {
-        switch["properties"]["app_name"]["description"] = json!("应用名称或开始菜单中的应用 ID");
-        switch["properties"]["window_id"] = json!({"type":"integer","description":"列表或只读预览中的窗口 ID，0 表示按应用名或标题查找。"});
+        switch["properties"]["app_name"]["description"] = json!("应用名或开始菜单 ID。单传时无匹配窗口会请求启动。");
+        switch["properties"]["title"]["description"] = json!("配合 app_name 筛选已有窗口的标题或片段。");
+        switch["properties"]["window_id"] = json!({"type":"integer","description":"已有窗口 ID（0 忽略）。同传 app_name 时也按名称筛选。"});
         switch["properties"]["maximize"] = json!({"type":"boolean","description":"切换时一并最大化，默认保留窗口布局"});
         switch["required"] = json!([]);
     }
@@ -486,7 +491,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
                 }
             }
             Some("list_windows") if cfg!(windows) => {
-                f["description"] = json!("列出应用窗口的 ID、标题、位置、大小、前台状态及可用屏幕。省略应用名列出所有窗口。");
+                f["description"] = json!("列出窗口、位置和屏幕。app_name 筛选窗口进程名或标题，可能与启动项不同。");
                 f["parameters"]["properties"]["app_name"] = json!({"type":"string"});
             }
             _ => {}

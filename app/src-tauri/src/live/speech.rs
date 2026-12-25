@@ -650,6 +650,22 @@ mod tests {
     }
 
     #[test]
+    fn executor_keeps_one_verbatim_request_alongside_progress() {
+        let mut s = Session::new(17, "PowerPoint".into());
+        let turn = s.hear("keyboard", "保存这份文稿".into(), None).unwrap();
+        s.resolve_voice(turn.id, Ok(r#"{"create":["保存这份文稿"]}"#));
+        let run = s.poll().unwrap();
+        let mut input = vec![
+            json!({"role":"user","content":run.goal}),
+            json!({"role":"tool","content":"已选中窗口 42"}),
+        ];
+        run.checkpoint.todo.remind(&mut input, Some("PowerPoint"), "");
+        let request = json!(input).to_string();
+        assert_eq!(request.matches(&run.goal).count(), 1);
+        assert!(request.contains("键盘输入") && request.contains("已选中窗口 42"));
+    }
+
+    #[test]
     fn omni_keeps_two_turns_and_folds_only_the_summarized_prefix() {
         let mut h = OmniHistory::default();
         h.created(&json!({"role":"user","id":"u1"}));

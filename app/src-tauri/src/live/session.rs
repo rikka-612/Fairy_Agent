@@ -326,7 +326,10 @@ impl Session {
             .map(|j| j.card.objective.clone()).collect();
         let mut shared = self.jobs.iter().filter(|j| self.jobs[index].references.contains(&j.id))
             .map(|j| j.history.resources()).collect::<String>();
-        if !self.dialogue.user_history.is_empty() {
+        if let [turn] = self.dialogue.user_history.as_slice() && turn["text"] == goal {
+            // The executor already receives the verbatim user message.
+            shared.push_str(&format!("原话来源：{}。\n", turn["source"].as_str().unwrap_or_default()));
+        } else if !self.dialogue.user_history.is_empty() {
             shared.push_str(&format!("\n用户原话（时间正序）{}\n", json!(self.dialogue.user_history)));
         }
         if let Some(result) = self.last_result() {

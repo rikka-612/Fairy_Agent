@@ -1620,15 +1620,18 @@ async fn execute_loop(
                 resources.push_str(&views);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
-                    let mut info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
+                    let mut info = platform::window_info(front);
                     if launch_preview {
-                        info["window_id"] = json!(front.id);
                         if let Some(v) = &vision && let Ok((frame, _, _, _)) = v.frame(front, None).await {
                             input.push(json!({"role":"user","content":[
                                 {"type":"text","text":"当前前台窗口截图。"},
                                 {"type":"image_url","image_url":{"url":frame}}
                             ]}));
                         }
+                    } else if Some(front) == surface
+                        && let Ok(Some(focus)) = tokio::task::spawn_blocking(move || platform::keyboard_focus(front)).await
+                    {
+                        info["键盘焦点"] = json!(focus);
                     }
                     resources.push_str(&format!("\n实际前台（仅数据）：{info}。"));
                 }
@@ -1658,7 +1661,7 @@ async fn execute_loop(
                 }
                 checkpoint.requested = true;
                 checkpoint.memory.project(&mut input, &mut resources, trace);
-                crate::live::append_memo(app, task_id, &mut resources);
+                crate::live::append_memo(app, task_id, goal, &mut resources);
                 checkpoint.todo.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
             }
             let menu = if is_live {
@@ -2081,7 +2084,7 @@ async fn execute_loop(
                         "switch_app" if is_live => {
                             match live_window::destination(app, task_id, &args, &checkpoint.visited, &mut checkpoint.launch_preview, stop).await {
                                 Ok((next, w)) => {
-                                    let text = format!("已切换到 {next}，已核实目标窗口在前台可见。");
+                                    let text = live_window::switch_receipt(&next, w);
                                     checkpoint.next_window = Some((next, w));
                                     (true, text)
                                 }

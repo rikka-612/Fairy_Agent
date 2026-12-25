@@ -85,11 +85,14 @@ impl Host {
     }
 }
 
-pub(crate) fn append_memo(app: &AppHandle, key: &str, resources: &mut String) {
+pub(crate) fn append_memo(app: &AppHandle, key: &str, goal: &str, resources: &mut String) {
     let service = app.state::<Service>();
     let host = service.0.lock().unwrap();
     if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
-        let memo = s.current_memo();
+        // The memo can arrive after the first action. Keep the original goal
+        // in its user turn rather than repeating it after the receipts.
+        let memo = s.current_memo().iter().map(String::as_str)
+            .filter(|line| *line != goal).collect::<Vec<_>>();
         if !memo.is_empty() {
             resources.push_str(&format!("\n会话备忘录\n{}", memo.join("\n")));
         }

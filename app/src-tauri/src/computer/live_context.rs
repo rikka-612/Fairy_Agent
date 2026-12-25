@@ -16,10 +16,7 @@ pub(super) fn handoff(
     let mut names: Vec<_> = visited.keys().map(String::as_str).collect();
     names.sort_unstable();
     if !names.is_empty() {
-        note.push_str(&format!(
-            "本次用过的应用（{}），可按应用名或窗口标题切换。",
-            names.join("、")
-        ));
+        note.push_str(&format!("用过的应用：{}。", names.join("、")));
     }
     (note, views)
 }

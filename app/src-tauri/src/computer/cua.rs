@@ -1415,7 +1415,7 @@ impl Driver {
         params.remove("name");
         params.remove("role");
         params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(ClickTarget::Window(goal.map(|_| control())))
+        Ok(ClickTarget::Window(Some(control())))
     }
 
     // Keep local input relative to the observed image throughout the batch.
@@ -1563,6 +1563,7 @@ impl Driver {
                 dest[k]["y"] = json!(y);
                 dest[k]["capture_id"] = json!(fresh.capture.id);
             }
+            let mut clicked = None;
             if let (Some(app), Some((key, _))) = (app, live) {
                 let previous = cadence.previous_click.take();
                 if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
@@ -1577,6 +1578,7 @@ impl Driver {
                             }
                             continue;
                         }
+                        Ok(ClickTarget::Window(target)) => clicked = target,
                         Ok(_) => {}
                     }
                 }
@@ -1678,7 +1680,12 @@ impl Driver {
                 receipts.reported += 1;
             } else if live.is_some() {
                 // The driver's prose numbers the same step again and uses desktop coordinates.
-                receipts.record(tool, "CUA", if result.expect_passed { "核对通过" } else { "已发送" });
+                let status = if result.expect_passed { "核对通过" } else { "已发送" };
+                if let Some(target) = clicked {
+                    receipts.record(tool, "CUA", &format!("{status} → {} {}", target["role"].as_str().unwrap_or_default(), target["label"]));
+                } else {
+                    receipts.record(tool, "CUA", status);
+                }
             } else {
                 receipts.record_reply(tool, &result);
             }

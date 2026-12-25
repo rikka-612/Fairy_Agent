@@ -115,19 +115,21 @@ impl Todo {
     }
 
     pub(crate) fn remind(&self, input: &mut Vec<Value>, app: Option<&str>, resources: &str) {
-        let mut body = match app {
-            Some(app) => format!("【Live 任务状态】绑定窗口 {app}。{resources}\n"),
-            None => format!("【Live 任务状态】启动请求已发出，当前为只读预览，尚未选择操作窗口。{resources}\n"),
+        let window = match app {
+            Some(app) => format!("已绑定 {app}。"),
+            None => "启动请求已发出，前台只读，尚未绑定操作窗口。".into(),
         };
+        let mut body = format!("【Live 任务 {}】{window}{resources}\n", self.task);
         let items = self.items.0.lock().unwrap();
         body.push_str(&self.shared);
         if !self.other_tasks.is_empty() {
             body.push_str(&format!("其他任务（仅摘要）：{}\n", self.other_tasks.join("；")));
         }
-        body.push_str(&format!("当前任务 {}\n", self.task));
         for i in items.iter() {
             let label = match i.status {
-                Status::Pending => "完整要求（进度见操作回执）",
+                Status::Pending if items.len() == 1 && input.iter().any(|m|
+                    m["role"] == "user" && m["content"] == i.text) => continue,
+                Status::Pending => "任务原要求（进度见回执）",
                 Status::Withdraw => "用户已撤销",
                 Status::Unmet => "用户已同意不做",
             };
@@ -251,7 +253,7 @@ mod tests {
         todo.remind(&mut input, None, "实际前台窗口");
         let text = input[0]["content"].as_str().unwrap();
         assert!(text.contains("启动请求已发出") && text.contains("实际前台窗口"));
-        assert!(text.contains("完整要求") && !text.contains("绑定窗口"));
+        assert!(text.contains("打开应用并搜索") && text.contains("尚未绑定操作窗口"));
         assert_eq!(todo.items.pending(), "打开应用并搜索");
     }
 
@@ -263,5 +265,9 @@ mod tests {
         assert_eq!(t.items.pending(), "甲");
         assert_eq!(t.items.phase(), Phase::Partial);
         assert_eq!(t.items.summary(Some("已保存甲")), "已保存甲\n未完成：丙（无权限）");
+        let mut input = vec![json!({"role":"user","content":"甲"})];
+        t.remind(&mut input, Some("编辑器"), "");
+        let text = input[1]["content"].as_str().unwrap();
+        assert!(text.contains("用户已撤销 [要求 2] 乙") && text.contains("丙（无权限）"));
     }
 }

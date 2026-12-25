@@ -209,6 +209,11 @@ pub(super) fn window_app(w: WindowTarget) -> Option<String> {
     window_exe(HWND(w.id as *mut _), w.pid as u32).map(|exe| exe_stem(&exe).to_owned())
 }
 
+pub(super) fn window_info(w: WindowTarget) -> serde_json::Value {
+    let exe = window_exe(HWND(w.id as *mut _), w.pid as u32);
+    serde_json::json!({"app":exe, "title":browser_caption(w), "window_id":w.id})
+}
+
 fn enum_visible_windows() -> Vec<EnumEntry> {
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !visible_window(hwnd) {
@@ -522,29 +527,34 @@ pub(super) fn app_target(app_name: &str) -> Result<WindowTarget, String> {
     Ok(WindowTarget { pid: w.pid as i64, id: w.hwnd as i64 })
 }
 
-fn matching_windows(app_name: &str) -> Vec<EnumEntry> {
+fn window_filter(app_name: &str) -> impl Fn(&EnumEntry) -> bool {
     let needle = app_name.trim().to_lowercase();
     let al = alias(&needle).to_lowercase();
-    let mut wins: Vec<_> = enum_visible_windows()
-        .into_iter()
-        .filter(|w| {
-            let e = w.exe.to_lowercase();
-            if let Some(browser) = super::browser_route::brand(app_name) {
-                return super::browser_route::brand(&e) == Some(browser);
-            }
-            let s = e.strip_suffix(".exe").unwrap_or(&e);
-            s == needle || s == al || e.contains(&needle) || e.contains(&al) || w.title.to_lowercase().contains(&needle)
-        })
-        .collect();
+    let browser = super::browser_route::brand(app_name);
+    move |w| {
+        let e = w.exe.to_lowercase();
+        if let Some(browser) = browser {
+            return super::browser_route::brand(&e) == Some(browser);
+        }
+        let s = e.strip_suffix(".exe").unwrap_or(&e);
+        s == needle || s == al || e.contains(&needle) || e.contains(&al) || w.title.to_lowercase().contains(&needle)
+    }
+}
+
+fn matching_windows(app_name: &str) -> Vec<EnumEntry> {
+    let mut wins: Vec<_> = enum_visible_windows().into_iter().filter(window_filter(app_name)).collect();
     for w in wins.iter_mut().filter(|w| w.title.is_empty()) {
         w.title = display_title(w);
     }
     wins
 }
 
-pub(super) fn live_window_by_id(id: i64, name: &str) -> Result<WindowTarget, &'static str> {
-    let w = matching_windows(name).into_iter().find(|w| w.hwnd as i64 == id)
-        .ok_or("找不到该窗口，请重新 list_windows")?;
+pub(super) fn live_window_by_id(id: i64, name: &str) -> Result<WindowTarget, String> {
+    let w = enum_visible_windows().into_iter().find(|w| w.hwnd as i64 == id)
+        .ok_or_else(|| format!("未找到可见窗口 {id}。"))?;
+    if !window_filter(name)(&w) {
+        return Err(format!("窗口 {id} 存在（{}「{}」），与 app_name「{name}」不匹配，未切换。", w.exe, w.title));
+    }
     Ok(WindowTarget { id, pid: i64::from(w.pid) })
 }
 
@@ -590,6 +600,25 @@ pub(super) fn window_status(target: WindowTarget) -> String {
         target.id,
         if is_foreground(target) { "前台" } else { "后台" }
     )
+}
+
+// The driver lists controls but doesn't expose keyboard focus. Read only the
+// focused element's role and accessible name, never the contents of the field.
+pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let focus = (|| {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let el = uia.GetFocusedElement().ok()?;
+            if i64::from(el.CurrentProcessId().ok()?) != target.pid || !is_foreground(target) {
+                return None;
+            }
+            let name = format!("{} {}", element_role(&el), element_label(&el));
+            (!name.trim().is_empty()).then(|| name.trim().to_owned())
+        })();
+        CoUninitialize();
+        focus
+    }
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {

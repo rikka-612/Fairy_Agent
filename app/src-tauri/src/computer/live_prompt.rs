@@ -37,7 +37,7 @@ fn compare_frame(history: &[Value], i: usize, current: &mut Value, responsive: b
     let blocks = current["content"].as_array_mut()?;
     let latest = blocks.iter().find(|p| p["type"] == "image_url")?;
     if latest["image_url"]["url"].as_str()? == prior["image_url"]["url"].as_str()? {
-        blocks.push(json!({"type":"text","text":format!("与前 {gap}ms 的窗口截图完全相同。结合预期效果判断操作是否生效。")}));
+        blocks.push(json!({"type":"text","text":format!("窗口截图与 {gap}ms 前相同。")}));
         return Some(false);
     }
     if !responsive { return None; }

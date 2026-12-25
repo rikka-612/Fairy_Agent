@@ -345,7 +345,7 @@ impl OmniDesktop<'_> {
         stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         let (name, root) = live_window::destination(app, key, args, self.visited, self.launch_preview, stop).await?;
-        let text = format!("已切换到 {name}。");
+        let text = live_window::switch_receipt(&name, root);
         self.bind(app, key, name, root);
         Ok(text)
     }
