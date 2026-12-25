@@ -16,6 +16,8 @@ pub(super) struct Cadence {
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
     pub previous_click: Option<Value>,
+    #[cfg(windows)]
+    pub controls: Option<super::live_vision::ControlRead>,
 }
 
 // Planning owns only a model request. The desktop stays with Qwen until handoff.

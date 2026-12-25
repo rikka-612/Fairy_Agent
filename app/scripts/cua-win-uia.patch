@@ -351,3 +351,110 @@ index 5b5efbe..95d2227 100644
 +    }).map_err(|e| format!("a native UIA level could not be read: {e}"))?;
 +    result
  }
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
+index 116257d..88462c1 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/win32/windows.rs
+@@ -18,3 +18,3 @@
+ //!
+-//! Both sources require a visible window with a non-empty title. Minimized
++//! Both sources keep visible windows even without a title. Minimized
+ //! `EnumWindows` windows remain addressable and are reported as off-screen
+@@ -104,3 +104,3 @@ fn top_level_handles() -> Vec<u64> {
+ /// A window `EnumWindows` skipped, kept only while it is actually shown:
+-/// visible, titled, not minimized and not cloaked.
++/// visible, not minimized and not cloaked.
+ fn immersive_window_info(hwnd: u64) -> Option<WindowInfo> {
+@@ -135,3 +135,3 @@ pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<Windo
+ pub(crate) enum PidWindowLookup {
+-    /// The HWND is a visible, titled top-level window owned by `pid`.
++    /// The HWND is a visible top-level window owned by `pid`.
+     Found(WindowInfo),
+@@ -295,3 +295,3 @@ pub(crate) fn window_owner(hwnd: u64) -> Option<u64> {
+
+-/// Visible, titled windows `owner` directly owns (its dialogs), as
++/// Visible windows `owner` directly owns (its dialogs), as
+ /// `(window_id, title)`. These are separate `window_id`s in `list_windows`
+@@ -351,5 +351,2 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+     let title_len = unsafe { GetWindowTextLengthW(native) };
+-    if title_len == 0 {
+-        return None;
+-    }
+     let mut buf = vec![0u16; (title_len + 1) as usize];
+@@ -358,5 +355,2 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
+     let title = String::from_utf16_lossy(&buf[..title_len]);
+-    if title.trim().is_empty() {
+-        return None;
+-    }
+     let minimized = unsafe { IsIconic(native) }.as_bool();
+@@ -384,3 +378,3 @@ pub(crate) fn list_windows_via_win32(filter_pid: Option<u32>) -> Vec<WindowInfo>
+
+-/// Walk `EnumWindows` and collect every visible, non-empty-titled
++/// Walk `EnumWindows` and collect every visible
+ /// top-level window. No pid filter is applied here — the caller does that on
+@@ -401,42 +395,5 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+
+-    // Invisible helper windows are not user-addressable. Iconic windows are:
+-    // retain them with explicit state so callers can restore them.
+-    if IsWindowVisible(hwnd).0 == 0 {
+-        return TRUE;
++    if let Some(window) = window_info_by_handle(hwnd.0 as u64) {
++        state.lock().unwrap().windows.push(window);
+     }
+-    let minimized = IsIconic(hwnd).0 != 0;
+-
+-    // Get pid.
+-    let mut pid: u32 = 0;
+-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+-
+-    // Get title (skip empty).
+-    let title_len = GetWindowTextLengthW(hwnd);
+-    if title_len == 0 {
+-        return TRUE;
+-    }
+-    let mut buf = vec![0u16; (title_len + 1) as usize];
+-    GetWindowTextW(hwnd, &mut buf);
+-    let title = {
+-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+-        String::from_utf16_lossy(&buf[..len])
+-    };
+-    if title.trim().is_empty() {
+-        return TRUE;
+-    }
+-
+-    // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
+-    let (x, y, w, h) = get_window_bounds(hwnd);
+-
+-    state.lock().unwrap().windows.push(WindowInfo {
+-        hwnd: hwnd.0 as u64,
+-        pid,
+-        title,
+-        x,
+-        y,
+-        width: w,
+-        height: h,
+-        is_on_screen: !minimized,
+-        minimized,
+-    });
+
+@@ -907,2 +864,20 @@ mod hung_window_tests {
+
++    #[test]
++    #[ignore = "shows a window on the interactive desktop"]
++    fn visible_untitled_window_is_addressable() {
++        let hwnd = unsafe {
++            CreateWindowExW(
++                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
++                100, 100, 200, 100, None, None, None, None,
++            )
++        }.expect("create untitled window");
++        let id = hwnd.0 as u64;
++        let pid = std::process::id();
++        let exact = super::find_window_by_pid_and_handle(pid, id);
++        let listed = list_windows(Some(pid));
++        unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) }.unwrap();
++        assert!(exact.is_some_and(|w| w.title.is_empty()));
++        assert!(listed.iter().any(|w| w.hwnd == id && w.title.is_empty()));
++    }
++
+     /// Child-process half of the test below: shows a titled window, then

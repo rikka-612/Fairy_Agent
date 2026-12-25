@@ -1974,28 +1974,26 @@ async fn execute_loop(
                         step.reply(msgs, "焦点切换时出现或关闭了对话框，未执行。");
                         continue;
                     }
-                    // Acquire once, immediately before an operation that consumes
-                    // the driver snapshot. Never rebind an explicit stale ID.
+                    // Let the named click await any pending control read alongside OCR.
                     #[cfg(windows)]
-                    if window_bound && c.name=="run_steps" && !dialog && let Some(w)=surface
-                        && let Some(read)=office_controls.take().filter(|r|r.snapshot==snapshot_id)
-                        && let Some(step)=args["steps"].as_array_mut().and_then(|s|s.first_mut())
-                        && let Ok(Some((tool,params)))=actions::step_tool_and_params(step)
-                        && tool=="click" && params.get("name").is_some_and(Value::is_string)
-                        && let Ok(mut tree)=read.finish(w,trace).await {
-                        if let Some(obs)=&mut last_obs {
-                            obs.attach_controls(tree);
-                        } else {
-                            tree.snapshot_id=snapshot_id;
-                            last_obs=Some(tree);
-                        }
+                    if window_bound && ui_part && !dialog {
+                        cadence.controls = office_controls.take().filter(|r| r.snapshot == snapshot_id);
                     }
                     if window_bound && needs_view && args["snapshot_id"].is_null()
                         && let Some(w) = surface {
                         #[cfg(windows)]
                         if last_obs.is_none() { office_controls = None; }
+                        // Names and keys only need a window binding. Named clicks read pixels
+                        // and controls independently at dispatch, even if CUA has no snapshot.
                         if last_obs.is_none()
-                            && let Ok(mut fresh) = desktop.capture_frame(w,stop).await
+                            && let Ok(mut fresh) = (if c.name == "run_steps" && (!live_batch::uses_view(&args) || decision_frame.is_some()) {
+                                Observation::window(w).map(|mut obs| {
+                                    obs.app_name = target_app.to_owned();
+                                    #[cfg(windows)]
+                                    { obs.window_title = platform::browser_caption(w).unwrap_or_default(); }
+                                    obs
+                                })
+                            } else { desktop.capture_frame(w,stop).await })
                             && fresh.target == w && root.map(live_window::active) == surface {
                             snapshot_id += 1;
                             fresh.snapshot_id = snapshot_id;

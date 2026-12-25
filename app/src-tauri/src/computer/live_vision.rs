@@ -135,7 +135,7 @@ pub(super) async fn observe_window(
     let (frame, controls) = tokio::join!(frame, controls);
     match (frame, controls) {
         (Ok(frame), Ok(mut obs)) => {
-            if frame.target != obs.target || frame.geometry != obs.geometry {
+            if !obs.same_window(&frame) {
                 return (Err("窗口或布局已变化，截图与控件不属于同一窗口快照".into()), None);
             }
             obs.image_data_url = frame.image_data_url;
@@ -339,7 +339,7 @@ impl Vision {
                     Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
                 }
             }
-            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, read)), None).await?;
+            let selected = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?;
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {

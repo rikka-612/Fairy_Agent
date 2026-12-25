@@ -22,15 +22,35 @@ pub(in crate::computer) enum ClickTarget {
     AlreadyApplied,
 }
 
-fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: usize) -> ClickTarget {
+fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: Option<usize>) -> Value {
     let name = params.remove("name");
     let label = if hit.matched { name } else { Some(json!(hit.label)) };
     params.remove("role");
     params.insert("x".into(), json!(hit.x * 1000.));
     params.insert("y".into(), json!(hit.y * 1000.));
-    params.insert("count".into(), json!(count));
-    ClickTarget::Window(Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":"屏幕文字",
-        "label":label,"x":hit.x,"y":hit.y})))
+    if let Some(count) = count { params.insert("count".into(), json!(count)); }
+    json!({"window":obs.target.id,"pid":obs.target.pid,"role":"屏幕文字",
+        "label":label,"x":hit.x,"y":hit.y})
+}
+
+fn control_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, selected: &UiElement, count: Option<usize>) -> Value {
+    params.remove("name");
+    params.remove("role");
+    params.insert("element_token".into(), json!(selected.identity.token()));
+    if let Some(count) = count { params.insert("count".into(), json!(count)); }
+    json!({"window":obs.target.id,"pid":obs.target.pid,"role":selected.role,
+        "label":selected.label,"frame":selected.frame})
+}
+
+fn click_choices(elements: &[UiElement], hits: &[live_ocr::Hit<'_>], geometry: WindowGeometry) -> Value {
+    let mut choices = json!({"none":"没有匹配的目标"});
+    for e in elements {
+        choices[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
+    }
+    for (id, label) in live_ocr::labels(hits, geometry) {
+        choices[format!("ocr{id}")] = json!(label);
+    }
+    choices
 }
 
 fn window_choice(choices: &Value) -> Option<(usize, usize)> {
@@ -367,14 +387,8 @@ fn pointer_geometry(obs: &Observation, mut current: WindowGeometry) -> WindowGeo
 }
 
 impl Observation {
-    #[cfg(any(windows, test))]
-    pub(in crate::computer) fn attach_controls(&mut self, tree: Self) {
-        if self.target == tree.target && self.geometry == tree.geometry {
-            self.capture.full_tree = tree.capture.full_tree;
-            self.elements = tree.elements;
-            self.driver_snapshot_id = tree.driver_snapshot_id;
-            self.visible_text = tree.visible_text;
-        }
+    pub(in crate::computer) fn same_window(&self, other: &Self) -> bool {
+        self.target == other.target && self.geometry == other.geometry
     }
 
     // Inverse of the pointer mapping, including a driver image cropped to its client area.
@@ -468,6 +482,11 @@ fn bound_click(step: &Value) -> bool {
         && step.get("click").or_else(|| step.get("args")).is_some_and(|p| p.get("capture_id").is_some())
 }
 
+fn local_coordinates(step: &Value, p: &Value, mode: &Value) -> bool {
+    cfg!(windows) && p.get("delivery_mode").unwrap_or(mode) == "foreground"
+        && step.get("wait_for").is_none() && step.get("expect").is_none() && p.get("modifier").is_none()
+}
+
 fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Value)> {
     let tool = step_tool(step.as_object()?)?;
     let p = step.get(tool).or_else(|| step.get("args"))?;
@@ -475,10 +494,7 @@ fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Valu
         return Some((tool, p));
     }
     // Selectors, conditions and extended gestures need the driver.
-    if !cfg!(windows) || p.get("delivery_mode").unwrap_or(mode) != "foreground"
-        || step.get("wait_for").is_some() || step.get("expect").is_some() || p.get("modifier").is_some() {
-        return None;
-    }
+    if !local_coordinates(step, p, mode) { return None; }
     match tool {
         "click" | "double_click" | "right_click" if p.get("x").is_some() && p.get("y").is_some()
             && p.get("name").is_none() && p.get("element_token").is_none() => Some((tool, p)),
@@ -1347,18 +1363,16 @@ impl Driver {
         })
     }
 
-    pub(in crate::computer) async fn resolve_click(
-        &self, app: &AppHandle, task: &str, obs: &Observation, reuse: bool,
+    pub(in crate::computer) async fn resolve_omni_click(
+        &self, app: &AppHandle, task: &str, obs: &Observation,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
-        omni: Option<(&str, Option<ClickRead>)>,
-        previous: Option<Value>,
+        goal: &str, read: Option<ClickRead>,
     ) -> Result<ClickTarget, String> {
         use tauri::Manager;
         let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(ClickTarget::Window(None)) };
         let trace = crate::live::trace::Trace::run(Some(task));
-        let (goal, read) = omni.unzip();
         let mut pending = None;
-        let lines = if let Some(read) = read.flatten() {
+        let lines = if let Some(read) = read {
             if read.target != obs.target || read.geometry != obs.geometry {
                 return Err("前台窗口或布局已变化，操作未发送".into());
             }
@@ -1377,10 +1391,10 @@ impl Driver {
             }
         } else { Vec::new() };
         let hits = live_ocr::candidates(&lines, name);
-        if goal.is_some() {
-            let matches: Vec<_> = hits.iter().filter(|h| h.matched).collect();
-            trace.event("omni_text_match", json!({"matches":matches.len()}));
-            if let [hit] = matches.as_slice() { return Ok(text_click(obs, params, hit, 1)); }
+        let matches: Vec<_> = hits.iter().filter(|h| h.matched).collect();
+        trace.event("omni_text_match", json!({"matches":matches.len()}));
+        if let [hit] = matches.as_slice() {
+            return Ok(ClickTarget::Window(Some(text_click(obs, params, hit, Some(1)))));
         }
 
         let st = app.state::<crate::App>();
@@ -1389,76 +1403,134 @@ impl Driver {
         let missing = || format!("没有匹配的控件「{name}」");
         let mut state = json!({"本次点击目标":{"name":name,"role":params.get("role")}});
         let fresh;
-        let (selected, count) = if let Some(goal) = goal {
-            state["goal"] = json!(goal);
-            let start = std::time::Instant::now();
-            let prefetched = pending.is_some();
-            let controls = match pending {
-                Some(read) => read.await.map_err(|e| e.to_string())??,
-                None => self.click_controls(obs.target, stop).await?,
-            };
-            trace.event("omni_controls", json!({
-                "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),"window_ms":controls.window_ms,
-                "window_ok":controls.window.is_ok(),"taskbar_count":controls.taskbar.len(),
-            }));
-            let elements: &[UiElement] = match controls.window {
-                Ok(window) => {
-                    fresh = window;
-                    if fresh.target != obs.target || fresh.geometry != obs.geometry {
-                        return Err("前台窗口或布局已变化，操作未发送".into());
-                    }
-                    &fresh.elements
-                }
-                Err(error) if controls.taskbar.is_empty() && hits.is_empty() => return Err(error),
-                Err(error) => {
-                    state["window_error"] = json!(error);
-                    &[]
-                }
-            };
-            let choices = if elements.is_empty() && controls.taskbar.is_empty() {
-                Value::Null
-            } else {
-                let labels = elements.iter().map(|e| (e.id, format!("{} {}", e.role, e.label)));
-                live_choice(&st, &route, trace, state.clone(), labels, &controls.taskbar).await?
-            };
-            if let Some(id) = choices["proposal"].as_str().and_then(|s| s.strip_prefix('t')).and_then(|s| s.parse::<usize>().ok()) {
-                return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
-            }
-            if let Some((id, count)) = window_choice(&choices) {
-                (elements.iter().find(|e| e.id == id).ok_or_else(missing)?, Some(count))
-            } else {
-                if hits.is_empty() { return Err(missing()); }
-                let labels = live_ocr::labels(&hits, obs.geometry);
-                let choices = live_choice(&st, &route, trace, state, labels.into_iter(), &[]).await?;
-                let (id, count) = window_choice(&choices).ok_or_else(missing)?;
-                let hit = hits.get(id).ok_or_else(missing)?;
-                trace.event("omni_text_context", json!({"candidates":hits.len()}));
-                return Ok(text_click(obs, params, hit, count));
-            }
-        } else {
-            let elements = if obs.capture.full_tree && reuse {
-                &obs.elements
-            } else {
-                // A query or a previous input (including a streamed prefix) needs a fresh tree.
-                fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
-                &fresh.elements
-            };
-            let mut criteria = json!({"none":"无匹配控件"});
-            for e in elements {
-                criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
-            }
-            let questions = [("proposal", "哪个控件与本次点击目标匹配？", criteria)];
-            let choices = st.llm.system_choices(&route, trace, &questions, state).await?;
-            let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
-            let id = choice.parse().ok();
-            (elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?, None)
+        state["goal"] = json!(goal);
+        let start = std::time::Instant::now();
+        let prefetched = pending.is_some();
+        let controls = match pending {
+            Some(read) => read.await.map_err(|e| e.to_string())??,
+            None => self.click_controls(obs.target, stop).await?,
         };
-        // Driver tokens and control numbers are local to a snapshot.
-        let control = || json!({"window":obs.target.id,"pid":obs.target.pid,"role":selected.role,
-            "label":selected.label,"frame":selected.frame});
+        trace.event("omni_controls", json!({
+            "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),"window_ms":controls.window_ms,
+            "window_ok":controls.window.is_ok(),"taskbar_count":controls.taskbar.len(),
+        }));
+        let elements: &[UiElement] = match controls.window {
+            Ok(window) => {
+                fresh = window;
+                if !obs.same_window(&fresh) {
+                    return Err("前台窗口或布局已变化，操作未发送".into());
+                }
+                &fresh.elements
+            }
+            Err(error) if controls.taskbar.is_empty() && hits.is_empty() => return Err(error),
+            Err(error) => {
+                state["window_error"] = json!(error);
+                &[]
+            }
+        };
+        let choices = if elements.is_empty() && controls.taskbar.is_empty() {
+            Value::Null
+        } else {
+            let labels = elements.iter().map(|e| (e.id, format!("{} {}", e.role, e.label)));
+            live_choice(&st, &route, trace, state.clone(), labels, &controls.taskbar).await?
+        };
+        if let Some(id) = choices["proposal"].as_str().and_then(|s| s.strip_prefix('t')).and_then(|s| s.parse::<usize>().ok()) {
+            return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
+        }
+        if let Some((id, count)) = window_choice(&choices) {
+            let selected = elements.iter().find(|e| e.id == id).ok_or_else(missing)?;
+            return Ok(ClickTarget::Window(Some(control_click(obs, params, selected, Some(count)))));
+        }
+        if hits.is_empty() { return Err(missing()); }
+        let labels = live_ocr::labels(&hits, obs.geometry);
+        let choices = live_choice(&st, &route, trace, state, labels.into_iter(), &[]).await?;
+        let (id, count) = window_choice(&choices).ok_or_else(missing)?;
+        let hit = hits.get(id).ok_or_else(missing)?;
+        trace.event("omni_text_context", json!({"candidates":hits.len()}));
+        Ok(ClickTarget::Window(Some(text_click(obs, params, hit, Some(count)))))
+    }
+
+    async fn resolve_click(
+        &self, app: &AppHandle, task: &str, obs: &Observation, cadence: &mut Cadence,
+        step: &mut Value, mode: &Value, stop: &AtomicBool, previous: Option<Value>,
+    ) -> Result<ClickTarget, String> {
+        use crate::computer::extra;
+        use tauri::Manager;
+        let p = step.get("click").unwrap_or(&step["args"]);
+        let Some(name) = p["name"].as_str().map(str::to_owned) else { return Ok(ClickTarget::Window(None)) };
+        let st = app.state::<crate::App>();
+        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+        let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
+        let trace = crate::live::trace::Trace::run(Some(task));
+        let start = std::time::Instant::now();
+        let local = local_coordinates(step, p, mode);
+        let native = local && !obs.target.is_desktop();
+        let reuse = cadence.sent.is_none();
+        // As in observe, read native pixels and CUA independently. Background
+        // clicks need pixels and a capture_id from the same driver response.
+        let controls = async {
+            if reuse && obs.capture.full_tree && (native ||
+                obs.capture.window_pixels().is_none() && obs.capture.pixel_size().is_some()) {
+                return Ok(None);
+            }
+            #[cfg(windows)]
+            if native && reuse && let Some(read) = cadence.controls.take() {
+                return read.finish(obs.target, trace).await.map(Some);
+            }
+            self.observe_target(obs.target, None, None, !native, None, stop).await.map(Some)
+        };
+        let ocr = async {
+            #[cfg(windows)]
+            if native { return Some(extra::click_text(obs, reuse).await); }
+            None
+        };
+        let (fresh, text) = tokio::join!(controls, ocr);
+        let view = fresh.as_ref().map(|window| window.as_ref().unwrap_or(obs));
+        if view.is_ok_and(|v| !obs.same_window(v)) {
+            return Err("窗口或布局已变化，操作未发送".into());
+        }
+        let text = match text {
+            Some(result) => result,
+            None => extra::recognize(view.map_err(Clone::clone)?).await,
+        };
+        let elements = view.map_or(&[][..], |v| v.elements.as_slice());
+        let lines = text.as_deref().unwrap_or_default();
+        let hits = live_ocr::candidates(lines, &name);
+        trace.record("click_candidates", json!({"duration_ms":start.elapsed().as_millis(),
+            "controls":elements.len(),"ocr":hits.len(),"native":native,"reuse":reuse}),
+            || json!({"controls_error":fresh.as_ref().err(),"ocr_error":text.as_ref().err()}));
+        let missing = || {
+            let mut message = format!("没有匹配的控件或屏幕文字「{name}」");
+            if let Err(e) = &fresh { message.push_str(&format!("，控件读取失败：{e}")); }
+            if let Err(e) = &text { message.push_str(&format!("，OCR 失败：{e}")); }
+            message
+        };
+        if elements.is_empty() && hits.is_empty() { return Err(missing()); }
+        let criteria = click_choices(elements, &hits, obs.geometry);
+        let questions = [("proposal", "哪个控件或屏幕文字与本次点击目标匹配？", criteria)];
+        let state = json!({"本次点击目标":{"name":name,"role":p.get("role")}});
+        let choices = st.llm.system_choices(&route, trace, &questions, state).await?;
+        let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
+        let (_, params) = step_tool_and_params(step)?.ok_or("缺少点击参数")?;
+        let control = if let Some(index) = choice.strip_prefix("ocr").and_then(|id| id.parse::<usize>().ok()) {
+            let hit = hits.get(index).ok_or_else(missing)?;
+            let receipt = text_click(obs, params, hit, None);
+            if !local {
+                let view = view.map_err(Clone::clone)?;
+                let (x, y) = pixels(view, &view.capture, params, "click", "").map_err(|e| e.message)?;
+                params.insert("x".into(), json!(x));
+                params.insert("y".into(), json!(y));
+                params.insert("capture_id".into(), json!(view.capture.id));
+            }
+            receipt
+        } else {
+            let id = choice.parse().ok();
+            let selected = elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
+            control_click(obs, params, selected, None)
+        };
         // A previous label can bias the control match. Compare the actual
         // selected control first and only ask about intent on a collision.
-        if let Some(mut prior) = previous.filter(|p| same_control(p, &control())) {
+        if let Some(mut prior) = previous.filter(|p| same_control(p, &control)) {
             prior["本次点击"] = json!(name);
             let cfg = st.turn_cfg.lock().unwrap().clone();
             if st.llm.system_one(&cfg, crate::live::trace::Trace::run(Some(task)),
@@ -1467,11 +1539,7 @@ impl Driver {
                 return Ok(ClickTarget::AlreadyApplied);
             }
         }
-        if let Some(count) = count { params.insert("count".into(), json!(count)); }
-        params.remove("name");
-        params.remove("role");
-        params.insert("element_token".into(), json!(selected.identity.token()));
-        Ok(ClickTarget::Window(Some(control())))
+        Ok(ClickTarget::Window(Some(control)))
     }
 
     // Keep local input relative to the observed image throughout the batch.
@@ -1622,8 +1690,9 @@ impl Driver {
             let mut clicked = None;
             if let (Some(app), Some((key, _))) = (app, live) {
                 let previous = cadence.previous_click.take();
-                if tool == "click" && let Some((_, params)) = step_tool_and_params(&mut payload["steps"][0])? {
-                    match self.resolve_click(app, key, obs, cadence.sent.is_none(), params, stop, None, previous).await {
+                if tool == "click" {
+                    let mode = payload["delivery_mode"].clone();
+                    match self.resolve_click(app, key, obs, cadence, &mut payload["steps"][0], &mode, stop, previous).await {
                         Err(e) => return Ok(rejected(&e)),
                         Ok(ClickTarget::AlreadyApplied) => {
                             crate::live::trace::Trace::run(Some(key)).event("omni_click_reused", json!({}));
@@ -1683,7 +1752,8 @@ impl Driver {
                     rejected_before_execution:false,expect_passed:false,observation:None});
             }
             let input = ForegroundInput { target: obs.target, stop };
-            let local = match pointer {
+            // A named click can become a foreground point during resolution.
+            let local = match local_pointer(&payload["steps"][0], &payload["delivery_mode"]) {
                 Some(("drag", params)) if params.get("points").is_some() => {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
                         return Ok(rejected("多点拖动需要 foreground。"));
@@ -1695,7 +1765,10 @@ impl Driver {
                     }))
                 }
                 #[cfg(windows)]
-                Some((name, params)) => Some(foreground_action(input, pointer_geometry(obs, obs.geometry), name, params)),
+                Some((name, params)) => {
+                    let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
+                    Some(foreground_action(input, geometry, name, params))
+                }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
                     .map(|(key, mods, hold)| platform::send_hotkey_for(input, &key, &mods, hold)
@@ -1712,7 +1785,11 @@ impl Driver {
                     receipts.reported += 1;
                     continue;
                 }
-                receipts.record(tool, "前台", &detail);
+                if let Some(target) = clicked {
+                    receipts.record(tool, "前台", &format!("{detail} → {} {}", target["role"].as_str().unwrap_or_default(), target["label"]));
+                } else {
+                    receipts.record(tool, "前台", &detail);
+                }
                 if last {
                     let observation = if let Some(options) = &observe {
                         self.observe_target(obs.target, options["query"].as_str().map(str::to_owned), None,
@@ -2414,11 +2491,34 @@ mod tests {
             w: 0.5, h: 0.1, spans: vec![] }];
         let mut params = json!({"name":"下一页"});
         let hits = live_ocr::candidates(&lines, "下一页");
-        let ClickTarget::Window(Some(receipt)) = text_click(&obs, params.as_object_mut().unwrap(), &hits[0], 1)
-            else { panic!("expected pointer dispatch") };
+        let receipt = text_click(&obs, params.as_object_mut().unwrap(), &hits[0], Some(1));
         assert_eq!(params, json!({"x":150.0,"y":500.0,"count":1}));
         assert_eq!(receipt["label"],"下一页");
         assert_eq!(receipt["window"],17);
+    }
+
+    #[test]
+    fn executor_click_keeps_both_sources_and_works_without_controls() {
+        let mut obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let lines = [crate::kit::ocr::Line { text: "不保存".into(), x: 0.5, y: 0.75,
+            w: 0.25, h: 0.125, spans: vec![] }];
+        let hits = live_ocr::candidates(&lines, "不保存");
+        let choices = click_choices(&obs.elements, &hits, obs.geometry);
+        assert_eq!(choices["1"], "button OK");
+        assert!(choices["ocr0"].as_str().unwrap().contains("不保存"));
+        assert_eq!(click_choices(&obs.elements, &[], obs.geometry)["1"], "button OK");
+        obs.elements.clear();
+        assert_eq!(click_choices(&obs.elements, &hits, obs.geometry)["ocr0"], choices["ocr0"]);
+        let mut step = json!({"click":{"name":"不保存","role":"button","button":"right","count":2,"hold_ms":350}});
+        let mode = json!("foreground");
+        assert!(local_pointer(&step, &mode).is_none());
+        let receipt = text_click(&obs, step["click"].as_object_mut().unwrap(), &hits[0], None);
+        assert_eq!(step["click"], json!({"x":625.,"y":812.5,"button":"right","count":2,"hold_ms":350}));
+        assert_eq!(receipt["label"],"不保存");
+        assert!(same_control(&json!({"control":receipt}), &receipt));
+        #[cfg(windows)]
+        assert!(local_pointer(&step, &mode).is_some());
+        assert!(local_pointer(&step, &json!("background")).is_none());
     }
 
     fn sample_observation(target: WindowTarget) -> Observation {
@@ -2447,26 +2547,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn controls_join_only_their_window_and_keep_the_live_frame() {
+    #[tokio::test]
+    async fn controls_join_only_their_window_and_keep_the_live_frame() {
         let w = WindowTarget { pid: 7, id: 42 };
-        let mut obs = sample_observation(w);
-        obs.elements.clear();
-        obs.image_data_url = Some("live".into());
-        obs.snapshot_id = 12;
-        obs.attach_controls(sample_observation(WindowTarget { id: 41, ..w }));
+        let frame = || async {
+            let mut obs = sample_observation(w);
+            obs.elements.clear();
+            obs.image_data_url = Some("live".into());
+            Ok(obs)
+        };
+        let join = |tree| crate::computer::live_vision::observe_window(frame(), Some(std::future::ready(Ok(tree))));
+        assert!(join(sample_observation(WindowTarget { id: 41, ..w })).await.0.is_err());
         let mut resized = sample_observation(w);
         resized.geometry.rect.2 += 1.;
-        obs.attach_controls(resized);
-        assert!(obs.elements.is_empty());
+        assert!(join(resized).await.0.is_err());
         let mut tree = sample_observation(w);
         tree.capture.full_tree = true;
         tree.driver_snapshot_id = Some("s2".into());
-        obs.attach_controls(tree);
+        let obs = join(tree).await.0.unwrap();
         assert!(obs.capture.full_tree);
         assert_eq!(obs.elements[0].label, "OK");
         assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s2"));
-        assert_eq!(obs.snapshot_id, 12);
         assert_eq!(obs.image_data_url.as_deref(), Some("live"));
     }
 

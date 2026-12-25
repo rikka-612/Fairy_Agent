@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧快照失效，素材编号仍有效。";
+pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧快照失效，素材编号仍有效。即使控件列表为空或读取失败，run_steps 的 click 也可以按截图中的文字或坐标点击。";
 
 pub(super) fn handoff(
     edits: &super::SharedEdits,
@@ -88,7 +88,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
         let f = &mut tool["function"];
         match f["name"].as_str() {
             Some("run_steps") => {
-                f["description"] = json!("按序执行 1–64 个界面动作或工具，失败即停。每步按名称定位时会等待控件出现，可跨窗口和对话框。");
+                f["description"] = json!("按序执行 1–64 个界面动作或工具，失败即停。可跨窗口和对话框。");
                 let p = &mut f["parameters"]["properties"];
                 p.as_object_mut().unwrap().remove("delay_ms");
                 #[cfg(windows)]
@@ -99,7 +99,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
                         "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
                         "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。",
-                        "click 优先用 name，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。坐标用完整截图的像素。",
+                        "click(name) 可匹配控件或截图中的 OCR 文字，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。click(x,y) 使用完整截图的像素坐标，无需控件或文字。",
                         "drag 的 points 为 [[x,y],…]，首点按下，末点松开，多点需前台。画笔沿轨迹绘制。按外接框绘制的形状以首尾两点为对角，重合时大小为零。拖选框或手柄可移动或缩放已有对象。",
                         "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
                         r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
@@ -164,7 +164,8 @@ mod tests {
     fn folded_tools_still_dispatch_and_expand_for_the_current_task() {
         use super::super::{DesktopMode, LiveCheckpoint, desktop_request, live_batch};
         use crate::llm::ToolCall;
-        let tools = desktop_request("Chrome", "", DesktopMode::Live {shared:crate::kit::shared_builtins()}).1;
+        let (messages, tools) = desktop_request("Chrome", "", DesktopMode::Live {shared:crate::kit::shared_builtins()});
+        assert!(messages[0]["content"].as_str().unwrap().contains("控件列表为空"));
         let mut cp = LiveCheckpoint::default();
         let mut all = tools.clone();
         let menu = super::menu(&mut all, &cp.loaded_tools);
@@ -184,6 +185,7 @@ mod tests {
         let actions = props["steps"]["items"]["properties"]["tool"]["description"].as_str().unwrap();
         assert!(props["steps"]["items"]["properties"].get("args").is_none());
         assert!(actions.contains("drag(points)"));
+        assert!(actions.contains("click(name)") && actions.contains("OCR") && actions.contains("click(x,y)"));
         for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
             assert!(!has(&menu, name) && actions.contains(&format!("{name}(")), "{name}");
         }

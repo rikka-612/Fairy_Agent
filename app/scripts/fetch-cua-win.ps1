@@ -1,4 +1,4 @@
-# Build the pinned Windows driver with Fairy's UIA traversal fix.
+# Build the pinned Windows driver with Fairy's UIA traversal and untitled window fixes.
 param([string]$ArchivePath = "")
 $ErrorActionPreference = "Stop"
 
@@ -15,7 +15,7 @@ try {
         $exe = Join-Path $dir "cua-driver.exe"
         $sha = "343d6e7667e2851e3c914c43bbdc9589220c9369e686665595c49f868e185042"
         if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $sha) { throw "Executable SHA256 mismatch" }
-        Write-Warning "Installing the unpatched upstream driver. Omit -ArchivePath for the UIA self-link fix."
+        Write-Warning "Installing the unpatched upstream driver. Omit -ArchivePath for the UIA self-link and untitled window fixes."
         Copy-Item $exe,(Join-Path $dir "LICENSE"),(Join-Path $dir "THIRD_PARTY_NOTICES.md") $dest -Force
         return
     }

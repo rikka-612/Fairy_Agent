@@ -290,7 +290,14 @@ async fn present(
     recognize(&obs).await.ok().map(|lines| lines.iter().any(|l| hit(&l.text)))
 }
 
-async fn recognize(obs: &Observation) -> Result<Vec<ocr::Line>,String> {
+#[cfg(windows)]
+pub(super) async fn click_text(obs: &Observation, reuse: bool) -> Result<Vec<ocr::Line>,String> {
+    if reuse && obs.capture.original.is_some() { return recognize(obs).await; }
+    let w = obs.target;
+    blocking(move || ocr::recognize_bgra(&crate::context::foreground_bgra(w.id, w.pid)?)).await
+}
+
+pub(super) async fn recognize(obs: &Observation) -> Result<Vec<ocr::Line>,String> {
     if let Some(frame) = obs.capture.original.clone() {
         #[cfg(windows)]
         return blocking(move || ocr::recognize_bgra(&frame)).await;
