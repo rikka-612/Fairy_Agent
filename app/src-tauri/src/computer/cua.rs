@@ -43,10 +43,13 @@ fn control_click(obs: &Observation, params: &mut serde_json::Map<String, Value>,
         "label":selected.label,"frame":selected.frame})
 }
 
-fn click_choices(elements: &[UiElement], hits: &[live_ocr::Hit<'_>], geometry: WindowGeometry) -> Vec<Value> {
+fn click_choices(
+    elements: &[UiElement], hits: &[live_ocr::Hit<'_>], geometry: WindowGeometry, taskbar: &[(WindowTarget, UiElement)],
+) -> Vec<Value> {
     let controls = elements.iter().map(|e| (e.id.to_string(), format!("{} {}", e.role, e.label)));
     let text = live_ocr::labels(hits, geometry).into_iter().map(|(id, label)| (format!("ocr{id}"), label));
-    let targets: Vec<_> = controls.chain(text).collect();
+    let buttons = taskbar.iter().map(|(_, b)| (format!("t{}", b.id), format!("任务栏按钮「{}」", b.label)));
+    let targets: Vec<_> = controls.chain(text).chain(buttons).collect();
     // SystemOne allows 255 choices per question, including "none".
     targets.chunks(254).map(|group| {
         let mut choices = json!({"none":"没有匹配的目标"});
@@ -68,33 +71,16 @@ fn selected_click(
     Some(control_click(obs, params, control, count))
 }
 
-fn window_choice(choices: &Value) -> Option<(&str, usize)> {
-    let count = match choices["proposal"].as_str()? {
-        "0" => 1,
-        "1" => 2,
-        _ => return None,
-    };
-    Some((choices["window"].as_str().filter(|id| *id != "none")?, count))
-}
-
 async fn live_choice(
     st: &crate::App, route: &crate::config::ProviderAccount, trace: crate::live::trace::Trace<'_>,
-    state: Value, targets: Vec<Value>, taskbar: Option<&[(WindowTarget, UiElement)]>,
+    state: Value, targets: Vec<Value>, ask_count: bool,
 ) -> Result<Value, String> {
     let question = "哪个控件或屏幕文字与本次点击目标匹配？";
     let ids: Vec<_> = (0..targets.len()).map(|i| format!("window{i}")).collect();
     let mut questions: Vec<_> = ids.iter().zip(targets)
         .map(|(id, choices)| (id.as_str(), question, choices)).collect();
-    if let Some(taskbar) = taskbar {
-        let mut actions = json!({"none":"没有匹配的目标"});
-        if !questions.is_empty() {
-            actions["0"] = json!("单击当前窗口目标");
-            actions["1"] = json!("双击当前窗口目标");
-        }
-        for (_, button) in taskbar {
-            actions[format!("t{}", button.id)] = json!(format!("按下任务栏按钮「{}」", button.label));
-        }
-        questions.push(("proposal", "与本次目标匹配的操作是什么？", actions));
+    if ask_count {
+        questions.push(("count", "本次点击目标对应的操作是什么？", json!({"1":"单击","2":"双击"})));
     }
     let mut answers = st.llm.system_choices(route, trace, &questions, state.clone()).await?;
     let matches: Vec<_> = questions[..ids.len()].iter().filter_map(|(key, _, choices)| {
@@ -1445,17 +1431,18 @@ impl Driver {
             }
             Err(error) if controls.taskbar.is_empty() && hits.is_empty() => return Err(error),
             Err(error) => {
-                state["window_error"] = json!(error);
+                state["CUA控件读取错误"] = json!(error);
                 &[]
             }
         };
         if elements.is_empty() && hits.is_empty() && controls.taskbar.is_empty() { return Err(missing()); }
-        let targets = click_choices(elements, &hits, obs.geometry);
-        let choices = live_choice(&st, &route, trace, state, targets, Some(&controls.taskbar)).await?;
-        if let Some(id) = choices["proposal"].as_str().and_then(|s| s.strip_prefix('t')).and_then(|s| s.parse::<usize>().ok()) {
+        let targets = click_choices(elements, &hits, obs.geometry, &controls.taskbar);
+        let choices = live_choice(&st, &route, trace, state, targets, true).await?;
+        let choice = choices["window"].as_str().ok_or_else(missing)?;
+        if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
             return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
         }
-        let (choice, count) = window_choice(&choices).ok_or_else(missing)?;
+        let count = choices["count"].as_str().and_then(|s| s.parse().ok()).ok_or("SystemOne 未返回点击次数")?;
         let control = selected_click(obs, params, elements, &hits, choice, Some(count)).ok_or_else(missing)?;
         Ok(ClickTarget::Window(Some(control)))
     }
@@ -1516,9 +1503,9 @@ impl Driver {
             message
         };
         if elements.is_empty() && hits.is_empty() { return Err(missing()); }
-        let targets = click_choices(elements, &hits, obs.geometry);
+        let targets = click_choices(elements, &hits, obs.geometry, &[]);
         let state = json!({"本次点击目标":{"name":name,"role":p.get("role")},"goal":cadence.goal});
-        let choices = live_choice(&st, &route, trace, state, targets, None).await?;
+        let choices = live_choice(&st, &route, trace, state, targets, false).await?;
         let choice = choices["window"].as_str().ok_or("SystemOne 未返回选择")?;
         let (_, params) = step_tool_and_params(step)?.ok_or("缺少点击参数")?;
         let control = selected_click(obs, params, elements, &hits, choice, None).ok_or_else(missing)?;
@@ -2479,11 +2466,13 @@ mod tests {
     }
 
     #[test]
-    fn window_choice_requires_a_target_and_an_action() {
-        assert_eq!(window_choice(&json!({"proposal":"0","window":"none"})), None);
-        assert_eq!(window_choice(&json!({"proposal":"none","window":"1"})), None);
-        assert_eq!(window_choice(&json!({"proposal":"1","window":"0"})), Some(("0",2)));
-        assert_eq!(window_choice(&json!({"proposal":"0","window":"ocr1"})), Some(("ocr1",1)));
+    fn taskbar_buttons_and_window_targets_have_distinct_ids_in_one_choice() {
+        let obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let taskbar = [(obs.target, obs.elements[0].clone())];
+        let choices = &click_choices(&obs.elements, &[], obs.geometry, &taskbar)[0];
+        assert_eq!(choices["1"], "button OK");
+        assert_eq!(choices["t1"], "任务栏按钮「OK」");
+        assert!(choices["none"].is_string());
     }
 
     #[test]
@@ -2507,7 +2496,7 @@ mod tests {
         let lines = [crate::kit::ocr::Line { text: "是否保存".into(), x: 0., y: 0.2,
             w: 0.8, h: 0.1, spans: vec![] }];
         let hits = live_ocr::candidates(&lines, "否");
-        let choices = &click_choices(&obs.elements, &hits, obs.geometry)[0];
+        let choices = &click_choices(&obs.elements, &hits, obs.geometry, &[])[0];
         assert_eq!(choices["1"], "button 不保存");
         assert!(choices["ocr0"].as_str().unwrap().contains("是否保存"));
         let mut p = json!({"name":"否"});
@@ -2531,7 +2520,7 @@ mod tests {
         let lines = [crate::kit::ocr::Line { text: "甲 乙 丙 丁 戊 己".into(), x: 0., y: 0.,
             w: 0.9, h: 0.1, spans: vec![] }];
         let hits = live_ocr::candidates(&lines, "末尾");
-        let groups = click_choices(&elements, &hits, obs.geometry);
+        let groups = click_choices(&elements, &hits, obs.geometry, &[]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].as_object().unwrap().len(), 255);
         assert_eq!(groups[0]["250"], "button OK");
@@ -2545,12 +2534,12 @@ mod tests {
         let lines = [crate::kit::ocr::Line { text: "不保存".into(), x: 0.5, y: 0.75,
             w: 0.25, h: 0.125, spans: vec![] }];
         let hits = live_ocr::candidates(&lines, "不保存");
-        let choices = &click_choices(&obs.elements, &hits, obs.geometry)[0];
+        let choices = &click_choices(&obs.elements, &hits, obs.geometry, &[])[0];
         assert_eq!(choices["1"], "button OK");
         assert!(choices["ocr0"].as_str().unwrap().contains("不保存"));
-        assert_eq!(click_choices(&obs.elements, &[], obs.geometry)[0]["1"], "button OK");
+        assert_eq!(click_choices(&obs.elements, &[], obs.geometry, &[])[0]["1"], "button OK");
         obs.elements.clear();
-        assert_eq!(click_choices(&obs.elements, &hits, obs.geometry)[0]["ocr0"], choices["ocr0"]);
+        assert_eq!(click_choices(&obs.elements, &hits, obs.geometry, &[])[0]["ocr0"], choices["ocr0"]);
         let mut step = json!({"click":{"name":"不保存","role":"button","button":"right","count":2,"hold_ms":350}});
         let mode = json!("foreground");
         assert!(local_pointer(&step, &mode).is_none());
