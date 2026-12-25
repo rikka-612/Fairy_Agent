@@ -132,24 +132,31 @@ pub(super) fn prepare(
     Ok(Binding::Launch { program, identity })
 }
 
-pub(super) fn launch(
-    program: &str,
-    identity: &str,
-    stop: &AtomicBool,
-) -> Result<WindowTarget, String> {
+#[derive(Debug)]
+struct Launched {
+    window: WindowTarget,
+    // Only a verified window can be activated or receive the rest of a batch.
+    preview: Option<String>,
+}
+
+fn launch(program: &str, identity: &str, stop: &AtomicBool) -> Result<Launched, String> {
     if stop.load(Ordering::SeqCst) {
         return Err("已中断".into());
     }
+    #[cfg(windows)]
+    let before = Some(platform::foreground_window().unwrap_or(WindowTarget::DESKTOP));
+    #[cfg(not(windows))]
+    let before = None;
     platform::launch_live(program, None)?;
-    wait_window(identity, stop)
+    wait_window(identity, stop, before)
 }
 
-fn wait_window(identity: &str, stop: &AtomicBool) -> Result<WindowTarget, String> {
+fn wait_window(identity: &str, stop: &AtomicBool, _before: Option<WindowTarget>) -> Result<Launched, String> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(30);
-    // A launcher can delegate to a running process. Wait for its actual
-    // window to settle instead of binding to a transient process ID.
     let mut previous = None;
+    #[cfg(windows)]
+    let mut previous_front = None;
     while Instant::now() < deadline {
         if stop.load(Ordering::SeqCst) {
             return Err("已中断".into());
@@ -159,7 +166,21 @@ fn wait_window(identity: &str, stop: &AtomicBool) -> Result<WindowTarget, String
             && previous == Some(w)
             && platform::window_geometry(w).is_ok()
         {
-            return Ok(w);
+            return Ok(Launched { window: w, preview: None });
+        }
+        // A launcher can delegate to another process. Sample the foreground
+        // over the same interval without treating a focus change as a match.
+        #[cfg(windows)]
+        if let Some(before) = _before {
+            let front = platform::foreground_window();
+            if found.is_none() && front == previous_front
+                && let Some(w) = front.filter(|w| *w != before)
+                && let Some((name, root)) = super::live_adapter::front_binding(front)
+                && active(root) == w && visible(w)
+            {
+                return Ok(Launched { window: w, preview: Some(name) });
+            }
+            previous_front = front;
         }
         previous = found;
         std::thread::sleep(Duration::from_millis(120));
@@ -290,7 +311,9 @@ pub(super) async fn navigate(
             tokio::task::spawn_blocking(move || {
                 if flag.load(Ordering::SeqCst) { return Err("已中断".into()); }
                 platform::launch_live(&program, Some(&address))?;
-                wait_window(&identity, &flag).map_err(|e| format!("网址已交给浏览器，勿重复打开。{e}"))
+                wait_window(&identity, &flag, None)
+                    .map(|found| found.window)
+                    .map_err(|e| format!("网址已交给浏览器，勿重复打开。{e}"))
             }).await.map_err(|e| e.to_string())??
         }
         Binding::Window(w) => {
@@ -315,6 +338,7 @@ pub(super) async fn destination(
     task: &str,
     args: &Value,
     visited: &std::collections::HashMap<String, WindowTarget>,
+    preview: &mut bool,
     stop: &Arc<AtomicBool>,
 ) -> Result<(String, WindowTarget), String> {
     let mut name = args["app_name"]
@@ -335,6 +359,7 @@ pub(super) async fn destination(
         }).await.map_err(|e|e.to_string())??;
         crate::live::wait_dispatch(app, task).await?;
         show_destination(w, args, stop).await?;
+        *preview = false;
         return Ok((app_name, w));
     }
     let saved = visited.get(&key(&name)).copied().filter(|w| platform::window_geometry(*w).is_ok());
@@ -356,12 +381,20 @@ pub(super) async fn destination(
         Binding::Window(w) => w,
         Binding::Launch { program, identity } => {
             let flag = stop.clone();
-            tokio::task::spawn_blocking(move || launch(&program, &identity, &flag))
-                .await
-                .map_err(|e| e.to_string())??
+            let found = tokio::task::spawn_blocking(move || launch(&program, &identity, &flag))
+                .await.map_err(|e| e.to_string())??;
+            if let Some(actual) = found.preview {
+                *preview = true;
+                return Err(format!(
+                    "「{name}」启动请求已发送。新前台 {actual}（window_id={}）与启动请求的关系未确认。只读预览，尚未绑定操作窗口。",
+                    found.window.id
+                ));
+            }
+            found.window
         }
     };
     show_destination(w, args, stop).await?;
+    *preview = false;
     Ok((name, w))
 }
 
@@ -372,6 +405,19 @@ async fn show_destination(w: WindowTarget, _args: &Value, stop: &Arc<AtomicBool>
         platform::arrange(w, &json!({"action":"maximize"}), &[])?;
     }
     Ok(())
+}
+
+pub(super) fn preview_tools(tools: &mut Value) {
+    if let Some(tools) = tools.as_array_mut() {
+        tools.retain_mut(|tool| {
+            let f = &mut tool["function"];
+            if f["name"] == "switch_app" {
+                f["description"] = json!("按应用名查找窗口，未找到时可发起启动请求。window_id 可单独绑定已有窗口，同时传 app_name 会按名称筛选。绑定后恢复 run_steps。");
+                return true;
+            }
+            progress::read_only(f["name"].as_str().unwrap_or_default())
+        });
+    }
 }
 
 fn input_field(name: &str) -> Option<&'static str> {
@@ -401,7 +447,7 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
     },"required":["app_name"]});
     if cfg!(windows) {
         switch["properties"]["app_name"]["description"] = json!("应用名称或开始菜单中的应用 ID");
-        switch["properties"]["window_id"] = json!({"type":"integer","description":"list_windows 返回的窗口 ID，0 表示按应用名或标题查找。"});
+        switch["properties"]["window_id"] = json!({"type":"integer","description":"列表或只读预览中的窗口 ID，0 表示按应用名或标题查找。"});
         switch["properties"]["maximize"] = json!({"type":"boolean","description":"切换时一并最大化，默认保留窗口布局"});
         switch["required"] = json!([]);
     }
@@ -559,7 +605,9 @@ mod tests {
         let Binding::Launch { program, identity } = prepare("charmap", None).unwrap() else {
             panic!("requires Character Map to be closed");
         };
-        let w = launch(&program, &identity, &stop).unwrap();
+        let found = launch(&program, &identity, &stop).unwrap();
+        assert!(found.preview.is_none());
+        let w = found.window;
         let hwnd = HWND(w.id as *mut _);
         struct Cleanup(WindowTarget);
         impl Drop for Cleanup {
@@ -615,6 +663,17 @@ mod tests {
         assert_eq!(steps.last().unwrap()["press_key"]["key"], "return");
         #[cfg(windows)]
         assert_eq!(steps[2]["press_key"]["key"], "delete");
+    }
+
+    #[test]
+    fn launch_preview_can_select_a_window_without_sending_input() {
+        let mut tools = desktop_request("桌面", "", DesktopMode::Live { shared: vec![] }).1;
+        preview_tools(&mut tools);
+        let has = |name: &str| tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
+        assert!(has("switch_app") && has("list_windows") && has("finish"));
+        for name in ["run_steps", "click", "send_hotkey", "type_text", "open_url", "window_control", "delegate_live"] {
+            assert!(!has(name), "{name}");
+        }
     }
 
     #[test]

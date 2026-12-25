@@ -37,6 +37,7 @@ pub(crate) struct LiveCheckpoint {
     pub question: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
+    pub(super) launch_preview: bool,
     switching_to: Option<String>,
     pub(crate) visited: std::collections::HashMap<String, WindowTarget>,
     pub(super) messages: Vec<Value>,
@@ -288,11 +289,18 @@ pub(crate) async fn run_live(
         crate::cu_overlay::start(app, &run.key, &current, true);
         trace.event("overlay_scheduled", json!({}));
         let started = std::time::Instant::now();
+        let preview = run.checkpoint.launch_preview;
         let summary = run_segment(app, run, window, &current, &mut parallel).await;
         run.checkpoint.elapsed += started.elapsed();
         crate::cu_overlay::end(app);
         if summary.is_err() {
             break summary;
+        }
+        if !preview && run.checkpoint.launch_preview {
+            parallel = None;
+            current = "桌面".into();
+            window = None;
+            continue;
         }
         let Some((name, target)) = run.checkpoint.next_window.take() else {
             break summary;
@@ -306,6 +314,7 @@ pub(crate) async fn run_live(
         window = Some(target);
     };
     run.checkpoint.next_window = None;
+    run.checkpoint.launch_preview = false;
     run.checkpoint.pending_batch = None;
     run.checkpoint.switching_to = None;
     #[cfg(windows)]
@@ -321,6 +330,7 @@ pub(crate) struct OmniDesktop<'a> {
     pub(super) frame: Option<&'a Observation>,
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
     pub(super) switched: &'a mut Option<(String, WindowTarget)>,
+    pub(super) launch_preview: &'a mut bool,
     pub receipt: &'a std::sync::Mutex<Value>,
     pub history: &'a mut Vec<Value>,
 }
@@ -334,7 +344,7 @@ impl OmniDesktop<'_> {
         args: &Value,
         stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
-        let (name, root) = live_window::destination(app, key, args, self.visited, stop).await?;
+        let (name, root) = live_window::destination(app, key, args, self.visited, self.launch_preview, stop).await?;
         let text = format!("已切换到 {name}。");
         self.bind(app, key, name, root);
         Ok(text)
@@ -359,6 +369,7 @@ async fn run_omni(
         frame: None,
         visited: &mut run.checkpoint.visited,
         switched,
+        launch_preview: &mut run.checkpoint.launch_preview,
         receipt: &run.checkpoint.receipt,
         history: &mut run.checkpoint.todo.omni_receipts,
     };
@@ -405,6 +416,7 @@ async fn run_segment(
         }
         run.checkpoint.warmup = None;
         if run.omni { run.handoff(app)?; }
+        if run.checkpoint.launch_preview { return Ok(String::new()); }
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {

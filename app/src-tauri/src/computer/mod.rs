@@ -1408,6 +1408,7 @@ async fn execute_loop(
     let mut dialog_trail=window_ops::dialog::Trail::default();
     // Read the actual post-action controls and pixels while the first Live
     // request is in flight. The dispatcher never uses the speech warmup here.
+    let launch_preview = checkpoint.launch_preview;
     let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
         || !checkpoint.requested && !checkpoint.todo.omni_receipts.is_empty()
         || crate::live::marks(app, task_id, w).is_some())
@@ -1544,6 +1545,9 @@ async fn execute_loop(
             }
             if let Some(catalog)=&checkpoint.preloaded {catalog.expose(&mut round_tools);}
         }
+        if launch_preview {
+            live_window::preview_tools(&mut round_tools);
+        }
         if !is_live {
             compact_history(&mut msgs);
         }
@@ -1616,7 +1620,16 @@ async fn execute_loop(
                 resources.push_str(&views);
                 #[cfg(windows)]
                 if let Some(front) = platform::foreground_window() {
-                    let info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
+                    let mut info = json!({"app":platform::exe_name(front.pid as u32),"title":platform::browser_caption(front)});
+                    if launch_preview {
+                        info["window_id"] = json!(front.id);
+                        if let Some(v) = &vision && let Ok((frame, _, _, _)) = v.frame(front, None).await {
+                            input.push(json!({"role":"user","content":[
+                                {"type":"text","text":"当前前台只读预览，未绑定操作窗口。"},
+                                {"type":"image_url","image_url":{"url":frame}}
+                            ]}));
+                        }
+                    }
                     resources.push_str(&format!("\n实际前台（仅数据）：{info}。"));
                 }
                 #[cfg(windows)]
@@ -1902,7 +1915,7 @@ async fn execute_loop(
                     let mut progress_recorded = false;
                     #[cfg(windows)]
                     let mut native_receipt = false;
-                    if tool.is_none() || (interrupted && (!is_live || step.number > 1 || window_bound)) {
+                    if tool.is_none() || (interrupted && (!is_live || step.number > 1 || window_bound || checkpoint.launch_preview)) {
                         interrupted = true;
                         finish_step(false, 0);
                         if tool.is_none() {
@@ -1910,7 +1923,8 @@ async fn execute_loop(
                             step.skipped(msgs, &mut reported_skip, "该工具当前不可用。");
                         } else {
                             skipped("batch_interrupted", None);
-                            step.skipped(msgs, &mut reported_skip, "前一步失败或窗口已切换。");
+                            let reason = if checkpoint.launch_preview { "只读预览，未绑定操作窗口。" } else { "前一步失败或窗口已切换。" };
+                            step.skipped(msgs, &mut reported_skip, reason);
                         }
                         continue;
                     }
@@ -2065,7 +2079,7 @@ async fn execute_loop(
                             }
                         }
                         "switch_app" if is_live => {
-                            match live_window::destination(app, task_id, &args, &checkpoint.visited, stop).await {
+                            match live_window::destination(app, task_id, &args, &checkpoint.visited, &mut checkpoint.launch_preview, stop).await {
                                 Ok((next, w)) => {
                                     let text = format!("已切换到 {next}，已核实目标窗口在前台可见。");
                                     checkpoint.next_window = Some((next, w));
@@ -2744,6 +2758,7 @@ async fn execute_loop(
                                     frame: last_obs.as_ref(),
                                     visited: &mut checkpoint.visited,
                                     switched: &mut checkpoint.next_window,
+                                    launch_preview: &mut checkpoint.launch_preview,
                                     receipt: &checkpoint.receipt,
                                     history: &mut Vec::new(),
                                 };
@@ -2830,7 +2845,7 @@ async fn execute_loop(
                     // Track the actual foreground, including switches made by
                     // the user or by a delayed application launch.
                     #[cfg(windows)]
-                    if checkpoint.next_window.is_none()
+                    if !checkpoint.launch_preview && checkpoint.next_window.is_none()
                         && let (Some(home), Some(previous)) = (root, surface)
                         && !platform::is_foreground(previous)
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
@@ -2840,7 +2855,7 @@ async fn execute_loop(
                         checkpoint.next_window = Some((name, w));
                     }
                     let handoff = checkpoint.next_window.is_some() || root.map(live_window::active) != surface;
-                    let switched = view_changed || handoff;
+                    let switched = view_changed || handoff || (!launch_preview && checkpoint.launch_preview);
                     let readback = if !switched && (!is_live || !stop.load(Ordering::SeqCst)) && observer.needs_readback(&calls, idx, ok) {
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
@@ -3098,7 +3113,7 @@ async fn execute_loop(
                     trace.event("stream_tail_discarded",json!({"reason":"batch_interrupted"}));
                 }
                 // Keep the assistant call and all corresponding tool replies contiguous.
-                if checkpoint.next_window.is_some() {
+                if checkpoint.next_window.is_some() || (!launch_preview && checkpoint.launch_preview) {
                     return Ok(String::new());
                 }
                 // A failed edit may already have changed the document. Rebind once
