@@ -97,11 +97,15 @@ fn registered(exe: &str) -> Option<PathBuf> {
 }
 
 fn valid_program(path: &Path) -> bool {
-    path.is_absolute()
+    check_program(path).unwrap_or(false)
+}
+
+fn check_program(path: &Path) -> std::io::Result<bool> {
+    Ok(path.is_absolute()
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        && path.is_file()
+        && path.metadata()?.is_file())
 }
 
 // AppsFolder covers both Start menu shortcuts and packaged applications.
@@ -111,6 +115,7 @@ fn start_menu(app: &str) -> Result<PathBuf, String> {
 
     let name = super::super::norm_app(app);
     let mut found = Vec::new();
+    let mut missing = None;
     let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let result = (|| -> windows::core::Result<()> {
         unsafe {
@@ -127,10 +132,13 @@ fn start_menu(app: &str) -> Result<PathBuf, String> {
                 let mut path = [0u16; 4096];
                 VariantToString(&target, &mut path)?;
                 let path = PathBuf::from(PCWSTR(path.as_ptr()).to_string()?);
-                if valid_program(&path) {
-                    found.push(path);
-                } else if path.as_os_str().is_empty() && !id.is_empty() {
-                    found.push(PathBuf::from(format!(r"shell:AppsFolder\{id}")));
+                match check_program(&path) {
+                    Ok(true) => found.push(path),
+                    Ok(false) if path.as_os_str().is_empty() && !id.is_empty() => {
+                        found.push(PathBuf::from(format!(r"shell:AppsFolder\{id}")));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = Some(path),
+                    _ => {}
                 }
             }
         }
@@ -143,7 +151,10 @@ fn start_menu(app: &str) -> Result<PathBuf, String> {
     found.sort();
     found.dedup();
     match found.len() {
-        0 => Err(format!("未找到已安装的「{app}」。")),
+        0 => Err(match missing {
+            Some(path) => format!("找到「{app}」的快捷方式，但目标文件 {} 不存在。", path.display()),
+            None => format!("未找到「{app}」的可用启动入口。"),
+        }),
         1 => Ok(found.pop().unwrap()),
         _ => Err(format!("找到多个名为「{app}」的程序。")),
     }
