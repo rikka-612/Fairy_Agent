@@ -133,6 +133,32 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn bordered_controls_have_a_unique_click_inside_the_button() {
+        for (png, name, x, y) in [
+            (include_bytes!("../../../../eval/screen-ocr/save-dialog.png").as_slice(), "不保存", 530..669, 403..447),
+            (include_bytes!("../../../../eval/screen-ocr/faceted.png").as_slice(), "下一页", 362..598, 286..350),
+            (include_bytes!("../../../../eval/screen-ocr/compact.png").as_slice(), "导出 PDF", 47..199, 187..217),
+            (include_bytes!("../../../../eval/screen-ocr/muted.png").as_slice(), "上一步", 650..886, 286..350),
+            (include_bytes!("../../../../eval/screen-ocr/shadow.png").as_slice(), "上一步", 650..886, 286..350),
+        ] {
+            let mut bgra = image::load_from_memory(png).unwrap().into_rgba8();
+            for p in bgra.pixels_mut() {
+                p.0.swap(0, 2);
+                p[3] = 0;
+            }
+            let (w, h) = bgra.dimensions();
+            let lines = crate::kit::ocr::recognize_bgra(&bgra.into()).unwrap();
+            let hits = candidates(&lines, name);
+            let mut matches = hits.iter().filter(|hit| hit.matched);
+            let hit = matches.next().expect(name);
+            assert!(matches.next().is_none(), "{name}");
+            assert!(x.contains(&((hit.x * w as f64) as u32)), "{name}: {hit:?}");
+            assert!(y.contains(&((hit.y * h as f64) as u32)), "{name}: {hit:?}");
+        }
+    }
+
     #[test]
     fn substring_uses_word_positions_even_across_large_gaps() {
         let mut l = line("Go 下一 页", 0., 0.3);

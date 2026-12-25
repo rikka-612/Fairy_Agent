@@ -30,6 +30,13 @@ Third-party material included in this repository or its installers:
 - The installers bundle openai/whisper-small (MIT) and the app downloads
   BAAI/bge-small-zh-v1.5 (MIT).
 
+- Windows screen OCR uses PaddlePaddle/PaddleOCR's PP-OCRv6 Tiny detector,
+  recognizer and dictionary (Apache-2.0, see licenses/Apache-2.0.txt).
+  The ONNX files and dictionary in app/src-tauri/ocr are from
+  https://www.modelscope.cn/models/greatv/oar-ocr and match the SHA-256
+  digests in oar-ocr-core 0.12.0. Inference uses GreatV/oar-ocr (Apache-2.0)
+  and Microsoft ONNX Runtime (MIT, see licenses/onnxruntime.txt).
+
 Fairy is an unofficial fan project inspired by Zenless Zone Zero. The name
 "Fairy" and related characters belong to HoYoverse; this project is not
 affiliated with or endorsed by HoYoverse. The MIT License above covers this

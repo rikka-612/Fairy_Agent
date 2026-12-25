@@ -21,7 +21,7 @@
      - `menu_select` 按路径调用菜单栏（macOS 与 Windows 均支持）。
    - 可以使用 run_command（Windows 上是 PowerShell，Mac 上是 zsh），也有共享工具，以及：
      - wait_for：等文字或窗口出现/消失；
-     - find_text：截图识字拿坐标（Mac 用 Vision，Windows 用系统 OCR），用于微信这类无障碍接口看不到的界面；
+     - find_text：截图识字拿坐标（Mac 用 Vision，Windows 用 PP-OCRv6 Tiny），用于微信这类无障碍接口看不到的界面；
      - list_windows / focus_window：多窗口；
      - file_dialog：在打开/保存对话框里直接填路径；
      - quit_app；

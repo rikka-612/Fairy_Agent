@@ -1,12 +1,7 @@
-//! Reading text off an image with the system's own OCR: Vision on macOS
-//! (VNRecognizeTextRequest, Chinese and English), Windows.Media.Ocr on Windows (the
-//! languages of the user's profile). For apps whose controls the accessibility API
-//! cannot see (Electron chat apps, canvases, remote desktops), and for screenshots.
+//! Local screen OCR with Vision on macOS and PP-OCRv6 Tiny on Windows.
 
 use image::DynamicImage;
 use std::borrow::Cow;
-#[cfg(windows)]
-use windows::Graphics::Imaging::BitmapPixelFormat;
 
 /// One line of text and where it is, in 0..1 of the image (top-left origin).
 #[derive(Clone, Debug)]
@@ -16,24 +11,27 @@ pub struct Line {
     pub y: f64,
     pub w: f64,
     pub h: f64,
-    /// Horizontal spans of non-space characters, preserving gaps between Windows words.
+    /// Horizontal spans of non-space characters, preserving gaps between controls.
     pub(crate) spans: Vec<(f64, f64)>,
 }
 
 pub fn recognize(img: &DynamicImage) -> Result<Vec<Line>, String> {
     let img = scaled(img);
     #[cfg(windows)]
-    let lines = windows_ocr(img.to_luma8().as_raw(), img.width(), img.height(), BitmapPixelFormat::Gray8)?;
+    let lines = windows_ocr(img.to_rgb8())?;
     #[cfg(not(windows))]
     let lines = platform(&img)?;
     Ok(reading_order(lines))
 }
 
-/// Live's Windows capture already has the native pixel layout, including the unused alpha byte.
+/// Live stores native BGRA bytes in an RGBA buffer. Drop the unused alpha and swap B/R once.
 #[cfg(windows)]
 pub(crate) fn recognize_bgra(img: &DynamicImage) -> Result<Vec<Line>, String> {
-    let img = scaled(img);
-    windows_ocr(img.as_bytes(), img.width(), img.height(), BitmapPixelFormat::Bgra8).map(reading_order)
+    let mut rgb = scaled(img).to_rgb8();
+    for pixel in rgb.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    windows_ocr(rgb).map(reading_order)
 }
 
 fn scaled(img: &DynamicImage) -> Cow<'_, DynamicImage> {
@@ -65,7 +63,7 @@ fn reading_order(mut lines: Vec<Line>) -> Vec<Line> {
     lines
 }
 
-/// Windows OCR spaces out CJK characters ("你 好"): join those back.
+/// Join spaces inserted between CJK characters ("你 好").
 fn tidy(s: &str) -> String {
     let cjk = |c: char| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c) || ('\u{FF00}'..='\u{FFEF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c);
     let chars: Vec<char> = s.trim().chars().collect();
@@ -183,63 +181,49 @@ fn platform(img: &DynamicImage) -> Result<Vec<Line>, String> {
 }
 
 #[cfg(windows)]
-fn windows_ocr(pixels: &[u8], w: u32, h: u32, format: BitmapPixelFormat) -> Result<Vec<Line>, String> {
-    use windows::Graphics::Imaging::{BitmapAlphaMode, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
-    use windows::Storage::Streams::DataWriter;
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+fn windows_ocr(rgb: image::RgbImage) -> Result<Vec<Line>, String> {
+    use oar_ocr::core::config::OrtSessionConfig;
+    use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
+    use oar_ocr::predictors::TextDetectionConfig;
+    use oar_ocr::processors::LimitType;
+    use std::sync::LazyLock;
 
-    let read = || -> windows::core::Result<Vec<Line>> {
-        static ENGINE: std::sync::OnceLock<OcrEngine> = std::sync::OnceLock::new();
-        let engine = match ENGINE.get() {
-            Some(engine) => engine,
-            None => {
-                let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
-                ENGINE.get_or_init(|| engine)
-            }
-        };
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(pixels)?;
-        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-            &writer.DetachBuffer()?, format, w as i32, h as i32, BitmapAlphaMode::Ignore,
-        )?;
-        let result = engine.RecognizeAsync(&bitmap)?.get()?;
-        let mut lines = Vec::new();
-        for line in result.Lines()? {
-            let (mut x, mut y, mut right, mut bottom) = (w as f32, h as f32, 0_f32, 0_f32);
-            let mut spans = Vec::new();
-            for word in line.Words()? {
-                let r = word.BoundingRect()?;
-                let n = word.Text()?.to_string_lossy().chars().filter(|c| !c.is_whitespace()).count();
-                let edge = |i: usize| (r.X as f64 + r.Width as f64 * i as f64 / n as f64) / w as f64;
-                spans.extend((0..n).map(|i| (edge(i), edge(i + 1))));
-                x = x.min(r.X);
-                y = y.min(r.Y);
-                right = right.max(r.X + r.Width);
-                bottom = bottom.max(r.Y + r.Height);
-            }
-            if spans.is_empty() { continue; }
-            lines.push(Line {
-                spans,
-                text: line.Text()?.to_string_lossy(),
-                x: x as f64 / w as f64, y: y as f64 / h as f64,
-                w: (right - x) as f64 / w as f64, h: (bottom - y) as f64 / h as f64,
-            });
-        }
-        Ok(lines)
-    };
+    static ENGINE: LazyLock<Result<OAROCR, String>> = LazyLock::new(|| {
+        OAROCRBuilder::new(
+            include_bytes!("../../ocr/pp-ocrv6_tiny_det.onnx").as_slice(),
+            include_bytes!("../../ocr/pp-ocrv6_tiny_rec.onnx").as_slice(),
+            "",
+        )
+        .character_dict_content(include_str!("../../ocr/ppocrv6_tiny_dict.txt"))
+        .ort_session(OrtSessionConfig::default().with_intra_threads(2))
+        // Resize the detector input only. Recognition crops still use the source pixels.
+        .text_detection_config(TextDetectionConfig::default()
+            .with_limit_type(LimitType::Max).with_limit_side_len(896))
+        // In-memory weights have no filename for OAR's Tiny batch-size selection.
+        .region_batch_size(16)
+        .return_word_box(true)
+        .build()
+        .map_err(|e| format!("OCR 初始化失败：{e}"))
+    });
 
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
-    let result = read();
-    unsafe { RoUninitialize() };
-    result.map_err(|e| {
-        // windows-rs represents a successful TryCreate returning null as an empty error.
-        if e.code().is_ok() {
-            "这台电脑没装 OCR 语言包（设置 › 时间和语言 › 语言 里给中文或英文装上「光学字符识别」）".into()
-        } else {
-            format!("OCR 失败：{e}")
-        }
-    })
+    let engine = ENGINE.as_ref().map_err(Clone::clone)?;
+    let (w, h) = (rgb.width() as f64, rgb.height() as f64);
+    let pages = engine.predict(&[rgb]).map_err(|e| format!("OCR 失败：{e}"))?;
+    let mut lines = Vec::new();
+    for region in pages.into_iter().flat_map(|page| page.text_regions) {
+        let Some(text) = region.text else { continue };
+        let b = region.bounding_box;
+        let spans = region.word_boxes.unwrap_or_default().iter().zip(text.chars())
+            .filter(|(_, c)| !c.is_whitespace())
+            .map(|(b, _)| (b.x_min() as f64 / w, b.x_max() as f64 / w))
+            .collect();
+        lines.push(Line {
+            text: text.to_string(),
+            x: b.x_min() as f64 / w, y: b.y_min() as f64 / h,
+            w: b.width() as f64 / w, h: b.height() as f64 / h, spans,
+        });
+    }
+    Ok(lines)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
