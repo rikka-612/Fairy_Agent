@@ -1,0 +1,203 @@
+//! Literal text locations on the original window image sent to Live as a preview.
+use super::{WindowGeometry, extra::squash};
+use crate::kit::ocr::Line;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Hit<'a> {
+    pub label: &'a str,
+    line: &'a str,
+    pub x: f64,
+    pub y: f64,
+    height: f64,
+    pub matched: bool,
+}
+
+// Keep separate occurrences even when the OCR engine merged adjacent buttons into one line.
+pub(super) fn candidates<'a>(lines: &'a [Line], name: &str) -> Vec<Hit<'a>> {
+    let query = squash(name);
+    let query_len = query.chars().count();
+    let mut hits = Vec::new();
+    for line in lines {
+        let text = squash(&line.text);
+        let len = text.chars().count();
+        let position = |first: usize, end: usize| {
+            if line.spans.len() == len {
+                (line.spans[first].0 + line.spans[end - 1].1) / 2.
+            } else {
+                line.x + line.w * (first + end) as f64 / (2. * len as f64)
+            }
+        };
+        let hit = Hit {
+            line: &line.text,
+            label: &line.text,
+            x: line.x + line.w / 2.,
+            y: line.y + line.h / 2.,
+            height: line.h,
+            matched: false,
+        };
+        if !query.is_empty() && text.contains(&query) {
+            for (first, (byte, _)) in text.char_indices().enumerate() {
+                if text[byte..].starts_with(&query) {
+                    hits.push(Hit {
+                        x: position(first, first + query_len),
+                        matched: true,
+                        ..hit
+                    });
+                }
+            }
+        } else {
+            // Give SystemOne the OCR words as individual targets with the full line for context.
+            let mut first = 0;
+            for word in line.text.split_whitespace() {
+                let end = first + word.chars().flat_map(char::to_lowercase).count();
+                hits.push(Hit {
+                    x: position(first, end),
+                    label: word,
+                    ..hit
+                });
+                first = end;
+            }
+        }
+    }
+    hits
+}
+
+fn ordinal(hits: &[Hit<'_>], index: usize) -> String {
+    let mut same: Vec<_> = hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.label == hits[index].label)
+        .collect();
+    if same.len() < 2 {
+        return String::new();
+    }
+    same.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut bottom = 0.;
+    for (i, hit) in same {
+        if rows.is_empty() || hit.y - hit.height / 2. >= bottom {
+            rows.push(Vec::new());
+            bottom = hit.y + hit.height / 2.;
+        }
+        rows.last_mut().unwrap().push(i);
+    }
+    let row = rows.iter().position(|r| r.contains(&index)).unwrap();
+    let group = &mut rows[row];
+    group.sort_by(|&a, &b| hits[a].x.total_cmp(&hits[b].x));
+    let col = group.iter().position(|&i| i == index).unwrap();
+    format!(
+        "同名目标共{}排，本项在第{}排，本排从左到右第{}个，共{}个。",
+        rows.len(),
+        row + 1,
+        col + 1,
+        rows[row].len()
+    )
+}
+
+pub(super) fn labels(hits: &[Hit<'_>], geometry: WindowGeometry) -> Vec<(usize, String)> {
+    let (_, _, w, h) = geometry.rect;
+    hits.iter()
+        .enumerate()
+        .map(|(i, hit)| {
+            let distance = |p: &Hit<'_>| ((p.x - hit.x) * w).powi(2) + ((p.y - hit.y) * h).powi(2);
+            let mut near: Vec<_> = hits.iter().filter(|p| p.label != hit.label).collect();
+            near.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+            let context = near
+                .iter()
+                .take(3)
+                .map(|p| p.label)
+                .collect::<Vec<_>>()
+                .join("、");
+            let mut label = format!("屏幕文字 {} {}", hit.label, ordinal(hits, i));
+            if hit.label != hit.line {
+                label.push_str(&format!(" 所在行「{}」", hit.line));
+            }
+            label.push_str(&format!(" 邻近文字按距离由近到远为{context}"));
+            (i, label)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(label: &str, x: f64, y: f64) -> Line {
+        Line {
+            text: label.into(),
+            x,
+            y,
+            w: 0.2,
+            h: 0.04,
+            spans: vec![],
+        }
+    }
+
+    #[test]
+    fn substring_uses_word_positions_even_across_large_gaps() {
+        let mut l = line("Go 下一 页", 0., 0.3);
+        l.w = 0.9;
+        l.spans = vec![
+            (0., 0.05),
+            (0.05, 0.10),
+            (0.60, 0.70),
+            (0.70, 0.80),
+            (0.80, 0.90),
+        ];
+        let lines = [l];
+        let hits = candidates(&lines, "下一页");
+        assert!(hits[0].matched);
+        assert!((hits[0].x - 0.75).abs() < 1e-6);
+        assert!((candidates(&lines, "g O")[0].x - 0.05).abs() < 1e-6);
+        assert!(!candidates(&lines, "翻页")[0].matched);
+    }
+
+    #[test]
+    fn contextual_selection_keeps_the_button_separate_from_its_page_number() {
+        let mut l = line("1 / 1000 下一页", 0., 0.3);
+        l.w = 0.9;
+        let lines = [l];
+        let hits = candidates(&lines, "下一页按钮");
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().all(|h| !h.matched));
+        assert_eq!(hits[3].label, "下一页");
+        assert!((hits[3].x - 0.75).abs() < 1e-6);
+        let direct = candidates(&lines, "下一页");
+        assert!(direct[0].matched);
+        assert_eq!(hits[3].x, direct[0].x);
+    }
+
+    #[test]
+    fn multiple_occurrences_on_one_line_are_not_a_unique_target() {
+        let lines = [line("菜单 菜单", 0.1, 0.2)];
+        let hits = candidates(&lines, "菜单");
+        assert_eq!(hits.iter().filter(|h| h.matched).count(), 2);
+        assert!((hits[0].x - 0.15).abs() < 1e-6);
+        assert!((hits[1].x - 0.25).abs() < 1e-6);
+        assert_eq!(candidates(&[line("哈哈哈", 0., 0.)], "哈哈").len(), 2);
+    }
+
+    #[test]
+    fn duplicate_context_uses_visual_rows_and_pixel_distances() {
+        let lines = [
+            line("打开", 0.5, 0.6),
+            line("打开", 0.1, 0.61),
+            line("打开", 0.5, 0.1),
+            line("乙", 0.4, 0.6),
+            line("甲", 0.5, 0.4),
+        ];
+        let hits = candidates(&lines, "打开");
+        let geometry = WindowGeometry {
+            rect: (0., 0., 1800., 600.),
+            scale: 1.,
+        };
+        let options = labels(&hits, geometry);
+        assert!(
+            options[0]
+                .1
+                .contains("共2排，本项在第2排，本排从左到右第2个")
+        );
+        assert!(options[0].1.ends_with("甲、乙"));
+        assert!(!options[3].1.contains("同名"));
+    }
+}

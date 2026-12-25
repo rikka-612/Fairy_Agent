@@ -1,7 +1,7 @@
 //! Local visual timeline for an open Live session. A preview is never a
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
 use super::{WindowGeometry, WindowTarget, actions, platform};
-use crate::live::trace::Trace;
+use crate::{kit::ocr, live::trace::Trace};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, GenericImage};
 use serde_json::{Value, json};
@@ -24,7 +24,18 @@ pub(crate) struct ClickControls {
     pub(super) taskbar: Vec<(WindowTarget, super::UiElement)>,
 }
 
-pub(crate) type ClickRead = tokio::task::JoinHandle<Result<ClickControls, String>>;
+pub(crate) struct ClickFrame {
+    target: WindowTarget,
+    geometry: WindowGeometry,
+    image: Arc<DynamicImage>,
+}
+
+pub(crate) struct ClickRead {
+    pub(crate) controls: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
+    pub(crate) text: tokio::task::JoinHandle<Result<(Vec<ocr::Line>, u128), String>>,
+    pub(crate) target: WindowTarget,
+    pub(crate) geometry: WindowGeometry,
+}
 
 // One control tree belongs to one document observation. An obsolete read
 // must not keep the shared driver busy ahead of an unrelated request.
@@ -245,18 +256,29 @@ impl Vision {
         }
     }
 
-    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<String> {
-        let (target, _, _, image) = self.data.lock().unwrap().current.clone()?;
+    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<(String, ClickFrame)> {
+        let (target, geometry, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
-        Self::preview(&image, 512)
+        Some((Self::preview(&image, 512)?, ClickFrame { target, geometry, image }))
     }
 
-    pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, target: WindowTarget) -> Option<ClickRead> {
+    pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
         use tauri::Manager;
-        app.state::<crate::App>().turn_cfg.lock().unwrap().providers.get("systemone")?;
-        let driver = self.driver.clone();
-        let stop = self.stop.clone();
-        Some(tokio::spawn(async move { driver.click_controls(target, &stop).await }))
+        let ClickFrame { target, geometry, image } = frame;
+        let text = tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            #[cfg(windows)]
+            let lines = ocr::recognize_bgra(&image)?;
+            #[cfg(target_os = "macos")]
+            let lines = ocr::recognize(&image)?;
+            Ok((lines, start.elapsed().as_millis()))
+        });
+        let controls = app.state::<crate::App>().turn_cfg.lock().unwrap().providers.get("systemone").map(|_| {
+            let driver = self.driver.clone();
+            let stop = self.stop.clone();
+            tokio::spawn(async move { driver.click_controls(target, &stop).await })
+        });
+        ClickRead { target, geometry, text, controls }
     }
 
     pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
@@ -277,7 +299,18 @@ impl Vision {
             &current
         };
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
-            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, call.controls.take())), None).await?;
+            // A second action from the same response cannot reuse the first one's frame.
+            let mut read = call.read.take();
+            if read.is_none() && click.contains_key("name") && !target.is_desktop() {
+                let frame = self.read_frame(target, Some(Instant::now()), move |_, image, _, geometry| {
+                    Ok(ClickFrame { target, geometry, image })
+                }).await;
+                match frame {
+                    Ok(frame) => read = Some(self.prepare_click(app, frame)),
+                    Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
+                }
+            }
+            let selected = self.driver.resolve_click(app, key, obs, false, click, stop, Some((goal, read)), None).await?;
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
@@ -312,11 +345,12 @@ impl Vision {
     }
 
     pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant)
-        -> Result<String, String>
+        -> Result<(String, ClickFrame), String>
     {
         self.pulse(false);
-        self.read_frame(target, Some(after), |_, image, _| {
-            Self::preview(&image, 1024).ok_or_else(|| "千问画面编码失败或超过大小限制".into())
+        self.read_frame(target, Some(after), move |_, image, _, geometry| {
+            let preview = Self::preview(&image, 1024).ok_or("千问画面编码失败或超过大小限制")?;
+            Ok((preview, ClickFrame { target, geometry, image }))
         }).await
     }
 
@@ -396,14 +430,14 @@ impl Vision {
     pub(super) async fn frame(&self, w: WindowTarget, not_before: Option<Instant>)
         -> Result<(String, Instant, &'static str, Arc<DynamicImage>), String>
     {
-        self.read_frame(w, not_before, |at, image, source| {
+        self.read_frame(w, not_before, |at, image, source, _| {
             let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
             Ok((url(&bytes), at, source, image))
         }).await
     }
 
     async fn read_frame<T: Send + 'static>(&self, w: WindowTarget, not_before: Option<Instant>,
-        encode: impl FnOnce(Instant, Arc<DynamicImage>, &'static str) -> Result<T, String> + Send + 'static,
+        encode: impl FnOnce(Instant, Arc<DynamicImage>, &'static str, WindowGeometry) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String>
     {
         let geometry = platform::window_geometry(w)?;
@@ -423,7 +457,7 @@ impl Vision {
                 let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
             };
-            encode(at, image, source)
+            encode(at, image, source, geometry)
         }).await.map_err(|e| e.to_string())??;
         if !platform::is_foreground(w) || platform::window_geometry(w)? != geometry {
             return Err("窗口或画面已变".into());
@@ -640,7 +674,8 @@ mod tests {
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
-        let frame = v.speech_frame(w).unwrap();
+        let (frame, original) = v.speech_frame(w).unwrap();
+        assert!(Arc::ptr_eq(&source, &original.image));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
         assert_eq!(jpg.dimensions(), (512, 32));

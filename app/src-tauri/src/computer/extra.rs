@@ -211,7 +211,7 @@ pub(super) fn format_windows(app: &str, list: &[(String, bool, bool)]) -> String
 }
 
 /// Lowercase without spaces, so OCR spacing and case don't matter.
-fn squash(s: &str) -> String {
+pub(super) fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 

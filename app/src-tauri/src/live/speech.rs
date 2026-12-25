@@ -331,7 +331,9 @@ struct OmniTurn {
     response: Option<Value>,
     target: Option<crate::computer::WindowTarget>,
     #[cfg(any(windows, target_os = "macos"))]
-    controls: Option<crate::computer::live_vision::ClickRead>,
+    frame: Option<crate::computer::live_vision::ClickFrame>,
+    #[cfg(any(windows, target_os = "macos"))]
+    read: Option<crate::computer::live_vision::ClickRead>,
 }
 
 impl OmniTurn {
@@ -504,7 +506,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按文字或语义描述点击、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -542,13 +544,14 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame
                     && let Some(w) = crate::computer::live_front()
-                    && let Some(frame) = live::vision(app).and_then(|v| v.speech_frame(w))
+                    && let Some((frame, original)) = live::vision(app).and_then(|v| v.speech_frame(w))
                 {
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
                     if frame != last_frame || turn.target != Some(w) {
                         write!(json!({"type":"input_image_buffer.append","image":frame}));
                         log.event("omni_frame",json!({"bytes":frame.len(),"target":trace::window(Some(w))}));
                         last_frame = frame;
+                        turn.frame = Some(original);
                         turn.target = Some(w);
                     }
                 }
@@ -572,7 +575,7 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if let Some(v) = live::vision(app) {
                     v.pulse(true);
-                    turn.controls = turn.target.and_then(|target| v.prepare_click(app, target));
+                    turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame));
                 }
                 log.event("omni_speech_stopped", json!({"item":turn.item}));
             }
@@ -590,9 +593,9 @@ pub(crate) async fn omni(
         let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         for d in &mut decisions {
             for call in &mut d.direct.calls {
-                // Any input can change the controls. Only the first action shares this read.
+                // Any input can change the screen. Only the first action shares this read.
                 #[cfg(any(windows, target_os = "macos"))]
-                { call.controls = turn.controls.take(); }
+                { call.read = turn.read.take(); }
                 delivered.push(call.receipt());
             }
         }
@@ -717,14 +720,19 @@ mod tests {
 
     #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
-    async fn a_new_utterance_discards_the_previous_control_read() {
+    async fn a_new_utterance_discards_the_previous_ocr_read() {
         let mut turn = OmniTurn {
             item: "previous".into(),
-            controls: Some(tokio::spawn(async { Err("old control read".into()) })),
+            read: Some(crate::computer::live_vision::ClickRead {
+                target: crate::computer::WindowTarget::DESKTOP,
+                geometry: crate::computer::WindowGeometry { rect: (0.,0.,800.,600.), scale: 1. },
+                text: tokio::spawn(async { Err("old OCR read".into()) }),
+                controls: None,
+            }),
             ..Default::default()
         };
         turn.receive(&json!({"type":"input_audio_buffer.speech_started","item_id":"next"})).unwrap();
-        assert!(turn.controls.is_none());
+        assert!(turn.read.is_none());
     }
 
     fn call(args: &str) -> Value {

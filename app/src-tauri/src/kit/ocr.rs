@@ -16,6 +16,8 @@ pub struct Line {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Horizontal spans of non-space characters, preserving gaps between Windows words.
+    pub(crate) spans: Vec<(f64, f64)>,
 }
 
 pub fn recognize(img: &DynamicImage) -> Result<Vec<Line>, String> {
@@ -163,7 +165,7 @@ fn platform(img: &DynamicImage) -> Result<Vec<Line>, String> {
                 let text = std::ffi::CStr::from_ptr(p).to_string_lossy().to_string();
                 let r: Rect = msg_send![obs, boundingBox];
                 // Vision's origin is bottom-left.
-                out.push(Line { text, x: r.origin.x, y: 1.0 - r.origin.y - r.size.h, w: r.size.w, h: r.size.h });
+                out.push(Line { text, x: r.origin.x, y: 1.0 - r.origin.y - r.size.h, w: r.size.w, h: r.size.h, spans: vec![] });
             }
         }
         let _: () = msg_send![handler, release];
@@ -196,18 +198,21 @@ fn windows_ocr(pixels: &[u8], w: u32, h: u32, format: BitmapPixelFormat) -> Resu
         let result = engine.RecognizeAsync(&bitmap)?.get()?;
         let mut lines = Vec::new();
         for line in result.Lines()? {
-            let mut words = line.Words()?.into_iter();
-            let Some(first) = words.next() else { continue };
-            let r = first.BoundingRect()?;
-            let (mut x, mut y, mut right, mut bottom) = (r.X, r.Y, r.X + r.Width, r.Y + r.Height);
-            for word in words {
+            let (mut x, mut y, mut right, mut bottom) = (w as f32, h as f32, 0_f32, 0_f32);
+            let mut spans = Vec::new();
+            for word in line.Words()? {
                 let r = word.BoundingRect()?;
+                let n = word.Text()?.to_string_lossy().chars().filter(|c| !c.is_whitespace()).count();
+                let edge = |i: usize| (r.X as f64 + r.Width as f64 * i as f64 / n as f64) / w as f64;
+                spans.extend((0..n).map(|i| (edge(i), edge(i + 1))));
                 x = x.min(r.X);
                 y = y.min(r.Y);
                 right = right.max(r.X + r.Width);
                 bottom = bottom.max(r.Y + r.Height);
             }
+            if spans.is_empty() { continue; }
             lines.push(Line {
+                spans,
                 text: line.Text()?.to_string_lossy(),
                 x: x as f64 / w as f64, y: y as f64 / h as f64,
                 w: (right - x) as f64 / w as f64, h: (bottom - y) as f64 / h as f64,

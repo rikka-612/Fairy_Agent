@@ -42,6 +42,8 @@ mod live_preload;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_vision;
 #[cfg(any(target_os = "macos", windows))]
+mod live_ocr;
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_warmup;
 #[cfg(any(target_os = "macos", windows))]
 mod file_info;

@@ -2,7 +2,7 @@
 use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
 use super::*;
 use crate::computer::live_stream::Cadence;
-use crate::computer::live_vision::{ClickControls, ClickRead};
+use crate::computer::{live_ocr, live_vision::{ClickControls, ClickRead}};
 use serde_json::json;
 use std::{
     io,
@@ -20,6 +20,51 @@ pub(in crate::computer) enum ClickTarget {
     Window(Option<Value>),
     Taskbar(WindowTarget, UiElement),
     AlreadyApplied,
+}
+
+fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: usize) -> ClickTarget {
+    let name = params.remove("name");
+    let label = if hit.matched { name } else { Some(json!(hit.label)) };
+    params.remove("role");
+    params.insert("x".into(), json!(hit.x * 1000.));
+    params.insert("y".into(), json!(hit.y * 1000.));
+    params.insert("count".into(), json!(count));
+    ClickTarget::Window(Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":"屏幕文字",
+        "label":label,"x":hit.x,"y":hit.y})))
+}
+
+fn window_choice(choices: &Value) -> Option<(usize, usize)> {
+    let count = match choices["proposal"].as_str()? {
+        "0" => 1,
+        "1" => 2,
+        _ => return None,
+    };
+    Some((choices["window"].as_str()?.parse().ok()?, count))
+}
+
+async fn live_choice(
+    st: &crate::App, route: &crate::config::ProviderAccount, trace: crate::live::trace::Trace<'_>,
+    mut state: Value, labels: impl Iterator<Item=(usize, String)>, taskbar: &[(WindowTarget, UiElement)],
+) -> Result<Value, String> {
+    let mut questions = Vec::new();
+    let mut actions = json!({"none":"无匹配控件"});
+    let mut ids = json!({"none":"无匹配控件"});
+    for (id, label) in labels {
+        let id = id.to_string();
+        state["window"][&id] = json!(label);
+        ids[id] = Value::Null;
+    }
+    if state["window"].is_object() {
+        questions.push(("window", "当前窗口中匹配点击目标的控件编号是什么？", ids));
+        actions["0"] = json!("单击当前窗口控件");
+        actions["1"] = json!("双击当前窗口控件");
+    }
+    for (_, button) in taskbar {
+        actions[format!("t{}", button.id)] = json!(format!("按下任务栏按钮「{}」", button.label));
+    }
+    questions.push(("proposal", "与本次目标匹配的操作是什么？", actions));
+    // SystemOne bills fewer input tokens for the same tree as compact JSON text.
+    st.llm.system_choices(route, trace, &questions, Value::String(state.to_string())).await
 }
 
 fn same_control(previous: &Value, selected: &Value) -> bool {
@@ -1309,28 +1354,53 @@ impl Driver {
     ) -> Result<ClickTarget, String> {
         use tauri::Manager;
         let Some(name) = params.get("name").and_then(Value::as_str) else { return Ok(ClickTarget::Window(None)) };
+        let trace = crate::live::trace::Trace::run(Some(task));
+        let (goal, read) = omni.unzip();
+        let mut pending = None;
+        let lines = if let Some(read) = read.flatten() {
+            if read.target != obs.target || read.geometry != obs.geometry {
+                return Err("前台窗口或布局已变化，操作未发送".into());
+            }
+            pending = read.controls;
+            let start = std::time::Instant::now();
+            match read.text.await.map_err(|e| e.to_string()).and_then(|v| v) {
+                Ok((lines, ms)) => {
+                    trace.event("omni_ocr", json!({"wait_ms":start.elapsed().as_millis(),
+                        "duration_ms":ms,"lines":lines.len()}));
+                    lines
+                }
+                Err(error) => {
+                    trace.record("omni_ocr", json!({"wait_ms":start.elapsed().as_millis(),"ok":false}), || json!({"error":error}));
+                    Vec::new()
+                }
+            }
+        } else { Vec::new() };
+        let hits = live_ocr::candidates(&lines, name);
+        if goal.is_some() {
+            let matches: Vec<_> = hits.iter().filter(|h| h.matched).collect();
+            trace.event("omni_text_match", json!({"matches":matches.len()}));
+            if let [hit] = matches.as_slice() { return Ok(text_click(obs, params, hit, 1)); }
+        }
+
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
-
+        let missing = || format!("没有匹配的控件「{name}」");
         let mut state = json!({"本次点击目标":{"name":name,"role":params.get("role")}});
-        let mut taskbar = Vec::new();
         let fresh;
-        let goal = omni.as_ref().map(|(goal, _)| *goal);
-        let elements: &[UiElement] = if let Some((_, read)) = omni {
+        let (selected, count) = if let Some(goal) = goal {
+            state["goal"] = json!(goal);
             let start = std::time::Instant::now();
-            let prefetched = read.is_some();
-            let controls = match read {
+            let prefetched = pending.is_some();
+            let controls = match pending {
                 Some(read) => read.await.map_err(|e| e.to_string())??,
                 None => self.click_controls(obs.target, stop).await?,
             };
-            crate::live::trace::Trace::run(Some(task)).event("omni_controls", json!({
-                "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),
-                "window_ms":controls.window_ms,"window_ok":controls.window.is_ok(),
-                "taskbar_count":controls.taskbar.len(),
+            trace.event("omni_controls", json!({
+                "prefetched":prefetched,"wait_ms":start.elapsed().as_millis(),"window_ms":controls.window_ms,
+                "window_ok":controls.window.is_ok(),"taskbar_count":controls.taskbar.len(),
             }));
-            taskbar = controls.taskbar;
-            match controls.window {
+            let elements: &[UiElement] = match controls.window {
                 Ok(window) => {
                     fresh = window;
                     if fresh.target != obs.target || fresh.geometry != obs.geometry {
@@ -1338,65 +1408,50 @@ impl Driver {
                     }
                     &fresh.elements
                 }
-                Err(error) if taskbar.is_empty() => return Err(error),
+                Err(error) if controls.taskbar.is_empty() && hits.is_empty() => return Err(error),
                 Err(error) => {
                     state["window_error"] = json!(error);
                     &[]
                 }
+            };
+            let choices = if elements.is_empty() && controls.taskbar.is_empty() {
+                Value::Null
+            } else {
+                let labels = elements.iter().map(|e| (e.id, format!("{} {}", e.role, e.label)));
+                live_choice(&st, &route, trace, state.clone(), labels, &controls.taskbar).await?
+            };
+            if let Some(id) = choices["proposal"].as_str().and_then(|s| s.strip_prefix('t')).and_then(|s| s.parse::<usize>().ok()) {
+                return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
             }
-        } else if obs.capture.full_tree && reuse {
-            &obs.elements
+            if let Some((id, count)) = window_choice(&choices) {
+                (elements.iter().find(|e| e.id == id).ok_or_else(missing)?, Some(count))
+            } else {
+                if hits.is_empty() { return Err(missing()); }
+                let labels = live_ocr::labels(&hits, obs.geometry);
+                let choices = live_choice(&st, &route, trace, state, labels.into_iter(), &[]).await?;
+                let (id, count) = window_choice(&choices).ok_or_else(missing)?;
+                let hit = hits.get(id).ok_or_else(missing)?;
+                trace.event("omni_text_context", json!({"candidates":hits.len()}));
+                return Ok(text_click(obs, params, hit, count));
+            }
         } else {
-            // A query or a previous input (including a streamed prefix) needs a fresh tree.
-            fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
-            &fresh.elements
-        };
-        let mut questions = Vec::new();
-        if let Some(goal) = goal {
-            state["goal"] = json!(goal);
-            let mut actions = json!({"none":"无匹配控件"});
-            if !elements.is_empty() {
-                let mut ids = json!({"none":"无匹配控件"});
-                for e in elements {
-                    let id = e.id.to_string();
-                    state["window"][&id] = json!(format!("{} {}", e.role, e.label));
-                    ids[id] = Value::Null;
-                }
-                questions.push(("window", "当前窗口中匹配点击目标的控件编号是什么？", ids));
-                actions["0"] = json!("单击当前窗口控件");
-                actions["1"] = json!("双击当前窗口控件");
-            }
-            for (_, button) in &taskbar {
-                actions[format!("t{}", button.id)] = json!(format!("按下任务栏按钮「{}」", button.label));
-            }
-            questions.push(("proposal", "与本次目标匹配的操作是什么？", actions));
-            // SystemOne bills fewer input tokens for the same tree as compact JSON text.
-            state = Value::String(state.to_string());
-        } else {
+            let elements = if obs.capture.full_tree && reuse {
+                &obs.elements
+            } else {
+                // A query or a previous input (including a streamed prefix) needs a fresh tree.
+                fresh = self.observe_target(obs.target, None, None, false, None, stop).await?;
+                &fresh.elements
+            };
             let mut criteria = json!({"none":"无匹配控件"});
             for e in elements {
                 criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
             }
-            questions.push(("proposal", "哪个控件与本次点击目标匹配？", criteria));
-        }
-        let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &questions, state).await?;
-        let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
-        let missing = || format!("没有匹配的控件「{name}」");
-        if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
-            return taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
-        }
-        let (scope, count) = if goal.is_some() {
-            let count = match choice {
-                "0" => 1,
-                "1" => 2,
-                _ => return Err(missing()),
-            };
-            ("window", Some(count))
-        } else {
-            ("proposal", None)
+            let questions = [("proposal", "哪个控件与本次点击目标匹配？", criteria)];
+            let choices = st.llm.system_choices(&route, trace, &questions, state).await?;
+            let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;
+            let id = choice.parse().ok();
+            (elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?, None)
         };
-        let id = choices[scope].as_str().and_then(|s| s.parse().ok());
-        let selected = elements.iter().find(|e| Some(e.id) == id).ok_or_else(missing)?;
         // Driver tokens and control numbers are local to a snapshot.
         let control = || json!({"window":obs.target.id,"pid":obs.target.pid,"role":selected.role,
             "label":selected.label,"frame":selected.frame});
@@ -2338,6 +2393,27 @@ mod tests {
             outcome(&json!({"isError":true,"structuredContent":{"effect":"confirmed"}})).delivery,
             Delivery::Unknown
         ));
+    }
+
+    #[test]
+    fn no_window_selection_leaves_text_candidates_available() {
+        assert_eq!(window_choice(&json!({"proposal":"0","window":"none"})), None);
+        assert_eq!(window_choice(&json!({"proposal":"none","window":"1"})), None);
+        assert_eq!(window_choice(&json!({"proposal":"1","window":"0"})), Some((0,2)));
+    }
+
+    #[test]
+    fn text_click_dispatches_window_coordinates_and_keeps_semantic_receipt() {
+        let obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let lines = [crate::kit::ocr::Line { text: "下一页 返回".into(), x: 0., y: 0.45,
+            w: 0.5, h: 0.1, spans: vec![] }];
+        let mut params = json!({"name":"下一页"});
+        let hits = live_ocr::candidates(&lines, "下一页");
+        let ClickTarget::Window(Some(receipt)) = text_click(&obs, params.as_object_mut().unwrap(), &hits[0], 1)
+            else { panic!("expected pointer dispatch") };
+        assert_eq!(params, json!({"x":150.0,"y":500.0,"count":1}));
+        assert_eq!(receipt["label"],"下一页");
+        assert_eq!(receipt["window"],17);
     }
 
     fn sample_observation(target: WindowTarget) -> Observation {

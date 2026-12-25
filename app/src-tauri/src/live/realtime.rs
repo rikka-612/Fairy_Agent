@@ -23,9 +23,9 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
 
 pub(super) fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"按名称或简短描述点击控件，返回操作回执。",
+        "name":"click","description":"按目标文字或语义描述点击，返回操作回执。",
         "parameters":{"type":"object","properties":{
-            "name":{"type":"string","description":"要操作的控件名称或描述"}
+            "name":{"type":"string","description":"目标上显示的文字，或图标的含义"}
         },"required":["name"]}
     }})
 }
@@ -76,7 +76,7 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
     let (name, params) = action.iter().next().unwrap();
     let call = if name == "click" && params["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
         if !params["x"].is_number() || !params["y"].is_number() {
-            return Err("点击需要控件名或完整的截图坐标 x、y".into());
+            return Err("点击需要目标名称或完整的截图坐标 x、y".into());
         }
         DirectCall::new("click", json!({"x":params["x"],"y":params["y"]}))
     } else {
@@ -97,7 +97,7 @@ pub(crate) struct DirectCall {
     pub(super) parallel: bool,
     pub control: Option<Value>,
     #[cfg(any(windows, target_os = "macos"))]
-    pub controls: Option<crate::computer::live_vision::ClickRead>,
+    pub read: Option<crate::computer::live_vision::ClickRead>,
     id: Value,
     reply: Option<oneshot::Sender<Value>>,
 }
@@ -117,7 +117,7 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
         "click" => {
-            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少控件名称")?;
+            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少目标文字或描述")?;
             ("click", json!({"name":label}))
         }
         "switch_app" => {
@@ -183,7 +183,7 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
 
 pub(super) fn local_settings(goal: &str) -> Value {
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。你可按名称点击控件、按方向滚动或按名称切换应用，每次会收到回执和新画面。\
+        format!("你是 Fairy，正在操作当前窗口。你可按文字或语义描述点击、按方向滚动或按名称切换应用，每次会收到回执和新画面。\
             执行 Agent 可以使用键盘、鼠标和应用工具，正在同时预写步骤，交接前不会操作。\
             update_tasks 可以报告进度继续看画面，handoff=true 会交给执行 Agent 完成剩余任务。\
             纯文字是整个任务的最终结果，会立即结束任务，文字里的操作不会执行。\n用户要求：{goal}"),
@@ -270,15 +270,15 @@ pub(crate) async fn local(
         }
         let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let capture = std::time::Instant::now();
-        let image = vision.next_frame(target, after).await?;
+        let (image, frame) = vision.next_frame(target, after).await?;
         after = std::time::Instant::now();
         let capture_ms = capture.elapsed().as_millis();
         send!(silence);
         send!(json!({"type":"input_image_buffer.append","image":image}));
         send!(json!({"type":"input_audio_buffer.commit"}));
         send!(json!({"type":"response.create"}));
-        let mut controls = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
-            vision.prepare_click(app, target)
+        let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
+            Some(vision.prepare_click(app, frame))
         } else { None };
         trace.event(
             "omni_frame_sent",
@@ -310,7 +310,7 @@ pub(crate) async fn local(
             continue;
         }
         if let Some(mut call) = delegated {
-            call.controls = controls;
+            call.read = read;
             let result = call.apply(app, key, stop, goal, desktop).await?;
             return Ok(Report { result, handoff: false });
         }
@@ -334,7 +334,7 @@ pub(crate) async fn local(
             }
             let result = match direct_call(item) {
                 Ok(Some(mut call)) => {
-                    call.controls = controls.take();
+                    call.read = read.take();
                     call.apply(app, key, stop, goal, desktop).await?;
                     after = std::time::Instant::now();
                     desktop.receipt.lock().unwrap().clone()
@@ -352,7 +352,7 @@ impl DirectCall {
         Self {
             name, args, parallel: false, control: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
-            controls: None,
+            read: None,
         }
     }
 
