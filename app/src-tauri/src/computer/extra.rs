@@ -291,6 +291,12 @@ async fn present(
 }
 
 async fn recognize(obs: &Observation) -> Result<Vec<ocr::Line>,String> {
+    if let Some(frame) = obs.capture.original.clone() {
+        #[cfg(windows)]
+        return blocking(move || ocr::recognize_bgra(&frame)).await;
+        #[cfg(target_os = "macos")]
+        return blocking(move || ocr::recognize(&frame)).await;
+    }
     let frame = obs.screenshot().await?;
     blocking(move || ocr::recognize(&frame)).await
 }

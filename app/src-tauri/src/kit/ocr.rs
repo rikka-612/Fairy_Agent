@@ -4,6 +4,9 @@
 //! cannot see (Electron chat apps, canvases, remote desktops), and for screenshots.
 
 use image::DynamicImage;
+use std::borrow::Cow;
+#[cfg(windows)]
+use windows::Graphics::Imaging::BitmapPixelFormat;
 
 /// One line of text and where it is, in 0..1 of the image (top-left origin).
 #[derive(Clone, Debug)]
@@ -16,11 +19,30 @@ pub struct Line {
 }
 
 pub fn recognize(img: &DynamicImage) -> Result<Vec<Line>, String> {
-    // Very large images are slow and gain nothing.
-    let img = if img.width().max(img.height()) > 3000 { img.resize(3000, 3000, image::imageops::FilterType::Triangle) } else { img.clone() };
-    let mut png = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    let mut lines = platform(&png)?;
+    let img = scaled(img);
+    #[cfg(windows)]
+    let lines = windows_ocr(img.to_luma8().as_raw(), img.width(), img.height(), BitmapPixelFormat::Gray8)?;
+    #[cfg(not(windows))]
+    let lines = platform(&img)?;
+    Ok(reading_order(lines))
+}
+
+/// Live's Windows capture already has the native pixel layout, including the unused alpha byte.
+#[cfg(windows)]
+pub(crate) fn recognize_bgra(img: &DynamicImage) -> Result<Vec<Line>, String> {
+    let img = scaled(img);
+    windows_ocr(img.as_bytes(), img.width(), img.height(), BitmapPixelFormat::Bgra8).map(reading_order)
+}
+
+fn scaled(img: &DynamicImage) -> Cow<'_, DynamicImage> {
+    if img.width().max(img.height()) > 3000 {
+        Cow::Owned(img.resize(3000, 3000, image::imageops::FilterType::Triangle))
+    } else {
+        Cow::Borrowed(img)
+    }
+}
+
+fn reading_order(mut lines: Vec<Line>) -> Vec<Line> {
     for l in &mut lines {
         l.text = tidy(&l.text);
     }
@@ -30,7 +52,7 @@ pub fn recognize(img: &DynamicImage) -> Result<Vec<Line>, String> {
         let same_row = (a.y - b.y).abs() < a.h.min(b.h) * 0.5;
         if same_row { a.x.total_cmp(&b.x) } else { a.y.total_cmp(&b.y) }
     });
-    Ok(lines)
+    lines
 }
 
 /// Windows OCR spaces out CJK characters ("你 好"): join those back.
@@ -52,10 +74,14 @@ fn tidy(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn platform(png: &[u8]) -> Result<Vec<Line>, String> {
+fn platform(img: &DynamicImage) -> Result<Vec<Line>, String> {
     use objc2::encode::{Encode, Encoding};
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
+    };
 
     #[link(name = "Vision", kind = "framework")]
     unsafe extern "C" {}
@@ -90,10 +116,20 @@ fn platform(png: &[u8]) -> Result<Vec<Line>, String> {
 
     let class = |n: &std::ffi::CStr| AnyClass::get(n).ok_or_else(|| format!("系统里没有 {}", n.to_string_lossy()));
     objc2::rc::autoreleasepool(|_| unsafe {
-        let data: *mut AnyObject = msg_send![class(c"NSData")?, dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let (pixels, channels, alpha) = match img {
+            DynamicImage::ImageRgb8(rgb) => (CFData::from_bytes(rgb.as_raw()), 3, CGImageAlphaInfo::None),
+            DynamicImage::ImageRgba8(rgba) => (CFData::from_bytes(rgba.as_raw()), 4, CGImageAlphaInfo::Last),
+            _ => (CFData::from_bytes(img.to_rgba8().as_raw()), 4, CGImageAlphaInfo::Last),
+        };
+        let provider = CGDataProvider::with_cf_data(Some(&pixels)).ok_or("无法读取截图像素")?;
+        let space = CGColorSpace::with_name(Some(kCGColorSpaceSRGB)).ok_or("无法创建 sRGB 色彩空间")?;
+        let image = CGImage::new(w, h, 8, 8 * channels, w * channels, Some(&space),
+            CGBitmapInfo::from_bits_retain(alpha.0), Some(&provider), std::ptr::null(), false,
+            CGColorRenderingIntent::RenderingIntentDefault).ok_or("无法创建截图位图")?;
         let opts: *mut AnyObject = msg_send![class(c"NSDictionary")?, dictionary];
         let handler: *mut AnyObject = msg_send![class(c"VNImageRequestHandler")?, alloc];
-        let handler: *mut AnyObject = msg_send![handler, initWithData: data, options: opts];
+        let handler: *mut AnyObject = msg_send![handler, initWithCGImage: &*image, options: opts];
         let request: *mut AnyObject = msg_send![class(c"VNRecognizeTextRequest")?, alloc];
         let request: *mut AnyObject = msg_send![request, init];
         if handler.is_null() || request.is_null() {
@@ -137,59 +173,64 @@ fn platform(png: &[u8]) -> Result<Vec<Line>, String> {
 }
 
 #[cfg(windows)]
-fn platform(png: &[u8]) -> Result<Vec<Line>, String> {
-    let file = std::env::temp_dir().join(format!("fairy-ocr-{}-{}.png", std::process::id(), crate::tasks::now_ms()));
-    std::fs::write(&file, png).map_err(|e| e.to_string())?;
-    let script = r#"Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
-$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
-function Await($op, [Type]$t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); [void]$task.Wait(-1); $task.Result }
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:FAIRY_IMG)) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if (-not $engine) { throw 'no OCR language' }
-$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$W = [double]$bitmap.PixelWidth; $H = [double]$bitmap.PixelHeight
-$lines = @(foreach ($line in $result.Lines) {
-  $r = @($line.Words | ForEach-Object { $_.BoundingRect })
-  if ($r.Count -eq 0) { continue }
-  $x1 = ($r | ForEach-Object { $_.X } | Measure-Object -Minimum).Minimum
-  $y1 = ($r | ForEach-Object { $_.Y } | Measure-Object -Minimum).Minimum
-  $x2 = ($r | ForEach-Object { $_.X + $_.Width } | Measure-Object -Maximum).Maximum
-  $y2 = ($r | ForEach-Object { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
-  [pscustomobject]@{ t = $line.Text; x = $x1 / $W; y = $y1 / $H; w = ($x2 - $x1) / $W; h = ($y2 - $y1) / $H }
-})
-$stream.Dispose()
-ConvertTo-Json -InputObject $lines -Compress -Depth 3"#;
-    let path = file.to_string_lossy().to_string();
-    let r = crate::kit::powershell(script, &[("FAIRY_IMG", &path)], std::time::Duration::from_secs(40));
-    let _ = std::fs::remove_file(&file);
-    let out = r.map_err(|e| if e.contains("no OCR language") { "这台电脑没装 OCR 语言包（设置 › 时间和语言 › 语言 里给中文或英文装上「光学字符识别」）".to_string() } else { format!("OCR 失败：{e}") })?;
-    let json = out.lines().map(str::trim).rfind(|l| l.starts_with('[') || l.starts_with('{')).unwrap_or("[]");
-    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("OCR 结果读不懂：{e}"))?;
-    let items = match v {
-        serde_json::Value::Array(a) => a,
-        serde_json::Value::Object(_) => vec![v],
-        _ => Vec::new(),
+fn windows_ocr(pixels: &[u8], w: u32, h: u32, format: BitmapPixelFormat) -> Result<Vec<Line>, String> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    let read = || -> windows::core::Result<Vec<Line>> {
+        static ENGINE: std::sync::OnceLock<OcrEngine> = std::sync::OnceLock::new();
+        let engine = match ENGINE.get() {
+            Some(engine) => engine,
+            None => {
+                let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
+                ENGINE.get_or_init(|| engine)
+            }
+        };
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(pixels)?;
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &writer.DetachBuffer()?, format, w as i32, h as i32, BitmapAlphaMode::Ignore,
+        )?;
+        let result = engine.RecognizeAsync(&bitmap)?.get()?;
+        let mut lines = Vec::new();
+        for line in result.Lines()? {
+            let mut words = line.Words()?.into_iter();
+            let Some(first) = words.next() else { continue };
+            let r = first.BoundingRect()?;
+            let (mut x, mut y, mut right, mut bottom) = (r.X, r.Y, r.X + r.Width, r.Y + r.Height);
+            for word in words {
+                let r = word.BoundingRect()?;
+                x = x.min(r.X);
+                y = y.min(r.Y);
+                right = right.max(r.X + r.Width);
+                bottom = bottom.max(r.Y + r.Height);
+            }
+            lines.push(Line {
+                text: line.Text()?.to_string_lossy(),
+                x: x as f64 / w as f64, y: y as f64 / h as f64,
+                w: (right - x) as f64 / w as f64, h: (bottom - y) as f64 / h as f64,
+            });
+        }
+        Ok(lines)
     };
-    Ok(items
-        .iter()
-        .map(|i| Line {
-            text: i["t"].as_str().unwrap_or_default().to_string(),
-            x: i["x"].as_f64().unwrap_or(0.0),
-            y: i["y"].as_f64().unwrap_or(0.0),
-            w: i["w"].as_f64().unwrap_or(0.0),
-            h: i["h"].as_f64().unwrap_or(0.0),
-        })
-        .collect())
+
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
+    let result = read();
+    unsafe { RoUninitialize() };
+    result.map_err(|e| {
+        // windows-rs represents a successful TryCreate returning null as an empty error.
+        if e.code().is_ok() {
+            "这台电脑没装 OCR 语言包（设置 › 时间和语言 › 语言 里给中文或英文装上「光学字符识别」）".into()
+        } else {
+            format!("OCR 失败：{e}")
+        }
+    })
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn platform(_png: &[u8]) -> Result<Vec<Line>, String> {
+fn platform(_img: &DynamicImage) -> Result<Vec<Line>, String> {
     Err("这个系统上没有 OCR".into())
 }
 
@@ -207,8 +248,15 @@ mod tests {
         let mut img = image::RgbaImage::from_pixel(900, 220, image::Rgba([255, 255, 255, 255]));
         let font = crate::kit::shots::font().expect("a CJK font");
         crate::kit::shots::text(&mut img, &font, (40.0, 40.0), "提交订单 Submit", 64.0, image::Rgba([0, 0, 0, 255]));
-        let lines = super::recognize(&image::DynamicImage::ImageRgba8(img)).unwrap();
-        println!("{lines:?}");
-        assert!(lines.iter().any(|l| l.text.contains("提交") && l.text.contains("Submit")));
+        let img = image::DynamicImage::ImageRgba8(img);
+        let check = |lines: Vec<super::Line>| {
+            assert!(lines.iter().any(|l| l.text.contains("提交") && l.text.contains("Submit") && l.w > 0. && l.h > 0.), "{lines:?}");
+        };
+        check(super::recognize(&img).unwrap());
+        // Black on white has the same bytes in RGBA and BGRA.
+        #[cfg(windows)]
+        check(super::recognize_bgra(&img).unwrap());
+        #[cfg(target_os = "macos")]
+        check(super::recognize(&image::DynamicImage::ImageRgb8(img.to_rgb8())).unwrap());
     }
 }
