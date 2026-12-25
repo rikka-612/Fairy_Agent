@@ -568,7 +568,7 @@ mod tests {
         cp.prepare(initial.clone());
         assert_eq!(cp.messages.len(), 7);
         let mut input = cp.messages.clone();
-        cp.todo.remind(&mut input, "浏览器", "");
+        cp.todo.remind(&mut input, Some("浏览器"), "");
         assert_eq!(json!(input).to_string().matches("未找到").count(), 1);
         cp.receive("继续", None);
         assert!(cp.todo.omni_receipts.is_empty());

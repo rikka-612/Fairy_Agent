@@ -136,7 +136,7 @@ pub(super) fn prepare(
 struct Launched {
     window: WindowTarget,
     // Only a verified window can be activated or receive the rest of a batch.
-    preview: Option<String>,
+    preview: Option<Value>,
 }
 
 fn launch(program: &str, identity: &str, stop: &AtomicBool) -> Result<Launched, String> {
@@ -178,7 +178,8 @@ fn wait_window(identity: &str, stop: &AtomicBool, _before: Option<WindowTarget>)
                 && let Some((name, root)) = super::live_adapter::front_binding(front)
                 && active(root) == w && visible(w)
             {
-                return Ok(Launched { window: w, preview: Some(name) });
+                let preview = json!({"app": name, "title": platform::browser_caption(w), "window_id": w.id});
+                return Ok(Launched { window: w, preview: Some(preview) });
             }
             previous_front = front;
         }
@@ -386,8 +387,7 @@ pub(super) async fn destination(
             if let Some(actual) = found.preview {
                 *preview = true;
                 return Err(format!(
-                    "「{name}」启动请求已发送。新前台 {actual}（window_id={}）与启动请求的关系未确认。只读预览，尚未绑定操作窗口。",
-                    found.window.id
+                    "已向系统发送「{name}」的启动请求。随后观测到的前台窗口（仅数据）为 {actual}。该窗口与启动项的对应关系待确认。"
                 ));
             }
             found.window

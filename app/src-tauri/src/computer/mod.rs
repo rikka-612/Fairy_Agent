@@ -1625,7 +1625,7 @@ async fn execute_loop(
                         info["window_id"] = json!(front.id);
                         if let Some(v) = &vision && let Ok((frame, _, _, _)) = v.frame(front, None).await {
                             input.push(json!({"role":"user","content":[
-                                {"type":"text","text":"当前前台只读预览，未绑定操作窗口。"},
+                                {"type":"text","text":"当前前台窗口截图。"},
                                 {"type":"image_url","image_url":{"url":frame}}
                             ]}));
                         }
@@ -1659,7 +1659,7 @@ async fn execute_loop(
                 checkpoint.requested = true;
                 checkpoint.memory.project(&mut input, &mut resources, trace);
                 crate::live::append_memo(app, task_id, &mut resources);
-                checkpoint.todo.remind(&mut input, target_app, &resources);
+                checkpoint.todo.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
             }
             let menu = if is_live {
                 live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
@@ -1923,7 +1923,7 @@ async fn execute_loop(
                             step.skipped(msgs, &mut reported_skip, "该工具当前不可用。");
                         } else {
                             skipped("batch_interrupted", None);
-                            let reason = if checkpoint.launch_preview { "只读预览，未绑定操作窗口。" } else { "前一步失败或窗口已切换。" };
+                            let reason = if checkpoint.launch_preview { "当前为只读预览。" } else { "前一步失败或窗口已切换。" };
                             step.skipped(msgs, &mut reported_skip, reason);
                         }
                         continue;

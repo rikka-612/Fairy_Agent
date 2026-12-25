@@ -149,7 +149,13 @@ impl Step {
 
     pub fn skipped(&self, messages: &mut Vec<Value>, reported: &mut Option<usize>, reason: &str) {
         if self.number == 0 || reported.replace(self.index) != Some(self.index) {
-            let scope = if self.number != 0 && self.number != self.total { "本步及后续步骤" } else { "" };
+            let scope = if self.number == 0 {
+                String::new()
+            } else if self.number != self.total {
+                "本步及后续步骤".into()
+            } else {
+                action(&self.call.json()["steps"][0]).map(|name| format!("{name} ")).unwrap_or_default()
+            };
             self.reply(messages, format!("{scope}未执行。{reason}"));
         }
     }
@@ -593,6 +599,18 @@ mod tests {
         let call = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"tool":"click","x":395,135}]}"#.into(), ..Default::default() };
         let error = dispatch(&[call], true)[0].args(&[]).unwrap_err();
         assert!(error.contains("JSON") && error.contains("column"));
+    }
+
+    #[test]
+    fn preview_receipt_distinguishes_launch_from_skipped_click() {
+        let call = ToolCall { name:"run_steps".into(), id:"open".into(),
+            args:json!({"steps":[{"tool":"switch_app","app_name":"Editor"},{"tool":"click","name":"搜索"}]}).to_string(),
+            ..Default::default() };
+        let batch = dispatch(&[call], true);
+        let mut messages = vec![];
+        batch[0].reply(&mut messages, "启动请求已发出。");
+        batch[1].skipped(&mut messages, &mut None, "当前为只读预览。");
+        assert_eq!(messages[0]["content"], "1/2 switch_app — 启动请求已发出。\n#2 click 未执行。当前为只读预览。");
     }
 
     #[test]

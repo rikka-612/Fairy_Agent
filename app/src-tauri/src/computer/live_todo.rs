@@ -114,8 +114,11 @@ impl Todo {
         }
     }
 
-    pub(crate) fn remind(&self, input: &mut Vec<Value>, app: &str, resources: &str) {
-        let mut body = format!("【Live 任务状态】绑定窗口 {app}。{resources}\n");
+    pub(crate) fn remind(&self, input: &mut Vec<Value>, app: Option<&str>, resources: &str) {
+        let mut body = match app {
+            Some(app) => format!("【Live 任务状态】绑定窗口 {app}。{resources}\n"),
+            None => format!("【Live 任务状态】启动请求已发出，当前为只读预览，尚未选择操作窗口。{resources}\n"),
+        };
         let items = self.items.0.lock().unwrap();
         body.push_str(&self.shared);
         if !self.other_tasks.is_empty() {
@@ -124,8 +127,7 @@ impl Todo {
         body.push_str(&format!("当前任务 {}\n", self.task));
         for i in items.iter() {
             let label = match i.status {
-                Status::Pending if !self.omni_receipts.is_empty() => "整项要求（含已执行部分）",
-                Status::Pending => "pending",
+                Status::Pending => "完整要求（进度见操作回执）",
                 Status::Withdraw => "用户已撤销",
                 Status::Unmet => "用户已同意不做",
             };
@@ -240,6 +242,18 @@ mod tests {
         assert!(!note.contains("body omitted") && !note.contains("inline-image:"));
     }
 
+
+    #[test]
+    fn launch_preview_describes_the_request_without_binding_the_desktop() {
+        let todo = Todo::default();
+        todo.items.apply(Changes { add: vec!["打开应用并搜索".into()], ..Default::default() });
+        let mut input = vec![];
+        todo.remind(&mut input, None, "实际前台窗口");
+        let text = input[0]["content"].as_str().unwrap();
+        assert!(text.contains("启动请求已发出") && text.contains("实际前台窗口"));
+        assert!(text.contains("完整要求") && !text.contains("绑定窗口"));
+        assert_eq!(todo.items.pending(), "打开应用并搜索");
+    }
 
     #[test]
     fn user_agreed_omissions_keep_their_reason_and_the_actual_result() {

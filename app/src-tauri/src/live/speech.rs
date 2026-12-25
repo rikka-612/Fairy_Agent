@@ -789,7 +789,7 @@ mod tests {
         assert_eq!(run.direct.calls.len(), 1);
         assert_eq!(s.jobs.len(),1);
         let mut input = Vec::new();
-        run.checkpoint.todo.remind(&mut input,"桌面","");
+        run.checkpoint.todo.remind(&mut input, Some("桌面"), "");
         assert!(input[0]["content"].as_str().unwrap().contains("打开 Chrome，访问文档"));
     }
 
@@ -1024,7 +1024,7 @@ mod tests {
         assert_eq!(next.checkpoint.todo.task, 1);
         assert_eq!(next.goal, "改成 PDF");
         let mut input = vec![];
-        next.checkpoint.todo.remind(&mut input, "PowerPoint", "");
+        next.checkpoint.todo.remind(&mut input, Some("PowerPoint"), "");
         assert!(!input[0]["content"].as_str().unwrap().contains("已完成"));
     }
 
@@ -1156,7 +1156,7 @@ mod tests {
         s.resolve_voice(next.id, Ok(r#"{"create":["点击登录按钮"]}"#));
         let task = s.poll().unwrap();
         let mut input = vec![];
-        task.checkpoint.todo.remind(&mut input, "Edge", "");
+        task.checkpoint.todo.remind(&mut input, Some("Edge"), "");
         let text = input[0]["content"].as_str().unwrap();
         assert!(text.find("打开清华油箱").unwrap() < text.find("打开了什么").unwrap());
         assert!(text.find("打开了什么").unwrap() < text.find("直接点登录").unwrap());

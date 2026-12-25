@@ -42,7 +42,7 @@ impl Parallel {
         } else {
             format!("千问正在执行 {pending}。从本轮操作前开始，包含千问正在尝试的动作。")
         };
-        checkpoint.todo.remind(&mut input, target, "");
+        checkpoint.todo.remind(&mut input, Some(target), "");
         let menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         let prompt = format!("你是执行 Agent。{origin}交接时框架会自动读取最新窗口画面和控件。\
             请预先给出以此为起点可以确定且不依赖新画面的实际工具调用。可以预写一系列操作，包含千问可能做的部分和交接后的部分。\
