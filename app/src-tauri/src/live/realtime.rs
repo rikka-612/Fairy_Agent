@@ -165,6 +165,18 @@ pub(crate) struct Report {
     pub handoff: bool,
 }
 
+impl Report {
+    fn reviewed(self, choice: Option<&Value>) -> Self {
+        if choice.is_some_and(|v| v == "未完成") {
+            return Self {
+                handoff: true,
+                result: "SystemOne 对照原要求、实际输入和当前画面文字，判断任务未完成。".into(),
+            };
+        }
+        self
+    }
+}
+
 fn final_message(output: &Value) -> Option<Report> {
     if output.as_array()?.iter().any(|item| item["type"] == "function_call") {
         return None;
@@ -181,16 +193,53 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
     }})
 }
 
-pub(super) fn local_settings(goal: &str) -> Value {
+// Image turns expire from the realtime conversation. Keep the ordered inputs
+// with the goal, including repeated clicks and differences between request and hit.
+fn task_state(goal: &str, receipts: &[Value]) -> Value {
+    let inputs: Vec<_> = receipts.iter().map(|r| {
+        let mut input = json!({"tool":r["tool"],"args":r["args"],"result":r["result"]});
+        if let Some(label) = r["control"].get("label") {
+            input["实际目标"] = label.clone();
+        }
+        input
+    }).collect();
+    json!({"用户要求":goal, "输入记录（时间正序）":inputs})
+}
+
+fn completion_state(goal: &str, receipts: &[Value], text: Vec<String>) -> Value {
+    let targets: Vec<_> = receipts.iter().map(|r| {
+        r["control"].get("label").cloned().unwrap_or_else(|| json!({"tool":r["tool"],"args":r["args"]}))
+    }).collect();
+    json!({"画面OCR":text,"用户要求（语音转写，可能有同音字）":goal,"实际点击或操作的目标（时间正序）":targets})
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+async fn check_completion(
+    app: &tauri::AppHandle, trace: crate::live::trace::Trace<'_>, goal: &str,
+    receipts: &[Value], read: crate::computer::live_vision::ClickRead,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    let st = app.state::<crate::App>();
+    let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned().ok_or("未配置 SystemOne")?;
+    let (lines, _) = read.text.await.map_err(|e| e.to_string())??;
+    let state = completion_state(goal, receipts, lines.into_iter().map(|l| l.text).collect());
+    let question = ("completion", "根据实际点击或操作的目标及顺序，并结合画面，用户的要求是否全部完成？",
+        json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
+    let answer = st.llm.system_choices(&route, trace, &[question], Value::String(state.to_string())).await?;
+    Ok(answer["completion"].clone())
+}
+
+pub(super) fn local_settings(state: &Value) -> Value {
     visual_settings(
         format!("你是 Fairy，正在操作当前窗口。你可按文字或语义描述点击、按方向滚动或按名称切换应用，每次会收到回执和新画面。\
             执行 Agent 可以使用键盘、鼠标和应用工具，正在同时预写步骤，交接前不会操作。\
-            update_tasks 可以报告进度继续看画面，handoff=true 会交给执行 Agent 完成剩余任务。\
-            纯文字是整个任务的最终结果，会立即结束任务，文字里的操作不会执行。\n用户要求：{goal}"),
+            操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
+            update_tasks 可以报告进度继续看画面，handoff=true 会把当前情况和操作记录交给执行 Agent 继续处理。\
+            纯文字表示你判断用户的整项要求已达成，文字里的操作不会执行。\n任务上下文：{state}"),
         json!([click(),scroll(),switch_app(),{"type":"function","function":{
             "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
             "parameters":{"type":"object","properties":{
-                "result":{"type":"string","description":"当前进度、已执行的操作或遇到的问题"},
+                "result":{"type":"string","description":"当前实际结果、尚未完成的要求或遇到的问题"},
                 "handoff":{"type":"boolean","description":"交给执行 Agent 继续处理"}
             },"required":["result"]}
         }}]),
@@ -245,16 +294,13 @@ pub(crate) async fn local(
     }
     let settings = if delegated.is_some() {
         watch_settings(goal)
-    } else if !desktop.history.is_empty() {
-        local_settings(&format!("{goal}\n你刚才在这个任务中已经执行的操作和回执（时间正序）：{}。\
-            第一帧是这些操作之后的画面，接着处理剩余部分。", json!(desktop.history)))
     } else {
-        let previous = desktop.receipt.lock().unwrap();
-        if previous.is_null() {
-            local_settings(goal)
-        } else {
-            local_settings(&format!("{goal}\n上次操作回执：{previous}"))
+        let mut state = task_state(goal, desktop.history);
+        if desktop.history.is_empty() {
+            let previous = desktop.receipt.lock().unwrap();
+            if !previous.is_null() { state["上次操作回执"] = previous.clone(); }
         }
+        local_settings(&state)
     };
     send!(settings);
     // The realtime transport commits a JPEG together with an audio buffer.
@@ -315,6 +361,16 @@ pub(crate) async fn local(
             return Ok(Report { result, handoff: false });
         }
         if let Some(report) = final_message(&response["output"]) {
+            if desktop.history.len() > 1 && let Some(read) = read {
+                let started = std::time::Instant::now();
+                let verdict = tokio::select! {
+                    _ = until_stopped(stop) => return Err("已停止".into()),
+                    v = check_completion(app, trace, goal, desktop.history, read) => v,
+                };
+                trace.event("omni_completion", json!({"duration_ms":started.elapsed().as_millis(),
+                    "choice":verdict.as_ref().ok(),"error":verdict.as_ref().err()}));
+                return Ok(report.reviewed(verdict.as_ref().ok()));
+            }
             return Ok(report);
         }
         for item in response["output"].as_array().into_iter().flatten() {
@@ -329,10 +385,11 @@ pub(crate) async fn local(
                 }
                 live::step(app, key, &report.result, None);
                 live::step(app, key, &report.result, Some(true));
-                send!(output(&item["call_id"], json!({"progress":report.result})));
+                send!(output(&item["call_id"], json!({"progress":report.result,
+                    "任务上下文":task_state(goal, desktop.history)})));
                 continue;
             }
-            let result = match direct_call(item) {
+            let mut result = match direct_call(item) {
                 Ok(Some(mut call)) => {
                     call.read = read.take();
                     call.apply(app, key, stop, goal, desktop).await?;
@@ -342,6 +399,7 @@ pub(crate) async fn local(
                 Ok(None) => json!({"error":"未知工具"}),
                 Err(error) => json!({"error":error}),
             };
+            result["任务上下文"] = task_state(goal, desktop.history);
             send!(output(&item["call_id"], result));
         }
     }
@@ -411,6 +469,44 @@ impl DirectCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_state_keeps_the_actual_sequence_and_requested_targets() {
+        let click = json!({"tool":"click","args":{"name":"下一页"},"control":{"label":"1"},
+            "result":"click 前台 已发送","ok":true});
+        let receipts = [
+            click.clone(), click,
+            json!({"tool":"scroll","args":{"direction":"down"},"result":"已滚动"}),
+            json!({"tool":"click","args":{"name":"返回"},"control":{"label":"返回"},"result":"已发送"}),
+        ];
+        let state = task_state("翻到第二页再返回", &receipts);
+        let inputs = &state["输入记录（时间正序）"];
+        assert_eq!(inputs.as_array().unwrap().len(), 4);
+        assert_eq!(inputs[0]["args"]["name"], "下一页");
+        assert_eq!(inputs[0]["实际目标"], "1");
+        assert_eq!(inputs[0], inputs[1]);
+        assert_eq!(inputs[2]["args"]["direction"], "down");
+        assert_eq!(inputs[3]["实际目标"], "返回");
+        assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains("翻到第二页再返回"));
+
+        let review = completion_state("翻到第二页再返回", &receipts, vec!["第 1 页".into()]);
+        assert_eq!(review["画面OCR"], json!(["第 1 页"]));
+        assert_eq!(review["实际点击或操作的目标（时间正序）"],
+            json!(["1","1",{"tool":"scroll","args":{"direction":"down"}},"返回"]));
+    }
+
+    #[test]
+    fn only_explicit_incompletion_overrides_a_final_message() {
+        let report = || Report { result: "已完成".into(), handoff: false };
+        for choice in [None, Some(json!("不确定")), Some(json!("已完成")), Some(Value::Null)] {
+            let result = report().reviewed(choice.as_ref());
+            assert!(!result.handoff);
+            assert_eq!(result.result, "已完成");
+        }
+        let next = report().reviewed(Some(&json!("未完成")));
+        assert!(next.handoff);
+        assert!(next.result.contains("未完成"));
+    }
 
     #[test]
     fn delegated_action_is_bound_before_watching_and_uses_the_same_parameters() {

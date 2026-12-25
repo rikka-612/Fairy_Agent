@@ -741,14 +741,14 @@ mod tests {
 
     #[test]
     fn omni_exposes_the_same_desktop_and_task_tools_in_both_sessions() {
-        for settings in [omni_settings(), realtime::local_settings("本轮目标")] {
+        for settings in [omni_settings(), realtime::local_settings(&json!({"用户要求":"本轮目标"}))] {
             let mut names = settings["session"]["tools"].as_array().unwrap().iter()
                 .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
             names.sort();
             assert_eq!(names, ["click","scroll","switch_app","update_tasks"]);
         }
         assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
-        assert!(realtime::local_settings("本轮目标")["session"]["turn_detection"].is_null());
+        assert!(realtime::local_settings(&json!({"用户要求":"本轮目标"}))["session"]["turn_detection"].is_null());
     }
 
     #[test]
@@ -774,7 +774,7 @@ mod tests {
     #[test]
     fn parallel_voice_actions_share_one_original_goal_and_clean_driver_arguments() {
         let voice = omni_settings();
-        let local = realtime::local_settings("目标");
+        let local = realtime::local_settings(&json!({"用户要求":"目标"}));
         for (i, (name, params)) in [
             ("click", json!({"name":"目录"})),
             ("scroll", json!({"direction":"down","amount":2})),

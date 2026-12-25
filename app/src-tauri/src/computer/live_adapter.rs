@@ -383,6 +383,9 @@ async fn run_omni(
     }
     if run.omni {
         let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
+        crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
+            json!({"handoff":report.handoff,"inputs":desktop.history.len()}),
+            || json!({"goal":run.goal,"result":report.result}));
         if !report.handoff { return Ok(Some(report.result)); }
         run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.result));
     }
