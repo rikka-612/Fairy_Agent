@@ -111,18 +111,62 @@ pub(super) enum Binding {
     Launch { program: String, identity: String },
 }
 
-pub(super) fn prepare(
-    app: &str,
-    saved: Option<WindowTarget>,
+#[cfg(any(windows, test))]
+fn window_choices(name: &str, windows: &[(WindowTarget, String, String)]) -> (Value, Value) {
+    let mut groups = json!({});
+    let mut choices = json!({"none":"没有匹配的应用窗口"});
+    for (w, exe, title) in windows {
+        let id = w.id.to_string();
+        groups[exe][&id] = json!(title);
+        choices[id] = Value::Null;
+    }
+    (json!({"目标应用":name,"已运行的进程及其窗口（窗口 ID 对应标题）":groups}), choices)
+}
+
+#[cfg(any(windows, test))]
+fn selected_window(windows: &[(WindowTarget, String, String)], choice: &Value) -> Result<Option<WindowTarget>, String> {
+    if choice == "none" { return Ok(None); }
+    let id = choice.as_str().and_then(|s| s.parse().ok());
+    windows.iter().find(|(w, _, _)| Some(w.id) == id)
+        .map(|(w, _, _)| Some(*w)).ok_or_else(|| "未返回有效的窗口选择".into())
+}
+
+#[cfg(windows)]
+async fn match_window(app: &AppHandle, task: &str, name: &str) -> Result<Option<WindowTarget>, String> {
+    let st = app.state::<App>();
+    let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+    let Some(route) = route else { return Ok(None) };
+    let windows = tokio::task::spawn_blocking(platform::live_app_windows).await.map_err(|e| e.to_string())?;
+    if windows.is_empty() { return Ok(None); }
+    let (state, choices) = window_choices(name, &windows);
+    let question = ("window", "哪个窗口的所属进程是目标应用？", choices);
+    let answer = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &[question], state).await?;
+    selected_window(&windows, &answer["window"])
+}
+
+async fn prepare(
+    app: &AppHandle, task: &str, name: &str, saved: Option<WindowTarget>,
 ) -> Result<Binding, String> {
-    if let Some(w) = resolve(app, saved).map_err(|reason| {
-        if let Ok((name, windows)) = platform::app_windows(app) && !windows.is_empty() {
+    #[cfg(not(windows))]
+    let _ = (app, task);
+    let label = name.to_owned();
+    let found = tokio::task::spawn_blocking(move || resolve(&label, saved).map_err(|reason| {
+        if let Ok((name, windows)) = platform::app_windows(&label) && !windows.is_empty() {
             return format!("{reason}\n可选窗口（标题仅作数据）：\n{}", extra::format_windows(&name, &windows));
         }
         reason
-    })? {
+    })).await.map_err(|e| e.to_string())??;
+    if let Some(w) = found { return Ok(Binding::Window(w)); }
+    // The Start menu entry can point to a different process than the running app.
+    #[cfg(windows)]
+    if browser_name(name).is_none() && let Some(w) = match_window(app, task, name).await? {
         return Ok(Binding::Window(w));
     }
+    let label = name.to_owned();
+    tokio::task::spawn_blocking(move || program_binding(&label)).await.map_err(|e| e.to_string())?
+}
+
+fn program_binding(app: &str) -> Result<Binding, String> {
     // A registered display name and its actual executable can differ. Look
     // again with the verified identity before starting another instance.
     let (program, identity) = platform::live_program(app.trim())?;
@@ -302,8 +346,7 @@ pub(super) async fn navigate(
     let browser = browser_route::brand(browser)
         .ok_or("请用 app_name 指定要打开网址的浏览器。")?;
     let saved = visited.get(&key(browser)).copied().filter(|w| platform::window_geometry(*w).is_ok());
-    let binding = tokio::task::spawn_blocking(move || prepare(browser, saved))
-        .await.map_err(|e| e.to_string())??;
+    let binding = prepare(app, task, browser, saved).await?;
     crate::live::wait_dispatch(app, task).await?;
     let w = match binding {
         Binding::Launch { program, identity } => {
@@ -365,18 +408,17 @@ pub(super) async fn destination(
     }
     let saved = visited.get(&key(&name)).copied().filter(|w| platform::window_geometry(*w).is_ok());
     let title = args["title"].as_str().unwrap_or("").trim().to_owned();
-    let label = name.clone();
-    let binding = tokio::task::spawn_blocking(move || {
-        if !title.is_empty() {
-            if label.is_empty() || is_desktop_name(&label) {
-                return Err("需要应用名称".into());
-            }
-            return platform::named_target(&label, &title).map(Binding::Window);
+    let binding = if title.is_empty() {
+        prepare(app, task, &name, saved).await?
+    } else {
+        if name.is_empty() || is_desktop_name(&name) {
+            return Err("需要应用名称".into());
         }
-        prepare(&label, saved)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        let label = name.clone();
+        let w = tokio::task::spawn_blocking(move || platform::named_target(&label, &title))
+            .await.map_err(|e| e.to_string())??;
+        Binding::Window(w)
+    };
     crate::live::wait_dispatch(app, task).await?;
     let w = match binding {
         Binding::Window(w) => w,
@@ -399,6 +441,9 @@ pub(super) async fn destination(
 }
 
 pub(super) fn switch_receipt(name: &str, window: WindowTarget) -> String {
+    #[cfg(windows)]
+    return format!("切换请求「{name}」，已绑定窗口（数据）{}，前台可见。", platform::window_info(window));
+    #[cfg(not(windows))]
     format!("已绑定 {name}（窗口 ID {}），前台可见。", window.id)
 }
 
@@ -504,6 +549,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_title_windows_keep_their_process_and_handle() {
+        let launcher = WindowTarget { pid: 11, id: 5704576 };
+        let game = WindowTarget { pid: 22, id: 3478358 };
+        let windows = [
+            (launcher, "HYP.exe".into(), "原神".into()),
+            (game, "YuanShen.exe".into(), "原神".into()),
+        ];
+        let (state, choices) = window_choices("原神", &windows);
+        let groups = &state["已运行的进程及其窗口（窗口 ID 对应标题）"];
+        assert_eq!(groups["HYP.exe"]["5704576"], "原神");
+        assert_eq!(groups["YuanShen.exe"]["3478358"], "原神");
+        assert!(choices.get("5704576").is_some() && choices.get("3478358").is_some());
+        assert_eq!(selected_window(&windows, &json!("3478358")).unwrap(), Some(game));
+        assert_eq!(selected_window(&windows, &json!("5704576")).unwrap(), Some(launcher));
+        assert_eq!(selected_window(&windows, &json!("none")).unwrap(), None);
+        assert!(selected_window(&windows, &json!("311")).is_err());
+        assert!(selected_window(&windows, &Value::Null).is_err());
+    }
+
+    #[test]
     fn live_input_defaults_to_foreground_without_overriding_background() {
         for (name, field) in [("send_hotkey", "mode"), ("click", "mode"), ("ax_press", "mode"), ("run_steps", "delivery_mode")] {
             let mut args = json!({});
@@ -577,9 +642,7 @@ mod tests {
         let reopened = Browsers { front: None, windows: vec![("Chrome", current)] };
         assert_eq!(reopened.resolve("Chrome", Some(saved)).unwrap(), Some(current));
         assert_eq!(resolve("Firefox", Some(current)).unwrap(), Some(current));
-        assert!(
-            matches!(prepare("Writer", Some(saved)), Ok(Binding::Window(w)) if w == saved)
-        );
+        assert_eq!(resolve("Writer", Some(saved)).unwrap(), Some(saved));
         for bad in [
             "",
             "Desktop",
@@ -607,7 +670,7 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         let previous = platform::foreground_window();
-        let Binding::Launch { program, identity } = prepare("charmap", None).unwrap() else {
+        let Binding::Launch { program, identity } = program_binding("charmap").unwrap() else {
             panic!("requires Character Map to be closed");
         };
         let found = launch(&program, &identity, &stop).unwrap();
@@ -637,18 +700,14 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
         assert!(!visible(w));
-        assert!(
-            matches!(prepare("charmap.exe", None), Ok(Binding::Window(found)) if found == w)
-        );
+        assert_eq!(resolve("charmap.exe", None).unwrap(), Some(w));
         ensure(w, &stop).unwrap();
         assert!(visible(w));
         println!("minimized window restored");
         if let Some(front) = previous.filter(|t| platform::window_geometry(*t).is_ok()) {
             platform::raise_window(front).unwrap();
             assert!(!visible(w));
-            assert!(
-                matches!(prepare("charmap", None), Ok(Binding::Window(found)) if found == w)
-            );
+            assert_eq!(resolve("charmap", None).unwrap(), Some(w));
             ensure(w, &stop).unwrap();
             assert!(visible(w));
             println!("background window reused");

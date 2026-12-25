@@ -1,5 +1,5 @@
-//! Resolve Live requests to a real GUI application. Never run a command line,
-//! search the working directory, or use document/webpage titles as app names.
+//! Resolve Live requests to a real GUI application. Window titles are data,
+//! never executable names or command lines.
 use super::*;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{
@@ -44,28 +44,34 @@ fn app_id(pid: u32) -> Option<String> {
     }
 }
 
+fn app_window(w: &EnumEntry) -> Option<WindowTarget> {
+    if super::super::browser_route::brand(&w.exe).is_some() { return None; }
+    let hwnd = HWND(w.hwnd as *mut _);
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n]);
+    // Explorer also owns the desktop and taskbar, even with no folders open.
+    if (w.exe.eq_ignore_ascii_case("explorer.exe") && !matches!(class.as_str(), "CabinetWClass" | "ExploreWClass"))
+        || class.to_ascii_lowercase().contains("splash")
+        || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok()
+    {
+        return None;
+    }
+    checked_pin(i64::from(w.pid), w.hwnd as i64)
+}
+
 pub(in crate::computer) fn live_target(app: &str) -> Option<WindowTarget> {
     let exe = executable(app);
-    enum_visible_windows().into_iter().find_map(|w| {
-        let hwnd = HWND(w.hwnd as *mut _);
-        if super::super::browser_route::brand(&w.exe).is_some()
-            || !(matches_exe(&exe, &w.exe)
-                || app_id(content_pid(hwnd, w.pid)).is_some_and(|id| id.eq_ignore_ascii_case(app)))
-        {
-            return None;
-        }
-        let mut class = [0u16; 128];
-        let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..n]);
-        // Explorer also owns the desktop and taskbar, even with no folders open.
-        if (exe == "explorer.exe" && !matches!(class.as_str(), "CabinetWClass" | "ExploreWClass"))
-            || class.to_ascii_lowercase().contains("splash")
-            || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok()
-        {
-            return None;
-        }
-        checked_pin(i64::from(w.pid), w.hwnd as i64)
-    })
+    enum_visible_windows().into_iter().filter(|w| {
+        matches_exe(&exe, &w.exe) || app_id(content_pid(HWND(w.hwnd as *mut _), w.pid))
+            .is_some_and(|id| id.eq_ignore_ascii_case(app))
+    }).find_map(|w| app_window(&w))
+}
+
+pub(in crate::computer) fn live_app_windows() -> Vec<(WindowTarget, String, String)> {
+    enum_visible_windows().into_iter().filter_map(|w| {
+        Some((app_window(&w)?, w.exe, w.title))
+    }).collect()
 }
 
 fn registered(exe: &str) -> Option<PathBuf> {

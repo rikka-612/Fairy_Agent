@@ -377,7 +377,7 @@ fn find_window(app_name: &str) -> Option<EnumEntry> {
 
 #[path = "win_live_apps.rs"]
 mod live_apps;
-pub(super) use live_apps::{launch_live, live_program, live_target};
+pub(super) use live_apps::{launch_live, live_app_windows, live_program, live_target};
 
 // Suggestions only. named_target still resolves the chosen title against
 // fresh windows, never against an executable guessed from a page title.
