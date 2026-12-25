@@ -5,7 +5,7 @@ use crate::kit::ocr::Line;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Hit<'a> {
     pub label: &'a str,
-    line: &'a str,
+    pub line: &'a str,
     pub x: f64,
     pub y: f64,
     height: f64,
@@ -27,36 +27,26 @@ pub(super) fn candidates<'a>(lines: &'a [Line], name: &str) -> Vec<Hit<'a>> {
                 line.x + line.w * (first + end) as f64 / (2. * len as f64)
             }
         };
-        let hit = Hit {
-            line: &line.text,
-            label: &line.text,
-            x: line.x + line.w / 2.,
-            y: line.y + line.h / 2.,
-            height: line.h,
-            matched: false,
-        };
-        if !query.is_empty() && text.contains(&query) {
-            for (first, (byte, _)) in text.char_indices().enumerate() {
-                if text[byte..].starts_with(&query) {
-                    hits.push(Hit {
-                        x: position(first, first + query_len),
-                        matched: true,
-                        ..hit
-                    });
+        let mut push = |label: &'a str, first, end, matched| hits.push(Hit {
+            line: &line.text, label, matched, x: position(first, end),
+            y: line.y + line.h / 2., height: line.h,
+        });
+        // A substring locates a point, not a label. Keep the original word
+        // and the other candidates on the same OCR line.
+        let mut chars = text.char_indices().enumerate();
+        let mut first = 0;
+        let mut covered = 0;
+        for word in line.text.split_whitespace() {
+            let end = first + word.chars().flat_map(char::to_lowercase).count();
+            for (start, (byte, _)) in chars.by_ref().take(end - first) {
+                if query_len != 0 && text[byte..].starts_with(&query) {
+                    covered = start + query_len;
+                    let label = if covered <= end { word } else { line.text.as_str() };
+                    push(label, start, covered, true);
                 }
             }
-        } else {
-            // Give SystemOne the OCR words as individual targets with the full line for context.
-            let mut first = 0;
-            for word in line.text.split_whitespace() {
-                let end = first + word.chars().flat_map(char::to_lowercase).count();
-                hits.push(Hit {
-                    x: position(first, end),
-                    label: word,
-                    ..hit
-                });
-                first = end;
-            }
+            if covered <= first { push(word, first, end, false); }
+            first = end;
         }
     }
     hits
@@ -108,7 +98,8 @@ pub(super) fn labels(hits: &[Hit<'_>], geometry: WindowGeometry) -> Vec<(usize, 
                 .map(|p| p.label)
                 .collect::<Vec<_>>()
                 .join("、");
-            let mut label = format!("屏幕文字 {} {}", hit.label, ordinal(hits, i));
+            let mut label = format!("屏幕文字「{}」 位置({:.1}%,{:.1}%) {}",
+                hit.label, hit.x * 100., hit.y * 100., ordinal(hits, i));
             if hit.label != hit.line {
                 label.push_str(&format!(" 所在行「{}」", hit.line));
             }
@@ -172,8 +163,9 @@ mod tests {
         ];
         let lines = [l];
         let hits = candidates(&lines, "下一页");
-        assert!(hits[0].matched);
-        assert!((hits[0].x - 0.75).abs() < 1e-6);
+        assert_eq!(hits[0].label, "Go");
+        assert!(hits[1].matched);
+        assert!((hits[1].x - 0.75).abs() < 1e-6);
         assert!((candidates(&lines, "g O")[0].x - 0.05).abs() < 1e-6);
         assert!(!candidates(&lines, "翻页")[0].matched);
     }
@@ -189,8 +181,18 @@ mod tests {
         assert_eq!(hits[3].label, "下一页");
         assert!((hits[3].x - 0.75).abs() < 1e-6);
         let direct = candidates(&lines, "下一页");
-        assert!(direct[0].matched);
-        assert_eq!(hits[3].x, direct[0].x);
+        assert!(direct[3].matched);
+        assert_eq!(hits[3].x, direct[3].x);
+    }
+
+    #[test]
+    fn substring_does_not_hide_other_buttons_or_replace_the_recognized_word() {
+        let lines = [line("是否保存 不保存 取消", 0., 0.)];
+        let hits = candidates(&lines, "否");
+        assert_eq!(hits.iter().map(|h| h.label).collect::<Vec<_>>(), ["是否保存", "不保存", "取消"]);
+        assert_eq!(hits[1].line, "是否保存 不保存 取消");
+        let lines = [line("UID: 123", 0., 0.)];
+        assert_eq!(candidates(&lines, "d")[0].label, "UID:");
     }
 
     #[test]

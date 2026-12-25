@@ -12,7 +12,8 @@ use tokio::{sync::watch, task::JoinHandle};
 
 /// The driver's timing spans all prefixes of one UI call.
 #[derive(Default)]
-pub(super) struct Cadence {
+pub(super) struct Cadence<'a> {
+    pub goal: &'a str,
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
     pub previous_click: Option<Value>,

@@ -2,6 +2,10 @@
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
 use super::{Observation, WindowGeometry, WindowTarget, actions, platform};
 use crate::{kit::ocr, live::trace::Trace};
+#[cfg(windows)]
+use crate::kit::ocr::recognize_bgra as screen_text;
+#[cfg(target_os = "macos")]
+use crate::kit::ocr::recognize as screen_text;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, GenericImage};
 use serde_json::{Value, json};
@@ -291,15 +295,20 @@ impl Vision {
         Some((Self::preview(&image, 512)?, ClickFrame { target, geometry, image }))
     }
 
+    // A direct action may have opened or dismissed a dialog. Read the new
+    // foreground without starting another click or encoding a preview.
+    pub(crate) async fn foreground_text(&self) -> Result<Vec<ocr::Line>, String> {
+        let target = platform::foreground_window().filter(|w| w.pid != i64::from(std::process::id()))
+            .ok_or("没有可读取的前台窗口")?;
+        self.read_frame(target, Some(Instant::now()), |_, image, _, _| screen_text(&image)).await
+    }
+
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
         use tauri::Manager;
         let ClickFrame { target, geometry, image } = frame;
         let text = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
-            #[cfg(windows)]
-            let lines = ocr::recognize_bgra(&image)?;
-            #[cfg(target_os = "macos")]
-            let lines = ocr::recognize(&image)?;
+            let lines = screen_text(&image)?;
             Ok((lines, start.elapsed().as_millis()))
         });
         let controls = app.state::<crate::App>().turn_cfg.lock().unwrap().providers.get("systemone").map(|_| {

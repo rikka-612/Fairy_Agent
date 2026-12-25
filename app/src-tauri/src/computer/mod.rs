@@ -1826,7 +1826,7 @@ async fn execute_loop(
                     .map(|_|snapshot_id);
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
-                let mut cadence = live_stream::Cadence::default();
+                let mut cadence = live_stream::Cadence { goal, ..Default::default() };
                 let mut pending = if let Some(mut batch)=resume {
                     let tail=batch.resume();
                     outputs=batch.outputs;

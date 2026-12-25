@@ -364,6 +364,7 @@ async fn run_omni(
     run: &mut crate::live::Run,
     switched: &mut Option<(String, WindowTarget)>,
 ) -> Result<Option<String>, String> {
+    use crate::live::realtime;
     let mut desktop = OmniDesktop {
         target: run.checkpoint.turn.focus,
         frame: None,
@@ -374,21 +375,23 @@ async fn run_omni(
         history: &mut run.checkpoint.todo.omni_receipts,
     };
     let direct = std::mem::take(&mut run.direct);
-    if !direct.calls.is_empty() {
-        let mut results = Vec::new();
-        for call in direct.calls {
-            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
-        }
-        if direct.standalone { return Ok(Some(results.join("\n"))); }
+    let mut results = Vec::new();
+    for call in direct.calls {
+        results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
     }
-    if run.omni {
-        let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
-        crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
-            json!({"handoff":report.handoff,"inputs":desktop.history.len()}),
-            || json!({"goal":run.goal,"result":report.result}));
-        if !report.handoff { return Ok(Some(report.result)); }
-        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.result));
-    }
+    let report = if direct.standalone {
+        let report = realtime::Report { result: results.join("\n"), handoff: false };
+        realtime::review_completion(app, &run.key, &run.stop, &run.goal, desktop.history, report, None).await?
+    } else if run.omni {
+        realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?
+    } else {
+        return Ok(None);
+    };
+    crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
+        json!({"handoff":report.handoff,"inputs":desktop.history.len()}),
+        || json!({"goal":run.goal,"result":report.result}));
+    if !report.handoff { return Ok(Some(report.result)); }
+    run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.result));
     Ok(None)
 }
 

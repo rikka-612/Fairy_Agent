@@ -174,7 +174,7 @@ impl Report {
         if choice.is_some_and(|v| v == "未完成") {
             return Self {
                 handoff: true,
-                result: "SystemOne 对照原要求、实际输入和当前画面文字，判断任务未完成。".into(),
+                result: format!("{}\nSystemOne 判断任务未完成。", self.result),
             };
         }
         self
@@ -205,32 +205,56 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         if let Some(label) = r["control"].get("label") {
             input["实际目标"] = label.clone();
         }
+        if let Some(role) = r["control"].get("role") {
+            input["role"] = role.clone();
+        }
+        if let Some(line) = r["control"].get("ocr_line") {
+            input["所在行"] = line.clone();
+        }
         input
     }).collect();
     json!({"用户要求":goal, "输入记录（时间正序）":inputs})
 }
 
-fn completion_state(goal: &str, receipts: &[Value], text: Vec<String>) -> Value {
-    let targets: Vec<_> = receipts.iter().map(|r| {
-        r["control"].get("label").cloned().unwrap_or_else(|| json!({"tool":r["tool"],"args":r["args"]}))
-    }).collect();
-    json!({"画面OCR":text,"用户要求（语音转写，可能有同音字）":goal,"实际点击或操作的目标（时间正序）":targets})
+fn completion_state(goal: &str, receipts: &[Value], report: &str, text: Result<Vec<String>, String>) -> Value {
+    let mut state = task_state(goal, receipts);
+    state["执行报告"] = json!(report);
+    match text {
+        Ok(lines) => state["操作后的前台画面OCR"] = json!(lines),
+        Err(error) => state["画面读取失败"] = json!(error),
+    }
+    state
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-async fn check_completion(
-    app: &tauri::AppHandle, trace: crate::live::trace::Trace<'_>, goal: &str,
-    receipts: &[Value], read: crate::computer::live_vision::ClickRead,
-) -> Result<Value, String> {
+pub(crate) async fn review_completion(
+    app: &tauri::AppHandle, key: &str, stop: &std::sync::atomic::AtomicBool, goal: &str,
+    receipts: &[Value], report: Report, read: Option<crate::computer::live_vision::ClickRead>,
+) -> Result<Report, String> {
     use tauri::Manager;
-    let st = app.state::<crate::App>();
-    let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned().ok_or("未配置 SystemOne")?;
-    let (lines, _) = read.text.await.map_err(|e| e.to_string())??;
-    let state = completion_state(goal, receipts, lines.into_iter().map(|l| l.text).collect());
-    let question = ("completion", "根据实际点击或操作的目标及顺序，并结合画面，用户的要求是否全部完成？",
-        json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
-    let answer = st.llm.system_choices(&route, trace, &[question], Value::String(state.to_string())).await?;
-    Ok(answer["completion"].clone())
+    let trace = crate::live::trace::Trace::run(Some(key));
+    let started = std::time::Instant::now();
+    let check = async {
+        let st = app.state::<crate::App>();
+        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned().ok_or("未配置 SystemOne")?;
+        let lines = match read {
+            Some(read) => read.text.await.map_err(|e| e.to_string())?.map(|(lines, _)| lines),
+            None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_text().await,
+        };
+        let text = lines.map(|lines| lines.into_iter().map(|l| l.text).collect());
+        let state = completion_state(goal, receipts, &report.result, text);
+        let question = ("completion", "结合用户要求（语音转写可能有同音字）、实际操作、执行报告和画面，用户的要求是否全部完成？",
+            json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
+        let answer = st.llm.system_choices(&route, trace, &[question], Value::String(state.to_string())).await?;
+        Ok::<_, String>(answer["completion"].clone())
+    };
+    let verdict = tokio::select! {
+        _ = crate::computer::until_stopped(stop) => return Err("已停止".into()),
+        v = check => v,
+    };
+    trace.event("omni_completion", json!({"inputs":receipts.len(),"duration_ms":started.elapsed().as_millis(),
+        "choice":verdict.as_ref().ok(),"error":verdict.as_ref().err()}));
+    Ok(report.reviewed(verdict.as_ref().ok()))
 }
 
 pub(super) fn local_settings(state: &Value) -> Value {
@@ -365,17 +389,7 @@ pub(crate) async fn local(
             return Ok(Report { result, handoff: false });
         }
         if let Some(report) = final_message(&response["output"]) {
-            if desktop.history.len() > 1 && let Some(read) = read {
-                let started = std::time::Instant::now();
-                let verdict = tokio::select! {
-                    _ = until_stopped(stop) => return Err("已停止".into()),
-                    v = check_completion(app, trace, goal, desktop.history, read) => v,
-                };
-                trace.event("omni_completion", json!({"duration_ms":started.elapsed().as_millis(),
-                    "choice":verdict.as_ref().ok(),"error":verdict.as_ref().err()}));
-                return Ok(report.reviewed(verdict.as_ref().ok()));
-            }
-            return Ok(report);
+            return review_completion(app, key, stop, goal, desktop.history, report, read).await;
         }
         for item in response["output"].as_array().into_iter().flatten() {
             if item["type"] != "function_call" {
@@ -493,10 +507,22 @@ mod tests {
         assert_eq!(inputs[3]["实际目标"], "返回");
         assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains("翻到第二页再返回"));
 
-        let review = completion_state("翻到第二页再返回", &receipts, vec!["第 1 页".into()]);
-        assert_eq!(review["画面OCR"], json!(["第 1 页"]));
-        assert_eq!(review["实际点击或操作的目标（时间正序）"],
-            json!(["1","1",{"tool":"scroll","args":{"direction":"down"}},"返回"]));
+        let review = completion_state("翻到第二页再返回", &receipts, "已返回", Ok(vec!["第 1 页".into()]));
+        assert_eq!(review["操作后的前台画面OCR"], json!(["第 1 页"]));
+        assert_eq!(review["输入记录（时间正序）"], *inputs);
+    }
+
+    #[test]
+    fn single_input_review_keeps_the_goal_and_progress_even_without_screen_text() {
+        let click = json!({"tool":"click","args":{"name":"画笔工具"},"control":{"label":"画笔"},"result":"已发送"});
+        let report = "已选中画笔，画布仍为空白";
+        let state = completion_state("画一个手柄", &[click], report, Err("窗口已变化".into()));
+        assert_eq!(state["用户要求"], "画一个手柄");
+        assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
+        assert_eq!(state["执行报告"], report);
+        assert_eq!(state["画面读取失败"], "窗口已变化");
+        let next = Report { result: report.into(), handoff: false }.reviewed(Some(&json!("未完成")));
+        assert!(next.handoff && next.result.contains(report));
     }
 
     #[test]
