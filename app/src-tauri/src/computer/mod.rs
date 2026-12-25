@@ -1424,16 +1424,23 @@ async fn execute_loop(
     #[cfg(windows)]
     let mut last_document_hint = String::new();
     #[cfg(windows)]
+    let mut office_controls: Option<live_vision::ControlRead> = None;
+    #[cfg(windows)]
     if let Some(w) = root && !live_browser && refresh.is_none() && live_window::active(w) == w {
         // A file-backed adapter uses the driver's identity to scope native commands.
         // Unsaved documents and folders can bind independently via COM.
         if checkpoint.document.as_ref().is_some_and(|p| p.is_file()) {
             refresh = Some(LiveCheckpoint::observe(checkpoint.generation, target_app));
-        } else if let Ok(mut doc) = window_ops::LiveDoc::inspect(w,snapshot_id+1,checkpoint.edits.clone(),stop).await {
-            snapshot_id += 1;
-            document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
-            live_doc = Some(doc);
-            trace.event("document_inspected", json!({"snapshot":snapshot_id,"without_ui":true}));
+        } else {
+            office_controls = window_ops::LiveDoc::office_window(w)
+                .then(||live_vision::ControlRead::start(&desktop,w,snapshot_id,stop));
+            if let Ok(mut doc) = window_ops::LiveDoc::inspect(w,snapshot_id+1,checkpoint.edits.clone(),stop).await {
+                snapshot_id += 1;
+                if let Some(job)=&mut office_controls { job.snapshot=snapshot_id; }
+                document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
+                live_doc = Some(doc);
+                trace.event("document_inspected", json!({"snapshot":snapshot_id,"without_ui":true,"controls_started":office_controls.is_some()}));
+            }
         }
     }
     let mut scope = Scope { target: target_app.to_string(), pid: checkpoint.pid };
@@ -1475,7 +1482,7 @@ async fn execute_loop(
             observer.invalidate();
             observer.ahead.discard("window");
             #[cfg(windows)]
-            { native.window_changed(); live_doc = None; document_context=None; live_dialog=None; }
+            { native.window_changed(); live_doc = None; document_context=None; live_dialog=None; office_controls=None; }
             let reason = if surface == root {
                 "对话框已关闭，已回到原窗口。"
             } else {
@@ -1940,8 +1947,24 @@ async fn execute_loop(
                     }
                     // Acquire once, immediately before an operation that consumes
                     // the driver snapshot. Never rebind an explicit stale ID.
+                    #[cfg(windows)]
+                    if window_bound && c.name=="run_steps" && !dialog && let Some(w)=surface
+                        && let Some(read)=office_controls.take().filter(|r|r.snapshot==snapshot_id)
+                        && let Some(step)=args["steps"].as_array_mut().and_then(|s|s.first_mut())
+                        && let Ok(Some((tool,params)))=actions::step_tool_and_params(step)
+                        && tool=="click" && params.get("name").is_some_and(Value::is_string)
+                        && let Ok(mut tree)=read.finish(w,trace).await {
+                        if let Some(obs)=&mut last_obs {
+                            obs.attach_controls(tree);
+                        } else {
+                            tree.snapshot_id=snapshot_id;
+                            last_obs=Some(tree);
+                        }
+                    }
                     if window_bound && needs_view && args["snapshot_id"].is_null()
                         && let Some(w) = surface {
+                        #[cfg(windows)]
+                        if last_obs.is_none() { office_controls = None; }
                         if last_obs.is_none()
                             && let Ok(mut fresh) = desktop.capture_frame(w,stop).await
                             && fresh.target == w && root.map(live_window::active) == surface {
@@ -2143,6 +2166,10 @@ async fn execute_loop(
                         "observe" => {
                             #[cfg(windows)]
                             let mut preflight=None;
+                            #[cfg(windows)]
+                            let mut document_first = false;
+                            #[cfg(not(windows))]
+                            let document_first = false;
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
                             let read_tree = !is_live || live_batch::tree(&args) != Some(false);
@@ -2174,7 +2201,35 @@ async fn execute_loop(
                                                 };
                                                 #[cfg(windows)]
                                                 let read=if is_live && !dialog && !native.inspection && !live_browser {
-                                                    let (result,doc)=tokio::join!(read,window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop));
+                                                    let inspect=window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop);
+                                                    // A filtered or incremental read has its own driver semantics.
+                                                    let full_tree = read_tree && args["query"].is_null() && args["since"].is_null();
+                                                    if !full_tree { office_controls = None; }
+                                                    let (result,doc)=if (!read_tree || full_tree) && window_ops::LiveDoc::office_window(t) {
+                                                        let mut controls=read_tree.then(||office_controls.take()
+                                                            .filter(|r|r.snapshot==snapshot_id)
+                                                            .unwrap_or_else(||live_vision::ControlRead::start(&desktop,t,snapshot_id+1,stop)));
+                                                        let doc=inspect.await;
+                                                        let required=doc.is_err() || live_batch::controls(&args);
+                                                        let tree=if let Some(job)=live_vision::ControlRead::take(&mut controls,required) {
+                                                            Some(job.finish(t,trace).await)
+                                                        } else { None };
+                                                        let result=if let Some(tree)=tree && (required || tree.is_ok()) {
+                                                            tree
+                                                        } else if doc.is_ok() {
+                                                            document_first=true;
+                                                            if let Some(mut job)=controls {
+                                                                job.snapshot=snapshot_id+1;
+                                                                office_controls=Some(job);
+                                                            }
+                                                            Observation::window(t).map(|mut obs| {
+                                                                obs.app_name=name.clone();
+                                                                obs.window_title=platform::browser_caption(t).unwrap_or_default();
+                                                                obs
+                                                            })
+                                                        } else { read.await };
+                                                        (result,doc)
+                                                    } else { tokio::join!(read,inspect) };
                                                     preflight=Some(doc);
                                                     result
                                                 } else {read.await};
@@ -2200,7 +2255,7 @@ async fn execute_loop(
                                     }
                                 }
                             };
-                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":read_tree,
+                            if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":read_tree && !document_first,"document_first":document_first,
                                 "duration_ms":started.elapsed().saturating_sub(dispatch_ready).as_millis()}));}
                             match res {
                                 Ok(mut obs) => {
@@ -2209,7 +2264,10 @@ async fn execute_loop(
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
                                     select_frame(&mut obs, started).await;
-                                    let text = if !is_live || obs.target.is_desktop() || live_batch::controls(&args) || obs.image_data_url.is_none() {
+                                    let document_only = document_first && obs.image_data_url.is_none();
+                                    let text = if document_only {
+                                        format!("文档 snapshot_id={snapshot_id}。本次未取得窗口截图或控件。")
+                                    } else if !is_live || obs.target.is_desktop() || live_batch::controls(&args) || obs.image_data_url.is_none() {
                                         format_controls(&obs, false, is_live)
                                     } else {
                                         format!("snapshot_id: {}\n应用：{}\n窗口：{}\n{}",obs.snapshot_id,obs.app_name,obs.window_title,window_state(&obs))
@@ -2222,11 +2280,11 @@ async fn execute_loop(
                                             window_ops::LiveDoc::inspect(obs.target,obs.snapshot_id,checkpoint.edits.clone(),stop).await
                                         };
                                         trace.record("document_inspected", json!({"app":target_app,
-                                            "snapshot":obs.snapshot_id,"available":inspection.is_ok()}),
+                                            "snapshot":obs.snapshot_id,"available":inspection.is_ok(),"without_ui":document_only}),
                                             || json!({"error":inspection.as_ref().err(),"window_title":obs.window_title}));
-                                        document_context=None;
                                         live_doc = inspection.ok();
                                         let hint = live_doc.as_mut().map(|doc| doc.hint(&mut native)).unwrap_or_default();
+                                        document_context=document_only.then(||format!("文档 snapshot_id={snapshot_id}。{hint}"));
                                         if hint != last_document_hint {
                                             last_document_hint = hint;
                                             format!("{last_document_hint}\n{text}")
@@ -2243,14 +2301,29 @@ async fn execute_loop(
                                             format!("{receipt}\n{text}")
                                         }else{format!("已提交保存，文件尚未写完。请等待后重新观察，禁止重复下载。\n{text}")}
                                     }else{text};
-                                    observer.window(&obs);
-                                    obs_hash = Some(ui_fingerprint(&obs));
+                                    if document_only {
+                                        last_obs = None;
+                                        window_pixels = None;
+                                    } else {
+                                        observer.window(&obs);
+                                        obs_hash = Some(ui_fingerprint(&obs));
+                                        last_obs = Some(obs);
+                                    }
                                     if is_live { refresh = None; }
-                                    last_obs = Some(obs);
                                     (true, text)
                                 }
                                 Err(e) => {
                                     last_obs = None;
+                                    #[cfg(windows)]
+                                    // A control query can fail independently of the new document.
+                                    if let Some(Ok(mut doc))=preflight
+                                        && surface.is_some_and(window_ops::LiveDoc::office_window) {
+                                        snapshot_id=doc.snapshot;
+                                        window_pixels=None;
+                                        document_context=Some(format!("文档 snapshot_id={snapshot_id}。{}",doc.hint(&mut native)));
+                                        live_doc=Some(doc);
+                                        trace.event("document_inspected",json!({"snapshot":snapshot_id,"without_ui":true,"ui_error":true}));
+                                    }
                                     (false, e)
                                 }
                             }

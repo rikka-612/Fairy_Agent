@@ -26,6 +26,54 @@ pub(crate) struct ClickControls {
 
 pub(crate) type ClickRead = tokio::task::JoinHandle<Result<ClickControls, String>>;
 
+// One control tree belongs to one document observation. An obsolete read
+// must not keep the shared driver busy ahead of an unrelated request.
+#[cfg(any(windows, test))]
+pub(super) struct ControlRead {
+    pub snapshot: u64,
+    task: tokio::task::JoinHandle<Result<super::Observation, String>>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for ControlRead {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(any(windows, test))]
+impl ControlRead {
+    #[cfg(windows)]
+    pub fn start(driver: &actions::Session, w: WindowTarget, snapshot: u64, stop: &Arc<AtomicBool>) -> Self {
+        let driver = driver.clone();
+        let stop = stop.clone();
+        let task = tokio::spawn(async move {
+            driver.observe_target(w, None, None, false, None, &stop).await
+        });
+        Self { snapshot, task }
+    }
+
+    pub fn take(pending: &mut Option<Self>, required: bool) -> Option<Self> {
+        pending.take_if(|r| required || r.task.is_finished())
+    }
+
+    pub async fn finish(mut self, w: WindowTarget, trace: Trace<'_>) -> Result<super::Observation, String> {
+        let start = Instant::now();
+        let ready = self.task.is_finished();
+        let result = (&mut self.task).await.map_err(|e| e.to_string())?.and_then(|o| {
+            if o.target == w && platform::window_geometry(w)? == o.geometry {
+                Ok(o)
+            } else {
+                Err("窗口或布局已变化，控件快照已失效".into())
+            }
+        });
+        trace.event("document_controls", json!({"snapshot":self.snapshot,"ready":ready,
+            "wait_ms":start.elapsed().as_millis(),"ok":result.is_ok(),
+            "controls":result.as_ref().ok().map(|o|o.elements.len())}));
+        result
+    }
+}
+
 fn scaled_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
     let longest = w.max(h);
     if longest <= edge { return (w, h); }
@@ -38,6 +86,14 @@ pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
 }
 
 impl super::Observation {
+    pub(super) fn window(target: WindowTarget) -> Result<Self, String> {
+        Ok(Self {
+            target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
+            snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
+            image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
+        })
+    }
+
     pub(super) fn set_live_frame(&mut self, url: String, at: Instant, original: Arc<DynamicImage>) {
         self.image_data_url = Some(url);
         self.capture.received = Some(at);
@@ -217,11 +273,7 @@ impl Vision {
             super::live_batch::from_pixels("run_steps", &mut args, frame.live_size());
             frame
         } else {
-            current = super::Observation {
-                target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
-                snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
-                image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
-            };
+            current = super::Observation::window(target)?;
             &current
         };
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
@@ -558,6 +610,26 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_obsolete_read_releases_the_driver() {
+        let (mut send, recv) = tokio::sync::oneshot::channel();
+        let read = ControlRead { snapshot: 7, task: tokio::spawn(async move { recv.await.unwrap() }) };
+        drop(read);
+        send.closed().await;
+    }
+
+    #[tokio::test]
+    async fn document_read_leaves_slow_controls_for_the_caller_that_needs_them() {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut pending = Some(ControlRead { snapshot: 7, task: tokio::spawn(async move { recv.await.unwrap() }) });
+        assert!(ControlRead::take(&mut pending, false).is_none());
+        let read = ControlRead::take(&mut pending, true).unwrap();
+        assert!(pending.is_none());
+        assert!(send.send(Err("driver stopped".into())).is_ok());
+        let result = read.finish(WindowTarget::DESKTOP, Trace::default()).await;
+        assert_eq!(result.err().as_deref(), Some("driver stopped"));
+    }
 
     #[test]
     fn speech_preview_uses_only_the_requested_window_and_keeps_the_original() {

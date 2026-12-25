@@ -322,6 +322,16 @@ fn pointer_geometry(obs: &Observation, mut current: WindowGeometry) -> WindowGeo
 }
 
 impl Observation {
+    #[cfg(any(windows, test))]
+    pub(in crate::computer) fn attach_controls(&mut self, tree: Self) {
+        if self.target == tree.target && self.geometry == tree.geometry {
+            self.capture.full_tree = tree.capture.full_tree;
+            self.elements = tree.elements;
+            self.driver_snapshot_id = tree.driver_snapshot_id;
+            self.visible_text = tree.visible_text;
+        }
+    }
+
     // Inverse of the pointer mapping, including a driver image cropped to its client area.
     fn screenshot_point(&self, (x, y): (f64, f64)) -> (i32, i32) {
         let (left, top, width, height) = pointer_geometry(self, self.geometry).rect;
@@ -1094,11 +1104,14 @@ impl Driver {
         } else {
             "缺少 Windows Cua Driver，请运行 powershell -File app/scripts/fetch-cua-win.ps1 或重新安装 Fairy"
         })?;
+        // A cancelled read can leave half a reply on stdout. Return the
+        // connection to the shared slot only after consuming the whole RPC.
+        let mut client = slot.take();
         let work = async {
-            if slot.is_none() {
-                *slot = Some(Client::start(&path).await?);
+            if client.is_none() {
+                client = Some(Client::start(&path).await?);
             }
-            slot.as_mut().unwrap().call(name, args).await
+            client.as_mut().unwrap().call(name, args).await
         };
         let result = tokio::select! {
             result = tokio::time::timeout(timeout, work) => match result {
@@ -1107,8 +1120,8 @@ impl Driver {
             },
             _ = until_stopped(stop) => Err("已停止".into()),
         };
-        if result.is_err() {
-            *slot = None;
+        if result.is_ok() {
+            *slot = client;
         }
         result
     }
@@ -2344,6 +2357,29 @@ mod tests {
             diff_text: None,
             visible_text: String::new(),
         }
+    }
+
+    #[test]
+    fn controls_join_only_their_window_and_keep_the_live_frame() {
+        let w = WindowTarget { pid: 7, id: 42 };
+        let mut obs = sample_observation(w);
+        obs.elements.clear();
+        obs.image_data_url = Some("live".into());
+        obs.snapshot_id = 12;
+        obs.attach_controls(sample_observation(WindowTarget { id: 41, ..w }));
+        let mut resized = sample_observation(w);
+        resized.geometry.rect.2 += 1.;
+        obs.attach_controls(resized);
+        assert!(obs.elements.is_empty());
+        let mut tree = sample_observation(w);
+        tree.capture.full_tree = true;
+        tree.driver_snapshot_id = Some("s2".into());
+        obs.attach_controls(tree);
+        assert!(obs.capture.full_tree);
+        assert_eq!(obs.elements[0].label, "OK");
+        assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s2"));
+        assert_eq!(obs.snapshot_id, 12);
+        assert_eq!(obs.image_data_url.as_deref(), Some("live"));
     }
 
     #[test]

@@ -415,7 +415,11 @@ pub(super) fn add_live_tools(list: &mut Vec<Value>) {
         }
         match f["name"].as_str() {
             Some("observe") => {
-                f["description"] = json!("默认返回截图、窗口文字和控件简表。query 查控件，窗口和浮窗共用当前快照的编号。");
+                f["description"] = if cfg!(windows) {
+                    json!("默认返回截图、窗口文字和控件简表。Office 文档可先返回文档和前台截图，控件简表就绪时一并返回。query 查控件，窗口和浮窗共用当前快照的编号。")
+                } else {
+                    json!("默认返回截图、窗口文字和控件简表。query 查控件，窗口和浮窗共用当前快照的编号。")
+                };
                 f["parameters"]["required"] = json!([]);
                 if let Some(p) = f["parameters"]["properties"].as_object_mut() {
                     p.remove("app_name");

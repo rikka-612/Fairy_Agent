@@ -333,6 +333,10 @@ fn office_view(
 }
 
 impl LiveDoc {
+    pub(in crate::computer) fn office_window(w: WindowTarget) -> bool {
+        matches!(active(w), Ok(Kind::Word | Kind::Sheet | Kind::Deck))
+    }
+
     pub(in crate::computer) async fn new_workbook(
         stop: Arc<AtomicBool>,
     ) -> Res<(WindowTarget, String)> {

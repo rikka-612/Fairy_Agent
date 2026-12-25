@@ -13,7 +13,7 @@ pub(super) struct Step {
     error: Option<String>,
 }
 
-// The default observation includes a compact list with the current frame.
+// A control request needs the driver even when the document can supply its own content.
 pub(super) fn tree(options: &Value) -> Option<bool> {
     options["include_accessibility_tree"].as_bool()
         .or_else(|| options["include_controls"].as_bool())
@@ -490,6 +490,9 @@ mod tests {
         assert_eq!(tree(&json!({"include_accessibility_tree":true,"include_controls":false})), Some(true));
         assert!(!controls(&json!({})));
         assert!(!controls(&json!({"include_screenshot":true})));
+        assert!(!controls(&json!({"include_accessibility_tree":false})));
+        assert!(!controls(&json!({"include_accessibility_tree":false,"include_screenshot":false})));
+        assert!(controls(&json!({"include_controls":true})));
         assert!(controls(&json!({"include_accessibility_tree":true})));
         assert!(controls(&json!({"query":"标题"})));
         assert!(controls(&json!({"since":"latest"})));
