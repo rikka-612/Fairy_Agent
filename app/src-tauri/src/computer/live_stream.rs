@@ -29,8 +29,8 @@ pub(super) struct Parallel {
 impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str) -> Self {
         let checkpoint = &run.checkpoint;
-        let pending: Vec<_> = run.direct.calls.iter()
-            .map(|c| json!({"tool":c.name,"args":c.args})).collect();
+        let pending = Value::Array(run.direct.calls.iter()
+            .map(|c| json!({"tool":c.name,"args":c.args})).collect());
         let destination = match run.direct.calls.as_slice() {
             [call] => call.args["app_name"].as_str(),
             _ => None,
@@ -38,19 +38,21 @@ impl Parallel {
         let (mut input, mut tools) = desktop_request(destination.unwrap_or(current), &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
         input.push(json!({"role":"user","content":run.goal}));
-        let (menu, scope) = if let Some(target) = destination {
+        let (menu, prompt) = if let Some(target) = destination {
             checkpoint.todo.remind(&mut input, target, "（以下以切换成功为条件）");
             (live_context::menu(&mut tools, &checkpoint.loaded_tools),
-             "框架会自动读取操作后的截图和控件，收到成功回执并确认目标窗口在前台后才会执行你的调用。按这个条件决定后续操作，若依赖新画面，也可用文字说明还需确认什么。")
+             format!("本轮预先生成下一步可直接执行的操作。千问正在执行 {pending}。不要重复这些动作。\
+                      框架负责确认切换成功、目标窗口在前台并自动读取控件和截图。只有上述条件成立，你给出的调用才会执行。\
+                      以此为前提，若从用户的完整任务已经能确定不依赖新画面的下一步，请给出推进任务的实际工具调用。\
+                      如果还需要新画面才能确定，用文字指出缺少的信息。"))
         } else {
             checkpoint.todo.remind(&mut input, current, "（操作前）");
-            (json!([]), "假设上述动作已完成，只简述余下的操作目标。")
+            (json!([]), format!("千问正在执行 {pending}，尚无操作后的画面和回执。不要重复这些动作。假设上述动作已完成，只简述余下的操作目标。"))
         };
-        input.push(json!({"role":"user","content":format!(
-            "千问正在执行 {}，尚无操作后的画面和回执。不要重复这些动作。{scope}", json!(pending))}));
+        input.push(json!({"role":"user","content":prompt}));
         let started = Instant::now();
         Trace::run(Some(&run.key)).record("executor_parallel_started",
-            json!({"actions":pending.len()}), || json!({"messages":input}));
+            json!({"actions":run.direct.calls.len()}), || json!({"messages":input}));
         let request = Flight::start(app.clone(), run.key.clone(), checkpoint.generation + 1, 0,
             input, menu, ModelErrors::default().channel(), checkpoint.todo.responsive);
         Self { request, destination: destination.map(live_window::key), started }
@@ -59,8 +61,9 @@ impl Parallel {
     pub async fn join(mut self, trace: Trace<'_>, target: &str, window: Option<super::WindowTarget>,
         messages: &mut Vec<Value>) -> Option<Outcome>
     {
-        // A speculative request must never hold up the actual screen.
-        if !self.request.job.is_finished() {
+        // Only a switch can yield an executable call. A fresh frame supersedes
+        // unfinished text-only planning for the other actions.
+        if self.destination.is_none() && !self.request.job.is_finished() {
             trace.event("executor_parallel_superseded", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
             return None;
         }
@@ -248,6 +251,29 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[tokio::test]
+    async fn only_an_app_switch_waits_for_a_late_parallel_result() {
+        for destination in [Some("chrome"), None] {
+            // On the current-thread runtime this job cannot finish before join yields.
+            let request = Flight {
+                rx: watch::channel(None).1,
+                job: tokio::spawn(async { (Outcome::Answer("需要新画面".into()), Instant::now()) }),
+                released: 0,
+                first: None,
+                done: false,
+            };
+            let early = Parallel {
+                request,
+                destination: destination.map(str::to_owned),
+                started: Instant::now(),
+            };
+            let mut messages = Vec::new();
+            assert!(early.join(Trace::run(None), "Chrome", None, &mut messages).await.is_none());
+            assert_eq!(messages.len(), usize::from(destination.is_some()));
+        }
+    }
+
     #[test]
     fn parallel_turn_never_releases_a_repeat_or_a_view_from_before_the_switch() {
         let app = "Chrome";
