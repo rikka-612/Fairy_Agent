@@ -1588,8 +1588,10 @@ async fn execute_loop(
                 }
             }
             if let Some(early) = parallel.take() && !dialog && snapshot.is_some()
-                && let Some(output) = early.join(trace, target_app, surface, msgs).await
+                && let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await
             {
+                // All Qwen actions were already accounted for in the prefix.
+                previous_click = None;
                 return observer.unguided(output);
             }
             let mut input = if is_live {
@@ -2743,12 +2745,13 @@ async fn execute_loop(
                                     visited: &mut checkpoint.visited,
                                     switched: &mut checkpoint.next_window,
                                     receipt: &checkpoint.receipt,
+                                    history: &mut Vec::new(),
                                 };
                                 let result = crate::live::realtime::local(app, task_id, stop, condition, Some(action), &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
-                                    Ok(report) => (!report.handoff, report.for_agent()),
+                                    Ok(report) => (!report.handoff, report.result),
                                     Err(error) => (false, error),
                                 }
                             }

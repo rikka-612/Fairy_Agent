@@ -232,6 +232,7 @@ impl Session {
         if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() && d.omni.is_none() {
             d.changes.create.push(turn.text.clone());
             d.direct.standalone = !d.direct.calls.iter().any(|call| call.parallel);
+            d.omni = Some(!d.direct.standalone);
         }
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
@@ -286,7 +287,7 @@ impl Session {
 fn omni_settings() -> Value {
     let action = |mut tool: Value| {
         tool["function"]["parameters"]["properties"]["parallel"] = json!({
-            "type":"boolean","description":"这只是整句任务的第一步时填 true，执行 Agent 同时收到用户原话并接着做。单独操作时省略。"
+            "type":"boolean","description":"这是整句任务的第一步时填 true。你继续接收画面并操作，执行 Agent 同时预写后续步骤，交接后接手。省略时仅执行本次动作。"
         });
         tool
     };
@@ -503,7 +504,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true，执行 Agent 同时接收用户整句并处理后续。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按名称点击控件、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -738,7 +739,7 @@ mod tests {
         s.queue_turn("mic", "打开 Chrome".into(), None, decisions);
         assert!(s.apply_ready().is_none());
         let run = s.poll().unwrap();
-        assert!(run.direct.standalone);
+        assert!(run.direct.standalone && !run.omni);
         assert_eq!(run.direct.calls.len(), 1);
         assert_eq!(run.direct.calls[0].name, "switch_app");
         assert_eq!(run.direct.calls[0].args, json!({"app_name":"Chrome"}));
@@ -765,7 +766,7 @@ mod tests {
             s.queue_turn("mic",original.into(),None,omni_output(&output).0);
             assert!(s.apply_ready().is_none());
             let run = s.poll().unwrap();
-            assert!(!run.omni && !run.direct.standalone);
+            assert!(run.omni && !run.direct.standalone);
             assert_eq!(run.goal, original);
             assert_eq!(run.direct.calls.len(),1);
             assert_eq!(run.direct.calls[0].args,params);

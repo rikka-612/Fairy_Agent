@@ -66,6 +66,27 @@ pub(super) fn from_pixels(tool: &str, args: &mut Value, (w, h): (u32, u32)) {
 }
 
 impl Step {
+    // Compare a single expanded action with the actual receipt. A resolved
+    // control can differ from the description Qwen originally requested.
+    pub(super) fn matches_receipt(&self, receipt: &Value) -> bool {
+        let Ok(mut args) = self.args(&[]) else { return false };
+        let mut action = if self.call.name == "run_steps" {
+            let Some([step]) = args["steps"].as_array_mut().map(Vec::as_mut_slice) else { return false };
+            step.take()
+        } else {
+            json!({(self.call.name.as_str()):args})
+        };
+        let Ok(Some((tool, params))) = super::actions::step_tool_and_params(&mut action) else { return false };
+        let mut actual = receipt["args"].clone();
+        if let Some(control) = receipt.get("control") {
+            actual["name"] = control["label"].clone();
+            if params.contains_key("role") {
+                actual["role"] = control["role"].clone();
+            }
+        }
+        tool == receipt["tool"] && Some(&*params) == actual.as_object()
+    }
+
     // A wait supplies no new image. The following input still uses this batch's pixels.
     pub fn more_ui(&self, rest: &[Self]) -> bool {
         rest.iter().find(|s| s.call.name != "wait")

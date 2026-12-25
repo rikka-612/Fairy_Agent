@@ -322,6 +322,7 @@ pub(crate) struct OmniDesktop<'a> {
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
     pub(super) switched: &'a mut Option<(String, WindowTarget)>,
     pub receipt: &'a std::sync::Mutex<Value>,
+    pub history: &'a mut Vec<Value>,
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -359,21 +360,20 @@ async fn run_omni(
         visited: &mut run.checkpoint.visited,
         switched,
         receipt: &run.checkpoint.receipt,
+        history: &mut run.checkpoint.todo.omni_receipts,
     };
     let direct = std::mem::take(&mut run.direct);
     if !direct.calls.is_empty() {
         let mut results = Vec::new();
         for call in direct.calls {
-            let result = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await;
-            run.checkpoint.todo.omni_receipts.push(desktop.receipt.lock().unwrap().clone());
-            results.push(result?);
+            results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
         }
         if direct.standalone { return Ok(Some(results.join("\n"))); }
     }
     if run.omni {
         let report = crate::live::realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
         if !report.handoff { return Ok(Some(report.result)); }
-        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.for_agent()));
+        run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.result));
     }
     Ok(None)
 }
@@ -390,7 +390,7 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni || !run.direct.calls.is_empty() {
         let mut switched = None;
-        if !run.omni && !run.direct.standalone {
+        if !run.direct.standalone {
             *parallel = Some(live_stream::Parallel::start(app, run, current));
         }
         match run_omni(app, run, &mut switched).await {
@@ -555,6 +555,9 @@ mod tests {
         }
         cp.prepare(initial.clone());
         assert_eq!(cp.messages.len(), 7);
+        let mut input = cp.messages.clone();
+        cp.todo.remind(&mut input, "浏览器", "");
+        assert_eq!(json!(input).to_string().matches("未找到").count(), 1);
         cp.receive("继续", None);
         assert!(cp.todo.omni_receipts.is_empty());
         cp.prepare(initial);

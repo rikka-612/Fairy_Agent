@@ -137,8 +137,9 @@ impl Todo {
             body.push_str("当前为快速响应模式。\n");
         }
         if !self.omni_receipts.is_empty() {
-            body.push_str(&format!("本轮千问实际操作记录（时间正序）：{}。结合回执和当前画面接着做剩余部分，不要重复已完成的动作。\n",
-                json!(self.omni_receipts)));
+            // prepare() already inserted the actual calls and receipts in order.
+            // Repeating only Qwen's prefix here makes it look like the latest state.
+            body.push_str("千问和你执行的操作及回执按时间顺序列在对话中。结合双方回执和当前画面接着做剩余部分，不要重复已完成的动作。\n");
         }
         input.push(json!({"role":"user","content":body}));
     }

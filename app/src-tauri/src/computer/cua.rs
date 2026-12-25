@@ -1313,7 +1313,7 @@ impl Driver {
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
 
-        let mut state = json!({"name":name,"role":params.get("role")});
+        let mut state = json!({"本次点击目标":{"name":name,"role":params.get("role")}});
         let mut taskbar = Vec::new();
         let fresh;
         let goal = omni.as_ref().map(|(goal, _)| *goal);
@@ -1377,7 +1377,7 @@ impl Driver {
             for e in elements {
                 criteria[e.id.to_string()] = json!(format!("{} {}", e.role, e.label));
             }
-            questions.push(("proposal", "哪个控件与目标匹配？", criteria));
+            questions.push(("proposal", "哪个控件与本次点击目标匹配？", criteria));
         }
         let choices = st.llm.system_choices(&route, crate::live::trace::Trace::run(Some(task)), &questions, state).await?;
         let choice = choices["proposal"].as_str().ok_or("SystemOne 未返回选择")?;

@@ -18,8 +18,7 @@ pub(super) struct Cadence {
     pub previous_click: Option<Value>,
 }
 
-// A switch has a checkable postcondition. A pointer receipt only confirms
-// delivery, so its plan stays text until the executor sees the actual screen.
+// Planning owns only a model request. The desktop stays with Qwen until handoff.
 pub(super) struct Parallel {
     request: Flight,
     destination: Option<String>,
@@ -31,24 +30,24 @@ impl Parallel {
         let checkpoint = &run.checkpoint;
         let pending = Value::Array(run.direct.calls.iter()
             .map(|c| json!({"tool":c.name,"args":c.args})).collect());
-        let destination = match run.direct.calls.as_slice() {
-            [call] => call.args["app_name"].as_str(),
-            _ => None,
-        };
-        let (mut input, mut tools) = desktop_request(destination.unwrap_or(current), &run.goal,
+        let destination = run.direct.calls.first().and_then(|c| c.args["app_name"].as_str());
+        let target = destination.unwrap_or(current);
+        let (mut input, mut tools) = desktop_request(target, &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
         input.push(json!({"role":"user","content":run.goal}));
-        let (menu, prompt) = if let Some(target) = destination {
-            checkpoint.todo.remind(&mut input, target, "（以下以切换成功为条件）");
-            (live_context::menu(&mut tools, &checkpoint.loaded_tools),
-             format!("本轮预先生成下一步可直接执行的操作。千问正在执行 {pending}。不要重复这些动作。\
-                      框架负责确认切换成功、目标窗口在前台并自动读取控件和截图。只有上述条件成立，你给出的调用才会执行。\
-                      以此为前提，若从用户的完整任务已经能确定不依赖新画面的下一步，请给出推进任务的实际工具调用。\
-                      如果还需要新画面才能确定，用文字指出缺少的信息。"))
+        let origin = if run.direct.calls.is_empty() {
+            "千问正在看当前窗口，从本轮操作前开始。".into()
+        } else if destination.is_some() {
+            format!("千问正在执行 {pending}。假设第一步已成功且目标窗口已在前台，从切换后开始，不重复该切换。")
         } else {
-            checkpoint.todo.remind(&mut input, current, "（操作前）");
-            (json!([]), format!("千问正在执行 {pending}，尚无操作后的画面和回执。不要重复这些动作。假设上述动作已完成，只简述余下的操作目标。"))
+            format!("千问正在执行 {pending}。从本轮操作前开始，包含千问正在尝试的动作。")
         };
+        checkpoint.todo.remind(&mut input, target, "");
+        let menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
+        let prompt = format!("你是执行 Agent。{origin}交接时框架会自动读取最新窗口画面和控件。\
+            请预先给出以此为起点可以确定且不依赖新画面的实际工具调用。可以预写一系列操作，包含千问可能做的部分和交接后的部分。\
+            交接时会根据实际回执移除已完成的前缀，直接发送余下步骤。run_steps 中每个动作可单独列为一步。\
+            若需要新画面才能确定，用文字说明。");
         input.push(json!({"role":"user","content":prompt}));
         let started = Instant::now();
         Trace::run(Some(&run.key)).record("executor_parallel_started",
@@ -59,29 +58,71 @@ impl Parallel {
     }
 
     pub async fn join(mut self, trace: Trace<'_>, target: &str, window: Option<super::WindowTarget>,
-        messages: &mut Vec<Value>) -> Option<Outcome>
+        messages: &mut Vec<Value>, history: &[Value]) -> Option<Outcome>
     {
-        // Only a switch can yield an executable call. A fresh frame supersedes
-        // unfinished text-only planning for the other actions.
+        // A slow switch can still benefit from the draft after the first frame.
         if self.destination.is_none() && !self.request.job.is_finished() {
             trace.event("executor_parallel_superseded", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
             return None;
         }
         let waiting = Instant::now();
-        let out = self.request.next(true, trace).await;
-        let reuse = match &out {
-            Outcome::Tools { calls, .. } => self.destination.as_deref() == Some(&live_window::key(target))
-                && window.is_some_and(live_window::visible) && independent(calls, target),
+        let mut out = self.request.next(true, trace).await;
+        if let Outcome::Tools { calls, .. } = &out {
+            trace.record("executor_parallel_draft", json!({"calls":calls.len()}), || json!({
+                "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()
+            }));
+        }
+        let skipped = match &mut out {
+            Outcome::Tools { calls, response_items, .. } if window.is_some_and(live_window::visible) => {
+                let matched = remaining(calls, self.destination.as_deref(), target, history);
+                if matched.is_some_and(|n| n > 0) {
+                    // The provider's original envelope still contains the completed prefix.
+                    response_items.clear();
+                }
+                matched
+            }
             Outcome::Answer(plan) => {
                 messages.push(json!({"role":"user","content":format!("依据操作前信息预估的剩余工作：{plan}")}));
-                false
+                None
             }
-            Outcome::Failed => false,
+            _ => None,
         };
-        trace.event("executor_parallel_joined", json!({"reused":reuse,
+        trace.event("executor_parallel_joined", json!({"reused":skipped.is_some(),
+            "skipped":skipped,"receipts":history.len(),
             "elapsed_ms":self.started.elapsed().as_millis(),"wait_ms":waiting.elapsed().as_millis()}));
-        reuse.then_some(out)
+        skipped.is_some().then_some(out)
     }
+}
+
+// Only an exact, ordered prefix can be removed without another model turn.
+// A different path (including a partially completed action) needs the live view.
+fn remaining(calls: &mut Vec<ToolCall>, destination: Option<&str>, target: &str, history: &[Value]) -> Option<usize> {
+    if history.iter().any(|r| r["ok"] != true) { return None; }
+    let done = if let Some(app) = destination {
+        let (first, rest) = history.split_first()?;
+        if first["tool"] != "switch_app" || live_window::key(first["args"]["app_name"].as_str()?) != app {
+            return None;
+        }
+        rest
+    } else { history };
+    if let Some(app) = history.iter().rev().find_map(|r| r["args"]["app_name"].as_str())
+        && live_window::key(app) != live_window::key(target) { return None; }
+    if !done.is_empty() {
+        let steps = live_batch::dispatch(calls, true);
+        let next = steps.get(done.len())?;
+        if !steps.iter().zip(done).all(|(step, r)| step.matches_receipt(r)) { return None; }
+        calls.drain(..next.index);
+        if next.number > 1 {
+            // A cut changes the numbering of batch-local $ref outputs.
+            for step in steps[done.len()..].iter().take_while(|s| s.index == next.index) {
+                step.args(&[]).ok()?;
+            }
+            let mut args = calls[0].json();
+            args["steps"].as_array_mut()?.drain(..next.number - 1);
+            calls[0].args = args.to_string();
+        }
+    }
+    independent(calls, target).then_some(done.len())
 }
 
 // Inspect the whole proposed batch before releasing even its first action.
@@ -252,6 +293,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn handoff_removes_only_the_completed_occurrences_and_preserves_batch_options() {
+        let switch = json!({"tool":"switch_app","args":{"app_name":"Chrome"},"ok":true});
+        let click = json!({"tool":"click","args":{"name":"Button 下一页"},"ok":true,
+            "control":{"label":"下一页","role":"Button"}});
+        let history = [switch, click.clone(), click];
+        let steps = [
+            json!({"tool":"click","name":"下一页"}),
+            json!({"click":{"name":"下一页","role":"Button"}}),
+            json!({"tool":"press_key","key":"Home"}),
+        ];
+        for n in 0..=2 {
+            let mut calls = vec![batch(json!({"steps":steps,"observe":false,"interval_ms":80}))];
+            assert_eq!(remaining(&mut calls, Some("chrome"), "Google Chrome", &history[..=n]), Some(n));
+            assert_eq!(calls[0].json(), json!({"steps":&steps[n..],"observe":false,"interval_ms":80}));
+        }
+    }
+
+    #[test]
+    fn handoff_requires_the_actual_ordered_actions_and_a_remaining_step() {
+        let done = json!({"tool":"click","args":{"name":"详情"},"ok":true,"control":{"label":"详情"}});
+        let first = json!({"tool":"click","args":{"name":"详情"}});
+        let second = json!({"tool":"click","name":"下载"});
+        let mut plan = vec![batch(json!({"steps":[first,second]}))];
+        assert_eq!(remaining(&mut plan, None, "窗口", std::slice::from_ref(&done)), Some(1));
+        assert_eq!(plan[0].json()["steps"], json!([second]));
+        for history in [
+            vec![json!({"tool":"click","args":{"name":"详情"},"ok":false})],
+            vec![json!({"tool":"click","args":{"name":"详情"},"ok":true,"control":{"label":"返回"}})],
+            vec![done.clone(),done.clone()],
+            vec![done.clone(),json!({"tool":"click","args":{"name":"下载"},"ok":true})],
+        ] {
+            let mut plan = vec![batch(json!({"steps":[first,second]}))];
+            assert_eq!(remaining(&mut plan, None, "窗口", &history), None);
+        }
+        for next in [json!({"click":{"ref_id":7}}), json!({"tool":"type_text","text":{"$ref":"1.text"}})] {
+            let mut plan = vec![batch(json!({"steps":[first,next]}))];
+            assert_eq!(remaining(&mut plan, None, "窗口", std::slice::from_ref(&done)), None);
+        }
+    }
+
+    #[test]
+    fn progress_can_span_calls_but_cannot_move_to_an_unplanned_window() {
+        let history = [json!({"tool":"switch_app","args":{"app_name":"Word"},"ok":true}),
+            json!({"tool":"scroll","args":{"direction":"down","amount":2},"ok":true})];
+        let mut plan = vec![ToolCall { name:"switch_app".into(), args:history[0]["args"].to_string(),
+            ..Default::default() }, batch(json!({"steps":[{"scroll":history[1]["args"]},{"click":{"name":"详情"}}]}))];
+        assert_eq!(remaining(&mut plan, None, "Excel", &history), None);
+        assert_eq!(remaining(&mut plan, None, "Word", &history), Some(2));
+        assert_eq!(plan.len(),1);
+        assert_eq!(plan[0].json()["steps"], json!([{"click":{"name":"详情"}}]));
+    }
+
+    #[test]
+    fn handoff_preserves_later_occurrences_and_checks_the_switch_receipt() {
+        let history = [
+            json!({"tool":"switch_app","args":{"app_name":"Word"},"ok":true}),
+            json!({"tool":"click","args":{"name":"查找"},"ok":true,"control":{"label":"查找","role":"Button"}}),
+        ];
+        let click = json!({"click":{"name":"查找","role":"Button"}});
+        let steps = [click.clone(), json!({"press_key":{"key":"Escape"}}), click];
+        let mut calls = vec![batch(json!({"steps":steps}))];
+        assert_eq!(remaining(&mut calls, Some("excel"), "Word", &history), None);
+        assert_eq!(remaining(&mut calls, Some("word"), "Word", &history), Some(1));
+        assert_eq!(calls[0].json()["steps"], json!(&steps[1..]));
+    }
+
     #[tokio::test]
     async fn only_an_app_switch_waits_for_a_late_parallel_result() {
         for destination in [Some("chrome"), None] {
@@ -269,7 +377,7 @@ mod tests {
                 started: Instant::now(),
             };
             let mut messages = Vec::new();
-            assert!(early.join(Trace::run(None), "Chrome", None, &mut messages).await.is_none());
+            assert!(early.join(Trace::run(None), "Chrome", None, &mut messages, &[]).await.is_none());
             assert_eq!(messages.len(), usize::from(destination.is_some()));
         }
     }

@@ -163,17 +163,6 @@ pub(crate) struct Report {
     pub result: String,
     #[serde(default)]
     pub handoff: bool,
-    #[serde(skip)]
-    action: Option<Value>,
-}
-
-impl Report {
-    pub(crate) fn for_agent(self) -> String {
-        match self.action {
-            Some(action) => format!("{}\n最近操作回执：{action}", self.result),
-            None => self.result,
-        }
-    }
 }
 
 fn final_message(output: &Value) -> Option<Report> {
@@ -181,7 +170,7 @@ fn final_message(output: &Value) -> Option<Report> {
         return None;
     }
     let result = message_text(output);
-    (!result.trim().is_empty()).then_some(Report { result, handoff: false, action: None })
+    (!result.trim().is_empty()).then_some(Report { result, handoff: false })
 }
 
 fn visual_settings(instructions: String, tools: Value) -> Value {
@@ -194,7 +183,10 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
 
 pub(super) fn local_settings(goal: &str) -> Value {
     visual_settings(
-        format!("你是 Fairy，正在处理局部目标。每轮是当前画面。可按名称点击控件、按方向滚动或按名称打开和切换应用，收到回执和新画面。纯文字是本段的内部结果，结束操作。update_tasks 可以更新进度继续看画面，或交给执行 Agent。目标：{goal}"),
+        format!("你是 Fairy，正在操作当前窗口。你可按名称点击控件、按方向滚动或按名称切换应用，每次会收到回执和新画面。\
+            执行 Agent 可以使用键盘、鼠标和应用工具，正在同时预写步骤，交接前不会操作。\
+            update_tasks 可以报告进度继续看画面，handoff=true 会交给执行 Agent 完成剩余任务。\
+            纯文字是整个任务的最终结果，会立即结束任务，文字里的操作不会执行。\n用户要求：{goal}"),
         json!([click(),scroll(),switch_app(),{"type":"function","function":{
             "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
             "parameters":{"type":"object","properties":{
@@ -239,7 +231,6 @@ pub(crate) async fn local(
     let vision = live::vision(app).ok_or("当前 Live 会话已关闭")?;
     let token = api_key().ok_or("未配置千问实时模型")?;
     let start = std::time::Instant::now();
-    vision.pulse(false);
     let mut socket = tokio::select! {
         _ = until_stopped(stop) => return Err("已停止".into()),
         value = connect(&token) => value?,
@@ -247,7 +238,6 @@ pub(crate) async fn local(
     let mut history = super::OmniHistory::default();
     let trace = live::Trace::run(Some(key));
     trace.event("omni_connected", json!({"duration_ms":start.elapsed().as_millis()}));
-    let mut last_action = None;
     macro_rules! send {
         ($event:expr) => {
             socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
@@ -255,6 +245,9 @@ pub(crate) async fn local(
     }
     let settings = if delegated.is_some() {
         watch_settings(goal)
+    } else if !desktop.history.is_empty() {
+        local_settings(&format!("{goal}\n你刚才在这个任务中已经执行的操作和回执（时间正序）：{}。\
+            第一帧是这些操作之后的画面，接着处理剩余部分。", json!(desktop.history)))
     } else {
         let previous = desktop.receipt.lock().unwrap();
         if previous.is_null() {
@@ -268,7 +261,8 @@ pub(crate) async fn local(
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     // WebSocket delivery is ordered. Send the first frame immediately after
     // session.update without an extra round trip for its acknowledgement.
-    let mut after = start;
+    // A sample taken while connecting can still show the previous foreground app.
+    let mut after = std::time::Instant::now();
     loop {
         live::wait_dispatch(app, key).await?;
         for id in history.finish("", "") {
@@ -318,10 +312,9 @@ pub(crate) async fn local(
         if let Some(mut call) = delegated {
             call.controls = controls;
             let result = call.apply(app, key, stop, goal, desktop).await?;
-            return Ok(Report { result, handoff: false, action: None });
+            return Ok(Report { result, handoff: false });
         }
-        if let Some(mut report) = final_message(&response["output"]) {
-            report.action = last_action;
+        if let Some(report) = final_message(&response["output"]) {
             return Ok(report);
         }
         for item in response["output"].as_array().into_iter().flatten() {
@@ -329,10 +322,9 @@ pub(crate) async fn local(
                 continue;
             }
             if item["name"] == "update_tasks" {
-                let mut report: Report = serde_json::from_str(item["arguments"].as_str().unwrap_or_default())
+                let report: Report = serde_json::from_str(item["arguments"].as_str().unwrap_or_default())
                     .map_err(|e| format!("千问交接参数无效：{e}"))?;
                 if report.handoff {
-                    report.action = last_action;
                     return Ok(report);
                 }
                 live::step(app, key, &report.result, None);
@@ -345,9 +337,7 @@ pub(crate) async fn local(
                     call.controls = controls.take();
                     call.apply(app, key, stop, goal, desktop).await?;
                     after = std::time::Instant::now();
-                    let value = desktop.receipt.lock().unwrap().clone();
-                    last_action = Some(value.clone());
-                    value
+                    desktop.receipt.lock().unwrap().clone()
                 }
                 Ok(None) => json!({"error":"未知工具"}),
                 Err(error) => json!({"error":error}),
@@ -404,6 +394,7 @@ impl DirectCall {
         let mut value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
         if let Some(control) = self.control { value["control"] = control; }
         *desktop.receipt.lock().unwrap() = value.clone();
+        desktop.history.push(value.clone());
         trace.record(
             "omni_action_result",
             json!({"tool":self.name,"ok":ok,"duration_ms":started.elapsed().as_millis()}),
