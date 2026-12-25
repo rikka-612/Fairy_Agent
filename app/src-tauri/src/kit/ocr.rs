@@ -49,11 +49,19 @@ fn reading_order(mut lines: Vec<Line>) -> Vec<Line> {
         l.text = tidy(&l.text);
     }
     lines.retain(|l| !l.text.is_empty());
-    // Reading order: top to bottom, then left to right.
-    lines.sort_by(|a, b| {
-        let same_row = (a.y - b.y).abs() < a.h.min(b.h) * 0.5;
-        if same_row { a.x.total_cmp(&b.x) } else { a.y.total_cmp(&b.y) }
-    });
+    // Row proximity is not transitive. Group against the top of each row
+    // before sorting horizontally so each comparison uses just one axis.
+    lines.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut start = 0;
+    while start < lines.len() {
+        let first = &lines[start];
+        let mut end = start + 1;
+        while end < lines.len() && lines[end].y - first.y < first.h.min(lines[end].h) * 0.5 {
+            end += 1;
+        }
+        lines[start..end].sort_by(|a, b| a.x.total_cmp(&b.x));
+        start = end;
+    }
     lines
 }
 
@@ -244,6 +252,18 @@ mod tests {
     #[test]
     fn cjk_spacing_is_joined() {
         assert_eq!(super::tidy("你 好 world 世 界"), "你好 world 世界");
+    }
+
+    #[test]
+    fn overlapping_rows_do_not_chain_across_the_page() {
+        let line = |text: &str, x, y| super::Line {
+            text: text.into(), x, y, w: 0.1, h: 0.1, spans: vec![],
+        };
+        // A overlaps B and B overlaps C, but A and C belong to different rows.
+        let lines = super::reading_order(vec![
+            line("A", 0.8, 0.10), line("B", 0.5, 0.14), line("C", 0.2, 0.18),
+        ]);
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["B", "A", "C"]);
     }
 
     /// Reads text drawn into an image: `cargo test --lib ocr_live -- --ignored --nocapture`

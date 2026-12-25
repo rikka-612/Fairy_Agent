@@ -1,6 +1,6 @@
 //! Local visual timeline for an open Live session. A preview is never a
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
-use super::{WindowGeometry, WindowTarget, actions, platform};
+use super::{Observation, WindowGeometry, WindowTarget, actions, platform};
 use crate::{kit::ocr, live::trace::Trace};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, GenericImage};
@@ -96,13 +96,17 @@ pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
     scaled_size(image.width(), image.height(), FRAME_EDGE)
 }
 
-impl super::Observation {
+impl Observation {
     pub(super) fn window(target: WindowTarget) -> Result<Self, String> {
-        Ok(Self {
-            target, geometry: platform::window_geometry(target)?, capture: actions::Capture::default(),
+        Ok(Self::at(target, platform::window_geometry(target)?))
+    }
+
+    fn at(target: WindowTarget, geometry: WindowGeometry) -> Self {
+        Self {
+            target, geometry, capture: actions::Capture::default(),
             snapshot_id: 0, app_name: String::new(), window_title: String::new(), elements: vec![],
             image_data_url: None, driver_snapshot_id: None, diff_text: None, visible_text: String::new(),
-        })
+        }
     }
 
     pub(super) fn set_live_frame(&mut self, url: String, at: Instant, original: Arc<DynamicImage>) {
@@ -117,6 +121,31 @@ impl super::Observation {
         if let Some((w, h)) = self.capture.pixel_size() { return (w as u32, h as u32); }
         let (_, _, w, h) = self.geometry.rect;
         scaled_size(w as u32, h as u32, FRAME_EDGE)
+    }
+}
+
+// A foreground image has its own window binding. A failed driver read cannot
+// supply controls, tokens or a capture ID for it.
+#[cfg(any(windows, test))]
+pub(super) async fn observe_window(
+    frame: impl Future<Output = Result<Observation, String>>,
+    controls: Option<impl Future<Output = Result<Observation, String>>>,
+) -> (Result<Observation, String>, Option<String>) {
+    let Some(controls) = controls else { return (frame.await, None) };
+    let (frame, controls) = tokio::join!(frame, controls);
+    match (frame, controls) {
+        (Ok(frame), Ok(mut obs)) => {
+            if frame.target != obs.target || frame.geometry != obs.geometry {
+                return (Err("窗口或布局已变化，截图与控件不属于同一窗口快照".into()), None);
+            }
+            obs.image_data_url = frame.image_data_url;
+            obs.capture.original = frame.capture.original;
+            obs.capture.received = frame.capture.received;
+            (Ok(obs), None)
+        }
+        (Ok(frame), Err(error)) => (Ok(frame), Some(format!("控件读取失败：{error}"))),
+        (Err(error), Ok(obs)) => (Ok(obs), Some(format!("前台截图失败：{error}"))),
+        (Err(image), Err(tree)) => (Err(format!("前台截图失败：{image}\n控件读取失败：{tree}")), None),
     }
 }
 
@@ -426,6 +455,24 @@ impl Vision {
         Ok(("当前窗口画面。".into(), image, at))
     }
 
+    #[cfg(windows)]
+    pub(super) async fn observe_frame(&self, target: WindowTarget, name: &str, since: Instant, trace: Trace<'_>)
+        -> Result<Observation, String>
+    {
+        let start = Instant::now();
+        let (mut obs, source) = self.read_frame(target, Some(since), move |at, image, source, geometry| {
+            let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
+            let mut obs = Observation::at(target, geometry);
+            obs.set_live_frame(url(&bytes), at, image);
+            Ok((obs, source))
+        }).await?;
+        obs.app_name = name.to_owned();
+        obs.window_title = platform::browser_caption(target).unwrap_or_default();
+        trace.event("foreground_frame", json!({"tool":"observe","source":source,
+            "age_ms":obs.capture.received.map(|at|at.elapsed().as_millis()),"duration_ms":start.elapsed().as_millis()}));
+        Ok(obs)
+    }
+
     // Keep the original pixels with the preview selected for this observation.
     pub(super) async fn frame(&self, w: WindowTarget, not_before: Option<Instant>)
         -> Result<(String, Instant, &'static str, Arc<DynamicImage>), String>
@@ -644,6 +691,64 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window() -> Observation {
+        Observation::at(
+            WindowTarget { pid: 5, id: 7 },
+            WindowGeometry { rect: (0., 0., 920., 640.), scale: 2. },
+        )
+    }
+
+    async fn screenshot() -> Result<Observation, String> {
+        let mut frame = window();
+        frame.set_live_frame("preview".into(), Instant::now(), Arc::new(DynamicImage::new_rgba8(920, 640)));
+        Ok(frame)
+    }
+
+    #[tokio::test]
+    async fn foreground_pixels_survive_failed_window_controls() {
+        let (pixels, warning) = observe_window(screenshot(), None::<std::future::Ready<_>>).await;
+        assert!(pixels.unwrap().image_data_url.is_some() && warning.is_none());
+
+        let (result, warning) = observe_window(screenshot(), Some(async { Err("no window".into()) })).await;
+        let obs = result.unwrap();
+        assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
+        assert_eq!(obs.live_size(), (920, 640));
+        assert!(obs.capture.original.is_some() && obs.capture.pixel_size().is_none());
+        assert!(obs.driver_snapshot_id.is_none() && obs.elements.is_empty());
+        assert!(warning.unwrap().contains("no window"));
+    }
+
+    #[tokio::test]
+    async fn controls_and_pixels_are_independent_and_bound_to_one_window() {
+        let mut controls = window();
+        controls.driver_snapshot_id = Some("s42".into());
+        controls.visible_text = "text".into();
+        let (result, warning) = observe_window(screenshot(), Some(async { Ok(controls) })).await;
+        let obs = result.unwrap();
+        assert!(warning.is_none());
+        assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s42"));
+        assert_eq!(obs.visible_text, "text");
+        assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
+
+        let mut moved = window();
+        moved.geometry.rect.0 += 1.;
+        assert!(observe_window(screenshot(), Some(async { Ok(moved) })).await.0.is_err());
+        let mut other = window();
+        other.target.id += 1;
+        assert!(observe_window(screenshot(), Some(async { Ok(other) })).await.0.is_err());
+    }
+
+    #[tokio::test]
+    async fn screenshot_failure_keeps_controls_but_never_invents_a_snapshot() {
+        let failed = || async { Err("capture failed".into()) };
+        let (result, warning) = observe_window(failed(), Some(async { Ok(window()) })).await;
+        assert!(result.unwrap().image_data_url.is_none());
+        assert!(warning.unwrap().contains("capture failed"));
+        let (result, _) = observe_window(failed(), Some(async { Err("driver failed".into()) })).await;
+        let error = result.err().unwrap();
+        assert!(error.contains("capture failed") && error.contains("driver failed"));
+    }
 
     #[tokio::test]
     async fn an_obsolete_read_releases_the_driver() {

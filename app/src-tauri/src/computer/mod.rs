@@ -2196,6 +2196,8 @@ async fn execute_loop(
                             #[cfg(windows)]
                             let mut preflight=None;
                             #[cfg(windows)]
+                            let mut read_warning = None;
+                            #[cfg(windows)]
                             let mut document_first = false;
                             #[cfg(not(windows))]
                             let document_first = false;
@@ -2221,15 +2223,22 @@ async fn execute_loop(
                                             let pinned: Option<WindowTarget>=None;
                                             let pinned = if is_live { surface } else { pinned };
                                             if let Some(t)=pinned {
+                                                // Windows Live binds native pixels independently of CUA's control tree.
+                                                let foreground = vision.as_deref()
+                                                    .filter(|_| cfg!(windows) && include_screenshot && !t.is_desktop());
+                                                let driver_image = include_screenshot && foreground.is_none();
                                                 let read = async {
                                                     if read_tree {
-                                                        desktop.observe_target(t,query,since,include_screenshot,last_obs.as_ref(),stop).await
+                                                        desktop.observe_target(t,query,since,driver_image,last_obs.as_ref(),stop).await
                                                     } else {
                                                         desktop.capture_frame(t,stop).await
                                                     }
                                                 };
                                                 #[cfg(windows)]
-                                                let read=if is_live && !dialog && !native.inspection && !live_browser {
+                                                let read = async {
+                                                    if !is_live || dialog || native.inspection || live_browser {
+                                                        return read.await;
+                                                    }
                                                     let inspect=window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop);
                                                     // A filtered or incremental read has its own driver semantics.
                                                     let full_tree = read_tree && args["query"].is_null() && args["since"].is_null();
@@ -2261,13 +2270,30 @@ async fn execute_loop(
                                                     } else { tokio::join!(read,inspect) };
                                                     preflight=Some(doc);
                                                     result
-                                                } else {read.await};
+                                                };
+                                                #[cfg(windows)]
+                                                let read = if let Some(v) = foreground {
+                                                    let (result, warning) = live_vision::observe_window(
+                                                        v.observe_frame(t, &name, started, trace), read_tree.then_some(read),
+                                                    ).await;
+                                                    read_warning = warning;
+                                                    result
+                                                } else { read.await };
                                                 #[cfg(not(windows))]
-                                                let read=read.await;
+                                                let read = read.await;
                                                 #[cfg(windows)]
                                                 let read=read.or_else(|e|if !include_screenshot{native.read_fallback(t,&name,stop,e)}else{Err(e)});
-                                                read
-                                                    .and_then(|o| if o.target==t && platform::window_geometry(t).is_ok() {Ok(o)} else {Err("授权窗口已改变".into())})
+                                                read.and_then(|obs| {
+                                                    if obs.target != t { return Err("授权窗口已改变".into()); }
+                                                    let geometry = platform::window_geometry(t)?;
+                                                    if foreground.is_some() {
+                                                        if stop.load(Ordering::SeqCst) { return Err("已停止".into()); }
+                                                        if !platform::is_foreground(t) || geometry != obs.geometry {
+                                                            return Err("窗口或布局已变化，请重新观察".into());
+                                                        }
+                                                    }
+                                                    Ok(obs)
+                                                })
                                             } else {
                                                 desktop.observe_with_opts(name,args["title"].as_str().map(String::from),query,
                                                     since,include_screenshot,last_obs.as_ref(),stop).await
@@ -2292,6 +2318,7 @@ async fn execute_loop(
                                     if !dialog && native.adaptive {native.edit.stabilize(&desktop,&mut obs,stop).await;}
                                     snapshot_id += 1;
                                     obs.snapshot_id = snapshot_id;
+                                    #[cfg(not(windows))]
                                     select_frame(&mut obs, started).await;
                                     let document_only = document_first && obs.image_data_url.is_none();
                                     let text = if document_only {
@@ -2330,6 +2357,11 @@ async fn execute_loop(
                                             format!("{receipt}\n{text}")
                                         }else{format!("已提交保存，文件尚未写完。请等待后重新观察，禁止重复下载。\n{text}")}
                                     }else{text};
+                                    #[cfg(windows)]
+                                    let text = match read_warning {
+                                        Some(warning) => format!("{text}\n{warning}"),
+                                        None => text,
+                                    };
                                     if document_only {
                                         last_obs = None;
                                         window_pixels = None;
@@ -2960,11 +2992,13 @@ async fn execute_loop(
                             }
                         }
                         let observed = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot || c.name == "observe");
+                        let screenshot = next_image.is_some()
+                            || c.name == "observe" && observed.is_some_and(|o| o.image_data_url.is_some());
                         trace.record("tool_result", json!({
                             "id": c.id, "tool": c.name, "ok": ok, "duration_ms": tool_elapsed.as_millis(),
                             "apply_ms":applied_at.saturating_sub(dispatch_ready).as_millis(),
                             "postprocess_ms":tool_elapsed.saturating_sub(applied_at).as_millis(),
-                            "window_switched": switched, "snapshot": snapshot_id, "screenshot": next_image.is_some(),
+                            "window_switched": switched, "snapshot": snapshot_id, "screenshot": screenshot,
                             "control_count": observed.map(|obs| obs.elements.len()),
                             "driver_snapshot": observed.and_then(|obs| obs.driver_snapshot_id.as_deref()),
                             "geometry": observed.map(|obs| json!({"rect": obs.geometry.rect, "scale": obs.geometry.scale})),
