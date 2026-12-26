@@ -40,7 +40,7 @@ pub(crate) fn scroll() -> Value {
         "name":"scroll","description":"滚动当前窗口。",
         "parameters":{"type":"object","properties":{
             "direction":{"type":"string","description":"滚动方向 up、down、left 或 right"},
-            "amount":{"type":"integer","description":"沿 direction 滚动的距离，以滚轮格数计，省略时为 3 格。"}
+            "amount":{"type":"integer","description":"滚动格数，可省略"}
         },"required":["direction"]}
     }})
 }

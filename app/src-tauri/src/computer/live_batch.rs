@@ -490,7 +490,9 @@ mod tests {
             args: json!({"steps":[
                 {"tool":"drag","points":points},
                 {"tool":"click","name":"确定"},
-                {"tool":"insert_picture","source":{"$ref":"1.asset"}}
+                {"tool":"insert_picture","source":{"$ref":"1.asset"}},
+                {"tool":"scroll","direction":"up","amount":2},
+                {"tool":"scroll","direction":"down","amount":6}
             ]}).to_string(),
             ..Default::default()
         };
@@ -499,6 +501,8 @@ mod tests {
         assert_eq!(batch[1].args(&[]).unwrap(), json!({"steps":[{"click":{"name":"确定"}}]}));
         assert_eq!(batch[2].call.name, "insert_picture");
         assert_eq!(batch[2].args(&[json!({"asset":"img2"})]).unwrap(), json!({"source":"img2"}));
+        assert_eq!(batch[3].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"up","amount":2}));
+        assert_eq!(batch[4].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"down","amount":6}));
     }
 
     #[test]
