@@ -319,13 +319,16 @@ impl Vision {
         ClickRead { target, geometry, text, controls }
     }
 
-    pub(crate) async fn pointer(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
+    pub(crate) async fn input(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
         desktop: &mut super::OmniDesktop<'_>, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<String, String>
     {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
         if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
-        let mut args = json!({"delivery_mode":"foreground","steps":[{(call.name):call.args}],"observe":false});
+        let tool = if call.name == "press_key" && call.args["modifiers"].is_array() {
+            "hotkey"
+        } else { call.name };
+        let mut args = json!({"delivery_mode":"foreground","steps":[{(tool):call.args}],"observe":false});
         let current;
         let obs = if call.args["x"].is_number() {
             // The executor's screenshot defines the click, independent of the watcher's preview.

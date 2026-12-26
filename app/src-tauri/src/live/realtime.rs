@@ -1,4 +1,4 @@
-//! The voice connection and a short, task-scoped visual turn share desktop tools.
+//! The voice connection and independent visual turns share desktop tools.
 #[cfg(any(windows, target_os = "macos"))]
 use crate::computer::OmniDesktop;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
     connect_async_with_config(request, None, true).await.map(|r| r.0).map_err(|e| e.to_string())
 }
 
-pub(super) fn click() -> Value {
+fn click() -> Value {
     json!({"type":"function","function":{
         "name":"click","description":"按目标文字或语义描述点击，返回操作回执。",
         "parameters":{"type":"object","properties":{
@@ -30,7 +30,7 @@ pub(super) fn click() -> Value {
     }})
 }
 
-pub(super) fn scroll() -> Value {
+fn scroll() -> Value {
     json!({"type":"function","function":{
         "name":"scroll","description":"滚动当前窗口。",
         "parameters":{"type":"object","properties":{
@@ -40,13 +40,35 @@ pub(super) fn scroll() -> Value {
     }})
 }
 
-pub(super) fn switch_app() -> Value {
+fn switch_app() -> Value {
     json!({"type":"function","function":{
         "name":"switch_app","description":"按名称打开应用或切换到已有窗口。",
         "parameters":{"type":"object","properties":{
             "app_name":{"type":"string","description":"应用名称"}
         },"required":["app_name"]}
     }})
+}
+
+pub(super) fn desktop_tools() -> Vec<Value> {
+    let text = json!({"type":"function","function":{
+        "name":"type_text","description":"在当前焦点输入文字。",
+        "parameters":{"type":"object","properties":{
+            "text":{"type":"string","description":"要输入的原文"},
+            "replace":{"type":"boolean","description":"输入前全选"},
+            "press_enter":{"type":"boolean","description":"输入后按回车"}
+        },"required":["text"]}
+    }});
+    let mut key = json!({"type":"function","function":{
+        "name":"press_key","description":"在当前窗口按键或组合键。",
+        "parameters":{"type":"object","properties":{
+            "key":{"type":"string","description":"键名，也可用 + 连接修饰键和主键"},
+            "modifiers":{"type":"array","items":{"type":"string"},"description":"同时按下的修饰键"}
+        },"required":["key"]}
+    }});
+    if cfg!(windows) {
+        key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
+    }
+    vec![click(), scroll(), switch_app(), text, key]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -110,12 +132,41 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     if item["name"] == "update_tasks" { return Ok(None); }
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
-    let mut call = desktop_call(item["name"].as_str().unwrap_or_default(), &args)?;
-    if let Some(c) = &mut call {
-        c.id = item["call_id"].clone();
-        c.parallel = args["parallel"] == true;
-    }
-    Ok(call)
+    let mut call = match item["name"].as_str().unwrap_or_default() {
+        "type_text" => {
+            let text = args["text"].as_str().ok_or("缺少输入文字 text")?;
+            let mut params = json!({"text":text});
+            for flag in ["replace", "press_enter"] {
+                if let Some(v) = args.get(flag) {
+                    params[flag] = json!(v.as_bool().ok_or_else(|| format!("{flag} 需要布尔值"))?);
+                }
+            }
+            DirectCall::new("type_text", params)
+        }
+        "press_key" => {
+            let chord = args["key"].as_str().ok_or("缺少按键 key")?;
+            let mut keys: Vec<_> = chord.split('+').map(str::trim).collect();
+            let key = keys.pop().filter(|s| !s.is_empty()).ok_or("缺少按键 key")?;
+            if let Some(mods) = args.get("modifiers") {
+                for m in mods.as_array().ok_or("modifiers 需要修饰键名称数组")? {
+                    keys.push(m.as_str().ok_or("修饰键名称需要是文本")?);
+                }
+            }
+            let mut params = json!({"key":key});
+            if !keys.is_empty() { params["modifiers"] = json!(keys); }
+            if cfg!(windows) && let Some(hold) = args.get("hold_ms") {
+                params["hold_ms"] = hold.clone();
+            }
+            DirectCall::new("press_key", params)
+        }
+        name => match desktop_call(name, &args)? {
+            Some(call) => call,
+            None => return Ok(None),
+        },
+    };
+    call.id = item["call_id"].clone();
+    call.parallel = args["parallel"] == true;
+    Ok(Some(call))
 }
 
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
@@ -257,20 +308,30 @@ pub(crate) async fn review_completion(
     Ok(report.reviewed(verdict.as_ref().ok()))
 }
 
+fn visual_state(goal: &str, history: &[Value], receipt: &Value, progress: &str, errors: &[Value]) -> Value {
+    let mut state = task_state(goal, history);
+    if !receipt.is_null() { state["上次操作回执"] = receipt.clone(); }
+    if !progress.is_empty() { state["上次进度报告"] = json!(progress); }
+    if !errors.is_empty() { state["上轮工具错误"] = json!(errors); }
+    state
+}
+
 pub(super) fn local_settings(state: &Value) -> Value {
+    let mut tools = desktop_tools();
+    tools.push(json!({"type":"function","function":{
+        "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
+        "parameters":{"type":"object","properties":{
+            "result":{"type":"string","description":"当前实际结果、尚未完成的要求或遇到的问题"},
+            "handoff":{"type":"boolean","description":"交给执行 Agent 继续处理"}
+        },"required":["result"]}
+    }}));
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。你可按文字或语义描述点击、按方向滚动或按名称切换应用，每次会收到回执和新画面。\
+        format!("你是 Fairy，正在操作当前窗口。你可按文字或语义描述点击、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键，每次会收到回执和新画面。\
             执行 Agent 可以使用键盘、鼠标和应用工具，正在同时预写步骤，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             update_tasks 可以报告进度继续看画面，handoff=true 会把当前情况和操作记录交给执行 Agent 继续处理。\
             纯文字表示你判断用户的整项要求已达成，文字里的操作不会执行。\n任务上下文：{state}"),
-        json!([click(),scroll(),switch_app(),{"type":"function","function":{
-            "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
-            "parameters":{"type":"object","properties":{
-                "result":{"type":"string","description":"当前实际结果、尚未完成的要求或遇到的问题"},
-                "handoff":{"type":"boolean","description":"交给执行 Agent 继续处理"}
-            },"required":["result"]}
-        }}]),
+        Value::Array(tools),
     )
 }
 
@@ -290,8 +351,8 @@ fn condition_met(output: &Value) -> Result<bool, String> {
     }
 }
 
-// This connection has no microphone or conversation history. Manual turns let
-// the voice connection keep handling corrections while the window changes.
+// Qwen drops old images and queues tool outputs even after item deletion.
+// Each visual decision gets its own session. The microphone stays connected.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
@@ -307,45 +368,36 @@ pub(crate) async fn local(
     use tokio_tungstenite::tungstenite::Message;
     let vision = live::vision(app).ok_or("当前 Live 会话已关闭")?;
     let token = api_key().ok_or("未配置千问实时模型")?;
-    let start = std::time::Instant::now();
-    let mut socket = tokio::select! {
-        _ = until_stopped(stop) => return Err("已停止".into()),
-        value = connect(&token) => value?,
-    };
-    let mut history = super::OmniHistory::default();
     let trace = live::Trace::run(Some(key));
-    trace.event("omni_connected", json!({"duration_ms":start.elapsed().as_millis()}));
-    macro_rules! send {
-        ($event:expr) => {
-            socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
-        };
-    }
-    let settings = if delegated.is_some() {
-        watch_settings(goal)
-    } else {
-        let mut state = task_state(goal, desktop.history);
-        if desktop.history.is_empty() {
-            let previous = desktop.receipt.lock().unwrap();
-            if !previous.is_null() { state["上次操作回执"] = previous.clone(); }
-        }
-        local_settings(&state)
-    };
-    send!(settings);
+    let mut progress = String::new();
+    let mut errors = Vec::new();
     // The realtime transport commits a JPEG together with an audio buffer.
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
-    // WebSocket delivery is ordered. Send the first frame immediately after
-    // session.update without an extra round trip for its acknowledgement.
-    // A sample taken while connecting can still show the previous foreground app.
-    let mut after = std::time::Instant::now();
     loop {
         live::wait_dispatch(app, key).await?;
-        for id in history.finish("", "") {
-            send!(json!({"type":"conversation.item.delete","item_id":id}));
-        }
         let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
+        let start = std::time::Instant::now();
+        let mut socket = tokio::select! {
+            _ = until_stopped(stop) => return Err("已停止".into()),
+            value = connect(&token) => value?,
+        };
+        trace.event("omni_connected", json!({"duration_ms":start.elapsed().as_millis()}));
+        macro_rules! send {
+            ($event:expr) => {
+                socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
+            };
+        }
+        let settings = if delegated.is_some() {
+            watch_settings(goal)
+        } else {
+            let state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            local_settings(&state)
+        };
+        errors.clear();
+        send!(settings);
+        // Take a fresh frame after connecting, including after an app switch.
         let capture = std::time::Instant::now();
-        let (image, frame) = vision.next_frame(target, after).await?;
-        after = std::time::Instant::now();
+        let (image, frame) = vision.next_frame(target, capture).await?;
         let capture_ms = capture.elapsed().as_millis();
         send!(silence);
         send!(json!({"type":"input_image_buffer.append","image":image}));
@@ -367,11 +419,11 @@ pub(crate) async fn local(
             let mut event: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             match event["type"].as_str() {
                 Some("error") => return Err(format!("千问实时接口：{}", event["error"]["message"])),
-                Some("conversation.item.created") => history.created(&event["item"]),
                 Some("response.done") => break event["response"].take(),
                 _ => {}
             }
         };
+        drop(socket);
         trace.record(
             "omni_frame_response",
             json!({"status":response["status"],"usage":response["usage"]}),
@@ -403,22 +455,17 @@ pub(crate) async fn local(
                 }
                 live::step(app, key, &report.result, None);
                 live::step(app, key, &report.result, Some(true));
-                send!(output(&item["call_id"], json!({"progress":report.result,
-                    "任务上下文":task_state(goal, desktop.history)})));
+                progress = report.result;
                 continue;
             }
-            let mut result = match direct_call(item) {
+            match direct_call(item) {
                 Ok(Some(mut call)) => {
                     call.read = read.take();
                     call.apply(app, key, stop, goal, desktop).await?;
-                    after = std::time::Instant::now();
-                    desktop.receipt.lock().unwrap().clone()
                 }
-                Ok(None) => json!({"error":"未知工具"}),
-                Err(error) => json!({"error":error}),
-            };
-            result["任务上下文"] = task_state(goal, desktop.history);
-            send!(output(&item["call_id"], result));
+                Ok(None) => errors.push(json!({"tool":item["name"],"error":"未知工具"})),
+                Err(error) => errors.push(json!({"tool":item["name"],"error":error})),
+            }
         }
     }
 }
@@ -459,7 +506,7 @@ impl DirectCall {
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await
         } else if let Some(v) = live::vision(app) {
-            v.pointer(app, key, stop, desktop, goal, &mut self).await
+            v.input(app, key, stop, desktop, goal, &mut self).await
         } else {
             Err("当前 Live 会话已关闭".into())
         };
@@ -510,6 +557,31 @@ mod tests {
         let review = completion_state("翻到第二页再返回", &receipts, "已返回", Ok(vec!["第 1 页".into()]));
         assert_eq!(review["操作后的前台画面OCR"], json!(["第 1 页"]));
         assert_eq!(review["输入记录（时间正序）"], *inputs);
+    }
+
+    #[test]
+    fn independent_turns_include_the_latest_receipt_and_all_previous_actions() {
+        let mut history = Vec::new();
+        let goal = "依次记录每一步";
+        for n in 1..=12 {
+            let receipt = json!({"tool":"type_text","args":{"text":n.to_string()},"result":"已发送","ok":true,
+                "control":{"label":"输入框","code":n}});
+            history.push(receipt.clone());
+            let state = visual_state(goal, &history, &receipt, "记录中", &[]);
+            assert_eq!(state["用户要求"], goal);
+            assert_eq!(state["上次操作回执"], receipt);
+            assert_eq!(state["上次进度报告"], "记录中");
+            let steps = state["输入记录（时间正序）"].as_array().unwrap();
+            assert_eq!(steps.len(), n);
+            assert_eq!(steps[0]["args"]["text"], "1");
+            assert_eq!(steps[n - 1]["args"], receipt["args"]);
+            assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(&state.to_string()));
+        }
+        let error = json!({"tool":"press_key","error":"缺少按键"});
+        let state = visual_state(goal, &[], &history[0], "", &[error.clone()]);
+        assert_eq!(state["上次操作回执"], history[0]);
+        assert_eq!(state["上轮工具错误"][0], error);
+        assert!(state.get("上次进度报告").is_none());
     }
 
     #[test]
@@ -591,6 +663,24 @@ mod tests {
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120}}});
         assert_eq!(delegation(&named).unwrap().1.args, json!({"name":"下载"}));
         assert!(direct_call(&json!({"name":"click","arguments":point.to_string()})).is_err());
+    }
+
+    #[test]
+    fn keyboard_arguments_keep_the_input_and_exclude_routing_fields() {
+        let call = |name: &str, args: Value| direct_call(&json!({"name":name,"arguments":args.to_string()}));
+        let text = call("type_text", json!({"text":" 甲\n乙 ","press_enter":true,"x":4})).unwrap().unwrap();
+        assert_eq!(text.args, json!({"text":" 甲\n乙 ","press_enter":true}));
+        let key = call("press_key", json!({"key":"Escape","hold_ms":-1,"parallel":true})).unwrap().unwrap();
+        assert!(key.parallel);
+        assert_eq!(key.args["key"], "Escape");
+        assert_eq!(key.args.get("hold_ms"), cfg!(windows).then_some(&json!(-1)));
+        let plain = call("press_key", json!({"key":"Return","modifiers":[]})).unwrap().unwrap();
+        assert_eq!(plain.args, json!({"key":"Return"}));
+        let chord = call("press_key", json!({"key":"Ctrl + Shift + A"})).unwrap().unwrap();
+        assert_eq!(chord.args, json!({"key":"A","modifiers":["Ctrl","Shift"]}));
+        assert!(call("type_text", json!({"text":12})).is_err());
+        assert!(call("press_key", json!({"key":"a","modifiers":"Ctrl"})).is_err());
+        assert!(call("press_key", json!({"modifiers":["Ctrl"]})).is_err());
     }
 
     #[test]

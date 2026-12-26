@@ -285,38 +285,39 @@ impl Session {
 }
 
 fn omni_settings() -> Value {
-    let action = |mut tool: Value| {
+    let mut tools = realtime::desktop_tools();
+    for tool in &mut tools {
         tool["function"]["parameters"]["properties"]["parallel"] = json!({
             "type":"boolean","description":"这是整句任务的第一步时填 true。你继续接收画面并操作，执行 Agent 同时预写后续步骤，交接后接手。省略时仅执行本次动作。"
         });
-        tool
-    };
+    }
     let list = |description: &str, kind: &str| json!({
         "description":description,"type":"array","items":{"type":kind}
     });
+    tools.push(json!({"type":"function","function":{
+        "name":"update_tasks",
+        "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
+        "parameters":{"type":"object","properties":{
+            "create":list("新任务要求","string"),
+            "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
+            "omni":{"type":"boolean","description":"true 由千问持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
+            "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
+            "responsive":crate::computer::live_todo::responsive_schema(),
+            "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
+            "withdraw":list("撤回的 requirement_id","integer"),
+            "order":list("任务编号顺序","integer"),
+            "references":list("素材来源任务编号","integer"),
+            "unmet":{"description":"用户同意不做的要求，id 为 requirement_id","type":"array","items":{"type":"object",
+                "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
+            "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
+        }}
+    }}));
     json!({"type":"session.update","session":{
         "modalities":["text"],
         "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
         "turn_detection":{"type":"server_vad"},
         "video":{"input":{"representation_compact":"normal"}},
-        "tools":[action(realtime::click()),action(realtime::scroll()),action(realtime::switch_app()),{"type":"function","function":{
-            "name":"update_tasks",
-            "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
-            "parameters":{"type":"object","properties":{
-                "create":list("新任务要求","string"),
-                "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
-                "omni":{"type":"boolean","description":"true 由千问持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
-                "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
-                "responsive":crate::computer::live_todo::responsive_schema(),
-                "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
-                "withdraw":list("撤回的 requirement_id","integer"),
-                "order":list("任务编号顺序","integer"),
-                "references":list("素材来源任务编号","integer"),
-                "unmet":{"description":"用户同意不做的要求，id 为 requirement_id","type":"array","items":{"type":"object",
-                    "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
-                "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
-            }}
-        }}]
+        "tools":tools
     }})
 }
 
@@ -506,7 +507,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按文字或语义描述点击、按方向滚动、按名称打开和切换应用，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy，可按文字或语义描述点击、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -745,7 +746,7 @@ mod tests {
             let mut names = settings["session"]["tools"].as_array().unwrap().iter()
                 .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
             names.sort();
-            assert_eq!(names, ["click","scroll","switch_app","update_tasks"]);
+            assert_eq!(names, ["click","press_key","scroll","switch_app","type_text","update_tasks"]);
         }
         assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
         assert!(realtime::local_settings(&json!({"用户要求":"本轮目标"}))["session"]["turn_detection"].is_null());
@@ -779,6 +780,8 @@ mod tests {
             ("click", json!({"name":"目录"})),
             ("scroll", json!({"direction":"down","amount":2})),
             ("switch_app", json!({"app_name":"Chrome"})),
+            ("type_text", json!({"text":" 你好，Fairy ","replace":true,"press_enter":false})),
+            ("press_key", json!({"key":"a","modifiers":["ctrl"]})),
         ].into_iter().enumerate() {
             assert_eq!(voice["session"]["tools"][i]["function"]["parameters"]["properties"]["parallel"]["type"], "boolean");
             assert!(local["session"]["tools"][i]["function"]["parameters"]["properties"]["parallel"].is_null());
