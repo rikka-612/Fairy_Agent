@@ -38,13 +38,25 @@ fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hi
     receipt
 }
 
-fn control_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, selected: &UiElement, count: Option<usize>) -> Value {
+fn control_point(params: &mut serde_json::Map<String, Value>, element: &UiElement) -> Result<(), String> {
+    let (x, y, w, h) = element.frame.ok_or("控件没有可点击的窗口位置")?;
+    params.remove("element_token");
     params.remove("name");
     params.remove("role");
-    params.insert("element_token".into(), json!(selected.identity.token()));
-    if let Some(count) = count { params.insert("count".into(), json!(count)); }
-    json!({"window":obs.target.id,"pid":obs.target.pid,"role":selected.role,
-        "label":selected.label,"frame":selected.frame})
+    params.insert("x".into(), json!(x as f64 + w as f64 / 2.));
+    params.insert("y".into(), json!(y as f64 + h as f64 / 2.));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn referenced_click(obs: &Observation, args: &Value) -> Result<Value, ActionResult> {
+    let element = obs.elements.iter().find(|e| match args["element_token"].as_str() {
+        Some(token) => e.identity.token() == token,
+        None => Some(e.id as u64) == args["ref_id"].as_u64(),
+    }).ok_or_else(|| invalid("请用最新 observe 的控件编号"))?;
+    let mut params = args.clone();
+    control_point(params.as_object_mut().unwrap(), element).map_err(invalid)?;
+    Ok(params)
 }
 
 fn click_choices(
@@ -70,15 +82,24 @@ fn append_choices(groups: &mut Vec<Value>, targets: impl Iterator<Item=(String, 
 
 fn selected_click(
     obs: &Observation, params: &mut serde_json::Map<String, Value>, elements: &[UiElement],
-    hits: &[live_ocr::Hit<'_>], choice: &str, count: Option<usize>,
-) -> Option<Value> {
+    hits: &[live_ocr::Hit<'_>], choice: &str, count: Option<usize>, local: bool,
+) -> Result<Option<Value>, String> {
     if let Some(index) = choice.strip_prefix("ocr") {
-        let hit = hits.get(index.parse::<usize>().ok()?)?;
-        return Some(text_click(obs, params, hit, count));
+        return Ok(index.parse::<usize>().ok().and_then(|i| hits.get(i))
+            .map(|hit| text_click(obs, params, hit, count)));
     }
-    let id = choice.parse::<usize>().ok()?;
-    let control = elements.iter().find(|e| e.id == id)?;
-    Some(control_click(obs, params, control, count))
+    let Some(control) = choice.parse::<usize>().ok().and_then(|id| elements.iter().find(|e| e.id == id))
+        else { return Ok(None) };
+    if local {
+        control_point(params, control)?;
+    } else {
+        params.remove("name");
+        params.remove("role");
+        params.insert("element_token".into(), json!(control.identity.token()));
+    }
+    if let Some(count) = count { params.insert("count".into(), json!(count)); }
+    Ok(Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":control.role,
+        "label":control.label,"frame":control.frame})))
 }
 
 fn gallery_click(
@@ -531,11 +552,11 @@ fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Valu
     if tool == "drag" && p.get("points").is_some_and(|v| v.as_array().is_none_or(|a| a.len() != 2)) {
         return Some((tool, p));
     }
-    // Selectors, conditions and extended gestures need the driver.
+    // Unresolved selectors, conditions and extended gestures need the driver.
     if !local_coordinates(step, p, mode) { return None; }
     match tool {
-        "click" | "double_click" | "right_click" if p.get("x").is_some() && p.get("y").is_some()
-            && p.get("name").is_none() && p.get("element_token").is_none() => Some((tool, p)),
+        "click" | "double_click" | "right_click" if p.get("name").is_none()
+            && (p.get("element_token").is_some() || p.get("x").is_some() && p.get("y").is_some()) => Some((tool, p)),
         "drag" if p.get("duration_ms").is_none() && p.get("steps").is_none()
             && p.get("button").is_none_or(|b| b == "left") => Some((tool, p)),
         _ => None,
@@ -1498,8 +1519,10 @@ impl Driver {
             return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
         }
         let count = choices["count"].as_str().and_then(|s| s.parse().ok()).ok_or("SystemOne 未返回点击次数")?;
-        let control = gallery_click(obs, params, &points, choice, count)
-            .or_else(|| selected_click(obs, params, elements, &hits, choice, Some(count))).ok_or_else(missing)?;
+        let control = match gallery_click(obs, params, &points, choice, count) {
+            Some(area) => area,
+            None => selected_click(obs, params, elements, &hits, choice, Some(count), cfg!(windows))?.ok_or_else(missing)?,
+        };
         Ok(ClickTarget::Window(Some(control)))
     }
 
@@ -1564,7 +1587,7 @@ impl Driver {
         let choices = live_choice(&st, &route, trace, &state, &targets, false).await?;
         let choice = choices["window"].as_str().ok_or("SystemOne 未返回选择")?;
         let (_, params) = step_tool_and_params(step)?.ok_or("缺少点击参数")?;
-        let control = selected_click(obs, params, elements, &hits, choice, None).ok_or_else(missing)?;
+        let control = selected_click(obs, params, elements, &hits, choice, None, local)?.ok_or_else(missing)?;
         if !local && choice.starts_with("ocr") {
             let view = view.map_err(Clone::clone)?;
             let (x, y) = pixels(view, &view.capture, params, "click", "").map_err(|e| e.message)?;
@@ -1807,6 +1830,10 @@ impl Driver {
                         platform::drag_path(input, &path).map_err(ActionResult::uncertain)?;
                         Ok(drag_receipt(obs, &path))
                     }))
+                }
+                #[cfg(windows)]
+                Some((name, params)) if params.get("element_token").is_some() => {
+                    Some(referenced_click(obs, params).and_then(|point| foreground_action(input, obs.geometry, name, &point)))
                 }
                 #[cfg(windows)]
                 Some((name, params)) => {
@@ -2301,11 +2328,16 @@ async fn execute(
         ));
     }
     #[cfg(windows)]
-    if let Some(lease) = lease.as_mut() && (matches!(name, "click" | "drag")
+    if let Some(lease) = lease.as_mut() && (matches!(name, "click" | "ax_press" | "drag")
         || name == "send_hotkey" && platform::vk_code(hotkey(args).map_err(invalid)?).is_some()) {
         lease.raise(target, !target.is_desktop())?;
         let current = current_geometry(target, geometry)?;
-        let detail = foreground_action(ForegroundInput { target, stop }, pointer_geometry(obs, current), name, args)?;
+        let input = ForegroundInput { target, stop };
+        let detail = if name == "ax_press" {
+            foreground_action(input, current, "click", &referenced_click(obs, args)?)?
+        } else {
+            foreground_action(input, pointer_geometry(obs, current), name, args)?
+        };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
     let steps = plan(obs, name, args, foreground)?;
@@ -2585,13 +2617,44 @@ mod tests {
         assert_eq!(choices["1"], "button 不保存");
         assert!(choices["ocr0"].as_str().unwrap().contains("是否保存"));
         let mut p = json!({"name":"否"});
-        let mut select = |id: &str| selected_click(&obs, p.as_object_mut().unwrap(), &obs.elements, &hits, id, Some(1));
+        let mut select = |id: &str| selected_click(&obs, p.as_object_mut().unwrap(), &obs.elements, &hits, id, Some(1), false).unwrap();
         assert!(select("none").is_none());
         assert_eq!(select("1").unwrap()["label"], "不保存");
+        assert_eq!(p, json!({"element_token":"token-1","count":1}));
         let mut p = json!({"name":"否"});
-        let actual = selected_click(&obs, p.as_object_mut().unwrap(), &obs.elements, &hits, "ocr0", Some(1)).unwrap();
+        let actual = selected_click(&obs, p.as_object_mut().unwrap(), &obs.elements, &hits, "ocr0", Some(1), true).unwrap().unwrap();
         assert_eq!(actual["label"], "是否保存");
         assert!((p["x"].as_f64().unwrap() - 300.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn foreground_control_uses_the_selected_window_frame_and_keeps_the_receipt() {
+        let obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let mut fresh = obs.elements.clone();
+        fresh[0].frame = Some((100, 200, 101, 51));
+        let mut p = json!({"name":"OK","role":"button","button":"right","hold_ms":120});
+        let receipt = selected_click(&obs, p.as_object_mut().unwrap(), &fresh, &[], "1", Some(2), true).unwrap().unwrap();
+        assert_eq!(p, json!({"x":150.5,"y":225.5,"count":2,"button":"right","hold_ms":120}));
+        assert_eq!(receipt, json!({"window":17,"pid":2,"role":"button","label":"OK","frame":[100,200,101,51]}));
+        assert!(control_point(p.as_object_mut().unwrap(), &obs.elements[0]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_references_and_named_clicks_share_the_window_point() {
+        let mut obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        obs.elements[0].frame = Some((100, 200, 100, 50));
+        obs.capture.bounds = Some((10., 20., 750., 500.));
+        let (batch, _) = prepare_run_steps(&obs, &json!({"delivery_mode":"foreground","steps":[
+            {"click":{"ref_id":1}}, {"click":{"element_token":"token-1"}}
+        ]})).unwrap();
+        for step in batch["steps"].as_array().unwrap() {
+            let (_, params) = local_pointer(step, &batch["delivery_mode"]).unwrap();
+            let p = referenced_click(&obs, params).ok().unwrap();
+            assert_eq!(point("click", &p, obs.geometry, "x", "y").unwrap(), (120.,135.));
+            assert_eq!(hold_duration(&p), Duration::from_millis(20));
+            assert!(local_pointer(step, &json!("background")).is_none());
+        }
     }
 
     #[test]

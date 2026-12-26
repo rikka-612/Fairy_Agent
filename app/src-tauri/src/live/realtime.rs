@@ -173,7 +173,9 @@ fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> 
     let (name, params) = match name {
         "click" => {
             let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少目标文字或描述")?;
-            ("click", json!({"name":label}))
+            let mut params = json!({"name":label});
+            if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
+            ("click", params)
         }
         "switch_app" => {
             let app = args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少应用名称")?;
@@ -660,8 +662,10 @@ mod tests {
         if cfg!(windows) { point["hold_ms"] = json!(525); }
         let args = json!({"condition":"预览可见","action":{"click":point}});
         assert_eq!(delegation(&args).unwrap().1.args, point);
-        let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120}}});
-        assert_eq!(delegation(&named).unwrap().1.args, json!({"name":"下载"}));
+        let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120,"hold_ms":525}}});
+        let mut expected = json!({"name":"下载"});
+        if cfg!(windows) { expected["hold_ms"] = json!(525); }
+        assert_eq!(delegation(&named).unwrap().1.args, expected);
         assert!(direct_call(&json!({"name":"click","arguments":point.to_string()})).is_err());
     }
 

@@ -591,7 +591,7 @@ fn desktop_tool_list(personal: bool, shared: Vec<Value>) -> Value {
 }
 
 pub(crate) fn hold_ms_schema() -> Value {
-    json!({"type":"integer","description":"前台坐标点击或按键每次从按下到松开的毫秒数。省略或小于 20 时按 20 毫秒执行。"})
+    json!({"type":"integer","description":"前台点击或按键每次从按下到松开的毫秒数。省略或小于 20 时按 20 毫秒执行。"})
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -792,7 +792,7 @@ fn computer_tools() -> Value {
             params["required"].as_array_mut().unwrap().push(json!("snapshot_id"));
         }
         #[cfg(windows)]
-        if matches!(name.as_str(), "click" | "send_hotkey") {
+        if matches!(name.as_str(), "click" | "ax_press" | "send_hotkey") {
             params["properties"]["hold_ms"] = hold_ms_schema();
         }
         #[cfg(windows)]
