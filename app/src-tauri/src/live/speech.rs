@@ -725,6 +725,8 @@ mod tests {
         let mut turn = OmniTurn {
             item: "previous".into(),
             read: Some(crate::computer::live_vision::ClickRead {
+                #[cfg(windows)]
+                image: std::sync::Arc::new(image::DynamicImage::new_rgba8(1, 1)),
                 target: crate::computer::WindowTarget::DESKTOP,
                 geometry: crate::computer::WindowGeometry { rect: (0.,0.,800.,600.), scale: 1. },
                 text: tokio::spawn(async { Err("old OCR read".into()) }),

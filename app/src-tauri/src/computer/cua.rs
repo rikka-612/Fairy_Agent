@@ -22,12 +22,16 @@ pub(in crate::computer) enum ClickTarget {
     AlreadyApplied,
 }
 
-fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: Option<usize>) -> Value {
+fn point_click(params: &mut serde_json::Map<String, Value>, x: f64, y: f64, count: Option<usize>) {
     params.remove("name");
     params.remove("role");
-    params.insert("x".into(), json!(hit.x * 1000.));
-    params.insert("y".into(), json!(hit.y * 1000.));
+    params.insert("x".into(), json!(x * 1000.));
+    params.insert("y".into(), json!(y * 1000.));
     if let Some(count) = count { params.insert("count".into(), json!(count)); }
+}
+
+fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: Option<usize>) -> Value {
+    point_click(params, hit.x, hit.y, count);
     let mut receipt = json!({"window":obs.target.id,"pid":obs.target.pid,"role":"屏幕文字",
         "label":hit.label,"x":hit.x,"y":hit.y});
     if hit.line != hit.label { receipt["ocr_line"] = json!(hit.line); }
@@ -49,13 +53,19 @@ fn click_choices(
     let controls = elements.iter().map(|e| (e.id.to_string(), format!("{} {}", e.role, e.label)));
     let text = live_ocr::labels(hits, geometry).into_iter().map(|(id, label)| (format!("ocr{id}"), label));
     let buttons = taskbar.iter().map(|(_, b)| (format!("t{}", b.id), format!("任务栏按钮「{}」", b.label)));
-    let targets: Vec<_> = controls.chain(text).chain(buttons).collect();
-    // SystemOne allows 255 choices per question, including "none".
-    targets.chunks(254).map(|group| {
-        let mut choices = json!({"none":"没有匹配的目标"});
-        for (id, label) in group { choices[id] = json!(label); }
-        choices
-    }).collect()
+    let mut groups = Vec::new();
+    append_choices(&mut groups, controls.chain(text).chain(buttons));
+    groups
+}
+
+fn append_choices(groups: &mut Vec<Value>, targets: impl Iterator<Item=(String, String)>) {
+    for (id, label) in targets {
+        // SystemOne allows 255 choices per question, including "none".
+        if groups.last().is_none_or(|g| g.as_object().unwrap().len() == 255) {
+            groups.push(json!({"none":"没有匹配的目标"}));
+        }
+        groups.last_mut().unwrap()[id] = Value::String(label);
+    }
 }
 
 fn selected_click(
@@ -71,29 +81,45 @@ fn selected_click(
     Some(control_click(obs, params, control, count))
 }
 
+fn gallery_click(
+    obs: &Observation, params: &mut serde_json::Map<String, Value>, points: &[(f64,f64)],
+    choice: &str, count: usize,
+) -> Option<Value> {
+    let id = choice.strip_prefix('v')?.parse::<usize>().ok()?;
+    let &(x,y) = points.get(id.checked_sub(1)?)?;
+    point_click(params, x, y, Some(count));
+    Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":"图册区域",
+        "label":format!("图册第{id}格"),"x":x,"y":y}))
+}
+
 async fn live_choice(
     st: &crate::App, route: &crate::config::ProviderAccount, trace: crate::live::trace::Trace<'_>,
-    state: Value, targets: Vec<Value>, ask_count: bool,
+    state: &Value, targets: &[Value], ask_count: bool,
 ) -> Result<Value, String> {
-    let question = "哪个控件或屏幕文字与本次点击目标匹配？";
+    let question = if state.is_array() {
+        "哪个控件、屏幕文字或图册区域与本次点击目标匹配？图册中每格上方为编号，下方为该区域的截图。"
+    } else {
+        "哪个控件或屏幕文字与本次点击目标匹配？"
+    };
     let ids: Vec<_> = (0..targets.len()).map(|i| format!("window{i}")).collect();
     let mut questions: Vec<_> = ids.iter().zip(targets)
-        .map(|(id, choices)| (id.as_str(), question, choices)).collect();
+        .map(|(id, choices)| (id.as_str(), question, choices.clone())).collect();
     if ask_count {
         questions.push(("count", "本次点击目标对应的操作是什么？", json!({"1":"单击","2":"双击"})));
     }
     let mut answers = st.llm.system_choices(route, trace, &questions, state.clone()).await?;
-    let matches: Vec<_> = questions[..ids.len()].iter().filter_map(|(key, _, choices)| {
-        let id = answers[*key].as_str().filter(|id| *id != "none")?;
-        Some((id, &choices[id]))
-    }).collect();
+    let mut matches = Vec::new();
+    for (key, _, choices) in &questions[..ids.len()] {
+        let id = answers[*key].as_str().ok_or("SystemOne 未返回选择")?;
+        if id != "none" { matches.push((id, &choices[id])); }
+    }
     answers["window"] = match matches.as_slice() {
         [] => json!("none"),
         [(id, _)] => json!(id),
         _ => {
             let mut choices = json!({"none":"没有匹配的目标"});
             for (id, label) in matches { choices[id] = label.clone(); }
-            st.llm.system_choices(route, trace, &[("window", question, choices)], state).await?["window"].take()
+            st.llm.system_choices(route, trace, &[("window", question, choices)], state.clone()).await?["window"].take()
         }
     };
     Ok(answers)
@@ -1384,6 +1410,9 @@ impl Driver {
         let Some(name) = params.get("name").and_then(Value::as_str).map(str::to_owned) else { return Ok(ClickTarget::Window(None)) };
         let trace = crate::live::trace::Trace::run(Some(task));
         let mut pending = None;
+        #[cfg(windows)]
+        let frame = read.as_ref().map(|r| r.image.clone());
+        let has_frame = cfg!(windows) && read.is_some();
         let lines = if let Some(read) = read {
             if read.target != obs.target || read.geometry != obs.geometry {
                 return Err("前台窗口或布局已变化，操作未发送".into());
@@ -1429,21 +1458,48 @@ impl Driver {
                 }
                 &fresh.elements
             }
-            Err(error) if controls.taskbar.is_empty() && hits.is_empty() => return Err(error),
+            Err(error) if controls.taskbar.is_empty() && hits.is_empty() && !has_frame => return Err(error),
             Err(error) => {
                 state["CUA控件读取错误"] = json!(error);
                 &[]
             }
         };
-        if elements.is_empty() && hits.is_empty() && controls.taskbar.is_empty() { return Err(missing()); }
         let targets = click_choices(elements, &hits, obs.geometry, &controls.taskbar);
-        let choices = live_choice(&st, &route, trace, state, targets, true).await?;
+        // Work on the same frame as OCR during the first network round trip.
+        // Only an unmatched click sends pixels to SystemOne.
+        #[cfg(windows)]
+        let gallery = frame.map(|frame| {
+            let dir = app.path().app_data_dir();
+            tokio::spawn(async move {
+                crate::computer::live_icons::gallery(dir.map_err(|e| e.to_string())?.join("models"), frame).await
+            })
+        });
+        let first = if targets.is_empty() {
+            json!({"window":"none"})
+        } else {
+            live_choice(&st, &route, trace, &state, &targets, true).await?
+        };
+        #[cfg(windows)]
+        let (choices, points) = if first["window"] == "none" && let Some(gallery) = gallery {
+            let wait = std::time::Instant::now();
+            let Some(gallery) = gallery.await.map_err(|e| e.to_string())?? else { return Err(missing()) };
+            trace.event("omni_gallery", json!({"wait_ms":wait.elapsed().as_millis(),
+                "duration_ms":gallery.duration_ms,"regions":gallery.points.len()}));
+            let mut targets = targets;
+            append_choices(&mut targets, (1..=gallery.points.len()).map(|i| (format!("v{i}"),format!("图册第{i}格"))));
+            let state = json!([{"type":"text","text":state},{"type":"image","image_url":gallery.image}]);
+            (live_choice(&st, &route, trace, &state, &targets, true).await?, gallery.points)
+        } else { (first, Vec::new()) };
+        #[cfg(not(windows))]
+        let (choices, points) = (first, Vec::new());
         let choice = choices["window"].as_str().ok_or_else(missing)?;
+        if choice == "none" { return Err(missing()); }
         if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
             return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
         }
         let count = choices["count"].as_str().and_then(|s| s.parse().ok()).ok_or("SystemOne 未返回点击次数")?;
-        let control = selected_click(obs, params, elements, &hits, choice, Some(count)).ok_or_else(missing)?;
+        let control = gallery_click(obs, params, &points, choice, count)
+            .or_else(|| selected_click(obs, params, elements, &hits, choice, Some(count))).ok_or_else(missing)?;
         Ok(ClickTarget::Window(Some(control)))
     }
 
@@ -1505,7 +1561,7 @@ impl Driver {
         if elements.is_empty() && hits.is_empty() { return Err(missing()); }
         let targets = click_choices(elements, &hits, obs.geometry, &[]);
         let state = json!({"本次点击目标":{"name":name,"role":p.get("role")},"goal":cadence.goal});
-        let choices = live_choice(&st, &route, trace, state, targets, false).await?;
+        let choices = live_choice(&st, &route, trace, &state, &targets, false).await?;
         let choice = choices["window"].as_str().ok_or("SystemOne 未返回选择")?;
         let (_, params) = step_tool_and_params(step)?.ok_or("缺少点击参数")?;
         let control = selected_click(obs, params, elements, &hits, choice, None).ok_or_else(missing)?;
@@ -2473,6 +2529,35 @@ mod tests {
         assert_eq!(choices["1"], "button OK");
         assert_eq!(choices["t1"], "任务栏按钮「OK」");
         assert!(choices["none"].is_string());
+    }
+
+    #[test]
+    fn gallery_ids_extend_the_same_choices_without_displacing_targets() {
+        let mut groups = Vec::new();
+        append_choices(&mut groups, (0..253).map(|i| (i.to_string(), "button".into())));
+        append_choices(&mut groups, (1..=2).map(|i| (format!("v{i}"),format!("图册第{i}格"))));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].as_object().unwrap().len(), 255);
+        assert_eq!(groups[0]["1"], "button");
+        assert_eq!(groups[0]["v1"], "图册第1格");
+        assert_eq!(groups[1]["v2"], "图册第2格");
+        assert!(groups.iter().all(|g| g["none"].is_string()));
+    }
+
+    #[test]
+    fn gallery_click_uses_the_original_window_point_and_preserves_input_options() {
+        let obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let points = [(0.1, 0.5), (0.625, 0.25)];
+        let mut p = json!({"name":"星形图标","role":"button","hold_ms":350,"button":"right"});
+        for id in ["0","v0","v3","none","ocr1","t2"] {
+            assert!(gallery_click(&obs, p.as_object_mut().unwrap(), &points, id, 1).is_none());
+            assert_eq!(p["name"], "星形图标");
+        }
+        let receipt = gallery_click(&obs, p.as_object_mut().unwrap(), &points, "v2", 2).unwrap();
+        assert_eq!(p, json!({"x":625.,"y":250.,"count":2,"hold_ms":350,"button":"right"}));
+        assert_eq!(receipt["x"], 0.625);
+        assert_eq!(receipt["window"], 17);
+        assert_eq!(receipt["label"], "图册第2格");
     }
 
     #[test]

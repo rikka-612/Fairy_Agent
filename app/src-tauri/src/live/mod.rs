@@ -242,6 +242,22 @@ pub(crate) fn live_open(app: AppHandle) -> View {
     let view = host.open(foreground);
     #[cfg(any(windows, target_os = "macos"))]
     if host.vision.is_none() {
+        let st = app.state::<crate::App>();
+        if let Some(route) = st.turn_cfg.lock().unwrap().providers.get("systemone") {
+            st.llm.warm_system_one(route);
+            #[cfg(windows)]
+            tauri::async_runtime::spawn_blocking(|| {
+                if let Err(e) = crate::kit::ocr::windows_engine() { crate::log!("Live OCR: {e}"); }
+            });
+            #[cfg(windows)]
+            if let Ok(data) = app.path().app_data_dir() {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = computer::live_icons::warm(data.join("models")).await {
+                        crate::log!("Live icon detector: {e}");
+                    }
+                });
+            }
+        }
         host.vision = Some(std::sync::Arc::new(computer::live_vision::Vision::start(
             host.next,
         )));

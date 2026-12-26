@@ -43,6 +43,8 @@ mod live_preload;
 pub(crate) mod live_vision;
 #[cfg(any(target_os = "macos", windows))]
 mod live_ocr;
+#[cfg(windows)]
+pub(crate) mod live_icons;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod live_warmup;
 #[cfg(any(target_os = "macos", windows))]

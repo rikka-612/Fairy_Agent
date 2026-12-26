@@ -181,7 +181,7 @@ fn platform(img: &DynamicImage) -> Result<Vec<Line>, String> {
 }
 
 #[cfg(windows)]
-fn windows_ocr(rgb: image::RgbImage) -> Result<Vec<Line>, String> {
+pub(crate) fn windows_engine() -> Result<&'static oar_ocr::oarocr::OAROCR, String> {
     use oar_ocr::core::config::OrtSessionConfig;
     use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
     use oar_ocr::predictors::TextDetectionConfig;
@@ -206,7 +206,12 @@ fn windows_ocr(rgb: image::RgbImage) -> Result<Vec<Line>, String> {
         .map_err(|e| format!("OCR 初始化失败：{e}"))
     });
 
-    let engine = ENGINE.as_ref().map_err(Clone::clone)?;
+    ENGINE.as_ref().map_err(Clone::clone)
+}
+
+#[cfg(windows)]
+fn windows_ocr(rgb: image::RgbImage) -> Result<Vec<Line>, String> {
+    let engine = windows_engine()?;
     let (w, h) = (rgb.width() as f64, rgb.height() as f64);
     let pages = engine.predict(&[rgb]).map_err(|e| format!("OCR 失败：{e}"))?;
     let mut lines = Vec::new();

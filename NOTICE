@@ -37,6 +37,12 @@ Third-party material included in this repository or its installers:
   digests in oar-ocr-core 0.12.0. Inference uses GreatV/oar-ocr (Apache-2.0)
   and Microsoft ONNX Runtime (MIT, see licenses/onnxruntime.txt).
 
+- Windows Live downloads the OmniParser v2 icon detector separately on first
+  use. The original Microsoft icon_detect weights are licensed under AGPL-3.0:
+  https://huggingface.co/microsoft/OmniParser-v2.0/tree/main/icon_detect
+  The ONNX export is from https://huggingface.co/iaa2005/OmniParser-v2-icon-detect-ONNX
+  at revision b2c82d53d9f464e916ac203a6803ae30452413ac.
+
 Fairy is an unofficial fan project inspired by Zenless Zone Zero. The name
 "Fairy" and related characters belong to HoYoverse; this project is not
 affiliated with or endorsed by HoYoverse. The MIT License above covers this

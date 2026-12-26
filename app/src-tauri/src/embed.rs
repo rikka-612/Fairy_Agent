@@ -51,37 +51,8 @@ impl Embedder {
     async fn download(&self, http: &reqwest::Client) -> Result<(), String> {
         let _ = std::fs::create_dir_all(&self.dir);
         for f in FILES {
-            let path = self.dir.join(f);
-            if path.is_file() {
-                continue;
-            }
-            let mut last = String::new();
-            let mut ok = false;
-            for host in HOSTS {
-                let url = format!("{host}/{REPO}/resolve/main/{f}");
-                match fetch(http, &url).await {
-                    Ok(bytes) => {
-                        if f == "model.safetensors" {
-                            use sha2::Digest;
-                            let sum = format!("{:x}", sha2::Sha256::digest(&bytes));
-                            if sum != WEIGHTS_SHA256 {
-                                last = format!("{url}: checksum mismatch");
-                                continue;
-                            }
-                        }
-                        let tmp = path.with_extension("part");
-                        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-                        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-                        crate::log!("embed: downloaded {f} ({} bytes) from {host}", bytes.len());
-                        ok = true;
-                        break;
-                    }
-                    Err(e) => last = format!("{url}: {e}"),
-                }
-            }
-            if !ok {
-                return Err(format!("downloading {f} failed: {last}"));
-            }
+            let hash = (f == "model.safetensors").then_some(WEIGHTS_SHA256);
+            model_file(http, &format!("{REPO}/resolve/main/{f}"), &self.dir.join(f), hash).await?;
         }
         Ok(())
     }
@@ -197,6 +168,32 @@ impl Embedder {
         v
     }
 
+}
+
+/// Cache a model artifact only after verifying the downloaded bytes.
+pub(crate) async fn model_file(
+    http: &reqwest::Client, source: &str, path: &std::path::Path, sha256: Option<&str>,
+) -> Result<(), String> {
+    use sha2::Digest;
+    if path.is_file() { return Ok(()); }
+    let mut last = String::new();
+    for host in HOSTS {
+        let url = format!("{host}/{source}");
+        let bytes = match fetch(http, &url).await {
+            Ok(bytes) => bytes,
+            Err(e) => { last = format!("{url}: {e}"); continue; }
+        };
+        if sha256.is_some_and(|hash| format!("{:x}", sha2::Sha256::digest(&bytes)) != hash) {
+            last = format!("{url}: checksum mismatch");
+            continue;
+        }
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        crate::log!("downloaded {source} ({} bytes) from {host}", bytes.len());
+        return Ok(());
+    }
+    Err(format!("downloading {source} failed: {last}"))
 }
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {

@@ -35,6 +35,8 @@ pub(crate) struct ClickFrame {
 }
 
 pub(crate) struct ClickRead {
+    #[cfg(windows)]
+    pub(crate) image: Arc<DynamicImage>,
     pub(crate) controls: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
     pub(crate) text: tokio::task::JoinHandle<Result<(Vec<ocr::Line>, u128), String>>,
     pub(crate) target: WindowTarget,
@@ -306,6 +308,8 @@ impl Vision {
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
         use tauri::Manager;
         let ClickFrame { target, geometry, image } = frame;
+        #[cfg(windows)]
+        let original = image.clone();
         let text = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let lines = screen_text(&image)?;
@@ -316,7 +320,11 @@ impl Vision {
             let stop = self.stop.clone();
             tokio::spawn(async move { driver.click_controls(target, &stop).await })
         });
-        ClickRead { target, geometry, text, controls }
+        ClickRead {
+            #[cfg(windows)]
+            image: original,
+            target, geometry, text, controls,
+        }
     }
 
     pub(crate) async fn input(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
@@ -531,7 +539,7 @@ pub(super) fn schema() -> Value {
         "parameters":{"type":"object","properties":{"before_input_ms":{"type":"integer","minimum":0,"maximum":5000}}}}})
 }
 
-fn url(bytes: &[u8]) -> String {
+pub(super) fn url(bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
 }
 
@@ -561,17 +569,11 @@ fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
 // of walking every pixel in the unoptimized application crate. No driver
 // screenshot or image from another source passes through this path.
 #[cfg(windows)]
-fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Vec<u8>> {
+pub(super) fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Vec<u8>> {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) { unsafe { RoUninitialize() }; }
-    }
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
-    let _apartment = Apartment;
+    // windows-core keeps the MTA alive for its cached WinRT factories. Tearing
+    // it down per image invalidates DataReader's factory on the next encode.
     let (w,h) = pixels.dimensions();
     let stream = InMemoryRandomAccessStream::new()?;
     let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &stream)?.get()?;
@@ -802,14 +804,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn native_preview_scales_bgra_without_swapping_red_and_blue() {
+    fn successive_native_previews_scale_bgra_without_swapping_red_and_blue() {
         use image::GenericImageView;
         let bgra = image::RgbaImage::from_pixel(640,360,image::Rgba([10,20,230,255]));
-        let bytes = encode_bgra(&bgra,320).unwrap();
-        let view = image::load_from_memory(&bytes).unwrap();
-        assert_eq!(view.dimensions(), (320,180));
-        let p = view.get_pixel(30,30);
-        assert!(p[0] > 210 && p[2] < 30);
+        for _ in 0..2 {
+            let bytes = encode_bgra(&bgra,320).unwrap();
+            let view = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(view.dimensions(), (320,180));
+            let p = view.get_pixel(30,30);
+            assert!(p[0] > 210 && p[2] < 30);
+        }
     }
 
     #[test]
