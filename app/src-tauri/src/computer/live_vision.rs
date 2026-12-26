@@ -61,7 +61,7 @@ pub(crate) struct ClickRead {
     pub(crate) geometry: WindowGeometry,
 }
 
-// One control tree belongs to one document observation. An obsolete read
+// One control tree belongs to one window observation. An obsolete read
 // must not keep the shared driver busy ahead of an unrelated request.
 #[cfg(any(windows, test))]
 pub(super) struct ControlRead {
@@ -88,8 +88,15 @@ impl ControlRead {
         Self { snapshot, task }
     }
 
-    pub fn take(pending: &mut Option<Self>, required: bool) -> Option<Self> {
-        pending.take_if(|r| required || r.task.is_finished())
+    pub async fn with_frame(
+        pending: &mut Option<Self>, frame: Result<Observation, String>, w: WindowTarget, trace: Trace<'_>,
+    ) -> (Result<Observation, String>, Option<String>) {
+        // Keep an unfinished tree available for the action using these pixels.
+        let tree = pending.take_if(|r| frame.is_err() || r.task.is_finished());
+        if let Some(job) = pending {
+            trace.event("window_controls_pending", json!({"snapshot":job.snapshot}));
+        }
+        observe_window(std::future::ready(frame), tree.map(|job| job.finish(w, trace))).await
     }
 
     pub async fn finish(mut self, w: WindowTarget, trace: Trace<'_>) -> Result<super::Observation, String> {
@@ -102,7 +109,7 @@ impl ControlRead {
                 Err("窗口或布局已变化，控件快照已失效".into())
             }
         });
-        trace.event("document_controls", json!({"snapshot":self.snapshot,"ready":ready,
+        trace.event("window_controls", json!({"snapshot":self.snapshot,"ready":ready,
             "wait_ms":start.elapsed().as_millis(),"ok":result.is_ok(),
             "controls":result.as_ref().ok().map(|o|o.elements.len())}));
         result
@@ -880,12 +887,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn document_read_leaves_slow_controls_for_the_caller_that_needs_them() {
+    async fn screenshot_returns_while_controls_remain_available_for_the_action() {
+        use futures_util::FutureExt;
         let (send, recv) = tokio::sync::oneshot::channel();
         let mut pending = Some(ControlRead { snapshot: 7, task: tokio::spawn(async move { recv.await.unwrap() }) });
-        assert!(ControlRead::take(&mut pending, false).is_none());
-        let read = ControlRead::take(&mut pending, true).unwrap();
-        assert!(pending.is_none());
+        let (image, warning) = ControlRead::with_frame(&mut pending, screenshot().await, window().target, Trace::default())
+            .now_or_never().unwrap();
+        assert_eq!(image.unwrap().image_data_url.as_deref(), Some("preview"));
+        assert!(warning.is_none());
+        let read = pending.take().unwrap();
         assert!(send.send(Err("driver stopped".into())).is_ok());
         let result = read.finish(WindowTarget::DESKTOP, Trace::default()).await;
         assert_eq!(result.err().as_deref(), Some("driver stopped"));

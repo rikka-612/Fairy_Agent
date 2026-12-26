@@ -265,6 +265,14 @@ pub(super) struct Extension {
     pub message: Value,
 }
 
+impl Extension {
+    // A streamed wait may already have run when its parent's observe options arrive.
+    pub fn readback(&self, completed: usize) -> Option<Value> {
+        let last = self.steps.last().filter(|_| self.steps.len() == completed)?;
+        last.readback(&mut last.call.json())
+    }
+}
+
 pub(super) fn extend(
     out: Outcome,
     prior: &ToolCall,
@@ -479,6 +487,7 @@ mod tests {
         .unwrap();
         assert_eq!(complete.len(), 2);
         assert_eq!(complete.len(), ext.steps.len());
+        assert_eq!(ext.readback(1), None);
         for (a, b) in complete.iter().zip(&ext.steps) {
             assert_eq!(a.args(&[]).unwrap(), b.args(&[]).unwrap());
             assert_eq!((a.number, a.total), (b.number, b.total));
@@ -495,6 +504,27 @@ mod tests {
             &head,
             &batch(json!({"interval_ms":80,"steps":[click,drag]}))
         ));
+    }
+
+    #[test]
+    fn completed_wait_uses_the_final_observation_options_without_replay() {
+        let wait = json!({"tool":"wait","ms":5000});
+        let head = live_batch::stream_prefix(batch(json!({"steps":[wait]})), false).unwrap();
+        for observe in [json!({}), json!({"include_controls":true}), json!(false)] {
+            let full = batch(json!({"steps":[wait],"observe":observe}));
+            let ext = extend(
+                Outcome::Tools {
+                    calls: vec![full],
+                    content: String::new(),
+                    reasoning: String::new(),
+                    response_items: vec![],
+                },
+                &head,
+                1,
+            ).unwrap();
+            assert_eq!(ext.readback(1), observe.is_object().then_some(observe));
+            assert_eq!(ext.steps.into_iter().skip(1).count(), 0);
+        }
     }
 
     #[test]

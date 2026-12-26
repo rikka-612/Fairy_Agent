@@ -1422,6 +1422,7 @@ async fn execute_loop(
     // Read the actual post-action controls and pixels while the first Live
     // request is in flight. The dispatcher never uses the speech warmup here.
     let launch_preview = checkpoint.launch_preview;
+    let mut include_frame = true;
     let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
         || !checkpoint.requested && !checkpoint.todo.omni_receipts.is_empty()
         || crate::live::marks(app, task_id, w).is_some())
@@ -1438,23 +1439,18 @@ async fn execute_loop(
     #[cfg(windows)]
     let mut last_document_hint = String::new();
     #[cfg(windows)]
-    let mut office_controls: Option<live_vision::ControlRead> = None;
+    let mut pending_controls: Option<live_vision::ControlRead> = None;
     #[cfg(windows)]
     if let Some(w) = root && !live_browser && refresh.is_none() && live_window::active(w) == w {
         // A file-backed adapter uses the driver's identity to scope native commands.
         // Unsaved documents and folders can bind independently via COM.
         if checkpoint.document.as_ref().is_some_and(|p| p.is_file()) {
             refresh = Some(LiveCheckpoint::observe(checkpoint.generation, target_app));
-        } else {
-            office_controls = window_ops::LiveDoc::office_window(w)
-                .then(||live_vision::ControlRead::start(&desktop,w,snapshot_id,stop));
-            if let Ok(mut doc) = window_ops::LiveDoc::inspect(w,snapshot_id+1,checkpoint.edits.clone(),stop).await {
-                snapshot_id += 1;
-                if let Some(job)=&mut office_controls { job.snapshot=snapshot_id; }
-                document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
-                live_doc = Some(doc);
-                trace.event("document_inspected", json!({"snapshot":snapshot_id,"without_ui":true,"controls_started":office_controls.is_some()}));
-            }
+        } else if let Ok(mut doc) = window_ops::LiveDoc::inspect(w,snapshot_id+1,checkpoint.edits.clone(),stop).await {
+            snapshot_id += 1;
+            document_context = Some(format!("文档 snapshot_id={snapshot_id}。{}", doc.hint(&mut native)));
+            live_doc = Some(doc);
+            trace.event("document_inspected", json!({"snapshot":snapshot_id,"without_ui":true}));
         }
     }
     let mut scope = Scope { target: target_app.to_string(), pid: checkpoint.pid };
@@ -1496,7 +1492,7 @@ async fn execute_loop(
             observer.invalidate();
             observer.ahead.discard("window");
             #[cfg(windows)]
-            { native.window_changed(); live_doc = None; document_context=None; live_dialog=None; office_controls=None; }
+            { native.window_changed(); live_doc = None; document_context=None; live_dialog=None; pending_controls=None; }
             let reason = if surface == root {
                 "对话框已关闭，已回到原窗口。"
             } else {
@@ -1616,15 +1612,20 @@ async fn execute_loop(
                     Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
-                // A browser can supply an actual visible page without walking
-                // its accessibility tree. Bind UI controls only if used.
-                if personal && !dialog && round == 0 && last_obs.is_none()
-                    && let (Some(v),Some(w))=(&vision,surface)
-                    && let Ok((frame,at,source,original))=v.frame(w,None).await {
-                    trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis()}));
-                    let (w, h) = live_vision::frame_size(&original);
-                    window_pixels = Some((w, h));
-                    input.push(json!({"role":"user","content":[{"type":"text","text":format!("当前浏览器截图 {w}×{h}，坐标用截图像素。控件和页面详情可按需读取。")},
+                // The first decision uses the same pixels as the ensuing action.
+                if !launch_preview && include_frame && last_obs.is_none()
+                    && let (Some(v), Some(w)) = (&vision, surface)
+                    && let Ok((frame, at, source, original)) = v.frame(w, Some(started)).await
+                        .inspect_err(|error| trace.event("foreground_frame",json!({"tool":"initial",
+                            "error":error,"duration_ms":started.elapsed().as_millis()})))
+                {
+                    #[cfg(windows)]
+                    { pending_controls = Some(live_vision::ControlRead::start(&desktop,w,snapshot_id,stop)); }
+                    let size = live_vision::frame_size(&original);
+                    trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis(),
+                        "duration_ms":started.elapsed().as_millis(),"frame_px":size}));
+                    window_pixels = Some(size);
+                    input.push(json!({"role":"user","content":[{"type":"text","text":format!("当前窗口截图 {}×{}，坐标用截图像素。",size.0,size.1)},
                         {"type":"image_url","image_url":{"url":frame}}]}));
                     decision_frame = Some((frame, at, original));
                 }
@@ -1906,7 +1907,7 @@ async fn execute_loop(
                         live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
                     if more_ui { args["observe"] = json!(false); }
-                    let tail_read = if is_live && pending.len() == 0 && flight.is_none() {
+                    let mut tail_read = if is_live && pending.len() == 0 && flight.is_none() {
                         step.readback(&mut args)
                     } else { None };
                     observer.before_tool();
@@ -1979,13 +1980,13 @@ async fn execute_loop(
                     }
                     // Let the named click await any pending control read alongside OCR.
                     #[cfg(windows)]
-                    if window_bound && ui_part && !dialog {
-                        cadence.controls = office_controls.take().filter(|r| r.snapshot == snapshot_id);
+                    if window_bound && ui_part {
+                        cadence.controls = pending_controls.take().filter(|r| r.snapshot == snapshot_id);
                     }
                     if window_bound && needs_view && args["snapshot_id"].is_null()
                         && let Some(w) = surface {
                         #[cfg(windows)]
-                        if last_obs.is_none() { office_controls = None; }
+                        if last_obs.is_none() { pending_controls = None; }
                         // Names and keys only need a window binding. Named clicks read pixels
                         // and controls independently at dispatch, even if CUA has no snapshot.
                         if last_obs.is_none()
@@ -2237,30 +2238,25 @@ async fn execute_loop(
                                                 };
                                                 #[cfg(windows)]
                                                 let read = async {
-                                                    if !is_live || dialog || native.inspection || live_browser {
-                                                        return read.await;
-                                                    }
+                                                    pending_controls = None;
+                                                    let Some(v) = foreground else { return read.await };
+                                                    let frame = v.observe_frame(t, &name, started, trace);
+                                                    let (result, warning) = if read_tree && !live_batch::controls(&args) {
+                                                        pending_controls = Some(live_vision::ControlRead::start(&desktop,t,snapshot_id+1,stop));
+                                                        live_vision::ControlRead::with_frame(&mut pending_controls, frame.await, t, trace).await
+                                                    } else {
+                                                        live_vision::observe_window(frame, read_tree.then_some(read)).await
+                                                    };
+                                                    read_warning = warning;
+                                                    result
+                                                };
+                                                #[cfg(windows)]
+                                                let read = if is_live && !dialog && !native.inspection && !live_browser {
                                                     let inspect=window_ops::LiveDoc::inspect(t,snapshot_id+1,checkpoint.edits.clone(),stop);
-                                                    // A filtered or incremental read has its own driver semantics.
-                                                    let full_tree = read_tree && args["query"].is_null() && args["since"].is_null();
-                                                    if !full_tree { office_controls = None; }
-                                                    let (result,doc)=if (!read_tree || full_tree) && window_ops::LiveDoc::office_window(t) {
-                                                        let mut controls=read_tree.then(||office_controls.take()
-                                                            .filter(|r|r.snapshot==snapshot_id)
-                                                            .unwrap_or_else(||live_vision::ControlRead::start(&desktop,t,snapshot_id+1,stop)));
-                                                        let doc=inspect.await;
-                                                        let required=doc.is_err() || live_batch::controls(&args);
-                                                        let tree=if let Some(job)=live_vision::ControlRead::take(&mut controls,required) {
-                                                            Some(job.finish(t,trace).await)
-                                                        } else { None };
-                                                        let result=if let Some(tree)=tree && (required || tree.is_ok()) {
-                                                            tree
-                                                        } else if doc.is_ok() {
-                                                            document_first=true;
-                                                            if let Some(mut job)=controls {
-                                                                job.snapshot=snapshot_id+1;
-                                                                office_controls=Some(job);
-                                                            }
+                                                    let (result,doc) = if !read_tree && !include_screenshot && window_ops::LiveDoc::office_window(t) {
+                                                        let doc = inspect.await;
+                                                        let result = if doc.is_ok() {
+                                                            document_first = true;
                                                             Observation::window(t).map(|mut obs| {
                                                                 obs.app_name=name.clone();
                                                                 obs.window_title=platform::browser_caption(t).unwrap_or_default();
@@ -2270,14 +2266,6 @@ async fn execute_loop(
                                                         (result,doc)
                                                     } else { tokio::join!(read,inspect) };
                                                     preflight=Some(doc);
-                                                    result
-                                                };
-                                                #[cfg(windows)]
-                                                let read = if let Some(v) = foreground {
-                                                    let (result, warning) = live_vision::observe_window(
-                                                        v.observe_frame(t, &name, started, trace), read_tree.then_some(read),
-                                                    ).await;
-                                                    read_warning = warning;
                                                     result
                                                 } else { read.await };
                                                 #[cfg(not(windows))]
@@ -2312,6 +2300,8 @@ async fn execute_loop(
                                 }
                             };
                             if is_live {trace.event("window_read",json!({"id":c.id,"ok":res.is_ok(),"controls":read_tree && !document_first,"document_first":document_first,
+                                "image":res.as_ref().is_ok_and(|o|o.image_data_url.is_some()),
+                                "control_count":res.as_ref().ok().filter(|o|o.driver_snapshot_id.is_some()).map(|o|o.elements.len()),
                                 "duration_ms":started.elapsed().saturating_sub(dispatch_ready).as_millis()}));}
                             match res {
                                 Ok(mut obs) => {
@@ -3044,6 +3034,7 @@ async fn execute_loop(
                         if final_reply {
                             checkpoint.todo.pace(&ext.calls);
                             flight.take();
+                            tail_read = ext.readback(step.number);
                         }
                         trace.record(if final_reply {"executor_round_result"} else {"executor_prefix_extended"},
                             json!({"outcome":"tools","duration_ms":model_started.elapsed().as_millis(),
@@ -3163,6 +3154,12 @@ async fn execute_loop(
                 // Keep the assistant call and all corresponding tool replies contiguous.
                 if checkpoint.next_window.is_some() || (!launch_preview && checkpoint.launch_preview) {
                     return Ok(String::new());
+                }
+                // A missing snapshot may be the result of an explicitly disabled readback.
+                if is_live && last_obs.is_none() && let Some(call) = calls.last() {
+                    let args = call.json();
+                    let view = args.get("observe").unwrap_or(&args);
+                    include_frame = !matches!(view, Value::Bool(false) | Value::Null) && view["include_screenshot"] != false;
                 }
                 // A failed edit may already have changed the document. Rebind once
                 // for the next round, including the native tools, without replaying it.
