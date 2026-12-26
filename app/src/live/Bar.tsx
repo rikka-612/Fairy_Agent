@@ -81,6 +81,9 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
     setMenu(false);setEditing(false);
     void act({op:"tool",tool:{mode,color,text}});
   }
+  useEffect(()=>{
+    if (tool?.mode==="text") void act({op:"focus",annotation:true});
+  },[tool?.mode,act]);
   function stop() {
     void act({op:"stop"}).then(ok=>{ if(ok){cancelSpeech?.();void act({op:"release"});} });
     setEditing(false); setMenu(false);
@@ -147,6 +150,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
       <button className="fl-grip" title="拖到顶部左侧、中央或右侧" aria-label="移动浮条"
         onPointerDown={e=>{drag.current=e.screenX;e.currentTarget.setPointerCapture(e.pointerId);}}
         onPointerUp={e=>{
+          if (editing) collapse();
           if (drag.current!==null && Math.abs(drag.current-e.screenX)>5) {
             const screenLeft = (window.screen as Screen & {availLeft?:number}).availLeft || 0;
             const ratio=demo ? e.clientX/innerWidth : (e.screenX-screenLeft)/screen.availWidth;
@@ -181,6 +185,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
         if(tool) void act({op:"tool",tool:null}); else arm("pen");
       }}/>
       <Button icon="menu" label="更多" on={menu} press={()=>{
+        if (editing) collapse();
         if (tool) void act({op:"tool",tool:null});
         setMenu(!menu);
       }}/>
@@ -197,6 +202,11 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
         <button className="fl-done" aria-label="完成" onClick={compose}>完成</button>
       </div>
       {tool.mode==="text" && <input autoFocus defaultValue={tool.text} placeholder="输入文字，再点击画面放置" aria-label="标注文字" maxLength={240}
+          onPointerDown={()=>void act({op:"focus",annotation:true})}
+          onBlur={()=>void act({op:"release",annotation:true})}
+          onKeyDown={e=>{
+            if (e.key==="Enter" && !e.nativeEvent.isComposing && e.keyCode!==229) e.currentTarget.blur();
+          }}
           onChange={e=>arm("text",tool.color,e.target.value)}/>}
     </div>}
     {menu && <div className="fl-menu fl-panel">

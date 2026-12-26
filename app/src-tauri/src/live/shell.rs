@@ -77,7 +77,7 @@ fn window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
         .skip_taskbar(true)
         .content_protected(true)
         .focused(false)
-        .focusable(bar)
+        .focusable(false)
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
@@ -199,11 +199,14 @@ pub(super) fn input_target(app: &AppHandle) -> Option<WindowTarget> {
     let mut ui = service.3.lock().unwrap();
     let w = external().or(ui.front);
     ui.tool = None;
-    release(w);
+    release(app, w);
     w
 }
 
-fn release(w: Option<WindowTarget>) {
+fn release(app: &AppHandle, w: Option<WindowTarget>) {
+    if let Some(bar) = app.get_webview_window(BAR) {
+        let _ = bar.set_focusable(false);
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(w) = w
         && external().is_none()
@@ -381,7 +384,13 @@ pub(crate) fn live_surface(
         return Ok(Value::Null);
     }
     let mut front = external();
-    if front.is_none() && bar.is_focused().unwrap_or(false) {
+    // Placing text can move focus from the bar to the ink window.
+    if front.is_none()
+        && (bar.is_focused().unwrap_or(false)
+            || app
+                .get_webview_window(INK)
+                .is_some_and(|w| w.is_focused().unwrap_or(false)))
+    {
         front = ui.front;
     }
     let lost = ui.tool.is_some() && front != ui.front;
@@ -392,15 +401,18 @@ pub(crate) fn live_surface(
     let mut hold = lost.then_some(false);
     match op {
         "tick" | "sync" => {}
-        "focus" => {
-            ui.tool = None;
-            hold = Some(true);
-            bar.set_focus().map_err(|e| e.to_string())?;
-        }
-        "release" => {
-            ui.tool = None;
-            release(front);
-            hold = Some(false);
+        "focus" | "release" => {
+            let typing = op == "focus";
+            if cmd["annotation"] != true {
+                ui.tool = None;
+                hold = Some(typing);
+            }
+            if typing {
+                bar.set_focusable(true).map_err(|e| e.to_string())?;
+                bar.set_focus().map_err(|e| e.to_string())?;
+            } else {
+                release(&app, front);
+            }
         }
         "tool" => {
             let tool = cmd.get("tool").filter(|t| !t.is_null()).cloned();
@@ -418,8 +430,8 @@ pub(crate) fn live_surface(
             }
             hold = Some(tool.is_some());
             ui.tool = tool;
-            if ui.tool.is_none() {
-                release(front);
+            if !ui.tool.as_ref().is_some_and(|t| t["mode"] == "text") {
+                release(&app, front);
             }
         }
         "edit" => {

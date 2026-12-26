@@ -28,7 +28,8 @@ export type View = {
 export type Side = "left" | "center" | "right";
 export type Command =
   | { op: "input"; message: string }
-  | { op: "stop" | "exit" | "release" | "focus" }
+  | { op: "stop" | "exit" }
+  | { op: "release" | "focus"; annotation?: boolean }
   | { op: "edit"; edit: Edit }
   | { op: "tool"; tool: Tool | null }
   | { op: "move"; side: Side };
