@@ -94,11 +94,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 #[cfg(windows)]
                 { p["delivery_mode"]["description"] = json!("默认 foreground，background 不抢焦点。"); }
                 p["steps"]["description"] = json!("每步的参数与 tool 同级。流式执行使用 steps 前的参数。");
+                let scroll = &crate::live::realtime::scroll()["function"]["parameters"]["properties"];
                 p["steps"]["items"]["properties"] = json!({
+                    "direction":scroll["direction"], "amount":scroll["amount"],
                     "tool":{"type":"string","description":concat!(
                         "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
                         "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
-                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?)、drag(points)、wait(ms) 或当前工具名。",
+                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?) 或 scroll(direction, amount?)、drag(points)、wait(ms) 或当前工具名。",
                         "click(name) 可匹配控件或截图中的 OCR 文字，无需预读控件。name 可配 role，ref_id 是当前快照中的整数编号。click(x,y) 使用完整截图的像素坐标，无需控件或文字。",
                         "drag 的 points 为 [[x,y],…]，首点按下，末点松开，多点需前台。画笔沿轨迹绘制。按外接框绘制的形状以首尾两点为对角，重合时大小为零。拖选框或手柄可移动或缩放已有对象。",
                         "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
@@ -183,6 +185,8 @@ mod tests {
         }
         let actions = props["steps"]["items"]["properties"]["tool"]["description"].as_str().unwrap();
         assert!(props["steps"]["items"]["properties"].get("args").is_none());
+        assert_eq!(props["steps"]["items"]["properties"]["amount"]["type"], "integer");
+        assert!(actions.contains("scroll(direction, amount?)"));
         assert!(actions.contains("drag(points)"));
         assert!(actions.contains("click(name)") && actions.contains("OCR") && actions.contains("click(x,y)"));
         for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
