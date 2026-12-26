@@ -2800,6 +2800,8 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             let mut cfg = Config::load(&config_dir);
             log!("config: {}", Config::path(&config_dir).display());
+            log!("Live model: {}, credential available: {}", live::realtime::model(),
+                live::realtime::api_key().is_ok_and(|key| key.is_some()));
             onboard::auto_configure(app.handle(), &mut cfg);
             config::set_pacing(&cfg.pacing);
             // Empty or unparsable: no main-conversation hotkey.

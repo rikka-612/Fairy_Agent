@@ -300,7 +300,7 @@ fn omni_settings() -> Value {
         "parameters":{"type":"object","properties":{
             "create":list("新任务要求","string"),
             "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
-            "omni":{"type":"boolean","description":"true 由千问持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
+            "omni":{"type":"boolean","description":"true 由实时模型持续接收当前窗口的新画面并执行这项任务，false 交给执行 Agent。省略时已有任务沿用原执行者，新任务由执行 Agent 处理。"},
             "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
             "responsive":crate::computer::live_todo::responsive_schema(),
             "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
@@ -485,9 +485,8 @@ pub(crate) async fn omni(
 ) -> Result<(), String> {
     use crate::voice::Event;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use futures_util::{SinkExt, StreamExt};
+    use futures_util::StreamExt;
     use tauri::Manager;
-    use tokio_tungstenite::tungstenite::Message;
 
     let mut socket = realtime::connect(&key).await?;
     let send = |e| events.send(e).map_err(|_| "语音输入窗口已关闭");
@@ -506,11 +505,6 @@ pub(crate) async fn omni(
     let mut names = Value::Null;
     let mut refresh = true;
 
-    macro_rules! write {
-        ($event:expr) => {
-            socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
-        };
-    }
     loop {
         // Omni takes the instructions at voice onset, before speech_started is delivered.
         let changed = service.1.notified();
@@ -532,17 +526,17 @@ pub(crate) async fn omni(
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
                 update["session"]["instructions"] = json!(instructions);
-                write!(update);
+                socket.voice(&update).await?;
                 revision += 1;
                 names = realtime::name_counts(&context);
-                log.event("omni_context", json!({"recording":id,"revision":revision,"names":names}));
+                log.event("omni_context", json!({"model":realtime::model(),"recording":id,"revision":revision,"names":names}));
             }
         }
-        let msg = tokio::select! {
+        let event = tokio::select! {
             _ = changed => { refresh = true; continue; }
             Some(receipt) = delivered.next() => {
                 let receipt: Value = receipt;
-                write!(receipt);
+                socket.voice(&receipt).await?;
                 continue;
             }
             Some((bytes, result)) = summaries.next() => {
@@ -552,7 +546,7 @@ pub(crate) async fn omni(
                 log.event("omni_summary", json!({"before":before,"after":history.earlier.len()}));
                 continue;
             }
-            msg = socket.next() => msg.ok_or("千问实时连接已结束")?.map_err(|e| e.to_string())?,
+            msg = socket.next() => msg?,
             packet = audio.recv(), if ready && !closing => {
                 let pcm = match packet {
                     Some(pcm) => pcm,
@@ -564,7 +558,7 @@ pub(crate) async fn omni(
                         vec![0; 32000]
                     }
                 };
-                write!(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)}));
+                socket.voice(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)})).await?;
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame {
                     let started = Instant::now();
@@ -591,7 +585,7 @@ pub(crate) async fn omni(
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
                     if frame != last_frame || turn.target != Some(w) {
                         let capture_ms = started.elapsed().as_millis();
-                        write!(json!({"type":"input_image_buffer.append","image":frame}));
+                        socket.voice(&json!({"type":"input_image_buffer.append","image":frame})).await?;
                         turn.frames_sent += 1;
                         log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),
                             "target":trace::window(Some(w)),"dimensions":original.dimensions(),
@@ -606,8 +600,6 @@ pub(crate) async fn omni(
                 continue;
             }
         };
-        let Message::Text(raw) = msg else { continue };
-        let event: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         if event["type"] == "response.done" {
             let response = &event["response"];
             let mut fields = turn.response_log(response);
@@ -677,11 +669,11 @@ pub(crate) async fn omni(
         live::voice_reply(app, session, notice);
         for (call_id, error) in receipts {
             let output = error.unwrap_or_else(|| json!({"current_task":view.current,"feedback":view.feedback}));
-            write!(realtime::output(call_id, output));
+            socket.voice(&realtime::output(call_id, output)).await?;
         }
         if closing { break; }
         for item in expired {
-            write!(json!({"type":"conversation.item.delete","item_id":item}));
+            socket.voice(&json!({"type":"conversation.item.delete","item_id":item})).await?;
         }
         if history.new_chars >= 1000 && summaries.is_empty() {
             history.new_chars = 0;
@@ -690,7 +682,7 @@ pub(crate) async fn omni(
         turn = OmniTurn::default();
         refresh = true;
     }
-    socket.close(None).await.map_err(|e| e.to_string())
+    socket.close().await
 }
 
 #[cfg(test)]

@@ -143,7 +143,7 @@ impl Todo {
         if !self.omni_receipts.is_empty() {
             // prepare() already inserted the actual calls and receipts in order.
             // Repeating only Qwen's prefix here makes it look like the latest state.
-            body.push_str("千问和你执行的操作及回执按时间顺序列在对话中。结合双方回执和当前画面接着做剩余部分，不要重复已完成的动作。\n");
+            body.push_str("实时模型和你执行的操作及回执按时间顺序列在对话中。结合双方回执和当前画面接着做剩余部分，不要重复已完成的动作。\n");
         }
         input.push(json!({"role":"user","content":body}));
     }

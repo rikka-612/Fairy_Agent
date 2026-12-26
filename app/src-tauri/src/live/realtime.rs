@@ -7,20 +7,224 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+const GEMINI: &str = "gemini-live-1";
+const QWEN: &str = "qwen3.8-omni-flash-realtime";
+
+pub(crate) fn model() -> &'static str {
+    if std::env::var("FAIRY_OMNI_MODEL").as_deref() == Ok(GEMINI) { GEMINI } else { QWEN }
+}
+
+pub(crate) fn api_key() -> Result<Option<String>, String> {
+    if model() == GEMINI {
+        return keyring::Entry::new("com.rikka.agent.voice", GEMINI)
+            .and_then(|entry| entry.get_password()).map(Some)
+            .map_err(|e| format!("无法读取 Gemini Live 凭据：{e}"));
+    }
+    Ok(std::env::var("FAIRY_OMNI_API_KEY").ok().filter(|key| !key.trim().is_empty()))
+}
+
+pub(super) struct Socket {
+    ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    gemini: Option<Gemini>,
+}
 
 pub(super) async fn connect(key: &str) -> Result<Socket, String> {
-    const ENDPOINT: &str =
-        "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime";
-    let mut request = ENDPOINT.into_client_request().map_err(|e| e.to_string())?;
-    let mut auth =
-        HeaderValue::from_str(&format!("Bearer {}", key.trim())).map_err(|_| "千问密钥格式无效")?;
+    let google = model() == GEMINI;
+    let (url, header, value) = if google {
+        ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+            "x-goog-api-key", key.trim().to_owned())
+    } else {
+        ("wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+            "Authorization", format!("Bearer {}", key.trim()))
+    };
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    let mut auth = HeaderValue::from_str(&value).map_err(|_| "实时模型密钥格式无效")?;
     auth.set_sensitive(true);
-    request.headers_mut().insert("Authorization", auth);
-    connect_async_with_config(request, None, true).await.map(|r| r.0).map_err(|e| e.to_string())
+    request.headers_mut().insert(header, auth);
+    let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
+    Ok(Socket { ws, gemini: google.then(Gemini::default) })
+}
+
+// Adapt the Live wire format at the socket boundary. Execution, receipts and
+// completion review consume the same events and tool arguments for both models.
+#[derive(Default)]
+struct Gemini {
+    turn: u64,
+    transcript: String,
+    reply: String,
+    calls: Vec<Value>,
+    names: std::collections::HashMap<String, String>,
+    events: std::collections::VecDeque<Value>,
+}
+
+impl Gemini {
+    fn setup(session: &Value, voice: bool) -> Value {
+        let mut setup = json!({
+            "model":format!("models/{GEMINI}"), "generationConfig":{"responseModalities":["AUDIO"]},
+            "outputAudioTranscription":{}, "systemInstruction":{"parts":[{"text":session["instructions"]}]}
+        });
+        if voice { setup["inputAudioTranscription"] = json!({}); }
+        let mut tools = Vec::new();
+        for tool in session["tools"].as_array().into_iter().flatten() {
+            let mut declaration = tool["function"].clone();
+            // A microphone receipt updates context. The visual loop owns further actions.
+            if voice { declaration["behavior"] = json!("NON_BLOCKING"); }
+            tools.push(declaration);
+        }
+        if !tools.is_empty() { setup["tools"] = json!([{"functionDeclarations":tools}]); }
+        json!({"setup":setup})
+    }
+
+    fn voice_input(&mut self, event: &Value) -> Result<Value, String> {
+        let session = &event["session"];
+        Ok(match event["type"].as_str() {
+            Some("session.update") if session["tools"].is_array() => Self::setup(session, true),
+            Some("session.update") => json!({"contextUpdate":{
+                "systemInstruction":{"parts":[{"text":session["instructions"]}]}
+            }}),
+            Some("input_audio_buffer.append") => json!({"realtimeInput":{"audio":{
+                "mimeType":"audio/pcm;rate=16000","data":event["audio"]
+            }}}),
+            Some("input_image_buffer.append") => json!({"realtimeInput":{"video":{
+                "mimeType":"image/jpeg","data":event["image"]
+            }}}),
+            Some("conversation.item.create") => {
+                let item = &event["item"];
+                let id = item["call_id"].as_str().ok_or("Gemini 回执缺少调用 ID")?;
+                let name = self.names.remove(id).ok_or("Gemini 回执找不到对应调用")?;
+                let result: Value = serde_json::from_str(item["output"].as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
+                json!({"toolResponse":{"functionResponses":[{
+                    "id":id,"name":name,"response":result,"scheduling":"SILENT"
+                }]}})
+            }
+            _ => return Err(format!("不支持的 Gemini 输入事件 {}", event["type"])),
+        })
+    }
+
+    fn receive(&mut self, mut event: Value) {
+        if event.get("setupComplete").is_some() {
+            self.events.push_back(json!({"type":"session.updated"}));
+        }
+        match event["voiceActivity"]["type"].as_str() {
+            Some("ACTIVITY_START") => {
+                self.turn += 1;
+                self.transcript.clear();
+                self.reply.clear();
+                self.calls.clear();
+                self.events.push_back(json!({"type":"input_audio_buffer.speech_started","item_id":self.turn.to_string()}));
+            }
+            Some("ACTIVITY_END") => {
+                let id = self.turn.to_string();
+                self.events.push_back(json!({"type":"input_audio_buffer.speech_stopped","item_id":id}));
+                self.events.push_back(json!({"type":"response.created","response":{"id":id}}));
+            }
+            _ => {}
+        }
+        let content = &event["serverContent"];
+        if let Some(t) = content["inputTranscription"]["text"].as_str() {
+            self.transcript.push_str(t);
+            self.events.push_back(json!({"type":"conversation.item.input_audio_transcription.delta",
+                "item_id":self.turn.to_string(),"text":self.transcript}));
+        }
+        if let Some(t) = content["outputTranscription"]["text"].as_str() { self.reply.push_str(t); }
+        for call in event["toolCall"]["functionCalls"].as_array().into_iter().flatten() {
+            let id = &call["id"];
+            let name = &call["name"];
+            self.calls.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":call["args"].to_string()}));
+        }
+        if content["interrupted"] == true {
+            self.reply.clear();
+            self.calls.clear();
+            self.events.push_back(json!({"type":"response.done","response":{
+                "id":self.turn.to_string(),"status":"cancelled"
+            }}));
+            return;
+        }
+        if content["turnComplete"] != true { return; }
+        let id = self.turn.to_string();
+        if self.turn != 0 {
+            self.events.push_back(json!({"type":"conversation.item.input_audio_transcription.completed",
+                "item_id":id,"transcript":self.transcript}));
+            for call in &self.calls {
+                if let (Some(id), Some(name)) = (call["call_id"].as_str(), call["name"].as_str()) {
+                    self.names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        let mut output = std::mem::take(&mut self.calls);
+        if !self.reply.is_empty() {
+            output.push(json!({"type":"message","content":[{"text":std::mem::take(&mut self.reply)}]}));
+        }
+        let mut usage = event["usageMetadata"].take();
+        if let Some(details) = usage["promptTokensDetails"].as_array() {
+            let video: u64 = details.iter().filter(|d| d["modality"] == "IMAGE" || d["modality"] == "VIDEO")
+                .filter_map(|d| d["tokenCount"].as_u64()).sum();
+            usage["input_tokens_details"]["video_tokens"] = json!(video);
+        }
+        self.events.push_back(json!({"type":"response.done","response":{
+            "id":id,"status":"completed","output":output,"usage":usage
+        }}));
+    }
+}
+
+impl Socket {
+    async fn write(&mut self, value: &Value) -> Result<(), String> {
+        use futures_util::SinkExt;
+        self.ws.send(Message::Text(value.to_string())).await.map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn voice(&mut self, event: &Value) -> Result<(), String> {
+        if let Some(gemini) = &mut self.gemini {
+            let input = gemini.voice_input(event)?;
+            self.write(&input).await
+        } else {
+            self.write(event).await
+        }
+    }
+
+    async fn visual(&mut self, settings: &Value, image: &str) -> Result<(), String> {
+        if self.gemini.is_some() {
+            self.write(&Gemini::setup(&settings["session"], false)).await?;
+            let ready = self.next().await?;
+            if ready["type"] != "session.updated" { return Err("Gemini Live 初始化未完成".into()); }
+            return self.write(&json!({"clientContent":{"turns":[{"role":"user","parts":[
+                {"inlineData":{"mimeType":"image/jpeg","data":image}}
+            ]}],"turnComplete":true}})).await;
+        }
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        self.write(settings).await?;
+        self.write(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])})).await?;
+        self.write(&json!({"type":"input_image_buffer.append","image":image})).await?;
+        self.write(&json!({"type":"input_audio_buffer.commit"})).await?;
+        self.write(&json!({"type":"response.create"})).await
+    }
+
+    pub(super) async fn next(&mut self) -> Result<Value, String> {
+        use futures_util::StreamExt;
+        loop {
+            if let Some(event) = self.gemini.as_mut().and_then(|g| g.events.pop_front()) { return Ok(event); }
+            let message = self.ws.next().await.ok_or("实时连接已结束")?.map_err(|e| e.to_string())?;
+            let event: Value = match message {
+                Message::Text(s) => serde_json::from_str(&s),
+                Message::Binary(data) if self.gemini.is_some() => serde_json::from_slice(&data),
+                Message::Close(reason) => return Err(format!("{} 连接已关闭：{reason:?}", model())),
+                _ => continue,
+            }.map_err(|e| e.to_string())?;
+            if let Some(gemini) = &mut self.gemini {
+                if let Some(err) = event.get("error") { return Err(format!("Gemini Live：{err}")); }
+                gemini.receive(event);
+            } else {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub(super) async fn close(&mut self) -> Result<(), String> {
+        self.ws.close(None).await.map_err(|e| e.to_string())
+    }
 }
 
 pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键。点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
@@ -89,7 +293,7 @@ pub(crate) fn delegate_tool() -> Value {
     if cfg!(windows) { click["hold_ms"] = crate::computer::hold_ms_schema(); }
     json!({"type":"function","function":{
         "name":"delegate_live",
-        "description":"千问观察当前窗口，画面条件满足时执行一次指定动作，随即返回操作回执。",
+        "description":"实时模型观察当前窗口，画面条件满足时执行一次指定动作，随即返回操作回执。",
         "parameters":{"type":"object","properties":{
             "condition":{"type":"string","description":"等待出现的画面条件"},
             "action":{"type":"object","description":"已确定的一个动作及参数",
@@ -229,10 +433,6 @@ pub(super) fn message_text(output: &Value) -> String {
         .flat_map(|item| item["content"].as_array().into_iter().flatten())
         .filter_map(|part| part["text"].as_str())
         .collect()
-}
-
-pub(crate) fn api_key() -> Option<String> {
-    std::env::var("FAIRY_OMNI_API_KEY").ok().filter(|key| !key.trim().is_empty())
 }
 
 #[derive(serde::Deserialize)]
@@ -380,7 +580,7 @@ fn condition_met(output: &Value) -> Result<bool, String> {
     match text.trim() {
         "1" => Ok(true),
         "0" => Ok(false),
-        _ => Err(format!("未收到画面条件的判断，动作未执行。千问返回：{text}")),
+        _ => Err(format!("未收到画面条件的判断，动作未执行。实时模型返回：{text}")),
     }
 }
 
@@ -397,18 +597,13 @@ pub(crate) async fn local(
     desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
     let vision = live::vision(app).ok_or("当前 Live 会话已关闭")?;
-    let token = api_key().ok_or("未配置千问实时模型")?;
+    let token = api_key()?.ok_or("未配置实时模型")?;
     let trace = live::Trace::run(Some(key));
     let mut progress = String::new();
     let mut review = completion.map(|result| (result, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
-    // The realtime transport commits a JPEG together with an audio buffer.
-    let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     loop {
         live::wait_dispatch(app, key).await?;
         if let Some((result, image)) = review.take() {
@@ -423,15 +618,10 @@ pub(crate) async fn local(
             _ = until_stopped(stop) => return Err("已停止".into()),
             value = connect(&token) => value?,
         };
-        trace.event("omni_connected", json!({"index":frame_index,"duration_ms":start.elapsed().as_millis()}));
-        macro_rules! send {
-            ($event:expr) => {
-                socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
-            };
-        }
+        trace.event("omni_connected", json!({"model":model(),"index":frame_index,"duration_ms":start.elapsed().as_millis()}));
         // The previous action may have changed focus while connecting.
         if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
-        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
+        let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
         let capture = std::time::Instant::now();
         let (image, frame) = vision.next_frame(target, capture).await.inspect_err(|error| {
             trace.record("omni_frame_failed", json!({"index":frame_index,"target":live::trace::window(Some(target)),
@@ -456,11 +646,10 @@ pub(crate) async fn local(
             (local_settings(&state), name_counts(&state))
         };
         errors.clear();
-        send!(settings);
-        send!(silence);
-        send!(json!({"type":"input_image_buffer.append","image":image}));
-        send!(json!({"type":"input_audio_buffer.commit"}));
-        send!(json!({"type":"response.create"}));
+        tokio::select! {
+            _ = until_stopped(stop) => return Err("已停止".into()),
+            result = socket.visual(&settings, &image) => result?,
+        }
         let sent = std::time::Instant::now();
         trace.event(
             "omni_frame_sent",
@@ -472,12 +661,10 @@ pub(crate) async fn local(
             Some(vision.prepare_click(app, frame, image))
         } else { None };
         let response = loop {
-            let message = tokio::select! {
+            let mut event = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
-                value = socket.next() => value.ok_or("千问实时连接已结束")?.map_err(|e| e.to_string())?,
+                value = socket.next() => value?,
             };
-            let Message::Text(raw) = message else { continue };
-            let mut event: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
             match event["type"].as_str() {
                 Some("error") => return Err(format!("千问实时接口：{}", event["error"]["message"])),
                 Some("response.done") => break event["response"].take(),
@@ -487,14 +674,14 @@ pub(crate) async fn local(
         drop(socket);
         trace.record(
             "omni_frame_response",
-            json!({"index":frame_index,"status":response["status"],"response":response["id"],
+            json!({"model":model(),"index":frame_index,"status":response["status"],"response":response["id"],
                 "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],
                 "response_ms":sent.elapsed().as_millis(),"duration_ms":start.elapsed().as_millis(),
                 "usage":response["usage"]}),
             || json!({"output":response["output"]}),
         );
         if response["status"] != "completed" {
-            return Err(format!("千问画面响应未完成：{}", response["status_details"]));
+            return Err(format!("实时画面响应未完成：{}", response["status_details"]));
         }
         if delegated.is_some() && !condition_met(&response["output"])? {
             continue;
@@ -628,6 +815,70 @@ impl DirectCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_uses_the_live_tools_and_refreshes_voice_context_without_a_second_setup() {
+        let mut g = Gemini::default();
+        let mut voice = super::super::omni_settings();
+        voice["session"]["instructions"] = json!("当前窗口");
+        let setup = g.voice_input(&voice).unwrap();
+        let declarations = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+        let tools = voice["session"]["tools"].as_array().unwrap();
+        assert_eq!(declarations.len(), tools.len());
+        for (decl, tool) in declarations.iter().zip(tools) {
+            assert_eq!(decl["name"], tool["function"]["name"]);
+            assert_eq!(decl["parameters"], tool["function"]["parameters"]);
+            assert_eq!(decl["behavior"], "NON_BLOCKING");
+        }
+        let update = g.voice_input(&json!({"type":"session.update","session":{"instructions":"新窗口"}})).unwrap();
+        assert_eq!(update, json!({"contextUpdate":{"systemInstruction":{"parts":[{"text":"新窗口"}]}}}));
+        let watch = Gemini::setup(&watch_settings("窗口已打开")["session"], false);
+        assert!(watch["setup"].get("tools").is_none());
+        assert!(watch["setup"].get("inputAudioTranscription").is_none());
+    }
+
+    #[test]
+    fn gemini_keeps_voice_turns_separate_and_routes_delayed_receipts_to_their_calls() {
+        let mut g = Gemini::default();
+        g.receive(json!({"voiceActivity":{"type":"ACTIVITY_START"}}));
+        g.receive(json!({"serverContent":{"inputTranscription":{"text":"向上"}}}));
+        g.receive(json!({"voiceActivity":{"type":"ACTIVITY_END"}}));
+        g.receive(json!({"serverContent":{"inputTranscription":{"text":"滚两格"}}}));
+        g.receive(json!({"toolCall":{"functionCalls":[{"id":"a","name":"scroll","args":{"direction":"up","amount":2}}]}}));
+        g.receive(json!({"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokensDetails":[
+            {"modality":"AUDIO","tokenCount":22},{"modality":"IMAGE","tokenCount":255}
+        ]}}));
+        let mut turn = super::super::OmniTurn::default();
+        let mut done = false;
+        for event in g.events.drain(..) { done = turn.receive(&event).unwrap(); }
+        assert!(done);
+        assert_eq!(turn.transcript.as_deref(), Some("向上滚两格"));
+        let response = turn.response.unwrap();
+        assert_eq!(response["usage"]["input_tokens_details"]["video_tokens"], 255);
+        let action = direct_call(&response["output"][0]).unwrap().unwrap();
+        assert_eq!(action.args, json!({"direction":"up","amount":2}));
+        g.receive(json!({"voiceActivity":{"type":"ACTIVITY_START"}}));
+        let result = json!({"ok":false,"result":"窗口已变化"});
+        let receipt = g.voice_input(&output(&action.id, result.clone())).unwrap();
+        assert_eq!(receipt["toolResponse"]["functionResponses"][0],
+            json!({"id":"a","name":"scroll","response":result,"scheduling":"SILENT"}));
+        assert!(g.transcript.is_empty());
+        g.receive(json!({"serverContent":{"outputTranscription":{"text":"尚未说完"}}}));
+        g.receive(json!({"serverContent":{"interrupted":true}}));
+        assert_eq!(g.events.back().unwrap()["response"]["status"], "cancelled");
+        assert!(g.reply.is_empty());
+    }
+
+    #[test]
+    fn gemini_visual_turn_returns_the_full_report_only_after_the_turn_ends() {
+        let mut g = Gemini::default();
+        for text in ["已经","完成"] {
+            g.receive(json!({"serverContent":{"outputTranscription":{"text":text}}}));
+        }
+        assert!(g.events.is_empty());
+        g.receive(json!({"serverContent":{"turnComplete":true}}));
+        assert_eq!(final_message(&g.events.pop_front().unwrap()["response"]["output"]).as_deref(), Some("已经完成"));
+    }
 
     #[test]
     fn unmatched_click_and_failed_tools_return_their_actual_receipts() {

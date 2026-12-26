@@ -40,17 +40,17 @@ impl Parallel {
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
         input.push(json!({"role":"user","content":run.goal}));
         let origin = if run.direct.calls.is_empty() {
-            "千问正在看当前窗口，从本轮操作前开始。".into()
+            "实时模型正在看当前窗口，从本轮操作前开始。".into()
         } else if destination.is_some() {
-            format!("千问正在执行 {pending}。假设第一步已成功且目标窗口已在前台，从切换后开始，不重复该切换。")
+            format!("实时模型正在执行 {pending}。假设第一步已成功且目标窗口已在前台，从切换后开始，不重复该切换。")
         } else {
-            format!("千问正在执行 {pending}。从本轮操作前开始，包含千问正在尝试的动作。")
+            format!("实时模型正在执行 {pending}。从本轮操作前开始，包含实时模型正在尝试的动作。")
         };
         checkpoint.todo.remind(&mut input, Some(target), "");
         let menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         let prompt = format!("你是执行 Agent。{origin}交接时框架会自动读取最新窗口画面和控件。\
-            请预先给出以此为起点可以确定且不依赖新画面的实际工具调用。可以预写一系列操作，包含千问可能做的部分和交接后的部分。\
-            交接时会根据实际回执移除已完成的前缀，直接发送余下步骤。千问操作失败时，预写和回执会交给你判断。run_steps 中每个动作可单独列为一步。\
+            请预先给出以此为起点可以确定且不依赖新画面的实际工具调用。可以预写一系列操作，包含实时模型可能做的部分和交接后的部分。\
+            交接时会根据实际回执移除已完成的前缀，直接发送余下步骤。实时模型操作失败时，预写和回执会交给你判断。run_steps 中每个动作可单独列为一步。\
             若需要新画面才能确定，用文字说明。");
         input.push(json!({"role":"user","content":prompt}));
         let started = Instant::now();
@@ -82,7 +82,7 @@ impl Parallel {
                 "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()});
             if self.for_review {
                 messages.push(json!({"role":"user","content":format!(
-                    "（系统）这是你收到千问回执前的预写，框架未发送这些调用。请结合实际回执和当前状态判断哪些步骤仍适用。\n{draft}")}));
+                    "（系统）这是你收到实时模型回执前的预写，框架未发送这些调用。请结合实际回执和当前状态判断哪些步骤仍适用。\n{draft}")}));
             }
             trace.record("executor_parallel_draft", json!({"calls":calls.len()}), || draft);
         }

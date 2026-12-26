@@ -485,7 +485,7 @@ impl Vision {
             image.as_ref()
         };
         let compress = |quality| encode_jpeg(source, FRAME_EDGE, quality)
-            .ok_or_else(|| format!("千问画面 JPEG 编码失败，原图 {w}×{h}"));
+            .ok_or_else(|| format!("实时模型画面 JPEG 编码失败，原图 {w}×{h}"));
         let mut jpeg = compress(None)?;
         let original = jpeg.len();
         // Adjust quality by the measured byte ratio, always encoding from the original pixels.
@@ -495,7 +495,7 @@ impl Vision {
             jpeg = compress(Some(quality as u8))?;
         }
         if jpeg.len() > OMNI_JPEG_BYTES {
-            return Err(format!("千问画面压缩后仍超过大小限制，原图 {w}×{h}，JPEG {original} → {} 字节，上限 {OMNI_JPEG_BYTES} 字节", jpeg.len()));
+            return Err(format!("实时模型画面压缩后仍超过大小限制，原图 {w}×{h}，JPEG {original} → {} 字节，上限 {OMNI_JPEG_BYTES} 字节", jpeg.len()));
         }
         let compression = (original > OMNI_JPEG_BYTES).then(|| json!({
             "original_jpeg_bytes":original,"jpeg_bytes":jpeg.len(),"quality":quality

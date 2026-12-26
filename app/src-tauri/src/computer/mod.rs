@@ -1540,7 +1540,7 @@ async fn execute_loop(
             trace.event("vision_state",v.status(surface));
             if let Some(list)=round_tools.as_array_mut(){
                 list.push(live_vision::schema());
-                if crate::live::realtime::api_key().is_some() {
+                if crate::live::realtime::api_key().is_ok_and(|key| key.is_some()) {
                     list.push(crate::live::realtime::delegate_tool());
                 }
             }

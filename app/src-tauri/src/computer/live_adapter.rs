@@ -415,7 +415,7 @@ async fn run_omni(
         json!({"handoff":report.delegate.is_some(),"inputs":desktop.history.len()}),
         || json!({"goal":run.goal,"result":report.result,"delegate":report.delegate}));
     let Some(task) = report.delegate else { return Ok(Some(report.result)) };
-    run.checkpoint.todo.shared.push_str(&format!("\n千问进度：{}\n委托事项：{task}\n", report.result));
+    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\n委托事项：{task}\n", report.result));
     Ok(None)
 }
 
@@ -445,7 +445,7 @@ async fn run_segment(
                 // prepare() includes action failures. Transport errors have no tool receipt.
                 let todo = &mut run.checkpoint.todo;
                 if !todo.omni_receipts.last().is_some_and(|r| r["result"] == error) {
-                    todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
+                    todo.shared.push_str(&format!("\n本次实时模型操作失败：{error}\n"));
                 }
                 Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));
             }

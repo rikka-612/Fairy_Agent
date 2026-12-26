@@ -1638,7 +1638,7 @@ impl Driver {
             prior["本次点击"] = json!(name);
             let cfg = st.turn_cfg.lock().unwrap().clone();
             if st.llm.system_one(&cfg, crate::live::trace::Trace::run(Some(task)),
-                &[("covered","千问已点击 control。结合用户要求，本次点击是否重复了已完成的那次操作？")],
+                &[("covered","实时模型已点击 control。结合用户要求，本次点击是否重复了已完成的那次操作？")],
                 "是", || Some(prior)).await.is_some() {
                 return Ok(ClickTarget::AlreadyApplied);
             }
@@ -1803,7 +1803,7 @@ impl Driver {
                         Err(e) => return Ok(rejected(&e)),
                         Ok(ClickTarget::AlreadyApplied) => {
                             crate::live::trace::Trace::run(Some(key)).event("omni_click_reused", json!({}));
-                            receipts.record(tool,"千问","已执行，本步没有再次发送");
+                            receipts.record(tool,"实时模型","已执行，本步没有再次发送");
                             if receipts.reported == total {
                                 return Ok(BatchOutcome {ok:true,text:receipts.into_text(),
                                     rejected_before_execution:false,expect_passed:false,observation:None});
