@@ -632,7 +632,7 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if let Some(v) = live::vision(app) {
                     v.pulse(true);
-                    turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame));
+                    turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame, std::mem::take(&mut last_frame)));
                 }
                 log.event("omni_speech_stopped", json!({"item":turn.item,"frames_sent":turn.frames_sent,
                     "frame_skips":turn.frame_skips,"target":trace::window(turn.target)}));
@@ -780,6 +780,7 @@ mod tests {
             item: "previous".into(),
             read: Some(crate::computer::live_vision::ClickRead {
                 image: std::sync::Arc::new(image::DynamicImage::new_rgba8(1, 1)),
+                jpeg: String::new(),
                 target: crate::computer::WindowTarget::DESKTOP,
                 geometry: crate::computer::WindowGeometry { rect: (0.,0.,800.,600.), scale: 1. },
                 text: tokio::spawn(async { Err("old OCR read".into()) }),

@@ -27,7 +27,7 @@ pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方�
 
 fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"按名称或位置点击。控件、可读文字和图标优先按 name 匹配。没有明确名称的画面区域可按位置点击，参数为归一化坐标 x、y。",
+        "name":"click","description":"控件、可读文字和图标优先按 name 匹配。提供完整的归一化坐标 x、y 时直接点击该位置，即使同时提供 name。",
         "parameters":{"type":"object","properties":{
             "name":{"type":"string","description":"控件的真实名称、画面原文或图标含义。区域和位置描述不属于名称。"},
             "x":{"type":"number"},"y":{"type":"number"}
@@ -95,7 +95,7 @@ pub(crate) fn delegate_tool() -> Value {
             "action":{"type":"object","description":"已确定的一个动作及参数",
                 "minProperties":1,"maxProperties":1,"additionalProperties":false,
                 "properties":{
-                    "click":{"type":"object","description":"可识别的控件优先按 name 点击。没有可识别控件的区域可用执行 Agent 当前完整窗口截图的像素坐标 x、y。",
+                    "click":{"type":"object","description":"可识别的控件优先按 name 点击。提供完整的 x、y 时直接点击执行 Agent 当前完整窗口截图的像素坐标，即使同时提供 name。",
                         "properties":click,
                         "anyOf":[{"required":["name"]},{"required":["x","y"]}]},
                     "scroll":scroll()["function"]["parameters"],
@@ -187,16 +187,13 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
         "click" => {
-            let mut params = json!({});
-            if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
-                params["name"] = json!(label);
-            }
-            if args["x"].is_number() && args["y"].is_number() {
-                params["x"] = args["x"].clone();
-                params["y"] = args["y"].clone();
-            } else if params["name"].is_null() {
+            let mut params = if args["x"].is_number() && args["y"].is_number() {
+                json!({"x":args["x"],"y":args["y"]})
+            } else if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                json!({"name":label})
+            } else {
                 return Err("点击需要目标名称或完整的坐标 x、y".into());
-            }
+            };
             if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
             ("click", params)
         }
@@ -363,7 +360,8 @@ pub(super) fn local_settings(state: &Value) -> Value {
         format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}每次会收到回执和新画面。\
             执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
-            结合操作记录和当前画面判断实际进展、下一步你还能做什么来推进任务，以及何时交接。\
+            结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
+            据此判断下一步如何推进任务，以及是否交接。\
             update_tasks 可以报告进度继续看画面，填写 delegate 会把委托事项、当前情况和操作记录交给执行 Agent。\
             纯文字表示你判断用户的整项要求已达成，文字里的操作不会执行。\n任务上下文：{state}"),
         Value::Array(tools),
@@ -464,15 +462,15 @@ pub(crate) async fn local(
         send!(json!({"type":"input_audio_buffer.commit"}));
         send!(json!({"type":"response.create"}));
         let sent = std::time::Instant::now();
-        let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
-            Some(vision.prepare_click(app, frame))
-        } else { None };
         trace.event(
             "omni_frame_sent",
             json!({"index":frame_index,"target":live::trace::window(Some(target)),
                 "dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
+        let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
+            Some(vision.prepare_click(app, frame, image))
+        } else { None };
         let response = loop {
             let message = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
@@ -508,7 +506,7 @@ pub(crate) async fn local(
             return Ok(Report { result, delegate: None });
         }
         if let Some(result) = final_message(&response["output"]) {
-            review = Some((result, Some(image)));
+            review = Some((result, read.map(|r| r.jpeg)));
             continue;
         }
         for item in response["output"].as_array().into_iter().flatten() {
@@ -843,9 +841,7 @@ mod tests {
         assert!(delegated.executor_pixels);
         assert_eq!(delegated.args, point);
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120,"hold_ms":525}}});
-        let mut expected = json!({"name":"下载","x":320,"y":120});
-        if cfg!(windows) { expected["hold_ms"] = json!(525); }
-        assert_eq!(delegation(&named).unwrap().1.args, expected);
+        assert_eq!(delegation(&named).unwrap().1.args, point);
         let direct = direct_call(&json!({"name":"click","arguments":point.to_string()})).unwrap().unwrap();
         assert!(!direct.executor_pixels);
         assert_eq!(direct.args, point);
@@ -880,13 +876,15 @@ mod tests {
     }
 
     #[test]
-    fn named_clicks_keep_the_position_for_matching() {
+    fn complete_coordinates_bypass_name_matching() {
         let call = |name: &str, args: Value| {
             direct_call(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
         };
         let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
-        assert_eq!(click.args, json!({"name":"右侧的预览","x":300,"y":720}));
+        assert_eq!(click.args, json!({"x":300,"y":720}));
         assert_eq!(click.recorded_args()["coordinate_space"], "画面归一化 0..1000");
+        assert_eq!(call("click", json!({"name":"返回","x":0,"y":0})).args, json!({"x":0,"y":0}));
+        assert_eq!(call("click", json!({"name":"返回","x":300})).args, json!({"name":"返回"}));
         let scroll = call("scroll", json!({"direction":"down","x":2,"y":3}));
         assert_eq!(scroll.args, json!({"direction":"down"}));
         let switch = call("switch_app", json!({"app_name":" Chrome ","window_id":3,"maximize":true}));

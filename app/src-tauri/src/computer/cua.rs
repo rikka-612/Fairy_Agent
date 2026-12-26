@@ -89,6 +89,15 @@ fn add_gallery(state: &mut Value, targets: &mut Vec<Value>, image: String, point
     *state = json!([{"type":"text","text":state.take()},{"type":"image","image_url":image}]);
 }
 
+fn add_click_window(state: &mut Value, jpeg: String) {
+    let window = json!({"type":"image","image_url":format!("data:image/jpeg;base64,{jpeg}")});
+    if let Some(parts) = state.as_array_mut() {
+        parts.push(window);
+    } else {
+        *state = Value::Array(vec![json!({"type":"text","text":state.take()}), window]);
+    }
+}
+
 fn selected_click(
     obs: &Observation, params: &mut serde_json::Map<String, Value>, elements: &[UiElement],
     hits: &[live_ocr::Hit<'_>], choice: &str, count: Option<usize>, local: bool,
@@ -125,14 +134,15 @@ fn gallery_click(
 fn click_questions<'a>(
     ids: &'a [String], targets: Vec<Value>, state: &mut Value, ask_count: bool,
 ) -> Vec<(&'a str, &'static str, Value)> {
-    let (question, context) = if state.is_array() {
-        ("哪个控件、屏幕文字或图册区域与本次点击目标匹配？图册中每格上方为编号，下方为该区域的截图。", &mut state[0]["text"])
+    let question = if state.as_array().is_some_and(|parts| parts.len() == 3) {
+        "哪个控件、屏幕文字或图册区域与本次点击目标匹配？第一张图是图册，每格上方为编号，下方为该区域的截图。第二张图是完整窗口。"
     } else {
-        ("哪个控件或屏幕文字与本次点击目标匹配？", state)
+        "哪个控件或屏幕文字与本次点击目标匹配？"
     };
     let mut questions: Vec<_> = ids.iter().zip(targets)
         .map(|(id, choices)| (id.as_str(), question, choices)).collect();
     if ids.len() > 1 {
+        let context = if state.is_array() { &mut state[0]["text"] } else { state };
         // Share the labels across questions so SystemOne can select both the
         // group and the target in one request, without repeating the labels.
         let mut groups = json!({"none":"没有匹配的目标"});
@@ -1458,6 +1468,7 @@ impl Driver {
         let mut state = json!({"本次点击目标":params,"goal":goal,
             "坐标系":"目标坐标和图册中心均为原窗口归一化坐标，左上 (0,0)，右下 (1000,1000)"});
         let mut pending = None;
+        let mut window = None;
         #[cfg(windows)]
         let gallery = read.as_ref().map(|r| {
             // Detect icons on the OCR frame while the other reads finish.
@@ -1469,6 +1480,7 @@ impl Driver {
         });
         let lines = if let Some(read) = read {
             pending = read.controls;
+            window = Some(read.jpeg);
             let start = std::time::Instant::now();
             match read.text.await.map_err(|e| e.to_string()).and_then(|v| v) {
                 Ok((lines, ms)) => {
@@ -1536,6 +1548,7 @@ impl Driver {
             controls.window?;
             return Ok(None);
         }
+        if let Some(jpeg) = window { add_click_window(&mut state, jpeg); }
         let choices = live_choice(&st, &route, trace, state, targets, true).await?;
         let choice = click_answer(&choices)?;
         if choice == "none" { return Ok(None); }
@@ -2608,14 +2621,16 @@ mod tests {
         let lines = [crate::kit::ocr::Line { text:"目录".into(), x:0., y:0., w:0.5, h:0.1, spans:vec![] }];
         let hits = live_ocr::candidates(&lines, "目录");
         let mut groups = click_choices(&obs.elements, &hits, obs.geometry, &taskbar);
-        let mut state = json!({"本次点击目标":{"name":"目录","x":700,"y":150}});
+        let mut state = json!({"本次点击目标":{"name":"目录"}});
         add_gallery(&mut state, &mut groups, "sheet".into(), &[(0.1, 0.2), (0.7, 0.15)]);
+        add_click_window(&mut state, "jpeg".into());
         let ids = ["window0".to_owned()];
         let questions = click_questions(&ids, groups, &mut state, true);
         assert_eq!(state[0]["text"]["本次点击目标"]["name"], "目录");
-        assert_eq!(state[0]["text"]["本次点击目标"]["x"], 700);
         assert_eq!(questions[0].2["v2"], "图册第2格 中心(700,150)");
         assert_eq!(state[1], json!({"type":"image","image_url":"sheet"}));
+        assert_eq!(state[2], json!({"type":"image","image_url":"data:image/jpeg;base64,jpeg"}));
+        assert!(questions[0].1.contains("完整窗口"));
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].0, "window0");
         for id in ["1","ocr0","t1","v1","v2","none"] {
@@ -2626,11 +2641,23 @@ mod tests {
     }
 
     #[test]
+    fn named_click_includes_the_window_even_without_a_gallery() {
+        let mut state = json!({"本次点击目标":{"name":"目录"}});
+        add_click_window(&mut state, "jpeg".into());
+        let ids = ["window0".to_owned()];
+        let questions = click_questions(&ids, vec![json!({"1":"目录"})], &mut state, true);
+        assert!(!questions[0].1.contains("图册"));
+        assert_eq!(state[0]["text"]["本次点击目标"]["name"], "目录");
+        assert_eq!(state[1]["image_url"], "data:image/jpeg;base64,jpeg");
+    }
+
+    #[test]
     fn gallery_ids_extend_the_same_choices_without_displacing_targets() {
         let mut groups = Vec::new();
         append_choices(&mut groups, (0..253).map(|i| (i.to_string(), "button".into())));
         let mut state = json!({"goal":"打开目录"});
         add_gallery(&mut state, &mut groups, "sheet".into(), &[(0.25, 0.5), (0.75, 0.5)]);
+        add_click_window(&mut state, "jpeg".into());
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].as_object().unwrap().len(), 255);
         assert_eq!(groups[0]["1"], "button");

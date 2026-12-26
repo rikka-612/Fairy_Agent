@@ -52,6 +52,7 @@ impl ClickFrame {
 
 pub(crate) struct ClickRead {
     pub(crate) image: Arc<DynamicImage>,
+    pub(crate) jpeg: String,
     pub(crate) controls: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
     pub(crate) text: tokio::task::JoinHandle<Result<(Vec<ocr::Line>, u128), String>>,
     pub(crate) target: WindowTarget,
@@ -376,7 +377,7 @@ impl Vision {
         self.next_frame(target, Instant::now()).await.map(|(image, _)| image)
     }
 
-    pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
+    pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame, jpeg: String) -> ClickRead {
         use tauri::Manager;
         let ClickFrame { target, geometry, image, .. } = frame;
         let original = image.clone();
@@ -391,7 +392,7 @@ impl Vision {
             tokio::spawn(async move { driver.click_controls(target, &stop).await })
         });
         ClickRead {
-            image: original,
+            image: original, jpeg,
             target, geometry, text, controls,
         }
     }
@@ -421,15 +422,12 @@ impl Vision {
             unpad_omni(tool, &mut args["steps"][0][tool], w, h);
             &current
         };
-        if let Some(click) = args["steps"][0]["click"].as_object_mut() {
+        if let Some(click) = args["steps"][0]["click"].as_object_mut().filter(|p| p.contains_key("name")) {
             // A second action from the same response cannot reuse the first one's frame.
             let mut read = call.read.take();
-            if read.is_none() && click.contains_key("name") && !target.is_desktop() {
-                let frame = self.read_frame(target, Some(Instant::now()), move |_, image, _, geometry| {
-                    Ok(ClickFrame { target, geometry, image, compression: None })
-                }).await;
-                match frame {
-                    Ok(frame) => read = Some(self.prepare_click(app, frame)),
+            if read.is_none() && !target.is_desktop() {
+                match self.next_frame(target, Instant::now()).await {
+                    Ok((jpeg, frame)) => read = Some(self.prepare_click(app, frame, jpeg)),
                     Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
                 }
             }
