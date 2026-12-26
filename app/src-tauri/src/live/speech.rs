@@ -504,6 +504,10 @@ pub(crate) async fn omni(
                 .filter(|s| s.id == session).ok_or("协作会话已结束")?.task_context();
             context.as_object_mut().unwrap().retain(|_, v|
                 !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty));
+            #[cfg(windows)]
+            if let Some(vision) = live::vision(app) {
+                vision.add_desktop_names(crate::computer::live_front(), &mut context);
+            }
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }

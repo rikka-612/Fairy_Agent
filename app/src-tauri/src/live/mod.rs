@@ -23,7 +23,7 @@ use tauri::{AppHandle, Emitter, Manager, ipc::Channel};
 #[derive(Default)]
 pub(crate) struct Service(
     Mutex<Host>,
-    tokio::sync::Notify,
+    std::sync::Arc<tokio::sync::Notify>,
     std::sync::OnceLock<llm::Llm>,
     Mutex<shell::Surface>,
     std::sync::OnceLock<llm::Llm>,
@@ -260,6 +260,8 @@ pub(crate) fn live_open(app: AppHandle) -> View {
         }
         host.vision = Some(std::sync::Arc::new(computer::live_vision::Vision::start(
             host.next,
+            #[cfg(windows)]
+            service.1.clone(),
         )));
     }
     view

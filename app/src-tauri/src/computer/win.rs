@@ -973,6 +973,48 @@ pub(crate) fn observe_app(app_name: &str, query: Option<&str>) -> Result<Observa
     })
 }
 
+// Read the shell's live lists, including virtual desktop items and pinned apps.
+// Fetch names in bulk without sharing the click driver's control walk.
+pub(super) fn desktop_names(target: WindowTarget) -> Option<(WindowTarget, Vec<String>, Vec<String>)> {
+    use windows::core::w;
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationCondition, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+        UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_NamePropertyId,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+
+    unsafe {
+        let view = FindWindowExW(Some(HWND(target.id as *mut _)), None, w!("SHELLDLL_DefView"), None).ok()?;
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let result = (|| -> windows::core::Result<_> {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let cache = uia.CreateCacheRequest()?;
+            cache.AddProperty(UIA_NamePropertyId)?;
+            let visible = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+            let class = |name: &str| uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(name));
+            let role = |id: i32| uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id));
+            let names = |root: IUIAutomationElement, filter: IUIAutomationCondition| -> windows::core::Result<Vec<String>> {
+                let items = root.FindAllBuildCache(TreeScope_Descendants, &uia.CreateAndCondition(&filter, &visible)?, &cache)?;
+                Ok((0..items.Length()?).filter_map(|i| items.GetElement(i).ok()?.CachedName().ok())
+                    .filter(|s| !s.is_empty()).map(|s| s.to_string()).collect())
+            };
+            let items = names(uia.ElementFromHandle(view)?, role(UIA_ListItemControlTypeId.0)?)?;
+            let bar = FindWindowW(w!("Shell_TrayWnd").as_ptr(), std::ptr::null());
+            // Classic Explorer groups the buttons in a toolbar. XAML exposes app buttons directly.
+            let buttons = uia.ElementFromHandle(bar).and_then(|root| {
+                match root.FindFirst(TreeScope_Descendants, &class("MSTaskListWClass")?) {
+                    Ok(list) => names(list, role(UIA_ButtonControlTypeId.0)?),
+                    Err(_) => names(root, class("Taskbar.TaskListButtonAutomationPeer")?),
+                }
+            }).unwrap_or_default();
+            Ok((target, items, buttons))
+        })();
+        CoUninitialize();
+        result.ok()
+    }
+}
+
 pub(super) fn taskbar_buttons() -> Vec<(WindowTarget, UiElement)> {
     let bar = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
     if bar.0.is_null() { return Vec::new(); }

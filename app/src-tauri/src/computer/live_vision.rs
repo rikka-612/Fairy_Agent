@@ -165,6 +165,9 @@ struct Key {
 #[derive(Default)]
 struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
+    desktop: Option<(WindowTarget, Vec<String>, Vec<String>)>,
+    #[cfg(windows)]
+    changed: Arc<tokio::sync::Notify>,
     keys: VecDeque<Key>,
     input: Vec<Key>,
     anchor: Option<Instant>,
@@ -176,6 +179,15 @@ struct Timeline {
 }
 
 impl Timeline {
+    // Omni takes its context at voice onset, so notify the idle microphone on changes.
+    #[cfg(windows)]
+    fn set_desktop(&mut self, names: Option<(WindowTarget, Vec<String>, Vec<String>)>) {
+        if self.desktop != names {
+            self.desktop = names;
+            self.changed.notify_waiters();
+        }
+    }
+
     fn latest(&self, w: WindowTarget, g: WindowGeometry, now: Instant) -> Option<(Instant, Arc<DynamicImage>)> {
         let (target, geometry, at, image) = self.current.as_ref()?;
         if *target != w || *geometry != g || now.saturating_duration_since(*at) > FRESH {
@@ -228,8 +240,12 @@ impl Drop for Vision {
 }
 
 impl Vision {
-    pub(crate) fn start(session: u64) -> Self {
-        let data = Arc::<Mutex<Timeline>>::default();
+    pub(crate) fn start(session: u64, #[cfg(windows)] changed: Arc<tokio::sync::Notify>) -> Self {
+        let data = Arc::new(Mutex::new(Timeline {
+            #[cfg(windows)]
+            changed,
+            ..Default::default()
+        }));
         let stop = Arc::<AtomicBool>::default();
         let driver = actions::Session::default();
         let warm = driver.clone();
@@ -253,7 +269,17 @@ impl Vision {
                             .spawn_scoped(scope, move || {
                                 while let Ok(frame) = rx.recv() {
                                     if stopping.load(Ordering::Acquire) { break; }
+                                    #[cfg(windows)]
+                                    let window = frame.window;
                                     frame.publish(timeline);
+                                    #[cfg(windows)]
+                                    {
+                                        let names = platform::desktop_names(window);
+                                        let mut state = timeline.lock().unwrap();
+                                        if state.current.as_ref().is_some_and(|(w,..)| *w == window) {
+                                            state.set_desktop(names);
+                                        }
+                                    }
                                 }
                             });
                         sample(session, &data, &stop, tx);
@@ -291,10 +317,18 @@ impl Vision {
         }
     }
 
+    pub(crate) fn add_desktop_names(&self, target: Option<WindowTarget>, context: &mut Value) {
+        let data = self.data.lock().unwrap();
+        if let Some((window, items, buttons)) = &data.desktop && Some(*window) == target {
+            context["桌面项目"] = json!(items);
+            context["任务栏应用按钮"] = json!(buttons);
+        }
+    }
+
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<(String, ClickFrame)> {
         let (target, geometry, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
-        Some((Self::preview(&image, 640)?, ClickFrame { target, geometry, image }))
+        Some((Self::preview(&image)?, ClickFrame { target, geometry, image }))
     }
 
     // A direct action may have opened or dismissed a dialog. Read the new
@@ -393,14 +427,13 @@ impl Vision {
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            let preview = Self::preview(&image, 1024).ok_or("千问画面编码失败或超过大小限制")?;
+            let preview = Self::preview(&image).ok_or("千问画面编码失败或超过大小限制")?;
             Ok((preview, ClickFrame { target, geometry, image }))
         }).await
     }
 
-    fn preview(image: &DynamicImage, edge: u32)
-        -> Option<String>
-    {
+    fn preview(image: &DynamicImage) -> Option<String> {
+        let edge = 1024;
         // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
         let (w, h) = (image.width(), image.height());
         let min = (w.max(h).max(edge) * 32).div_ceil(edge);
@@ -630,6 +663,8 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
+            #[cfg(windows)]
+            state.set_desktop(None);
             active = now + Duration::from_secs(2);
         }
         let mut failed = false;
@@ -780,11 +815,27 @@ mod tests {
     }
 
     #[test]
+    fn desktop_names_follow_the_current_window_and_preserve_shell_labels() {
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        let shell = WindowTarget { pid: 8, id: 9 };
+        let context = |window| {
+            let mut context = json!({"操作系统":"windows"});
+            v.add_desktop_names(Some(window), &mut context);
+            context
+        };
+        v.data.lock().unwrap().desktop = Some((shell, vec!["项目 A".into(), "项目 B".into()], vec!["窗口 - 2".into()]));
+        assert_eq!(context(shell), json!({"操作系统":"windows","桌面项目":["项目 A","项目 B"],"任务栏应用按钮":["窗口 - 2"]}));
+        assert_eq!(context(WindowTarget { id: 10, ..shell }), json!({"操作系统":"windows"}));
+        v.data.lock().unwrap().desktop = None;
+        assert_eq!(context(shell), json!({"操作系统":"windows"}));
+    }
+
+    #[test]
     fn speech_preview_uses_only_the_requested_window_and_keeps_the_original() {
         let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
         let w = WindowTarget { pid: 8, id: 9 };
-        let g = WindowGeometry { rect: (0.,0.,3200.,96.), scale: 1. };
-        let pixels = image::RgbaImage::from_pixel(3200, 96, image::Rgba([255; 4]));
+        let g = WindowGeometry { rect: (0.,0.,3200.,50.), scale: 1. };
+        let pixels = image::RgbaImage::from_pixel(3200, 50, image::Rgba([255; 4]));
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
@@ -792,9 +843,9 @@ mod tests {
         assert!(Arc::ptr_eq(&source, &original.image));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
-        assert_eq!(jpg.dimensions(), (640, 32));
-        assert!(jpg.get_pixel(320, 8)[0] > 240 && jpg.get_pixel(320, 24)[0] < 15);
-        assert_eq!((source.width(),source.height()), (3200,96));
+        assert_eq!(jpg.dimensions(), (1024, 32));
+        assert!(jpg.get_pixel(512, 8)[0] > 240 && jpg.get_pixel(512, 24)[0] < 15);
+        assert_eq!((source.width(),source.height()), (3200,50));
     }
 
     #[cfg(windows)]

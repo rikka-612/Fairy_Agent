@@ -389,17 +389,18 @@ pub(crate) async fn local(
                 socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
             };
         }
+        // The previous action may have changed focus while connecting.
+        if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
+        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let settings = if delegated.is_some() {
             watch_settings(goal)
         } else {
-            let state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            vision.add_desktop_names(Some(target), &mut state);
             local_settings(&state)
         };
         errors.clear();
         send!(settings);
-        // The previous action may have changed focus while connecting.
-        if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
-        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let capture = std::time::Instant::now();
         let (image, frame) = vision.next_frame(target, capture).await?;
         let capture_ms = capture.elapsed().as_millis();
