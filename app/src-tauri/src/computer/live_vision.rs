@@ -21,6 +21,7 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
+const OMNI_EDGE: u32 = 1024;
 
 pub(crate) struct ClickControls {
     pub(super) window: Result<super::Observation, String>,
@@ -32,6 +33,14 @@ pub(crate) struct ClickFrame {
     target: WindowTarget,
     geometry: WindowGeometry,
     image: Arc<DynamicImage>,
+}
+
+impl ClickFrame {
+    pub(crate) fn dimensions(&self) -> Value {
+        let (w, h) = (self.image.width(), self.image.height());
+        let (pw, ph) = scaled_size(w, h, OMNI_EDGE);
+        json!({"source_px":[w,h],"preview_px":[pw.max(32),ph.max(32)]})
+    }
 }
 
 pub(crate) struct ClickRead {
@@ -325,10 +334,10 @@ impl Vision {
         }
     }
 
-    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<(String, ClickFrame)> {
-        let (target, geometry, _, image) = self.data.lock().unwrap().current.clone()?;
-        if target != window { return None; }
-        Some((Self::preview(&image)?, ClickFrame { target, geometry, image }))
+    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Result<(String, ClickFrame), String> {
+        let (target, geometry, _, image) = self.data.lock().unwrap().current.clone().ok_or("没有当前采样画面")?;
+        if target != window { return Err(format!("采样窗口与前台不同，采样窗口 {target:?}")); }
+        Ok((Self::preview(&image)?, ClickFrame { target, geometry, image }))
     }
 
     // A direct action may have opened or dismissed a dialog. Read the new
@@ -427,25 +436,29 @@ impl Vision {
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            let preview = Self::preview(&image).ok_or("千问画面编码失败或超过大小限制")?;
+            let preview = Self::preview(&image)?;
             Ok((preview, ClickFrame { target, geometry, image }))
         }).await
     }
 
-    fn preview(image: &DynamicImage) -> Option<String> {
-        let edge = 1024;
+    fn preview(image: &DynamicImage) -> Result<String, String> {
+        let edge = OMNI_EDGE;
         // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
         let (w, h) = (image.width(), image.height());
         let min = (w.max(h).max(edge) * 32).div_ceil(edge);
         let jpeg = if w.min(h) < min {
             let mut padded = image::RgbaImage::new(w.max(min), h.max(min));
-            padded.copy_from(&image.to_rgba8(), 0, 0).ok()?;
+            padded.copy_from(&image.to_rgba8(), 0, 0).map_err(|e| e.to_string())?;
             encode(&padded.into(), edge)
         } else {
             encode(image, edge)
-        }?;
+        }.ok_or_else(|| format!("千问画面 JPEG 编码失败，原图 {w}×{h}"))?;
         // Omni accepts up to 256 KiB after Base64 encoding, without a data URL prefix.
-        (jpeg.len() <= 192 * 1024).then(|| STANDARD.encode(jpeg))
+        if jpeg.len() > 192 * 1024 {
+            return Err(format!("千问画面超过大小限制，原图 {w}×{h}，JPEG {} 字节，Base64 {} 字节，上限 262144 字节",
+                jpeg.len(), jpeg.len().div_ceil(3) * 4));
+        }
+        Ok(STANDARD.encode(jpeg))
     }
 
     // The driver may have pixels even if a local sample is unavailable.
@@ -472,7 +485,7 @@ impl Vision {
         data.trim(at);
     }
 
-    pub(super) fn status(&self, target: Option<WindowTarget>) -> Value {
+    pub(crate) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
         json!({"samples":data.samples,"errors":data.errors,"preview_skips":data.preview_skips,
             "preview_ms":data.preview_ms,
@@ -837,10 +850,12 @@ mod tests {
         let g = WindowGeometry { rect: (0.,0.,3200.,50.), scale: 1. };
         let pixels = image::RgbaImage::from_pixel(3200, 50, image::Rgba([255; 4]));
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
+        assert_eq!(v.speech_frame(w).err().as_deref(), Some("没有当前采样画面"));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
-        assert!(v.speech_frame(WindowTarget { id: 10, ..w }).is_none());
+        assert!(v.speech_frame(WindowTarget { id: 10, ..w }).err().unwrap().contains("采样窗口与前台不同"));
         let (frame, original) = v.speech_frame(w).unwrap();
         assert!(Arc::ptr_eq(&source, &original.image));
+        assert_eq!(original.dimensions(), json!({"source_px":[3200,50],"preview_px":[1024,32]}));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
         assert_eq!(jpg.dimensions(), (1024, 32));

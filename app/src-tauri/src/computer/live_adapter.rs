@@ -329,7 +329,7 @@ pub(crate) struct OmniDesktop<'a> {
     pub(super) frame: Option<&'a Observation>,
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
     pub(super) switched: &'a mut Option<(String, WindowTarget)>,
-    pub(super) launch_preview: &'a mut bool,
+    pub(crate) launch_submitted: bool,
     pub receipt: &'a std::sync::Mutex<Value>,
     pub history: &'a mut Vec<Value>,
 }
@@ -343,11 +343,19 @@ impl OmniDesktop<'_> {
         args: &Value,
         stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
-        let (name, root) = live_window::destination(app, key, args, self.visited, self.launch_preview, stop).await?;
-        let text = live_window::switch_receipt(&name, root);
-        crate::live::observed(app, key, root, &name);
-        self.bind(name, root, live_window::active(root));
+        let outcome = live_window::request_switch(app, key, args, self.visited, stop).await?;
+        let text = outcome.receipt();
+        self.launch_submitted = matches!(outcome, live_window::Switch::Submitted { .. });
+        if let live_window::Switch::Bound(name, root) = outcome {
+            crate::live::observed(app, key, root, &name);
+            self.bind(name, root, live_window::active(root));
+        }
         Ok(text)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn foreground_info(&self) -> Option<Value> {
+        self.target.map(platform::window_info)
     }
 
     pub(crate) fn follow_foreground(&mut self, app: &AppHandle, key: &str) {
@@ -380,7 +388,7 @@ async fn run_omni(
         frame: None,
         visited: &mut run.checkpoint.visited,
         switched,
-        launch_preview: &mut run.checkpoint.launch_preview,
+        launch_submitted: false,
         receipt: &run.checkpoint.receipt,
         history: &mut run.checkpoint.todo.omni_receipts,
     };
@@ -389,11 +397,16 @@ async fn run_omni(
     for call in direct.calls {
         results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
     }
-    let report = if direct.standalone {
+    let observe = desktop.launch_submitted || (!direct.standalone && run.omni);
+    crate::live::trace::Trace::run(Some(&run.key)).event("omni_after_direct", json!({
+        "standalone":direct.standalone,"launch_submitted":desktop.launch_submitted,
+        "next":if observe { "omni_frame" } else if direct.standalone { "completion" } else { "executor" },
+        "target":crate::live::trace::window(desktop.target)}));
+    let report = if observe {
+        realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?
+    } else if direct.standalone {
         let report = realtime::Report { result: results.join("\n"), handoff: false };
         realtime::review_completion(app, &run.key, &run.stop, &run.goal, desktop.history, report, None).await?
-    } else if run.omni {
-        realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?
     } else {
         return Ok(None);
     };
@@ -438,7 +451,6 @@ async fn run_segment(
         }
         run.checkpoint.warmup = None;
         if run.omni { run.handoff(app)?; }
-        if run.checkpoint.launch_preview { return Ok(String::new()); }
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
@@ -515,7 +527,7 @@ mod tests {
         let other = WindowTarget { pid: 78, id: 90 };
         let mut desktop = OmniDesktop {
             target: Some(other), frame: None, visited: &mut cp.visited, switched: &mut cp.next_window,
-            launch_preview: &mut cp.launch_preview, receipt: &cp.receipt, history: &mut cp.todo.omni_receipts,
+            launch_submitted: false, receipt: &cp.receipt, history: &mut cp.todo.omni_receipts,
         };
         desktop.bind("Editor".into(), root, dialog);
         assert_eq!(desktop.target, Some(dialog));

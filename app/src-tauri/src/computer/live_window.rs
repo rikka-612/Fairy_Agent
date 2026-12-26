@@ -177,13 +177,13 @@ fn program_binding(app: &str) -> Result<Binding, String> {
 }
 
 #[derive(Debug)]
-struct Launched {
+pub(super) struct Launched {
     window: WindowTarget,
     // Only a verified window can be activated or receive the rest of a batch.
     preview: Option<Value>,
 }
 
-fn launch(program: &str, identity: &str, stop: &AtomicBool) -> Result<Launched, String> {
+fn submit_launch(program: &str, stop: &AtomicBool) -> Result<Option<WindowTarget>, String> {
     if stop.load(Ordering::SeqCst) {
         return Err("已中断".into());
     }
@@ -192,7 +192,7 @@ fn launch(program: &str, identity: &str, stop: &AtomicBool) -> Result<Launched, 
     #[cfg(not(windows))]
     let before = None;
     platform::launch_live(program, None)?;
-    wait_window(identity, stop, before)
+    Ok(before)
 }
 
 fn wait_window(identity: &str, stop: &AtomicBool, _before: Option<WindowTarget>) -> Result<Launched, String> {
@@ -377,14 +377,38 @@ pub(super) async fn navigate(
     Ok((browser.to_owned(), w))
 }
 
-pub(super) async fn destination(
+pub(super) enum Switch {
+    Bound(String, WindowTarget),
+    Submitted { name: String, observation: Result<Launched, String> },
+}
+
+impl Switch {
+    pub(super) fn receipt(&self) -> String {
+        match self {
+            Self::Bound(name, w) => switch_receipt(name, *w),
+            Self::Submitted { name, observation } => {
+                let mut text = format!("已向系统提交「{name}」启动请求。");
+                match observation {
+                    Ok(Launched { preview: Some(actual), .. }) =>
+                        text.push_str(&format!("随后前台（数据）{actual}。窗口与启动项未自动匹配。")),
+                    Err(error) => text.push_str(error),
+                    _ => {}
+                }
+                text
+            }
+        }
+    }
+}
+
+pub(super) async fn request_switch(
     app: &AppHandle,
     task: &str,
     args: &Value,
     visited: &std::collections::HashMap<String, WindowTarget>,
-    preview: &mut bool,
     stop: &Arc<AtomicBool>,
-) -> Result<(String, WindowTarget), String> {
+) -> Result<Switch, String> {
+    let trace = crate::live::trace::Trace::run(Some(task));
+    let start = std::time::Instant::now();
     let mut name = args["app_name"]
         .as_str()
         .unwrap_or_default()
@@ -403,8 +427,7 @@ pub(super) async fn destination(
         }).await.map_err(|e|e.to_string())??;
         crate::live::wait_dispatch(app, task).await?;
         show_destination(w, args, stop).await?;
-        *preview = false;
-        return Ok((app_name, w));
+        return Ok(Switch::Bound(app_name, w));
     }
     let saved = visited.get(&key(&name)).copied().filter(|w| platform::window_geometry(*w).is_ok());
     let title = args["title"].as_str().unwrap_or("").trim().to_owned();
@@ -419,25 +442,61 @@ pub(super) async fn destination(
             .await.map_err(|e| e.to_string())??;
         Binding::Window(w)
     };
+    trace.event("switch_resolved", json!({"duration_ms":start.elapsed().as_millis(),
+        "launch":matches!(binding, Binding::Launch { .. })}));
     crate::live::wait_dispatch(app, task).await?;
-    let w = match binding {
-        Binding::Window(w) => w,
+    match binding {
+        Binding::Window(w) => {
+            show_destination(w, args, stop).await?;
+            Ok(Switch::Bound(name, w))
+        }
         Binding::Launch { program, identity } => {
             let flag = stop.clone();
-            let found = tokio::task::spawn_blocking(move || launch(&program, &identity, &flag))
+            let dispatch = std::time::Instant::now();
+            let before = tokio::task::spawn_blocking(move || submit_launch(&program, &flag))
                 .await.map_err(|e| e.to_string())??;
+            trace.record("launch_submitted", json!({"dispatch_ms":dispatch.elapsed().as_millis(),
+                "duration_ms":start.elapsed().as_millis(),"before":crate::live::trace::window(before)}),
+                || json!({"app":name,"identity":identity}));
+            let flag = stop.clone();
+            let wait = std::time::Instant::now();
+            let observation = tokio::task::spawn_blocking(move || wait_window(&identity, &flag, before))
+                .await.map_err(|e| e.to_string())?;
+            trace.record("launch_window", json!({"duration_ms":wait.elapsed().as_millis(),
+                "matched":observation.as_ref().is_ok_and(|f| f.preview.is_none()),
+                "target":crate::live::trace::window(observation.as_ref().ok().map(|f| f.window))}),
+                || json!({"error":observation.as_ref().err()}));
+            if stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
+            Ok(Switch::Submitted { name, observation })
+        }
+    }
+}
+
+// Executor batches address a specific window. Qwen instead observes the actual foreground.
+pub(super) async fn destination(
+    app: &AppHandle,
+    task: &str,
+    args: &Value,
+    visited: &std::collections::HashMap<String, WindowTarget>,
+    preview: &mut bool,
+    stop: &Arc<AtomicBool>,
+) -> Result<(String, WindowTarget), String> {
+    let bound = match request_switch(app, task, args, visited, stop).await? {
+        Switch::Bound(name, w) => (name, w),
+        Switch::Submitted { name, observation } => {
+            let found = observation?;
             if let Some(actual) = found.preview {
                 *preview = true;
                 return Err(format!(
                     "已提交「{name}」启动请求。随后前台（数据）{actual}。窗口与启动项未自动匹配。"
                 ));
             }
-            found.window
+            show_destination(found.window, args, stop).await?;
+            (name, found.window)
         }
     };
-    show_destination(w, args, stop).await?;
     *preview = false;
-    Ok((name, w))
+    Ok(bound)
 }
 
 pub(super) fn switch_receipt(name: &str, window: WindowTarget) -> String {
@@ -584,6 +643,20 @@ mod tests {
     }
 
     #[test]
+    fn submitted_launch_reports_the_real_front_without_claiming_a_binding() {
+        let actual = json!({"app":"Launcher.exe","title":"启动器","window_id":42});
+        let request = Switch::Submitted {
+            name:"编辑器".into(),
+            observation:Ok(Launched { window:WindowTarget {pid:7,id:42}, preview:Some(actual.clone()) }),
+        };
+        let receipt = request.receipt();
+        assert!(receipt.contains("已向系统提交") && receipt.contains(&actual.to_string()));
+        assert!(!receipt.contains("已绑定"));
+        let unavailable = Switch::Submitted { name:"编辑器".into(), observation:Err("窗口不可用".into()) };
+        assert!(unavailable.receipt().contains("窗口不可用"));
+    }
+
+    #[test]
     fn current_window_wins_but_another_profile_is_never_guessed() {
         let a = WindowTarget { pid: 1, id: 4 };
         let b = WindowTarget { pid: 1, id: 5 };
@@ -655,7 +728,7 @@ mod tests {
             assert!(resolve(bad, None).is_err(), "{bad:?}");
         }
         assert_eq!(
-            launch("never invoked", "Writer", &AtomicBool::new(true)).unwrap_err(),
+            submit_launch("never invoked", &AtomicBool::new(true)).unwrap_err(),
             "已中断"
         );
     }
@@ -673,7 +746,8 @@ mod tests {
         let Binding::Launch { program, identity } = program_binding("charmap").unwrap() else {
             panic!("requires Character Map to be closed");
         };
-        let found = launch(&program, &identity, &stop).unwrap();
+        let before = submit_launch(&program, &stop).unwrap();
+        let found = wait_window(&identity, &stop, before).unwrap();
         assert!(found.preview.is_none());
         let w = found.window;
         let hwnd = HWND(w.id as *mut _);

@@ -327,6 +327,9 @@ fn omni_settings() -> Value {
 struct OmniTurn {
     item: String,
     speaking: bool,
+    frames_sent: usize,
+    frame_skips: std::collections::BTreeMap<String, usize>,
+    stopped: Option<Instant>,
     transcript: Option<String>,
     response_id: String,
     response: Option<Value>,
@@ -338,6 +341,14 @@ struct OmniTurn {
 }
 
 impl OmniTurn {
+    fn response_log(&self, response: &Value) -> Value {
+        json!({"item":self.item,"response":response["id"],"current":response["id"] == self.response_id,
+            "status":response["status"],"after_speech_ms":self.stopped.map(|t|t.elapsed().as_millis()),
+            "frame_attempts":self.frames_sent + self.frame_skips.values().sum::<usize>(),
+            "frames_sent":self.frames_sent,"frame_skips":self.frame_skips,
+            "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],"usage":response["usage"]})
+    }
+
     fn receive(&mut self, event: &Value) -> Result<bool, String> {
         let same = event["item_id"] == self.item;
         match event["type"].as_str().unwrap_or_default() {
@@ -345,7 +356,10 @@ impl OmniTurn {
                 *self = Self { item: event["item_id"].as_str().unwrap_or_default().into(),
                     speaking: true, ..Self::default() };
             }
-            "input_audio_buffer.speech_stopped" if same => self.speaking = false,
+            "input_audio_buffer.speech_stopped" if same => {
+                self.speaking = false;
+                self.stopped = Some(Instant::now());
+            }
             "conversation.item.input_audio_transcription.completed" if same => {
                 self.transcript = Some(event["transcript"].as_str().unwrap_or_default().into());
             }
@@ -488,6 +502,8 @@ pub(crate) async fn omni(
     let mut next_frame = Instant::now();
     let service = app.state::<live::Service>();
     let mut instructions = String::new();
+    let mut revision = 0;
+    let mut names = Value::Null;
     let mut refresh = true;
 
     macro_rules! write {
@@ -517,6 +533,9 @@ pub(crate) async fn omni(
                 instructions = next;
                 update["session"]["instructions"] = json!(instructions);
                 write!(update);
+                revision += 1;
+                names = realtime::name_counts(&context);
+                log.event("omni_context", json!({"recording":id,"revision":revision,"names":names}));
             }
         }
         let msg = tokio::select! {
@@ -547,17 +566,41 @@ pub(crate) async fn omni(
                 };
                 write!(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)}));
                 #[cfg(any(windows, target_os = "macos"))]
-                if turn.speaking && Instant::now() >= next_frame
-                    && let Some(w) = crate::computer::live_front()
-                    && let Some((frame, original)) = live::vision(app).and_then(|v| v.speech_frame(w))
-                {
+                if turn.speaking && Instant::now() >= next_frame {
+                    let started = Instant::now();
+                    let front = crate::computer::live_front();
+                    let vision = live::vision(app);
+                    let attempt = (|| {
+                        let w = front.ok_or("没有前台窗口")?;
+                        let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w)?;
+                        Ok::<_, String>((w, image, original))
+                    })();
+                    let (w, frame, original) = match attempt {
+                        Ok(frame) => frame,
+                        Err(reason) => {
+                            let count = turn.frame_skips.entry(reason.clone()).or_default();
+                            *count += 1;
+                            if *count == 1 {
+                                log.event("omni_frame_skipped", json!({"item":turn.item,"target":trace::window(front),
+                                    "reason":reason,"capture_ms":started.elapsed().as_millis(),
+                                    "vision":vision.as_ref().map(|v|v.status(front))}));
+                            }
+                            continue;
+                        }
+                    };
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
                     if frame != last_frame || turn.target != Some(w) {
+                        let capture_ms = started.elapsed().as_millis();
                         write!(json!({"type":"input_image_buffer.append","image":frame}));
-                        log.event("omni_frame",json!({"bytes":frame.len(),"target":trace::window(Some(w))}));
+                        turn.frames_sent += 1;
+                        log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),
+                            "target":trace::window(Some(w)),"dimensions":original.dimensions(),
+                            "capture_ms":capture_ms,"send_ms":started.elapsed().as_millis()-capture_ms}));
                         last_frame = frame;
                         turn.frame = Some(original);
                         turn.target = Some(w);
+                    } else {
+                        *turn.frame_skips.entry("画面未变化".into()).or_default() += 1;
                     }
                 }
                 continue;
@@ -565,6 +608,13 @@ pub(crate) async fn omni(
         };
         let Message::Text(raw) = msg else { continue };
         let event: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if event["type"] == "response.done" {
+            let response = &event["response"];
+            let mut fields = turn.response_log(response);
+            fields["revision"] = json!(revision);
+            fields["names"] = names.clone();
+            log.record("omni_response", fields, || json!({"output":response["output"]}));
+        }
         let finished = turn.receive(&event)?;
         match event["type"].as_str().unwrap_or_default() {
             "session.updated" => ready = true,
@@ -573,6 +623,8 @@ pub(crate) async fn omni(
                 live::speech_started(app, session, id)?;
                 #[cfg(any(windows, target_os = "macos"))]
                 { turn.target = crate::computer::live_front().filter(|w| w.pid != std::process::id() as i64); }
+                log.event("omni_speech_started", json!({"item":turn.item,"recording":id,"revision":revision,
+                    "names":names,"target":trace::window(turn.target)}));
                 last_frame.clear();
                 next_frame = Instant::now();
             }
@@ -582,16 +634,14 @@ pub(crate) async fn omni(
                     v.pulse(true);
                     turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame));
                 }
-                log.event("omni_speech_stopped", json!({"item":turn.item}));
+                log.event("omni_speech_stopped", json!({"item":turn.item,"frames_sent":turn.frames_sent,
+                    "frame_skips":turn.frame_skips,"target":trace::window(turn.target)}));
             }
             "conversation.item.input_audio_transcription.delta" if event["item_id"] == turn.item => {
                 let text = format!("{}{}",event["text"].as_str().unwrap_or_default(),event["stash"].as_str().unwrap_or_default());
                 live::speech_partial(app,session,id,&text);
                 send(Event::Partial(text))?;
             }
-            "response.done" => log.event("omni_response",json!({
-                "status":event["response"]["status"], "usage":event["response"]["usage"]
-            })),
             _ => {}
         }
         if !finished { continue; }
@@ -744,6 +794,24 @@ mod tests {
 
     fn call(args: &str) -> Value {
         json!([{"type":"function_call","name":"update_tasks","arguments":args,"call_id":"c"}])
+    }
+
+    #[test]
+    fn omni_logs_sent_frames_separately_from_provider_video_usage() {
+        let mut turn = OmniTurn::default();
+        turn.receive(&json!({"type":"input_audio_buffer.speech_started","item_id":"one"})).unwrap();
+        turn.frames_sent = 1;
+        turn.frame_skips.insert("画面未变化".into(), 2);
+        let missing = turn.response_log(&json!({"usage":{"input_tokens_details":{"audio_tokens":14}}}));
+        assert_eq!(missing["frame_attempts"], 3);
+        assert_eq!(missing["frames_sent"], 1);
+        assert_eq!(missing.get("video_tokens"), Some(&Value::Null));
+        for n in [0, 152] {
+            let entry = turn.response_log(&json!({"usage":{"input_tokens_details":{"video_tokens":n}}}));
+            assert_eq!(entry["video_tokens"], n);
+        }
+        turn.receive(&json!({"type":"input_audio_buffer.speech_started","item_id":"two"})).unwrap();
+        assert_eq!(turn.response_log(&Value::Null)["frame_attempts"], 0);
     }
 
     #[test]

@@ -318,6 +318,11 @@ fn visual_state(goal: &str, history: &[Value], receipt: &Value, progress: &str, 
     state
 }
 
+pub(super) fn name_counts(state: &Value) -> Value {
+    json!({"desktop":state["桌面项目"].as_array().map(Vec::len),
+        "taskbar":state["任务栏应用按钮"].as_array().map(Vec::len)})
+}
+
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
@@ -374,16 +379,18 @@ pub(crate) async fn local(
     let trace = live::Trace::run(Some(key));
     let mut progress = String::new();
     let mut errors = Vec::new();
+    let mut frame_index = 0;
     // The realtime transport commits a JPEG together with an audio buffer.
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     loop {
         live::wait_dispatch(app, key).await?;
+        frame_index += 1;
         let start = std::time::Instant::now();
         let mut socket = tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
             value = connect(&token) => value?,
         };
-        trace.event("omni_connected", json!({"duration_ms":start.elapsed().as_millis()}));
+        trace.event("omni_connected", json!({"index":frame_index,"duration_ms":start.elapsed().as_millis()}));
         macro_rules! send {
             ($event:expr) => {
                 socket.send(Message::Text($event.to_string())).await.map_err(|e| e.to_string())?
@@ -392,28 +399,41 @@ pub(crate) async fn local(
         // The previous action may have changed focus while connecting.
         if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
-        let settings = if delegated.is_some() {
-            watch_settings(goal)
+        let capture = std::time::Instant::now();
+        let (image, frame) = vision.next_frame(target, capture).await.inspect_err(|error| {
+            trace.record("omni_frame_failed", json!({"index":frame_index,"target":live::trace::window(Some(target)),
+                "foreground":live::trace::window(crate::computer::live_front()),"capture_ms":capture.elapsed().as_millis(),
+                "vision":vision.status(Some(target))}), || json!({"error":error}));
+        })?;
+        let capture_ms = capture.elapsed().as_millis();
+        let dimensions = frame.dimensions();
+        let (settings, names) = if delegated.is_some() {
+            (watch_settings(goal), Value::Null)
         } else {
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            #[cfg(windows)]
+            { state["当前前台窗口"] = json!(desktop.foreground_info()); }
             vision.add_desktop_names(Some(target), &mut state);
-            local_settings(&state)
+            trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
+                "target":live::trace::window(Some(target))}), || json!({
+                    "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"]}));
+            (local_settings(&state), name_counts(&state))
         };
         errors.clear();
         send!(settings);
-        let capture = std::time::Instant::now();
-        let (image, frame) = vision.next_frame(target, capture).await?;
-        let capture_ms = capture.elapsed().as_millis();
         send!(silence);
         send!(json!({"type":"input_image_buffer.append","image":image}));
         send!(json!({"type":"input_audio_buffer.commit"}));
         send!(json!({"type":"response.create"}));
+        let sent = std::time::Instant::now();
         let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
             Some(vision.prepare_click(app, frame))
         } else { None };
         trace.event(
             "omni_frame_sent",
-            json!({"capture_ms":capture_ms,"send_ms":capture.elapsed().as_millis()-capture_ms}),
+            json!({"index":frame_index,"target":live::trace::window(Some(target)),
+                "dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
+                "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
         let response = loop {
             let message = tokio::select! {
@@ -431,7 +451,10 @@ pub(crate) async fn local(
         drop(socket);
         trace.record(
             "omni_frame_response",
-            json!({"status":response["status"],"usage":response["usage"]}),
+            json!({"index":frame_index,"status":response["status"],"response":response["id"],
+                "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],
+                "response_ms":sent.elapsed().as_millis(),"duration_ms":start.elapsed().as_millis(),
+                "usage":response["usage"]}),
             || json!({"output":response["output"]}),
         );
         if response["status"] != "completed" {
@@ -507,7 +530,8 @@ impl DirectCall {
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
-        trace.record("omni_action", json!({"tool":self.name}), || json!({"args":self.args}));
+        trace.record("omni_action", json!({"tool":self.name,"parallel":self.parallel,"call_id":self.id,
+            "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await
         } else if let Some(v) = live::vision(app) {
@@ -521,12 +545,16 @@ impl DirectCall {
             Ok(t) | Err(t) => t,
         };
         let mut value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
+        if ok && self.name == "switch_app" && desktop.launch_submitted {
+            value["launch_submitted"] = json!(true);
+        }
         if let Some(control) = self.control { value["control"] = control; }
         *desktop.receipt.lock().unwrap() = value.clone();
         desktop.history.push(value.clone());
         trace.record(
             "omni_action_result",
-            json!({"tool":self.name,"ok":ok,"duration_ms":started.elapsed().as_millis()}),
+            json!({"tool":self.name,"ok":ok,"call_id":self.id,"target":live::trace::window(desktop.target),
+                "duration_ms":started.elapsed().as_millis()}),
             || value.clone(),
         );
         live::step(app, key, self.name, Some(ok));
@@ -588,6 +616,19 @@ mod tests {
         assert_eq!(state["上次操作回执"], history[0]);
         assert_eq!(state["上轮工具错误"][0], error);
         assert!(state.get("上次进度报告").is_none());
+    }
+
+    #[test]
+    fn visual_turn_carries_a_submitted_launch_and_reports_missing_name_lists() {
+        let receipt = json!({"tool":"switch_app","args":{"app_name":"编辑器"},"ok":true,
+            "result":"已向系统提交「编辑器」启动请求。","launch_submitted":true});
+        let mut state = visual_state("打开编辑器", std::slice::from_ref(&receipt), &receipt, "", &[]);
+        assert_eq!(state["上次操作回执"], receipt);
+        assert_eq!(name_counts(&state), json!({"desktop":null,"taskbar":null}));
+        state["桌面项目"] = json!([]);
+        state["任务栏应用按钮"] = json!(["编辑器"]);
+        assert_eq!(name_counts(&state), json!({"desktop":0,"taskbar":1}));
+        assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(&state.to_string()));
     }
 
     #[test]

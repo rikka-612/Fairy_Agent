@@ -2803,7 +2803,7 @@ async fn execute_loop(
                                     frame: last_obs.as_ref(),
                                     visited: &mut checkpoint.visited,
                                     switched: &mut checkpoint.next_window,
-                                    launch_preview: &mut checkpoint.launch_preview,
+                                    launch_submitted: false,
                                     receipt: &checkpoint.receipt,
                                     history: &mut Vec::new(),
                                 };
