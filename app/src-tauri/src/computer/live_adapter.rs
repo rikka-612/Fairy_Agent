@@ -438,7 +438,7 @@ async fn run_segment(
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
             Err(error) => {
                 if let Some(draft) = parallel {
-                    draft.omni_failed = true;
+                    draft.for_review = true;
                 }
                 // prepare() includes action failures. Transport errors have no tool receipt.
                 let todo = &mut run.checkpoint.todo;
@@ -454,7 +454,7 @@ async fn run_segment(
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
-            parallel.take_if(|draft| !draft.omni_failed);
+            parallel.take_if(|draft| !draft.for_review);
             switched = front.and_then(|w| front_binding(Some(w)));
             // The previous application can have closed or lost focus to the desktop.
             window = None;
@@ -501,7 +501,7 @@ async fn run_segment(
         &run.goal,
         &run.stop,
         Some(&mut run.checkpoint),
-        parallel.take(),
+        parallel,
     )
     .await
 }

@@ -935,6 +935,16 @@ impl Llm {
         }
     }
 
+    /// Share warm connections without letting one request cancel another.
+    pub(crate) fn independent_stream(&self) -> Self {
+        Self {
+            generation: Arc::default(),
+            last_auth_failed: Arc::default(),
+            last_plan_exhausted: Arc::default(),
+            ..self.clone()
+        }
+    }
+
     fn chatgpt_target(cfg: &Config, is_deep: bool) -> Option<(Arc<crate::chatgpt::ChatGpt>, String)> {
         Self::chatgpt_target_for(cfg, if is_deep { Slot::Deep } else { Slot::Fast })
     }
@@ -2084,6 +2094,17 @@ fn json_responses_input(messages: &[Value]) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod json_mode_tests {
     use super::*;
+
+    #[test]
+    fn parallel_streams_share_transport_but_cancel_independently() {
+        let client = Llm::new(&Config::default());
+        let draft = client.independent_stream();
+        let executor = client.independent_stream();
+        assert!(Arc::ptr_eq(&draft.plan_transport, &executor.plan_transport));
+        executor.cancel();
+        assert_eq!(draft.generation.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.generation.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn live_responsive_effort_is_per_request() {

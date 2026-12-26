@@ -27,6 +27,10 @@ pub(crate) fn task_active() -> bool {
     ACTIVE.lock().unwrap().is_some()
 }
 
+pub(crate) fn sending_input() -> bool {
+    cfg!(windows) && ACTIVE.lock().unwrap().as_ref().is_some_and(|a| a.foreground)
+}
+
 fn esc() -> Shortcut {
     "Escape".parse().expect("Escape is a valid shortcut")
 }
@@ -109,6 +113,17 @@ fn publish(app: &AppHandle, center: Option<(f64, f64)>, prewarm: bool) -> std::s
     let _ = app.run_on_main_thread(move || {
         let state = cu_overlay_state();
         let visible = state["visible"].as_bool() == Some(true);
+        #[cfg(windows)]
+        {
+            // Apply click-through before acknowledging the foreground lease.
+            let sending = state["foreground"] == true;
+            if let Some(bar) = handle.get_webview_window("live-bar") {
+                let _ = bar.set_ignore_cursor_events(sending);
+            }
+            if let Some(dock) = handle.get_webview_window("dock") {
+                let _ = dock.set_ignore_cursor_events(sending || !crate::presence::dock_hit(&handle, &dock));
+            }
+        }
         // Live supplies its own persistent on-screen stop control. Keep the
         // normal foreground lease and Escape registration for real inputs.
         if visible && state["taskId"].as_str().is_some_and(|k|k.starts_with("live:"))

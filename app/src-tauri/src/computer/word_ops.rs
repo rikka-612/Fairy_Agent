@@ -347,6 +347,7 @@ pub(super) fn apply(s: &Scope, plan: &Value, stop: &AtomicBool) -> Res<String> {
         }
     }
     let paragraphs = fields(plan, "paragraphs", &targets)?;
+    targets.extend(paragraphs.clone());
     let cells = fields(plan, "cells", &expected.table)?;
     let styles = fields(plan, "styles", &targets)?;
     let formats = typography::parse(plan, &targets)?;

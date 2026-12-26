@@ -139,7 +139,8 @@ fn computer_step<'a>(
         } else {
             &cfg.agent_effort
         };
-        st.computer.llm.stream_slot(&cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink).await
+        st.computer.llm.independent_stream()
+            .stream_slot(&cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink).await
     })
 }
 
@@ -500,7 +501,7 @@ async fn execute_authorized(
                 let (ok, msg) = actions::launch(app, stop, move || platform::open_app(&name)).await;
                 if !ok { return Err(msg); }
             }
-            execute_loop(app, task_id, target_app, goal, stop, None, None).await
+            execute_loop(app, task_id, target_app, goal, stop, None, &mut None).await
         }.await;
         crate::cu_overlay::end(app);
         #[cfg(windows)]
@@ -1320,7 +1321,7 @@ async fn execute_loop(
     goal: &str,
     stop: &Arc<AtomicBool>,
     live: Option<&mut LiveCheckpoint>,
-    mut parallel: Option<live_stream::Parallel>,
+    parallel: &mut Option<live_stream::Parallel>,
 ) -> Result<String, String> {
     let st = app.state::<App>();
     let is_live = live.is_some();
@@ -1603,7 +1604,7 @@ async fn execute_loop(
                     msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
             }
-            if let Some(early) = parallel.take() && (early.omni_failed || !dialog && snapshot.is_some())
+            if let Some(early) = parallel.take_if(|p| p.ready(trace)) && (early.for_review || !dialog && snapshot.is_some())
                 && let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await
             {
                 // All Qwen actions were already accounted for in the prefix.

@@ -26,7 +26,7 @@ pub(super) struct Parallel {
     request: Flight,
     destination: Option<String>,
     started: Instant,
-    pub(super) omni_failed: bool,
+    pub(super) for_review: bool,
 }
 
 impl Parallel {
@@ -58,29 +58,36 @@ impl Parallel {
             json!({"actions":run.direct.calls.len()}), || json!({"messages":input}));
         let request = Flight::start(app.clone(), run.key.clone(), checkpoint.generation + 1, 0,
             input, menu, ModelErrors::default().channel(), checkpoint.todo.responsive);
-        Self { request, destination: destination.map(live_window::key), started, omni_failed: false }
+        Self { request, destination: destination.map(live_window::key), started, for_review: false }
+    }
+
+    pub fn ready(&mut self, trace: Trace<'_>) -> bool {
+        if self.request.job.is_finished() {
+            return true;
+        }
+        // The executor can act before this draft arrives. Keep it for the
+        // next model turn as context, without dispatching it over newer work.
+        self.for_review = true;
+        trace.event("executor_parallel_pending", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
+        false
     }
 
     pub async fn join(mut self, trace: Trace<'_>, target: &str, window: Option<super::WindowTarget>,
         messages: &mut Vec<Value>, history: &[Value]) -> Option<Outcome>
     {
-        if !self.omni_failed && self.destination.is_none() && !self.request.job.is_finished() {
-            trace.event("executor_parallel_superseded", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
-            return None;
-        }
         let waiting = Instant::now();
         let mut out = self.request.next(true, trace).await;
         if let Outcome::Tools { calls, content, .. } = &out {
             let draft = json!({"text":content,
                 "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()});
-            if self.omni_failed {
+            if self.for_review {
                 messages.push(json!({"role":"user","content":format!(
                     "（系统）这是你收到千问回执前的预写，框架未发送这些调用。请结合实际回执和当前状态判断哪些步骤仍适用。\n{draft}")}));
             }
             trace.record("executor_parallel_draft", json!({"calls":calls.len()}), || draft);
         }
         let skipped = match &mut out {
-            Outcome::Tools { calls, response_items, .. } if !self.omni_failed && window.is_some_and(live_window::visible) => {
+            Outcome::Tools { calls, response_items, .. } if !self.for_review && window.is_some_and(live_window::visible) => {
                 let matched = remaining(calls, self.destination.as_deref(), target, history);
                 if matched.is_some_and(|n| n > 0) {
                     // The provider's original envelope still contains the completed prefix.
@@ -95,7 +102,7 @@ impl Parallel {
             _ => None,
         };
         trace.event("executor_parallel_joined", json!({"reused":skipped.is_some(),
-            "skipped":skipped,"receipts":history.len(),
+            "skipped":skipped,"receipts":history.len(),"for_review":self.for_review,
             "elapsed_ms":self.started.elapsed().as_millis(),"wait_ms":waiting.elapsed().as_millis()}));
         skipped.is_some().then_some(out)
     }
@@ -367,7 +374,7 @@ mod tests {
         assert_eq!(calls[0].json()["steps"], json!(&steps[1..]));
     }
 
-    // On the current-thread runtime this job cannot finish before join yields.
+    // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
             request: Flight {
@@ -379,17 +386,21 @@ mod tests {
             },
             destination: destination.map(str::to_owned),
             started: Instant::now(),
-            omni_failed: false,
+            for_review: false,
         }
     }
 
     #[tokio::test]
-    async fn successful_handoff_only_waits_for_a_late_switch_draft() {
+    async fn handoff_never_waits_for_a_draft_even_after_a_switch() {
         for destination in [Some("chrome"), None] {
-            let early = pending_draft(destination, Outcome::Answer("需要新画面".into()));
+            let mut early = pending_draft(destination, Outcome::Answer("需要新画面".into()));
+            assert!(!early.ready(Trace::run(None)));
+            assert!(early.for_review);
+            tokio::task::yield_now().await;
+            assert!(early.ready(Trace::run(None)));
             let mut messages = Vec::new();
             assert!(early.join(Trace::run(None), "Chrome", None, &mut messages, &[]).await.is_none());
-            assert_eq!(messages.len(), usize::from(destination.is_some()));
+            assert_eq!(messages.len(), 1);
         }
     }
 
@@ -409,7 +420,11 @@ mod tests {
             reasoning: String::new(),
             response_items: vec![],
         });
-        early.omni_failed = true;
+        early.for_review = true;
+        assert!(!early.ready(Trace::run(None)));
+        assert_eq!(cp.messages[5]["content"], cp.todo.omni_receipts[1].to_string());
+        tokio::task::yield_now().await;
+        assert!(early.ready(Trace::run(None)));
         assert!(early.join(Trace::run(None), "桌面", None, &mut cp.messages, &cp.todo.omni_receipts).await.is_none());
         let input = super::super::live_prompt::project(&cp.messages, Default::default(), None, false, None);
         assert_eq!(input[3]["content"], cp.todo.omni_receipts[0].to_string());
