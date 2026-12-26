@@ -820,14 +820,14 @@ fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), Strin
     Ok(())
 }
 
-fn check_cursor(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+fn check_cursor(input: ForegroundInput<'_>, expected: Option<(f64, f64)>) -> Result<(), String> {
     let mut current = POINT::default();
     if unsafe { GetCursorPos(&mut current) } == 0
-        || current.x != x.round() as i32 || current.y != y.round() as i32
+        || expected.is_some_and(|(x, y)| current.x != x.round() as i32 || current.y != y.round() as i32)
     {
         return Err("指针位置已变化，操作可能已部分生效，请先 observe".into());
     }
-    check_pointer(input, x, y)
+    check_pointer(input, current.x.into(), current.y.into())
 }
 
 fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
@@ -1466,7 +1466,7 @@ pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, co
     move_pointer(input, x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     for _ in 0..count.max(1) {
-        check_cursor(input, x, y)?;
+        check_cursor(input, Some((x, y)))?;
         send_press(input, &[mouse_event(down, 0), mouse_event(up, 0)], hold)?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
@@ -1519,30 +1519,13 @@ fn open_receipt(path: &str) -> String {
     receipt
 }
 
-pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
+pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)], hold_ms: Option<u64>) -> Result<(), String> {
     let (fx, fy) = path[0];
     move_pointer(input, fx, fy)?;
-    std::thread::sleep(std::time::Duration::from_millis(25));
-    check_cursor(input, fx, fy)?;
+    std::thread::sleep(Duration::from_millis(25));
+    check_cursor(input, None)?;
     send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-    let movement = (|| {
-        if path.len() > 2 {
-            return path[1..].iter().try_for_each(|&(x, y)| move_pointer(input, x, y));
-        }
-        let (tx, ty) = path[1];
-        let mut previous = (fx, fy);
-        let steps = 12;
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let x = fx + (tx - fx) * t;
-            let y = fy + (ty - fy) * t;
-            check_cursor(input, previous.0, previous.1)?;
-            move_pointer(input, x, y)?;
-            previous = (x, y);
-            std::thread::sleep(std::time::Duration::from_millis(14));
-        }
-        Ok(())
-    })();
+    let movement = super::drag_motion(path, hold_ms, |x, y| move_pointer(input, x, y));
     let release = send_inputs(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)]);
     movement.and(release)
 }
@@ -1552,11 +1535,11 @@ pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i3
     std::thread::sleep(std::time::Duration::from_millis(20));
     // Positive `dy` scrolls down; Win32 WHEEL_DELTA is negative for scrolling down.
     if dy != 0 {
-        check_cursor(input, x, y)?;
+        check_cursor(input, Some((x, y)))?;
         send_inputs(&[mouse_event(MOUSEEVENTF_WHEEL, (-dy) as u32)])?;
     }
     if dx != 0 {
-        check_cursor(input, x, y)?;
+        check_cursor(input, Some((x, y)))?;
         send_inputs(&[mouse_event(MOUSEEVENTF_HWHEEL, dx as u32)])?;
     }
     Ok(())

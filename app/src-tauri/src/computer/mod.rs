@@ -326,6 +326,39 @@ impl Observation {
     }
 }
 
+// The button is down for the whole path. Schedule moves from the same clock so
+// event delivery and sleep jitter don't accumulate across segments.
+fn drag_motion(
+    path: &[(f64, f64)], hold_ms: Option<u64>,
+    mut move_to: impl FnMut(f64, f64) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let interval_ms = 14;
+    let ms = hold_ms.unwrap_or(12 * interval_ms);
+    let segments = (path.len() - 1) as u64;
+    let steps = ms.div_ceil(interval_ms * segments).max(1);
+    let tick = Duration::from_millis(ms).div_f64((steps * segments + 1) as f64);
+    let mut due = tick;
+    for pair in path.windows(2) {
+        let ((x, y), (tx, ty)) = (pair[0], pair[1]);
+        for i in 1..=steps {
+            let wait = due.checked_sub(start.elapsed());
+            due += tick;
+            // Only interpolation samples can fall behind. Every supplied point stays.
+            if let Some(wait) = wait {
+                std::thread::sleep(wait);
+            } else if i < steps {
+                continue;
+            }
+            let t = i as f64 / steps as f64;
+            move_to(x + (tx - x) * t, y + (ty - y) * t)?;
+        }
+    }
+    std::thread::sleep(due.saturating_sub(start.elapsed()));
+    Ok(())
+}
+
 /// Convert normalized `0..1000` window-relative coordinates into OS screen coordinates.
 pub fn norm_to_screen(win_rect: (f64, f64, f64, f64), nx: f64, ny: f64) -> (f64, f64) {
     let (wx, wy, ww, wh) = win_rect;
@@ -592,7 +625,7 @@ fn desktop_tool_list(personal: bool, shared: Vec<Value>) -> Value {
 }
 
 pub(crate) fn hold_ms_schema() -> Value {
-    json!({"type":"integer","description":"前台点击或按键每次从按下到松开的毫秒数。省略或小于 20 时按 20 毫秒执行。"})
+    json!({"type":"integer","description":"每次从按下到松开的总毫秒数。Windows 前台点击和按键省略或小于 20 时按 20 毫秒执行。"})
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -792,8 +825,7 @@ fn computer_tools() -> Value {
             }
             params["required"].as_array_mut().unwrap().push(json!("snapshot_id"));
         }
-        #[cfg(windows)]
-        if matches!(name.as_str(), "click" | "ax_press" | "send_hotkey") {
+        if name == "drag" || cfg!(windows) && matches!(name.as_str(), "click" | "ax_press" | "send_hotkey") {
             params["properties"]["hold_ms"] = hold_ms_schema();
         }
         #[cfg(windows)]
@@ -3266,6 +3298,7 @@ fn cdp_tool_list() -> Value {
             "name": "drag",
             "description": "在 0..1000 坐标间拖拽。",
             "parameters": {"type": "object", "properties": {
+                "hold_ms": hold_ms_schema(),
                 "from_x": {"type": "number"}, "from_y": {"type": "number"},
                 "to_x": {"type": "number"}, "to_y": {"type": "number"}
             }, "required": ["from_x", "from_y", "to_x", "to_y"]}
@@ -3728,7 +3761,8 @@ async fn execute_cdp_loop(
                         "drag" => {
                             let (fx, fy) = (args["from_x"].as_f64().unwrap_or(500.0), args["from_y"].as_f64().unwrap_or(500.0));
                             let (tx, ty) = (args["to_x"].as_f64().unwrap_or(500.0), args["to_y"].as_f64().unwrap_or(500.0));
-                            match tokio::task::spawn_blocking(move || sess.lock().unwrap().drag(fx, fy, tx, ty)).await {
+                            let hold = args["hold_ms"].as_u64();
+                            match tokio::task::spawn_blocking(move || sess.lock().unwrap().drag(fx, fy, tx, ty, hold)).await {
                                 Ok(Ok(msg)) => (true, msg),
                                 Ok(Err(e)) => (false, e),
                                 Err(e) => (false, e.to_string()),
@@ -4486,6 +4520,23 @@ fn end_step(app: &AppHandle, task_id: &str, step_id: &str, ok: bool, dur_ms: u64
 #[cfg(test)]
 mod tests {
     use super::{is_browser_name, names_match, norm_to_screen, screen_rect_to_norm, StallGuard};
+
+    #[test]
+    fn drag_times_the_whole_path_and_visits_each_corner() {
+        let path = [(0., 0.), (5., 0.), (5., 10.), (0., 10.)];
+        for points in [&path[..2], &path[..]] {
+            let mut moves = vec![];
+            let start = std::time::Instant::now();
+            super::drag_motion(points, Some(84), |x, y| {
+                moves.push((x, y));
+                Ok(())
+            }).unwrap();
+            assert!(start.elapsed() >= std::time::Duration::from_millis(84));
+            assert!(moves.len() > points.len() - 1);
+            assert_eq!(moves.last(), points.last());
+            assert!(points[1..].iter().all(|p| moves.contains(p)));
+        }
+    }
 
     #[cfg(any(target_os = "macos", windows))]
     #[test]

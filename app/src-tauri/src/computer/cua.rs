@@ -558,7 +558,7 @@ fn bound_click(step: &Value) -> bool {
 }
 
 fn local_coordinates(step: &Value, p: &Value, mode: &Value) -> bool {
-    cfg!(windows) && p.get("delivery_mode").unwrap_or(mode) == "foreground"
+    p.get("delivery_mode").unwrap_or(mode) == "foreground"
         && step.get("wait_for").is_none() && step.get("expect").is_none() && p.get("modifier").is_none()
 }
 
@@ -571,7 +571,7 @@ fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Valu
     // Unresolved selectors, conditions and extended gestures need the driver.
     if !local_coordinates(step, p, mode) { return None; }
     match tool {
-        "click" | "double_click" | "right_click" if p.get("name").is_none()
+        "click" | "double_click" | "right_click" if cfg!(windows) && p.get("name").is_none()
             && (p.get("element_token").is_some() || p.get("x").is_some() && p.get("y").is_some()) => Some((tool, p)),
         "drag" if p.get("duration_ms").is_none() && p.get("steps").is_none()
             && p.get("button").is_none_or(|b| b == "left") => Some((tool, p)),
@@ -1559,7 +1559,7 @@ impl Driver {
         let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
         let trace = crate::live::trace::Trace::run(Some(task));
         let start = std::time::Instant::now();
-        let local = local_coordinates(step, p, mode);
+        let local = cfg!(windows) && local_coordinates(step, p, mode);
         let native = local && !obs.target.is_desktop();
         let reuse = cadence.sent.is_none();
         // As in observe, read native pixels and CUA independently. Background
@@ -1650,6 +1650,9 @@ impl Driver {
                     continue;
                 }
                 "drag" => {
+                    if let Some(hold) = params.remove("hold_ms") {
+                        params.entry("duration_ms").or_insert(hold);
+                    }
                     if let Some(points) = params.get("points") {
                         let Some([a, b]) = points.as_array().map(Vec::as_slice) else { continue };
                         let coords = [a[0].clone(), a[1].clone(), b[0].clone(), b[1].clone()];
@@ -1841,15 +1844,11 @@ impl Driver {
             let input = ForegroundInput { target: obs.target, stop };
             // A named click can become a foreground point during resolution.
             let local = match local_pointer(&payload["steps"][0], &payload["delivery_mode"]) {
-                Some(("drag", params)) if params.get("points").is_some() => {
+                Some(("drag", params)) => {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
                         return Ok(rejected("多点拖动需要 foreground。"));
                     }
-                    let geometry = pointer_geometry(obs, obs.geometry);
-                    Some(screen_path(&params["points"], geometry).map_err(invalid).and_then(|path| {
-                        platform::drag_path(input, &path).map_err(ActionResult::uncertain)?;
-                        Ok(drag_receipt(obs, &path))
-                    }))
+                    Some(foreground_drag(input, obs, obs.geometry, params))
                 }
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
@@ -2140,6 +2139,20 @@ fn outcome(reply: &Value) -> ActionResult {
     ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
 }
 
+fn foreground_drag(input: ForegroundInput<'_>, obs: &Observation, current: WindowGeometry, args: &Value) -> Result<String, ActionResult> {
+    let geometry = pointer_geometry(obs, current);
+    let path = if let Some(points) = args.get("points") {
+        screen_path(points, geometry).map_err(invalid)?
+    } else {
+        vec![
+            point("drag", args, geometry, "from_x", "from_y").map_err(invalid)?,
+            point("drag", args, geometry, "to_x", "to_y").map_err(invalid)?,
+        ]
+    };
+    platform::drag_path(input, &path, args["hold_ms"].as_u64()).map_err(ActionResult::uncertain)?;
+    Ok(drag_receipt(obs, &path))
+}
+
 fn drag_receipt(obs: &Observation, path: &[(f64, f64)]) -> String {
     let (x, y) = obs.screenshot_point(path[0]);
     let (u, v) = obs.screenshot_point(path[path.len() - 1]);
@@ -2222,6 +2235,7 @@ fn plan(obs: &Observation, name: &str, args: &Value, foreground: bool) -> Result
             let params = args.as_object().ok_or_else(|| invalid("缺少操作参数"))?;
             p["delivery_mode"] = json!(mode);
             if name == "drag" {
+                if let Some(hold) = args.get("hold_ms") { p["duration_ms"] = hold.clone(); }
                 for prefix in ["from_", "to_"] {
                     let (x, y) = pixels(obs, &obs.capture, params, name, prefix)?;
                     p[format!("{prefix}x")] = json!(x);
@@ -2347,8 +2361,13 @@ async fn execute(
             platform::hover(ForegroundInput { target, stop }, x, y).map(|_| "已移动指针".into()),
         ));
     }
+    if name == "drag" && let Some(lease) = lease.as_mut() {
+        lease.raise(target, !target.is_desktop())?;
+        let detail = foreground_drag(ForegroundInput { target, stop }, obs, current_geometry(target, geometry)?, args)?;
+        return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
+    }
     #[cfg(windows)]
-    if let Some(lease) = lease.as_mut() && (matches!(name, "click" | "ax_press" | "drag")
+    if let Some(lease) = lease.as_mut() && (matches!(name, "click" | "ax_press")
         || name == "send_hotkey" && platform::vk_code(hotkey(args).map_err(invalid)?).is_some()) {
         lease.raise(target, !target.is_desktop())?;
         let current = current_geometry(target, geometry)?;
@@ -2369,13 +2388,8 @@ async fn execute(
         }
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
-        let axes: &[(&str, &str)] = match name {
-            "click" | "scroll" => &[("x", "y")],
-            "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
-            _ => &[],
-        };
-        for &(x, y) in axes {
-            let (x, y) = point(name, args, current, x, y).map_err(invalid)?;
+        if matches!(name, "click" | "scroll") {
+            let (x, y) = point(name, args, current, "x", "y").map_err(invalid)?;
             platform::verify_hit(input, x, y).map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
         }
     }
@@ -3098,12 +3112,13 @@ mod tests {
         obs.geometry.rect = (-300., 30., 800., 500.);
         obs.capture = Capture::default();
         let points = json!([[0,0],[125,500],[1000,1000],[0,0]]);
-        let args = json!({"steps":[{"tool":"drag","args":{"points":points}}],"delivery_mode":"foreground"});
+        let args = json!({"steps":[{"tool":"drag","args":{"points":points,"hold_ms":500}}],"delivery_mode":"foreground"});
         let (batch, fg, counts) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
         assert!(fg);
         assert_eq!(counts, [1]);
-        let p = &local_pointer(&batch["steps"][0], &batch["delivery_mode"]).unwrap().1["points"];
-        assert_eq!(screen_path(p, obs.geometry).unwrap(), [
+        let (_, params) = local_pointer(&batch["steps"][0], &batch["delivery_mode"]).unwrap();
+        assert_eq!(params["hold_ms"], 500);
+        assert_eq!(screen_path(&params["points"], obs.geometry).unwrap(), [
             (-300.,30.), (-200.,280.), (499.,529.), (-300.,30.)
         ]);
         for bad in [json!([]), json!([[1,2]]), json!([[0,0],[1],[2,2]]), json!([[0,0],[1,-2],[2,2]])] {
@@ -3182,10 +3197,10 @@ mod tests {
             {"tool":"click","args":point,"expect":{"text":"Ready"}},
             {"double_click":{"x":1000,"y":0}},
             {"right_click":{"x":0,"y":1000}},
-            {"drag":{"from_x":80,"from_y":192,"to_x":1000,"to_y":1000}},
+            {"drag":{"from_x":80,"from_y":192,"to_x":1000,"to_y":1000,"hold_ms":600}},
             {"scroll":{"x":80,"y":192,"direction":"down","amount":2}},
             {"move_cursor":{"x":80,"y":192}},
-            {"drag":{"points":[[80,192],[1000,1000]]}}
+            {"drag":{"points":[[80,192],[1000,1000]],"hold_ms":600}}
         ]});
         for (id, width, height) in [("first", 1440, 862), ("second", 1568, 938), ("small", 720, 431)] {
             obs.capture = Capture { id: id.into(), width, height, ..Default::default() };
@@ -3201,8 +3216,10 @@ mod tests {
             assert_eq!(steps[1]["expect"], args["steps"][1]["expect"]);
             assert_eq!(steps[2]["double_click"], json!({"x":width-1,"y":0}));
             assert_eq!(steps[3]["right_click"], json!({"x":0,"y":height-1}));
-            assert_eq!(steps[4]["drag"], json!({"from_x":width*80/1000,"from_y":height*192/1000,"to_x":width-1,"to_y":height-1}));
+            assert_eq!(steps[4]["drag"], json!({"from_x":width*80/1000,"from_y":height*192/1000,"to_x":width-1,"to_y":height-1,"duration_ms":600}));
             assert_eq!(steps[7], steps[4]);
+            let drag = plan(&obs, "drag", &args["steps"][4]["drag"], false).ok().unwrap();
+            assert_eq!(drag[0].1["duration_ms"], 600);
             assert_eq!(steps[5]["scroll"]["amount"], 2);
         }
         for bad in [json!({"click":{"x":12}}), json!({"drag":{"from_x":0,"from_y":1,"to_x":1001,"to_y":0}})] {

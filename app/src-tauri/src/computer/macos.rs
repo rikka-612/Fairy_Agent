@@ -768,11 +768,11 @@ pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), St
     post_mouse(K_CG_EVENT_MOUSE_MOVED, point)
 }
 
-pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)]) -> Result<(), String> {
+pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)], hold_ms: Option<u64>) -> Result<(), String> {
     let mut point = CGPoint { x: path[0].0, y: path[0].1 };
     hover(input, point.x, point.y)?;
     post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, point)?;
-    let movement = path[1..].iter().try_for_each(|&(x, y)| {
+    let movement = super::drag_motion(path, hold_ms, |x, y| {
         input.check()?;
         point = CGPoint { x, y };
         post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, point)

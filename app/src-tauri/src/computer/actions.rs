@@ -558,7 +558,6 @@ fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name:
             let count = if name == "double_click" { 2 } else { args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32 };
             platform::click(input, x, y, button, count, hold_duration(args))
         }
-        "drag" => platform::drag_path(input, &[position("from_x", "from_y")?, position("to_x", "to_y")?]),
         "hover" => {
             let (x, y) = position("x", "y")?;
             platform::hover(input, x, y)

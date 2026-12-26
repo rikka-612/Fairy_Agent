@@ -1212,18 +1212,18 @@ impl CdpSession {
         Ok(format!("已在后台悬停 ({nx:.0}, {ny:.0})"))
     }
 
-    pub(crate) fn drag(&mut self, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<String, String> {
+    pub(crate) fn drag(&mut self, fx: f64, fy: f64, tx: f64, ty: f64, hold_ms: Option<u64>) -> Result<String, String> {
         let (sx, sy) = ((fx.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_W, (fy.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H);
         let (ex, ey) = ((tx.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_W, (ty.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H);
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": sx, "y": sy }))?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "clickCount": 1 }))?;
-        for i in 1..=8 {
-            let t = i as f64 / 8.0;
+        let movement = super::drag_motion(&[(sx, sy), (ex, ey)], hold_ms, |x, y| {
             self.call("Input.dispatchMouseEvent", json!({
-                "type": "mouseMoved", "x": sx + (ex - sx) * t, "y": sy + (ey - sy) * t, "buttons": 1
-            }))?;
-        }
-        self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": ex, "y": ey, "button": "left", "clickCount": 1 }))?;
+                "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1
+            })).map(|_| ())
+        });
+        let release = self.call("Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": ex, "y": ey, "button": "left", "clickCount": 1 }));
+        movement.and(release)?;
         Ok(format!("已在后台从 ({fx:.0}, {fy:.0}) 拖拽到 ({tx:.0}, {ty:.0})"))
     }
 
