@@ -22,6 +22,11 @@ const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
 const OMNI_EDGE: u32 = 1024;
+// On a fresh Omni turn with normal video aggregation, 1024×32 is rejected.
+// Pad the short side to 40 px without stretching the window content.
+const OMNI_MIN_EDGE: u32 = 40;
+// The 256 KiB limit applies to the Base64 payload.
+const OMNI_JPEG_BYTES: usize = 256 * 1024 / 4 * 3;
 
 pub(crate) struct ClickControls {
     pub(super) window: Result<super::Observation, String>,
@@ -33,13 +38,17 @@ pub(crate) struct ClickFrame {
     target: WindowTarget,
     geometry: WindowGeometry,
     image: Arc<DynamicImage>,
+    compression: Option<Value>,
 }
 
 impl ClickFrame {
     pub(crate) fn dimensions(&self) -> Value {
         let (w, h) = (self.image.width(), self.image.height());
-        let (pw, ph) = scaled_size(w, h, OMNI_EDGE);
-        json!({"source_px":[w,h],"preview_px":[pw.max(32),ph.max(32)]})
+        let (cw, ch) = omni_canvas(w, h);
+        let (pw, ph) = scaled_size(cw, ch, OMNI_EDGE);
+        let mut fields = json!({"source_px":[w,h],"preview_px":[pw,ph]});
+        if let Some(info) = &self.compression { fields["compression"] = info.clone(); }
+        fields
     }
 }
 
@@ -105,6 +114,11 @@ fn scaled_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
     if longest <= edge { return (w, h); }
     let scale = |n: u32| ((n * edge + longest / 2) / longest).max(1);
     (scale(w), scale(h))
+}
+
+fn omni_canvas(w: u32, h: u32) -> (u32, u32) {
+    let min = (w.max(h).max(OMNI_EDGE) * OMNI_MIN_EDGE).div_ceil(OMNI_EDGE);
+    (w.max(min), h.max(min))
 }
 
 pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
@@ -185,6 +199,7 @@ struct Timeline {
     preview_ms: Option<u128>,
     preview_skips: usize,
     errors: usize,
+    sample_error: Option<String>,
 }
 
 impl Timeline {
@@ -278,20 +293,22 @@ impl Vision {
                             .spawn_scoped(scope, move || {
                                 while let Ok(frame) = rx.recv() {
                                     if stopping.load(Ordering::Acquire) { break; }
-                                    #[cfg(windows)]
-                                    let window = frame.window;
                                     frame.publish(timeline);
-                                    #[cfg(windows)]
-                                    {
-                                        let names = platform::desktop_names(window);
-                                        let mut state = timeline.lock().unwrap();
-                                        if state.current.as_ref().is_some_and(|(w,..)| *w == window) {
-                                            state.set_desktop(names);
-                                        }
-                                    }
                                 }
                             });
-                        sample(session, &data, &stop, tx);
+                        // Shell labels are available even when the desktop cannot be captured.
+                        #[cfg(windows)]
+                        let (names, windows) = std::sync::mpsc::sync_channel(1);
+                        #[cfg(windows)]
+                        scope.spawn(move || {
+                            for window in windows {
+                                let names = platform::desktop_names(window);
+                                if platform::foreground_window() == Some(window) {
+                                    timeline.lock().unwrap().set_desktop(names);
+                                }
+                            }
+                        });
+                        sample(session, &data, &stop, tx, #[cfg(windows)] names);
                     });
                 })
                 .ok()
@@ -337,7 +354,7 @@ impl Vision {
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Result<(String, ClickFrame), String> {
         let (target, geometry, _, image) = self.data.lock().unwrap().current.clone().ok_or("没有当前采样画面")?;
         if target != window { return Err(format!("采样窗口与前台不同，采样窗口 {target:?}")); }
-        Ok((Self::preview(&image)?, ClickFrame { target, geometry, image }))
+        Self::preview(target, geometry, image)
     }
 
     // A direct action may have opened or dismissed a dialog. Read the new
@@ -350,7 +367,7 @@ impl Vision {
 
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
         use tauri::Manager;
-        let ClickFrame { target, geometry, image } = frame;
+        let ClickFrame { target, geometry, image, .. } = frame;
         #[cfg(windows)]
         let original = image.clone();
         let text = tokio::task::spawn_blocking(move || {
@@ -395,7 +412,7 @@ impl Vision {
             let mut read = call.read.take();
             if read.is_none() && click.contains_key("name") && !target.is_desktop() {
                 let frame = self.read_frame(target, Some(Instant::now()), move |_, image, _, geometry| {
-                    Ok(ClickFrame { target, geometry, image })
+                    Ok(ClickFrame { target, geometry, image, compression: None })
                 }).await;
                 match frame {
                     Ok(frame) => read = Some(self.prepare_click(app, frame)),
@@ -436,29 +453,41 @@ impl Vision {
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            let preview = Self::preview(&image)?;
-            Ok((preview, ClickFrame { target, geometry, image }))
+            Self::preview(target, geometry, image)
         }).await
     }
 
-    fn preview(image: &DynamicImage) -> Result<String, String> {
-        let edge = OMNI_EDGE;
-        // Omni rejects very thin frames (e.g. 768×23). Pad to 32 px at preview scale.
+    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>)
+        -> Result<(String, ClickFrame), String>
+    {
         let (w, h) = (image.width(), image.height());
-        let min = (w.max(h).max(edge) * 32).div_ceil(edge);
-        let jpeg = if w.min(h) < min {
-            let mut padded = image::RgbaImage::new(w.max(min), h.max(min));
-            padded.copy_from(&image.to_rgba8(), 0, 0).map_err(|e| e.to_string())?;
-            encode(&padded.into(), edge)
+        let (cw, ch) = omni_canvas(w, h);
+        let padded;
+        let source = if (w, h) != (cw, ch) {
+            let mut pixels = image::RgbaImage::new(cw, ch);
+            pixels.copy_from(&image.to_rgba8(), 0, 0).map_err(|e| e.to_string())?;
+            padded = DynamicImage::ImageRgba8(pixels);
+            &padded
         } else {
-            encode(image, edge)
-        }.ok_or_else(|| format!("千问画面 JPEG 编码失败，原图 {w}×{h}"))?;
-        // Omni accepts up to 256 KiB after Base64 encoding, without a data URL prefix.
-        if jpeg.len() > 192 * 1024 {
-            return Err(format!("千问画面超过大小限制，原图 {w}×{h}，JPEG {} 字节，Base64 {} 字节，上限 262144 字节",
-                jpeg.len(), jpeg.len().div_ceil(3) * 4));
+            image.as_ref()
+        };
+        let compress = |quality| encode_jpeg(source, OMNI_EDGE, quality)
+            .ok_or_else(|| format!("千问画面 JPEG 编码失败，原图 {w}×{h}"));
+        let mut jpeg = compress(None)?;
+        let original = jpeg.len();
+        // Adjust quality by the measured byte ratio, always encoding from the original pixels.
+        let mut quality = 75;
+        while jpeg.len() > OMNI_JPEG_BYTES && quality > 1 {
+            quality = (quality * OMNI_JPEG_BYTES / jpeg.len()).max(1);
+            jpeg = compress(Some(quality as u8))?;
         }
-        Ok(STANDARD.encode(jpeg))
+        if jpeg.len() > OMNI_JPEG_BYTES {
+            return Err(format!("千问画面压缩后仍超过大小限制，原图 {w}×{h}，JPEG {original} → {} 字节，上限 {OMNI_JPEG_BYTES} 字节", jpeg.len()));
+        }
+        let compression = (original > OMNI_JPEG_BYTES).then(|| json!({
+            "original_jpeg_bytes":original,"jpeg_bytes":jpeg.len(),"quality":quality
+        }));
+        Ok((STANDARD.encode(jpeg), ClickFrame { target, geometry, image, compression }))
     }
 
     // The driver may have pixels even if a local sample is unavailable.
@@ -487,7 +516,7 @@ impl Vision {
 
     pub(crate) fn status(&self, target: Option<WindowTarget>) -> Value {
         let data = self.data.lock().unwrap();
-        json!({"samples":data.samples,"errors":data.errors,"preview_skips":data.preview_skips,
+        json!({"samples":data.samples,"errors":data.errors,"sample_error":data.sample_error,"preview_skips":data.preview_skips,
             "preview_ms":data.preview_ms,
             "input_keys":data.input.iter().filter(|k| Some(k.window)==target).count(),
             "age_ms":data.current.as_ref().filter(|(w,..)| Some(*w)==target).map(|(_,_,t,_)|t.elapsed().as_millis())})
@@ -560,7 +589,7 @@ impl Vision {
             } else {
                 let at = Instant::now();
                 #[cfg(windows)]
-                let image = crate::context::foreground_bgra(w.id, w.pid)?;
+                let image = crate::context::foreground_bgra(w.id, w.pid, geometry.rect)?;
                 #[cfg(target_os = "macos")]
                 let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
@@ -585,9 +614,13 @@ pub(super) fn url(bytes: &[u8]) -> String {
 }
 
 fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
+    encode_jpeg(img, edge, None)
+}
+
+fn encode_jpeg(img: &DynamicImage, edge: u32, quality: Option<u8>) -> Option<Vec<u8>> {
     #[cfg(windows)]
     if let Some(pixels) = img.as_rgba8()
-        && let Ok(bytes) = encode_bgra(pixels, edge)
+        && let Ok(bytes) = jpeg_bgra(pixels, edge, quality)
         && !bytes.is_empty()
     {
         return Some(bytes);
@@ -603,7 +636,10 @@ fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
     for p in view.as_mut_rgba8()?.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    crate::context::screen::to_jpeg(&view)
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality.unwrap_or(75))
+        .encode_image(&view.to_rgb8()).ok()?;
+    Some(bytes)
 }
 
 // The desktop capture already delivers BGRA. Scale and compress those bytes directly instead
@@ -611,13 +647,27 @@ fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
 // screenshot or image from another source passes through this path.
 #[cfg(windows)]
 pub(super) fn encode_bgra(pixels: &image::RgbaImage, edge: u32) -> windows::core::Result<Vec<u8>> {
-    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
+    jpeg_bgra(pixels, edge, None)
+}
+
+#[cfg(windows)]
+fn jpeg_bgra(pixels: &image::RgbaImage, edge: u32, quality: Option<u8>) -> windows::core::Result<Vec<u8>> {
+    use windows::Foundation::{PropertyType, PropertyValue};
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat, BitmapPropertySet, BitmapTypedValue};
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
     // windows-core keeps the MTA alive for its cached WinRT factories. Tearing
     // it down per image invalidates DataReader's factory on the next encode.
     let (w,h) = pixels.dimensions();
     let stream = InMemoryRandomAccessStream::new()?;
-    let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &stream)?.get()?;
+    let codec = BitmapEncoder::JpegEncoderId()?;
+    let encoder = if let Some(quality) = quality {
+        let options = BitmapPropertySet::new()?;
+        let value = PropertyValue::CreateSingle(f32::from(quality) / 100.)?;
+        options.Insert(&"ImageQuality".into(), &BitmapTypedValue::Create(&value, PropertyType::Single)?)?;
+        BitmapEncoder::CreateWithEncodingOptionsAsync(codec, &stream, &options)?
+    } else {
+        BitmapEncoder::CreateAsync(codec, &stream)?
+    }.get()?;
     encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
         w, h, 96., 96., pixels.as_raw())?;
     if w.max(h) > edge {
@@ -661,7 +711,8 @@ impl Preview {
 }
 
 fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
-    previews: std::sync::mpsc::SyncSender<Preview>) {
+    previews: std::sync::mpsc::SyncSender<Preview>,
+    #[cfg(windows)] names: std::sync::mpsc::SyncSender<WindowTarget>) {
     let trace = Trace::session(session);
     let mut bound = None;
     let mut active = Instant::now() + Duration::from_secs(2);
@@ -670,25 +721,30 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let target = platform::foreground_window()
-            .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()))
-            .and_then(|w| platform::window_geometry(w).ok().map(|g| (w, g)));
+            .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
         if bound != target {
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
+            state.sample_error = None;
             #[cfg(windows)]
             state.set_desktop(None);
             active = now + Duration::from_secs(2);
         }
         let mut failed = false;
-        if let Some((w, g)) = target {
+        if let Some(w) = target {
             #[cfg(windows)]
-            let frame = crate::context::foreground_bgra(w.id, w.pid);
-            #[cfg(target_os = "macos")]
-            let frame = crate::context::macos::window_image_by_id(w.id as u32)
-                .ok_or("capture unavailable");
+            let _ = names.try_send(w);
+            let frame = platform::window_geometry(w).and_then(|g| {
+                #[cfg(windows)]
+                let img = crate::context::foreground_bgra(w.id, w.pid, g.rect)?;
+                #[cfg(target_os = "macos")]
+                let img = crate::context::macos::window_image_by_id(w.id as u32)
+                    .ok_or("capture unavailable")?;
+                Ok((g, img))
+            });
             match frame {
-                Ok(img)
+                Ok((g, img))
                     if platform::is_foreground(w)
                         && platform::window_geometry(w).ok() == Some(g)
                         && !stop.load(Ordering::Acquire)
@@ -697,6 +753,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     let img = Arc::new(img);
                     let mut state = data.lock().unwrap();
                     state.samples += 1;
+                    state.sample_error = None;
                     state.current = Some((w, g, now, img.clone()));
                     let frame = Preview { window: w, at: now, image: img };
                     if previews.try_send(frame).is_err() {
@@ -710,12 +767,19 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     if state.errors.is_power_of_two() {
                         trace.event(
                             "vision_unavailable",
-                            json!({"error":error,"count":state.errors}),
+                            json!({"error":error,"count":state.errors,"target":crate::live::trace::window(Some(w))}),
                         );
                     }
+                    state.sample_error = Some(error);
                     failed = true;
                 }
-                _ => {}
+                Ok((g, img)) => {
+                    let reason = format!("采样未保留，原图 {}×{}，窗口 {:?}，当前前台 {:?}，当前窗口 {:?}",
+                        img.width(), img.height(), g, platform::foreground_window(), platform::window_geometry(w));
+                    let mut state = data.lock().unwrap();
+                    state.current = None;
+                    state.sample_error = Some(reason);
+                }
             }
         }
         let busy = {
@@ -844,23 +908,46 @@ mod tests {
     }
 
     #[test]
+    fn large_omni_preview_fits_the_wire_limit_without_losing_resolution() {
+        let mut bits = 1u32;
+        let pixels = image::RgbaImage::from_fn(1024, 576, |_, _| {
+            bits = bits.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, r, g, b] = bits.to_le_bytes();
+            image::Rgba([r, g, b, 255])
+        });
+        let source = Arc::new(DynamicImage::ImageRgba8(pixels));
+        let g = WindowGeometry { rect: (0.,0.,1024.,576.), scale: 1. };
+        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone()).unwrap();
+        let info = frame.compression.unwrap();
+        assert!(info["original_jpeg_bytes"].as_u64().unwrap() > OMNI_JPEG_BYTES as u64);
+        assert!(payload.len() <= 256 * 1024);
+        let jpeg = STANDARD.decode(payload).unwrap();
+        assert_eq!(info["jpeg_bytes"], jpeg.len());
+        let view = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((view.width(), view.height()), (1024, 576));
+        assert!(Arc::ptr_eq(&frame.image, &source));
+    }
+
+    #[test]
     fn speech_preview_uses_only_the_requested_window_and_keeps_the_original() {
         let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
         let w = WindowTarget { pid: 8, id: 9 };
-        let g = WindowGeometry { rect: (0.,0.,3200.,50.), scale: 1. };
-        let pixels = image::RgbaImage::from_pixel(3200, 50, image::Rgba([255; 4]));
+        let g = WindowGeometry { rect: (0.,0.,3200.,96.), scale: 1. };
+        let pixels = image::RgbaImage::from_pixel(3200, 96, image::Rgba([255; 4]));
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         assert_eq!(v.speech_frame(w).err().as_deref(), Some("没有当前采样画面"));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).err().unwrap().contains("采样窗口与前台不同"));
         let (frame, original) = v.speech_frame(w).unwrap();
         assert!(Arc::ptr_eq(&source, &original.image));
-        assert_eq!(original.dimensions(), json!({"source_px":[3200,50],"preview_px":[1024,32]}));
+        assert_eq!(original.dimensions(), json!({"source_px":[3200,96],"preview_px":[1024,40]}));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
-        assert_eq!(jpg.dimensions(), (1024, 32));
-        assert!(jpg.get_pixel(512, 8)[0] > 240 && jpg.get_pixel(512, 24)[0] < 15);
-        assert_eq!((source.width(),source.height()), (3200,50));
+        assert_eq!(jpg.dimensions(), (1024, 40));
+        assert!(jpg.get_pixel(512, 24)[0] > 240 && jpg.get_pixel(512, 36)[0] < 15);
+        assert_eq!((source.width(),source.height()), (3200,96));
+        assert_eq!(omni_canvas(96, 3200), (125, 3200));
+        assert_eq!(omni_canvas(3200, 2000), (3200, 2000));
     }
 
     #[cfg(windows)]

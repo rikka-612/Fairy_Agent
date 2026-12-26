@@ -25,7 +25,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
@@ -764,6 +764,16 @@ fn desktop_geometry() -> Result<WindowGeometry, String> {
     Ok(WindowGeometry { rect: (0.0, 0.0, w.into(), h.into()), scale: f64::from(dpi) / 96.0 })
 }
 
+// Explorer hosts the desktop on the shell window or one of its WorkerW windows.
+// The host's own rectangle need not be the visible desktop.
+fn shell_desktop(hwnd: HWND) -> bool {
+    let shell = unsafe { GetShellWindow() };
+    if hwnd == shell { return true; }
+    let mut class = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    class[..n].iter().copied().eq("WorkerW".encode_utf16()) && window_pid(hwnd) == window_pid(shell)
+}
+
 pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, String> {
     if target.is_desktop() {
         return desktop_geometry();
@@ -772,13 +782,16 @@ pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, St
     if i64::from(window_pid(hwnd)) != target.pid {
         return Err("目标窗口已关闭或已被替换，请重新 observe".into());
     }
+    if shell_desktop(hwnd) {
+        return desktop_geometry();
+    }
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|_| "读不到目标窗口位置，请重新 observe")?;
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if dpi == 0 || width <= 0 || height <= 0 {
-        return Err("读不到目标窗口尺寸或 DPI，请重新 observe".into());
+        return Err(format!("读不到目标窗口尺寸或 DPI（{width}×{height}，DPI {dpi}），请重新 observe"));
     }
     Ok(WindowGeometry {
         rect: (rect.left.into(), rect.top.into(), width.into(), height.into()),
@@ -985,7 +998,15 @@ pub(super) fn desktop_names(target: WindowTarget) -> Option<(WindowTarget, Vec<S
     use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
 
     unsafe {
-        let view = FindWindowExW(Some(HWND(target.id as *mut _)), None, w!("SHELLDLL_DefView"), None).ok()?;
+        let hwnd = HWND(target.id as *mut _);
+        if !shell_desktop(hwnd) { return None; }
+        let mut host = GetShellWindow();
+        let mut worker = None;
+        let view = loop {
+            if let Ok(view) = FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) { break view; }
+            host = FindWindowExW(None, worker, w!("WorkerW"), None).ok()?;
+            worker = Some(host);
+        };
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
         let result = (|| -> windows::core::Result<_> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;

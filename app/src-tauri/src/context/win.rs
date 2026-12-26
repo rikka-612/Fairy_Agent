@@ -601,18 +601,15 @@ fn desktop_region(x: i32, y: i32, w: i32, h: i32) -> impl FnOnce(HDC, HDC) -> Re
 
 // Sample the composed desktop in the exact coordinate space of pointer input.
 // Live's encoder consumes native BGRA, including any popups on top of the app.
-pub(crate) fn foreground_bgra(id: i64, pid: i64) -> ImageResult {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+pub(crate) fn foreground_bgra(id: i64, pid: i64, rect: (f64, f64, f64, f64)) -> ImageResult {
     let hwnd = HWND(id as *mut _);
     if unsafe { GetForegroundWindow() } != hwnd || i64::from(window_pid(hwnd)) != pid || !capture_allowed(hwnd) {
         return Err("window unavailable".into());
     }
-    let mut r = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|e| e.to_string())?;
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if i64::from(w) * i64::from(h) > 12_000_000 { return Err("oversized preview".into()); }
-    gdi_bgra(w, h, desktop_region(r.left, r.top, w, h)).map(image::DynamicImage::ImageRgba8)
+    let (x, y, w, h) = rect;
+    let (w, h) = (w as i32, h as i32);
+    if i64::from(w) * i64::from(h) > 12_000_000 { return Err(format!("oversized preview {w}x{h}")); }
+    gdi_bgra(w, h, desktop_region(x as i32, y as i32, w, h)).map(image::DynamicImage::ImageRgba8)
 }
 
 pub(super) fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
