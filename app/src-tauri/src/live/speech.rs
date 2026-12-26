@@ -147,7 +147,7 @@ impl Session {
                     json!({"task":j.id,"omni":j.omni,"phase":j.card.phase,"requirements":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
-        json!({"current":task,"other_tasks":others,"waiting_for":self.question(),
+        json!({"操作系统":std::env::consts::OS,"current":task,"other_tasks":others,"waiting_for":self.question(),
             "last_result":self.last_result(),"memo":self.current_memo()})
     }
     fn voice_input(&self) -> Option<Input> {
@@ -744,7 +744,10 @@ mod tests {
 
     #[test]
     fn omni_exposes_the_same_desktop_and_task_tools_in_both_sessions() {
-        for settings in [omni_settings(), realtime::local_settings(&json!({"用户要求":"本轮目标"}))] {
+        let local = realtime::local_settings(&json!({"用户要求":"本轮目标"}));
+        assert_eq!(Session::new(1, "桌面".into()).task_context()["操作系统"], std::env::consts::OS);
+        assert!(local["session"]["instructions"].as_str().unwrap().contains(std::env::consts::OS));
+        for settings in [omni_settings(), local] {
             let mut names = settings["session"]["tools"].as_array().unwrap().iter()
                 .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
             names.sort();

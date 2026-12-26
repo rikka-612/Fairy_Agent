@@ -246,7 +246,7 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
     json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
         "video":{"input":{"representation_compact":"normal"}},
-        "instructions":instructions,"tools":tools
+        "instructions":format!("当前操作系统为 {}。{instructions}", std::env::consts::OS),"tools":tools
     }})
 }
 
@@ -378,7 +378,6 @@ pub(crate) async fn local(
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     loop {
         live::wait_dispatch(app, key).await?;
-        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let start = std::time::Instant::now();
         let mut socket = tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
@@ -398,7 +397,9 @@ pub(crate) async fn local(
         };
         errors.clear();
         send!(settings);
-        // Take a fresh frame after connecting, including after an app switch.
+        // The previous action may have changed focus while connecting.
+        if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
+        let target = desktop.target.ok_or("没有千问任务对应的窗口")?;
         let capture = std::time::Instant::now();
         let (image, frame) = vision.next_frame(target, capture).await?;
         let capture_ms = capture.elapsed().as_millis();
@@ -514,6 +515,7 @@ impl DirectCall {
             Err("当前 Live 会话已关闭".into())
         };
         let ok = result.is_ok();
+        if ok { desktop.follow_foreground(app, key); }
         let text = match &result {
             Ok(t) | Err(t) => t,
         };

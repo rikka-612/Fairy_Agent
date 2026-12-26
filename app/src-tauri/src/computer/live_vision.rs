@@ -374,11 +374,6 @@ impl Vision {
                 Trace::run(Some(key)).event("omni_dispatch", json!({
                     "tool":"click","scope":"taskbar","duration_ms":dispatch.elapsed().as_millis(),"ok":result.is_ok()
                 }));
-                if result.is_ok() && let Some(w) = platform::foreground_window() && w != target
-                    && let Some((name, root)) = super::live_adapter::front_binding(Some(w))
-                {
-                    desktop.bind(app, key, name, root);
-                }
                 return result;
             }
             #[cfg(not(windows))]

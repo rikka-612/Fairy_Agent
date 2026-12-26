@@ -345,14 +345,25 @@ impl OmniDesktop<'_> {
     ) -> Result<String, String> {
         let (name, root) = live_window::destination(app, key, args, self.visited, self.launch_preview, stop).await?;
         let text = live_window::switch_receipt(&name, root);
-        self.bind(app, key, name, root);
+        crate::live::observed(app, key, root, &name);
+        self.bind(name, root, live_window::active(root));
         Ok(text)
     }
 
-    pub(super) fn bind(&mut self, app: &AppHandle, key: &str, name: String, root: WindowTarget) {
-        self.target = Some(live_window::active(root));
-        self.visited.insert(live_window::key(&name), root);
+    pub(crate) fn follow_foreground(&mut self, app: &AppHandle, key: &str) {
+        use crate::live::trace::{Trace, window};
+        let Some(front) = platform::foreground_window() else { return };
+        if self.target == Some(front) { return; }
+        let Some((name, root)) = front_binding(Some(front)) else { return };
+        Trace::run(Some(key)).event("focus_transferred", json!({"from":window(self.target),"to":window(Some(front))}));
         crate::live::observed(app, key, root, &name);
+        self.bind(name, root, front);
+    }
+
+    fn bind(&mut self, name: String, root: WindowTarget, front: WindowTarget) {
+        self.target = Some(front);
+        self.frame = None;
+        self.visited.insert(live_window::key(&name), root);
         *self.switched = Some((name, root));
     }
 }
@@ -494,6 +505,28 @@ pub(crate) async fn run_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn omni_follows_the_visible_window_and_hands_off_its_root() {
+        let mut cp = LiveCheckpoint::default();
+        let root = WindowTarget { pid: 12, id: 34 };
+        let dialog = WindowTarget { pid: 12, id: 56 };
+        let other = WindowTarget { pid: 78, id: 90 };
+        let mut desktop = OmniDesktop {
+            target: Some(other), frame: None, visited: &mut cp.visited, switched: &mut cp.next_window,
+            launch_preview: &mut cp.launch_preview, receipt: &cp.receipt, history: &mut cp.todo.omni_receipts,
+        };
+        desktop.bind("Editor".into(), root, dialog);
+        assert_eq!(desktop.target, Some(dialog));
+        assert_eq!(*desktop.switched, Some(("Editor".into(), root)));
+        desktop.bind("Editor".into(), root, root);
+        assert_eq!(desktop.target, Some(root));
+        desktop.bind("Viewer".into(), other, other);
+        assert_eq!(desktop.target, Some(other));
+        assert_eq!(*desktop.switched, Some(("Viewer".into(), other)));
+        assert_eq!(desktop.visited[&live_window::key("Editor")], root);
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
