@@ -294,7 +294,7 @@ impl Vision {
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Option<(String, ClickFrame)> {
         let (target, geometry, _, image) = self.data.lock().unwrap().current.clone()?;
         if target != window { return None; }
-        Some((Self::preview(&image, 512)?, ClickFrame { target, geometry, image }))
+        Some((Self::preview(&image, 640)?, ClickFrame { target, geometry, image }))
     }
 
     // A direct action may have opened or dismissed a dialog. Read the new
@@ -792,8 +792,8 @@ mod tests {
         assert!(Arc::ptr_eq(&source, &original.image));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
-        assert_eq!(jpg.dimensions(), (512, 32));
-        assert!(jpg.get_pixel(256, 8)[0] > 240 && jpg.get_pixel(256, 24)[0] < 15);
+        assert_eq!(jpg.dimensions(), (640, 32));
+        assert!(jpg.get_pixel(320, 8)[0] > 240 && jpg.get_pixel(320, 24)[0] < 15);
         assert_eq!((source.width(),source.height()), (3200,96));
     }
 
