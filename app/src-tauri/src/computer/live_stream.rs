@@ -320,7 +320,9 @@ mod tests {
         let switch = json!({"tool":"switch_app","args":{"app_name":"Chrome"},"ok":true});
         let click = json!({"tool":"click","args":{"name":"Button 下一页"},"ok":true,
             "control":{"label":"下一页","role":"Button"}});
-        let history = [switch, click.clone(), click];
+        let mut positioned = click.clone();
+        positioned["args"] = json!({"name":"Button 下一页","x":810,"y":750,"coordinate_space":"画面归一化 0..1000"});
+        let history = [switch, positioned, click];
         let steps = [
             json!({"tool":"click","name":"下一页"}),
             json!({"click":{"name":"下一页","role":"Button"}}),

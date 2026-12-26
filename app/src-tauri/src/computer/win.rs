@@ -151,9 +151,7 @@ fn send_inputs(inputs: &[WinInput]) -> Result<(), String> {
     }
 }
 
-// The second half releases the same buttons or keys in reverse order.
-fn send_press(input: ForegroundInput<'_>, events: &[WinInput], hold: Duration) -> Result<(), String> {
-    let (down, up) = events.split_at(events.len() / 2);
+fn send_press(input: ForegroundInput<'_>, down: &[WinInput], up: &[WinInput], hold: Duration) -> Result<(), String> {
     send_inputs(down)?;
     let start = Instant::now();
     while let Some(left) = hold.checked_sub(start.elapsed()) {
@@ -830,7 +828,7 @@ fn check_cursor(input: ForegroundInput<'_>, expected: Option<(f64, f64)>) -> Res
     check_pointer(input, current.x.into(), current.y.into())
 }
 
-fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+fn pointer_move_event(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<WinInput, String> {
     check_pointer(input, x, y)?;
     // Send the first move through the input queue too. Aim at the pixel center.
     let absolute = |p: f64, origin, size| unsafe {
@@ -840,7 +838,11 @@ fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String
         | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
     event.u.mi.dx = absolute(x, SM_XVIRTUALSCREEN.0, SM_CXVIRTUALSCREEN.0);
     event.u.mi.dy = absolute(y, SM_YVIRTUALSCREEN.0, SM_CYVIRTUALSCREEN.0);
-    send_inputs(&[event])
+    Ok(event)
+}
+
+fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    send_inputs(&[pointer_move_event(input, x, y)?])
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -1463,11 +1465,9 @@ pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, co
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     };
-    move_pointer(input, x, y)?;
-    std::thread::sleep(std::time::Duration::from_millis(20));
     for _ in 0..count.max(1) {
-        check_cursor(input, Some((x, y)))?;
-        send_press(input, &[mouse_event(down, 0), mouse_event(up, 0)], hold)?;
+        let press = [pointer_move_event(input, x, y)?, mouse_event(down, 0)];
+        send_press(input, &press, &[mouse_event(up, 0)], hold)?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(())
@@ -1670,7 +1670,8 @@ pub(super) fn send_hotkey_for(input: ForegroundInput<'_>, key: &str, modifiers: 
     for &mv in mod_vks.iter().rev() {
         seq.push(key_event(mv, KEYEVENTF_KEYUP));
     }
-    send_press(input, &seq, hold)
+    let (down, up) = seq.split_at(seq.len() / 2);
+    send_press(input, down, up, hold)
 }
 
 /// Open the clipboard, retrying briefly while another app holds it.

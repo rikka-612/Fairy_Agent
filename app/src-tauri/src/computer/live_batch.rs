@@ -80,14 +80,18 @@ impl Step {
             json!({(self.call.name.as_str()):args})
         };
         let Ok(Some((tool, params))) = super::actions::step_tool_and_params(&mut action) else { return false };
-        let mut actual = receipt["args"].clone();
+        let Some(mut actual) = receipt["args"].as_object().cloned() else { return false };
         if let Some(control) = receipt.get("control") {
-            actual["name"] = control["label"].clone();
+            // Coordinates supplied alongside a name describe the request, not the resolved control.
+            actual.remove("x");
+            actual.remove("y");
+            actual.remove("coordinate_space");
+            actual.insert("name".into(), control["label"].clone());
             if params.contains_key("role") {
-                actual["role"] = control["role"].clone();
+                actual.insert("role".into(), control["role"].clone());
             }
         }
-        tool == receipt["tool"] && Some(&*params) == actual.as_object()
+        tool == receipt["tool"] && *params == actual
     }
 
     // A wait supplies no new image. The following input still uses this batch's pixels.

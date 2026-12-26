@@ -187,13 +187,16 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
         "click" => {
-            let mut params = if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
-                json!({"name":label})
-            } else if args["x"].is_number() && args["y"].is_number() {
-                json!({"x":args["x"],"y":args["y"]})
-            } else {
+            let mut params = json!({});
+            if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                params["name"] = json!(label);
+            }
+            if args["x"].is_number() && args["y"].is_number() {
+                params["x"] = args["x"].clone();
+                params["y"] = args["y"].clone();
+            } else if params["name"].is_null() {
                 return Err("点击需要目标名称或完整的坐标 x、y".into());
-            };
+            }
             if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
             ("click", params)
         }
@@ -238,28 +241,15 @@ pub(crate) fn api_key() -> Option<String> {
 #[derive(serde::Deserialize)]
 pub(crate) struct Report {
     pub result: String,
-    #[serde(default)]
-    pub handoff: bool,
+    pub delegate: Option<String>,
 }
 
-impl Report {
-    fn reviewed(self, choice: Option<&Value>) -> Self {
-        if choice.is_some_and(|v| v == "未完成") {
-            return Self {
-                handoff: true,
-                result: format!("{}\nSystemOne 判断任务未完成。", self.result),
-            };
-        }
-        self
-    }
-}
-
-fn final_message(output: &Value) -> Option<Report> {
+fn final_message(output: &Value) -> Option<String> {
     if output.as_array()?.iter().any(|item| item["type"] == "function_call") {
         return None;
     }
     let result = message_text(output);
-    (!result.trim().is_empty()).then_some(Report { result, handoff: false })
+    (!result.trim().is_empty()).then_some(result)
 }
 
 fn visual_settings(instructions: String, tools: Value) -> Value {
@@ -274,9 +264,9 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
 // with the goal, including repeated clicks and differences between request and hit.
 fn task_state(goal: &str, receipts: &[Value]) -> Value {
     let inputs: Vec<_> = receipts.iter().map(|r| {
-        let mut input = json!({"tool":r["tool"],"args":r["args"],"result":r["result"]});
+        let mut input = json!({"tool":r["tool"],"args":r["args"],"ok":r["ok"],"result":r["result"]});
         if let Some(label) = r["control"].get("label") {
-            input["实际目标"] = label.clone();
+            input[if r["ok"] == false { "匹配目标" } else { "实际目标" }] = label.clone();
         }
         if let Some(role) = r["control"].get("role") {
             input["role"] = role.clone();
@@ -310,10 +300,10 @@ fn completion_state(goal: &str, receipts: &[Value], report: &str, text: Result<V
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) async fn review_completion(
+async fn review_completion(
     app: &tauri::AppHandle, key: &str, stop: &std::sync::atomic::AtomicBool, goal: &str,
-    receipts: &[Value], report: Report, read: Option<crate::computer::live_vision::ClickRead>,
-) -> Result<Report, String> {
+    receipts: &[Value], report: &str, read: Option<crate::computer::live_vision::ClickRead>,
+) -> Result<Option<String>, String> {
     let trace = crate::live::trace::Trace::run(Some(key));
     let started = std::time::Instant::now();
     let check = async {
@@ -324,7 +314,7 @@ pub(crate) async fn review_completion(
             None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_text().await,
         };
         let text = lines.map(|lines| lines.into_iter().map(|l| l.text).collect());
-        let mut state = completion_state(goal, receipts, &report.result, text);
+        let mut state = completion_state(goal, receipts, report, text);
         add_user_context(&app.state::<crate::live::Service>(), key, &mut state);
         let question = ("completion", "结合用户要求（语音转写可能有同音字）、实际操作、执行报告和画面，用户的要求是否全部完成？",
             json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
@@ -337,7 +327,11 @@ pub(crate) async fn review_completion(
     };
     trace.event("omni_completion", json!({"inputs":receipts.len(),"duration_ms":started.elapsed().as_millis(),
         "choice":verdict.as_ref().ok(),"error":verdict.as_ref().err()}));
-    Ok(report.reviewed(verdict.as_ref().ok()))
+    Ok(review_feedback(report, verdict.as_ref().ok()))
+}
+
+fn review_feedback(report: &str, verdict: Option<&Value>) -> Option<String> {
+    verdict.is_some_and(|v| v == "未完成").then(|| format!("{report}\nSystemOne 复核：未完成。"))
 }
 
 fn visual_state(goal: &str, history: &[Value], receipt: &Value, progress: &str, errors: &[Value]) -> Value {
@@ -359,7 +353,7 @@ pub(super) fn local_settings(state: &Value) -> Value {
         "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
         "parameters":{"type":"object","properties":{
             "result":{"type":"string","description":"当前实际结果、尚未完成的要求或遇到的问题"},
-            "handoff":{"type":"boolean","description":"交给执行 Agent 继续处理"}
+            "delegate":{"type":"string","description":"交给执行 Agent 处理的具体事项。省略时继续接收新画面。"}
         },"required":["result"]}
     }}));
     visual_settings(
@@ -367,7 +361,7 @@ pub(super) fn local_settings(state: &Value) -> Value {
             执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面判断实际进展、下一步你还能做什么来推进任务，以及何时交接。\
-            update_tasks 可以报告进度继续看画面，handoff=true 会把当前情况和操作记录交给执行 Agent 继续处理。\
+            update_tasks 可以报告进度继续看画面，填写 delegate 会把委托事项、当前情况和操作记录交给执行 Agent。\
             纯文字表示你判断用户的整项要求已达成，文字里的操作不会执行。\n任务上下文：{state}"),
         Value::Array(tools),
     )
@@ -398,6 +392,7 @@ pub(crate) async fn local(
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
     delegated: Option<DirectCall>,
+    completion: Option<String>,
     desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
@@ -408,12 +403,19 @@ pub(crate) async fn local(
     let token = api_key().ok_or("未配置千问实时模型")?;
     let trace = live::Trace::run(Some(key));
     let mut progress = String::new();
+    let mut review = completion.map(|result| (result, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
     // The realtime transport commits a JPEG together with an audio buffer.
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     loop {
         live::wait_dispatch(app, key).await?;
+        if let Some((result, read)) = review.take() {
+            let Some(feedback) = review_completion(app, key, stop, goal, desktop.history, &result, read).await? else {
+                return Ok(Report { result, delegate: None });
+            };
+            progress = feedback;
+        }
         frame_index += 1;
         let start = std::time::Instant::now();
         let mut socket = tokio::select! {
@@ -449,7 +451,7 @@ pub(crate) async fn local(
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
                 "memo_lines":state["会话备忘录"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
-                    "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"]}));
+                    "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"progress":progress}));
             (local_settings(&state), name_counts(&state))
         };
         errors.clear();
@@ -500,19 +502,25 @@ pub(crate) async fn local(
             call.read = read;
             let (sent, result) = call.apply(app, key, stop, goal, desktop).await?;
             if !sent { return Err(result); }
-            return Ok(Report { result, handoff: false });
+            return Ok(Report { result, delegate: None });
         }
-        if let Some(report) = final_message(&response["output"]) {
-            return review_completion(app, key, stop, goal, desktop.history, report, read).await;
+        if let Some(result) = final_message(&response["output"]) {
+            review = Some((result, read));
+            continue;
         }
         for item in response["output"].as_array().into_iter().flatten() {
             if item["type"] != "function_call" {
                 continue;
             }
             if item["name"] == "update_tasks" {
-                let report: Report = serde_json::from_str(item["arguments"].as_str().unwrap_or_default())
-                    .map_err(|e| format!("千问交接参数无效：{e}"))?;
-                if report.handoff {
+                let report = match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
+                    Ok(report) => report,
+                    Err(e) => {
+                        errors.push(json!({"tool":item["name"],"error":e.to_string()}));
+                        continue;
+                    }
+                };
+                if report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
                     return Ok(report);
                 }
                 live::step(app, key, &report.result, None);
@@ -584,10 +592,8 @@ impl DirectCall {
         } else {
             Err("当前 Live 会话已关闭".into())
         };
-        let result = self.input_result(result);
-        let ok = matches!(result, Ok((true, _)));
+        let (ok, text) = self.input_result(result);
         if ok { desktop.follow_foreground(app, key); }
-        let text = match &result { Ok((_, text)) | Err(text) => text };
         let mut value = json!({"tool":self.name,"args":self.recorded_args(),"ok":ok,"result":text});
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);
@@ -605,14 +611,16 @@ impl DirectCall {
         if let Some(reply) = self.reply {
             let _ = reply.send(value);
         }
-        result
+        if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
+        Ok((ok, text))
     }
 
-    fn input_result(&self, result: Result<Option<String>, String>) -> Result<(bool, String), String> {
-        Ok(match result? {
-            Some(text) => (true, text),
-            None => (false, format!("没有匹配的点击目标「{}」，点击未发送", self.args["name"].as_str().unwrap_or_default())),
-        })
+    fn input_result(&self, result: Result<Option<String>, String>) -> (bool, String) {
+        match result {
+            Ok(Some(text)) => (true, text),
+            Ok(None) => (false, format!("没有匹配的点击目标「{}」，点击未发送", self.args["name"].as_str().unwrap_or_default())),
+            Err(error) => (false, error),
+        }
     }
 }
 
@@ -621,13 +629,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unmatched_click_is_unsent_and_distinct_from_interruption() {
+    fn unmatched_click_and_failed_tools_return_their_actual_receipts() {
         let click = DirectCall::new("click", json!({"name":"标题"}));
-        let (sent, reason) = click.input_result(Ok(None)).unwrap();
+        let (sent, reason) = click.input_result(Ok(None));
         assert!(!sent);
         assert!(reason.contains("标题") && reason.contains("未发送"));
-        assert_eq!(click.input_result(Ok(Some("已发送".into()))), Ok((true, "已发送".into())));
-        assert_eq!(click.input_result(Err("已停止".into())), Err("已停止".into()));
+        assert_eq!(click.input_result(Ok(Some("已发送".into()))), (true, "已发送".into()));
+        for (tool, error) in [("click", "前台窗口已切换，操作未发送"), ("switch_app", "找不到启动入口")] {
+            let call = DirectCall::new(tool, json!({}));
+            assert_eq!(call.input_result(Err(error.into())), (false, error.into()));
+        }
+        let failed = json!({"tool":"click","args":click.args,"ok":false,"result":"窗口切换，未发送","control":{"label":"标题"}});
+        let state = visual_state("点击标题", std::slice::from_ref(&failed), &failed, "", &[]);
+        assert_eq!(state["上次操作回执"], failed);
+        let entry = &state["输入记录（时间正序）"][0];
+        assert_eq!(entry["ok"], false);
+        assert_eq!(entry["匹配目标"], "标题");
+        assert!(entry.get("实际目标").is_none());
     }
 
     #[test]
@@ -735,21 +753,32 @@ mod tests {
         assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
         assert_eq!(state["执行报告"], report);
         assert_eq!(state["画面读取失败"], "窗口已变化");
-        let next = Report { result: report.into(), handoff: false }.reviewed(Some(&json!("未完成")));
-        assert!(next.handoff && next.result.contains(report));
+        let feedback = review_feedback(report, Some(&json!("未完成"))).unwrap();
+        let state = visual_state("画一个手柄", &[], &Value::Null, &feedback, &[]);
+        let progress = state["上次进度报告"].as_str().unwrap();
+        assert!(progress.contains(report) && progress.contains("SystemOne") && progress.contains("未完成"));
     }
 
     #[test]
     fn only_explicit_incompletion_overrides_a_final_message() {
-        let report = || Report { result: "已完成".into(), handoff: false };
         for choice in [None, Some(json!("不确定")), Some(json!("已完成")), Some(Value::Null)] {
-            let result = report().reviewed(choice.as_ref());
-            assert!(!result.handoff);
-            assert_eq!(result.result, "已完成");
+            assert!(review_feedback("已完成", choice.as_ref()).is_none());
         }
-        let next = report().reviewed(Some(&json!("未完成")));
-        assert!(next.handoff);
-        assert!(next.result.contains("未完成"));
+    }
+
+    #[test]
+    fn progress_is_distinct_from_a_specific_delegation() {
+        let settings = local_settings(&json!({}));
+        let update = settings["session"]["tools"].as_array().unwrap().iter()
+            .find(|t| t["function"]["name"] == "update_tasks").unwrap();
+        let params = &update["function"]["parameters"];
+        assert_eq!(params["required"], json!(["result"]));
+        assert_eq!(params["properties"]["delegate"]["type"], "string");
+        assert!(params["properties"].get("handoff").is_none());
+        let progress: Report = serde_json::from_value(json!({"result":"等画面更新"})).unwrap();
+        assert!(progress.delegate.is_none());
+        let request: Report = serde_json::from_value(json!({"result":"已打开","delegate":"整理文档"})).unwrap();
+        assert_eq!(request.delegate.as_deref(), Some("整理文档"));
     }
 
     #[test]
@@ -805,7 +834,7 @@ mod tests {
         assert!(delegated.executor_pixels);
         assert_eq!(delegated.args, point);
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120,"hold_ms":525}}});
-        let mut expected = json!({"name":"下载"});
+        let mut expected = json!({"name":"下载","x":320,"y":120});
         if cfg!(windows) { expected["hold_ms"] = json!(525); }
         assert_eq!(delegation(&named).unwrap().1.args, expected);
         let direct = direct_call(&json!({"name":"click","arguments":point.to_string()})).unwrap().unwrap();
@@ -837,19 +866,18 @@ mod tests {
     fn text_finishes_a_local_turn_unless_the_model_is_calling_a_tool() {
         let message = json!({"type":"message","content":[{"text":"已进入"},{"text":"入门页"}]});
         let report = final_message(&json!([message])).unwrap();
-        assert_eq!(report.result, "已进入入门页");
-        assert!(!report.handoff);
+        assert_eq!(report, "已进入入门页");
         assert!(final_message(&json!([message, {"type":"function_call","name":"update_tasks"}])).is_none());
     }
 
     #[test]
-    fn targets_are_semantic_even_if_extra_coordinates_are_present() {
+    fn named_clicks_keep_the_position_for_matching() {
         let call = |name: &str, args: Value| {
             direct_call(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
         };
         let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
-        assert_eq!(click.args, json!({"name":"右侧的预览"}));
-        assert_eq!(click.recorded_args(), click.args);
+        assert_eq!(click.args, json!({"name":"右侧的预览","x":300,"y":720}));
+        assert_eq!(click.recorded_args()["coordinate_space"], "画面归一化 0..1000");
         let scroll = call("scroll", json!({"direction":"down","x":2,"y":3}));
         assert_eq!(scroll.args, json!({"direction":"down"}));
         let switch = call("switch_app", json!({"app_name":" Chrome ","window_id":3,"maximize":true}));

@@ -408,19 +408,14 @@ async fn run_omni(
         "standalone":direct.standalone,"launch_submitted":desktop.launch_submitted,
         "next":if observe { "omni_frame" } else if direct.standalone { "completion" } else { "executor" },
         "target":crate::live::trace::window(desktop.target)}));
-    let report = if observe {
-        realtime::local(app, &run.key, &run.stop, &run.goal, None, &mut desktop).await?
-    } else if direct.standalone {
-        let report = realtime::Report { result: results.join("\n"), handoff: false };
-        realtime::review_completion(app, &run.key, &run.stop, &run.goal, desktop.history, report, None).await?
-    } else {
-        return Ok(None);
-    };
+    if !observe && !direct.standalone { return Ok(None); }
+    let completion = (!observe).then(|| results.join("\n"));
+    let report = realtime::local(app, &run.key, &run.stop, &run.goal, None, completion, &mut desktop).await?;
     crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
-        json!({"handoff":report.handoff,"inputs":desktop.history.len()}),
-        || json!({"goal":run.goal,"result":report.result}));
-    if !report.handoff { return Ok(Some(report.result)); }
-    run.checkpoint.todo.shared.push_str(&format!("\n千问交接：{}\n", report.result));
+        json!({"handoff":report.delegate.is_some(),"inputs":desktop.history.len()}),
+        || json!({"goal":run.goal,"result":report.result,"delegate":report.delegate}));
+    let Some(task) = report.delegate else { return Ok(Some(report.result)) };
+    run.checkpoint.todo.shared.push_str(&format!("\n千问进度：{}\n委托事项：{task}\n", report.result));
     Ok(None)
 }
 

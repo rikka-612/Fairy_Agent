@@ -33,7 +33,7 @@ fn point_click(params: &mut serde_json::Map<String, Value>, x: f64, y: f64, coun
 fn text_click(obs: &Observation, params: &mut serde_json::Map<String, Value>, hit: &live_ocr::Hit<'_>, count: Option<usize>) -> Value {
     point_click(params, hit.x, hit.y, count);
     let mut receipt = json!({"window":obs.target.id,"pid":obs.target.pid,"role":"屏幕文字",
-        "label":hit.label,"x":hit.x,"y":hit.y});
+        "label":hit.label,"x":params["x"],"y":params["y"]});
     if hit.line != hit.label { receipt["ocr_line"] = json!(hit.line); }
     receipt
 }
@@ -81,8 +81,11 @@ fn append_choices(groups: &mut Vec<Value>, targets: impl Iterator<Item=(String, 
 }
 
 #[cfg(any(windows, test))]
-fn add_gallery(state: &mut Value, targets: &mut Vec<Value>, image: String, regions: usize) {
-    append_choices(targets, (1..=regions).map(|i| (format!("v{i}"), format!("图册第{i}格"))));
+fn add_gallery(state: &mut Value, targets: &mut Vec<Value>, image: String, points: &[(f64, f64)]) {
+    append_choices(targets, points.iter().enumerate().map(|(index, &(x, y))| {
+        let i = index + 1;
+        (format!("v{i}"), format!("图册第{i}格 中心({:.0},{:.0})", x * 1000., y * 1000.))
+    }));
     *state = json!([{"type":"text","text":state.take()},{"type":"image","image_url":image}]);
 }
 
@@ -116,7 +119,7 @@ fn gallery_click(
     let &(x,y) = points.get(id.checked_sub(1)?)?;
     point_click(params, x, y, Some(count));
     Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":"图册区域",
-        "label":format!("图册第{id}格"),"x":x,"y":y}))
+        "label":format!("图册第{id}格"),"x":params["x"],"y":params["y"]}))
 }
 
 fn click_questions<'a>(
@@ -1452,7 +1455,8 @@ impl Driver {
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
         let Some(route) = route else { return Ok(Some(ClickTarget::Window(None))) };
         let trace = crate::live::trace::Trace::run(Some(task));
-        let mut state = json!({"本次点击目标":{"name":name,"role":params.get("role")},"goal":goal});
+        let mut state = json!({"本次点击目标":params,"goal":goal,
+            "坐标系":"目标坐标和图册中心均为原窗口归一化坐标，左上 (0,0)，右下 (1000,1000)"});
         let mut pending = None;
         #[cfg(windows)]
         let gallery = read.as_ref().map(|r| {
@@ -1516,7 +1520,7 @@ impl Driver {
             match result {
                 Ok(Some(sheet)) => {
                     let mut targets = targets;
-                    add_gallery(&mut state, &mut targets, sheet.image, sheet.points.len());
+                    add_gallery(&mut state, &mut targets, sheet.image, &sheet.points);
                     (targets, sheet.points)
                 }
                 Ok(None) => (targets, Vec::new()),
@@ -2604,11 +2608,13 @@ mod tests {
         let lines = [crate::kit::ocr::Line { text:"目录".into(), x:0., y:0., w:0.5, h:0.1, spans:vec![] }];
         let hits = live_ocr::candidates(&lines, "目录");
         let mut groups = click_choices(&obs.elements, &hits, obs.geometry, &taskbar);
-        let mut state = json!({"本次点击目标":{"name":"目录"}});
-        add_gallery(&mut state, &mut groups, "sheet".into(), 2);
+        let mut state = json!({"本次点击目标":{"name":"目录","x":700,"y":150}});
+        add_gallery(&mut state, &mut groups, "sheet".into(), &[(0.1, 0.2), (0.7, 0.15)]);
         let ids = ["window0".to_owned()];
         let questions = click_questions(&ids, groups, &mut state, true);
         assert_eq!(state[0]["text"]["本次点击目标"]["name"], "目录");
+        assert_eq!(state[0]["text"]["本次点击目标"]["x"], 700);
+        assert_eq!(questions[0].2["v2"], "图册第2格 中心(700,150)");
         assert_eq!(state[1], json!({"type":"image","image_url":"sheet"}));
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].0, "window0");
@@ -2624,17 +2630,17 @@ mod tests {
         let mut groups = Vec::new();
         append_choices(&mut groups, (0..253).map(|i| (i.to_string(), "button".into())));
         let mut state = json!({"goal":"打开目录"});
-        add_gallery(&mut state, &mut groups, "sheet".into(), 2);
+        add_gallery(&mut state, &mut groups, "sheet".into(), &[(0.25, 0.5), (0.75, 0.5)]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].as_object().unwrap().len(), 255);
         assert_eq!(groups[0]["1"], "button");
-        assert_eq!(groups[0]["v1"], "图册第1格");
-        assert_eq!(groups[1]["v2"], "图册第2格");
+        assert_eq!(groups[0]["v1"], "图册第1格 中心(250,500)");
+        assert_eq!(groups[1]["v2"], "图册第2格 中心(750,500)");
         assert!(groups.iter().all(|g| g["none"].is_string()));
         let ids = ["window0".to_owned(), "window1".to_owned()];
         let questions = click_questions(&ids, groups, &mut state, true);
         assert_eq!(questions.iter().map(|q| q.0).collect::<Vec<_>>(), ["window0","window1","group","count"]);
-        assert_eq!(state[0]["text"]["候选组"]["window1"]["v2"], "图册第2格");
+        assert_eq!(state[0]["text"]["候选组"]["window1"]["v2"], "图册第2格 中心(750,500)");
         assert!(questions[1].2.get("v2").is_some());
         let mut answers = json!({"window0":"1","window1":"v2","group":"window1"});
         assert_eq!(click_answer(&answers).unwrap(), "v2");
@@ -2653,7 +2659,8 @@ mod tests {
         }
         let receipt = gallery_click(&obs, p.as_object_mut().unwrap(), &points, "v2", 2).unwrap();
         assert_eq!(p, json!({"x":625.,"y":250.,"count":2,"hold_ms":350,"button":"right"}));
-        assert_eq!(receipt["x"], 0.625);
+        assert_eq!(receipt["x"], p["x"]);
+        assert_eq!(receipt["y"], p["y"]);
         assert_eq!(receipt["window"], 17);
         assert_eq!(receipt["label"], "图册第2格");
     }
@@ -2667,6 +2674,8 @@ mod tests {
         let hits = live_ocr::candidates(&lines, "下一页");
         let receipt = text_click(&obs, params.as_object_mut().unwrap(), &hits[0], Some(1));
         assert_eq!(params, json!({"x":150.0,"y":500.0,"count":1}));
+        assert_eq!(receipt["x"], params["x"]);
+        assert_eq!(receipt["y"], params["y"]);
         assert_eq!(receipt["label"],"下一页");
         assert_eq!(receipt["ocr_line"],"下一页 返回");
         assert_eq!(receipt["window"],17);
