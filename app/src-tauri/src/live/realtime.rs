@@ -350,9 +350,9 @@ pub(super) fn name_counts(state: &Value) -> Value {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"更新本段进度，继续接收新画面或交给执行 Agent。",
+        "name":"update_tasks","description":"汇报中间进度或交给执行 Agent。即使在 result 中写了“已完成”，任务也会继续。",
         "parameters":{"type":"object","properties":{
-            "result":{"type":"string","description":"当前实际结果、尚未完成的要求或遇到的问题"},
+            "result":{"type":"string","description":"阶段性进展、剩余要求或遇到的问题"},
             "delegate":{"type":"string","description":"交给执行 Agent 处理的具体事项。省略时继续接收新画面。"}
         },"required":["result"]}
     }}));
@@ -361,9 +361,9 @@ pub(super) fn local_settings(state: &Value) -> Value {
             执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
-            据此判断下一步如何推进任务，以及是否交接。\
-            update_tasks 可以报告进度继续看画面，填写 delegate 会把委托事项、当前情况和操作记录交给执行 Agent。\
-            纯文字表示你判断用户的整项要求已达成，文字里的操作不会执行。\n任务上下文：{state}"),
+            交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
+            对照用户原话和当前画面判断整项任务是否完成。尚有要求未完成时，可继续操作、用 update_tasks 报告进度或填写 delegate 交接。\
+            全部要求已经达成时，就在本轮收尾，直接向用户简短报告能确认的结果，不调用任何工具。只有这样的直接回复会触发完成复核。"),
         Value::Array(tools),
     )
 }
