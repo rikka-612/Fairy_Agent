@@ -1442,15 +1442,15 @@ impl Driver {
         &self, app: &AppHandle, task: &str, obs: &Observation,
         params: &mut serde_json::Map<String, Value>, stop: &AtomicBool,
         goal: &str, read: Option<ClickRead>,
-    ) -> Result<ClickTarget, String> {
+    ) -> Result<Option<ClickTarget>, String> {
         use tauri::Manager;
-        let Some(name) = params.get("name").and_then(Value::as_str).map(str::to_owned) else { return Ok(ClickTarget::Window(None)) };
+        let Some(name) = params.get("name").and_then(Value::as_str).map(str::to_owned) else { return Ok(Some(ClickTarget::Window(None))) };
         if read.as_ref().is_some_and(|r| r.target != obs.target || r.geometry != obs.geometry) {
             return Err("前台窗口或布局已变化，操作未发送".into());
         }
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
-        let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
+        let Some(route) = route else { return Ok(Some(ClickTarget::Window(None))) };
         let trace = crate::live::trace::Trace::run(Some(task));
         let mut state = json!({"本次点击目标":{"name":name,"role":params.get("role")},"goal":goal});
         let mut pending = None;
@@ -1528,22 +1528,22 @@ impl Driver {
         } else { (targets, Vec::new()) };
         #[cfg(not(windows))]
         let points = Vec::new();
-        let missing = || format!("没有匹配的点击目标「{name}」");
         if targets.is_empty() {
-            return Err(controls.window.err().unwrap_or_else(missing));
+            controls.window?;
+            return Ok(None);
         }
         let choices = live_choice(&st, &route, trace, state, targets, true).await?;
         let choice = click_answer(&choices)?;
-        if choice == "none" { return Err(missing()); }
+        if choice == "none" { return Ok(None); }
         if let Some(id) = choice.strip_prefix('t').and_then(|s| s.parse::<usize>().ok()) {
-            return controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)).ok_or_else(missing);
+            return Ok(controls.taskbar.into_iter().find(|(_, b)| b.id == id).map(|(bar,button)| ClickTarget::Taskbar(bar,button)));
         }
         let count = choices["count"].as_str().and_then(|s| s.parse().ok()).ok_or("SystemOne 未返回点击次数")?;
         let control = match gallery_click(obs, params, &points, choice, count) {
-            Some(area) => area,
-            None => selected_click(obs, params, elements, &hits, choice, Some(count), cfg!(windows))?.ok_or_else(missing)?,
+            Some(area) => Some(area),
+            None => selected_click(obs, params, elements, &hits, choice, Some(count), cfg!(windows))?,
         };
-        Ok(ClickTarget::Window(Some(control)))
+        Ok(control.map(|c| ClickTarget::Window(Some(c))))
     }
 
     async fn resolve_click(

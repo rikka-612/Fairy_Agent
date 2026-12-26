@@ -394,10 +394,16 @@ async fn run_omni(
     };
     let direct = std::mem::take(&mut run.direct);
     let mut results = Vec::new();
+    let mut observe = !direct.standalone && run.omni;
     for call in direct.calls {
-        results.push(call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?);
+        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
+        if !sent {
+            observe = true;
+            break;
+        }
+        results.push(result);
     }
-    let observe = desktop.launch_submitted || (!direct.standalone && run.omni);
+    observe |= desktop.launch_submitted;
     crate::live::trace::Trace::run(Some(&run.key)).event("omni_after_direct", json!({
         "standalone":direct.standalone,"launch_submitted":desktop.launch_submitted,
         "next":if observe { "omni_frame" } else if direct.standalone { "completion" } else { "executor" },
@@ -433,16 +439,17 @@ async fn run_segment(
         if !run.direct.standalone {
             *parallel = Some(live_stream::Parallel::start(app, run, current));
         }
-        match run_omni(app, run, &mut switched).await {
+        let outcome = run_omni(app, run, &mut switched).await;
+        if let Some(draft) = parallel {
+            draft.for_review |= outcome.is_err() || run.checkpoint.todo.omni_receipts.iter().any(|r| r["ok"] == false);
+        }
+        match outcome {
             Ok(Some(result)) => return Ok(result),
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
             Err(error) => {
-                if let Some(draft) = parallel {
-                    draft.for_review = true;
-                }
                 // prepare() includes action failures. Transport errors have no tool receipt.
                 let todo = &mut run.checkpoint.todo;
-                if !todo.omni_receipts.last().is_some_and(|r| r["ok"] == false) {
+                if !todo.omni_receipts.last().is_some_and(|r| r["result"] == error) {
                     todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
                 }
                 Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));

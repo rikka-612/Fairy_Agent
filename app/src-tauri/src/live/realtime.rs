@@ -1,6 +1,8 @@
 //! The voice connection and independent visual turns share desktop tools.
 #[cfg(any(windows, target_os = "macos"))]
 use crate::computer::OmniDesktop;
+#[cfg(any(windows, target_os = "macos"))]
+use tauri::Manager;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{
@@ -25,9 +27,9 @@ pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方�
 
 fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"优先用 name 匹配控件、OCR 文字或图标。无法匹配目标时再用归一化坐标 x、y 点击。",
+        "name":"click","description":"按名称或位置点击。控件、可读文字和图标优先按 name 匹配。没有明确名称的画面区域可按位置点击，参数为归一化坐标 x、y。",
         "parameters":{"type":"object","properties":{
-            "name":{"type":"string","description":"目标上显示的文字，或图标的含义"},
+            "name":{"type":"string","description":"控件的真实名称、画面原文或图标含义。区域和位置描述不属于名称。"},
             "x":{"type":"number"},"y":{"type":"number"}
         }}
     }})
@@ -284,7 +286,17 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         }
         input
     }).collect();
-    json!({"用户要求":goal, "输入记录（时间正序）":inputs})
+    json!({"本轮目标":goal, "输入记录（时间正序）":inputs})
+}
+
+// Each visual turn starts a new connection. The transcript is available
+// immediately, including corrections made while the memo is being updated.
+fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
+    let host = service.0.lock().unwrap();
+    if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
+        state["用户原话（时间正序）"] = json!(s.dialogue.user_history);
+        state["会话备忘录"] = json!(s.current_memo());
+    }
 }
 
 fn completion_state(goal: &str, receipts: &[Value], report: &str, text: Result<Vec<String>, String>) -> Value {
@@ -302,7 +314,6 @@ pub(crate) async fn review_completion(
     app: &tauri::AppHandle, key: &str, stop: &std::sync::atomic::AtomicBool, goal: &str,
     receipts: &[Value], report: Report, read: Option<crate::computer::live_vision::ClickRead>,
 ) -> Result<Report, String> {
-    use tauri::Manager;
     let trace = crate::live::trace::Trace::run(Some(key));
     let started = std::time::Instant::now();
     let check = async {
@@ -313,7 +324,8 @@ pub(crate) async fn review_completion(
             None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_text().await,
         };
         let text = lines.map(|lines| lines.into_iter().map(|l| l.text).collect());
-        let state = completion_state(goal, receipts, &report.result, text);
+        let mut state = completion_state(goal, receipts, &report.result, text);
+        add_user_context(&app.state::<crate::live::Service>(), key, &mut state);
         let question = ("completion", "结合用户要求（语音转写可能有同音字）、实际操作、执行报告和画面，用户的要求是否全部完成？",
             json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
         let answer = st.llm.system_choices(&route, trace, &[question], Value::String(state.to_string())).await?;
@@ -429,10 +441,13 @@ pub(crate) async fn local(
             (watch_settings(goal), Value::Null)
         } else {
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            add_user_context(&app.state::<live::Service>(), key, &mut state);
             #[cfg(windows)]
             { state["当前前台窗口"] = json!(desktop.foreground_info()); }
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
+                "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
+                "memo_lines":state["会话备忘录"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"]}));
             (local_settings(&state), name_counts(&state))
@@ -483,7 +498,8 @@ pub(crate) async fn local(
         }
         if let Some(mut call) = delegated {
             call.read = read;
-            let result = call.apply(app, key, stop, goal, desktop).await?;
+            let (sent, result) = call.apply(app, key, stop, goal, desktop).await?;
+            if !sent { return Err(result); }
             return Ok(Report { result, handoff: false });
         }
         if let Some(report) = final_message(&response["output"]) {
@@ -507,7 +523,8 @@ pub(crate) async fn local(
             match direct_call(item) {
                 Ok(Some(mut call)) => {
                     call.read = read.take();
-                    call.apply(app, key, stop, goal, desktop).await?;
+                    let (sent, _) = call.apply(app, key, stop, goal, desktop).await?;
+                    if !sent { break; }
                 }
                 Ok(None) => errors.push(json!({"tool":item["name"],"error":"未知工具"})),
                 Err(error) => errors.push(json!({"tool":item["name"],"error":error})),
@@ -553,7 +570,7 @@ impl DirectCall {
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         goal: &str,
         desktop: &mut OmniDesktop<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<(bool, String), String> {
         use crate::live;
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
@@ -561,17 +578,16 @@ impl DirectCall {
         trace.record("omni_action", json!({"tool":self.name,"parallel":self.parallel,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
-            desktop.switch_app(app, key, &self.args, stop).await
+            desktop.switch_app(app, key, &self.args, stop).await.map(Some)
         } else if let Some(v) = live::vision(app) {
             v.input(app, key, stop, desktop, goal, &mut self).await
         } else {
             Err("当前 Live 会话已关闭".into())
         };
-        let ok = result.is_ok();
+        let result = self.input_result(result);
+        let ok = matches!(result, Ok((true, _)));
         if ok { desktop.follow_foreground(app, key); }
-        let text = match &result {
-            Ok(t) | Err(t) => t,
-        };
+        let text = match &result { Ok((_, text)) | Err(text) => text };
         let mut value = json!({"tool":self.name,"args":self.recorded_args(),"ok":ok,"result":text});
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);
@@ -591,11 +607,62 @@ impl DirectCall {
         }
         result
     }
+
+    fn input_result(&self, result: Result<Option<String>, String>) -> Result<(bool, String), String> {
+        Ok(match result? {
+            Some(text) => (true, text),
+            None => (false, format!("没有匹配的点击目标「{}」，点击未发送", self.args["name"].as_str().unwrap_or_default())),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmatched_click_is_unsent_and_distinct_from_interruption() {
+        let click = DirectCall::new("click", json!({"name":"标题"}));
+        let (sent, reason) = click.input_result(Ok(None)).unwrap();
+        assert!(!sent);
+        assert!(reason.contains("标题") && reason.contains("未发送"));
+        assert_eq!(click.input_result(Ok(Some("已发送".into()))), Ok((true, "已发送".into())));
+        assert_eq!(click.input_result(Err("已停止".into())), Err("已停止".into()));
+    }
+
+    #[test]
+    fn visual_turns_keep_corrections_across_direct_calls_and_refresh_the_memo() {
+        let service = crate::live::Service::default();
+        let mut s = crate::live::Session::new(1, "编辑器".into());
+        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页","parallel":true}"#}]);
+        let turns = ["逐页查看标记", "略过封面", "继续"];
+        let mut previous = None;
+        for text in turns {
+            s.queue_turn("mic", text.into(), None, super::super::omni_output(&output).0);
+            s.apply_ready();
+            if let Some(run) = previous { s.finish(run, Err("已中断".into())); }
+            previous = s.poll();
+        }
+        let run = previous.unwrap();
+        assert_eq!(run.goal, "继续");
+        s.finish_memo(Some(vec!["逐页查看标记".into()]));
+        s.finish_memo(None);
+        service.0.lock().unwrap().session = Some(s);
+        let mut state = visual_state(&run.goal, &[], &Value::Null, "", &[]);
+        add_user_context(&service, &run.key, &mut state);
+        for (i, text) in turns.iter().enumerate() {
+            assert_eq!(state["用户原话（时间正序）"][i]["text"], *text);
+        }
+        assert_eq!(state["会话备忘录"], json!([]));
+        let memo = "逐页查看标记，略过封面";
+        service.0.lock().unwrap().session.as_mut().unwrap().finish_memo(Some(vec![memo.into()]));
+        add_user_context(&service, &run.key, &mut state);
+        assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(memo));
+        let mut review = completion_state(&run.goal, &[], "已翻页", Ok(vec![]));
+        add_user_context(&service, &run.key, &mut review);
+        assert_eq!(review["用户原话（时间正序）"], state["用户原话（时间正序）"]);
+        assert_eq!(review["会话备忘录"], json!([memo]));
+    }
 
     #[test]
     fn task_state_keeps_the_actual_sequence_and_requested_targets() {
@@ -630,7 +697,7 @@ mod tests {
                 "control":{"label":"输入框","code":n}});
             history.push(receipt.clone());
             let state = visual_state(goal, &history, &receipt, "记录中", &[]);
-            assert_eq!(state["用户要求"], goal);
+            assert_eq!(state["本轮目标"], goal);
             assert_eq!(state["上次操作回执"], receipt);
             assert_eq!(state["上次进度报告"], "记录中");
             let steps = state["输入记录（时间正序）"].as_array().unwrap();
@@ -664,7 +731,7 @@ mod tests {
         let click = json!({"tool":"click","args":{"name":"画笔工具"},"control":{"label":"画笔"},"result":"已发送"});
         let report = "已选中画笔，画布仍为空白";
         let state = completion_state("画一个手柄", &[click], report, Err("窗口已变化".into()));
-        assert_eq!(state["用户要求"], "画一个手柄");
+        assert_eq!(state["本轮目标"], "画一个手柄");
         assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
         assert_eq!(state["执行报告"], report);
         assert_eq!(state["画面读取失败"], "窗口已变化");

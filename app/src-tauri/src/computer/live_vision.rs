@@ -397,8 +397,9 @@ impl Vision {
         }
     }
 
+    // None means name resolution finished without a target. No input was sent.
     pub(crate) async fn input(&self, app: &tauri::AppHandle, key: &str, stop: &AtomicBool,
-        desktop: &mut super::OmniDesktop<'_>, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<String, String>
+        desktop: &mut super::OmniDesktop<'_>, goal: &str, call: &mut crate::live::realtime::DirectCall) -> Result<Option<String>, String>
     {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
@@ -433,7 +434,8 @@ impl Vision {
                     Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
                 }
             }
-            let selected = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?;
+            let Some(selected) = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?
+                else { return Ok(None) };
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
@@ -448,7 +450,7 @@ impl Vision {
                 Trace::run(Some(key)).event("omni_dispatch", json!({
                     "tool":"click","scope":"taskbar","duration_ms":dispatch.elapsed().as_millis(),"ok":result.is_ok()
                 }));
-                return result;
+                return result.map(Some);
             }
             #[cfg(not(windows))]
             let _ = selected;
@@ -459,7 +461,7 @@ impl Vision {
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
         }));
         if outcome.ok && call.name == "scroll" { crate::live::scrolled(app, key, target); }
-        if outcome.ok { Ok(outcome.text) } else { Err(outcome.text) }
+        if outcome.ok { Ok(Some(outcome.text)) } else { Err(outcome.text) }
     }
 
     pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant)
