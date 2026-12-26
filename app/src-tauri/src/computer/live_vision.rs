@@ -369,12 +369,11 @@ impl Vision {
         Self::preview(target, geometry, image)
     }
 
-    // A direct action may have opened or dismissed a dialog. Read the new
-    // foreground without starting another click or encoding a preview.
-    pub(crate) async fn foreground_text(&self) -> Result<Vec<ocr::Line>, String> {
+    // A direct action may have opened or dismissed a dialog.
+    pub(crate) async fn foreground_image(&self) -> Result<String, String> {
         let target = platform::foreground_window().filter(|w| w.pid != i64::from(std::process::id()))
             .ok_or("没有可读取的前台窗口")?;
-        self.read_frame(target, Some(Instant::now()), |_, image, _, _| screen_text(&image)).await
+        self.next_frame(target, Instant::now()).await.map(|(image, _)| image)
     }
 
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {

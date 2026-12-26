@@ -289,36 +289,39 @@ fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value
     }
 }
 
-fn completion_state(goal: &str, receipts: &[Value], report: &str, text: Result<Vec<String>, String>) -> Value {
-    let mut state = task_state(goal, receipts);
+fn completion_state(mut state: Value, report: &str, image: Result<String, String>) -> Value {
     state["执行报告"] = json!(report);
-    match text {
-        Ok(lines) => state["操作后的前台画面OCR"] = json!(lines),
-        Err(error) => state["画面读取失败"] = json!(error),
+    match image {
+        Ok(jpeg) => json!([
+            {"type":"text","text":state.to_string()},
+            {"type":"image","image_url":format!("data:image/jpeg;base64,{jpeg}")}
+        ]),
+        Err(error) => {
+            state["画面读取失败"] = json!(error);
+            Value::String(state.to_string())
+        }
     }
-    state
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 async fn review_completion(
     app: &tauri::AppHandle, key: &str, stop: &std::sync::atomic::AtomicBool, goal: &str,
-    receipts: &[Value], report: &str, read: Option<crate::computer::live_vision::ClickRead>,
+    receipts: &[Value], report: &str, image: Option<String>,
 ) -> Result<Option<String>, String> {
     let trace = crate::live::trace::Trace::run(Some(key));
     let started = std::time::Instant::now();
     let check = async {
         let st = app.state::<crate::App>();
         let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned().ok_or("未配置 SystemOne")?;
-        let lines = match read {
-            Some(read) => read.text.await.map_err(|e| e.to_string())?.map(|(lines, _)| lines),
-            None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_text().await,
+        let image = match image {
+            Some(jpeg) => Ok(jpeg),
+            None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_image().await,
         };
-        let text = lines.map(|lines| lines.into_iter().map(|l| l.text).collect());
-        let mut state = completion_state(goal, receipts, report, text);
+        let mut state = task_state(goal, receipts);
         add_user_context(&app.state::<crate::live::Service>(), key, &mut state);
         let question = ("completion", "结合用户要求（语音转写可能有同音字）、实际操作、执行报告和画面，用户的要求是否全部完成？",
             json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
-        let answer = st.llm.system_choices(&route, trace, &[question], Value::String(state.to_string())).await?;
+        let answer = st.llm.system_choices(&route, trace, &[question], completion_state(state, report, image)).await?;
         Ok::<_, String>(answer["completion"].clone())
     };
     let verdict = tokio::select! {
@@ -410,8 +413,8 @@ pub(crate) async fn local(
     let silence = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])});
     loop {
         live::wait_dispatch(app, key).await?;
-        if let Some((result, read)) = review.take() {
-            let Some(feedback) = review_completion(app, key, stop, goal, desktop.history, &result, read).await? else {
+        if let Some((result, image)) = review.take() {
+            let Some(feedback) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? else {
                 return Ok(Report { result, delegate: None });
             };
             progress = feedback;
@@ -505,7 +508,7 @@ pub(crate) async fn local(
             return Ok(Report { result, delegate: None });
         }
         if let Some(result) = final_message(&response["output"]) {
-            review = Some((result, read));
+            review = Some((result, Some(image)));
             continue;
         }
         for item in response["output"].as_array().into_iter().flatten() {
@@ -676,8 +679,10 @@ mod tests {
         service.0.lock().unwrap().session.as_mut().unwrap().finish_memo(Some(vec![memo.into()]));
         add_user_context(&service, &run.key, &mut state);
         assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(memo));
-        let mut review = completion_state(&run.goal, &[], "已翻页", Ok(vec![]));
+        let mut review = task_state(&run.goal, &[]);
         add_user_context(&service, &run.key, &mut review);
+        let payload = completion_state(review, "已翻页", Ok("jpeg".into()));
+        let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(review["用户原话（时间正序）"], state["用户原话（时间正序）"]);
         assert_eq!(review["会话备忘录"], json!([memo]));
     }
@@ -701,8 +706,11 @@ mod tests {
         assert_eq!(inputs[3]["实际目标"], "返回");
         assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains("翻到第二页再返回"));
 
-        let review = completion_state("翻到第二页再返回", &receipts, "已返回", Ok(vec!["第 1 页".into()]));
-        assert_eq!(review["操作后的前台画面OCR"], json!(["第 1 页"]));
+        let payload = completion_state(state.clone(), "已返回", Ok("YWJj".into()));
+        assert_eq!(payload[1], json!({"type":"image","image_url":"data:image/jpeg;base64,YWJj"}));
+        let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(review["执行报告"], "已返回");
+        assert!(review.get("操作后的前台画面OCR").is_none());
         assert_eq!(review["输入记录（时间正序）"], *inputs);
     }
 
@@ -745,10 +753,11 @@ mod tests {
     }
 
     #[test]
-    fn single_input_review_keeps_the_goal_and_progress_even_without_screen_text() {
+    fn single_input_review_keeps_the_goal_and_progress_when_capture_fails() {
         let click = json!({"tool":"click","args":{"name":"画笔工具"},"control":{"label":"画笔"},"result":"已发送"});
         let report = "已选中画笔，画布仍为空白";
-        let state = completion_state("画一个手柄", &[click], report, Err("窗口已变化".into()));
+        let payload = completion_state(task_state("画一个手柄", &[click]), report, Err("窗口已变化".into()));
+        let state: Value = serde_json::from_str(payload.as_str().unwrap()).unwrap();
         assert_eq!(state["本轮目标"], "画一个手柄");
         assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
         assert_eq!(state["执行报告"], report);
