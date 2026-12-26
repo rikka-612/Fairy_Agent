@@ -1603,7 +1603,7 @@ async fn execute_loop(
                     msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
             }
-            if let Some(early) = parallel.take() && !dialog && snapshot.is_some()
+            if let Some(early) = parallel.take() && (early.omni_failed || !dialog && snapshot.is_some())
                 && let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await
             {
                 // All Qwen actions were already accounted for in the prefix.

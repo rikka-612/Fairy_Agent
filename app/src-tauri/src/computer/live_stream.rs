@@ -26,6 +26,7 @@ pub(super) struct Parallel {
     request: Flight,
     destination: Option<String>,
     started: Instant,
+    pub(super) omni_failed: bool,
 }
 
 impl Parallel {
@@ -49,7 +50,7 @@ impl Parallel {
         let menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         let prompt = format!("你是执行 Agent。{origin}交接时框架会自动读取最新窗口画面和控件。\
             请预先给出以此为起点可以确定且不依赖新画面的实际工具调用。可以预写一系列操作，包含千问可能做的部分和交接后的部分。\
-            交接时会根据实际回执移除已完成的前缀，直接发送余下步骤。run_steps 中每个动作可单独列为一步。\
+            交接时会根据实际回执移除已完成的前缀，直接发送余下步骤。千问操作失败时，预写和回执会交给你判断。run_steps 中每个动作可单独列为一步。\
             若需要新画面才能确定，用文字说明。");
         input.push(json!({"role":"user","content":prompt}));
         let started = Instant::now();
@@ -57,26 +58,29 @@ impl Parallel {
             json!({"actions":run.direct.calls.len()}), || json!({"messages":input}));
         let request = Flight::start(app.clone(), run.key.clone(), checkpoint.generation + 1, 0,
             input, menu, ModelErrors::default().channel(), checkpoint.todo.responsive);
-        Self { request, destination: destination.map(live_window::key), started }
+        Self { request, destination: destination.map(live_window::key), started, omni_failed: false }
     }
 
     pub async fn join(mut self, trace: Trace<'_>, target: &str, window: Option<super::WindowTarget>,
         messages: &mut Vec<Value>, history: &[Value]) -> Option<Outcome>
     {
-        // A slow switch can still benefit from the draft after the first frame.
-        if self.destination.is_none() && !self.request.job.is_finished() {
+        if !self.omni_failed && self.destination.is_none() && !self.request.job.is_finished() {
             trace.event("executor_parallel_superseded", json!({"elapsed_ms":self.started.elapsed().as_millis()}));
             return None;
         }
         let waiting = Instant::now();
         let mut out = self.request.next(true, trace).await;
-        if let Outcome::Tools { calls, .. } = &out {
-            trace.record("executor_parallel_draft", json!({"calls":calls.len()}), || json!({
-                "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()
-            }));
+        if let Outcome::Tools { calls, content, .. } = &out {
+            let draft = json!({"text":content,
+                "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()});
+            if self.omni_failed {
+                messages.push(json!({"role":"user","content":format!(
+                    "（系统）这是你收到千问回执前的预写，框架未发送这些调用。请结合实际回执和当前状态判断哪些步骤仍适用。\n{draft}")}));
+            }
+            trace.record("executor_parallel_draft", json!({"calls":calls.len()}), || draft);
         }
         let skipped = match &mut out {
-            Outcome::Tools { calls, response_items, .. } if window.is_some_and(live_window::visible) => {
+            Outcome::Tools { calls, response_items, .. } if !self.omni_failed && window.is_some_and(live_window::visible) => {
                 let matched = remaining(calls, self.destination.as_deref(), target, history);
                 if matched.is_some_and(|n| n > 0) {
                     // The provider's original envelope still contains the completed prefix.
@@ -363,26 +367,57 @@ mod tests {
         assert_eq!(calls[0].json()["steps"], json!(&steps[1..]));
     }
 
-    #[tokio::test]
-    async fn only_an_app_switch_waits_for_a_late_parallel_result() {
-        for destination in [Some("chrome"), None] {
-            // On the current-thread runtime this job cannot finish before join yields.
-            let request = Flight {
+    // On the current-thread runtime this job cannot finish before join yields.
+    fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
+        Parallel {
+            request: Flight {
                 rx: watch::channel(None).1,
-                job: tokio::spawn(async { (Outcome::Answer("需要新画面".into()), Instant::now()) }),
+                job: tokio::spawn(async move { (out, Instant::now()) }),
                 released: 0,
                 first: None,
                 done: false,
-            };
-            let early = Parallel {
-                request,
-                destination: destination.map(str::to_owned),
-                started: Instant::now(),
-            };
+            },
+            destination: destination.map(str::to_owned),
+            started: Instant::now(),
+            omni_failed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_handoff_only_waits_for_a_late_switch_draft() {
+        for destination in [Some("chrome"), None] {
+            let early = pending_draft(destination, Outcome::Answer("需要新画面".into()));
             let mut messages = Vec::new();
             assert!(early.join(Trace::run(None), "Chrome", None, &mut messages, &[]).await.is_none());
             assert_eq!(messages.len(), usize::from(destination.is_some()));
         }
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_gives_the_agent_the_receipts_and_whole_late_draft_without_dispatch() {
+        let mut cp = super::super::LiveCheckpoint::default();
+        cp.receive("查找并打开记录", None);
+        cp.todo.omni_receipts = vec![
+            json!({"tool":"click","args":{"name":"查找"},"ok":true,"result":"已点击"}),
+            json!({"tool":"click","args":{"name":"打开"},"ok":false,"result":"没有匹配的控件"}),
+        ];
+        cp.prepare(vec![json!({"role":"system","content":"rules"})]);
+        let args = json!({"steps":[{"click":{"name":"查找"}},{"click":{"name":"打开"}}],"observe":true});
+        let mut early = pending_draft(None, Outcome::Tools {
+            calls: vec![batch(args.clone())],
+            content: "操作草稿".into(),
+            reasoning: String::new(),
+            response_items: vec![],
+        });
+        early.omni_failed = true;
+        assert!(early.join(Trace::run(None), "桌面", None, &mut cp.messages, &cp.todo.omni_receipts).await.is_none());
+        let input = super::super::live_prompt::project(&cp.messages, Default::default(), None, false, None);
+        assert_eq!(input[3]["content"], cp.todo.omni_receipts[0].to_string());
+        assert_eq!(input[5]["content"], cp.todo.omni_receipts[1].to_string());
+        assert_eq!(input[6]["role"], "user");
+        let draft = input[6]["content"].as_str().unwrap();
+        assert!(draft.contains("未发送"));
+        assert!(draft.contains(&json!({"text":"操作草稿","calls":[{"tool":"run_steps","args":args}]}).to_string()));
     }
 
     #[test]

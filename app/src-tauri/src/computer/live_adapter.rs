@@ -297,7 +297,6 @@ pub(crate) async fn run_live(
             break summary;
         }
         if !preview && run.checkpoint.launch_preview {
-            parallel = None;
             current = "桌面".into();
             window = None;
             continue;
@@ -414,8 +413,14 @@ async fn run_segment(
             Ok(Some(result)) => return Ok(result),
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
             Err(error) => {
-                *parallel = None;
-                run.checkpoint.todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
+                if let Some(draft) = parallel {
+                    draft.omni_failed = true;
+                }
+                // prepare() includes action failures. Transport errors have no tool receipt.
+                let todo = &mut run.checkpoint.todo;
+                if !todo.omni_receipts.last().is_some_and(|r| r["ok"] == false) {
+                    todo.shared.push_str(&format!("\n本次千问操作失败：{error}\n"));
+                }
                 Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));
             }
             Ok(None) => {}
@@ -426,7 +431,7 @@ async fn run_segment(
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
-            *parallel = None;
+            parallel.take_if(|draft| !draft.omni_failed);
             switched = front.and_then(|w| front_binding(Some(w)));
             // The previous application can have closed or lost focus to the desktop.
             window = None;
