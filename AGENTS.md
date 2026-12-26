@@ -23,3 +23,19 @@
 提交后按 [.agents/rules/misaka-sync.md](.agents/rules/misaka-sync.md) 检查 misaka。在线时同步到本次提交，增量编译并在用户的 Windows 交互桌面启动最新版 Fairy。离线时保留本地提交，明确说明尚未部署，下次在线时一并同步。
 
 真实场景测试默认在 Desktop（`desktop-5cs9sup`）的交互桌面进行。misaka 只做版本同步、增量编译、启动确认和用户要求的日志检查。不要在 misaka 上运行验收任务。
+
+## Desktop 的 SSH 连接
+
+用户已授权本仓库的 Desktop 测试使用 SSH。新对话直接从这台 Mac 连接 `arpes@desktop-5cs9sup`（端口 22），无需重复询问连接方式或登录许可。省略 `arpes@` 会误用 Mac 用户名 `rikka`。
+
+这台 Mac 上已验证的是密码登录配合 OpenSSH 连接复用。主连接空闲 25 分钟后会退出。新对话可以先检查同一连接，失效时沿用本项目「测试 Agent 交接与预写步骤」对话中已获授权的登录方式建立主连接。仅用 `BatchMode=yes` 测试直连会跳过密码认证。密码不写入仓库或输出。
+
+```sh
+host=arpes@desktop-5cs9sup
+sock="$HOME/.ssh/rikka-desktop.sock"
+ssh -S "$sock" -O check "$host" 2>/dev/null ||
+  ssh -M -S "$sock" -o ControlPersist=25m -o ConnectTimeout=8 -fnNT "$host"
+ssh -S "$sock" "$host" 'hostname && whoami && query session'
+```
+
+`scp` 和 `sftp` 用 `-o ControlPath="$sock"` 复用连接。SSH 命令运行在 Windows Session 0。需要操作界面时，通过交互式计划任务（`/IT`）在 `arpes` 的活动 console 会话运行，实测为 Session 1。
