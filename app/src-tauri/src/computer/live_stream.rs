@@ -33,7 +33,7 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str) -> Self {
         let checkpoint = &run.checkpoint;
         let pending = Value::Array(run.direct.calls.iter()
-            .map(|c| json!({"tool":c.name,"args":c.args})).collect());
+            .map(|c| json!({"tool":c.name,"args":c.recorded_args()})).collect());
         let destination = run.direct.calls.first().and_then(|c| c.args["app_name"].as_str());
         let target = destination.unwrap_or(current);
         let (mut input, mut tools) = desktop_request(target, &run.goal,
@@ -354,6 +354,13 @@ mod tests {
             let mut plan = vec![batch(json!({"steps":[first,next]}))];
             assert_eq!(remaining(&mut plan, None, "窗口", std::slice::from_ref(&done)), None);
         }
+    }
+
+    #[test]
+    fn equal_numbers_in_a_pixel_draft_and_a_normalized_click_are_different_positions() {
+        let history = [json!({"tool":"click","args":{"x":500,"y":500,"coordinate_space":"画面归一化 0..1000"},"ok":true})];
+        let mut calls = vec![batch(json!({"steps":[{"click":{"x":500,"y":500}},{"click":{"name":"详情"}}]}))];
+        assert_eq!(remaining(&mut calls, None, "窗口", &history), None);
     }
 
     #[test]

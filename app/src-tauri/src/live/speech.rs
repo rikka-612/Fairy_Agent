@@ -527,7 +527,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy，可按文字或语义描述点击、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键，或通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}");
+            let next = format!("你是 Fairy。{}也可通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}", realtime::DESKTOP_ACTIONS);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -779,7 +779,6 @@ mod tests {
         let mut turn = OmniTurn {
             item: "previous".into(),
             read: Some(crate::computer::live_vision::ClickRead {
-                #[cfg(windows)]
                 image: std::sync::Arc::new(image::DynamicImage::new_rgba8(1, 1)),
                 target: crate::computer::WindowTarget::DESKTOP,
                 geometry: crate::computer::WindowGeometry { rect: (0.,0.,800.,600.), scale: 1. },
@@ -823,7 +822,7 @@ mod tests {
             let mut names = settings["session"]["tools"].as_array().unwrap().iter()
                 .map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
             names.sort();
-            assert_eq!(names, ["click","press_key","scroll","switch_app","type_text","update_tasks"]);
+            assert_eq!(names, ["click","drag","press_key","scroll","switch_app","type_text","update_tasks"]);
         }
         assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
         assert!(realtime::local_settings(&json!({"用户要求":"本轮目标"}))["session"]["turn_detection"].is_null());
@@ -855,6 +854,7 @@ mod tests {
         let local = realtime::local_settings(&json!({"用户要求":"目标"}));
         for (i, (name, params)) in [
             ("click", json!({"name":"目录"})),
+            ("drag", json!({"from_x":80,"from_y":312,"to_x":950,"to_y":636,"hold_ms":460})),
             ("scroll", json!({"direction":"down","amount":2})),
             ("switch_app", json!({"app_name":"Chrome"})),
             ("type_text", json!({"text":" 你好，Fairy ","replace":true,"press_enter":false})),
@@ -986,7 +986,8 @@ mod tests {
 
     #[test]
     fn omni_invalid_actions_never_reach_the_task_queue() {
-        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3,"y":20}"#), ("click",r#"{"name":" "}"#),
+        for (name,args) in [("scroll","{}"), ("click",r#"{"x":3}"#), ("click",r#"{"name":" "}"#),
+            ("drag",r#"{"from_x":3,"from_y":4,"to_x":5}"#),
             ("switch_app","{}"), ("switch_app",r#"{"app_name":" "}"#), ("run_steps","{}"), ("type_text","{}")] {
             let calls = json!([{"type":"function_call","name":name,"arguments":args,"call_id":"bad"}]);
             let (changes, receipts) = omni_output(&calls);

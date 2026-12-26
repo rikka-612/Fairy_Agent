@@ -3072,6 +3072,25 @@ mod tests {
     }
 
     #[test]
+    fn omni_click_and_drag_match_live_pixels_on_an_offset_scaled_window() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry = WindowGeometry { rect: (-2400., 125., 3200., 2000.), scale: 2. };
+        obs.capture.bound_pixels = Some((1600, 1000));
+        let geometry = pointer_geometry(&obs, obs.geometry);
+        let mut pixels = json!({"points":[[400,625],[1200,375]]});
+        crate::computer::live_batch::from_pixels("drag", &mut pixels, obs.live_size());
+        let path = screen_path(&pixels["points"], geometry).unwrap();
+        let drag = json!({"from_x":250,"from_y":625,"to_x":750,"to_y":375});
+        let click = json!({"x":250,"y":625});
+        assert_eq!(path, [(-1600.,1375.), (0.,875.)]);
+        assert_eq!(point("click",&click,geometry,"x","y").unwrap(), path[0]);
+        assert_eq!(point("drag",&drag,geometry,"from_x","from_y").unwrap(), path[0]);
+        assert_eq!(point("drag",&drag,geometry,"to_x","to_y").unwrap(), path[1]);
+        assert_eq!(obs.screenshot_point(path[0]), (400,625));
+        assert_eq!(obs.screenshot_point(path[1]), (1200,375));
+    }
+
+    #[test]
     fn live_preview_maps_the_same_point_to_driver_and_screen() {
         let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         obs.geometry.rect = (-1500., 30., 2400., 1350.);

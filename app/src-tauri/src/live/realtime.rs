@@ -21,12 +21,15 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
     connect_async_with_config(request, None, true).await.map(|r| r.0).map_err(|e| e.to_string())
 }
 
+pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键。点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
+
 fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"按目标文字或语义描述点击，返回操作回执。",
+        "name":"click","description":"优先用 name 匹配控件、OCR 文字或图标。无法匹配目标时再用归一化坐标 x、y 点击。",
         "parameters":{"type":"object","properties":{
-            "name":{"type":"string","description":"目标上显示的文字，或图标的含义"}
-        },"required":["name"]}
+            "name":{"type":"string","description":"目标上显示的文字，或图标的含义"},
+            "x":{"type":"number"},"y":{"type":"number"}
+        }}
     }})
 }
 
@@ -50,6 +53,14 @@ fn switch_app() -> Value {
 }
 
 pub(super) fn desktop_tools() -> Vec<Value> {
+    let drag = json!({"type":"function","function":{
+        "name":"drag","description":"从归一化坐标 (from_x, from_y) 按下鼠标左键，拖到 (to_x, to_y) 后松开。",
+        "parameters":{"type":"object","properties":{
+            "from_x":{"type":"number"},"from_y":{"type":"number"},
+            "to_x":{"type":"number"},"to_y":{"type":"number"},
+            "hold_ms":crate::computer::hold_ms_schema()
+        },"required":["from_x","from_y","to_x","to_y"]}
+    }});
     let text = json!({"type":"function","function":{
         "name":"type_text","description":"在当前焦点输入文字。",
         "parameters":{"type":"object","properties":{
@@ -68,7 +79,7 @@ pub(super) fn desktop_tools() -> Vec<Value> {
     if cfg!(windows) {
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    vec![click(), scroll(), switch_app(), text, key]
+    vec![click(), drag, scroll(), switch_app(), text, key]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -98,16 +109,8 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
     let action = args["action"].as_object().filter(|a| a.len() == 1)
         .ok_or("action 需要一个动作及参数")?;
     let (name, params) = action.iter().next().unwrap();
-    let call = if name == "click" && params["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
-        if !params["x"].is_number() || !params["y"].is_number() {
-            return Err("点击需要目标名称或完整的截图坐标 x、y".into());
-        }
-        let mut point = json!({"x":params["x"],"y":params["y"]});
-        if cfg!(windows) && let Some(hold) = params.get("hold_ms") { point["hold_ms"] = hold.clone(); }
-        DirectCall::new("click", point)
-    } else {
-        desktop_call(name, params)?.ok_or("未知的桌面动作")?
-    };
+    let mut call = desktop_call(name, params)?.ok_or("未知的桌面动作")?;
+    call.executor_pixels = call.args["x"].is_number();
     Ok((condition, call))
 }
 
@@ -120,6 +123,7 @@ pub(crate) struct Direct {
 pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
+    pub(crate) executor_pixels: bool,
     pub(super) parallel: bool,
     pub control: Option<Value>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -133,6 +137,15 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = match item["name"].as_str().unwrap_or_default() {
+        "drag" => {
+            let mut params = json!({});
+            for axis in ["from_x","from_y","to_x","to_y"] {
+                if !args[axis].is_number() { return Err(format!("拖拽需要坐标 {axis}")); }
+                params[axis] = args[axis].clone();
+            }
+            if let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
+            DirectCall::new("drag", params)
+        }
         "type_text" => {
             let text = args["text"].as_str().ok_or("缺少输入文字 text")?;
             let mut params = json!({"text":text});
@@ -172,8 +185,13 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
         "click" => {
-            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击缺少目标文字或描述")?;
-            let mut params = json!({"name":label});
+            let mut params = if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                json!({"name":label})
+            } else if args["x"].is_number() && args["y"].is_number() {
+                json!({"x":args["x"],"y":args["y"]})
+            } else {
+                return Err("点击需要目标名称或完整的坐标 x、y".into());
+            };
             if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
             ("click", params)
         }
@@ -333,8 +351,8 @@ pub(super) fn local_settings(state: &Value) -> Value {
         },"required":["result"]}
     }}));
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。你可按文字或语义描述点击、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键，每次会收到回执和新画面。\
-            你无法指定点击坐标或拖动鼠标。执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
+        format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}每次会收到回执和新画面。\
+            执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面判断实际进展、下一步你还能做什么来推进任务，以及何时交接。\
             update_tasks 可以报告进度继续看画面，handoff=true 会把当前情况和操作记录交给执行 Agent 继续处理。\
@@ -501,10 +519,20 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, parallel: false, control: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, parallel: false, control: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
+    }
+
+    // The executor plans in screenshot pixels. Keep units with the recorded
+    // arguments so equal numbers in different spaces are not the same action.
+    pub(crate) fn recorded_args(&self) -> Value {
+        let mut args = self.args.clone();
+        if args["x"].is_number() || args["from_x"].is_number() {
+            args["coordinate_space"] = json!(if self.executor_pixels { "截图像素" } else { "画面归一化 0..1000" });
+        }
+        args
     }
 
     // Keep listening to the microphone while the desktop writer is busy.
@@ -544,7 +572,7 @@ impl DirectCall {
         let text = match &result {
             Ok(t) | Err(t) => t,
         };
-        let mut value = json!({"tool":self.name,"args":self.args,"ok":ok,"result":text});
+        let mut value = json!({"tool":self.name,"args":self.recorded_args(),"ok":ok,"result":text});
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);
         }
@@ -702,16 +730,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_executor_can_supply_a_point_and_a_named_target_takes_precedence() {
+    fn direct_points_are_normalized_and_only_executor_points_are_pixels() {
         let mut point = json!({"x":320,"y":120});
         if cfg!(windows) { point["hold_ms"] = json!(525); }
         let args = json!({"condition":"预览可见","action":{"click":point}});
-        assert_eq!(delegation(&args).unwrap().1.args, point);
+        let delegated = delegation(&args).unwrap().1;
+        assert!(delegated.executor_pixels);
+        assert_eq!(delegated.args, point);
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120,"hold_ms":525}}});
         let mut expected = json!({"name":"下载"});
         if cfg!(windows) { expected["hold_ms"] = json!(525); }
         assert_eq!(delegation(&named).unwrap().1.args, expected);
-        assert!(direct_call(&json!({"name":"click","arguments":point.to_string()})).is_err());
+        let direct = direct_call(&json!({"name":"click","arguments":point.to_string()})).unwrap().unwrap();
+        assert!(!direct.executor_pixels);
+        assert_eq!(direct.args, point);
+        assert_ne!(direct.recorded_args(), delegated.recorded_args());
+        assert_eq!(direct.recorded_args()["coordinate_space"], "画面归一化 0..1000");
     }
 
     #[test]
@@ -748,11 +782,15 @@ mod tests {
         };
         let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
         assert_eq!(click.args, json!({"name":"右侧的预览"}));
+        assert_eq!(click.recorded_args(), click.args);
         let scroll = call("scroll", json!({"direction":"down","x":2,"y":3}));
         assert_eq!(scroll.args, json!({"direction":"down"}));
         let switch = call("switch_app", json!({"app_name":" Chrome ","window_id":3,"maximize":true}));
         assert_eq!(switch.args, json!({"app_name":"Chrome"}));
-        for schema in [super::click(), super::scroll(), super::switch_app()] {
+        let params = &super::click()["function"]["parameters"];
+        assert!(!params["required"].as_array().is_some_and(|a| a.contains(&json!("name"))));
+        for field in ["name","x","y"] { assert!(params["properties"][field].is_object()); }
+        for schema in [super::scroll(), super::switch_app()] {
             let properties = &schema["function"]["parameters"]["properties"];
             assert!(properties.get("x").is_none() && properties.get("y").is_none());
         }

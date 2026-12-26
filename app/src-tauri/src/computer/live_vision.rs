@@ -21,9 +21,7 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
-const OMNI_EDGE: u32 = 1024;
-// On a fresh Omni turn with normal video aggregation, 1024×32 is rejected.
-// Pad the short side to 40 px without stretching the window content.
+// Keep the working 1024×40 aspect ratio. Omni rejects 1600×40 but accepts 1600×63.
 const OMNI_MIN_EDGE: u32 = 40;
 // The 256 KiB limit applies to the Base64 payload.
 const OMNI_JPEG_BYTES: usize = 256 * 1024 / 4 * 3;
@@ -45,7 +43,7 @@ impl ClickFrame {
     pub(crate) fn dimensions(&self) -> Value {
         let (w, h) = (self.image.width(), self.image.height());
         let (cw, ch) = omni_canvas(w, h);
-        let (pw, ph) = scaled_size(cw, ch, OMNI_EDGE);
+        let (pw, ph) = scaled_size(cw, ch, FRAME_EDGE);
         let mut fields = json!({"source_px":[w,h],"preview_px":[pw,ph]});
         if let Some(info) = &self.compression { fields["compression"] = info.clone(); }
         fields
@@ -53,7 +51,6 @@ impl ClickFrame {
 }
 
 pub(crate) struct ClickRead {
-    #[cfg(windows)]
     pub(crate) image: Arc<DynamicImage>,
     pub(crate) controls: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
     pub(crate) text: tokio::task::JoinHandle<Result<(Vec<ocr::Line>, u128), String>>,
@@ -124,8 +121,16 @@ fn scaled_size(w: u32, h: u32, edge: u32) -> (u32, u32) {
 }
 
 fn omni_canvas(w: u32, h: u32) -> (u32, u32) {
-    let min = (w.max(h).max(OMNI_EDGE) * OMNI_MIN_EDGE).div_ceil(OMNI_EDGE);
+    let min = OMNI_MIN_EDGE.max((w.max(h) * OMNI_MIN_EDGE).div_ceil(1024));
     (w.max(min), h.max(min))
+}
+
+// Normalized coordinates already match the driver. Only padding changes their span.
+fn unpad_omni(tool: &str, args: &mut Value, w: u32, h: u32) {
+    let (cw, ch) = omni_canvas(w, h);
+    if (cw, ch) != (w, h) {
+        super::live_batch::scale_coordinates(tool, args, [cw as f64 / w as f64, ch as f64 / h as f64]);
+    }
 }
 
 pub(super) fn frame_size(image: &DynamicImage) -> (u32, u32) {
@@ -375,7 +380,6 @@ impl Vision {
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame) -> ClickRead {
         use tauri::Manager;
         let ClickFrame { target, geometry, image, .. } = frame;
-        #[cfg(windows)]
         let original = image.clone();
         let text = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
@@ -388,7 +392,6 @@ impl Vision {
             tokio::spawn(async move { driver.click_controls(target, &stop).await })
         });
         ClickRead {
-            #[cfg(windows)]
             image: original,
             target, geometry, text, controls,
         }
@@ -405,13 +408,17 @@ impl Vision {
         } else { call.name };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(tool):call.args}],"observe":false});
         let current;
-        let obs = if call.args["x"].is_number() {
+        let obs = if call.executor_pixels {
             // The executor's screenshot defines the click, independent of the watcher's preview.
             let frame = desktop.frame.ok_or("没有执行 Agent 的窗口截图，操作未发送")?;
             super::live_batch::from_pixels("run_steps", &mut args, frame.live_size());
             frame
         } else {
             current = super::Observation::window(target)?;
+            // Only the first action in a response owns the original frame.
+            let (_, _, w, h) = current.geometry.rect;
+            let (w, h) = call.read.as_ref().map_or((w as u32, h as u32), |r| (r.image.width(), r.image.height()));
+            unpad_omni(tool, &mut args["steps"][0][tool], w, h);
             &current
         };
         if let Some(click) = args["steps"][0]["click"].as_object_mut() {
@@ -478,7 +485,7 @@ impl Vision {
         } else {
             image.as_ref()
         };
-        let compress = |quality| encode_jpeg(source, OMNI_EDGE, quality)
+        let compress = |quality| encode_jpeg(source, FRAME_EDGE, quality)
             .ok_or_else(|| format!("千问画面 JPEG 编码失败，原图 {w}×{h}"));
         let mut jpeg = compress(None)?;
         let original = jpeg.len();
@@ -920,13 +927,13 @@ mod tests {
     #[test]
     fn large_omni_preview_fits_the_wire_limit_without_losing_resolution() {
         let mut bits = 1u32;
-        let pixels = image::RgbaImage::from_fn(1024, 576, |_, _| {
+        let pixels = image::RgbaImage::from_fn(1920, 1080, |_, _| {
             bits = bits.wrapping_mul(1664525).wrapping_add(1013904223);
             let [_, r, g, b] = bits.to_le_bytes();
             image::Rgba([r, g, b, 255])
         });
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
-        let g = WindowGeometry { rect: (0.,0.,1024.,576.), scale: 1. };
+        let g = WindowGeometry { rect: (0.,0.,1920.,1080.), scale: 1. };
         let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone()).unwrap();
         let info = frame.compression.unwrap();
         assert!(info["original_jpeg_bytes"].as_u64().unwrap() > OMNI_JPEG_BYTES as u64);
@@ -934,7 +941,7 @@ mod tests {
         let jpeg = STANDARD.decode(payload).unwrap();
         assert_eq!(info["jpeg_bytes"], jpeg.len());
         let view = image::load_from_memory(&jpeg).unwrap();
-        assert_eq!((view.width(), view.height()), (1024, 576));
+        assert_eq!((view.width(), view.height()), (1600, 900));
         assert!(Arc::ptr_eq(&frame.image, &source));
     }
 
@@ -950,14 +957,26 @@ mod tests {
         assert!(v.speech_frame(WindowTarget { id: 10, ..w }).err().unwrap().contains("采样窗口与前台不同"));
         let (frame, original) = v.speech_frame(w).unwrap();
         assert!(Arc::ptr_eq(&source, &original.image));
-        assert_eq!(original.dimensions(), json!({"source_px":[3200,96],"preview_px":[1024,40]}));
+        assert_eq!(original.dimensions(), json!({"source_px":[3200,96],"preview_px":[1600,63]}));
         assert!(frame.len() <= 256 * 1024);
         let jpg = image::load_from_memory(&STANDARD.decode(frame).unwrap()).unwrap().to_luma8();
-        assert_eq!(jpg.dimensions(), (1024, 40));
-        assert!(jpg.get_pixel(512, 24)[0] > 240 && jpg.get_pixel(512, 36)[0] < 15);
+        assert_eq!(jpg.dimensions(), (1600, 63));
+        assert!(jpg.get_pixel(800, 38)[0] > 240 && jpg.get_pixel(800, 56)[0] < 15);
         assert_eq!((source.width(),source.height()), (3200,96));
         assert_eq!(omni_canvas(96, 3200), (125, 3200));
         assert_eq!(omni_canvas(3200, 2000), (3200, 2000));
+    }
+
+    #[test]
+    fn omni_points_only_account_for_padding_on_the_short_axis() {
+        let mut click = json!({"x":250,"y":400});
+        unpad_omni("click", &mut click, 3200, 2000);
+        assert_eq!(click, json!({"x":250,"y":400}));
+        unpad_omni("click", &mut click, 3200, 100);
+        assert_eq!(click, json!({"x":250.0,"y":500.0}));
+        let mut drag = json!({"from_x":400,"from_y":100,"to_x":600,"to_y":900,"hold_ms":350});
+        unpad_omni("drag", &mut drag, 100, 3200);
+        assert_eq!(drag, json!({"from_x":500.0,"from_y":100.0,"to_x":750.0,"to_y":900.0,"hold_ms":350}));
     }
 
     #[cfg(windows)]

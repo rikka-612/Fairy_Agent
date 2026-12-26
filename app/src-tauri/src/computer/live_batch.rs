@@ -37,7 +37,10 @@ pub(super) fn scale_points(points: &mut Value, scale: [f64; 2], integer: bool) {
 }
 
 pub(super) fn from_pixels(tool: &str, args: &mut Value, (w, h): (u32, u32)) {
-    let scale = [1000. / w as f64, 1000. / h as f64];
+    scale_coordinates(tool, args, [1000. / w as f64, 1000. / h as f64]);
+}
+
+pub(super) fn scale_coordinates(tool: &str, args: &mut Value, scale: [f64; 2]) {
     let convert = |fields: &mut serde_json::Map<String, Value>| {
         for (keys, factor) in [(["x", "from_x", "to_x", "w"], scale[0]), (["y", "from_y", "to_y", "h"], scale[1])] {
             for key in keys {

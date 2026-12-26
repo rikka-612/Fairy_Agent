@@ -22,7 +22,9 @@
 
 提交后按 [.agents/rules/misaka-sync.md](.agents/rules/misaka-sync.md) 检查 misaka。在线时同步到本次提交，增量编译并在用户的 Windows 交互桌面启动最新版 Fairy。离线时保留本地提交，明确说明尚未部署，下次在线时一并同步。
 
-真实场景测试默认在 Desktop（`desktop-5cs9sup`）的交互桌面进行。misaka 只做版本同步、增量编译、启动确认和用户要求的日志检查。不要在 misaka 上运行验收任务。
+真实场景测试默认在 Desktop（`desktop-5cs9sup`）的交互桌面进行。除下述密钥授权外，misaka 只做版本同步、增量编译、启动确认和用户要求的日志检查。不要在 misaka 上运行验收任务。
+
+用户已长期授权本仓库的千问实时接口验证通过 SSH 从 misaka 临时读取 `FAIRY_OMNI_API_KEY`，仅传给这台 Mac 上的验证进程使用，无需逐次询问。密钥只在进程内存中使用，不显示、不落盘、不写入日志或仓库。验证使用测试画面，misaka 不运行验证任务。
 
 ## Desktop 的 SSH 连接
 
