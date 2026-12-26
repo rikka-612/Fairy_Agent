@@ -230,7 +230,12 @@ impl Session {
     fn apply_voice(&mut self, mut d: Decision, turn: &mut Final) -> Option<String> {
         let current = self.current().map(|j| j.id);
         if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() && d.omni.is_none() {
-            d.changes.create.push(turn.text.clone());
+            if let Some(task) = d.direct.calls.iter().find_map(|call| call.reply_to_task) {
+                d.changes.task = Some(task);
+                d.changes.add.push(turn.text.clone());
+            } else {
+                d.changes.create.push(turn.text.clone());
+            }
             d.direct.standalone = !d.direct.calls.iter().any(|call| call.parallel);
             d.omni = Some(!d.direct.standalone);
         }
@@ -287,8 +292,12 @@ impl Session {
 fn omni_settings() -> Value {
     let mut tools = realtime::desktop_tools();
     for tool in &mut tools {
-        tool["function"]["parameters"]["properties"]["parallel"] = json!({
+        let props = &mut tool["function"]["parameters"]["properties"];
+        props["parallel"] = json!({
             "type":"boolean","description":"这是整句任务的第一步时填 true。你继续接收画面并操作，执行 Agent 同时预写后续步骤，交接后接手。省略时仅执行本次动作。"
+        });
+        props["reply_to_task"] = json!({
+            "type":"integer","description":"用户答复的问题所对应的任务编号。独立请求省略。"
         });
     }
     let list = |description: &str, kind: &str| json!({
@@ -521,7 +530,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy。{}也可通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。修改或继续已有任务时，必须根据对话和画面填写对应的 task 编号，包括已完成的任务。上下文 {context}", realtime::DESKTOP_ACTIONS);
+            let next = format!("你是 Fairy。{}也可通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::DESKTOP_ACTIONS);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -1261,6 +1270,24 @@ mod tests {
         assert!(text.contains("语音转写，可能存在识别错误") && text.contains("键盘输入"));
         assert!(text.contains("已打开邮箱页面") && !text.contains("清华邮箱的登录页"));
         assert_eq!(task.checkpoint.todo.items.pending(), "点击登录按钮");
+    }
+
+    #[test]
+    fn a_direct_action_can_carry_the_answer_back_to_the_task_that_asked() {
+        let (mut s, mut run) = start();
+        run.checkpoint.question = Some("保存为什么格式？".into());
+        s.finish(run, Ok("保存为什么格式？".into()));
+        let output = json!([{"type":"function_call","name":"click",
+            "arguments":r#"{"name":"PDF","reply_to_task":1,"parallel":true}"#}]);
+        let (decisions, _) = omni_output(&output);
+        s.queue_turn("mic", "用 PDF 格式".into(), None, decisions);
+        assert!(s.apply_ready().is_none());
+        let next = s.poll().unwrap();
+        assert_eq!(s.jobs.len(), 1);
+        assert!(s.question().is_empty());
+        assert!(next.goal.contains("保存这份文稿") && next.goal.contains("用 PDF 格式"));
+        assert!(next.omni);
+        assert_eq!(next.direct.calls[0].args, json!({"name":"PDF"}));
     }
 
     #[test]

@@ -412,8 +412,12 @@ async fn run_omni(
     let completion = (!observe).then(|| results.join("\n"));
     let report = realtime::local(app, &run.key, &run.stop, &run.goal, None, completion, &mut desktop).await?;
     crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
-        json!({"handoff":report.delegate.is_some(),"inputs":desktop.history.len()}),
-        || json!({"goal":run.goal,"result":report.result,"delegate":report.delegate}));
+        json!({"handoff":report.delegate.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
+        || json!({"goal":run.goal,"result":report.result,"delegate":report.delegate,"question":report.question}));
+    if let Some(question) = report.question {
+        run.checkpoint.question = Some(question.clone());
+        return Ok(Some(question));
+    }
     let Some(task) = report.delegate else { return Ok(Some(report.result)) };
     run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\n委托事项：{task}\n", report.result));
     Ok(None)

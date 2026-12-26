@@ -107,7 +107,7 @@ async fn maintain_memo(app: AppHandle, session: u64, mut input: serde_json::Valu
         let cfg = st.turn_cfg.lock().unwrap().clone();
         let started = std::time::Instant::now();
         let messages = vec![
-            json!({"role":"system","content":r#"维护 Fairy 的备忘录。根据用户意图和实际操作回执，列出仍需跨轮完成的用户任务及原要求。即时操作通常无需记录。返回 JSON {"memo":["任务及要求"]}，无待办为 {"memo":[]}。"#}),
+            json!({"role":"system","content":r#"维护跨轮备忘录，只转述用户亲口或打字提出、尚待完成的要求。把本轮补充和更正合入旧要求，保留未变的部分和用户给出的具体线索、名称、限制。尽量沿用原话，别解释意图或添加猜测、确认步骤和建议。执行报告与回执只用来移除已完成的事项。返回 JSON {"memo":["任务及要求"]}，无待办为 {"memo":[]}。"#}),
             json!({"role":"user","content":input.to_string()}),
         ];
         let next = st.llm.complete_json(&cfg, &cfg.model, messages).await

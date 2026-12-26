@@ -331,6 +331,7 @@ pub(crate) struct DirectCall {
     pub args: Value,
     pub(crate) executor_pixels: bool,
     pub(super) parallel: bool,
+    pub(super) reply_to_task: Option<usize>,
     pub control: Option<Value>,
     #[cfg(any(windows, target_os = "macos"))]
     pub read: Option<crate::computer::live_vision::ClickRead>,
@@ -385,6 +386,7 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     };
     call.id = item["call_id"].clone();
     call.parallel = args["parallel"] == true;
+    call.reply_to_task = args["reply_to_task"].as_u64().map(|id| id as usize);
     Ok(Some(call))
 }
 
@@ -435,10 +437,13 @@ pub(super) fn message_text(output: &Value) -> String {
         .collect()
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 pub(crate) struct Report {
+    #[serde(default)]
     pub result: String,
     pub delegate: Option<String>,
+    pub question: Option<String>,
+    finish: Option<String>,
 }
 
 fn final_message(output: &Value) -> Option<String> {
@@ -504,7 +509,7 @@ fn completion_state(mut state: Value, report: &str, image: Result<String, String
 async fn review_completion(
     app: &tauri::AppHandle, key: &str, stop: &std::sync::atomic::AtomicBool, goal: &str,
     receipts: &[Value], report: &str, image: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Report>, String> {
     let trace = crate::live::trace::Trace::run(Some(key));
     let started = std::time::Instant::now();
     let check = async {
@@ -516,8 +521,9 @@ async fn review_completion(
         };
         let mut state = task_state(goal, receipts);
         add_user_context(&app.state::<crate::live::Service>(), key, &mut state);
-        let question = ("completion", "结合用户要求（语音转写可能有同音字）、实际操作、执行报告和画面，用户的要求是否全部完成？",
-            json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断"}));
+        let question = ("completion", "结合用户原话、操作记录、执行报告和画面，判断本轮进展。",
+            json!({"已完成":"操作和结果符合用户要求","未完成":"存在明确的漏做、错做或结果不符","不确定":"证据不足，无法判断",
+                "提问":"执行报告本身在询问用户，等待答复以继续当前任务。"}));
         let answer = st.llm.system_choices(&route, trace, &[question], completion_state(state, report, image)).await?;
         Ok::<_, String>(answer["completion"].clone())
     };
@@ -527,11 +533,15 @@ async fn review_completion(
     };
     trace.event("omni_completion", json!({"inputs":receipts.len(),"duration_ms":started.elapsed().as_millis(),
         "choice":verdict.as_ref().ok(),"error":verdict.as_ref().err()}));
-    Ok(review_feedback(report, verdict.as_ref().ok()))
+    Ok(reviewed_report(report, verdict.as_ref().ok()))
 }
 
-fn review_feedback(report: &str, verdict: Option<&Value>) -> Option<String> {
-    verdict.is_some_and(|v| v == "未完成").then(|| format!("{report}\nSystemOne 复核：未完成。"))
+fn reviewed_report(report: &str, verdict: Option<&Value>) -> Option<Report> {
+    match verdict.and_then(Value::as_str) {
+        Some("未完成") => None,
+        Some("提问") => Some(Report { question: Some(report.into()), ..Default::default() }),
+        _ => Some(Report { result: report.into(), ..Default::default() }),
+    }
 }
 
 fn visual_state(goal: &str, history: &[Value], receipt: &Value, progress: &str, errors: &[Value]) -> Value {
@@ -550,20 +560,21 @@ pub(super) fn name_counts(state: &Value) -> Value {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"汇报中间进度或交给执行 Agent。即使在 result 中写了“已完成”，任务也会继续。",
+        "name":"update_tasks","description":"需要文字回复时通过参数发送，不用语音。",
         "parameters":{"type":"object","properties":{
-            "result":{"type":"string","description":"阶段性进展、剩余要求或遇到的问题"},
-            "delegate":{"type":"string","description":"交给执行 Agent 处理的具体事项。省略时继续接收新画面。"}
-        },"required":["result"]}
+            "result":{"type":"string","description":"中间进度，继续接收新画面。"},
+            "delegate":{"type":"string","description":"交给执行 Agent 处理的具体事项。"},
+            "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
+            "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
+        }}
     }}));
     visual_settings(
         format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}每次会收到回执和新画面。\
-            执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，正在同时预写步骤，交接前不会操作。\
+            执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，交接前不会操作。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
             交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
-            对照用户原话和当前画面判断整项任务是否完成。尚有要求未完成时，可继续操作、用 update_tasks 报告进度或填写 delegate 交接。\
-            全部要求已经达成时，就在本轮收尾，直接向用户简短报告能确认的结果，不调用任何工具。只有这样的直接回复会触发完成复核。"),
+            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 question 用文字向用户提问并等待回答，delegate 交给执行 Agent，finish 用文字报告完成结果。"),
         Value::Array(tools),
     )
 }
@@ -604,21 +615,29 @@ pub(crate) async fn local(
     let mut review = completion.map(|result| (result, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
+    let mut connecting = std::pin::pin!(connect(&token));
+    let mut ready = None;
     loop {
         live::wait_dispatch(app, key).await?;
         if let Some((result, image)) = review.take() {
-            let Some(feedback) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? else {
-                return Ok(Report { result, delegate: None });
-            };
-            progress = feedback;
+            if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
+                return Ok(report);
+            }
+            progress = format!("{result}\nSystemOne 复核：未完成。");
         }
         frame_index += 1;
         let start = std::time::Instant::now();
-        let mut socket = tokio::select! {
-            _ = until_stopped(stop) => return Err("已停止".into()),
-            value = connect(&token) => value?,
+        let prewarmed = ready.is_some();
+        let mut socket = match ready.take() {
+            Some(result) => result?,
+            None => tokio::select! {
+                _ = until_stopped(stop) => return Err("已停止".into()),
+                value = &mut connecting => value?,
+            },
         };
-        trace.event("omni_connected", json!({"model":model(),"index":frame_index,"duration_ms":start.elapsed().as_millis()}));
+        connecting.set(connect(&token));
+        trace.event("omni_connected", json!({"model":model(),"index":frame_index,
+            "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
         // The previous action may have changed focus while connecting.
         if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
@@ -645,6 +664,7 @@ pub(crate) async fn local(
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"progress":progress}));
             (local_settings(&state), name_counts(&state))
         };
+        progress.clear();
         errors.clear();
         tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
@@ -660,9 +680,15 @@ pub(crate) async fn local(
         let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
             Some(vision.prepare_click(app, frame, image))
         } else { None };
+        // Overlap only the next handshake. Closing this run drops both sockets.
+        let google = socket.gemini.is_some();
         let response = loop {
             let mut event = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
+                value = &mut connecting, if google && ready.is_none() => {
+                    ready = Some(value);
+                    continue;
+                }
                 value = socket.next() => value?,
             };
             match event["type"].as_str() {
@@ -690,7 +716,7 @@ pub(crate) async fn local(
             call.read = read;
             let (sent, result) = call.apply(app, key, stop, goal, desktop).await?;
             if !sent { return Err(result); }
-            return Ok(Report { result, delegate: None });
+            return Ok(Report { result, ..Default::default() });
         }
         if let Some(result) = final_message(&response["output"]) {
             review = Some((result, read.map(|r| r.jpeg)));
@@ -708,8 +734,12 @@ pub(crate) async fn local(
                         continue;
                     }
                 };
-                if report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
+                if report.question.is_some() || report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
                     return Ok(report);
+                }
+                if let Some(result) = report.finish {
+                    review = Some((result, read.map(|r| r.jpeg)));
+                    break;
                 }
                 live::step(app, key, &report.result, None);
                 live::step(app, key, &report.result, Some(true));
@@ -732,7 +762,7 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, parallel: false, control: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, parallel: false, reply_to_task: None, control: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -1011,32 +1041,42 @@ mod tests {
         assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
         assert_eq!(state["执行报告"], report);
         assert_eq!(state["画面读取失败"], "窗口已变化");
-        let feedback = review_feedback(report, Some(&json!("未完成"))).unwrap();
-        let state = visual_state("画一个手柄", &[], &Value::Null, &feedback, &[]);
-        let progress = state["上次进度报告"].as_str().unwrap();
-        assert!(progress.contains(report) && progress.contains("SystemOne") && progress.contains("未完成"));
+        assert!(reviewed_report(report, Some(&json!("未完成"))).is_none());
     }
 
     #[test]
-    fn only_explicit_incompletion_overrides_a_final_message() {
+    fn completion_review_can_pass_a_spoken_question_through_verbatim() {
+        let text = "请告诉我文件的名字";
+        let ask = reviewed_report(text, Some(&json!("提问"))).unwrap();
+        assert_eq!(ask.question.as_deref(), Some(text));
         for choice in [None, Some(json!("不确定")), Some(json!("已完成")), Some(Value::Null)] {
-            assert!(review_feedback("已完成", choice.as_ref()).is_none());
+            let done = reviewed_report("已完成", choice.as_ref()).unwrap();
+            assert_eq!(done.result, "已完成");
+            assert!(done.question.is_none());
         }
     }
 
     #[test]
-    fn progress_is_distinct_from_a_specific_delegation() {
+    fn visual_messages_can_ask_finish_or_handoff_without_a_progress_update() {
         let settings = local_settings(&json!({}));
         let update = settings["session"]["tools"].as_array().unwrap().iter()
             .find(|t| t["function"]["name"] == "update_tasks").unwrap();
         let params = &update["function"]["parameters"];
-        assert_eq!(params["required"], json!(["result"]));
-        assert_eq!(params["properties"]["delegate"]["type"], "string");
+        assert!(params.get("required").is_none());
+        for field in ["result", "delegate", "question", "finish"] {
+            assert_eq!(params["properties"][field]["type"], "string");
+        }
         assert!(params["properties"].get("handoff").is_none());
         let progress: Report = serde_json::from_value(json!({"result":"等画面更新"})).unwrap();
         assert!(progress.delegate.is_none());
         let request: Report = serde_json::from_value(json!({"result":"已打开","delegate":"整理文档"})).unwrap();
         assert_eq!(request.delegate.as_deref(), Some("整理文档"));
+        let ask: Report = serde_json::from_value(json!({"question":"发给哪位同事"})).unwrap();
+        assert_eq!(ask.question.as_deref(), Some("发给哪位同事"));
+        assert!(ask.finish.is_none());
+        let done: Report = serde_json::from_value(json!({"finish":"文档已保存"})).unwrap();
+        assert_eq!(done.finish.as_deref(), Some("文档已保存"));
+        assert!(done.question.is_none());
     }
 
     #[test]
