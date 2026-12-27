@@ -134,6 +134,10 @@ fn unpad_omni(tool: &str, args: &mut Value, w: u32, h: u32) {
     }
 }
 
+fn named_click(step: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    step.get_mut("click")?.as_object_mut().filter(|p| p.contains_key("name"))
+}
+
 fn click_description(hit: Option<(String, String)>) -> String {
     let (role, name) = hit.unwrap_or_default();
     if name.trim().is_empty() {
@@ -431,7 +435,7 @@ impl Vision {
             unpad_omni(tool, &mut args["steps"][0][tool], w, h);
             &current
         };
-        if let Some(click) = args["steps"][0]["click"].as_object_mut().filter(|p| p.contains_key("name")) {
+        if let Some(click) = named_click(&mut args["steps"][0]) {
             // A second action from the same response cannot reuse the first one's frame.
             let mut read = call.read.take();
             if read.is_none() && !target.is_desktop() {
@@ -981,6 +985,14 @@ mod tests {
         assert_eq!((source.width(),source.height()), (3200,96));
         assert_eq!(omni_canvas(96, 3200), (125, 3200));
         assert_eq!(omni_canvas(3200, 2000), (3200, 2000));
+    }
+
+    #[test]
+    fn looking_up_a_named_click_leaves_key_steps_unchanged() {
+        let mut step = json!({"press_key":{"key":"w","hold_ms":2000}});
+        let original = step.clone();
+        assert!(named_click(&mut step).is_none());
+        assert_eq!(step, original);
     }
 
     #[test]
