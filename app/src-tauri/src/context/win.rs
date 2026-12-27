@@ -618,10 +618,7 @@ pub(crate) fn desktop_bgra(rect: (f64, f64, f64, f64)) -> ImageResult {
 
 pub(super) fn gdi_image(w: i32, h: i32, draw: impl FnOnce(HDC, HDC) -> Result<(), String>) -> ImageResult {
     let mut img = gdi_bgra(w, h, draw)?;
-    for px in img.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
+    super::screen::bgra_to_opaque_rgba(&mut img);
     Ok(image::DynamicImage::ImageRgba8(img))
 }
 

@@ -417,6 +417,19 @@ impl ComputerUse {
         }
     }
 
+    // The executor streams through ComputerUse's own pool, which may have
+    // been idle since app startup or may now use a different account.
+    pub(crate) fn warm_live(&self, cfg: &Config) {
+        if Llm::chatgpt_ready() {
+            self.llm.warm_desktop_transport(cfg);
+        } else {
+            let route = cfg.route_for_slot("agent");
+            if !route.api_key.trim().is_empty() {
+                self.llm.warm_transport(&route, "models");
+            }
+        }
+    }
+
     pub fn stop(&self, task_id: &str) {
         if let Some(flag) = self.stops.lock().unwrap().get(task_id) {
             flag.store(true, Ordering::SeqCst);
@@ -2847,7 +2860,8 @@ async fn execute_loop(
                                     receipt: &checkpoint.receipt,
                                     history: &mut Vec::new(),
                                 };
-                                let result = crate::live::realtime::local(app, token, task_id, stop, condition, Some(action), &mut desktop).await;
+                                let connecting = crate::live::realtime::preconnect(token);
+                                let result = crate::live::realtime::local(app, connecting, task_id, stop, condition, Some(action), &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {

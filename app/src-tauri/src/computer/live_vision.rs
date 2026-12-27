@@ -21,6 +21,7 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
+const HISTORY_EDGE: u32 = 1440;
 // Keep the working 1024×40 aspect ratio. Omni rejects 1600×40 but accepts 1600×63.
 const OMNI_MIN_EDGE: u32 = 40;
 // The 256 KiB limit applies to the Base64 payload.
@@ -393,9 +394,18 @@ impl Vision {
     }
 
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Result<(String, ClickFrame), String> {
-        let (target, geometry, _, image) = self.data.lock().unwrap().current.clone().ok_or("没有当前采样画面")?;
+        let data = self.data.lock().unwrap();
+        let (target, geometry, at, image) = data.current.clone().ok_or("没有当前采样画面")?;
         if target != window { return Err(format!("采样窗口与前台不同，采样窗口 {target:?}")); }
-        Self::preview(target, geometry, image)
+        // The history encoder already made the first JPEG if both paths
+        // use the exact same sample, without resizing or padding.
+        let (w, h) = (image.width(), image.height());
+        let cached = data.keys.back().filter(|k| k.window == target && k.at == at
+            && w.max(h) <= HISTORY_EDGE.min(FRAME_EDGE) && omni_canvas(w, h) == (w, h))
+            .map(|k| k.preview.clone());
+        drop(data);
+        let jpeg = cached.and_then(|url| STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,")?).ok());
+        Self::preview(target, geometry, image, jpeg)
     }
 
     // A direct action may have opened or dismissed a dialog.
@@ -406,6 +416,12 @@ impl Vision {
     }
 
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame, jpeg: String) -> ClickRead {
+        self.read_pixels(app, frame)(jpeg)
+    }
+
+    // OCR and icon detection use the captured pixels. Start the live control
+    // tree query separately so it doesn't compete with the tab tree walk.
+    pub(crate) fn read_pixels(&self, app: &tauri::AppHandle, frame: ClickFrame) -> impl FnOnce(String) -> ClickRead {
         use tauri::Manager;
         let ClickFrame { target, geometry, image, .. } = frame;
         let original = image.clone();
@@ -423,17 +439,17 @@ impl Vision {
             let lines = screen_text(&image)?;
             Ok((lines, start.elapsed().as_millis()))
         });
-        let controls = enabled.then(|| {
-            let driver = self.driver.clone();
-            let stop = self.stop.clone();
-            tokio::spawn(async move { driver.click_controls(target, &stop).await })
-        });
-        ClickRead {
+        move |jpeg| ClickRead {
             image: original,
             #[cfg(windows)]
             gallery,
             jpeg,
-            target, geometry, text, controls,
+            target, geometry, text,
+            controls: enabled.then(|| {
+                let driver = self.driver.clone();
+                let stop = self.stop.clone();
+                tokio::spawn(async move { driver.click_controls(target, &stop).await })
+            }),
         }
     }
 
@@ -529,11 +545,11 @@ impl Vision {
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            Self::preview(target, geometry, image)
+            Self::preview(target, geometry, image, None)
         }).await
     }
 
-    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>)
+    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>, jpeg: Option<Vec<u8>>)
         -> Result<(String, ClickFrame), String>
     {
         let (w, h) = (image.width(), image.height());
@@ -549,7 +565,7 @@ impl Vision {
         };
         let compress = |quality| encode_jpeg(source, FRAME_EDGE, quality)
             .ok_or_else(|| format!("实时模型画面 JPEG 编码失败，原图 {w}×{h}"));
-        let mut jpeg = compress(None)?;
+        let mut jpeg = match jpeg { Some(bytes) => bytes, None => compress(None)? };
         let original = jpeg.len();
         // Adjust quality by the measured byte ratio, always encoding from the original pixels.
         let mut quality = 75;
@@ -703,20 +719,18 @@ fn encode_jpeg(img: &DynamicImage, edge: u32, quality: Option<u8>) -> Option<Vec
     {
         return Some(bytes);
     }
-    let view = if img.width().max(img.height()) > edge {
-        img.thumbnail(edge, edge)
-    } else {
-        img.clone()
+    let resized = (img.width().max(img.height()) > edge).then(|| img.thumbnail(edge, edge));
+    let view = resized.as_ref().unwrap_or(img);
+    #[cfg(windows)]
+    let rgb = {
+        view.as_rgba8()?;
+        crate::context::screen::screen_rgb(view)
     };
-    #[cfg(windows)]
-    let mut view = view;
-    #[cfg(windows)]
-    for p in view.as_mut_rgba8()?.chunks_exact_mut(4) {
-        p.swap(0, 2);
-    }
+    #[cfg(not(windows))]
+    let rgb = view.to_rgb8();
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality.unwrap_or(75))
-        .encode_image(&view.to_rgb8()).ok()?;
+        .encode_image(&rgb).ok()?;
     Some(bytes)
 }
 
@@ -772,7 +786,7 @@ struct Preview {
 impl Preview {
     fn publish(self, data: &Mutex<Timeline>) {
         if self.at.elapsed() > HISTORY { return; }
-        let Some(bytes) = encode(&self.image, 1440) else { return };
+        let Some(bytes) = encode(&self.image, HISTORY_EDGE) else { return };
         let key = Key {
             window: self.window,
             at: self.at,
@@ -1037,7 +1051,7 @@ mod tests {
         });
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         let g = WindowGeometry { rect: (0.,0.,1920.,1080.), scale: 1. };
-        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone()).unwrap();
+        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone(), None).unwrap();
         let info = frame.compression.unwrap();
         assert!(info["original_jpeg_bytes"].as_u64().unwrap() > OMNI_JPEG_BYTES as u64);
         assert!(payload.len() <= 256 * 1024);
@@ -1046,6 +1060,24 @@ mod tests {
         let view = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((view.width(), view.height()), (1600, 900));
         assert!(Arc::ptr_eq(&frame.image, &source));
+    }
+
+    #[test]
+    fn speech_history_reuse_is_exact_and_never_substitutes_an_older_sample() {
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        let window = WindowTarget { pid: 8, id: 9 };
+        let geometry = WindowGeometry { rect: (0., 0., 320., 192.), scale: 1. };
+        let at = Instant::now();
+        let image = Arc::new(DynamicImage::new_rgba8(320, 192));
+        v.data.lock().unwrap().current = Some((window, geometry, at, image.clone()));
+        let first = v.speech_frame(window).unwrap().0;
+        Preview { window, at, image }.publish(&v.data);
+        assert_eq!(v.speech_frame(window).unwrap().0, first);
+        let next = Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(320, 192, image::Rgba([255; 4]))));
+        v.data.lock().unwrap().current = Some((window, geometry, at + Duration::from_millis(1), next.clone()));
+        let (payload, frame) = v.speech_frame(window).unwrap();
+        assert_ne!(payload, first);
+        assert!(Arc::ptr_eq(&frame.image, &next));
     }
 
     #[test]

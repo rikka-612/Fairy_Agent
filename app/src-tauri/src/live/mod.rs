@@ -204,8 +204,10 @@ pub(crate) fn live_open(app: AppHandle) -> View {
     #[cfg(any(windows, target_os = "macos"))]
     if host.vision.is_none() {
         let st = app.state::<crate::App>();
-        if let Some(route) = st.turn_cfg.lock().unwrap().system_one() {
-            st.llm.warm_system_one(route);
+        let cfg = st.turn_cfg.lock().unwrap();
+        st.computer.warm_live(&cfg);
+        if let Some(route) = cfg.system_one() {
+            st.llm.warm_transport(route, "systemone");
             #[cfg(windows)]
             tauri::async_runtime::spawn_blocking(|| {
                 if let Err(e) = crate::kit::ocr::windows_engine() { crate::log!("Live OCR: {e}"); }
@@ -219,6 +221,7 @@ pub(crate) fn live_open(app: AppHandle) -> View {
                 });
             }
         }
+        drop(cfg);
         host.vision = Some(std::sync::Arc::new(computer::live_vision::Vision::start(
             host.next,
             #[cfg(windows)]

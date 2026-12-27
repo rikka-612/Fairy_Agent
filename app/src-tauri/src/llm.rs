@@ -1015,8 +1015,8 @@ impl Llm {
     }
 
     /// Open the same connection pool as the upcoming decision, without inference or credentials.
-    pub(crate) fn warm_system_one(&self, route: &ProviderAccount) {
-        let request = self.http(route).head(format!("{}/systemone", route.base_url.trim_end_matches('/')));
+    pub(crate) fn warm_transport(&self, route: &ProviderAccount, path: &str) {
+        let request = self.http(route).head(format!("{}/{path}", route.base_url.trim_end_matches('/')));
         tauri::async_runtime::spawn(async move { let _ = request.send().await; });
     }
 

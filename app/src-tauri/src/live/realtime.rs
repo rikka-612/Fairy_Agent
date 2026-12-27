@@ -43,6 +43,24 @@ pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
     Ok(Socket { ws, gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
 
+// Only the handshake overlaps desktop input. Instructions and pixels still
+// belong to the foreground window observed after the action has finished.
+pub(crate) struct VisualConnection<'a> {
+    token: &'a VideoKey,
+    task: tokio::task::JoinHandle<Result<Socket, String>>,
+}
+
+pub(crate) fn preconnect(token: &VideoKey) -> VisualConnection<'_> {
+    let key = token.clone();
+    VisualConnection { token, task: tokio::spawn(async move { connect(&key).await }) }
+}
+
+impl Drop for VisualConnection<'_> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 // Adapt the Live wire format at the socket boundary. Execution, receipts and
 // completion review consume the same events and tool arguments for both models.
 #[derive(Default)]
@@ -224,9 +242,18 @@ impl Socket {
             ]}],"turnComplete":true}})).await;
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
-        self.write(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])})).await?;
-        self.write(&json!({"type":"input_image_buffer.append","image":image})).await?;
-        self.write(&json!({"type":"input_audio_buffer.commit"})).await?;
+        use futures_util::SinkExt;
+        static SILENCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])}).to_string()
+        });
+        // Keep separate WebSocket messages in order. response.create flushes the batch.
+        for event in [
+            SILENCE.clone(),
+            json!({"type":"input_image_buffer.append","image":image}).to_string(),
+            json!({"type":"input_audio_buffer.commit"}).to_string(),
+        ] {
+            self.ws.feed(Message::Text(event)).await.map_err(|e| e.to_string())?;
+        }
         self.write(&json!({"type":"response.create"})).await
     }
 
@@ -867,7 +894,7 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
-    token: &VideoKey,
+    mut connecting: VisualConnection<'_>,
     key: &str,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
@@ -881,8 +908,7 @@ pub(crate) async fn local(
     // Only a visual model's final response can request a completion review.
     let mut review: Option<(String, Option<String>, Option<Value>)> = None;
     let mut frame_index = 0;
-    let mut connecting = std::pin::pin!(connect(token));
-    let mut ready = None;
+    let token = connecting.token;
     let reuse = delegated.is_none();
     let mut session: Option<Socket> = None;
     loop {
@@ -907,15 +933,11 @@ pub(crate) async fn local(
         let start = std::time::Instant::now();
         let resumed = session.is_some();
         if !resumed {
-            let prewarmed = ready.is_some();
-            let socket = match ready.take() {
-                Some(result) => result?,
-                None => tokio::select! {
-                    _ = until_stopped(stop) => return Err("已停止".into()),
-                    value = &mut connecting => value?,
-                },
+            let prewarmed = connecting.task.is_finished();
+            let socket = tokio::select! {
+                _ = until_stopped(stop) => return Err("已停止".into()),
+                value = &mut connecting.task => value.map_err(|e| e.to_string())??,
             };
-            if !reuse { connecting.set(connect(token)); }
             trace.event("omni_connected", json!({"model":token.model.id(),"index":frame_index,
                 "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
             session = Some(socket);
@@ -942,6 +964,13 @@ pub(crate) async fn local(
         };
         let capture_ms = capture.elapsed().as_millis();
         let dimensions = frame.dimensions();
+        let pixels = delegated.as_ref()
+            .is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string())
+            .then(|| vision.read_pixels(app, frame));
+        #[cfg(windows)]
+        let mut tabs_wait_ms = 0;
+        #[cfg(not(windows))]
+        let tabs_wait_ms = 0;
         let (settings, names, mut state) = if delegated.is_some() {
             (watch_settings(goal), Value::Null, Value::Null)
         } else {
@@ -949,7 +978,11 @@ pub(crate) async fn local(
             #[cfg(windows)]
             let mut front = front;
             #[cfg(windows)]
-            if let Some(read) = tabs && let Ok(Some(text)) = read.await { front["tabs"] = json!(text); }
+            if let Some(read) = tabs {
+                let start = std::time::Instant::now();
+                if let Ok(Some(text)) = read.await { front["tabs"] = json!(text); }
+                tabs_wait_ms = start.elapsed().as_millis();
+            }
             let service = app.state::<live::Service>();
             let scene = window_label(&front);
             if let Some(last) = desktop.history.last_mut() {
@@ -972,6 +1005,7 @@ pub(crate) async fn local(
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"review":state[REVIEW]}));
             (local_settings(&state), name_counts(&state), state)
         };
+        let sending = std::time::Instant::now();
         tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
             result = socket.visual(&settings, &image) => result?,
@@ -982,11 +1016,11 @@ pub(crate) async fn local(
             "omni_frame_sent",
             json!({"index":frame_index,"target":live::trace::window(Some(target)),
                 "session_reused":resumed,"dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
+                "tabs_wait_ms":tabs_wait_ms,"write_ms":sent.duration_since(sending).as_millis(),
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
-        let mut read = if delegated.as_ref().is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string()) {
-            Some(vision.prepare_click(app, frame, image))
-        } else { None };
+        let mut read = pixels.map(|start_controls| start_controls(image));
+        if !reuse { connecting = preconnect(token); }
         let response = loop {
             tokio::select! {
                 biased;
@@ -1003,9 +1037,6 @@ pub(crate) async fn local(
                     if socket.update_visual(&local_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");
                     }
-                }
-                value = &mut connecting, if !reuse && ready.is_none() => {
-                    ready = Some(value);
                 }
                 value = socket.visual_response() => break value?,
             }
@@ -1370,6 +1401,16 @@ mod tests {
         assert!(g.reply.is_empty());
     }
 
+    #[tokio::test]
+    async fn ending_direct_work_cancels_an_unused_visual_handshake() {
+        let token = VideoKey { model: Video::Qwen, secret: String::new() };
+        let connection = VisualConnection { token: &token, task: tokio::spawn(std::future::pending()) };
+        let handshake = connection.task.abort_handle();
+        drop(connection);
+        tokio::task::yield_now().await;
+        assert!(handshake.is_finished());
+    }
+
     async fn visual_pair(google: bool) -> (Socket, WebSocketStream<tokio::net::TcpStream>) {
         use tokio::net::{TcpListener, TcpStream};
         use tokio_tungstenite::tungstenite::protocol::Role;
@@ -1457,7 +1498,8 @@ mod tests {
                 let context = update["session"]["instructions"].as_str().unwrap();
                 assert_eq!(context.matches("实际落点 按钮「菜单」").count(), i);
             }
-            assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.append");
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            assert_eq!(read_event(&mut api).await, json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])}));
             assert_eq!(read_event(&mut api).await["image"], jpeg);
             assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.commit");
             assert_eq!(read_event(&mut api).await["type"], "response.create");

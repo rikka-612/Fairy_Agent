@@ -372,6 +372,7 @@ async fn run_omni(
     parallel: Option<&mut live_stream::Parallel>,
 ) -> Result<Option<String>, String> {
     use crate::live::realtime;
+    let connecting = realtime::preconnect(token);
     let mut desktop = OmniDesktop {
         parallel,
         target: live_front(),
@@ -402,7 +403,7 @@ async fn run_omni(
     trace.event("omni_after_direct", json!({
         "launch_submitted":desktop.launch_submitted,"next":"omni_frame",
         "target":crate::live::trace::window(desktop.target)}));
-    let report = realtime::local(app, token, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
+    let report = realtime::local(app, connecting, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
     trace.record("omni_decision",
         json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
         || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover,"question":report.question}));

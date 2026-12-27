@@ -215,7 +215,7 @@ fn decode_view(url: &str) -> Result<DynamicImage, String> {
 impl Observation {
     pub(super) async fn screenshot(&self) -> Result<DynamicImage, String> {
         let original = self.capture.original.clone();
-        let view = self.image_data_url.clone();
+        let view = if original.is_none() { self.image_data_url.clone() } else { None };
         tokio::task::spawn_blocking(move || {
             let Some(image) = original else {
                 return decode_view(view.as_deref().ok_or("当前快照不含截图")?);
@@ -224,10 +224,7 @@ impl Observation {
             {
                 // Live's native Windows frames are BGRA. Convert only when reading pixels.
                 let mut pixels = image.to_rgba8();
-                for p in pixels.chunks_exact_mut(4) {
-                    p.swap(0, 2);
-                    p[3] = 255;
-                }
+                crate::context::screen::bgra_to_opaque_rgba(&mut pixels);
                 Ok(DynamicImage::ImageRgba8(pixels))
             }
             #[cfg(target_os = "macos")]

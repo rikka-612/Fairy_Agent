@@ -115,12 +115,13 @@ impl Detector {
         // The capture and encoder both use BGRA. Only the model needs RGB.
         let small = image.resize_exact(w as u32, h as u32, FilterType::Triangle).into_rgba8();
         let mut input = vec![114. / 255.; 3 * PLANE];
-        for (y, row) in small.as_raw().chunks_exact(w * 4).enumerate() {
+        let planes = input.as_mut_slice();
+        for (y, row) in small.as_raw().as_chunks::<4>().0.chunks_exact(w).enumerate() {
             let at = (dy + y) * EDGE + dx;
-            for (x, p) in row.chunks_exact(4).enumerate() {
-                input[at + x] = p[2] as f32 / 255.;
-                input[PLANE + at + x] = p[1] as f32 / 255.;
-                input[2 * PLANE + at + x] = p[0] as f32 / 255.;
+            for (x, &[b, g, r, _]) in row.iter().enumerate() {
+                planes[at + x] = r as f32 / 255.;
+                planes[PLANE + at + x] = g as f32 / 255.;
+                planes[2 * PLANE + at + x] = b as f32 / 255.;
             }
         }
         let mut boxes = infer(&mut self.session.lock().unwrap(), &input).map_err(|e| e.to_string())?;

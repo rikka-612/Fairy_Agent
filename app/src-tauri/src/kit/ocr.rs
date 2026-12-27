@@ -27,11 +27,7 @@ pub fn recognize(img: &DynamicImage) -> Result<Vec<Line>, String> {
 /// Live stores native BGRA bytes in an RGBA buffer. Drop the unused alpha and swap B/R once.
 #[cfg(windows)]
 pub(crate) fn recognize_bgra(img: &DynamicImage) -> Result<Vec<Line>, String> {
-    let mut rgb = scaled(img).to_rgb8();
-    for pixel in rgb.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    windows_ocr(rgb).map(reading_order)
+    windows_ocr(crate::context::screen::screen_rgb(&scaled(img))).map(reading_order)
 }
 
 fn scaled(img: &DynamicImage) -> Cow<'_, DynamicImage> {
@@ -238,6 +234,20 @@ fn platform(_img: &DynamicImage) -> Result<Vec<Line>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_rgb_preserves_every_ocr_pixel_after_scaling() {
+        for width in [13, 3001] {
+            let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(width, 17, |x, y| {
+                image::Rgba([x as u8, y as u8, (x + y + 1) as u8, (x * y) as u8])
+            }));
+            let mut expected = super::scaled(&img).to_rgb8();
+            for pixel in expected.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            assert_eq!(crate::context::screen::screen_rgb(&super::scaled(&img)), expected);
+        }
+    }
+
     #[test]
     fn cjk_spacing_is_joined() {
         assert_eq!(super::tidy("你 好 world 世 界"), "你好 world 世界");

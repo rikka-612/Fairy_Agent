@@ -189,10 +189,7 @@ fn read_frame(
             for (y, row) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
                 let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 row.copy_from_slice(std::slice::from_raw_parts(ptr, row.len()));
-                for px in row.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                    px[3] = 255;
-                }
+                super::screen::bgra_to_opaque_rgba(row);
             }
             Ok(DynamicImage::ImageRgba8(rgba))
         } else {

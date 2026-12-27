@@ -11,6 +11,25 @@ const MAX_EDGE: u32 = 1568;
 /// Longest edge of the thumbnail shown in the panel.
 const THUMB_EDGE: u32 = 320;
 
+// Native Windows captures use BGRA with an unused alpha byte.
+#[cfg(any(windows, test))]
+pub(crate) fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
+    for [b, _, r, a] in pixels.as_chunks_mut::<4>().0 {
+        std::mem::swap(b, r);
+        *a = 255;
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn screen_rgb(img: &DynamicImage) -> image::RgbImage {
+    let mut rgb = img.to_rgb8();
+    // Fixed-size triples avoid a pixel iterator and two checked indices per pixel in dev builds.
+    for [b, _, r] in rgb.as_mut().as_chunks_mut::<3>().0 {
+        std::mem::swap(b, r);
+    }
+    rgb
+}
+
 /// A captured window, ready to send.
 #[derive(Clone)]
 pub struct Screenshot {
@@ -182,6 +201,13 @@ pub(crate) fn to_jpeg(img: &DynamicImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pixels_keep_color_and_discard_capture_alpha() {
+        let mut bytes = [7, 18, 231, 0, 56, 42, 19, 127];
+        super::bgra_to_opaque_rgba(&mut bytes);
+        assert_eq!(bytes, [231, 18, 7, 255, 19, 42, 56, 255]);
+    }
 
     #[test]
     fn pasted_png_retains_content_when_sent_to_agent() {
