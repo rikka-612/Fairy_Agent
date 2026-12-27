@@ -20,7 +20,7 @@ impl Browsers {
     // Capture identity only on the input thread. Browser enumeration and
     // accessibility reads remain on the async routing path.
     pub(crate) fn input_target() -> Option<WindowTarget> {
-        platform::foreground_window()
+        front()
     }
 
     pub(crate) fn capture() -> Self {
@@ -238,11 +238,33 @@ fn wait_window(identity: &str, stop: &AtomicBool, _before: Option<WindowTarget>)
 /// Keep the document pinned in the checkpoint. Only the current UI target
 /// follows an owned dialog. Recompute from the root for nested dialogs, too.
 pub(super) fn active(root: WindowTarget) -> WindowTarget {
+    if root.is_desktop() { return root; }
     platform::live_dialog(root).unwrap_or(root)
 }
 
+// A foreground HWND can outlive the visible popup. The desktop represents a
+// fresh primary-screen observation, never an alias for the old HWND.
+pub(crate) fn front() -> Option<WindowTarget> {
+    let front = platform::foreground_window();
+    if front.is_some_and(|w| w.pid == std::process::id() as i64) { return None; }
+    #[cfg(windows)]
+    let front = Some(front.filter(|&w| platform::live_on_screen(w)).unwrap_or(WindowTarget::DESKTOP));
+    front
+}
+
+pub(super) fn check_target(w: WindowTarget) -> Result<(), &'static str> {
+    if w.is_desktop() {
+        return (front() == Some(w)).then_some(()).ok_or("桌面观察后前台窗口已变化");
+    }
+    #[cfg(windows)]
+    platform::live_screen_status(w)?;
+    #[cfg(target_os = "macos")]
+    if !platform::live_on_screen(w) { return Err("目标窗口不可见"); }
+    platform::is_foreground(w).then_some(()).ok_or("目标窗口已离开前台")
+}
+
 pub(super) fn visible(w: WindowTarget) -> bool {
-    !w.is_desktop() && platform::is_foreground(w) && platform::live_on_screen(w)
+    !w.is_desktop() && check_target(w).is_ok()
 }
 
 pub(super) fn ensure(w: WindowTarget, stop: &AtomicBool) -> Result<(), String> {
@@ -257,9 +279,8 @@ pub(super) fn ensure(w: WindowTarget, stop: &AtomicBool) -> Result<(), String> {
     if !visible(w) {
         platform::raise_window(w)?;
     }
-    if !visible(w) || stop.load(Ordering::SeqCst) {
-        return Err("目标窗口未在前台可用。".into());
-    }
+    check_target(w)?;
+    if stop.load(Ordering::SeqCst) { return Err("任务已停止。".into()); }
     Ok(())
 }
 
@@ -281,8 +302,8 @@ pub(super) async fn guard(
         .map_err(|_| "无法检查目标窗口。".to_owned())?
 }
 
-/// Focus changes can take time. If another utterance arrived during the
-/// raise, settle it first and recheck the exact foreground window.
+/// On Windows an implicit input must not raise a stale window. Explicit
+/// switches still use guard() to activate the requested destination.
 pub(super) async fn before_tool(
     app: &AppHandle,
     key: &str,
@@ -291,11 +312,15 @@ pub(super) async fn before_tool(
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     crate::live::wait_dispatch(app, key).await?;
-    guard(window, observed, stop).await?;
-    crate::live::wait_dispatch(app, key).await?;
-    if !window.is_some_and(visible) || stop.load(Ordering::SeqCst) {
-        return Err("目标窗口已离开前台。".into());
+    #[cfg(not(windows))]
+    {
+        guard(window, observed, stop).await?;
+        crate::live::wait_dispatch(app, key).await?;
     }
+    let w = window.ok_or("没有绑定窗口。")?;
+    if observed.is_some_and(|o| o != w) { return Err("快照与当前绑定窗口不一致。".into()); }
+    check_target(w)?;
+    if stop.load(Ordering::SeqCst) { return Err("任务已停止。".into()); }
     Ok(())
 }
 
@@ -361,7 +386,7 @@ pub(super) async fn navigate(
             }).await.map_err(|e| e.to_string())??
         }
         Binding::Window(w) => {
-            before_tool(app, task, Some(w), None, stop).await?;
+            guard(Some(w), None, stop).await?;
             if active(w) != w { return Err("浏览器有待处理的对话框。".into()); }
             let obs = desktop.capture_frame(w, stop).await?;
             before_tool(app, task, Some(w), Some(obs.target), stop).await?;
@@ -687,11 +712,17 @@ mod tests {
         let front = active(root);
         assert_ne!(front, root);
         assert_eq!(front, platform::foreground_window().unwrap());
+        assert_eq!(super::front(), Some(front));
+        assert!(check_target(WindowTarget::DESKTOP).is_err());
         assert_eq!(front.pid, root.pid);
         let stop = AtomicBool::new(false);
         ensure(front, &stop).unwrap();
         let session = actions::Session::default();
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let desktop = WindowTarget::DESKTOP;
+        let (_, bound) = rt.block_on(transferred(desktop, desktop, &stop)).unwrap();
+        assert_eq!(bound, root);
+        assert_eq!(active(bound), front);
         let obs = rt
             .block_on(session.observe_target(front, None, None, true, None, &stop))
             .unwrap();
@@ -774,6 +805,9 @@ mod tests {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
         assert!(!visible(w));
+        platform::restore_live_focus(crate::context::PrevFocus(w.id as isize));
+        assert!(check_target(w).is_err());
+        assert_ne!(front(), Some(w));
         assert_eq!(resolve("charmap.exe", None).unwrap(), Some(w));
         ensure(w, &stop).unwrap();
         assert!(visible(w));
@@ -844,8 +878,11 @@ pub(super) async fn transferred(
     let mut since = std::time::Instant::now();
     for _ in 0..24 {
         if stop.load(Ordering::SeqCst) { return None; }
-        let front = platform::foreground_window();
+        let front = front();
         if front == Some(previous) { return None; }
+        if front == Some(WindowTarget::DESKTOP) {
+            return Some(("桌面".into(), WindowTarget::DESKTOP));
+        }
         if front != candidate {
             candidate = front;
             since = std::time::Instant::now();

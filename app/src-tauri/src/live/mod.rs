@@ -160,10 +160,7 @@ pub(crate) async fn replan(
     plan
 }
 
-pub(crate) fn observed(app: &AppHandle, key: &str, target: computer::WindowTarget, name: &str) {
-    if target.is_desktop() {
-        return;
-    }
+pub(crate) fn observed(app: &AppHandle, key: &str, name: &str) {
     if let Some(s) = app.state::<Service>().0.lock().unwrap().session.as_mut() {
         s.observed(key, name);
     }

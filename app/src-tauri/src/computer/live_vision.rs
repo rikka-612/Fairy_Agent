@@ -1,6 +1,6 @@
 //! Local visual timeline for an open Live session. A preview is never a
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
-use super::{Observation, WindowGeometry, WindowTarget, actions, platform};
+use super::{Observation, WindowGeometry, WindowTarget, actions, live_window, platform};
 use crate::{kit::ocr, live::{realtime, trace::Trace}};
 #[cfg(windows)]
 use crate::kit::ocr::recognize_bgra as screen_text;
@@ -331,7 +331,7 @@ impl Vision {
                         scope.spawn(move || {
                             for window in windows {
                                 let names = platform::desktop_names(window);
-                                if platform::foreground_window() == Some(window) {
+                                if live_window::front() == Some(window) {
                                     timeline.lock().unwrap().set_desktop(names);
                                 }
                             }
@@ -387,7 +387,7 @@ impl Vision {
 
     // A direct action may have opened or dismissed a dialog.
     pub(crate) async fn foreground_image(&self) -> Result<String, String> {
-        let target = platform::foreground_window().filter(|w| w.pid != i64::from(std::process::id()))
+        let target = live_window::front()
             .ok_or("没有可读取的前台窗口")?;
         self.next_frame(target, Instant::now()).await.map(|(image, _)| image)
     }
@@ -430,7 +430,7 @@ impl Vision {
     {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
-        if !platform::is_foreground(target) { return Err("前台窗口已切换，操作未发送".into()); }
+        live_window::check_target(target).map_err(|e| format!("{e}，操作未发送"))?;
         let tool = if call.name == "press_key" && call.args["modifiers"].is_array() {
             "hotkey"
         } else { call.name };
@@ -443,6 +443,9 @@ impl Vision {
             frame
         } else {
             current = super::Observation::window(target)?;
+            if call.read.as_ref().is_some_and(|r| r.target != target || r.geometry != current.geometry) {
+                return Err("截图对应的窗口或布局已变化，操作未发送".into());
+            }
             // Only the first action in a response owns the original frame.
             let (_, _, w, h) = current.geometry.rect;
             let (w, h) = call.read.as_ref().map_or((w as u32, h as u32), |r| (r.image.width(), r.image.height()));
@@ -452,7 +455,7 @@ impl Vision {
         if let Some(click) = named_click(&mut args["steps"][0]) {
             // A second action from the same response cannot reuse the first one's frame.
             let mut read = call.read.take();
-            if read.is_none() && !target.is_desktop() {
+            if read.is_none() {
                 match self.next_frame(target, Instant::now()).await {
                     Ok((jpeg, frame)) => read = Some(self.prepare_click(app, frame, jpeg)),
                     Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
@@ -464,6 +467,7 @@ impl Vision {
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
                 crate::live::wait_dispatch(app, key).await?;
+                live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
                 super::ForegroundInput { target, stop }.check()?;
                 let dispatch = Instant::now();
                 let result = tokio::task::spawn_blocking(move || {
@@ -628,10 +632,8 @@ impl Vision {
         // A background sample taken during the click animation is still too early.
         #[cfg(windows)]
         let not_before = not_before.max(self.driver.wait_for_click_frame().await);
+        live_window::check_target(w)?;
         let geometry = platform::window_geometry(w)?;
-        if w.is_desktop() || !platform::is_foreground(w) {
-            return Err("窗口或画面已变".into());
-        }
         let cached = self.data.lock().unwrap().latest(w, geometry, Instant::now())
             .filter(|(at, _)| not_before.is_none_or(|min| *at >= min));
         let frame = tokio::task::spawn_blocking(move || {
@@ -640,15 +642,16 @@ impl Vision {
             } else {
                 let at = Instant::now();
                 #[cfg(windows)]
-                let image = crate::context::foreground_bgra(w.id, w.pid, geometry.rect)?;
+                let image = capture(w, geometry)?;
                 #[cfg(target_os = "macos")]
                 let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
             };
             encode(at, image, source, geometry)
         }).await.map_err(|e| e.to_string())??;
-        if !platform::is_foreground(w) || platform::window_geometry(w)? != geometry {
-            return Err("窗口或画面已变".into());
+        live_window::check_target(w)?;
+        if platform::window_geometry(w)? != geometry {
+            return Err("截图期间窗口位置、大小或缩放已变化".into());
         }
         Ok(frame)
     }
@@ -761,6 +764,15 @@ impl Preview {
     }
 }
 
+#[cfg(windows)]
+fn capture(w: WindowTarget, g: WindowGeometry) -> Result<DynamicImage, String> {
+    if w.is_desktop() {
+        crate::context::desktop_bgra(g.rect)
+    } else {
+        crate::context::foreground_bgra(w.id, w.pid, g.rect)
+    }
+}
+
 fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     previews: std::sync::mpsc::SyncSender<Preview>,
     #[cfg(windows)] names: std::sync::mpsc::SyncSender<WindowTarget>) {
@@ -771,9 +783,16 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     let started = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        let target = platform::foreground_window()
-            .filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
+        let target = live_window::front();
         if bound != target {
+            #[cfg(windows)]
+            if target == Some(WindowTarget::DESKTOP) {
+                let raw = platform::foreground_window();
+                trace.event("desktop_observation", json!({
+                    "foreground":crate::live::trace::window(raw),
+                    "reason":raw.map_or(Some("没有前台窗口"), |w| platform::live_screen_status(w).err())
+                }));
+            }
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
@@ -788,7 +807,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             let _ = names.try_send(w);
             let frame = platform::window_geometry(w).and_then(|g| {
                 #[cfg(windows)]
-                let img = crate::context::foreground_bgra(w.id, w.pid, g.rect)?;
+                let img = capture(w, g)?;
                 #[cfg(target_os = "macos")]
                 let img = crate::context::macos::window_image_by_id(w.id as u32)
                     .ok_or("capture unavailable")?;
@@ -796,7 +815,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             });
             match frame {
                 Ok((g, img))
-                    if platform::is_foreground(w)
+                    if live_window::check_target(w).is_ok()
                         && platform::window_geometry(w).ok() == Some(g)
                         && !stop.load(Ordering::Acquire)
                         && u64::from(img.width()) * u64::from(img.height()) <= 12_000_000 =>
@@ -957,8 +976,31 @@ mod tests {
         v.data.lock().unwrap().desktop = Some((shell, vec!["项目 A".into(), "项目 B".into()], vec!["窗口 - 2".into()]));
         assert_eq!(context(shell), json!({"操作系统":"windows","桌面项目":["项目 A","项目 B"],"任务栏应用按钮":["窗口 - 2"]}));
         assert_eq!(context(WindowTarget { id: 10, ..shell }), json!({"操作系统":"windows"}));
-        v.data.lock().unwrap().desktop = None;
+        v.data.lock().unwrap().desktop = Some((WindowTarget::DESKTOP, vec!["项目 A".into()], vec!["窗口".into()]));
+        assert_eq!(context(WindowTarget::DESKTOP)["桌面项目"], json!(["项目 A"]));
         assert_eq!(context(shell), json!({"操作系统":"windows"}));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires a designated off-screen foreground window on the interactive desktop"]
+    async fn unavailable_foreground_uses_fresh_desktop_pixels() {
+        let original = platform::foreground_window().unwrap();
+        assert_eq!(original.id, std::env::var("FAIRY_TEST_ROOT").unwrap().parse::<i64>().unwrap());
+        assert!(live_window::check_target(original).is_err());
+        let desktop = WindowTarget::DESKTOP;
+        assert_eq!(live_window::front(), Some(desktop));
+        let transition = live_window::transferred(original, original, &AtomicBool::new(false)).await;
+        assert_eq!(transition, Some(("桌面".into(), desktop)));
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        assert!(v.next_frame(original, Instant::now()).await.is_err());
+        let (_, frame) = v.next_frame(desktop, Instant::now()).await.unwrap();
+        assert_eq!(frame.target, desktop);
+        let (_, _, width, height) = platform::window_geometry(desktop).unwrap().rect;
+        assert_eq!(frame.dimensions()["source_px"], json!([width as u32, height as u32]));
+        let (target, items, buttons) = platform::desktop_names(desktop).unwrap();
+        assert_eq!(target, desktop);
+        println!("desktop {width}×{height}, items={} taskbar={}", items.len(), buttons.len());
     }
 
     #[test]

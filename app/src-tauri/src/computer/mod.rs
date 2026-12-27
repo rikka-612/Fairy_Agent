@@ -89,7 +89,11 @@ mod win;
 #[cfg(windows)]
 use win as platform;
 #[cfg(any(windows,target_os="macos"))]
-pub(crate) use platform::{foreground_window as live_front,window_geometry as live_geometry};
+pub(crate) use platform::window_geometry as live_geometry;
+#[cfg(any(windows,target_os="macos"))]
+pub(crate) use live_window::front as live_front;
+#[cfg(windows)]
+pub(crate) use win::restore_live_focus;
 
 use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};
@@ -1446,7 +1450,6 @@ async fn execute_loop(
     let mut preview=if is_live && !checkpoint.requested && root.is_some() && checkpoint.preloaded.is_none() {
         live_preload::start(app,goal,target_app,checkpoint.generation)
     }else{None};
-    let mut surface = root;
     #[cfg(windows)]
     let mut live_dialog:Option<window_ops::dialog::Dialog>=None;
     #[cfg(windows)]
@@ -1493,6 +1496,11 @@ async fn execute_loop(
     let mut failures: u32 = 0;
     let mut steps = checkpoint.steps;
     let started_at = std::time::Instant::now();
+    // Desktop frames have their own coordinate space, but no application
+    // identity, document or window handle to activate.
+    #[cfg(windows)]
+    let root = root.or((is_live && !launch_preview).then_some(WindowTarget::DESKTOP));
+    let mut surface = root;
     if is_live {
         trace.record("executor_started", json!({
             "generation": checkpoint.generation, "app": target_app, "root": trace_window(root),
@@ -1510,6 +1518,17 @@ async fn execute_loop(
             return Err(format!("已运行超过 {} 分钟仍未完成，已自动停止", MAX_RUNTIME.as_secs() / 60));
         }
         let current = root.map(live_window::active);
+        #[cfg(windows)]
+        if let (Some(home), Some(w)) = (root, current)
+            && let Err(reason) = live_window::check_target(w)
+            && let Some((name, target)) = live_window::transferred(home, w, stop).await
+        {
+            trace.event("focus_transferred", json!({
+                "from":trace_window(current),"to":trace_window(Some(target)),"reason":reason
+            }));
+            checkpoint.next_window = Some((name, target));
+            return Ok(String::new());
+        }
         if current != surface {
             trace.event("window_transition", json!({
                 "from": trace_window(surface), "to": trace_window(current), "dialog": current != root,
@@ -1552,7 +1571,7 @@ async fn execute_loop(
         #[cfg(windows)]
         if !dialog {
             native.expose(&mut round_tools);
-            if is_live && let Some(w) = root {
+            if is_live && let Some(w) = root.filter(|w| !w.is_desktop()) {
                 live_commands::expose(&mut round_tools,w);
             }
             if let Some(doc) = &live_doc {
@@ -1652,7 +1671,7 @@ async fn execute_loop(
                             "error":error,"duration_ms":started.elapsed().as_millis()})))
                 {
                     #[cfg(windows)]
-                    { pending_controls = Some(live_vision::ControlRead::start(&desktop,w,snapshot_id,stop)); }
+                    if !w.is_desktop() { pending_controls = Some(live_vision::ControlRead::start(&desktop,w,snapshot_id,stop)); }
                     let size = live_vision::frame_size(&original);
                     trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis(),
                         "duration_ms":started.elapsed().as_millis(),"frame_px":size}));
@@ -1665,8 +1684,9 @@ async fn execute_loop(
                 resources.push_str(&checkpoint.deliveries.describe());
                 resources.push_str(&views);
                 #[cfg(windows)]
-                if let Some(front) = platform::foreground_window() {
+                if let Some(front) = live_front() {
                     let mut info = platform::window_info(front);
+                    if let Some(v) = &vision { v.add_desktop_names(Some(front), &mut info); }
                     if launch_preview {
                         if let Some(v) = &vision && let Ok((frame, _, _, _)) = v.frame(front, None).await {
                             input.push(json!({"role":"user","content":[
@@ -1674,7 +1694,7 @@ async fn execute_loop(
                                 {"type":"image_url","image_url":{"url":frame}}
                             ]}));
                         }
-                    } else if Some(front) == surface
+                    } else if !front.is_desktop() && Some(front) == surface
                         && let Ok(Some(focus)) = tokio::task::spawn_blocking(move || platform::keyboard_focus(front)).await
                     {
                         info["键盘焦点"] = json!(focus);
@@ -1983,9 +2003,10 @@ async fn execute_loop(
                         && let (Some(home), Some(previous)) = (root, surface)
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
                     {
-                        skipped("foreground_changed", None);
+                        let reason = live_window::check_target(previous).err().unwrap_or("前台窗口已变化");
+                        skipped("foreground_changed", Some(reason));
                         finish_step(false, 0);
-                        step.reply(msgs, format!("前台窗口已变为 {name}，本步未执行。"));
+                        step.reply(msgs, format!("{reason}，本步未执行。当前观察范围为{name}。"));
                         checkpoint.next_window = Some((name, w));
                         interrupted = true;
                         continue;
@@ -2238,7 +2259,7 @@ async fn execute_loop(
                             let name = args["app_name"].as_str().unwrap_or(target_app).to_string();
                             let query = args["query"].as_str().map(str::to_string);
                             let read_tree = !is_live || live_batch::tree(&args) != Some(false);
-                            let res = if is_desktop_name(&name) && surface.is_none() {
+                            let res = if is_desktop_name(&name) && surface.is_none_or(WindowTarget::is_desktop) {
                                 desktop.observe(name, query, stop).await
                             } else {
                                 match if is_live && live_window::key(&name)==live_window::key(target_app) { Ok(()) } else { check_scope(&scope, &name).await } {
@@ -2916,7 +2937,7 @@ async fn execute_loop(
                     #[cfg(windows)]
                     if !checkpoint.launch_preview && checkpoint.next_window.is_none()
                         && let (Some(home), Some(previous)) = (root, surface)
-                        && !platform::is_foreground(previous)
+                        && live_window::check_target(previous).is_err()
                         && let Some((name, w)) = live_window::transferred(home, previous, stop).await
                     {
                         trace.event("focus_transferred",json!({"from":trace_window(surface),"to":trace_window(Some(w))}));
@@ -2954,7 +2975,7 @@ async fn execute_loop(
                     }
                     if is_live && !switched && snapshot_id != prior_snapshot && let Some(obs) = &last_obs
                         && surface==Some(obs.target) && !obs.target.is_desktop() {
-                        crate::live::observed(app, task_id, obs.target, &obs.app_name);
+                        crate::live::observed(app, task_id, &obs.app_name);
                     }
                     #[cfg(windows)]
                     {

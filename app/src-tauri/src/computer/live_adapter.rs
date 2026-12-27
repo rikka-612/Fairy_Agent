@@ -115,7 +115,7 @@ impl LiveCheckpoint {
         self.todo.omni_receipts.clear();
         let turn = &mut self.turn;
         turn.input = Some(goal.to_owned());
-        turn.focus = target.filter(|w| !w.is_desktop() && w.pid != i64::from(std::process::id()));
+        turn.focus = target.filter(|w| w.pid != i64::from(std::process::id()));
         self.question = None;
     }
 
@@ -222,8 +222,8 @@ impl LiveCheckpoint {
 /// dialog. The application is a starting observation, never a task constraint.
 #[cfg(any(target_os = "macos", windows))]
 pub(super) fn front_binding(target: Option<WindowTarget>) -> Option<(String, WindowTarget)> {
-    let w = target.or_else(platform::foreground_window)?;
-    if w.pid == i64::from(std::process::id()) {
+    let w = target?;
+    if w.is_desktop() || w.pid == i64::from(std::process::id()) {
         return None;
     }
     platform::window_geometry(w).ok()?;
@@ -272,7 +272,7 @@ pub(crate) async fn run_live(
     platform::check_permission()?;
     crate::live::wait_dispatch(app, &run.key).await?;
     run.checkpoint.visited.retain(|_, w| platform::window_geometry(*w).is_ok());
-    let target = run.checkpoint.turn.focus;
+    let target = live_front();
     let binding = tokio::task::spawn_blocking(move || front_binding(target))
         .await
         .map_err(|e| e.to_string())?;
@@ -285,6 +285,7 @@ pub(crate) async fn run_live(
     let mut parallel = None;
     let result = loop {
         run.checkpoint.clear_surface();
+        if !run.checkpoint.launch_preview { crate::live::observed(app, &key, &current); }
         trace.event("overlay_starting", json!({}));
         crate::cu_overlay::start(app, &run.key, &current, true);
         trace.event("overlay_scheduled", json!({}));
@@ -310,7 +311,7 @@ pub(crate) async fn run_live(
         );
         current = name;
         run.checkpoint.switching_to = Some(current.clone());
-        window = Some(target);
+        window = (!target.is_desktop()).then_some(target);
     };
     run.checkpoint.next_window = None;
     run.checkpoint.launch_preview = false;
@@ -348,7 +349,7 @@ impl OmniDesktop<'_> {
         let text = outcome.receipt();
         self.launch_submitted = matches!(outcome, live_window::Switch::Submitted { .. });
         if let live_window::Switch::Bound(name, root) = outcome {
-            crate::live::observed(app, key, root, &name);
+            crate::live::observed(app, key, &name);
             self.bind(name, root, live_window::active(root));
         }
         Ok(text)
@@ -361,12 +362,21 @@ impl OmniDesktop<'_> {
 
     pub(crate) fn follow_foreground(&mut self, app: &AppHandle, key: &str) {
         use crate::live::trace::{Trace, window};
-        let Some(front) = platform::foreground_window() else { return };
-        if self.target == Some(front) { return; }
-        let Some((name, root)) = front_binding(Some(front)) else { return };
-        Trace::run(Some(key)).event("focus_transferred", json!({"from":window(self.target),"to":window(Some(front))}));
-        crate::live::observed(app, key, root, &name);
-        self.bind(name, root, front);
+        let front = live_front();
+        if self.target == front { return; }
+        Trace::run(Some(key)).event("focus_transferred", json!({
+            "from":window(self.target),"to":window(front),
+            "reason":self.target.and_then(|w| live_window::check_target(w).err())
+        }));
+        if let Some(w) = front && let Some((name, root)) = front_binding(front) {
+            crate::live::observed(app, key, &name);
+            self.bind(name, root, w);
+        } else {
+            self.target = front;
+            self.frame = None;
+            *self.switched = None;
+            if front == Some(WindowTarget::DESKTOP) { crate::live::observed(app, key, "桌面"); }
+        }
     }
 
     fn bind(&mut self, name: String, root: WindowTarget, front: WindowTarget) {
@@ -387,7 +397,7 @@ async fn run_omni(
     use crate::live::realtime;
     let mut desktop = OmniDesktop {
         parallel,
-        target: run.checkpoint.turn.focus,
+        target: live_front(),
         frame: None,
         visited: &mut run.checkpoint.visited,
         switched,
@@ -405,7 +415,7 @@ async fn run_omni(
                 || json!({"goal":run.goal,"takeover_reason":reason}));
             return Ok(None);
         }
-        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0).await?;
+        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?;
         if !sent {
             observe = true;
             break;
@@ -442,10 +452,12 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni || !run.direct.calls.is_empty() {
         let mut switched = None;
+        let front = live_front();
         let image = if run.direct.standalone { None } else {
             run.direct.calls.first().and_then(|call| call.read.as_ref())
+                .filter(|read| Some(read.target) == front)
                 .map(|read| read.jpeg.clone())
-                .or_else(|| crate::live::vision(app)?.speech_frame(run.checkpoint.turn.focus?).ok().map(|v| v.0))
+                .or_else(|| crate::live::vision(app)?.speech_frame(front?).ok().map(|v| v.0))
         };
         *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
         let outcome = run_omni(app, run, &mut switched, parallel.as_mut()).await;
@@ -473,10 +485,10 @@ async fn run_segment(
         }
         if run.omni { run.handoff(app)?; }
         crate::live::wait_dispatch(app, &run.key).await?;
-        let front = platform::foreground_window();
+        let front = live_front().filter(|w| !w.is_desktop());
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
             if let Some(draft) = parallel { draft.for_review = true; }
-            switched = front.and_then(|w| front_binding(Some(w)));
+            switched = front_binding(front);
             // The previous application can have closed or lost focus to the desktop.
             window = None;
             current = "桌面";
@@ -538,6 +550,16 @@ pub(crate) async fn run_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn desktop_observation_preserves_its_coordinates_without_binding_an_app() {
+        let mut cp = LiveCheckpoint::default();
+        cp.receive("查看桌面", Some(WindowTarget::DESKTOP));
+        assert_eq!(cp.turn.focus, Some(WindowTarget::DESKTOP));
+        assert!(front_binding(cp.turn.focus).is_none());
+        assert!(cp.window.is_none() && cp.visited.is_empty());
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]

@@ -106,6 +106,9 @@ async fn open(app: AppHandle, focus: bool) -> Result<View, String> {
             .is_some_and(|w| w.is_visible().unwrap_or(false))
         {
             crate::hide(&app, false);
+            #[cfg(windows)]
+            crate::computer::restore_live_focus(prev);
+            #[cfg(not(windows))]
             crate::context::restore_focus(prev);
         }
     }
@@ -213,7 +216,7 @@ fn release(app: &AppHandle, w: Option<WindowTarget>) {
         && rect(w).is_some()
     {
         #[cfg(windows)]
-        crate::context::restore_focus(crate::context::PrevFocus(w.id as isize));
+        crate::computer::restore_live_focus(crate::context::PrevFocus(w.id as isize));
         #[cfg(target_os = "macos")]
         crate::context::restore_focus(crate::context::PrevFocus(w.pid as isize));
     }

@@ -757,14 +757,20 @@ pub(crate) async fn local(
         }
         let socket = session.as_mut().unwrap();
         // The previous action may have changed focus.
-        if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
+        if delegated.is_none() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
         let capture = std::time::Instant::now();
-        let (image, frame) = vision.next_frame(target, capture).await.inspect_err(|error| {
-            trace.record("omni_frame_failed", json!({"index":frame_index,"target":live::trace::window(Some(target)),
-                "foreground":live::trace::window(crate::computer::live_front()),"capture_ms":capture.elapsed().as_millis(),
-                "vision":vision.status(Some(target))}), || json!({"error":error}));
-        })?;
+        let (image, frame) = match vision.next_frame(target, capture).await {
+            Ok(frame) => frame,
+            Err(error) => {
+                let front = crate::computer::live_front();
+                trace.record("omni_frame_failed", json!({"index":frame_index,"target":live::trace::window(Some(target)),
+                    "foreground":live::trace::window(front),"capture_ms":capture.elapsed().as_millis(),
+                    "vision":vision.status(Some(target))}), || json!({"error":error}));
+                if delegated.is_none() && front != Some(target) { continue; }
+                return Err(error);
+            }
+        };
         let capture_ms = capture.elapsed().as_millis();
         let dimensions = frame.dimensions();
         let (settings, names, mut state) = if delegated.is_some() {
@@ -860,7 +866,7 @@ pub(crate) async fn local(
         }
         if let Some(mut call) = delegated {
             call.read = read;
-            let (sent, result) = call.apply(app, key, stop, goal, desktop, frame_index).await?;
+            let (sent, result) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await?;
             if !sent { return Err(result); }
             return Ok(Report { result, ..Default::default() });
         }
@@ -915,7 +921,7 @@ pub(crate) async fn local(
                 match direct_call(item) {
                     Ok(Some(mut call)) => {
                         call.read = read.take();
-                        call.apply(app, key, stop, goal, desktop, frame_index).await?;
+                        call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await?;
                         desktop.receipt.lock().unwrap().clone()
                     }
                     Ok(None) => json!({"tool":item["name"],"error":"未知工具"}),
@@ -946,11 +952,15 @@ impl DirectCall {
         }
     }
 
+    fn has_coordinates(&self) -> bool {
+        self.args["x"].is_number() || self.args["from_x"].is_number()
+    }
+
     // The executor plans in screenshot pixels. Keep units with the recorded
     // arguments so equal numbers in different spaces are not the same action.
     pub(crate) fn recorded_args(&self) -> Value {
         let mut args = self.args.clone();
-        if args["x"].is_number() || args["from_x"].is_number() {
+        if self.has_coordinates() {
             args["coordinate_space"] = json!(if self.executor_pixels { "截图像素" } else { "画面归一化 0..1000" });
         }
         args
@@ -975,6 +985,7 @@ impl DirectCall {
         goal: &str,
         desktop: &mut OmniDesktop<'_>,
         frame: usize,
+        observed: Option<crate::computer::WindowTarget>,
     ) -> Result<(bool, String), String> {
         use crate::live;
         let trace = live::Trace::run(Some(key));
@@ -984,13 +995,22 @@ impl DirectCall {
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
+        } else if observed != desktop.target && self.has_coordinates() {
+            Err("操作对应的窗口已切换，输入未发送".into())
         } else if let Some(v) = live::vision(app) {
             v.input(app, key, stop, desktop, goal, &mut self).await
         } else {
             Err("当前 Live 会话已关闭".into())
         };
-        let (ok, text) = self.input_result(result);
-        if ok { desktop.follow_foreground(app, key); }
+        let (ok, mut text) = self.input_result(result);
+        desktop.follow_foreground(app, key);
+        if !ok && observed != desktop.target {
+            text.push_str(match desktop.target {
+                Some(w) if w.is_desktop() => "\n已解除原窗口绑定，当前观察范围为桌面。",
+                Some(_) => "\n当前观察范围已切换到新的前台窗口。",
+                None => "\n当前没有可操作的外部窗口。",
+            });
+        }
         let mut value = self.action_receipt(ok, &text);
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);

@@ -1766,10 +1766,14 @@ impl Driver {
             if stop.load(Ordering::SeqCst) {
                 return Err(not_sent("任务已停止。"));
             }
-            if live.is_some_and(|(_, root)| super::super::live_window::active(root) != obs.target
-                || !super::super::live_window::visible(obs.target))
-                || platform::window_geometry(obs.target).map_err(|e| not_sent(&e))? != obs.geometry {
-                return Err(not_sent("窗口或对话框已变化，请重新观察当前状态。"));
+            if let Some((_, root)) = live {
+                if super::super::live_window::active(root) != obs.target {
+                    return Err(not_sent("活动对话框已变化"));
+                }
+                super::super::live_window::check_target(obs.target).map_err(not_sent)?;
+            }
+            if platform::window_geometry(obs.target).map_err(|e| not_sent(&e))? != obs.geometry {
+                return Err(not_sent("窗口位置、大小或缩放已变化"));
             }
             let last = receipts.reported + 1 == total;
             if last && let Some(request) = &observe { payload["observe"] = request.clone(); }

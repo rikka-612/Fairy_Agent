@@ -606,6 +606,10 @@ pub(crate) fn foreground_bgra(id: i64, pid: i64, rect: (f64, f64, f64, f64)) -> 
     if unsafe { GetForegroundWindow() } != hwnd || i64::from(window_pid(hwnd)) != pid || !capture_allowed(hwnd) {
         return Err("window unavailable".into());
     }
+    desktop_bgra(rect)
+}
+
+pub(crate) fn desktop_bgra(rect: (f64, f64, f64, f64)) -> ImageResult {
     let (x, y, w, h) = rect;
     let (w, h) = (w as i32, h as i32);
     if i64::from(w) * i64::from(h) > 12_000_000 { return Err(format!("oversized preview {w}x{h}")); }

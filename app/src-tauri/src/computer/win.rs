@@ -224,6 +224,9 @@ pub(super) fn window_app(w: WindowTarget) -> Option<String> {
 }
 
 pub(super) fn window_info(w: WindowTarget) -> serde_json::Value {
+    if w.is_desktop() {
+        return serde_json::json!({"title":"桌面（整个主屏幕）","window_id":null});
+    }
     let exe = window_exe(HWND(w.id as *mut _), w.pid as u32);
     serde_json::json!({"app":exe, "title":browser_caption(w), "window_id":w.id})
 }
@@ -523,12 +526,30 @@ fn visible_window(hwnd: HWND) -> bool {
 }
 
 pub(super) fn live_on_screen(target: WindowTarget) -> bool {
+    live_screen_status(target).is_ok()
+}
+
+pub(super) fn live_screen_status(target: WindowTarget) -> Result<(), &'static str> {
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
     let hwnd = HWND(target.id as *mut _);
+    if window_pid(hwnd) as i64 != target.pid { return Err("目标窗口已关闭或被替换"); }
     unsafe {
-        visible_window(hwnd) && IsIconic(hwnd.0) == 0 && IsWindowEnabled(hwnd.0) != 0
-            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
+        if !visible_window(hwnd) { return Err("目标窗口不可见"); }
+        if IsIconic(hwnd.0) != 0 { return Err("目标窗口已最小化"); }
+        if IsWindowEnabled(hwnd.0) == 0 { return Err("目标窗口已禁用"); }
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() { return Err("目标窗口不在屏幕内"); }
     }
+    Ok(())
+}
+
+pub(crate) fn restore_live_focus(prev: crate::context::PrevFocus) {
+    if prev.0 == 0 { return; }
+    let w = WindowTarget { id: prev.0 as i64, pid: window_pid(HWND(prev.0 as *mut _)) as i64 };
+    if let Err(reason) = live_screen_status(w) {
+        crate::log!("Live: skipped focus restore for {}: {reason}", w.id);
+        return;
+    }
+    crate::context::restore_focus(prev);
 }
 
 /// The process behind the running app called `app_name`, if any.
@@ -1093,7 +1114,7 @@ pub(super) fn desktop_names(target: WindowTarget) -> Option<(WindowTarget, Vec<S
 
     unsafe {
         let hwnd = HWND(target.id as *mut _);
-        if !shell_desktop(hwnd) { return None; }
+        if !target.is_desktop() && !shell_desktop(hwnd) { return None; }
         let mut host = GetShellWindow();
         let mut worker = None;
         let view = loop {
