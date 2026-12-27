@@ -384,13 +384,20 @@ async fn run_omni(
     };
     let trace = crate::live::trace::Trace::run(Some(&run.key));
     for call in std::mem::take(&mut run.direct) {
-        if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
-            trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
-                || json!({"goal":run.goal,"takeover_reason":reason}));
-            return Ok(None);
+        let outcome = if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+            realtime::Applied::Takeover(reason)
+        } else {
+            call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?
+        };
+        match outcome {
+            realtime::Applied::Done(_) => {}
+            realtime::Applied::Failed(_) => break,
+            realtime::Applied::Takeover(reason) => {
+                trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
+                    || json!({"goal":run.goal,"takeover_reason":reason}));
+                return Ok(None);
+            }
         }
-        let (sent, _) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?;
-        if !sent { break; }
     }
     trace.event("omni_after_direct", json!({
         "launch_submitted":desktop.launch_submitted,"next":"omni_frame",

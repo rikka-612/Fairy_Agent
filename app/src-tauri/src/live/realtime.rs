@@ -344,7 +344,7 @@ pub(super) fn desktop_tools() -> Vec<Value> {
         },"required":["text"]}
     }});
     let mut key = json!({"type":"function","function":{
-        "name":"press_key","description":"在当前窗口按键或组合键。",
+        "name":"press_key","description":"在当前窗口按键或组合键。同一修饰键只按一次。",
         "parameters":{"type":"object","properties":{
             "key":{"type":"string","description":"键名，也可用 + 连接修饰键和主键"},
             "modifiers":{"type":"array","items":{"type":"string"},"description":"同时按下的修饰键"}
@@ -360,7 +360,13 @@ pub(super) fn desktop_tools() -> Vec<Value> {
             "x":{"type":"number"},"y":{"type":"number"}
         },"required":[]}
     }});
-    vec![click(), area, right, drag, scroll(), switch_app(), text, key]
+    let wait = json!({"type":"function","function":{
+        "name":"wait","description":"等待指定时间，不发送鼠标或键盘输入。等待结束后获取最新画面，继续判断。",
+        "parameters":{"type":"object","properties":{
+            "ms":{"type":"integer","description":"等待的毫秒数"}
+        },"required":["ms"]}
+    }});
+    vec![click(), area, right, drag, scroll(), switch_app(), text, key, wait]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -440,15 +446,21 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
             }
             DirectCall::new("type_text", params)
         }
+        "wait" => {
+            let ms = args["ms"].as_u64().ok_or("ms 需要非负整数毫秒数")?;
+            DirectCall::new("wait", json!({"ms":ms}))
+        }
         "press_key" => {
             let chord = args["key"].as_str().ok_or("缺少按键 key")?;
             let mut keys: Vec<_> = chord.split('+').map(str::trim).collect();
             let key = keys.pop().filter(|s| !s.is_empty()).ok_or("缺少按键 key")?;
             if let Some(mods) = args.get("modifiers") {
                 for m in mods.as_array().ok_or("modifiers 需要修饰键名称数组")? {
-                    keys.push(m.as_str().ok_or("修饰键名称需要是文本")?);
+                    keys.push(m.as_str().ok_or("修饰键名称需要是文本")?.trim());
                 }
             }
+            let mut seen = std::collections::HashSet::new();
+            keys.retain(|m| seen.insert(m.to_ascii_lowercase()));
             let mut params = json!({"key":key});
             if !keys.is_empty() { params["modifiers"] = json!(keys); }
             if cfg!(windows) && let Some(hold) = args.get("hold_ms") {
@@ -694,6 +706,7 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
         "scroll" => format!("滚动 {}{}", args["direction"].as_str().unwrap_or_default(),
             args.get("amount").map(|v| format!(" {v} 格")).unwrap_or_default()),
         "switch_app" => format!("切换到 {}", args["app_name"]),
+        "wait" => format!("等待 {} 毫秒", args["ms"]),
         _ => name.to_owned(),
     };
     if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
@@ -705,7 +718,7 @@ pub(crate) fn result_text(r: &Value) -> String {
     let text = r["result"].as_str().unwrap_or_default();
     let mut result = match r["ok"].as_bool() {
         Some(false) => format!("操作失败，{text}"),
-        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true => text.to_owned(),
+        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "wait" => text.to_owned(),
         Some(true) if r["tool"] == "switch_app" => "已绑定窗口，前台可见".into(),
         Some(true) => "输入已发送".into(),
         None => text.to_owned(),
@@ -726,6 +739,7 @@ fn public_receipt(r: &Value) -> Value {
 }
 
 pub(crate) fn action_line(r: &Value) -> String {
+    if r["tool"] == "wait" { return result_text(r); }
     if let Some(app) = r["app"].as_str() {
         return format!("{app}　{}", result_text(r));
     }
@@ -817,6 +831,7 @@ pub(super) fn local_settings(state: &Value) -> Value {
     }}));
     visual_settings(
         format!("{COLLABORATION}\n{POINTER}\n\
+            每次收到新画面时，你可以执行操作，也可以等待画面变化。无需每轮都进行操作。\n\
             文字里的操作不会执行。输入已发送只说明操作已投递。结合用户要求、操作记录和最新画面判断实际进展。此处不播放语音。\n{}",
             visual_context(state)),
         Value::Array(tools),
@@ -1012,9 +1027,11 @@ pub(crate) async fn local(
         }
         if let Some(mut call) = delegated {
             call.read = read;
-            let (sent, result) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await?;
-            if !sent { return Err(result); }
-            return Ok(Report { result, ..Default::default() });
+            return match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
+                Applied::Done(result) => Ok(Report { result, ..Default::default() }),
+                Applied::Failed(error) => Err(error),
+                Applied::Takeover(reason) => Ok(Report::transfer(reason)),
+            };
         }
         let inputs = desktop.history.len();
         if let Some(result) = final_message(&response["output"]) {
@@ -1066,7 +1083,9 @@ pub(crate) async fn local(
                 match direct_call(item) {
                     Ok(Some(mut call)) => {
                         call.read = read.take();
-                        call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await?;
+                        if let Applied::Takeover(reason) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
+                            return Ok(Report::transfer(reason));
+                        }
                         public_receipt(&desktop.receipt.lock().unwrap())
                     }
                     Ok(None) => json!({"error":"未知工具"}),
@@ -1097,6 +1116,24 @@ fn observe_change(receipt: &mut Value, current: crate::computer::WindowTarget, s
         receipt["观察变化"] = json!(format!("{status}，前台变为「{scene}」"));
     } else if receipt["操作窗口"] != scene && !scene.is_empty() {
         receipt["观察变化"] = json!(format!("同一窗口标题变为「{scene}」"));
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) enum Applied {
+    Done(String),
+    Failed(String),
+    Takeover(String),
+}
+
+// An ordinary suggestion is kept for the next frame. Only a takeover ends the wait early.
+#[cfg(any(windows, target_os = "macos"))]
+async fn wait_for_frame(ms: u64, stop: &std::sync::atomic::AtomicBool,
+    decision: impl Future<Output = Option<String>>) -> Result<Option<String>, String> {
+    tokio::select! {
+        _ = crate::computer::until_stopped(stop) => Err("已停止".into()),
+        Some(reason) = decision => Ok(Some(reason)),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => Ok(None),
     }
 }
 
@@ -1143,7 +1180,7 @@ impl DirectCall {
         desktop: &mut OmniDesktop<'_>,
         frame: usize,
         observed: Option<crate::computer::WindowTarget>,
-    ) -> Result<(bool, String), String> {
+    ) -> Result<Applied, String> {
         use crate::live;
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
@@ -1152,7 +1189,23 @@ impl DirectCall {
         let origin = before.map(crate::computer::live_vision::window_info);
         trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
-        let result = if self.name == "switch_app" {
+        let mut takeover = None;
+        let result = if self.name == "wait" {
+            let ms = self.args["ms"].as_u64().unwrap();
+            match wait_for_frame(ms, stop, async {
+                match &mut desktop.parallel {
+                    Some(plan) => plan.receive(trace).await,
+                    None => None,
+                }
+            }).await {
+                Ok(None) => Ok(Some(format!("已等待 {ms} 毫秒"))),
+                Ok(Some(reason)) => {
+                    takeover = Some(reason);
+                    Err("执行 Agent 已接手，等待提前结束".into())
+                }
+                Err(error) => Err(error),
+            }
+        } else if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
         } else if observed != desktop.target && self.has_coordinates() {
             Err("操作对应的窗口已切换，输入未发送".into())
@@ -1181,7 +1234,11 @@ impl DirectCall {
         *desktop.receipt.lock().unwrap() = value.clone();
         desktop.history.push(value.clone());
         if let Some(plan) = &mut desktop.parallel {
-            plan.timeline.input(frame, desktop.history.len(), ok);
+            if self.name == "wait" {
+                plan.timeline.record(frame, desktop.history.len(), &text);
+            } else {
+                plan.timeline.input(frame, desktop.history.len(), ok);
+            }
         }
         trace.record(
             "omni_action_result",
@@ -1194,7 +1251,11 @@ impl DirectCall {
             let _ = reply.send(public_receipt(&value));
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
-        Ok((ok, text))
+        Ok(match takeover {
+            Some(reason) => Applied::Takeover(reason),
+            None if ok => Applied::Done(text),
+            None => Applied::Failed(text),
+        })
     }
 
     fn action_receipt(&mut self, ok: bool, text: &str) -> Value {
@@ -1796,9 +1857,48 @@ mod tests {
         assert_eq!(plain.args, json!({"key":"Return"}));
         let chord = call("press_key", json!({"key":"Ctrl + Shift + A"})).unwrap().unwrap();
         assert_eq!(chord.args, json!({"key":"A","modifiers":["Ctrl","Shift"]}));
+        let paste = call("press_key", json!({"key":"ctrl+v","modifiers":["ctrl"]})).unwrap().unwrap();
+        assert_eq!(paste.args, json!({"key":"v","modifiers":["ctrl"]}));
+        assert_eq!(action_text(paste.name, &paste.args), "按 ctrl+v");
+        let mixed = call("press_key", json!({"key":"Ctrl+Alt+ctrl+A","modifiers":[" CTRL ","Shift","alt"]})).unwrap().unwrap();
+        assert_eq!(mixed.args, json!({"key":"A","modifiers":["Ctrl","Alt","Shift"]}));
         assert!(call("type_text", json!({"text":12})).is_err());
         assert!(call("press_key", json!({"key":"a","modifiers":"Ctrl"})).is_err());
         assert!(call("press_key", json!({"modifiers":["Ctrl"]})).is_err());
+    }
+
+    #[test]
+    fn wait_is_shared_and_never_reported_as_desktop_input() {
+        for (settings, required) in [(super::super::omni_settings(), json!(["ms","goal"])),
+                                     (local_settings(&json!({})), json!(["ms"]))] {
+            let wait = settings["session"]["tools"].as_array().unwrap().iter()
+                .find(|t| t["function"]["name"] == "wait").unwrap();
+            assert_eq!(wait["function"]["parameters"]["required"], required);
+        }
+        let parse = |args: Value| direct_call(&json!({"name":"wait","arguments":args.to_string()}));
+        let mut wait = parse(json!({"ms":750,"goal":"查看结果"})).unwrap().unwrap();
+        assert_eq!(wait.name, "wait");
+        assert_eq!(wait.args, json!({"ms":750}));
+        assert_eq!(wait.goal, "查看结果");
+        for bad in [json!({}),json!({"ms":-1}),json!({"ms":1.5})] { assert!(parse(bad).is_err()); }
+        let receipt = wait.action_receipt(true, "已等待 750 毫秒");
+        assert_eq!(public_receipt(&receipt)["result"], "已等待 750 毫秒");
+        assert_eq!(action_line(&receipt), "已等待 750 毫秒");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn wait_keeps_its_deadline_on_advice_and_yields_to_takeover_or_stop() {
+        use std::{sync::atomic::AtomicBool, time::{Duration, Instant}};
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        assert_eq!(wait_for_frame(25, &stop, async { None }).await.unwrap(), None);
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        let takeover = wait_for_frame(60_000, &stop, async { Some("接手".into()) });
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), takeover).await.unwrap().unwrap().as_deref(), Some("接手"));
+        let stopped = AtomicBool::new(true);
+        let cancelled = wait_for_frame(60_000, &stopped, std::future::pending());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), cancelled).await.unwrap().unwrap_err(), "已停止");
     }
 
     #[test]
