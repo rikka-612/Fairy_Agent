@@ -1,3 +1,9 @@
+# 严重警告　特别注意测试清理时误删用户数据的风险
+
+2026 年 12 月 27 日，Agent 在 Desktop（`desktop-5cs9sup`）清理 Fairy 计算器测试副本时，误删了 `C:\Users\arpes\AppData\Roaming` 和 `Local` 下的大量程序、配置、浏览器资料和本地历史。事发时段共查到 88,402 条文件删除记录、14,184 条目录删除记录。回收站没有这些文件，大量数据未能找回。
+
+**这次事故中，工作目录检查通过了，实际递归删除的目标却是两个用户数据根目录。** JavaScript 的 `String.raw` 模板中，Windows 路径分隔符 `\` 紧挨 `${…}`，阻止了测试目录名插值。PowerShell 将残留的变量引用展开为空，`Remove-Item -Recurse -Force` 因而作用于整个父目录。`-LiteralPath` 和 `Test-Path` 都没有识别这个错误。
+
 # RikkaAgent 工作约定
 
 ## 一切从简，判断交给 LLM
