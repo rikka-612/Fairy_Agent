@@ -539,8 +539,14 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         if let Some(hit) = r.get("落点控件") {
             input["落点控件"] = hit.clone();
         }
+        // A gallery number is local to a frame that the reviewer no longer has.
+        // Preserve the center's accessible name separately from the later hit test.
+        if let Some(center) = r["control"].get("center_name") {
+            input["图册中心控件"] = center.clone();
+        }
         if let Some(label) = r["control"].get("label") {
-            input[if r["ok"] == false || r.get("落点控件").is_some() { "匹配目标" } else { "实际目标" }] = label.clone();
+            let matched = r["ok"] == false || r.get("落点控件").is_some() || r["control"].get("center_name").is_some();
+            input[if matched { "匹配目标" } else { "实际目标" }] = label.clone();
         }
         if let Some(role) = r["control"].get("role") {
             input["role"] = role.clone();
@@ -1189,6 +1195,23 @@ mod tests {
         let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(review["用户原话（时间正序）"], state["用户原话（时间正序）"]);
         assert_eq!(review["会话备忘录"], json!([memo]));
+    }
+
+    #[test]
+    fn completion_receives_gallery_name_even_when_the_popup_has_closed() {
+        let mut receipt = json!({"tool":"click","args":{"name":"目录"},"ok":true,
+            "control":{"role":"图册区域","label":"图册第7格","center_name":"列表项目 目录"}});
+        for hit in [None, Some("按钮「返回」")] {
+            if let Some(name) = hit { receipt["落点控件"] = json!(name); }
+            let state = task_state("选择目录", std::slice::from_ref(&receipt));
+            let payload = completion_state(state, "已选择", Ok("jpeg".into()));
+            let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
+            let input = &review["输入记录（时间正序）"][0];
+            assert_eq!(input["匹配目标"], "图册第7格");
+            assert_eq!(input["图册中心控件"], "列表项目 目录");
+            assert_eq!(input["落点控件"].as_str(), hit);
+            assert!(input.get("实际目标").is_none());
+        }
     }
 
     #[test]

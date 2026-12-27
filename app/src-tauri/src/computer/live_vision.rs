@@ -52,6 +52,8 @@ impl ClickFrame {
 
 pub(crate) struct ClickRead {
     pub(crate) image: Arc<DynamicImage>,
+    #[cfg(windows)]
+    pub(crate) gallery: Option<tokio::task::JoinHandle<Result<Option<super::live_icons::Gallery>, String>>>,
     pub(crate) jpeg: String,
     pub(crate) controls: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
     pub(crate) text: tokio::task::JoinHandle<Result<(Vec<ocr::Line>, u128), String>>,
@@ -394,18 +396,30 @@ impl Vision {
         use tauri::Manager;
         let ClickFrame { target, geometry, image, .. } = frame;
         let original = image.clone();
+        let enabled = app.state::<crate::App>().turn_cfg.lock().unwrap().providers.contains_key("systemone");
+        #[cfg(windows)]
+        let gallery = enabled.then(|| {
+            let frame = image.clone();
+            let dir = app.path().app_data_dir();
+            tokio::spawn(async move {
+                super::live_icons::gallery(dir.map_err(|e| e.to_string())?.join("models"), frame, target, geometry).await
+            })
+        });
         let text = tokio::task::spawn_blocking(move || {
             let start = Instant::now();
             let lines = screen_text(&image)?;
             Ok((lines, start.elapsed().as_millis()))
         });
-        let controls = app.state::<crate::App>().turn_cfg.lock().unwrap().providers.get("systemone").map(|_| {
+        let controls = enabled.then(|| {
             let driver = self.driver.clone();
             let stop = self.stop.clone();
             tokio::spawn(async move { driver.click_controls(target, &stop).await })
         });
         ClickRead {
-            image: original, jpeg,
+            image: original,
+            #[cfg(windows)]
+            gallery,
+            jpeg,
             target, geometry, text, controls,
         }
     }
@@ -647,7 +661,7 @@ pub(super) fn url(bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
 }
 
-fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
+pub(super) fn encode(img: &DynamicImage, edge: u32) -> Option<Vec<u8>> {
     encode_jpeg(img, edge, None)
 }
 

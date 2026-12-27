@@ -8,7 +8,8 @@ pub(super) struct Hit<'a> {
     pub line: &'a str,
     pub x: f64,
     pub y: f64,
-    height: f64,
+    pub width: f64,
+    pub height: f64,
     pub matched: bool,
 }
 
@@ -20,17 +21,17 @@ pub(super) fn candidates<'a>(lines: &'a [Line], name: &str) -> Vec<Hit<'a>> {
     for line in lines {
         let text = squash(&line.text);
         let len = text.chars().count();
-        let position = |first: usize, end: usize| {
-            if line.spans.len() == len {
-                (line.spans[first].0 + line.spans[end - 1].1) / 2.
+        let mut push = |label: &'a str, first: usize, end: usize, matched| {
+            let (x, width) = if line.spans.len() == len {
+                let (left, right) = (line.spans[first].0, line.spans[end - 1].1);
+                ((left + right) / 2., right - left)
             } else {
-                line.x + line.w * (first + end) as f64 / (2. * len as f64)
-            }
+                (line.x + line.w * (first + end) as f64 / (2. * len as f64), line.w * (end - first) as f64 / len as f64)
+            };
+            hits.push(Hit {
+                line: &line.text, label, matched, x, y: line.y + line.h / 2., width, height: line.h,
+            });
         };
-        let mut push = |label: &'a str, first, end, matched| hits.push(Hit {
-            line: &line.text, label, matched, x: position(first, end),
-            y: line.y + line.h / 2., height: line.h,
-        });
         // A substring locates a point, not a label. Keep the original word
         // and the other candidates on the same OCR line.
         let mut chars = text.char_indices().enumerate();
@@ -52,54 +53,61 @@ pub(super) fn candidates<'a>(lines: &'a [Line], name: &str) -> Vec<Hit<'a>> {
     hits
 }
 
-fn ordinal(hits: &[Hit<'_>], index: usize) -> String {
-    let mut same: Vec<_> = hits
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| h.label == hits[index].label)
-        .collect();
-    if same.len() < 2 {
-        return String::new();
+// Rank each set of identical labels once, preserving OCR order for ties.
+fn ordinals(hits: &[Hit<'_>]) -> Vec<String> {
+    let mut by_label = std::collections::HashMap::<&str, Vec<usize>>::new();
+    for (i, hit) in hits.iter().enumerate() {
+        by_label.entry(hit.label).or_default().push(i);
     }
-    same.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut bottom = 0.;
-    for (i, hit) in same {
-        if rows.is_empty() || hit.y - hit.height / 2. >= bottom {
-            rows.push(Vec::new());
-            bottom = hit.y + hit.height / 2.;
+    let mut labels = vec![String::new(); hits.len()];
+    for same in by_label.values_mut().filter(|v| v.len() > 1) {
+        same.sort_by(|&i, &j| hits[i].y.total_cmp(&hits[j].y));
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut bottom = 0.;
+        for &i in same.iter() {
+            let hit = &hits[i];
+            if rows.is_empty() || hit.y - hit.height / 2. >= bottom {
+                rows.push(Vec::new());
+                bottom = hit.y + hit.height / 2.;
+            }
+            rows.last_mut().unwrap().push(i);
         }
-        rows.last_mut().unwrap().push(i);
+        let count = rows.len();
+        for (row, group) in rows.iter_mut().enumerate() {
+            group.sort_by(|&i, &j| hits[i].x.total_cmp(&hits[j].x));
+            for (col, &i) in group.iter().enumerate() {
+                labels[i] = format!("同名目标共{count}排，本项在第{}排，本排从左到右第{}个，共{}个。",
+                    row + 1, col + 1, group.len());
+            }
+        }
     }
-    let row = rows.iter().position(|r| r.contains(&index)).unwrap();
-    let group = &mut rows[row];
-    group.sort_by(|&a, &b| hits[a].x.total_cmp(&hits[b].x));
-    let col = group.iter().position(|&i| i == index).unwrap();
-    format!(
-        "同名目标共{}排，本项在第{}排，本排从左到右第{}个，共{}个。",
-        rows.len(),
-        row + 1,
-        col + 1,
-        rows[row].len()
-    )
+    labels
 }
 
 pub(super) fn labels(hits: &[Hit<'_>], geometry: WindowGeometry) -> Vec<(usize, String)> {
     let (_, _, w, h) = geometry.rect;
+    let ordinals = ordinals(hits);
     hits.iter()
         .enumerate()
         .map(|(i, hit)| {
             let distance = |p: &Hit<'_>| ((p.x - hit.x) * w).powi(2) + ((p.y - hit.y) * h).powi(2);
-            let mut near: Vec<_> = hits.iter().filter(|p| p.label != hit.label).collect();
-            near.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+            // Only the three nearest labels are sent. Keep stable order on ties.
+            let mut near = [(f64::INFINITY, ""); 3];
+            for other in hits.iter().filter(|p| p.label != hit.label) {
+                let d = distance(other);
+                if d >= near[2].0 { continue; }
+                let at = near.partition_point(|p| p.0 <= d);
+                near[at..].rotate_right(1);
+                near[at] = (d, other.label);
+            }
             let context = near
                 .iter()
-                .take(3)
-                .map(|p| p.label)
+                .filter(|p| p.0.is_finite())
+                .map(|p| p.1)
                 .collect::<Vec<_>>()
                 .join("、");
             let mut label = format!("屏幕文字「{}」 位置({:.1}%,{:.1}%) {}",
-                hit.label, hit.x * 100., hit.y * 100., ordinal(hits, i));
+                hit.label, hit.x * 100., hit.y * 100., ordinals[i]);
             if hit.label != hit.line {
                 label.push_str(&format!(" 所在行「{}」", hit.line));
             }
@@ -166,6 +174,7 @@ mod tests {
         assert_eq!(hits[0].label, "Go");
         assert!(hits[1].matched);
         assert!((hits[1].x - 0.75).abs() < 1e-6);
+        assert!((hits[1].width - 0.30).abs() < 1e-6);
         assert!((candidates(&lines, "g O")[0].x - 0.05).abs() < 1e-6);
         assert!(!candidates(&lines, "翻页")[0].matched);
     }
@@ -180,6 +189,7 @@ mod tests {
         assert!(hits.iter().all(|h| !h.matched));
         assert_eq!(hits[3].label, "下一页");
         assert!((hits[3].x - 0.75).abs() < 1e-6);
+        assert!((hits[3].width - 0.30).abs() < 1e-6);
         let direct = candidates(&lines, "下一页");
         assert!(direct[3].matched);
         assert_eq!(hits[3].x, direct[3].x);

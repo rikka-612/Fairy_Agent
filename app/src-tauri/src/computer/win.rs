@@ -616,18 +616,101 @@ pub(super) fn window_status(target: WindowTarget) -> String {
     )
 }
 
-// Read the accessible name and role, never the field's value.
-fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -> Option<(String, String)> {
+fn with_uia<T>(read: impl FnOnce(&IUIAutomation) -> windows::core::Result<T>) -> windows::core::Result<T> {
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let info = (|| {
-            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let el = find(&uia)?;
-            Some((element_role(&el), element_label(&el)))
-        })();
-        CoUninitialize();
+        // A pooled worker may already belong to a COM apartment.
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let info = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).and_then(|uia| read(&uia));
+        if initialized { CoUninitialize(); }
         info
     }
+}
+
+// Live uses screen coordinates. Read the target HWND itself (including owned
+// popups) and cache the visible controls in one UIA query without driver tokens.
+pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observation, String> {
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
+    };
+    let mut obs = Observation::window(target)?;
+    obs.elements = with_uia(|uia| unsafe {
+        let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
+        let cache = uia.CreateCacheRequest()?;
+        for field in [UIA_NamePropertyId, UIA_LocalizedControlTypePropertyId, UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId] {
+            cache.AddProperty(field)?;
+        }
+        cache.AddPattern(UIA_ExpandCollapsePatternId)?;
+        cache.AddPattern(UIA_InvokePatternId)?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &uia.ControlViewCondition()?, &cache)?;
+        Ok((0..items.Length()?).filter_map(|i| {
+            let el = items.GetElement(i).ok()?;
+            if el.CachedIsOffscreen().ok()?.as_bool() { return None; }
+            let b = el.CachedBoundingRectangle().ok()?;
+            let frame = screen_rect_to_norm(obs.geometry.rect, (b.left.into(), b.top.into(),
+                (b.right - b.left).into(), (b.bottom - b.top).into()))?;
+            let mut actions = Vec::new();
+            if el.GetCachedPattern(UIA_InvokePatternId).is_ok() { actions.push("invoke".into()); }
+            if el.GetCachedPattern(UIA_ExpandCollapsePatternId).is_ok() { actions.push("expand".into()); }
+            Some(UiElement {
+                id: i as usize + 1, role: el.CachedLocalizedControlType().ok()?.to_string(),
+                label: clip(el.CachedName().ok()?.to_string(), 160), frame: Some(frame), actions,
+                value: String::new(), path: Vec::new(), identity: ElementIdentity::default_empty(),
+            })
+        }).take(limit).collect())
+    }).map_err(|e| format!("UIA 读取当前窗口控件失败：{e}"))?;
+    Ok(obs)
+}
+
+// An icon ID remains a visual choice. Its accessible name, when present,
+// describes the actual center even if the window has no enumerable tree.
+pub(super) fn icon_labels(target: WindowTarget, view: WindowGeometry, regions: &[[f64; 4]]) -> Vec<String> {
+    use windows::Win32::UI::Accessibility::{UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId};
+    with_uia(|uia| unsafe {
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_NamePropertyId)?;
+        cache.AddProperty(UIA_ProcessIdPropertyId)?;
+        cache.AddProperty(UIA_LocalizedControlTypePropertyId)?;
+        Ok(regions.iter().map(|&[x, y, _, _]| {
+            let (x, y) = super::norm_to_screen(view.rect, x * 1000., y * 1000.);
+            let point = POINT { x: x.round() as i32, y: y.round() as i32 };
+            uia.ElementFromPointBuildCache(point, &cache).ok()
+                .filter(|e| e.CachedProcessId().ok().map(i64::from) == Some(target.pid))
+                .map(|e| {
+                    let role = e.CachedLocalizedControlType().unwrap_or_default();
+                    let name = clip(e.CachedName().unwrap_or_default().to_string(), 60);
+                    format!("{role} {name}")
+                }).unwrap_or_default()
+        }).collect())
+    }).unwrap_or_default()
+}
+
+// Read the accessible name and role, never the field's value.
+fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -> Option<(String, String)> {
+    with_uia(|uia| Ok(find(uia).map(|el| (element_role(&el), element_label(&el))))).ok().flatten()
+}
+
+// Compare native identities, including a text child of a menu item. A shared
+// container or a split button with two actions cannot establish agreement.
+pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_SplitButtonControlTypeId;
+    with_uia(|uia| unsafe {
+        let owner = |(x, y): (f64, f64)| {
+            let mut el = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }).ok()?;
+            loop {
+                if el.CurrentControlType().ok()? == UIA_SplitButtonControlTypeId { return None; }
+                let invoke = el.GetCurrentPattern(UIA_InvokePatternId).is_ok();
+                let expand = el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok();
+                if invoke || expand || el.GetCurrentPattern(UIA_TogglePatternId).is_ok()
+                    || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some(el); }
+                el = distinct_neighbor(uia, &el, uia.ControlViewWalker().ok()?.GetParentElement(&el))?;
+            }
+        };
+        let Some(a) = owner(a) else { return Ok(false) };
+        let Some(b) = owner(b) else { return Ok(false) };
+        Ok(uia.CompareElements(&a, &b)?.as_bool())
+    }).unwrap_or(false)
 }
 
 pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {

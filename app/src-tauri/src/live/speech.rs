@@ -779,6 +779,8 @@ mod tests {
         let mut turn = OmniTurn {
             item: "previous".into(),
             read: Some(crate::computer::live_vision::ClickRead {
+                #[cfg(windows)]
+                gallery: None,
                 image: std::sync::Arc::new(image::DynamicImage::new_rgba8(1, 1)),
                 jpeg: String::new(),
                 target: crate::computer::WindowTarget::DESKTOP,

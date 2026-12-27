@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: *mut CFTypeRef) -> AXError;
     fn AXUIElementSetAttributeValue(el: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
+    fn AXUIElementCopyActionNames(el: AXUIElementRef, names: *mut core_foundation::array::CFArrayRef) -> AXError;
     fn AXUIElementPerformAction(el: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, seconds: f32) -> AXError;
     fn AXValueCreate(the_type: i32, value_ptr: *const c_void) -> *const c_void;
@@ -745,6 +746,25 @@ fn element_at(point: CGPoint) -> Result<AxEl, String> {
         return Err("无法核对鼠标坐标对应的窗口，请重新 observe".into());
     }
     Ok(AxEl(hit))
+}
+
+pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
+    fn owner((x, y): (f64, f64)) -> Option<AxEl> {
+        let mut el = element_at(CGPoint { x, y }).ok()?;
+        loop {
+            let mut actions = std::ptr::null();
+            if unsafe { AXUIElementCopyActionNames(el.0, &mut actions) } == AX_SUCCESS {
+                let names = unsafe { CFArray::<CFString>::wrap_under_create_rule(actions) };
+                if names.iter().any(|n| *n == "AXPress") {
+                    return (!names.iter().any(|n| *n == "AXShowMenu")).then_some(el);
+                }
+            }
+            let parent = el.element("AXParent")?;
+            if unsafe { CFEqual(el.0, parent.0) } != 0 { return None; }
+            el = parent;
+        }
+    }
+    owner(a).zip(owner(b)).is_some_and(|(x, y)| unsafe { CFEqual(x.0, y.0) != 0 })
 }
 
 pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {

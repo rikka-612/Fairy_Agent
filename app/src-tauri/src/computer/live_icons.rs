@@ -19,7 +19,9 @@ const PLANE: usize = EDGE * EDGE;
 
 pub(super) struct Gallery {
     pub image: String,
-    pub points: Vec<(f64, f64)>,
+    /// Center and extent in fractions of the source image, in displayed order.
+    pub regions: Vec<[f64; 4]>,
+    pub names: Vec<String>,
     pub duration_ms: u128,
 }
 
@@ -133,14 +135,13 @@ impl Detector {
     }
 }
 
-fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec) -> Result<(String, Vec<(f64, f64)>), String> {
+fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec) -> Result<String, String> {
     let (iw, ih) = (image.width(), image.height());
     let cols = (boxes.len() as f64).sqrt().ceil() as u32;
     let rows = (boxes.len() as u32).div_ceil(cols);
     let (w, h) = (1024 / cols, 1024 / rows);
     let top = (0.27 * h as f32).round() as u32;
     let mut sheet = RgbaImage::from_raw(cols * w, rows * h, vec![255; (cols * w * rows * h * 4) as usize]).unwrap();
-    let mut points = Vec::with_capacity(boxes.len());
     let px = top as f32 * 0.84;
     let scaled = font.as_scaled(px);
     for (i, b) in boxes.iter().enumerate() {
@@ -156,7 +157,7 @@ fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec) -> Resul
         sheet
             .copy_from(&tile, ox + (w - tile.width()) / 2, oy + top + (h - top - tile.height()) / 2)
             .map_err(|e| e.to_string())?;
-        let id = (i + 1).to_string();
+        let id = format!("v{}", i + 1);
         let width: f32 = id.chars().map(|c| scaled.h_advance(scaled.glyph_id(c))).sum();
         shots::text(
             &mut sheet,
@@ -166,13 +167,11 @@ fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec) -> Resul
             px,
             Rgba([18, 18, 18, 255]),
         );
-        points.push((((b.x + b.w / 2.) / iw as f32) as f64, ((b.y + b.h / 2.) / ih as f32) as f64));
     }
-    let url = live_vision::url(&live_vision::encode_bgra(&sheet, 1024).map_err(|e| e.to_string())?);
-    Ok((url, points))
+    Ok(live_vision::url(&live_vision::encode_bgra(&sheet, 1024).map_err(|e| e.to_string())?))
 }
 
-pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>) -> Result<Option<Gallery>, String> {
+pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>, target: super::WindowTarget, geometry: super::WindowGeometry) -> Result<Option<Gallery>, String> {
     let start = Instant::now();
     let model = detector(dir).await?;
     tokio::task::spawn_blocking(move || {
@@ -185,8 +184,18 @@ pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>) -> Result<Op
         if boxes.is_empty() {
             return Ok(None);
         }
-        let (image, points) = draw(&image, &boxes, &model.font)?;
-        Ok(Some(Gallery { image, points, duration_ms: start.elapsed().as_millis() }))
+        let (w, h) = (image.width() as f64, image.height() as f64);
+        let regions: Vec<_> = boxes.iter().map(|b| [
+            (b.x + b.w / 2.) as f64 / w, (b.y + b.h / 2.) as f64 / h,
+            b.w as f64 / w, b.h as f64 / h,
+        ]).collect();
+        let (image, names) = std::thread::scope(|scope| {
+            let labels = scope.spawn(|| super::platform::icon_labels(target, geometry, &regions));
+            let sheet = draw(&image, &boxes, &model.font);
+            (sheet, labels.join().unwrap())
+        });
+        let image = image?;
+        Ok(Some(Gallery { image, regions, names, duration_ms: start.elapsed().as_millis() }))
     })
     .await
     .map_err(|e| e.to_string())?
