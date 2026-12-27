@@ -288,12 +288,14 @@ impl Session {
     }
 }
 
+const MULTI_STEP_TASK: &str = "只有一条操作命令就能完成用户的整项要求时，multi_step_task 才填 false。否则填 true，即使本轮只执行第一步。";
+
 fn omni_settings() -> Value {
     let mut tools = realtime::desktop_tools();
     for tool in &mut tools {
         let props = &mut tool["function"]["parameters"]["properties"];
         props["multi_step_task"] = json!({
-            "type":"boolean","description":"用户的整项任务是否需要多步操作。true 表示多步，你继续看图操作，Terra 同时分析。false 或省略表示一步即可完成，本轮动作后复核。"
+            "type":"boolean","description":format!("{MULTI_STEP_TASK}true 时你继续看图操作，Terra 同时分析。false 时操作后复核。")
         });
         props["reply_to_task"] = json!({
             "type":"integer","description":"用户答复的问题所对应的任务编号。独立请求省略。"
@@ -529,7 +531,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy。{}{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，Terra 并行分析。multi_step_task 表示整项任务是否需要多步。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COORDINATES, realtime::click_hint(), realtime::COLLABORATION);
+            let next = format!("你是 Fairy。{}{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，Terra 并行分析。{MULTI_STEP_TASK}操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COORDINATES, realtime::click_hint(), realtime::COLLABORATION);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;

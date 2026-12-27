@@ -262,7 +262,7 @@ pub(super) const COLLABORATION: &str = "你和执行 Agent（Terra）共同完�
 Terra 具备更丰富的桌面操作和应用工具。它可以读取窗口控件、放大局部画面、通过控件标识或截图像素定位目标，沿连续多点轨迹精细拖动，并批量执行多个操作。它还可以通过可用的应用工具直接读写 Word、Excel、PowerPoint 文档，处理网页内容、图片和文件。
 对于需要精细操作、复杂规划或大量连续步骤的工作，Terra 可能以更少的交互完成任务，取得更好的结果。
 Terra 每轮观察和思考通常需要数秒，实时响应能力较弱。它思考期间画面可能已经改变，依赖旧画面位置或时机的方案可能失效。
-并行分析时，你能收到 Terra 的建议和预写。由 Terra 决定是否接手。接手前你仍可继续观察和操作，Terra 不会同时操作桌面。";
+多步任务中，新操作和进度会自动随画面交给 Terra。你能收到 Terra 的建议和预写，以及分析开始时的操作记录数。由 Terra 决定是否接手。接手前你仍可继续观察和操作，Terra 不会同时操作桌面。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -623,6 +623,7 @@ fn reviewed_report(report: &str, verdict: Option<&Value>) -> Option<Report> {
 
 fn visual_state(goal: &str, history: &[Value], receipt: &Value, progress: &str, errors: &[Value]) -> Value {
     let mut state = task_state(goal, history);
+    state["当前操作记录数"] = json!(history.len());
     if !receipt.is_null() { state["上次操作回执"] = receipt.clone(); }
     if !progress.is_empty() { state["上次进度报告"] = json!(progress); }
     if !errors.is_empty() { state["上轮工具错误"] = json!(errors); }
@@ -676,7 +677,8 @@ fn condition_met(output: &Value) -> Result<bool, String> {
 
 fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
     if let Some(note) = state.get("执行 Agent 的消息和预写（尚未执行）") {
-        trace.record("executor_parallel_shared", json!({"route":route,"age_ms":note["请求发起距今毫秒"]}),
+        trace.record("executor_parallel_shared", json!({"route":route,"age_ms":note["请求发起距今毫秒"],
+            "based_on_inputs":note["发起分析时已有的操作记录数"],"inputs":state["当前操作记录数"]}),
             || note["内容"].clone());
     }
 }
@@ -763,7 +765,7 @@ pub(crate) async fn local(
                 if let Some(reason) = plan.collect(trace).await {
                     return Ok(Report::transfer(reason, progress));
                 }
-                plan.share(app, key, &mut state, &image);
+                plan.share(app, key, &mut state, &image, frame_index);
             }
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
@@ -799,10 +801,12 @@ pub(crate) async fn local(
                     if let Some(reason) = decision {
                         return Ok(Report::transfer(reason, progress));
                     }
-                    // A persistent Gemini turn can receive context while still generating.
-                    // Qwen's next independent turn will receive the same draft with its image.
+                    // The visual turn may already contain progress newer than this draft.
+                    // Reuse its captured frame without waiting for another model response.
+                    if let Some(read) = &read {
+                        desktop.parallel.as_mut().unwrap().share(app, key, &mut state, &read.jpeg, frame_index);
+                    }
                     if let Some(gemini) = &mut socket.gemini {
-                        desktop.parallel.as_ref().unwrap().update(&mut state);
                         if let Some(update) = gemini.visual_update(&local_settings(&state)["session"]) {
                             socket.write(&update).await?;
                             trace_plan(trace, &state, "context_update");
@@ -1253,6 +1257,7 @@ mod tests {
             assert_eq!(state["本轮目标"], goal);
             assert_eq!(state["上次操作回执"], receipt);
             assert_eq!(state["上次进度报告"], "记录中");
+            assert_eq!(state["当前操作记录数"], n);
             let steps = state["输入记录（时间正序）"].as_array().unwrap();
             assert_eq!(steps.len(), n);
             assert_eq!(steps[0]["args"]["text"], "1");
