@@ -1,4 +1,4 @@
-//! The voice connection and independent visual turns share desktop tools.
+//! Voice and visual sessions share desktop tools.
 #[cfg(any(windows, target_os = "macos"))]
 use crate::computer::OmniDesktop;
 #[cfg(any(windows, target_os = "macos"))]
@@ -55,6 +55,8 @@ struct Gemini {
     turn: u64,
     transcript: String,
     reply: String,
+    usage: Value,
+    visual_context: Option<Value>,
     calls: Vec<Value>,
     names: std::collections::HashMap<String, String>,
     events: std::collections::VecDeque<Value>,
@@ -82,9 +84,7 @@ impl Gemini {
         let session = &event["session"];
         Ok(match event["type"].as_str() {
             Some("session.update") if session["tools"].is_array() => Self::setup(session, true),
-            Some("session.update") => json!({"contextUpdate":{
-                "systemInstruction":{"parts":[{"text":session["instructions"]}]}
-            }}),
+            Some("session.update") => Self::context_update(&session["instructions"]),
             Some("input_audio_buffer.append") => json!({"realtimeInput":{"audio":{
                 "mimeType":"audio/pcm;rate=16000","data":event["audio"]
             }}}),
@@ -96,12 +96,30 @@ impl Gemini {
                 let id = item["call_id"].as_str().ok_or("Gemini 回执缺少调用 ID")?;
                 let name = self.names.remove(id).ok_or("Gemini 回执找不到对应调用")?;
                 let result: Value = serde_json::from_str(item["output"].as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
-                json!({"toolResponse":{"functionResponses":[{
-                    "id":id,"name":name,"response":result,"scheduling":"SILENT"
-                }]}})
+                Self::receipt(&item["call_id"], &json!(name), &result)
             }
             _ => return Err(format!("不支持的 Gemini 输入事件 {}", event["type"])),
         })
+    }
+
+    fn context_update(instructions: &Value) -> Value {
+        json!({"contextUpdate":{"systemInstruction":{"parts":[{"text":instructions}]}}})
+    }
+
+    fn visual_update(&mut self, session: &Value) -> Option<Value> {
+        let instructions = &session["instructions"];
+        if self.visual_context.as_ref() == Some(instructions) { return None; }
+        Some(if self.visual_context.replace(instructions.clone()).is_none() {
+            Self::setup(session, false)
+        } else {
+            Self::context_update(instructions)
+        })
+    }
+
+    fn receipt(id: &Value, name: &Value, result: &Value) -> Value {
+        json!({"toolResponse":{"functionResponses":[{
+            "id":id,"name":name,"response":result,"scheduling":"SILENT"
+        }]}})
     }
 
     fn receive(&mut self, mut event: Value) {
@@ -123,6 +141,7 @@ impl Gemini {
             }
             _ => {}
         }
+        if let Some(usage) = event.get_mut("usageMetadata") { self.usage = usage.take(); }
         let content = &event["serverContent"];
         if let Some(t) = content["inputTranscription"]["text"].as_str() {
             self.transcript.push_str(t);
@@ -138,6 +157,7 @@ impl Gemini {
         if content["interrupted"] == true {
             self.reply.clear();
             self.calls.clear();
+            self.usage = Value::Null;
             self.events.push_back(json!({"type":"response.done","response":{
                 "id":self.turn.to_string(),"status":"cancelled"
             }}));
@@ -158,7 +178,7 @@ impl Gemini {
         if !self.reply.is_empty() {
             output.push(json!({"type":"message","content":[{"text":std::mem::take(&mut self.reply)}]}));
         }
-        let mut usage = event["usageMetadata"].take();
+        let mut usage = self.usage.take();
         if let Some(details) = usage["promptTokensDetails"].as_array() {
             let video: u64 = details.iter().filter(|d| d["modality"] == "IMAGE" || d["modality"] == "VIDEO")
                 .filter_map(|d| d["tokenCount"].as_u64()).sum();
@@ -186,10 +206,13 @@ impl Socket {
     }
 
     async fn visual(&mut self, settings: &Value, image: &str) -> Result<(), String> {
-        if self.gemini.is_some() {
-            self.write(&Gemini::setup(&settings["session"], false)).await?;
-            let ready = self.next().await?;
-            if ready["type"] != "session.updated" { return Err("Gemini Live 初始化未完成".into()); }
+        if let Some(gemini) = &mut self.gemini {
+            if let Some(update) = gemini.visual_update(&settings["session"]) {
+                self.write(&update).await?;
+                if update.get("setup").is_some() && self.next().await?["type"] != "session.updated" {
+                    return Err("Gemini Live 初始化未完成".into());
+                }
+            }
             return self.write(&json!({"clientContent":{"turns":[{"role":"user","parts":[
                 {"inlineData":{"mimeType":"image/jpeg","data":image}}
             ]}],"turnComplete":true}})).await;
@@ -481,8 +504,7 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
     json!({"本轮目标":goal, "输入记录（时间正序）":inputs})
 }
 
-// Each visual turn starts a new connection. The transcript is available
-// immediately, including corrections made while the memo is being updated.
+// Include corrections made while the memo is being updated.
 fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
     if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
@@ -595,8 +617,8 @@ fn condition_met(output: &Value) -> Result<bool, String> {
     }
 }
 
-// Qwen drops old images and queues tool outputs even after item deletion.
-// Each visual decision gets its own session. The microphone stays connected.
+// Reuse the Gemini visual session for one task. Qwen and delegated
+// single-condition checks keep independent visual turns.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
@@ -612,33 +634,43 @@ pub(crate) async fn local(
     let token = api_key()?.ok_or("未配置实时模型")?;
     let trace = live::Trace::run(Some(key));
     let mut progress = String::new();
-    let mut review = completion.map(|result| (result, None));
+    let mut review = completion.map(|result| (result, None, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
     let mut connecting = std::pin::pin!(connect(&token));
     let mut ready = None;
+    let reuse = model() == GEMINI && delegated.is_none();
+    let mut session: Option<Socket> = None;
     loop {
         live::wait_dispatch(app, key).await?;
-        if let Some((result, image)) = review.take() {
+        if let Some((result, image, id)) = review.take() {
             if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
                 return Ok(report);
             }
             progress = format!("{result}\nSystemOne 复核：未完成。");
+            if let (Some(socket), Some(id)) = (&mut session, id) {
+                socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &json!({"result":progress}))).await?;
+            }
         }
         frame_index += 1;
         let start = std::time::Instant::now();
-        let prewarmed = ready.is_some();
-        let mut socket = match ready.take() {
-            Some(result) => result?,
-            None => tokio::select! {
-                _ = until_stopped(stop) => return Err("已停止".into()),
-                value = &mut connecting => value?,
-            },
-        };
-        connecting.set(connect(&token));
-        trace.event("omni_connected", json!({"model":model(),"index":frame_index,
-            "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
-        // The previous action may have changed focus while connecting.
+        let resumed = session.is_some();
+        if !resumed {
+            let prewarmed = ready.is_some();
+            let socket = match ready.take() {
+                Some(result) => result?,
+                None => tokio::select! {
+                    _ = until_stopped(stop) => return Err("已停止".into()),
+                    value = &mut connecting => value?,
+                },
+            };
+            if !reuse { connecting.set(connect(&token)); }
+            trace.event("omni_connected", json!({"model":model(),"index":frame_index,
+                "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
+            session = Some(socket);
+        }
+        let socket = session.as_mut().unwrap();
+        // The previous action may have changed focus.
         if !desktop.history.is_empty() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
         let capture = std::time::Instant::now();
@@ -674,18 +706,18 @@ pub(crate) async fn local(
         trace.event(
             "omni_frame_sent",
             json!({"index":frame_index,"target":live::trace::window(Some(target)),
-                "dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
+                "session_reused":resumed,"dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
         let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
             Some(vision.prepare_click(app, frame, image))
         } else { None };
-        // Overlap only the next handshake. Closing this run drops both sockets.
-        let google = socket.gemini.is_some();
+        // Only independent Gemini checks need the next handshake.
+        let preconnect = !reuse && socket.gemini.is_some();
         let response = loop {
             let mut event = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
-                value = &mut connecting, if google && ready.is_none() => {
+                value = &mut connecting, if preconnect && ready.is_none() => {
                     ready = Some(value);
                     continue;
                 }
@@ -697,7 +729,7 @@ pub(crate) async fn local(
                 _ => {}
             }
         };
-        drop(socket);
+        if !reuse { session = None; }
         trace.record(
             "omni_frame_response",
             json!({"model":model(),"index":frame_index,"status":response["status"],"response":response["id"],
@@ -719,42 +751,48 @@ pub(crate) async fn local(
             return Ok(Report { result, ..Default::default() });
         }
         if let Some(result) = final_message(&response["output"]) {
-            review = Some((result, read.map(|r| r.jpeg)));
+            review = Some((result, read.map(|r| r.jpeg), None));
             continue;
         }
         for item in response["output"].as_array().into_iter().flatten() {
             if item["type"] != "function_call" {
                 continue;
             }
-            if item["name"] == "update_tasks" {
-                let report = match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
-                    Ok(report) => report,
-                    Err(e) => {
-                        errors.push(json!({"tool":item["name"],"error":e.to_string()}));
-                        continue;
+            let result = if item["name"] == "update_tasks" {
+                match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
+                    Ok(report) => {
+                        if report.question.is_some() || report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
+                            return Ok(report);
+                        }
+                        if let Some(result) = report.finish {
+                            review = Some((result, read.map(|r| r.jpeg), Some(item["call_id"].clone())));
+                            break;
+                        }
+                        live::step(app, key, &report.result, None);
+                        live::step(app, key, &report.result, Some(true));
+                        progress = report.result;
+                        json!({"ok":true,"result":progress})
                     }
-                };
-                if report.question.is_some() || report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
-                    return Ok(report);
+                    Err(e) => json!({"tool":item["name"],"error":e.to_string()}),
                 }
-                if let Some(result) = report.finish {
-                    review = Some((result, read.map(|r| r.jpeg)));
-                    break;
+            } else {
+                match direct_call(item) {
+                    Ok(Some(mut call)) => {
+                        call.read = read.take();
+                        call.apply(app, key, stop, goal, desktop).await?;
+                        desktop.receipt.lock().unwrap().clone()
+                    }
+                    Ok(None) => json!({"tool":item["name"],"error":"未知工具"}),
+                    Err(error) => json!({"tool":item["name"],"error":error}),
                 }
-                live::step(app, key, &report.result, None);
-                live::step(app, key, &report.result, Some(true));
-                progress = report.result;
-                continue;
+            };
+            if let Some(socket) = &mut session {
+                socket.write(&Gemini::receipt(&item["call_id"], &item["name"], &result)).await?;
+                trace.event("omni_tool_response",json!({"call_id":item["call_id"],"tool":item["name"],
+                    "ok":result["ok"],"error":result["error"],"scheduling":"SILENT"}));
             }
-            match direct_call(item) {
-                Ok(Some(mut call)) => {
-                    call.read = read.take();
-                    let (sent, _) = call.apply(app, key, stop, goal, desktop).await?;
-                    if !sent { break; }
-                }
-                Ok(None) => errors.push(json!({"tool":item["name"],"error":"未知工具"})),
-                Err(error) => errors.push(json!({"tool":item["name"],"error":error})),
-            }
+            if result["ok"] == false { break; }
+            if !reuse && result.get("error").is_some() { errors.push(result); }
         }
     }
 }
@@ -897,6 +935,35 @@ mod tests {
         g.receive(json!({"serverContent":{"interrupted":true}}));
         assert_eq!(g.events.back().unwrap()["response"]["status"], "cancelled");
         assert!(g.reply.is_empty());
+    }
+
+    #[test]
+    fn gemini_visual_session_refreshes_context_without_restarting_or_triggering_a_reply() {
+        let mut g = Gemini::default();
+        let first = local_settings(&json!({"本轮目标":"编辑文字"}));
+        let setup = g.visual_update(&first["session"]).unwrap();
+        assert_eq!(setup, Gemini::setup(&first["session"], false));
+        assert!(g.visual_update(&first["session"]).is_none());
+        let failed = json!({"tool":"click","ok":false,"result":"窗口已切换"});
+        let output = Gemini::receipt(&json!("v1"), &json!("click"), &failed);
+        assert_eq!(output["toolResponse"]["functionResponses"][0],
+            json!({"id":"v1","name":"click","response":failed,"scheduling":"SILENT"}));
+        let changed = local_settings(&json!({"用户原话（时间正序）":["换个窗口"]}));
+        let update = g.visual_update(&changed["session"]).unwrap();
+        assert_eq!(update["contextUpdate"]["systemInstruction"]["parts"][0]["text"],
+            changed["session"]["instructions"]);
+        assert!(update.get("setup").is_none());
+        assert!(Gemini::default().visual_update(&changed["session"]).unwrap().get("setup").is_some());
+    }
+
+    #[test]
+    fn gemini_keeps_usage_with_its_visual_turn() {
+        let mut g = Gemini::default();
+        g.receive(json!({"usageMetadata":{"promptTokensDetails":[{"modality":"IMAGE","tokenCount":1080}]}}));
+        g.receive(json!({"serverContent":{"turnComplete":true}}));
+        assert_eq!(g.events.pop_front().unwrap()["response"]["usage"]["input_tokens_details"]["video_tokens"], 1080);
+        g.receive(json!({"serverContent":{"turnComplete":true}}));
+        assert!(g.events.pop_front().unwrap()["response"]["usage"].is_null());
     }
 
     #[test]
