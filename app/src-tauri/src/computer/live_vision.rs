@@ -1,7 +1,7 @@
 //! Local visual timeline for an open Live session. A preview is never a
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
 use super::{Observation, WindowGeometry, WindowTarget, actions, platform};
-use crate::{kit::ocr, live::trace::Trace};
+use crate::{kit::ocr, live::{realtime, trace::Trace}};
 #[cfg(windows)]
 use crate::kit::ocr::recognize_bgra as screen_text;
 #[cfg(target_os = "macos")]
@@ -131,6 +131,15 @@ fn unpad_omni(tool: &str, args: &mut Value, w: u32, h: u32) {
     let (cw, ch) = omni_canvas(w, h);
     if (cw, ch) != (w, h) {
         super::live_batch::scale_coordinates(tool, args, [cw as f64 / w as f64, ch as f64 / h as f64]);
+    }
+}
+
+fn click_description(hit: Option<(String, String)>) -> String {
+    let (role, name) = hit.unwrap_or_default();
+    if name.trim().is_empty() {
+        format!("{role}（未读到控件名称）")
+    } else {
+        format!("{role}「{name}」")
     }
 }
 
@@ -451,6 +460,14 @@ impl Vision {
             }
             #[cfg(not(windows))]
             let _ = selected;
+        }
+        // Sample each resolved point before the click can change the UI, including
+        // later calls in the same response that no longer own a screenshot.
+        if tool == "click" && realtime::model() == realtime::GEMINI
+            && let Ok((x, y)) = actions::point(tool, &args["steps"][0][tool], obs.geometry, "x", "y")
+        {
+            let hit = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
+            call.hit = Some(click_description(hit));
         }
         let dispatch = Instant::now();
         let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), None).await?;
@@ -964,6 +981,13 @@ mod tests {
         assert_eq!((source.width(),source.height()), (3200,96));
         assert_eq!(omni_canvas(96, 3200), (125, 3200));
         assert_eq!(omni_canvas(3200, 2000), (3200, 2000));
+    }
+
+    #[test]
+    fn click_description_preserves_the_accessible_name_or_reports_it_missing() {
+        assert_eq!(click_description(Some(("按钮".into(), "下一步".into()))), "按钮「下一步」");
+        assert_eq!(click_description(Some(("画布".into(), String::new()))), "画布（未读到控件名称）");
+        assert!(click_description(None).contains("未读到控件名称"));
     }
 
     #[test]

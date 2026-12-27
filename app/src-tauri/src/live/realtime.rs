@@ -10,7 +10,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-const GEMINI: &str = "gemini-live-1";
+pub(crate) const GEMINI: &str = "gemini-live-1";
 const QWEN: &str = "qwen3.8-omni-flash-realtime";
 
 pub(crate) fn model() -> &'static str {
@@ -356,6 +356,7 @@ pub(crate) struct DirectCall {
     pub(super) parallel: bool,
     pub(super) reply_to_task: Option<usize>,
     pub control: Option<Value>,
+    pub hit: Option<String>,
     #[cfg(any(windows, target_os = "macos"))]
     pub read: Option<crate::computer::live_vision::ClickRead>,
     id: Value,
@@ -490,8 +491,11 @@ fn visual_settings(instructions: String, tools: Value) -> Value {
 fn task_state(goal: &str, receipts: &[Value]) -> Value {
     let inputs: Vec<_> = receipts.iter().map(|r| {
         let mut input = json!({"tool":r["tool"],"args":r["args"],"ok":r["ok"],"result":r["result"]});
+        if let Some(hit) = r.get("落点控件") {
+            input["落点控件"] = hit.clone();
+        }
         if let Some(label) = r["control"].get("label") {
-            input[if r["ok"] == false { "匹配目标" } else { "实际目标" }] = label.clone();
+            input[if r["ok"] == false || r.get("落点控件").is_some() { "匹配目标" } else { "实际目标" }] = label.clone();
         }
         if let Some(role) = r["control"].get("role") {
             input["role"] = role.clone();
@@ -800,7 +804,7 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, parallel: false, reply_to_task: None, control: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, parallel: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -850,11 +854,10 @@ impl DirectCall {
         };
         let (ok, text) = self.input_result(result);
         if ok { desktop.follow_foreground(app, key); }
-        let mut value = json!({"tool":self.name,"args":self.recorded_args(),"ok":ok,"result":text});
+        let mut value = self.action_receipt(ok, &text);
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);
         }
-        if let Some(control) = self.control { value["control"] = control; }
         *desktop.receipt.lock().unwrap() = value.clone();
         desktop.history.push(value.clone());
         trace.record(
@@ -869,6 +872,13 @@ impl DirectCall {
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
         Ok((ok, text))
+    }
+
+    fn action_receipt(&mut self, ok: bool, text: &str) -> Value {
+        let mut value = json!({"tool":self.name,"args":self.recorded_args(),"ok":ok,"result":text});
+        if let Some(control) = self.control.take() { value["control"] = control; }
+        if ok && let Some(hit) = self.hit.take() { value["落点控件"] = Value::String(hit); }
+        value
     }
 
     fn input_result(&self, result: Result<Option<String>, String>) -> (bool, String) {
@@ -954,6 +964,40 @@ mod tests {
             changed["session"]["instructions"]);
         assert!(update.get("setup").is_none());
         assert!(Gemini::default().visual_update(&changed["session"]).unwrap().get("setup").is_some());
+    }
+
+    #[test]
+    fn gemini_receives_each_point_in_call_order_even_when_the_label_repeats() {
+        let mut history = vec![];
+        for (id, hit) in ["按钮「上页」", "按钮「上页」", "按钮「下页」"].into_iter().enumerate() {
+            let mut call = DirectCall::new("click", json!({"x":500,"y":400}));
+            call.hit = Some(hit.into());
+            let receipt = call.action_receipt(true, "已发送");
+            assert!(receipt.get("control").is_none());
+            let reply = Gemini::receipt(&json!(id), &json!("click"), &receipt);
+            let sent = &reply["toolResponse"]["functionResponses"][0];
+            assert_eq!(sent["id"], id);
+            assert_eq!(sent["response"]["落点控件"], hit);
+            history.push(receipt);
+        }
+        let state = visual_state("翻页", &history, history.last().unwrap(), "", &[]);
+        let inputs = state["输入记录（时间正序）"].as_array().unwrap();
+        assert_eq!(inputs, &history);
+        assert_eq!(state["上次操作回执"]["落点控件"], "按钮「下页」");
+    }
+
+    #[test]
+    fn click_receipt_distinguishes_a_match_from_the_point_and_omits_unsent_hits() {
+        let mut call = DirectCall::new("click", json!({"name":"打开"}));
+        call.control = Some(json!({"label":"打开"}));
+        call.hit = Some("按钮「取消」".into());
+        let state = task_state("打开", &[call.action_receipt(true, "已发送")]);
+        let entry = &state["输入记录（时间正序）"][0];
+        assert_eq!(entry["匹配目标"], "打开");
+        assert_eq!(entry["落点控件"], "按钮「取消」");
+        assert!(entry.get("实际目标").is_none());
+        call.hit = Some("按钮「取消」".into());
+        assert!(call.action_receipt(false, "未发送").get("落点控件").is_none());
     }
 
     #[test]

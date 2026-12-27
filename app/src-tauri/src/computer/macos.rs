@@ -733,8 +733,7 @@ enum PointerHit {
     SameAppWindow,
 }
 
-fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerHit, String> {
-    input.check()?;
+fn element_at(point: CGPoint) -> Result<AxEl, String> {
     let system = AxEl(unsafe { AXUIElementCreateSystemWide() });
     if system.0.is_null() {
         return Err("无法核对鼠标坐标对应的窗口，请重新 observe".into());
@@ -745,7 +744,18 @@ fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerH
     if result != AX_SUCCESS || hit.is_null() {
         return Err("无法核对鼠标坐标对应的窗口，请重新 observe".into());
     }
-    let element = AxEl(hit);
+    Ok(AxEl(hit))
+}
+
+pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
+    let el = element_at(CGPoint { x, y }).ok()?;
+    let label = el.string("AXTitle").filter(|s| !s.is_empty()).or_else(|| el.string("AXDescription"));
+    Some((el.string("AXRoleDescription").unwrap_or_default(), label.unwrap_or_default()))
+}
+
+fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerHit, String> {
+    input.check()?;
+    let element = element_at(point)?;
     let mut pid = 0;
     if unsafe { AXUIElementGetPid(element.0, &mut pid) } != AX_SUCCESS || i64::from(pid) != input.target.pid {
         return Err("坐标处当前显示的是另一应用，请重新 observe".into());

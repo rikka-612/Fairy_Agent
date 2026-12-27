@@ -528,7 +528,7 @@ fn invalid(msg: impl Into<String>) -> ActionResult {
     ActionResult::refused(Reason::InvalidArguments, msg)
 }
 
-fn point(name: &str, args: &Value, geometry: WindowGeometry, x: &str, y: &str) -> Result<(f64, f64), String> {
+pub(super) fn point(name: &str, args: &Value, geometry: WindowGeometry, x: &str, y: &str) -> Result<(f64, f64), String> {
     // Keep the rounded right/bottom edge inside the observed window.
     let coordinate = |axis: &str| match args.get(axis) {
         None if name == "scroll" => Ok(500.0),

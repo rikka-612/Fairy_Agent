@@ -616,23 +616,32 @@ pub(super) fn window_status(target: WindowTarget) -> String {
     )
 }
 
-// The driver lists controls but doesn't expose keyboard focus. Read only the
-// focused element's role and accessible name, never the contents of the field.
-pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {
+// Read the accessible name and role, never the field's value.
+fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -> Option<(String, String)> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let focus = (|| {
+        let info = (|| {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-            let el = uia.GetFocusedElement().ok()?;
-            if i64::from(el.CurrentProcessId().ok()?) != target.pid || !is_foreground(target) {
-                return None;
-            }
-            let name = format!("{} {}", element_role(&el), element_label(&el));
-            (!name.trim().is_empty()).then(|| name.trim().to_owned())
+            let el = find(&uia)?;
+            Some((element_role(&el), element_label(&el)))
         })();
         CoUninitialize();
-        focus
+        info
     }
+}
+
+pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {
+    let (role, label) = uia_info(|uia| unsafe {
+        let el = uia.GetFocusedElement().ok()?;
+        (i64::from(el.CurrentProcessId().ok()?) == target.pid && is_foreground(target)).then_some(el)
+    })?;
+    let name = format!("{role} {label}");
+    (!name.trim().is_empty()).then(|| name.trim().to_owned())
+}
+
+pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
+    let point = POINT { x: x.round() as i32, y: y.round() as i32 };
+    uia_info(|uia| unsafe { uia.ElementFromPoint(point).ok() })
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
