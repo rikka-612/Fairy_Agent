@@ -625,6 +625,9 @@ impl Vision {
         encode: impl FnOnce(Instant, Arc<DynamicImage>, &'static str, WindowGeometry) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String>
     {
+        // A background sample taken during the click animation is still too early.
+        #[cfg(windows)]
+        let not_before = not_before.max(self.driver.wait_for_click_frame().await);
         let geometry = platform::window_geometry(w)?;
         if w.is_desktop() || !platform::is_foreground(w) {
             return Err("窗口或画面已变".into());

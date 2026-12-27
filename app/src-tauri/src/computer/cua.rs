@@ -351,7 +351,11 @@ fn executable() -> Option<PathBuf> {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Driver(Arc<Mutex<Option<Client>>>);
+pub(crate) struct Driver {
+    client: Arc<Mutex<Option<Client>>>,
+    #[cfg(any(windows, test))]
+    last_live_click: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
 
 struct Client {
     _child: Child,
@@ -1203,10 +1207,21 @@ fn parse_observation(
 enum Tree { Skip, Controls, FullText }
 
 impl Driver {
+    // Both Live agents share the driver. Delay the next screenshot, never the input stream.
+    #[cfg(any(windows, test))]
+    pub(in crate::computer) async fn wait_for_click_frame(&self) -> Option<std::time::Instant> {
+        let clicked = (*self.last_live_click.lock().unwrap())?;
+        let ready = clicked + Duration::from_millis(100);
+        if ready > std::time::Instant::now() {
+            tokio::time::sleep_until(ready.into()).await;
+        }
+        Some(ready)
+    }
+
     // Start the transport while Live is opening. No observation, focus change
     // or user action is sent. An interrupted or failed launch can retry lazily.
     pub(crate) async fn warm(&self) {
-        let Ok(mut slot) = self.0.try_lock() else { return };
+        let Ok(mut slot) = self.client.try_lock() else { return };
         if slot.is_some() { return; }
         let Some(path) = executable() else { return };
         let start = async {
@@ -1236,7 +1251,7 @@ impl Driver {
         timeout: Duration,
         stop: &AtomicBool,
     ) -> Result<Value, String> {
-        let mut slot = self.0.lock().await;
+        let mut slot = self.client.lock().await;
         if stop.load(Ordering::SeqCst) {
             return Err("已停止".into());
         }
@@ -1384,6 +1399,10 @@ impl Driver {
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
+        #[cfg(windows)]
+        if include_screenshot {
+            self.wait_for_click_frame().await;
+        }
         let full = tree == Tree::FullText;
         let full_tree = tree == Tree::Controls && query.is_none() && since.is_none();
         let geometry = platform::window_geometry(target)?;
@@ -1816,6 +1835,10 @@ impl Driver {
                     Err(e) if matches!(e.delivery, Delivery::Refused) => return Ok(rejected(&e.message)),
                     Err(e) => return Err(receipts.stop_message(tool, "发送未确认", &e.message)),
                 };
+                #[cfg(windows)]
+                if live.is_some() && matches!(tool, "click" | "double_click" | "right_click") {
+                    *self.last_live_click.lock().unwrap() = Some(std::time::Instant::now());
+                }
                 if k < n {
                     receipts.reported += 1;
                     continue;
@@ -2370,6 +2393,19 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_click_frame_deadline_is_shared_and_does_not_restart() {
+        let driver = Driver::default();
+        let reader = driver.clone();
+        assert_eq!(reader.wait_for_click_frame().await, None);
+        let clicked = std::time::Instant::now();
+        *driver.last_live_click.lock().unwrap() = Some(clicked);
+        let ready = reader.wait_for_click_frame().await.unwrap();
+        assert_eq!(ready, clicked + Duration::from_millis(100));
+        assert!(std::time::Instant::now() >= ready);
+        assert_eq!(futures_util::FutureExt::now_or_never(driver.wait_for_click_frame()), Some(Some(ready)));
+    }
 
     #[test]
     fn handoff_compares_the_actual_control_in_its_window() {

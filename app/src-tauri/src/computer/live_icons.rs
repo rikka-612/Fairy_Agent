@@ -17,7 +17,7 @@ const SHA256: &str = "f0d35b8d80f1c22eafb2977e835e297eeea7f3ee9ec603e75d495051a0
 const EDGE: usize = 960;
 const PLANE: usize = EDGE * EDGE;
 
-pub(super) struct Gallery {
+pub(crate) struct Gallery {
     pub image: String,
     /// Center and extent in fractions of the source image, in displayed order.
     pub regions: Vec<[f64; 4]>,
