@@ -143,7 +143,7 @@ impl LiveCheckpoint {
                     ..Default::default()
                 };
                 self.messages.push(llm::tool_call_message(std::slice::from_ref(&call), "", ""));
-                self.messages.push(json!({"role":"tool","tool_call_id":call.id,"content":receipt.to_string()}));
+                self.messages.push(json!({"role":"tool","tool_call_id":call.id,"content":crate::live::realtime::result_text(receipt)}));
             }
         }
         self.drop_old_images();
@@ -406,31 +406,20 @@ async fn run_omni(
         receipt: &run.checkpoint.receipt,
         history: &mut run.checkpoint.todo.omni_receipts,
     };
-    let direct = std::mem::take(&mut run.direct);
-    let mut results = Vec::new();
-    let mut observe = direct.is_empty();
     let trace = crate::live::trace::Trace::run(Some(&run.key));
-    for call in direct {
+    for call in std::mem::take(&mut run.direct) {
         if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
             trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
                 || json!({"goal":run.goal,"takeover_reason":reason}));
             return Ok(None);
         }
-        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?;
-        if !sent {
-            observe = true;
-            break;
-        }
-        results.push(result);
+        let (sent, _) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?;
+        if !sent { break; }
     }
-    observe |= desktop.launch_submitted;
     trace.event("omni_after_direct", json!({
-        "launch_submitted":desktop.launch_submitted,
-        "next":if observe { "omni_frame" } else { "completion" },
+        "launch_submitted":desktop.launch_submitted,"next":"omni_frame",
         "target":crate::live::trace::window(desktop.target)}));
-    let completion = (!observe).then(|| results.join("\n"));
-    let report = realtime::local(app, token, &run.key, &run.stop, &run.goal, None, completion, &mut desktop).await?;
-    run.receipt_only = report.receipt_only;
+    let report = realtime::local(app, token, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
     trace.record("omni_decision",
         json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
         || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover,"question":report.question}));
@@ -667,7 +656,7 @@ mod tests {
             let reply = &cp.messages[4 + 2*i];
             assert_eq!(call["function"]["name"], receipt["tool"]);
             assert_eq!(reply["tool_call_id"], call["id"]);
-            assert_eq!(reply["content"], receipt.to_string());
+            assert_eq!(reply["content"], crate::live::realtime::result_text(receipt));
         }
         cp.prepare(initial.clone());
         assert_eq!(cp.messages.len(), 7);

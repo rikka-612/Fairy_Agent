@@ -3,7 +3,7 @@
 use super::{App, AppHandle, DesktopMode, Manager, ModelErrors, Value, computer_step,
     desktop_request, live_batch, live_context, live_window};
 use crate::{
-    live::trace::Trace,
+    live::{realtime::{self, ADVICE}, trace::Trace},
     llm::{self, Outcome, ToolCall},
 };
 use serde_json::json;
@@ -21,27 +21,16 @@ pub(super) struct Cadence<'a> {
     pub controls: Option<super::live_vision::ControlRead>,
 }
 
-const COLLABORATION: &str = "你是 Fairy 的执行 Agent，与实时模型共同完成用户的任务。当前由实时模型操作桌面，你负责并行分析、提供协助并决定由谁执行剩余任务。目标是高效、准确地完成用户的要求。
+const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在操作桌面。你负责分析画面、提供协助并判断谁能更高效、准确地完成剩余任务。
 
-双方的能力与局限
-实时模型响应快，能持续观察画面，擅长快速反应、连续操作和把握时机。它可以按控件名称、文字、图标或画面坐标点击，也能按键、输入文字、滚动和切换应用。它的精细定位可能有偏差，拖动仅支持两点间的直线，可用工具较少，可能在复杂规划、长步骤执行和纠错上遇到困难。
-你擅长复杂任务理解、规划、推理和错误分析。接手后可以读取控件、放大局部画面，通过控件标识或截图像素精确定位，沿连续多点轨迹拖动，批量执行操作。你还可以用专用工具处理 Word、Excel、PowerPoint 文档、网页、文件和图片，有时能用更少的步骤完成任务。
-你每轮观察和思考通常需要数秒，期间画面和环境可能变化。需要连续反馈或把握操作时机时，你的响应速度可能不足。
+实时模型能连续看图，响应快，能按名称或坐标点击、直线拖动、按键、输入、滚动和切换应用。它在精细定位、复杂规划、长步骤和纠错上可能遇到困难。
+你擅长理解、规划和纠错。接手后可读取控件、放大局部、精确点击、多点拖动、批量操作，使用文档、网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
 
-如何协助实时模型
-你可以在 message 中说明当前场景、界面状态和对象之间的关系，用可见特征、相对位置或参照物定位目标。实时模型的点击和拖动坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)。你自己的工具仍使用截图像素。
-你可以给出操作方法、策略和预期的画面变化，也可以对照操作目标、实际落点、回执和后续画面，说明哪里偏离了预期、可能的原因和调整办法。工具可用时还可以预写后续步骤。
-结合用户要求和更正、当前画面、执行时间线、操作及回执、求助和复核结果判断实际效果。时间线从本次任务开始计时，第 0 帧对应连续看图前的操作。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置和界面状态可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
+每轮根据用户要求和更正、画面、操作结果、复核与求助独立判断。考虑实际进展、反复出现的困难、精度、时机、工具、预计耗时和成功可能性。画面变化后，任务性质与能力需求可能仍然有效。
+用 decide_execution 选择执行者，reason 简述理由。选择 realtime 时，message 是给实时模型的建议，可说明场景、目标特征和相对位置、操作方法、策略、预期变化、错误原因和调整办法。实时模型坐标按整幅画面从左上 (0,0) 到右下 (1000,1000) 归一化，你的桌面工具用截图像素。
+选择 executor 时，message 说明交接事项。你可以从一开始就接手，也可以随进展重新判断。交接前实时模型仍可操作，求助不改变操作权。";
 
-如何决定是否接手
-每轮分析都用 decide_execution 明确选择执行者。综合考虑任务所需的理解、规划、精度和工具，操作的实时性要求和你的响应延迟，以及双方完成剩余任务各自需要的时间、步骤和成功可能性。
-实时模型是否取得了有效进展，是否反复遇到相同的困难，能否识别和纠正错误？继续指导与直接接手相比，哪种方式更有利于完成任务？
-你可以从一开始就接手，也可以随进展重新判断。即使实时模型能够完成任务，你也可以基于效率、准确性或工具优势接手。画面过时后，任务性质和能力需求仍可能不变，你可以据此决定分工，接手后再结合最新画面和回执确定具体操作。
-每轮独立判断，在 reason 中简要说明为什么所选执行者适合完成剩余任务。选择 realtime 表示实时模型继续操作，message 给出建议或协助。选择 executor 表示由你接手，message 说明交接事项。求助不改变操作权。交接前实时模型仍可继续操作，双方不会同时操作桌面。";
-
-const AUTO_PROGRESS: &str = "实时模型继续操作时，新操作或进度报告变化会触发新一轮分析，届时会收到最新画面和操作记录。";
-const ADVICE: &str = "执行 Agent 的消息和预写（尚未执行）";
-const ANALYSIS_AGE: &str = "执行 Agent 正在并行分析（毫秒）";
+const AUTO_PROGRESS: &str = "新操作或进度变化会触发后续分析。";
 
 fn decide_execution() -> Value {
     json!({"type":"function","function":{
@@ -87,20 +76,37 @@ impl Timeline {
         if sent { self.last_sent_ms = Some(ms); }
     }
 
-    // The same frame can already carry advice addressed to the realtime model.
     fn decision_message(&self, state: &Value, image: &str) -> Value {
-        let mut input = state.clone();
-        let fields = input.as_object_mut().unwrap();
-        fields.remove(ADVICE);
-        fields.remove(ANALYSIS_AGE);
+        let mut lines = realtime::scene_lines(state);
         let ms = self.started.elapsed().as_millis();
-        input["执行时间线"] = json!({"任务已用毫秒":ms, "距上次发送输入毫秒":self.last_sent_ms.map(|t| ms-t),
-            "事件（时间正序）":self.events});
-        planning_message(input.to_string(), Some(image))
+        let since = self.last_sent_ms.map(|t| format!("，距上次输入 {:.1} 秒", (ms - t) as f64 / 1000.0)).unwrap_or_default();
+        lines.push(format!("执行记录　已用 {:.1} 秒{since}", ms as f64 / 1000.0));
+        let inputs = &state["输入记录（时间正序）"];
+        for group in self.events.chunk_by(|a,b| a["事件"] == "报告进度" && b["事件"] == "报告进度") {
+            let first = &group[0];
+            let seconds = |event: &Value| event["毫秒"].as_u64().unwrap() as f64 / 1000.0;
+            let start = seconds(first);
+            let event = first["事件"].as_str().unwrap();
+            match event {
+                "输入已发送" | "输入未发送" => {
+                    let n = first["操作记录数"].as_u64().unwrap() as usize;
+                    lines.push(format!("{start:.1} 秒　第 {n} 步　{}", realtime::action_line(&inputs[n-1])));
+                }
+                "报告进度" if group.len() > 1 => {
+                    let end = seconds(group.last().unwrap());
+                    lines.push(format!("{start:.1}–{end:.1} 秒　报告进度 {} 次", group.len()));
+                }
+                _ => lines.push(format!("{start:.1} 秒　{event}")),
+            }
+        }
+        for question in state["实时模型给执行 Agent 的求助"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            lines.push(format!("求助　{question}"));
+        }
+        planning_message(lines.join("\n"), Some(image))
     }
 }
 
-// Only the public reply and proposed calls cross the model boundary.
+// The log keeps the original draft. The dispatcher owns the actual calls.
 fn preview(out: &Outcome) -> Value {
     match out {
         Outcome::Tools { calls, content, .. } => json!({"text":content,
@@ -128,7 +134,7 @@ pub(crate) struct Parallel {
     next_frame: bool,
     pub(super) questions: Vec<String>,
     sent: usize,
-    draft: Option<(Instant, usize, Outcome)>,
+    draft: Option<(Instant, usize, Outcome, String)>,
     generation: u64,
     responsive: bool,
     destination: Option<String>,
@@ -146,8 +152,7 @@ impl Parallel {
             generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
             destination: None, started: Instant::now(), for_review: false,
         };
-        let pending = Value::Array(run.direct.iter()
-            .map(|c| json!({"tool":c.name,"args":c.recorded_args()})).collect());
+        let pending = run.direct.iter().map(|c| realtime::action_text(c.name, &c.args)).collect::<Vec<_>>().join(" → ");
         let destination = run.direct.first().and_then(|c| c.args["app_name"].as_str());
         let target = destination.unwrap_or(current);
         let (mut input, mut tools) = desktop_request(target, &run.goal,
@@ -156,15 +161,15 @@ impl Parallel {
         let origin = if run.direct.is_empty() {
             "实时模型正在看当前窗口，从本轮操作前开始。".into()
         } else if destination.is_some() {
-            format!("实时模型正在执行 {pending}。假设第一步已成功且目标窗口已在前台，从切换后开始，不重复该切换。")
+            format!("实时模型待执行（未确认）　{pending}。预写从切换成功后开始，不重复该切换。")
         } else {
-            format!("实时模型正在执行 {pending}。从本轮操作前开始，包含实时模型正在尝试的动作。")
+            format!("实时模型待执行（未确认）　{pending}。预写从本轮操作前开始，包含正在尝试的动作。")
         };
-        checkpoint.todo.remind(&mut input, Some(target), "");
+        checkpoint.todo.remind(&mut input, Some(current), "");
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(decide_execution());
         let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n{origin}交接时框架会自动读取最新窗口画面和控件。\
-            你的公开回复和预写工具调用会提供给实时模型。预写本身不接手。\
+            实时模型能看到公开建议。预写留在框架内，不改变操作权。\
             接手时能与回执衔接的预写步骤可直接执行，其余作为参考。");
         if image.is_some() { prompt.push_str("\n附图为本轮操作前的窗口画面。"); }
         input.push(planning_message(prompt, image));
@@ -217,11 +222,16 @@ impl Parallel {
                 }
             }
         }
+        let public = match &out {
+            Outcome::Answer(text) | Outcome::Tools { content: text, .. } => text.as_str(),
+            Outcome::Failed => "",
+        };
+        let message = decision["message"].as_str().unwrap_or(public).to_owned();
         trace.record("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
             "frame":self.frame,"based_on_inputs":self.inputs,
             "executor":decision["executor"],"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}),
             || decision);
-        self.draft = Some((self.started, self.inputs, out));
+        self.draft = Some((self.started, self.inputs, out, message));
         takeover
     }
 
@@ -234,17 +244,14 @@ impl Parallel {
     }
 
     fn update(&self, state: &mut Value) {
-        if let Some((at, inputs, out)) = &self.draft {
+        if let Some((at, inputs, _, message)) = &self.draft && !message.is_empty() {
             state[ADVICE] = json!({
                 "发起分析时已有的操作记录数":inputs,
                 "请求发起距今毫秒":at.elapsed().as_millis(),
-                "内容":if matches!(out, Outcome::Failed) { json!({"error":"执行 Agent 并行分析未返回结果"}) } else { preview(out) }
+                "消息":message,
             });
-        }
-        if self.request.is_some() {
-            state[ANALYSIS_AGE] = json!(self.started.elapsed().as_millis());
         } else {
-            state.as_object_mut().unwrap().remove(ANALYSIS_AGE);
+            state.as_object_mut().unwrap().remove(ADVICE);
         }
     }
 
@@ -270,13 +277,13 @@ impl Parallel {
     pub(crate) fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str, frame: usize) {
         if self.follow_up(state, frame) {
             let input = vec![
-                json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{AUTO_PROGRESS}\n{}", live_context::AGENT)}),
+                json!({"role":"system","content":format!("{COLLABORATION}\n本轮只分析和分工。{AUTO_PROGRESS}私密内容不外传。输入已发送不代表界面已改变。")}),
                 self.timeline.decision_message(state, image),
             ];
             self.started = Instant::now();
             Trace::run(Some(key)).record("executor_parallel_followup", json!({"questions":self.sent,
                 "frame":frame,"inputs":self.inputs}),
-                || json!({"messages":crate::live::trace::model_messages(&input)}));
+                || json!({"messages":crate::live::trace::model_messages(&input),"timeline":self.timeline.events}));
             self.request = Some(Flight::start(app.clone(), key.into(), self.generation, 0, input,
                 json!([decide_execution()]), ModelErrors::default().channel(), self.responsive));
         }
@@ -299,11 +306,10 @@ impl Parallel {
     {
         let waiting = Instant::now();
         self.collect(trace).await;
-        let (at, inputs, mut out) = self.draft?;
+        let (at, inputs, mut out, message) = self.draft?;
         if matches!(out, Outcome::Failed) { return None; }
-        let draft = preview(&out);
         trace.record("executor_parallel_draft", json!({"age_ms":at.elapsed().as_millis(),
-            "calls":draft["calls"].as_array().map_or(0, Vec::len)}), || draft.clone());
+            "calls":match &out { Outcome::Tools { calls, .. } => calls.len(), _ => 0 }}), || preview(&out));
         let skipped = match &mut out {
             Outcome::Tools { calls, response_items, .. } if !self.for_review && window.is_some_and(live_window::visible) => {
                 // The coordination tool has already been consumed, never dispatch it as a desktop step.
@@ -320,8 +326,17 @@ impl Parallel {
             _ => None,
         };
         if skipped.is_none() {
-            messages.push(json!({"role":"user","content":format!(
-                "（系统）这是你在交接前发起的预写，距今 {} 毫秒，当时有 {inputs} 条操作记录，当前有 {} 条，框架未发送这些调用。请结合实际回执和当前状态判断哪些步骤仍适用。\n{draft}", at.elapsed().as_millis(), history.len())}));
+            let mut lines = Vec::new();
+            if !message.is_empty() { lines.push(message); }
+            if let Outcome::Tools { calls, .. } = &out {
+                for c in calls.iter().filter(|c| c.name != "decide_execution") {
+                    lines.push(format!("未发送　{} {}", c.name, c.args));
+                }
+            }
+            if !lines.is_empty() {
+                messages.push(json!({"role":"user","content":format!(
+                    "交接前的草稿（依据{}的状态）\n{}", realtime::step_label(inputs as u64), lines.join("\n"))}));
+            }
         }
         trace.event("executor_parallel_joined", json!({"reused":skipped.is_some(),
             "skipped":skipped,"receipts":history.len(),"for_review":self.for_review,
@@ -666,7 +681,7 @@ mod tests {
         let mut state = json!({});
         assert!(plan.collect(trace).await.is_none());
         plan.update(&mut state);
-        assert!(state["执行 Agent 正在并行分析（毫秒）"].is_number());
+        assert!(state.as_object().unwrap().is_empty());
         assert!(!plan.for_review);
         tokio::task::yield_now().await;
         state = json!({});
@@ -674,9 +689,9 @@ mod tests {
         plan.update(&mut state);
         assert!(plan.follow_up(&mut state, 1));
         assert!(state.get("执行 Agent 正在并行分析（毫秒）").is_none());
-        let note = &state["执行 Agent 的消息和预写（尚未执行）"];
-        assert_eq!(note["内容"], json!({"text":"","calls":[{"tool":"decide_execution",
-            "args":{"executor":"realtime","message":"可以接手后半段。","request_next_frame":true}}]}));
+        let note = &state[ADVICE];
+        assert_eq!(note["消息"], "可以接手后半段。");
+        assert!(!note.to_string().contains("decide_execution"));
         assert!(note["请求发起距今毫秒"].is_number());
         assert!(!plan.follow_up(&mut state, 1));
 
@@ -696,43 +711,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn realtime_gets_only_the_public_advice_while_the_executor_retains_the_draft() {
+        let mut out = coordination(json!({"executor":"realtime","reason":"内部理由","message":"检查下一页"}));
+        let args = json!({"steps":[{"click":{"name":"下一页"}}],"observe":true});
+        if let Outcome::Tools { calls, content, .. } = &mut out {
+            calls.push(batch(args.clone()));
+            *content = "草稿说明".into();
+        }
+        let mut plan = pending_draft(None, out);
+        let trace = Trace::run(None);
+        assert!(plan.receive(trace).await.is_none());
+        let mut state = json!({});
+        plan.update(&mut state);
+        assert_eq!(state[ADVICE]["消息"], "检查下一页");
+        for hidden in ["内部理由","草稿说明","decide_execution","run_steps","steps"] {
+            assert!(!state.to_string().contains(hidden));
+        }
+        let mut messages = vec![];
+        assert!(plan.join(trace, "当前窗口", None, &mut messages, &[]).await.is_none());
+        let draft = messages[0]["content"].as_str().unwrap();
+        assert!(draft.contains(&args.to_string()) && draft.contains("未发送"));
+        assert!(!draft.contains("decide_execution") && !draft.contains("内部理由"));
+    }
+
+    #[tokio::test]
     async fn a_decision_sees_receipts_help_and_review_without_the_previous_choice_or_progress() {
         let mut plan = pending_draft(None, coordination(json!({
             "executor":"realtime","reason":"需要实时观察","message":"上一轮建议"
         })));
-        let hit = json!({"tool":"click","args":{"name":"目标"},"ok":true,"实际目标":"其他控件"});
+        let hit = json!({"tool":"click","args":{"name":"目标"},"ok":true,"落点控件":"其他控件"});
         let mut state = json!({
-            "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
+            "本轮目标":"更改选项","用户原话（时间正序）":[{"text":"请改第二项","source":"键盘输入"}],
             "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
-            "SystemOne 最近一次完成复核":{"结果":"未完成","复核时的操作记录数":1},
             "上轮工具错误":[{"error":"参数缺失"}]
         });
-        // The same frame was already sent while a previous analysis was running.
         plan.update(&mut state);
-        assert!(state[ANALYSIS_AGE].is_number());
+        assert!(state.get(ADVICE).is_none());
         assert!(plan.receive(Trace::run(None)).await.is_none());
+        plan.timeline.input(0, 1, true);
         plan.incomplete(1, 1, "已完成".into());
-        plan.progress(2, 2, "已选好".into());
+        plan.timeline.input(1, 2, true);
+        plan.timeline.record(1, 2, "操作错误　参数缺失");
+        for frame in 2..=7 { plan.progress(frame, 2, "已选好".into()); }
         plan.ask("该怎么选？".into());
-        assert!(plan.follow_up(&mut state, 2));
-        let before = plan.timeline.decision_message(&state, "YWJj");
-        assert!(!before.to_string().contains(ANALYSIS_AGE));
+        assert!(plan.follow_up(&mut state, 8));
         plan.update(&mut state);
         let message = plan.timeline.decision_message(&state, "YWJj");
         assert_eq!(message["content"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj");
-        let mut input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
-        let timeline = input.as_object_mut().unwrap().remove("执行时间线").unwrap();
-        assert_eq!(timeline["事件（时间正序）"][0]["事件"], "SystemOne 复核未完成");
-        assert_eq!(input, json!({
-            "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
-            "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
-            "上轮工具错误":[{"error":"参数缺失"}],"实时模型给执行 Agent 的求助":["该怎么选？"],
-            "SystemOne 最近一次完成复核":{"结果":"未完成","复核时的操作记录数":1}
-        }));
-        assert!(state.get("执行时间线").is_none());
-        assert!(!state.to_string().contains("已选好"));
-        assert!(!state.to_string().contains("需要实时观察"));
-        assert_eq!(state[ADVICE]["内容"]["calls"][0]["args"]["message"], "上一轮建议");
+        let text = message["content"][0]["text"].as_str().unwrap();
+        for expected in ["更改选项","请改第二项","该怎么选？","参数缺失","复核未完成"] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert_eq!(text.matches("实际落点 其他控件").count(), 2);
+        assert_eq!(text.matches("参数缺失").count(), 1);
+        assert_eq!(text.matches("报告进度").count(), 1);
+        assert!(text.contains("报告进度 6 次"));
+        assert!(text.find("第 1 步") < text.find("复核未完成"));
+        assert!(text.find("复核未完成") < text.find("第 2 步"));
+        for excluded in ["上一轮建议","已选好","需要实时观察","decide_execution","args","已完成"] {
+            assert!(!text.contains(excluded), "{text}");
+        }
+        assert_eq!(state[ADVICE]["消息"], "上一轮建议");
     }
 
     #[tokio::test]
@@ -753,10 +792,10 @@ mod tests {
             assert!(plan.follow_up(&mut state, frame + 1));
         }
         let message = plan.timeline.decision_message(&state, "YWJj");
-        let input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
-        let timing = &input["执行时间线"];
-        assert_eq!(timing["距上次发送输入毫秒"], timing["任务已用毫秒"].as_u64().unwrap() - sent.unwrap() as u64);
-        let events = timing["事件（时间正序）"].as_array().unwrap();
+        let text = message["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("距上次输入") && text.contains("空响应"));
+        assert_eq!(text.matches("复核未完成").count(), 2);
+        let events = &plan.timeline.events;
         assert_eq!(events.len(), 7);
         assert_eq!(events[2]["事件"], "空响应");
         for (index, frame) in [(4, 3), (6, 4)] {
@@ -781,7 +820,7 @@ mod tests {
         plan.update(&mut state);
         assert!(plan.follow_up(&mut state, 2));
         assert_eq!(plan.inputs, 3);
-        assert_eq!(state["执行 Agent 的消息和预写（尚未执行）"]["发起分析时已有的操作记录数"], 0);
+        assert_eq!(state[ADVICE]["发起分析时已有的操作记录数"], 0);
 
         plan.request = pending_draft(None, Outcome::Answer("第二轮建议".into())).request;
         state["输入记录（时间正序）"].as_array_mut().unwrap().push(json!({"ok":false}));
@@ -790,7 +829,7 @@ mod tests {
         plan.update(&mut state);
         assert!(plan.follow_up(&mut state, 3));
         assert_eq!(plan.inputs, 4);
-        assert_eq!(state["执行 Agent 的消息和预写（尚未执行）"]["发起分析时已有的操作记录数"], 3);
+        assert_eq!(state[ADVICE]["发起分析时已有的操作记录数"], 3);
         assert!(!plan.follow_up(&mut state, 4));
     }
 
@@ -964,17 +1003,18 @@ mod tests {
         });
         early.for_review = true;
         assert!(!early.ready(Trace::run(None)));
-        assert_eq!(cp.messages[5]["content"], cp.todo.omni_receipts[1].to_string());
+        assert_eq!(cp.messages[5]["content"], realtime::result_text(&cp.todo.omni_receipts[1]));
         tokio::task::yield_now().await;
         assert!(early.ready(Trace::run(None)));
         assert!(early.join(Trace::run(None), "桌面", None, &mut cp.messages, &cp.todo.omni_receipts).await.is_none());
         let input = super::super::live_prompt::project(&cp.messages, Default::default(), None, false, None);
-        assert_eq!(input[3]["content"], cp.todo.omni_receipts[0].to_string());
-        assert_eq!(input[5]["content"], cp.todo.omni_receipts[1].to_string());
+        assert_eq!(input[3]["content"], realtime::result_text(&cp.todo.omni_receipts[0]));
+        assert_eq!(input[5]["content"], realtime::result_text(&cp.todo.omni_receipts[1]));
         assert_eq!(input[6]["role"], "user");
         let draft = input[6]["content"].as_str().unwrap();
         assert!(draft.contains("未发送"));
-        assert!(draft.contains(&json!({"text":"操作草稿","calls":[{"tool":"run_steps","args":args}]}).to_string()));
+        assert!(draft.contains("操作草稿") && draft.contains(&format!("run_steps {args}")));
+        assert!(!draft.contains("\"calls\"") && !draft.contains("\"args\""));
     }
 
     #[test]

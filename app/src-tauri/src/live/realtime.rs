@@ -257,10 +257,8 @@ pub(super) fn click_hint() -> &'static str {
     } else { "" }
 }
 
-pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责持续观察画面、快速响应和操作桌面。
-执行 Agent 从任务开始并行跟进，能帮你理解画面、定位目标、分析错误、提供操作方法和策略。它擅长复杂规划、精确定位、多点拖动和批量操作，还能使用 Office、网页和文件等工具。
-它每轮思考通常需要数秒，建议和预写可能基于较早的画面。结合最新画面和操作回执判断是否仍然适用。
-执行 Agent 可以主动接手。接手前你仍可继续观察和操作，无需等待回复。";
+pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观察画面、快速响应和操作桌面。
+执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -492,8 +490,6 @@ pub(super) fn message_text(output: &Value) -> String {
 pub(crate) struct Report {
     #[serde(default, rename = "progress")]
     pub result: String,
-    #[serde(skip)]
-    pub receipt_only: bool,
     ask_executor: Option<String>,
     #[serde(skip)]
     pub takeover: Option<String>,
@@ -509,7 +505,7 @@ impl Report {
     fn acknowledgement(&self) -> Value {
         let mut receipt = if self.result.is_empty() { json!({"ok":true}) } else { json!({"progress_recorded":true}) };
         if self.ask_executor.is_some() {
-            receipt["ask_executor"] = json!("已排队，实时模型仍可操作");
+            receipt["ask_executor"] = json!("已排队");
         }
         receipt
     }
@@ -628,8 +624,7 @@ fn incomplete_review(inputs: usize) -> Value {
 }
 
 fn visual_state(goal: &str, history: &[Value], receipt: &Value, review: Option<usize>, errors: &[Value]) -> Value {
-    let mut state = task_state(goal, history);
-    state["当前操作记录数"] = json!(history.len());
+    let mut state = json!({"本轮目标":goal,"输入记录（时间正序）":history,"当前操作记录数":history.len()});
     if !receipt.is_null() { state["上次操作回执"] = receipt.clone(); }
     if let Some(inputs) = review { state[REVIEW] = incomplete_review(inputs); }
     if !errors.is_empty() { state["上轮工具错误"] = json!(errors); }
@@ -641,25 +636,141 @@ pub(super) fn name_counts(state: &Value) -> Value {
         "taskbar":state["任务栏应用按钮"].as_array().map(Vec::len)})
 }
 
+// The ledger and SystemOne keep the full evidence. Both agents see the same
+// description of an input, including the distinction between match and hit.
+pub(crate) fn action_text(name: &str, args: &Value) -> String {
+    let mut action = match name {
+        "click" if args["name"].is_string() => format!("点击 {}", args["name"]),
+        "click" => format!("点击 ({}, {})", args["x"], args["y"]),
+        "drag" => format!("从 ({}, {}) 拖到 ({}, {})", args["from_x"], args["from_y"], args["to_x"], args["to_y"]),
+        "type_text" => format!("{}输入 {}{}", if args["replace"] == true { "全选后" } else { "" },
+            args["text"], if args["press_enter"] == true { " 并回车" } else { "" }),
+        "press_key" => {
+            let mut keys: Vec<_> = args["modifiers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            keys.extend(args["key"].as_str());
+            format!("按 {}", keys.join("+"))
+        }
+        "scroll" => format!("滚动 {}{}", args["direction"].as_str().unwrap_or_default(),
+            args.get("amount").map(|v| format!(" {v} 格")).unwrap_or_default()),
+        "switch_app" => format!("切换到 {}", args["app_name"]),
+        _ => name.to_owned(),
+    };
+    if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
+    if let Some(ms) = args.get("hold_ms") { action.push_str(&format!("，按住 {ms} 毫秒")); }
+    action
+}
+
+pub(crate) fn result_text(r: &Value) -> String {
+    let text = r["result"].as_str().unwrap_or_default();
+    let mut result = match r["ok"].as_bool() {
+        Some(false) => format!("操作失败，{text}"),
+        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true => text.to_owned(),
+        Some(true) if r["tool"] == "switch_app" => "已绑定窗口，前台可见".into(),
+        Some(true) => "输入已发送".into(),
+        None => text.to_owned(),
+    };
+    let control = &r["control"];
+    let matched = if control["role"] == "图册区域" { &control["center_name"] } else { &control["label"] }.as_str();
+    if let Some(label) = matched && Some(label) != r["args"]["name"].as_str() {
+        result.push_str(&format!("，匹配 {label}"));
+    }
+    if let Some(hit) = r["落点控件"].as_str() { result.push_str(&format!("，实际落点 {hit}")); }
+    result
+}
+
+fn public_receipt(r: &Value) -> Value {
+    json!({"ok":r["ok"], "result":result_text(r)})
+}
+
+pub(crate) fn action_line(r: &Value) -> String {
+    if let Some(app) = r["app"].as_str() {
+        return format!("{app}　{}", result_text(r));
+    }
+    let action = action_text(r["tool"].as_str().unwrap_or_default(), &r["args"]);
+    format!("{action}，{}", result_text(r))
+}
+
+pub(crate) fn user_lines(turns: &[Value], goal: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        let text = turn["text"].as_str().unwrap_or_default();
+        if i + 1 == turns.len() && text == goal { continue; }
+        let source = turn["source"].as_str().unwrap_or_default();
+        lines.push(format!("{source}「{text}」"));
+    }
+    lines
+}
+
+pub(super) fn desktop_lines(state: &Value, lines: &mut Vec<String>) {
+    for field in ["桌面项目", "任务栏应用按钮"] {
+        if let Some(names) = state[field].as_array() && !names.is_empty() {
+            lines.push(format!("{field}　{}", names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")));
+        }
+    }
+}
+
+pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
+    let goal = state["本轮目标"].as_str().unwrap_or_default();
+    let mut lines = vec![format!("本轮目标　{goal}")];
+    let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
+    lines.extend(user_lines(turns, goal));
+    for note in state["会话备忘录"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if note != goal && !turns.iter().any(|t| t["text"] == note) {
+            lines.push(format!("备忘　{note}"));
+        }
+    }
+    let window = &state["当前前台窗口"];
+    if let Some(title) = window["title"].as_str() {
+        let app = window["app"].as_str().unwrap_or_default();
+        let name = format!("{app} {title}");
+        lines.push(format!("当前窗口　{}", name.trim()));
+    }
+    if state["当前操作记录数"] == 0 && state["上次操作回执"].is_object() {
+        lines.push(format!("此前操作　{}", action_line(&state["上次操作回执"])));
+    }
+    lines
+}
+
+pub(crate) const ADVICE: &str = "执行 Agent 建议";
+
+pub(crate) fn step_label(n: u64) -> String {
+    if n == 0 { "操作前".into() } else { format!("第 {n} 步后") }
+}
+
+fn visual_context(state: &Value) -> String {
+    let mut lines = scene_lines(state);
+    desktop_lines(state, &mut lines);
+    for (i, action) in state["输入记录（时间正序）"].as_array().into_iter().flatten().enumerate() {
+        lines.push(format!("{}. {}", i + 1, action_line(action)));
+    }
+    for error in state["上轮工具错误"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str()) {
+        lines.push(format!("操作错误　{error}"));
+    }
+    if let Some(count) = state[REVIEW]["复核时的操作记录数"].as_u64() {
+        lines.push(format!("完成复核（{}）　任务未完成", step_label(count)));
+    }
+    if let Some(message) = state[ADVICE]["消息"].as_str() {
+        let n = state[ADVICE]["发起分析时已有的操作记录数"].as_u64().unwrap();
+        lines.push(format!("{ADVICE}（依据{}的画面）　{message}", step_label(n)));
+    }
+    lines.join("\n")
+}
+
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
         "name":"update_tasks","description":"更新任务进度、向执行 Agent 求助、向用户提问或报告完成结果。",
         "parameters":{"type":"object","properties":{
-            "progress":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
-            "ask_executor":{"type":"string","description":"向执行 Agent 说明进展、困难或需要的协助。求助不交出操作权。"},
+            "progress":{"type":"string","description":"记录中间进度，继续接收画面和建议，可只观察。"},
+            "ask_executor":{"type":"string","description":"向执行 Agent 说明困难或需要的协助。"},
             "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
             "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
         }}
     }}));
     visual_settings(
-        format!("{COLLABORATION}\n\
-            你正在操作当前窗口。{COORDINATES}{}每次会收到回执和新画面。\
-            你可用 update_tasks 的 ask_executor 向执行 Agent 求助。消息会随新画面和操作记录交给它。\n\
-            操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
-            结合操作记录和最新画面，判断之前的操作是否取得了预期进展。\n\
-            文字里的操作不会执行。\n任务上下文：{state}\n\
-            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 progress 更新进度，question 向用户提问并等待回答，finish 报告完成结果。", click_hint()),
+        format!("{COLLABORATION}\n{COORDINATES}{}\n\
+            文字里的操作不会执行。输入已发送只说明操作已投递。结合用户要求、操作记录和最新画面判断实际进展。此处不播放语音。\n{}",
+            click_hint(), visual_context(state)),
         Value::Array(tools),
     )
 }
@@ -682,10 +793,10 @@ fn condition_met(output: &Value) -> Result<bool, String> {
 }
 
 fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
-    if let Some(note) = state.get("执行 Agent 的消息和预写（尚未执行）") {
+    if let Some(note) = state.get(ADVICE) {
         trace.record("executor_parallel_shared", json!({"route":route,"age_ms":note["请求发起距今毫秒"],
             "based_on_inputs":note["发起分析时已有的操作记录数"],"inputs":state["当前操作记录数"]}),
-            || note["内容"].clone());
+            || note["消息"].clone());
     }
 }
 
@@ -699,17 +810,16 @@ pub(crate) async fn local(
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
     delegated: Option<DirectCall>,
-    completion: Option<String>,
     desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
     let vision = live::vision(app).ok_or("当前 Live 会话已关闭")?;
     let trace = live::Trace::run(Some(key));
     let mut incomplete_at = None;
-    let mut review = completion.map(|result| (result, None, None));
+    // Only a visual model's final response can request a completion review.
+    let mut review: Option<(String, Option<String>, Option<Value>)> = None;
     let mut errors = Vec::new();
     let mut frame_index = 0;
-    let mut last_frame_ms = None;
     let mut connecting = std::pin::pin!(connect(token));
     let mut ready = None;
     let reuse = model() == GEMINI && delegated.is_none();
@@ -717,9 +827,7 @@ pub(crate) async fn local(
     loop {
         live::wait_dispatch(app, key).await?;
         if let Some((result, image, id)) = review.take() {
-            if let Some(mut report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
-                // Before the first visual turn the report consists solely of driver receipts.
-                report.receipt_only = frame_index == 0;
+            if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
                 return Ok(report);
             }
             // Only an explicit "未完成" continues the loop. Keep it separate from the model's report.
@@ -727,7 +835,7 @@ pub(crate) async fn local(
             incomplete_at = Some(inputs);
             if let Some(plan) = &mut desktop.parallel { plan.incomplete(frame_index, inputs, result); }
             if let (Some(socket), Some(id)) = (&mut session, id) {
-                let feedback = json!({(REVIEW):incomplete_review(inputs)});
+                let feedback = json!({"复核":format!("{}，任务未完成", step_label(inputs as u64))});
                 socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &feedback)).await?;
             }
         }
@@ -773,9 +881,6 @@ pub(crate) async fn local(
             (watch_settings(goal), Value::Null, Value::Null)
         } else {
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at, &errors);
-            if let Some(ms) = last_frame_ms {
-                state["上一帧从读取到收到判断的耗时（毫秒）"] = json!(ms);
-            }
             add_user_context(&app.state::<live::Service>(), key, &mut state);
             #[cfg(windows)]
             { state["当前前台窗口"] = json!(desktop.foreground_info()); }
@@ -844,7 +949,6 @@ pub(crate) async fn local(
                 _ => {}
             }
         };
-        last_frame_ms = Some(capture.elapsed().as_millis());
         if !reuse { session = None; }
         trace.record(
             "omni_frame_response",
@@ -911,21 +1015,21 @@ pub(crate) async fn local(
                         }
                         receipt
                     }
-                    Err(e) => json!({"tool":item["name"],"error":e.to_string()}),
+                    Err(e) => json!({"error":e.to_string()}),
                 }
             } else {
                 match direct_call(item) {
                     Ok(Some(mut call)) => {
                         call.read = read.take();
                         call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await?;
-                        desktop.receipt.lock().unwrap().clone()
+                        public_receipt(&desktop.receipt.lock().unwrap())
                     }
-                    Ok(None) => json!({"tool":item["name"],"error":"未知工具"}),
-                    Err(error) => json!({"tool":item["name"],"error":error}),
+                    Ok(None) => json!({"error":"未知工具"}),
+                    Err(error) => json!({"error":error}),
                 }
             };
-            if result.get("error").is_some() && let Some(plan) = &mut desktop.parallel {
-                plan.timeline.record(frame_index, desktop.history.len(), "工具错误");
+            if let Some(error) = result["error"].as_str() && let Some(plan) = &mut desktop.parallel {
+                plan.timeline.record(frame_index, desktop.history.len(), &format!("操作错误　{error}"));
             }
             if let Some(socket) = &mut session {
                 socket.write(&Gemini::receipt(&item["call_id"], &item["name"], &result)).await?;
@@ -1024,7 +1128,7 @@ impl DirectCall {
         );
         live::step(app, key, self.name, Some(ok));
         if let Some(reply) = self.reply {
-            let _ = reply.send(value);
+            let _ = reply.send(public_receipt(&value));
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
         Ok((ok, text))
@@ -1130,7 +1234,7 @@ mod tests {
         g.receive(json!({"toolCall":{"functionCalls":[{
             "id":"a","name":"update_tasks","args":{"ask_executor":"当前目标在哪里"}
         }]}}));
-        state["执行 Agent 的消息和预写（尚未执行）"] = json!({"内容":{"text":"目标已移动"}});
+        state[ADVICE] = json!({"消息":"目标已移动","发起分析时已有的操作记录数":0});
         let update = g.visual_update(&local_settings(&state)["session"]).unwrap();
         assert!(update["contextUpdate"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("目标已移动"));
         assert!(update.get("clientContent").is_none());
@@ -1148,16 +1252,58 @@ mod tests {
             call.hit = Some(hit.into());
             let receipt = call.action_receipt(true, "已发送");
             assert!(receipt.get("control").is_none());
-            let reply = Gemini::receipt(&json!(id), &json!("click"), &receipt);
+            let reply = Gemini::receipt(&json!(id), &json!("click"), &public_receipt(&receipt));
             let sent = &reply["toolResponse"]["functionResponses"][0];
             assert_eq!(sent["id"], id);
-            assert_eq!(sent["response"]["落点控件"], hit);
+            assert_eq!(sent["response"], json!({"ok":true,"result":format!("输入已发送，实际落点 {hit}")}));
             history.push(receipt);
         }
         let state = visual_state("翻页", &history, history.last().unwrap(), None, &[]);
         let inputs = state["输入记录（时间正序）"].as_array().unwrap();
         assert_eq!(inputs, &history);
         assert_eq!(state["上次操作回执"]["落点控件"], "按钮「下页」");
+    }
+
+    #[test]
+    fn visual_prompt_shows_the_missed_target_and_advice_once_without_driver_or_planning_data() {
+        let mut click = DirectCall::new("click", json!({"name":"Get started"}));
+        click.control = Some(json!({"label":"Get started","role":"链接","pid":42,"window":17,
+            "frame":[100,200,300,400],"ocr_line":"整行候选文字"}));
+        click.hit = Some("链接「New app」".into());
+        let receipt = click.action_receipt(true, "底层输入结果");
+        let goal = "打开引导页";
+        let mut state = visual_state(goal, std::slice::from_ref(&receipt), &receipt, Some(1), &[]);
+        state["当前前台窗口"] = json!({"app":"浏览器","title":"工作台","window_id":17});
+        state["用户原话（时间正序）"] = json!([{"text":goal,"source":"语音输入"}]);
+        state["会话备忘录"] = json!([goal, "保留当前页面"]);
+        state[ADVICE] = json!({"消息":"入口在左上角","发起分析时已有的操作记录数":1,"请求发起距今毫秒":4000});
+        let setup = Gemini::setup(&local_settings(&state)["session"], false);
+        let text = setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        for fact in [goal, "保留当前页面", "浏览器 工作台", "Get started", "实际落点 链接「New app」",
+            "完成复核（第 1 步后）　任务未完成", "依据第 1 步后的画面", "入口在左上角"] {
+            assert_eq!(text.matches(fact).count(), 1, "{text}");
+        }
+        for hidden in ["tool", "args", "control", "frame", "window_id", "pid", "整行候选文字",
+            "底层输入结果", "毫秒", "接手", "decide_execution", "预写"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert_eq!(state["输入记录（时间正序）"][0], receipt);
+        assert_eq!(task_state(goal, &[receipt])["输入记录（时间正序）"][0]["所在行"], "整行候选文字");
+    }
+
+    #[test]
+    fn compact_results_keep_errors_and_distinguish_match_from_hit() {
+        let mut r = json!({"tool":"click","args":{"name":"打开"},"ok":true,
+            "control":{"role":"图册区域","label":"图册第3格","center_name":"打开方式"},
+            "落点控件":"按钮「更多」"});
+        assert_eq!(result_text(&r), "输入已发送，匹配 打开方式，实际落点 按钮「更多」");
+        r["control"]["center_name"] = Value::Null;
+        assert_eq!(result_text(&r), "输入已发送，实际落点 按钮「更多」");
+        let error = json!({"tool":"switch_app","args":{"app_name":"编辑器"},"ok":true,
+            "launch_submitted":true,"result":"已提交启动请求。窗口不可用"});
+        assert!(action_line(&error).contains("窗口不可用"));
+        let previous = json!({"app":"浏览器","tool":"click","ok":false,"result":"窗口已关闭"});
+        assert_eq!(action_line(&previous), "浏览器　操作失败，窗口已关闭");
     }
 
     #[test]
@@ -1211,7 +1357,8 @@ mod tests {
         assert_eq!(state["上次操作回执"], failed);
         let entry = &state["输入记录（时间正序）"][0];
         assert_eq!(entry["ok"], false);
-        assert_eq!(entry["匹配目标"], "标题");
+        assert_eq!(entry["control"]["label"], "标题");
+        assert!(visual_context(&state).contains("窗口切换，未发送"));
         assert!(entry.get("实际目标").is_none());
     }
 
@@ -1313,12 +1460,15 @@ mod tests {
             assert_eq!(steps.len(), n);
             assert_eq!(steps[0]["args"]["text"], "1");
             assert_eq!(steps[n - 1]["args"], receipt["args"]);
-            assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(&state.to_string()));
+            let text = visual_context(&state);
+            assert_eq!(text.matches("输入已发送").count(), n);
+            assert!(text.contains("完成复核（第 1 步后）　任务未完成"));
         }
-        let error = json!({"tool":"press_key","error":"缺少按键"});
+        let error = json!({"error":"缺少按键"});
         let state = visual_state(goal, &[], &history[0], None, &[error.clone()]);
         assert_eq!(state["上次操作回执"], history[0]);
         assert_eq!(state["上轮工具错误"][0], error);
+        assert_eq!(visual_context(&state).matches("缺少按键").count(), 1);
         assert!(state.get(REVIEW).is_none());
     }
 
@@ -1332,7 +1482,9 @@ mod tests {
         state["桌面项目"] = json!([]);
         state["任务栏应用按钮"] = json!(["编辑器"]);
         assert_eq!(name_counts(&state), json!({"desktop":0,"taskbar":1}));
-        assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(&state.to_string()));
+        let text = visual_context(&state);
+        assert!(text.contains("已向系统提交") && text.contains("任务栏应用按钮"));
+        assert!(!text.contains("桌面项目"));
     }
 
     #[test]
@@ -1356,12 +1508,12 @@ mod tests {
         let wire = Gemini::receipt(&json!("1"), &json!("update_tasks"), &response);
         assert_eq!(wire["toolResponse"]["functionResponses"][0]["response"], response);
         let help: Report = serde_json::from_value(json!({"progress":"我已完成","ask_executor":"请协助"})).unwrap();
-        assert_eq!(help.acknowledgement(), json!({"progress_recorded":true,"ask_executor":"已排队，实时模型仍可操作"}));
+        assert_eq!(help.acknowledgement(), json!({"progress_recorded":true,"ask_executor":"已排队"}));
         let denied = "已经完成，请检查";
         assert!(reviewed_report(denied, Some(&json!("未完成"))).is_none());
         let state = visual_state("编辑文档", &[], &Value::Null, Some(0), &[]);
         let instructions = local_settings(&state)["session"]["instructions"].to_string();
-        assert!(instructions.contains("复核时的操作记录数"));
+        assert!(instructions.contains("完成复核（操作前）　任务未完成"));
         assert!(!instructions.contains(denied) && !instructions.contains(&report.result));
     }
 

@@ -387,7 +387,7 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
         let model = service.4.get_or_init(|| llm::Llm::new(&cfg));
         let messages = vec![
             json!({"role":"system","content":session::speech::PROMPT}),
-            json!({"role":"user","content":input.context.to_string()}),
+            json!({"role":"user","content":session::speech::dialogue_text(&input.context)}),
         ];
         let quiet = Channel::new(|_| Ok(()));
         let obsolete = async {

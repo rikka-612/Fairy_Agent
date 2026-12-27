@@ -470,6 +470,7 @@ impl Vision {
                 live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
                 super::ForegroundInput { target, stop }.check()?;
                 let dispatch = Instant::now();
+                call.hit = Some(format!("任务栏按钮「{}」", button.label));
                 let result = tokio::task::spawn_blocking(move || {
                     platform::ax_press(bar, &button, "invoke")
                         .map(|_| format!("已调用任务栏按钮「{}」", button.label))

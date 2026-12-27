@@ -131,7 +131,6 @@ pub(crate) struct Run {
     pub started: Instant,
     pub omni: bool,
     pub direct: Vec<speech::realtime::DirectCall>,
-    pub receipt_only: bool,
     pub goal: String,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
@@ -348,14 +347,14 @@ impl Session {
             .map(|j| j.card.objective.clone()).collect();
         let mut shared = self.jobs.iter().filter(|j| self.jobs[index].references.contains(&j.id))
             .map(|j| j.history.resources()).collect::<String>();
-        if let [turn] = self.dialogue.user_history.as_slice() && turn["text"] == goal {
-            // The executor already receives the verbatim user message.
-            shared.push_str(&format!("原话来源：{}。\n", turn["source"].as_str().unwrap_or_default()));
-        } else if !self.dialogue.user_history.is_empty() {
-            shared.push_str(&format!("\n用户原话（时间正序）{}\n", json!(self.dialogue.user_history)));
+        for line in speech::realtime::user_lines(&self.dialogue.user_history, &goal) {
+            shared.push_str(&format!("{line}\n"));
+        }
+        if let Some(turn) = self.dialogue.user_history.last().filter(|t| t["text"] == goal) {
+            shared.push_str(&format!("本轮来源　{}\n", turn["source"].as_str().unwrap_or_default()));
         }
         if let Some(result) = self.last_result() {
-            shared.push_str(&format!("最近执行结果（仅对应当时的任务）{result}\n"));
+            shared.push_str(&format!("上次任务 {} 的结果　{}\n", result["task"], result["result"]));
         }
         let j = &mut self.jobs[index];
         if !input.direct.is_empty() { j.omni = true; }
@@ -389,7 +388,6 @@ impl Session {
             started: Instant::now(),
             omni: j.omni,
             direct: input.direct,
-            receipt_only: false,
             goal,
             stop,
             checkpoint,
@@ -515,9 +513,7 @@ impl Session {
         if status == Phase::Question {
             j.card.question = text;
         } else {
-            if status != Phase::Done || !run.receipt_only {
-                self.feedback = text.clone();
-            }
+            self.feedback = text.clone();
             j.card.result = text;
         }
     }

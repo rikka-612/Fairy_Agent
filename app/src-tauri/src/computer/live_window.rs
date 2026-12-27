@@ -414,8 +414,11 @@ impl Switch {
             Self::Submitted { name, observation } => {
                 let mut text = format!("已向系统提交「{name}」启动请求。");
                 match observation {
-                    Ok(Launched { preview: Some(actual), .. }) =>
-                        text.push_str(&format!("随后前台（数据）{actual}。窗口与启动项未自动匹配。")),
+                    Ok(Launched { preview: Some(actual), .. }) => {
+                        let app = actual["app"].as_str().unwrap_or_default();
+                        let title = actual["title"].as_str().unwrap_or_default();
+                        text.push_str(&format!("随后前台为「{app} {title}」，尚未匹配到启动窗口。"));
+                    }
                     Err(error) => text.push_str(error),
                     _ => {}
                 }
@@ -675,7 +678,8 @@ mod tests {
             observation:Ok(Launched { window:WindowTarget {pid:7,id:42}, preview:Some(actual.clone()) }),
         };
         let receipt = request.receipt();
-        assert!(receipt.contains("已向系统提交") && receipt.contains(&actual.to_string()));
+        assert!(receipt.contains("已向系统提交") && receipt.contains("Launcher.exe 启动器"));
+        assert!(!receipt.contains("window_id"));
         assert!(!receipt.contains("已绑定"));
         let unavailable = Switch::Submitted { name:"编辑器".into(), observation:Err("窗口不可用".into()) };
         assert!(unavailable.receipt().contains("窗口不可用"));

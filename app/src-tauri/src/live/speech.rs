@@ -66,6 +66,56 @@ impl Dialogue {
     }
 }
 
+// Task numbers and requirement numbers are the identifiers the dialogue can edit.
+pub(in crate::live) fn dialogue_text(context: &Value) -> String {
+    let mut lines = vec![format!("操作系统　{}", std::env::consts::OS)];
+    if let Some(front) = context["foreground"].as_str() { lines.push(format!("前台　{front}")); }
+    realtime::desktop_lines(context, &mut lines);
+    if let Some(earlier) = context["早先对话"].as_str() { lines.push(format!("早先对话　{earlier}")); }
+    if let Some(history) = context["user_history"].as_array() {
+        lines.extend(realtime::user_lines(history, ""));
+    }
+    for note in context["memo"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("备忘　{note}"));
+    }
+    let current = &context["current"];
+    for task in std::iter::once(current).chain(context["other_tasks"].as_array().into_iter().flatten()) {
+        let Some(id) = task["task"].as_u64() else { continue };
+        let label = if task["task"] == current["task"] { "当前任务" } else { "其他任务" };
+        let phase = match task["phase"].as_str() {
+            Some("running") => "进行中", Some("paused") => "已暂停", Some("question") => "等待回答",
+            Some("partial") => "部分完成", Some("cancelled") => "已取消", Some("failed") => "失败",
+            _ => "已结束",
+        };
+        lines.push(format!("{label} {id}（{phase}）{}", task["goal"].as_str().unwrap_or_default()));
+        for item in task["requirements"].as_array().into_iter().flatten() {
+            let state = match item["status"].as_str() {
+                Some("withdraw") => "已撤销", Some("unmet") => "用户同意不做", _ => "要求",
+            };
+            let reason = item["reason"].as_str().unwrap_or_default();
+            lines.push(format!("  {state} {}　{} {reason}", item["requirement_id"], item["text"]));
+        }
+    }
+    if let Some(note) = current["progress"]["note"].as_str() { lines.push(format!("任务笔记　{note}")); }
+    let receipt = &current["progress"]["receipt"];
+    if receipt.is_object() {
+        lines.push(format!("最近操作　{}", realtime::action_line(receipt)));
+    } else if let Some(step) = current["last_step"].as_str() {
+        lines.push(format!("最近操作　{step}"));
+    }
+    if let Some(q) = context["waiting_for"].as_str().filter(|q| !q.is_empty()) {
+        lines.push(format!("当前任务等用户回答　{q}"));
+    }
+    let last = &context["last_result"];
+    if let Some(text) = last["result"].as_str() { lines.push(format!("任务 {} 上次结果　{text}", last["task"])); }
+    if let Some(reply) = context["last_reply"]["reply"].as_str() { lines.push(format!("上次答复　{reply}")); }
+    if let Some(text) = context["speech"].as_str() {
+        let source = if context["source"] == "keyboard" { "键盘" } else { "语音" };
+        lines.push(format!("本次{source}输入　{text}"));
+    }
+    lines.join("\n")
+}
+
 fn parse(raw: &str) -> Option<Decision> {
     let raw = raw.trim().trim_start_matches("```json").trim_matches('`').trim();
     serde_json::from_str(raw).ok()
@@ -132,7 +182,7 @@ impl Session {
     fn task_context(&self) -> Value {
         let current = self.current();
         let task = current.map(|j| {
-            json!({"task":j.id,"realtime_control":j.omni,"requirements":j.history.todo.items,"phase":j.card.phase,
+            json!({"task":j.id,"requirements":j.history.todo.items,"phase":j.card.phase,
                 "progress":j.history.progress(),"last_step":j.card.actions().next_back()})
         });
         let others = self.jobs.iter().filter(|j| Some(j.id) != current.map(|c| c.id))
@@ -140,7 +190,7 @@ impl Session {
                 if j.terminal() {
                     json!({"task":j.id,"phase":j.card.phase,"goal":j.card.objective})
                 } else {
-                    json!({"task":j.id,"realtime_control":j.omni,"phase":j.card.phase,"requirements":j.history.todo.items})
+                    json!({"task":j.id,"phase":j.card.phase,"requirements":j.history.todo.items})
                 }
             }).collect::<Vec<_>>();
         json!({"操作系统":std::env::consts::OS,"current":task,"other_tasks":others,"waiting_for":self.question(),
@@ -295,13 +345,13 @@ fn omni_settings() -> Value {
         "description":"创建或调整任务，可指代画面内容。返回任务状态。",
         "parameters":{"type":"object","properties":{
             "create":list("新任务要求","string"),
-            "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
+            "task":{"type":"integer","description":"当前或其他任务的编号"},
             "responsive":crate::computer::live_todo::responsive_schema(),
             "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
-            "withdraw":list("撤回的 requirement_id","integer"),
+            "withdraw":list("撤回的要求编号","integer"),
             "order":list("任务编号顺序","integer"),
             "references":list("素材来源任务编号","integer"),
-            "unmet":{"description":"用户同意不做的要求，id 为 requirement_id","type":"array","items":{"type":"object",
+            "unmet":{"description":"用户同意不做的要求，id 为要求编号","type":"array","items":{"type":"object",
                 "properties":{"id":{"type":"integer"},"reason":{"type":"string"}},"required":["id","reason"]}},
             "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
         }}
@@ -506,8 +556,6 @@ pub(crate) async fn omni(
             refresh = false;
             let mut context = service.0.lock().unwrap().session.as_ref()
                 .filter(|s| s.id == session).ok_or("协作会话已结束")?.task_context();
-            context.as_object_mut().unwrap().retain(|_, v|
-                !v.is_null() && v != "" && !v.as_array().is_some_and(Vec::is_empty));
             #[cfg(windows)]
             if let Some(vision) = live::vision(app) {
                 vision.add_desktop_names(crate::computer::live_front(), &mut context);
@@ -515,7 +563,8 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("{}\n{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint());
+            let next = format!("{}\n{}{}用 update_tasks 创建或调整任务，可与桌面动作同轮调用。单独操作会新建任务。reply_to_task 将回答和操作送回对应任务。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。\n{}",
+                realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint(), dialogue_text(&context));
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -907,15 +956,17 @@ mod tests {
         ]);
         s.queue_turn("mic","打开详情".into(),None,omni_output(&output).0);
         assert!(s.apply_ready().is_none());
-        let mut run = s.poll().unwrap();
-        run.receipt_only = true;
-        s.finish(run, Ok("已发送点击".into()));
+        let run = s.poll().unwrap();
+        s.step(&run.key, "click", Some(true));
         assert!(s.view().feedback.is_empty());
+        assert!(s.view().tasks[0].result.is_empty());
+        assert!(s.matches_run(&run.key));
         let next = s.hear("keyboard","打开设置".into(),None).unwrap();
         assert!(next.context["last_reply"].is_null());
-        assert_eq!(next.context["last_result"]["result"], "已发送点击");
+        assert!(next.context["last_result"].is_null());
         let (_, notice) = s.resolve_voice(next.id, Ok(r#"{"create":["打开设置"],"reply":"好的"}"#));
         assert!(notice.is_none());
+        s.finish(run, Err("已中断".into()));
         let run = s.poll().unwrap();
         s.finish(run, Err("没有匹配的控件".into()));
         assert_eq!(s.view().feedback, "没有匹配的控件");
@@ -977,7 +1028,7 @@ mod tests {
         s.apply_ready();
         let run = s.poll().unwrap();
         assert!(run.omni);
-        assert_eq!(s.task_context()["current"]["realtime_control"], true);
+        assert!(s.task_context()["current"].get("realtime_control").is_none());
         let change = omni_output(&call(r#"{"task":1,"add":["比较结果"],"realtime_control":false}"#)).0;
         s.queue_turn("mic","再比较结果".into(),Some(window),change);
         s.apply_ready();
@@ -1099,6 +1150,9 @@ mod tests {
         assert_eq!(state["requirements"][1], json!({
             "requirement_id":2, "text":"画一朵花", "status":"pending"
         }));
+        let text = dialogue_text(&s.task_context());
+        assert!(text.contains("当前任务 1（进行中）") && text.contains("要求 2　\"画一朵花\""));
+        assert!(!text.contains("requirement_id") && !text.contains("realtime_control"));
         let edit = omni_output(&call(r#"{"task":1,"add":["用蜡笔画"]}"#)).0;
         s.queue_turn("mic", "用蜡笔画".into(), None, edit);
         s.apply_ready();

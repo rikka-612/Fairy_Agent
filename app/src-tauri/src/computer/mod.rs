@@ -2854,7 +2854,7 @@ async fn execute_loop(
                                     receipt: &checkpoint.receipt,
                                     history: &mut Vec::new(),
                                 };
-                                let result = crate::live::realtime::local(app, token, task_id, stop, condition, Some(action), None, &mut desktop).await;
+                                let result = crate::live::realtime::local(app, token, task_id, stop, condition, Some(action), &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
