@@ -258,8 +258,8 @@ pub(super) fn click_hint() -> &'static str {
 }
 
 pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责持续观察画面、快速响应和操作桌面。
-执行 Agent 擅长复杂规划、精确定位、多点拖动和批量操作，还能使用 Office、网页和文件等工具。
-多步任务中，执行 Agent 会并行跟进你的操作和进度。它每轮思考通常需要数秒，建议和预写可能基于较早的画面。结合最新画面和操作回执判断是否仍然适用。
+执行 Agent 从任务开始并行跟进，能帮你理解画面、定位目标、分析错误、提供操作方法和策略。它擅长复杂规划、精确定位、多点拖动和批量操作，还能使用 Office、网页和文件等工具。
+它每轮思考通常需要数秒，建议和预写可能基于较早的画面。结合最新画面和操作回执判断是否仍然适用。
 执行 Agent 可以主动接手。接手前你仍可继续观察和操作，无需等待回复。";
 
 fn click() -> Value {
@@ -370,17 +370,10 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
     Ok((condition, call))
 }
 
-#[derive(Default)]
-pub(crate) struct Direct {
-    pub calls: Vec<DirectCall>,
-    pub standalone: bool,
-}
-
 pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
     pub(crate) executor_pixels: bool,
-    pub(super) multi_step_task: bool,
     pub(super) reply_to_task: Option<usize>,
     pub control: Option<Value>,
     pub hit: Option<String>,
@@ -444,7 +437,6 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
         },
     };
     call.id = item["call_id"].clone();
-    call.multi_step_task = args["multi_step_task"] == true;
     call.reply_to_task = args["reply_to_task"].as_u64().map(|id| id as usize);
     Ok(Some(call))
 }
@@ -500,6 +492,8 @@ pub(super) fn message_text(output: &Value) -> String {
 pub(crate) struct Report {
     #[serde(default, rename = "progress")]
     pub result: String,
+    #[serde(skip)]
+    pub receipt_only: bool,
     ask_executor: Option<String>,
     #[serde(skip)]
     pub takeover: Option<String>,
@@ -700,6 +694,7 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
+    token: &str,
     key: &str,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
@@ -709,21 +704,22 @@ pub(crate) async fn local(
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
     let vision = live::vision(app).ok_or("当前 Live 会话已关闭")?;
-    let token = api_key()?.ok_or("未配置实时模型")?;
     let trace = live::Trace::run(Some(key));
     let mut incomplete_at = None;
     let mut review = completion.map(|result| (result, None, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
     let mut last_frame_ms = None;
-    let mut connecting = std::pin::pin!(connect(&token));
+    let mut connecting = std::pin::pin!(connect(token));
     let mut ready = None;
     let reuse = model() == GEMINI && delegated.is_none();
     let mut session: Option<Socket> = None;
     loop {
         live::wait_dispatch(app, key).await?;
         if let Some((result, image, id)) = review.take() {
-            if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
+            if let Some(mut report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
+                // Before the first visual turn the report consists solely of driver receipts.
+                report.receipt_only = frame_index == 0;
                 return Ok(report);
             }
             // Only an explicit "未完成" continues the loop. Keep it separate from the model's report.
@@ -750,7 +746,7 @@ pub(crate) async fn local(
                     value = &mut connecting => value?,
                 },
             };
-            if !reuse { connecting.set(connect(&token)); }
+            if !reuse { connecting.set(connect(token)); }
             trace.event("omni_connected", json!({"model":model(),"index":frame_index,
                 "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
             session = Some(socket);
@@ -946,7 +942,7 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, multi_step_task: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -991,7 +987,7 @@ impl DirectCall {
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
-        trace.record("omni_action", json!({"tool":self.name,"multi_step_task":self.multi_step_task,"call_id":self.id,
+        trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
@@ -1223,7 +1219,7 @@ mod tests {
     fn visual_turns_keep_corrections_across_direct_calls_and_refresh_the_memo() {
         let service = crate::live::Service::default();
         let mut s = crate::live::Session::new(1, "编辑器".into());
-        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页","multi_step_task":true}"#}]);
+        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页"}"#}]);
         let turns = ["逐页查看标记", "略过封面", "继续"];
         let mut previous = None;
         for text in turns {
@@ -1476,8 +1472,7 @@ mod tests {
         let call = |name: &str, args: Value| direct_call(&json!({"name":name,"arguments":args.to_string()}));
         let text = call("type_text", json!({"text":" 甲\n乙 ","press_enter":true,"x":4})).unwrap().unwrap();
         assert_eq!(text.args, json!({"text":" 甲\n乙 ","press_enter":true}));
-        let key = call("press_key", json!({"key":"Escape","hold_ms":-1,"multi_step_task":true})).unwrap().unwrap();
-        assert!(key.multi_step_task);
+        let key = call("press_key", json!({"key":"Escape","hold_ms":-1})).unwrap().unwrap();
         assert_eq!(key.args["key"], "Escape");
         assert_eq!(key.args.get("hold_ms"), cfg!(windows).then_some(&json!(-1)));
         let plain = call("press_key", json!({"key":"Return","modifiers":[]})).unwrap().unwrap();
@@ -1542,15 +1537,15 @@ mod tests {
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
             for schema in [named, area] {
-                assert_eq!(schema["properties"]["multi_step_task"].is_object(), voice);
+                assert!(schema["properties"].get("multi_step_task").is_none());
                 assert_eq!(schema["properties"]["reply_to_task"].is_object(), voice);
             }
         }
         assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
         assert!(call("click", point.clone()).is_err());
         assert!(call("click_area", json!({"name":"返回"})).is_err());
-        let area = call("click_area", json!({"x":0,"y":680,"multi_step_task":true})).unwrap();
-        assert!(area.multi_step_task && !area.executor_pixels);
+        let area = call("click_area", json!({"x":0,"y":680})).unwrap();
+        assert!(!area.executor_pixels);
         assert_eq!(area.name, "click");
         assert_eq!(area.args, point);
     }

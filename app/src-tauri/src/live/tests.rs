@@ -162,13 +162,13 @@ fn default_session_serializes_corrections_and_ignores_stale_conclusions() {
 }
 
 #[test]
-fn completed_actions_keep_the_result_for_followups_without_a_reply() {
+fn completed_actions_show_the_result_and_keep_it_for_followups() {
     let (mut s, run) = begin();
     s.finish(run, Ok("报告已修改".into()));
     let view = s.view();
     assert_eq!(phase(&s, 0), Phase::Done);
     assert!(view.current.is_none());
-    assert!(view.feedback.is_empty());
+    assert_eq!(view.feedback, "报告已修改");
     assert_eq!(view.tasks[0].result, "报告已修改");
     let turn = s.hear("keyboard", "继续查找资料".into(), None).unwrap();
     s.resolve_voice(turn.id, Ok(r#"{"task":1,"add":["查找资料"]}"#));

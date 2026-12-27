@@ -60,7 +60,6 @@ impl Card {
 struct Job {
     id: usize,
     omni: bool,
-    answer: bool,
     references: Vec<usize>,
     card: Card,
     history: LiveCheckpoint,
@@ -86,8 +85,7 @@ impl Job {
         };
         Self {
             id,
-            omni: false,
-            answer: false,
+            omni: true,
             references: Vec::new(),
             card,
             history,
@@ -123,7 +121,7 @@ pub(crate) struct View {
 #[derive(Default)]
 struct Utterance {
     responsive: Option<bool>,
-    direct: speech::realtime::Direct,
+    direct: Vec<speech::realtime::DirectCall>,
     #[cfg(any(windows, target_os = "macos"))]
     warmup: Option<crate::computer::live_warmup::Warmup>,
     window: Option<crate::computer::WindowTarget>,
@@ -132,7 +130,8 @@ pub(crate) struct Run {
     pub key: String,
     pub started: Instant,
     pub omni: bool,
-    pub direct: speech::realtime::Direct,
+    pub direct: Vec<speech::realtime::DirectCall>,
+    pub receipt_only: bool,
     pub goal: String,
     pub stop: Arc<AtomicBool>,
     pub checkpoint: LiveCheckpoint,
@@ -309,7 +308,7 @@ impl Session {
         if !changes.references.is_empty() { j.references = std::mem::take(&mut changes.references); }
         if !changes.add.is_empty() && j.terminal() {
             j.card.phase = Phase::Paused;
-            j.answer = false;
+            j.omni = true;
         }
         j.history.todo.items.apply(changes);
         j.card.objective = j.history.todo.items.pending();
@@ -359,6 +358,7 @@ impl Session {
             shared.push_str(&format!("最近执行结果（仅对应当时的任务）{result}\n"));
         }
         let j = &mut self.jobs[index];
+        if !input.direct.is_empty() { j.omni = true; }
         let mut checkpoint = j.history.take_for_run();
         checkpoint.visited = std::mem::take(&mut self.visited);
         checkpoint.todo.task = j.id;
@@ -389,6 +389,7 @@ impl Session {
             started: Instant::now(),
             omni: j.omni,
             direct: input.direct,
+            receipt_only: false,
             goal,
             stop,
             checkpoint,
@@ -514,7 +515,7 @@ impl Session {
         if status == Phase::Question {
             j.card.question = text;
         } else {
-            if status != Phase::Done || j.answer {
+            if status != Phase::Done || !run.receipt_only {
                 self.feedback = text.clone();
             }
             j.card.result = text;

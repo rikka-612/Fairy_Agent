@@ -15,10 +15,7 @@ enum Action { Pause, Resume, Cancel }
 #[derive(Default, Deserialize)]
 struct Decision {
     #[serde(skip)]
-    direct: realtime::Direct,
-    #[serde(skip)]
-    start_live: bool,
-    answer: Option<bool>,
+    direct: Vec<realtime::DirectCall>,
     responsive: Option<bool>,
     action: Option<Action>,
     #[serde(default)]
@@ -28,7 +25,7 @@ struct Decision {
 }
 
 pub(in crate::live) const PROMPT: &str = r#"你是 Fairy，和用户对话，桌面执行器负责操作电脑。语音转写可能有误，保留用户指定的数字、标识和原文。
-只输出本次变化的 JSON。旁聊和噪声返回 {}。操作请求用行动回应，不复述安排或确认完成。只有用户确实提问时才用 reply 直接回答。需要执行任务才能回答的问题，可在任务中设置 answer 为 true，让结果作为答复。
+只输出本次变化的 JSON。旁聊和噪声返回 {}。操作请求用行动回应，不复述安排或确认完成。只有用户确实提问时才用 reply 直接回答。任务的最终答复会显示给用户。
 新任务 {"create":["用户要求"]} 排在前面。修改任务 {"task":任务编号,"add":["新增要求"],"withdraw":[撤销的要求编号]}。未改动的项保留。unmet 为用户已同意不做的项 [{"id":要求编号,"reason":"原因"}]。
 order 调整已有任务的编号顺序，references 是素材来源任务编号。action 是字符串，pause 暂停、cancel 取消、resume 继续。task 是任务编号，省略时指当前任务。requirement_id 是任务内的要求编号。responsive 为 true 时用轻量推理，false 时用常规推理。"#;
 
@@ -209,7 +206,7 @@ impl Session {
             let mut turn = self.dialogue.queue.pop_front().unwrap();
             let id = turn.id;
             turn.ready.retain(|d| d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty()
-                || !d.direct.calls.is_empty());
+                || !d.direct.is_empty());
             if !turn.ready.is_empty() {
                 let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
                 self.dialogue.user_history.push(json!({"turn":id,"source":source,"text":turn.text}));
@@ -228,15 +225,13 @@ impl Session {
 
     fn apply_voice(&mut self, mut d: Decision, turn: &mut Final) -> Option<String> {
         let current = self.current().map(|j| j.id);
-        if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() {
-            if let Some(task) = d.direct.calls.iter().find_map(|call| call.reply_to_task) {
+        if d.changes.is_empty() && d.action.is_none() && !d.direct.is_empty() {
+            if let Some(task) = d.direct.iter().find_map(|call| call.reply_to_task) {
                 d.changes.task = Some(task);
                 d.changes.add.push(turn.text.clone());
             } else {
                 d.changes.create.push(turn.text.clone());
             }
-            d.direct.standalone = !d.direct.calls.iter().any(|call| call.multi_step_task);
-            d.start_live = !d.direct.standalone;
         }
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
@@ -249,10 +244,6 @@ impl Session {
                     return Some(error);
                 }
             };
-            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
-                if d.start_live { j.omni = true; }
-                if let Some(answer) = d.answer { j.answer = answer; }
-            }
             if self.current().is_some_and(|j| j.id == id) && let Some(line) = self.inbox.as_mut() {
                 line.direct = d.direct;
                 #[cfg(any(windows, target_os = "macos"))]
@@ -288,15 +279,10 @@ impl Session {
     }
 }
 
-const MULTI_STEP_TASK: &str = "只有一条操作命令就能完成用户的整项要求时，multi_step_task 才填 false。否则填 true，即使本轮只执行第一步。";
-
 fn omni_settings() -> Value {
     let mut tools = realtime::desktop_tools();
     for tool in &mut tools {
         let props = &mut tool["function"]["parameters"]["properties"];
-        props["multi_step_task"] = json!({
-            "type":"boolean","description":format!("{MULTI_STEP_TASK}true 时你继续看图操作，执行 Agent 同时分析。false 时操作后复核。")
-        });
         props["reply_to_task"] = json!({
             "type":"integer","description":"用户答复的问题所对应的任务编号。独立请求省略。"
         });
@@ -309,7 +295,6 @@ fn omni_settings() -> Value {
         "description":"创建或调整任务，可指代画面内容。返回任务状态。",
         "parameters":{"type":"object","properties":{
             "create":list("新任务要求","string"),
-            "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
             "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
             "responsive":crate::computer::live_todo::responsive_schema(),
             "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
@@ -406,7 +391,7 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
                 }
                 Ok(None) if item["name"] == "update_tasks" => {
                     let args = item["arguments"].as_str().unwrap_or_default();
-                    let Ok(mut d) = serde_json::from_str::<Decision>(args) else {
+                    let Ok(d) = serde_json::from_str::<Decision>(args) else {
                         receipts.push((&item["call_id"], Some(json!({"error":"任务参数无效"}))));
                         continue;
                     };
@@ -414,7 +399,6 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
                         receipts.push((&item["call_id"], Some(json!({"error":"没有任务变化"}))));
                         continue;
                     }
-                    d.start_live = !d.changes.create.is_empty();
                     decisions.push(d);
                     None
                 }
@@ -426,7 +410,7 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     }
     if !calls.is_empty() {
         if decisions.is_empty() { decisions.push(Decision::default()); }
-        decisions.last_mut().unwrap().direct.calls = calls;
+        decisions.last_mut().unwrap().direct = calls;
     } else if receipts.is_empty() {
         let reply = realtime::message_text(output);
         if !reply.trim().is_empty() {
@@ -531,7 +515,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("{}\n{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，执行 Agent 并行分析。{MULTI_STEP_TASK}操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint());
+            let next = format!("{}\n{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint());
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -649,7 +633,7 @@ pub(crate) async fn omni(
         if !finished { continue; }
         let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         for d in &mut decisions {
-            for call in &mut d.direct.calls {
+            for call in &mut d.direct {
                 // Any input can change the screen. Only the first action shares this read.
                 #[cfg(any(windows, target_os = "macos"))]
                 { call.read = turn.read.take(); }
@@ -665,7 +649,7 @@ pub(crate) async fn omni(
             s.speaking = false;
             if !decisions.is_empty() {
                 #[cfg(any(windows, target_os = "macos"))]
-                if decisions.iter().any(|d| !d.changes.is_empty() && !d.start_live) {
+                if decisions.iter().any(|d| !d.changes.is_empty() && d.changes.create.is_empty()) {
                     s.prepare_voice(app, &text, false);
                 }
                 s.queue_turn(id, text, turn.target, decisions);
@@ -715,6 +699,7 @@ mod tests {
         let turn = s.hear("keyboard", "保存这份文稿".into(), None).unwrap();
         s.resolve_voice(turn.id, Ok(r#"{"create":["保存这份文稿"]}"#));
         let run = s.poll().unwrap();
+        assert!(run.omni);
         let mut input = vec![
             json!({"role":"user","content":run.goal}),
             json!({"role":"tool","content":"已选中窗口 42"}),
@@ -831,10 +816,12 @@ mod tests {
                     if name == "update_tasks" {
                         assert!(props.get("realtime_control").is_none());
                         assert!(props.get("executor").is_none());
+                        assert!(props.get("answer").is_none());
                         assert_eq!(props["ask_executor"]["type"] == "string", !voice);
                         assert_eq!(props["progress"]["type"] == "string", !voice);
                     } else {
-                        assert_eq!(props["multi_step_task"]["type"] == "boolean", voice);
+                        assert!(props.get("multi_step_task").is_none());
+                        assert_eq!(props["reply_to_task"]["type"] == "integer", voice);
                     }
                     name
                 }).collect::<Vec<_>>();
@@ -861,16 +848,15 @@ mod tests {
         s.queue_turn("mic", "打开 Chrome".into(), None, decisions);
         assert!(s.apply_ready().is_none());
         let run = s.poll().unwrap();
-        assert!(run.direct.standalone && !run.omni);
-        assert_eq!(run.direct.calls.len(), 1);
-        assert_eq!(run.direct.calls[0].name, "switch_app");
-        assert_eq!(run.direct.calls[0].args, json!({"app_name":"Chrome"}));
-        s.finish(run, Ok("已切换到 Chrome。".into()));
+        assert!(run.omni);
+        assert_eq!(run.direct.len(), 1);
+        assert_eq!(run.direct[0].name, "switch_app");
+        assert_eq!(run.direct[0].args, json!({"app_name":"Chrome"}));
         assert!(s.view().feedback.is_empty());
     }
 
     #[test]
-    fn multi_step_voice_actions_share_one_original_goal_and_clean_driver_arguments() {
+    fn all_voice_actions_start_realtime_work_on_the_original_goal() {
         for (name, params) in [
             ("click", json!({"name":"目录"})),
             ("drag", json!({"from_x":80,"from_y":312,"to_x":950,"to_y":636,"hold_ms":460})),
@@ -879,18 +865,16 @@ mod tests {
             ("type_text", json!({"text":" 你好，Fairy ","replace":true,"press_enter":false})),
             ("press_key", json!({"key":"a","modifiers":["ctrl"]})),
         ] {
-            let mut arguments = params.clone();
-            arguments["multi_step_task"] = json!(true);
-            let output = json!([{"type":"function_call","name":name,"arguments":arguments.to_string(),"call_id":"a"}]);
+            let output = json!([{"type":"function_call","name":name,"arguments":params.to_string(),"call_id":"a"}]);
             let mut s = Session::new(1,"桌面".into());
             let original = "打开 Chrome，进入文档，查看版本号";
             s.queue_turn("mic",original.into(),None,omni_output(&output).0);
             assert!(s.apply_ready().is_none());
             let run = s.poll().unwrap();
-            assert!(run.omni && !run.direct.standalone);
+            assert!(run.omni);
             assert_eq!(run.goal, original);
-            assert_eq!(run.direct.calls.len(),1);
-            assert_eq!(run.direct.calls[0].args,params);
+            assert_eq!(run.direct.len(),1);
+            assert_eq!(run.direct[0].args,params);
             assert_eq!(s.jobs.len(),1);
             s.finish(run, Ok("已完成".into()));
             assert!(s.poll().is_none());
@@ -902,12 +886,12 @@ mod tests {
         let mut s = Session::new(2,"桌面".into());
         let mut output = call(r#"{"create":["访问文档"]}"#);
         output.as_array_mut().unwrap().insert(0,json!({"type":"function_call","name":"switch_app",
-            "arguments":r#"{"app_name":"Chrome","multi_step_task":true}"#,"call_id":"a"}));
+            "arguments":r#"{"app_name":"Chrome"}"#,"call_id":"a"}));
         s.queue_turn("mic","打开 Chrome，访问文档".into(),None,omni_output(&output).0);
         s.apply_ready();
         let run = s.poll().unwrap();
-        assert!(!run.direct.standalone && run.omni);
-        assert_eq!(run.direct.calls.len(), 1);
+        assert!(run.omni);
+        assert_eq!(run.direct.len(), 1);
         assert_eq!(s.jobs.len(),1);
         let mut input = Vec::new();
         run.checkpoint.todo.remind(&mut input, Some("桌面"), "");
@@ -923,7 +907,8 @@ mod tests {
         ]);
         s.queue_turn("mic","打开详情".into(),None,omni_output(&output).0);
         assert!(s.apply_ready().is_none());
-        let run = s.poll().unwrap();
+        let mut run = s.poll().unwrap();
+        run.receipt_only = true;
         s.finish(run, Ok("已发送点击".into()));
         assert!(s.view().feedback.is_empty());
         let next = s.hear("keyboard","打开设置".into(),None).unwrap();
@@ -937,26 +922,29 @@ mod tests {
     }
 
     #[test]
-    fn delegated_question_shows_the_answer_without_acknowledging_the_work() {
+    fn both_realtime_and_executor_replies_reach_the_bar_without_an_answer_flag() {
         let mut s = Session::new(17, "Edge".into());
-        let change = call(r#"{"create":["查询下载进度"],"answer":true}"#);
+        let change = call(r#"{"create":["查询下载进度"]}"#);
         s.queue_turn("mic","下载到多少了？".into(),None,omni_output(&change).0);
         assert!(s.apply_ready().is_none());
         let run = s.poll().unwrap();
+        assert!(run.omni);
         s.finish(run, Ok("进度是 60%".into()));
         assert_eq!(s.view().feedback, "进度是 60%");
         let next = s.hear("keyboard","暂停下载".into(),None).unwrap();
         s.resolve_voice(next.id, Ok(r#"{"task":1,"add":["暂停下载"]}"#));
-        let run = s.poll().unwrap();
-        s.finish(run, Ok("下载已暂停".into()));
-        assert!(s.view().feedback.is_empty());
+        let mut run = s.poll().unwrap();
+        run.omni = false;
+        let reply = "有两项下载。你想暂停哪一项？";
+        s.finish(run, Ok(reply.into()));
+        assert_eq!(s.view().feedback, reply);
     }
 
     #[test]
     fn omni_pointer_uses_one_writer_and_cannot_replay_after_interruption() {
         let (mut s, previous) = start();
         let reply = json!([
-            {"type":"function_call","name":"scroll","arguments":r#"{"direction":"up","amount":2,"multi_step_task":false}"#,"call_id":"s"},
+            {"type":"function_call","name":"scroll","arguments":r#"{"direction":"up","amount":2}"#,"call_id":"s"},
             {"type":"function_call","name":"click","arguments":r#"{"name":"下一页"}"#,"call_id":"c"}
         ]);
         let (d, immediate) = omni_output(&reply);
@@ -967,9 +955,9 @@ mod tests {
         assert!(s.poll().is_none());
         s.finish(previous, Ok("过期的结论".into()));
         let run = s.poll().unwrap();
-        assert!(run.direct.standalone);
-        assert_eq!(run.direct.calls[0].args, json!({"direction":"up","amount":2}));
-        assert_eq!(run.direct.calls[1].args, json!({"name":"下一页"}));
+        assert!(run.omni);
+        assert_eq!(run.direct[0].args, json!({"direction":"up","amount":2}));
+        assert_eq!(run.direct[1].args, json!({"name":"下一页"}));
         assert_eq!(run.goal,"往上滚再点下一页");
         assert!(s.dispatch_ready(&run.key).unwrap());
         s.park(Some(run.checkpoint.todo.task), Phase::Paused);
@@ -977,7 +965,7 @@ mod tests {
         s.finish(run, Err("已中断".into()));
         s.queue_turn("mic","继续".into(),None,omni_output(&call(r#"{"action":"resume"}"#)).0);
         s.apply_ready();
-        assert!(s.poll().unwrap().direct.calls.is_empty());
+        assert!(s.poll().unwrap().direct.is_empty());
     }
 
     #[test]
@@ -1306,7 +1294,7 @@ mod tests {
         run.checkpoint.question = Some("保存为什么格式？".into());
         s.finish(run, Ok("保存为什么格式？".into()));
         let output = json!([{"type":"function_call","name":"click",
-            "arguments":r#"{"name":"PDF","reply_to_task":1,"multi_step_task":true}"#}]);
+            "arguments":r#"{"name":"PDF","reply_to_task":1}"#}]);
         let (decisions, _) = omni_output(&output);
         s.queue_turn("mic", "用 PDF 格式".into(), None, decisions);
         assert!(s.apply_ready().is_none());
@@ -1315,7 +1303,7 @@ mod tests {
         assert!(s.question().is_empty());
         assert!(next.goal.contains("保存这份文稿") && next.goal.contains("用 PDF 格式"));
         assert!(next.omni);
-        assert_eq!(next.direct.calls[0].args, json!({"name":"PDF"}));
+        assert_eq!(next.direct[0].args, json!({"name":"PDF"}));
     }
 
     #[test]

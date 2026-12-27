@@ -1555,11 +1555,13 @@ async fn execute_loop(
         }
         let dialog = surface != root;
         let mut round_tools = tools.clone();
+        let mut realtime_token = None;
         if let Some(v)=&vision && surface.is_some_and(|w|!w.is_desktop()) {
             trace.event("vision_state",v.status(surface));
             if let Some(list)=round_tools.as_array_mut(){
                 list.push(live_vision::schema());
-                if crate::live::realtime::api_key().is_ok_and(|key| key.is_some()) {
+                realtime_token = crate::live::realtime::api_key().ok().flatten();
+                if realtime_token.is_some() {
                     list.push(crate::live::realtime::delegate_tool());
                 }
             }
@@ -2840,8 +2842,8 @@ async fn execute_loop(
                             if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
-                        "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args)) {
-                            (Some(w), Ok((condition, action))) if !w.is_desktop() => {
+                        "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args), realtime_token.as_deref()) {
+                            (Some(w), Ok((condition, action)), Some(token)) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
                                     parallel: None,
                                     target: Some(w),
@@ -2852,7 +2854,7 @@ async fn execute_loop(
                                     receipt: &checkpoint.receipt,
                                     history: &mut Vec::new(),
                                 };
-                                let result = crate::live::realtime::local(app, task_id, stop, condition, Some(action), None, &mut desktop).await;
+                                let result = crate::live::realtime::local(app, token, task_id, stop, condition, Some(action), None, &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
@@ -2860,7 +2862,8 @@ async fn execute_loop(
                                     Err(error) => (false, error),
                                 }
                             }
-                            (_, Err(error)) => (false, error),
+                            (_, Err(error), _) => (false, error),
+                            (_, _, None) => (false, "未配置实时模型".into()),
                             _ => (false, "没有可观察的当前窗口".into()),
                         },
                         "request_advice" if is_live => {

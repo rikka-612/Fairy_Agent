@@ -109,10 +109,10 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   },[resize,place]);
   useEffect(()=>{
     show(true); showMore(false);
-    if (!message || question || error || notice) return;
+    if (!message || question || error || notice || message === task?.result) return;
     const timer = window.setTimeout(()=>show(false), 7000);
     return ()=>clearTimeout(timer);
-  },[message, question, error, notice]);
+  },[message, question, error, notice, task?.result]);
   const lastFocus=useRef(0);
   useEffect(()=>{
     if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }

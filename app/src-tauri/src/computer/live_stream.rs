@@ -29,7 +29,8 @@ const COLLABORATION: &str = "你是 Fairy 的执行 Agent，与实时模型共�
 你每轮观察和思考通常需要数秒，期间画面和环境可能变化。需要连续反馈或把握操作时机时，你的响应速度可能不足。
 
 如何协助实时模型
-你可以提供任务规划、操作方法、界面结构分析、目标定位信息、错误原因和解决方案，也可以在工具可用时预写后续步骤。
+你可以在 message 中说明当前场景、界面状态和对象之间的关系，用可见特征、相对位置或参照物定位目标。实时模型的点击和拖动坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)。你自己的工具仍使用截图像素。
+你可以给出操作方法、策略和预期的画面变化，也可以对照操作目标、实际落点、回执和后续画面，说明哪里偏离了预期、可能的原因和调整办法。工具可用时还可以预写后续步骤。
 结合用户要求和更正、当前画面、执行时间线、操作及回执、求助和复核结果判断实际效果。时间线从本次任务开始计时，第 0 帧对应连续看图前的操作。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置和界面状态可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
 
 如何决定是否接手
@@ -48,7 +49,7 @@ fn decide_execution() -> Value {
         "parameters":{"type":"object","properties":{
             "executor":{"type":"string","enum":["realtime","executor"],"description":"realtime 由实时模型继续操作。executor 由你在当前操作结束后接手。"},
             "reason":{"type":"string","description":"结合当前任务和实际进展，简要说明为什么选择该执行者。"},
-            "message":{"type":"string","description":"实时模型继续时给它的建议或协助，你接手时的交接事项。"},
+            "message":{"type":"string","description":"发给实时模型的协作消息，可提供场景理解、目标定位、操作指导、策略或错误分析。接手时说明交接事项。"},
             "request_next_frame":{"type":"boolean","description":"实时模型继续操作时，即使没有新操作或进度，也再接收一次新画面和操作记录。"}
         },"required":["executor","reason","message"]}
     }})
@@ -118,7 +119,6 @@ fn preview(out: &Outcome) -> Value {
 // Planning owns only a model request. The desktop stays with the realtime model.
 pub(crate) struct Parallel {
     request: Option<Flight>,
-    continuous: bool,
     frame: usize,
     inputs: usize,
     pub(crate) timeline: Timeline,
@@ -140,22 +140,20 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
-            continuous: !run.direct.standalone, frame: 0, inputs: 0, timeline: Timeline::new(run.started),
+            frame: 0, inputs: 0, timeline: Timeline::new(run.started),
             last_report: None, pending_report: None,
             request: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
             generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
             destination: None, started: Instant::now(), for_review: false,
         };
-        // A standalone action only needs a planner if the visual follow-up asks for help.
-        if run.direct.standalone { return plan; }
-        let pending = Value::Array(run.direct.calls.iter()
+        let pending = Value::Array(run.direct.iter()
             .map(|c| json!({"tool":c.name,"args":c.recorded_args()})).collect());
-        let destination = run.direct.calls.first().and_then(|c| c.args["app_name"].as_str());
+        let destination = run.direct.first().and_then(|c| c.args["app_name"].as_str());
         let target = destination.unwrap_or(current);
         let (mut input, mut tools) = desktop_request(target, &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
         input.push(json!({"role":"user","content":run.goal}));
-        let origin = if run.direct.calls.is_empty() {
+        let origin = if run.direct.is_empty() {
             "实时模型正在看当前窗口，从本轮操作前开始。".into()
         } else if destination.is_some() {
             format!("实时模型正在执行 {pending}。假设第一步已成功且目标窗口已在前台，从切换后开始，不重复该切换。")
@@ -172,7 +170,7 @@ impl Parallel {
         input.push(planning_message(prompt, image));
         plan.started = Instant::now();
         Trace::run(Some(&run.key)).record("executor_parallel_started",
-            json!({"actions":run.direct.calls.len(),"has_image":image.is_some()}),
+            json!({"actions":run.direct.len(),"has_image":image.is_some()}),
             || json!({"messages":crate::live::trace::model_messages(&input)}));
         plan.request = Some(Flight::start(app.clone(), run.key.clone(), plan.generation, 0,
             input, menu, ModelErrors::default().channel(), plan.responsive));
@@ -256,7 +254,7 @@ impl Parallel {
         if self.request.is_some() || self.frame == frame { return false; }
         let inputs = state["输入记录（时间正序）"].as_array().map_or(0, Vec::len);
         let report_changed = self.pending_report.is_some() && self.pending_report != self.last_report;
-        let changed = self.continuous && (inputs != self.inputs || report_changed);
+        let changed = inputs != self.inputs || report_changed;
         if !changed && !self.next_frame && self.sent == self.questions.len() { return false; }
         self.frame = frame;
         self.inputs = inputs;
@@ -271,9 +269,8 @@ impl Parallel {
 
     pub(crate) fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str, frame: usize) {
         if self.follow_up(state, frame) {
-            let automatic = if self.continuous { AUTO_PROGRESS } else { "" };
             let input = vec![
-                json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{automatic}\n{}", live_context::AGENT)}),
+                json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{AUTO_PROGRESS}\n{}", live_context::AGENT)}),
                 self.timeline.decision_message(state, image),
             ];
             self.started = Instant::now();
@@ -619,7 +616,7 @@ mod tests {
     // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
-            continuous: true, frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
+            frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
             last_report: None, pending_report: None,
             draft: None, generation: 1, responsive: true, next_frame: false, questions: vec![], sent: 0,
             request: Some(Flight {
@@ -817,17 +814,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_actions_still_only_consult_the_executor_on_demand() {
+    async fn a_direct_action_and_failed_review_trigger_follow_up_without_asking() {
         let mut plan = pending_draft(None, Outcome::Answer("建议".into()));
-        plan.request = None;
-        plan.continuous = false;
-        let mut state = json!({"输入记录（时间正序）":[{"ok":false}]});
-        plan.incomplete(0, 1, "已打开".into());
-        assert!(!plan.follow_up(&mut state, 1));
-        plan.ask("如何继续？".into());
+        assert!(plan.receive(Trace::run(None)).await.is_none());
+        let mut state = json!({"输入记录（时间正序）":[{"ok":true}]});
+        assert!(plan.follow_up(&mut state, 1));
+        plan.incomplete(1, 1, "已打开".into());
         assert!(plan.follow_up(&mut state, 2));
-        plan.progress(2, 1, "已经打开".into());
         assert!(!plan.follow_up(&mut state, 3));
+        assert!(plan.questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ending_realtime_work_aborts_unfinished_analysis() {
+        let mut plan = pending_draft(None, Outcome::Answer("尚未返回".into()));
+        let job = &mut plan.request.as_mut().unwrap().job;
+        *job = tokio::spawn(std::future::pending());
+        let analysis = job.abort_handle();
+        assert!(!analysis.is_finished());
+        drop(plan);
+        tokio::task::yield_now().await;
+        assert!(analysis.is_finished());
     }
 
     #[tokio::test]
