@@ -445,7 +445,10 @@ async fn run_segment(
     if run.omni || !run.direct.calls.is_empty() {
         let mut switched = None;
         if !run.direct.standalone {
-            *parallel = Some(live_stream::Parallel::start(app, run, current));
+            let image = run.direct.calls.first().and_then(|call| call.read.as_ref())
+                .map(|read| read.jpeg.clone())
+                .or_else(|| crate::live::vision(app)?.speech_frame(run.checkpoint.turn.focus?).ok().map(|v| v.0));
+            *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
         }
         let outcome = run_omni(app, run, &mut switched, parallel.as_mut()).await;
         if let Some(draft) = parallel {

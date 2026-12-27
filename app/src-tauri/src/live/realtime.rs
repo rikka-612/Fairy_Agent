@@ -250,14 +250,19 @@ impl Socket {
     }
 }
 
-pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键。点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
+pub(super) const COORDINATES: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
 pub(super) fn click_hint() -> &'static str {
     if model() == GEMINI {
         "能用控件名、可读文字或图标含义指明目标时，用 click 只传 name。没有可识别名称的区域才用 click_area。"
     } else { "" }
 }
 
-pub(super) const COLLABORATION: &str = "并行时你能连续观察当前窗口、直接操作，同时接收执行 Agent 的建议、预写或接手请求。执行 Agent 能批量操作、沿多点轨迹拖动、按键和使用应用工具，交接前不会操作。它看图后思考可能用几秒，期间画面可能自行变化。";
+pub(super) const COLLABORATION: &str = "你和执行 Agent（Terra）共同完成用户的任务。
+你擅长连续观察画面、快速响应变化和实时操作。你可以点击、两点拖动、滚动、按键、输入文字和切换应用。
+Terra 具备更丰富的桌面操作和应用工具。它可以读取窗口控件、放大局部画面、通过控件标识或截图像素定位目标，沿连续多点轨迹精细拖动，并批量执行多个操作。它还可以通过可用的应用工具直接读写 Word、Excel、PowerPoint 文档，处理网页内容、图片和文件。
+对于需要精细操作、复杂规划或大量连续步骤的工作，Terra 可能以更少的交互完成任务，取得更好的结果。
+Terra 每轮观察和思考通常需要数秒，实时响应能力较弱。它思考期间画面可能已经改变，依赖旧画面位置或时机的方案可能失效。
+并行分析时，你能收到 Terra 的建议、预写或接手请求。交接前 Terra 不会操作桌面。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -377,7 +382,7 @@ pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
     pub(crate) executor_pixels: bool,
-    pub(super) parallel: bool,
+    pub(super) multi_step_task: bool,
     pub(super) reply_to_task: Option<usize>,
     pub control: Option<Value>,
     pub hit: Option<String>,
@@ -441,7 +446,7 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
         },
     };
     call.id = item["call_id"].clone();
-    call.parallel = args["parallel"] == true;
+    call.multi_step_task = args["multi_step_task"] == true;
     call.reply_to_task = args["reply_to_task"].as_u64().map(|id| id as usize);
     Ok(Some(call))
 }
@@ -495,7 +500,7 @@ pub(super) fn message_text(output: &Value) -> String {
 
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct Report {
-    #[serde(default)]
+    #[serde(default, rename = "progress")]
     pub result: String,
     pub delegate: Option<String>,
     pub question: Option<String>,
@@ -618,23 +623,27 @@ pub(super) fn name_counts(state: &Value) -> Value {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"需要文字回复时通过参数发送，不用语音。",
+        "name":"update_tasks","description":"更新任务进度、向用户提问、报告完成结果，或将任务交给执行 Agent 接手。",
         "parameters":{"type":"object","properties":{
-            "result":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
+            "progress":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
             "delegate":{"type":"string","description":"交接事项。结束你的连续观察和操作，由执行 Agent 接手。它也可以另行委托你根据画面条件执行一次指定动作。"},
             "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
             "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
         }}
     }}));
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}{}每次会收到回执和新画面。\
-            {COLLABORATION}你可以结合最新画面、方案的时效和双方的工具能力决定分工。\
-            画面会自行变化、错过时机就无法补做，且你能执行下一步时，优先保留操作权，边观察边参考执行 Agent 的建议。\
-            画面和目标稳定，后续多步可以预先确定，执行 Agent 的批量操作或工具能更高效完成时，优先交给执行 Agent。\
+        format!("你是 Fairy，正在操作当前窗口。{COORDINATES}{}每次会收到回执和新画面。\
+            {COLLABORATION}\n\
+            你可以根据当前阶段的目标、双方的能力和画面变化速度，随时调整分工。\n\
+            画面和目标稳定，Terra 能通过批量操作、精细操作或应用工具更高效完成时，优先交给 Terra。\n\
+            画面会自行变化、错过时机就无法补做，且你能执行下一步时，优先保留操作权，结合 Terra 的建议和最新画面行动。\n\
+            Terra 的单次思考耗时较长，但你连续多轮操作和尝试所需的总时间也可能更长。\n\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
-            结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
+            结合操作记录和最新画面，判断之前的操作是否取得了预期进展。\n\
+            当操作反复没有达到预期效果、复核发现结果不符，或者你难以通过现有工具实现目标时，重新评估双方的分工。考虑 Terra 是否拥有更合适的操作能力，以及继续自行尝试和交给 Terra 各自需要的时间。\n\
+            即使你已经开始执行，也可以随时交接。你无需等待 Terra 返回并行分析结果，也无需先证明自己无法完成。\n\
             交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
-            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 question 用文字向用户提问并等待回答，delegate 交给执行 Agent，finish 用文字报告完成结果。", click_hint()),
+            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 progress 更新进度，question 向用户提问并等待回答，delegate 交给 Terra，finish 报告完成结果。", click_hint()),
         Value::Array(tools),
     )
 }
@@ -689,7 +698,7 @@ pub(crate) async fn local(
             }
             progress = format!("{result}\nSystemOne 复核：未完成。");
             if let (Some(socket), Some(id)) = (&mut session, id) {
-                socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &json!({"result":progress}))).await?;
+                socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &json!({"progress":progress}))).await?;
             }
         }
         frame_index += 1;
@@ -816,7 +825,7 @@ pub(crate) async fn local(
                         live::step(app, key, &report.result, None);
                         live::step(app, key, &report.result, Some(true));
                         progress = report.result;
-                        json!({"ok":true,"result":progress})
+                        json!({"ok":true,"progress":progress})
                     }
                     Err(e) => json!({"tool":item["name"],"error":e.to_string()}),
                 }
@@ -845,7 +854,7 @@ pub(crate) async fn local(
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, parallel: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, multi_step_task: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -884,7 +893,7 @@ impl DirectCall {
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
-        trace.record("omni_action", json!({"tool":self.name,"parallel":self.parallel,"call_id":self.id,
+        trace.record("omni_action", json!({"tool":self.name,"multi_step_task":self.multi_step_task,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
@@ -1086,7 +1095,7 @@ mod tests {
     fn visual_turns_keep_corrections_across_direct_calls_and_refresh_the_memo() {
         let service = crate::live::Service::default();
         let mut s = crate::live::Session::new(1, "编辑器".into());
-        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页","parallel":true}"#}]);
+        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页","multi_step_task":true}"#}]);
         let turns = ["逐页查看标记", "略过封面", "继续"];
         let mut previous = None;
         for text in turns {
@@ -1215,13 +1224,14 @@ mod tests {
             .find(|t| t["function"]["name"] == "update_tasks").unwrap();
         let params = &update["function"]["parameters"];
         assert!(params.get("required").is_none());
-        for field in ["result", "delegate", "question", "finish"] {
+        for field in ["progress", "delegate", "question", "finish"] {
             assert_eq!(params["properties"][field]["type"], "string");
         }
         assert!(params["properties"].get("handoff").is_none());
-        let progress: Report = serde_json::from_value(json!({"result":"等画面更新"})).unwrap();
+        let progress: Report = serde_json::from_value(json!({"progress":"等画面更新"})).unwrap();
+        assert_eq!(progress.result, "等画面更新");
         assert!(progress.delegate.is_none());
-        let request: Report = serde_json::from_value(json!({"result":"已打开","delegate":"整理文档"})).unwrap();
+        let request: Report = serde_json::from_value(json!({"progress":"已打开","delegate":"整理文档"})).unwrap();
         assert_eq!(request.delegate.as_deref(), Some("整理文档"));
         let ask: Report = serde_json::from_value(json!({"question":"发给哪位同事"})).unwrap();
         assert_eq!(ask.question.as_deref(), Some("发给哪位同事"));
@@ -1299,8 +1309,8 @@ mod tests {
         let call = |name: &str, args: Value| direct_call(&json!({"name":name,"arguments":args.to_string()}));
         let text = call("type_text", json!({"text":" 甲\n乙 ","press_enter":true,"x":4})).unwrap().unwrap();
         assert_eq!(text.args, json!({"text":" 甲\n乙 ","press_enter":true}));
-        let key = call("press_key", json!({"key":"Escape","hold_ms":-1,"parallel":true})).unwrap().unwrap();
-        assert!(key.parallel);
+        let key = call("press_key", json!({"key":"Escape","hold_ms":-1,"multi_step_task":true})).unwrap().unwrap();
+        assert!(key.multi_step_task);
         assert_eq!(key.args["key"], "Escape");
         assert_eq!(key.args.get("hold_ms"), cfg!(windows).then_some(&json!(-1)));
         let plain = call("press_key", json!({"key":"Return","modifiers":[]})).unwrap().unwrap();
@@ -1365,15 +1375,15 @@ mod tests {
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
             for schema in [named, area] {
-                assert_eq!(schema["properties"]["parallel"].is_object(), voice);
+                assert_eq!(schema["properties"]["multi_step_task"].is_object(), voice);
                 assert_eq!(schema["properties"]["reply_to_task"].is_object(), voice);
             }
         }
         assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
         assert!(call("click", point.clone()).is_err());
         assert!(call("click_area", json!({"name":"返回"})).is_err());
-        let area = call("click_area", json!({"x":0,"y":680,"parallel":true})).unwrap();
-        assert!(area.parallel && !area.executor_pixels);
+        let area = call("click_area", json!({"x":0,"y":680,"multi_step_task":true})).unwrap();
+        assert!(area.multi_step_task && !area.executor_pixels);
         assert_eq!(area.name, "click");
         assert_eq!(area.args, point);
     }

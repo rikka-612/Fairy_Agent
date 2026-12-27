@@ -21,14 +21,27 @@ pub(super) struct Cadence<'a> {
     pub controls: Option<super::live_vision::ControlRead>,
 }
 
+const COLLABORATION: &str = "你和实时模型共同完成用户任务。实时模型响应较快，能连续观察最新画面，但桌面操作能力相对有限。
+你可以结合双方的工具能力和任务进展判断如何分工。如果你拥有更适合当前工作的操作手段，可以主动提出接手，说明你能完成哪些工作、具备哪些优势以及方案成立的条件。
+你的思考需要时间。如果画面变化可能使具体操作失效，可以提供仍然适用的思路，交由实时模型结合最新画面判断。";
+
 fn share_plan() -> Value {
     json!({"type":"function","function":{
         "name":"share_plan","description":"给实时模型发送建议或提出接手。消息本身不执行操作，也不改变桌面控制权。",
         "parameters":{"type":"object","properties":{
             "message":{"type":"string","description":"给实时模型的消息，可说明方案、适用条件或能接手的部分。"},
-            "next_frame":{"type":"boolean","description":"true 表示在实时模型继续操作时，再接收一次窗口画面和操作记录进行分析。"}
+            "request_next_frame":{"type":"boolean","description":"是否在实时模型继续操作时，再接收一次窗口画面和操作记录进行分析。"}
         },"required":["message"]}
     }})
+}
+
+fn planning_message(text: String, image: Option<&str>) -> Value {
+    let content = match image {
+        Some(jpeg) => json!([{"type":"text","text":text},
+            {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{jpeg}")}}]),
+        None => Value::String(text),
+    };
+    json!({"role":"user","content":content})
 }
 
 // Only the public reply and proposed calls cross the model boundary.
@@ -53,7 +66,7 @@ pub(super) struct Parallel {
 }
 
 impl Parallel {
-    pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str) -> Self {
+    pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let pending = Value::Array(run.direct.calls.iter()
             .map(|c| json!({"tool":c.name,"args":c.recorded_args()})).collect());
@@ -72,14 +85,16 @@ impl Parallel {
         checkpoint.todo.remind(&mut input, Some(target), "");
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(share_plan());
-        let prompt = format!("你是执行 Agent。{origin}交接时框架会自动读取最新窗口画面和控件。\
+        let mut prompt = format!("你是执行 Agent（Terra）。{COLLABORATION}\n{origin}交接时框架会自动读取最新窗口画面和控件。\
             实时模型逐轮看画面，可点击、两点拖动、按键、输入、滚动和切换应用。你的回复会随新画面提供给它。\
-            你可以给出建议、提出接手、通过 share_plan 请求新画面，或预写不依赖新画面的工具调用。\
+            你可以通过 share_plan 发消息或请求新画面，也可以预写工具调用。\
             思考期间实时模型仍在操作，画面也可能自行变化。交接时能与回执衔接的预写步骤可直接执行，其余作为参考。");
-        input.push(json!({"role":"user","content":prompt}));
+        if image.is_some() { prompt.push_str("\n附图为本轮操作前的窗口画面。"); }
+        input.push(planning_message(prompt, image));
         let started = Instant::now();
         Trace::run(Some(&run.key)).record("executor_parallel_started",
-            json!({"actions":run.direct.calls.len()}), || json!({"messages":input}));
+            json!({"actions":run.direct.calls.len(),"has_image":image.is_some()}),
+            || json!({"messages":crate::live::trace::model_messages(&input)}));
         let request = Flight::start(app.clone(), run.key.clone(), checkpoint.generation + 1, 0,
             input, menu, ModelErrors::default().channel(), checkpoint.todo.responsive);
         Self { request, draft: None, generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
@@ -96,7 +111,7 @@ impl Parallel {
         if let Outcome::Tools { calls, .. } = &out {
             for call in calls.iter().filter(|c| c.name == "share_plan") {
                 self.for_review = true;
-                next |= call.json()["next_frame"] == true;
+                next |= call.json()["request_next_frame"] == true;
             }
         }
         self.draft = Some((self.started, out));
@@ -112,7 +127,7 @@ impl Parallel {
         let age = at.elapsed().as_millis();
         let draft = preview(out);
         if let Some(next) = next {
-            trace.record("executor_parallel_shared", json!({"age_ms":age,"next_frame":next}), || draft.clone());
+            trace.record("executor_parallel_shared", json!({"age_ms":age,"request_next_frame":next}), || draft.clone());
         }
         state["执行 Agent 的消息和预写（尚未执行）"] = json!({"请求发起距今毫秒":age,"内容":draft});
         next == Some(true)
@@ -121,10 +136,9 @@ impl Parallel {
     pub async fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str) {
         if self.update(Trace::run(Some(key)), state).await {
             let input = vec![
-                json!({"role":"system","content":format!("你是并行分析的执行 Agent。实时模型正在操作，你可以根据这次画面和回执更新建议、提出接手或再请求画面。{}",
+                json!({"role":"system","content":format!("你是并行分析的执行 Agent（Terra）。{COLLABORATION}\n实时模型正在操作，你可以根据这次画面和回执更新建议、提出接手或再请求画面。{}",
                     live_context::AGENT)}),
-                json!({"role":"user","content":[{"type":"text","text":state.to_string()},
-                    {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{image}")}}]})
+                planning_message(state.to_string(), Some(image)),
             ];
             self.started = Instant::now();
             self.request = Flight::start(app.clone(), key.into(), self.generation, 0, input,
@@ -474,9 +488,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn planning_sends_the_frame_to_the_model_but_omits_pixels_from_the_log() {
+        let message = planning_message("操作前".into(), Some("YWJj"));
+        assert_eq!(message["content"][0]["text"], "操作前");
+        assert_eq!(message["content"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj");
+        let logged = crate::live::trace::model_messages(&[message]);
+        assert_eq!(logged[0]["content"][1], json!({"attachment_omitted":true,"type":"image_url"}));
+        assert_eq!(planning_message("目标".into(), None)["content"], "目标");
+    }
+
     #[tokio::test]
     async fn a_plan_can_request_a_frame_without_acting_or_blocking_the_live_turn() {
-        let message = json!({"message":"可以接手后半段，目标还在变化。","next_frame":true});
+        let message = json!({"message":"可以接手后半段，目标还在变化。","request_next_frame":true});
         let mut plan = pending_draft(None, Outcome::Tools {
             calls: vec![ToolCall { name:"share_plan".into(), args:message.to_string(), ..Default::default() }],
             content: String::new(), reasoning: "private".into(), response_items: vec![json!("opaque")],
