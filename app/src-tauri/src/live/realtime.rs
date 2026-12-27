@@ -251,6 +251,12 @@ impl Socket {
 }
 
 pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键。点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
+pub(super) fn click_hint() -> &'static str {
+    if model() == GEMINI {
+        "能用控件名、可读文字或图标含义指明目标时，用 click 只传 name。没有可识别名称的区域才用 click_area。"
+    } else { "" }
+}
+
 pub(super) const COLLABORATION: &str = "并行时你能连续观察当前窗口、直接操作，同时接收执行 Agent 的建议、预写或接手请求。执行 Agent 能批量操作、沿多点轨迹拖动、按键和使用应用工具，交接前不会操作。它看图后思考可能用几秒，期间画面可能自行变化。";
 
 fn click() -> Value {
@@ -309,7 +315,24 @@ pub(super) fn desktop_tools() -> Vec<Value> {
     if cfg!(windows) {
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    vec![click(), drag, scroll(), switch_app(), text, key]
+    let mut tools = if model() == GEMINI {
+        vec![
+            json!({"type":"function","function":{
+                "name":"click","description":"按名称点击控件、文字或图标。",
+                "parameters":{"type":"object","properties":{
+                    "name":{"type":"string","description":"控件的真实名称、画面原文或图标含义。"}
+                },"required":["name"]}
+            }}),
+            json!({"type":"function","function":{
+                "name":"click_area","description":"点击没有可识别名称的画面区域。",
+                "parameters":{"type":"object","properties":{
+                    "x":{"type":"number"},"y":{"type":"number"}
+                },"required":["x","y"]}
+            }})
+        ]
+    } else { vec![click()] };
+    tools.extend([drag, scroll(), switch_app(), text, key]);
+    tools
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -369,6 +392,14 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = match item["name"].as_str().unwrap_or_default() {
+        "click" if model() == GEMINI => {
+            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
+            DirectCall::new("click", json!({"name":label}))
+        }
+        "click_area" if model() == GEMINI => {
+            if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
+            DirectCall::new("click", json!({"x":args["x"],"y":args["y"]}))
+        }
         "drag" => {
             let mut params = json!({});
             for axis in ["from_x","from_y","to_x","to_y"] {
@@ -596,14 +627,14 @@ pub(super) fn local_settings(state: &Value) -> Value {
         }}
     }}));
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}每次会收到回执和新画面。\
+        format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}{}每次会收到回执和新画面。\
             {COLLABORATION}你可以结合最新画面、方案的时效和双方的工具能力决定分工。\
             画面会自行变化、错过时机就无法补做，且你能执行下一步时，优先保留操作权，边观察边参考执行 Agent 的建议。\
             画面和目标稳定，后续多步可以预先确定，执行 Agent 的批量操作或工具能更高效完成时，优先交给执行 Agent。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
             交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
-            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 question 用文字向用户提问并等待回答，delegate 交给执行 Agent，finish 用文字报告完成结果。"),
+            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 question 用文字向用户提问并等待回答，delegate 交给执行 Agent，finish 用文字报告完成结果。", click_hint()),
         Value::Array(tools),
     )
 }
@@ -1256,7 +1287,7 @@ mod tests {
         assert_eq!(delegated.args, point);
         let named = json!({"condition":"预览可见","action":{"click":{"name":"下载","x":320,"y":120,"hold_ms":525}}});
         assert_eq!(delegation(&named).unwrap().1.args, point);
-        let direct = direct_call(&json!({"name":"click","arguments":point.to_string()})).unwrap().unwrap();
+        let direct = desktop_call("click", &point).unwrap().unwrap();
         assert!(!direct.executor_pixels);
         assert_eq!(direct.args, point);
         assert_ne!(direct.recorded_args(), delegated.recorded_args());
@@ -1290,9 +1321,9 @@ mod tests {
     }
 
     #[test]
-    fn complete_coordinates_bypass_name_matching() {
+    fn complete_coordinates_bypass_name_matching_in_the_shared_click_format() {
         let call = |name: &str, args: Value| {
-            direct_call(&json!({"name":name,"arguments":args.to_string()})).unwrap().unwrap()
+            desktop_call(name, &args).unwrap().unwrap()
         };
         let click = call("click", json!({"name":"右侧的预览","x":300,"y":720,"count":2}));
         assert_eq!(click.args, json!({"x":300,"y":720}));
@@ -1310,6 +1341,41 @@ mod tests {
             let properties = &schema["function"]["parameters"]["properties"];
             assert!(properties.get("x").is_none() && properties.get("y").is_none());
         }
+    }
+
+    #[test]
+    fn voice_and_visual_clicks_follow_the_active_tool_schema() {
+        let call = |name: &str, args: Value| direct_call(&json!({
+            "name":name,"arguments":args.to_string(),"call_id":"c"
+        })).map(|item| item.unwrap());
+        let point = json!({"x":0,"y":680});
+        let both = json!({"name":"返回","x":0,"y":680});
+        if model() != GEMINI {
+            assert_eq!(call("click", both).unwrap().args, point);
+            return;
+        }
+        for (voice, settings) in [(true, super::super::omni_settings()), (false, local_settings(&json!({})))] {
+            let setup = Gemini::setup(&settings["session"], voice);
+            let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+            let params = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"];
+            let named = params("click");
+            let area = params("click_area");
+            assert_eq!(named["required"], json!(["name"]));
+            assert_eq!(area["required"], json!(["x","y"]));
+            for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
+            assert!(area["properties"].get("name").is_none());
+            for schema in [named, area] {
+                assert_eq!(schema["properties"]["parallel"].is_object(), voice);
+                assert_eq!(schema["properties"]["reply_to_task"].is_object(), voice);
+            }
+        }
+        assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
+        assert!(call("click", point.clone()).is_err());
+        assert!(call("click_area", json!({"name":"返回"})).is_err());
+        let area = call("click_area", json!({"x":0,"y":680,"parallel":true})).unwrap();
+        assert!(area.parallel && !area.executor_pixels);
+        assert_eq!(area.name, "click");
+        assert_eq!(area.args, point);
     }
 
     #[tokio::test]

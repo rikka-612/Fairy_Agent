@@ -17,7 +17,8 @@ Live 的语音、后续画面判断和 `delegate_live` 使用同一个实时模�
 
 | 工具 | 能力 |
 | --- | --- |
-| `click` | `name` 是屏幕文字、控件名称或图标含义。提供完整的 `x, y` 时直接点击该点。 |
+| `click` | Gemini Live 用 `name` 指定控件名称、画面原文或图标含义。千问还可以传 `x, y`，坐标完整时直接点击该点。 |
+| `click_area` | Gemini Live 在语音和连续看图时用 `x, y` 点击没有可识别名称的区域。 |
 | `drag` | 从 `from_x, from_y` 拖至 `to_x, to_y`。实时模型的点击和拖拽使用整幅画面的 0 到 1000 归一化坐标。 |
 | `type_text` | 在当前焦点输入 `text`，可用 `replace` 在输入前全选，`press_enter` 在输入后按回车。 |
 | `press_key` | `key` 指定键名。组合键可用 `+` 连接修饰键和主键，也可用 `modifiers` 数组传入修饰键。 |
