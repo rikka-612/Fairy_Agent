@@ -356,13 +356,7 @@ fn omni_settings() -> Value {
             "action":{"description":"暂停当前任务、恢复暂停的 task 或取消当前任务","type":"string","enum":["pause","resume","cancel"]}
         }}
     }}));
-    json!({"type":"session.update","session":{
-        "modalities":["text"],
-        "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
-        "turn_detection":{"type":"server_vad"},
-        "video":{"input":{"representation_compact":"normal"}},
-        "tools":tools
-    }})
+    realtime::voice_settings(tools)
 }
 
 // Transcription and the model response may finish in either order. A new
@@ -408,7 +402,7 @@ impl OmniTurn {
                 self.transcript = Some(event["transcript"].as_str().unwrap_or_default().into());
             }
             "conversation.item.input_audio_transcription.failed" if same => {
-                return Err(format!("千问语音转写失败：{}", event["error"]["message"]));
+                return Err(format!("实时语音转写失败：{}", event["error"]["message"]));
             }
             "response.created" if !self.speaking => {
                 self.response_id = event["response"]["id"].as_str().unwrap_or_default().into();
@@ -418,7 +412,7 @@ impl OmniTurn {
                 match response["status"].as_str() {
                     Some("completed") => self.response = Some(response.clone()),
                     Some("cancelled") => return Ok(true),
-                    _ => return Err(format!("千问响应失败：{}", response["status_details"])),
+                    _ => return Err(format!("实时模型响应失败：{}", response["status_details"])),
                 }
             }
             // A receipt already in flight can cross the server's speech_started.
@@ -426,7 +420,7 @@ impl OmniTurn {
             "error" if event["error"]["param"] == "call_id"
                 && event["error"]["message"].as_str().is_some_and(|m| m.starts_with("Unknown function call id: ")) =>
                 return Ok(false),
-            "error" => return Err(format!("千问实时接口：{}", event["error"]["message"])),
+            "error" => return Err(format!("实时接口：{}", event["error"]["message"])),
             _ => {}
         }
         Ok(self.transcript.is_some() && self.response.is_some())
@@ -568,13 +562,13 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("{}\n{}{}用 update_tasks 创建或调整任务，可与桌面动作同轮调用。单独操作会新建任务。reply_to_task 将回答和操作送回对应任务。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。\n{}",
-                realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint(), dialogue_text(&context));
+            let next = format!("{}\n{}用 update_tasks 创建或调整任务，可与桌面动作同轮调用。单独操作会新建任务。reply_to_task 将回答和操作送回对应任务。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。\n{}",
+                realtime::COLLABORATION, realtime::POINTER, dialogue_text(&context));
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
                 update["session"]["instructions"] = json!(instructions);
-                socket.voice(&update).await?;
+                socket.send_event(&update).await?;
                 revision += 1;
                 names = realtime::name_counts(&context);
                 log.event("omni_context", json!({"model":realtime::model(),"recording":id,"revision":revision,"names":names}));
@@ -584,7 +578,7 @@ pub(crate) async fn omni(
             _ = changed => { refresh = true; continue; }
             Some(receipt) = delivered.next() => {
                 let receipt: Value = receipt;
-                socket.voice(&receipt).await?;
+                socket.send_event(&receipt).await?;
                 continue;
             }
             Some((bytes, result)) = summaries.next() => {
@@ -606,7 +600,7 @@ pub(crate) async fn omni(
                         vec![0; 32000]
                     }
                 };
-                socket.voice(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)})).await?;
+                socket.send_event(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pcm)})).await?;
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame {
                     let started = Instant::now();
@@ -633,7 +627,7 @@ pub(crate) async fn omni(
                     next_frame = Instant::now() + std::time::Duration::from_secs(1);
                     if frame != last_frame || turn.target != Some(w) {
                         let capture_ms = started.elapsed().as_millis();
-                        socket.voice(&json!({"type":"input_image_buffer.append","image":frame})).await?;
+                        socket.send_event(&json!({"type":"input_image_buffer.append","image":frame})).await?;
                         turn.frames_sent += 1;
                         log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),
                             "target":trace::window(Some(w)),"dimensions":original.dimensions(),
@@ -663,7 +657,7 @@ pub(crate) async fn omni(
             "input_audio_buffer.speech_started" => {
                 // Qwen retires outstanding call IDs at voice onset. Drop only the
                 // reply listeners. Desktop actions still record their actual results.
-                if realtime::model() == realtime::QWEN && !delivered.is_empty() {
+                if socket.retires_calls_on_speech() && !delivered.is_empty() {
                     log.event("omni_receipts_retired", json!({"count":delivered.len()}));
                     delivered.clear();
                 }
@@ -724,11 +718,11 @@ pub(crate) async fn omni(
         live::voice_reply(app, session, notice);
         for (call_id, error) in receipts {
             let output = error.unwrap_or_else(|| json!({"current_task":view.current,"feedback":view.feedback}));
-            socket.voice(&realtime::output(call_id, output)).await?;
+            socket.send_event(&realtime::output(call_id, &output)).await?;
         }
         if closing { break; }
         for item in expired {
-            socket.voice(&json!({"type":"conversation.item.delete","item_id":item})).await?;
+            socket.send_event(&json!({"type":"conversation.item.delete","item_id":item})).await?;
         }
         if history.new_chars >= 1000 && summaries.is_empty() {
             history.new_chars = 0;
@@ -915,11 +909,7 @@ mod tests {
                     name
                 }).collect::<Vec<_>>();
             names.sort();
-            if realtime::model() == realtime::GEMINI {
-                assert_eq!(names, ["click","click_area","drag","press_key","scroll","switch_app","type_text","update_tasks"]);
-            } else {
-                assert_eq!(names, ["click","drag","press_key","scroll","switch_app","type_text","update_tasks"]);
-            }
+            assert_eq!(names, ["click","click_area","drag","press_key","scroll","switch_app","type_text","update_tasks"]);
         }
         assert_eq!(omni_settings()["session"]["turn_detection"]["type"], "server_vad");
         assert!(realtime::local_settings(&json!({"用户要求":"本轮目标"}))["session"]["turn_detection"].is_null());

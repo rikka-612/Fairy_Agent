@@ -10,8 +10,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-pub(crate) const GEMINI: &str = "gemini-live-1";
-pub(super) const QWEN: &str = "qwen3.8-omni-flash-realtime";
+const GEMINI: &str = "gemini-live-1";
+const QWEN: &str = "qwen3.8-omni-flash-realtime";
 
 pub(crate) fn model() -> &'static str {
     if std::env::var("FAIRY_OMNI_MODEL").as_deref() == Ok(GEMINI) { GEMINI } else { QWEN }
@@ -29,6 +29,9 @@ pub(crate) fn api_key() -> Result<Option<String>, String> {
 pub(super) struct Socket {
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     gemini: Option<Gemini>,
+    visual_context: Option<String>,
+    frame_id: Option<String>,
+    frame_notices: String,
 }
 
 pub(super) async fn connect(key: &str) -> Result<Socket, String> {
@@ -45,7 +48,7 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
     auth.set_sensitive(true);
     request.headers_mut().insert(header, auth);
     let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
-    Ok(Socket { ws, gemini: google.then(Gemini::default) })
+    Ok(Socket { ws, gemini: google.then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
 
 // Adapt the Live wire format at the socket boundary. Execution, receipts and
@@ -56,7 +59,6 @@ struct Gemini {
     transcript: String,
     reply: String,
     usage: Value,
-    visual_context: Option<Value>,
     calls: Vec<Value>,
     names: std::collections::HashMap<String, String>,
     events: std::collections::VecDeque<Value>,
@@ -80,7 +82,7 @@ impl Gemini {
         json!({"setup":setup})
     }
 
-    fn voice_input(&mut self, event: &Value) -> Result<Value, String> {
+    fn input(&mut self, event: &Value) -> Result<Value, String> {
         let session = &event["session"];
         Ok(match event["type"].as_str() {
             Some("session.update") if session["tools"].is_array() => Self::setup(session, true),
@@ -104,16 +106,6 @@ impl Gemini {
 
     fn context_update(instructions: &Value) -> Value {
         json!({"contextUpdate":{"systemInstruction":{"parts":[{"text":instructions}]}}})
-    }
-
-    fn visual_update(&mut self, session: &Value) -> Option<Value> {
-        let instructions = &session["instructions"];
-        if self.visual_context.as_ref() == Some(instructions) { return None; }
-        Some(if self.visual_context.replace(instructions.clone()).is_none() {
-            Self::setup(session, false)
-        } else {
-            Self::context_update(instructions)
-        })
     }
 
     fn receipt(id: &Value, name: &Value, result: &Value) -> Value {
@@ -191,38 +183,91 @@ impl Gemini {
 }
 
 impl Socket {
+    pub(super) fn retires_calls_on_speech(&self) -> bool {
+        self.gemini.is_none()
+    }
+
     async fn write(&mut self, value: &Value) -> Result<(), String> {
         use futures_util::SinkExt;
         self.ws.send(Message::Text(value.to_string())).await.map_err(|e| e.to_string())
     }
 
-    pub(super) async fn voice(&mut self, event: &Value) -> Result<(), String> {
+    pub(super) async fn send_event(&mut self, event: &Value) -> Result<(), String> {
         if let Some(gemini) = &mut self.gemini {
-            let input = gemini.voice_input(event)?;
+            let input = gemini.input(event)?;
             self.write(&input).await
         } else {
             self.write(event).await
         }
     }
 
-    async fn visual(&mut self, settings: &Value, image: &str) -> Result<(), String> {
-        if let Some(gemini) = &mut self.gemini {
-            if let Some(update) = gemini.visual_update(&settings["session"]) {
-                self.write(&update).await?;
-                if update.get("setup").is_some() && self.next().await?["type"] != "session.updated" {
-                    return Err("Gemini Live 初始化未完成".into());
-                }
+    async fn update_visual(&mut self, settings: &Value) -> Result<bool, String> {
+        let mut instructions = settings["session"]["instructions"].as_str().unwrap().to_owned();
+        instructions.push_str(&self.frame_notices);
+        if self.visual_context.as_ref() == Some(&instructions) { return Ok(false); }
+        if self.visual_context.is_some() {
+            // Both protocols accept an instruction update without starting a turn.
+            self.send_event(&json!({"type":"session.update","session":{"instructions":instructions}})).await?;
+        } else if self.gemini.is_some() {
+            self.write(&Gemini::setup(&settings["session"], false)).await?;
+            if self.next().await?["type"] != "session.updated" {
+                return Err("Gemini Live 初始化未完成".into());
             }
+        } else {
+            self.write(settings).await?;
+        }
+        self.visual_context = Some(instructions);
+        Ok(true)
+    }
+
+    async fn visual(&mut self, settings: &Value, image: &str) -> Result<(), String> {
+        // Qwen counts prior images as input again. The task history travels in the instructions.
+        if let Some(id) = self.frame_id.take() {
+            self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
+        }
+        self.update_visual(settings).await?;
+        if self.gemini.is_some() {
             return self.write(&json!({"clientContent":{"turns":[{"role":"user","parts":[
                 {"inlineData":{"mimeType":"image/jpeg","data":image}}
             ]}],"turnComplete":true}})).await;
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
-        self.write(settings).await?;
         self.write(&json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])})).await?;
         self.write(&json!({"type":"input_image_buffer.append","image":image})).await?;
         self.write(&json!({"type":"input_audio_buffer.commit"})).await?;
         self.write(&json!({"type":"response.create"})).await
+    }
+
+    async fn visual_response(&mut self) -> Result<Value, String> {
+        loop {
+            let mut event = self.next().await?;
+            match event["type"].as_str() {
+                Some("conversation.item.created") if event["item"]["role"] == "user" => {
+                    self.frame_id = event["item"]["id"].as_str().map(str::to_owned);
+                }
+                Some("error") => return Err(format!("千问实时接口：{}", event["error"]["message"])),
+                Some("response.done") => {
+                    self.frame_notices.clear();
+                    return Ok(event["response"].take());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn visual_receipt(&mut self, id: &Value, name: &Value, result: &Value) -> Result<&'static str, String> {
+        if self.gemini.is_some() {
+            self.write(&Gemini::receipt(id, name, result)).await?;
+            return Ok("SILENT");
+        }
+        // Qwen's manual turns queue a separate response for each function_call_output.
+        // Actions and reviews are already in the next frame. Add only the missing feedback.
+        if let Some(error) = result["error"].as_str() {
+            self.frame_notices.push_str(&format!("\n工具错误　{error}"));
+        }
+        if result["progress_recorded"] == true { self.frame_notices.push_str("\n进度已记录"); }
+        if result["ask_executor"].is_string() { self.frame_notices.push_str("\n向执行 Agent 的求助已排队"); }
+        Ok("NEXT_FRAME")
     }
 
     pub(super) async fn next(&mut self) -> Result<Value, String> {
@@ -250,23 +295,17 @@ impl Socket {
     }
 }
 
-pub(super) const COORDINATES: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
-pub(super) fn click_hint() -> &'static str {
-    if model() == GEMINI {
-        "能用控件名、可读文字或图标含义指明目标时，用 click 只传 name。没有可识别名称的区域才用 click_area。"
-    } else { "" }
-}
+pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。能用控件名、可读文字或图标含义指明目标时，用 click 只传 name。没有可识别名称的区域才用 click_area。";
 
 pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观察画面、快速响应和操作桌面。
 执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
-        "name":"click","description":"控件、可读文字和图标优先按 name 匹配。提供完整的归一化坐标 x、y 时直接点击该位置，即使同时提供 name。",
+        "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
         "parameters":{"type":"object","properties":{
-            "name":{"type":"string","description":"控件的真实名称、画面原文或图标含义。区域和位置描述不属于名称。"},
-            "x":{"type":"number"},"y":{"type":"number"}
-        }}
+            "name":{"type":"string","description":"用控件的真实名称、画面原文或图标含义指明这一步要点击的可见对象。若最终目标尚未显示，结合当前画面判断下一步点什么。"}
+        },"required":["name"]}
     }})
 }
 
@@ -290,6 +329,12 @@ fn switch_app() -> Value {
 }
 
 pub(super) fn desktop_tools() -> Vec<Value> {
+    let area = json!({"type":"function","function":{
+        "name":"click_area","description":"点击没有可识别名称的画面区域。",
+        "parameters":{"type":"object","properties":{
+            "x":{"type":"number"},"y":{"type":"number"}
+        },"required":["x","y"]}
+    }});
     let drag = json!({"type":"function","function":{
         "name":"drag","description":"从归一化坐标 (from_x, from_y) 按下鼠标左键，拖到 (to_x, to_y) 后松开。",
         "parameters":{"type":"object","properties":{
@@ -316,24 +361,7 @@ pub(super) fn desktop_tools() -> Vec<Value> {
     if cfg!(windows) {
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    let mut tools = if model() == GEMINI {
-        vec![
-            json!({"type":"function","function":{
-                "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
-                "parameters":{"type":"object","properties":{
-                    "name":{"type":"string","description":"用控件的真实名称、画面原文或图标含义指明这一步要点击的可见对象。若最终目标尚未显示，结合当前画面判断下一步点什么。"}
-                },"required":["name"]}
-            }}),
-            json!({"type":"function","function":{
-                "name":"click_area","description":"点击没有可识别名称的画面区域。",
-                "parameters":{"type":"object","properties":{
-                    "x":{"type":"number"},"y":{"type":"number"}
-                },"required":["x","y"]}
-            }})
-        ]
-    } else { vec![click()] };
-    tools.extend([drag, scroll(), switch_app(), text, key]);
-    tools
+    vec![click(), area, drag, scroll(), switch_app(), text, key]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -386,11 +414,11 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = match item["name"].as_str().unwrap_or_default() {
-        "click" if model() == GEMINI => {
+        "click" => {
             let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
             DirectCall::new("click", json!({"name":label}))
         }
-        "click_area" if model() == GEMINI => {
+        "click_area" => {
             if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
             DirectCall::new("click", json!({"x":args["x"],"y":args["y"]}))
         }
@@ -469,7 +497,7 @@ fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> 
     Ok(Some(DirectCall::new(name, params)))
 }
 
-pub(super) fn output(id: &Value, value: Value) -> Value {
+pub(super) fn output(id: &Value, value: &Value) -> Value {
     json!({"type":"conversation.item.create","item":{
         "type":"function_call_output","call_id":id,"output":value.to_string()
     }})
@@ -517,6 +545,16 @@ fn final_message(output: &Value) -> Option<String> {
     }
     let result = message_text(output);
     (!result.trim().is_empty()).then_some(result)
+}
+
+pub(super) fn voice_settings(tools: Vec<Value>) -> Value {
+    json!({"type":"session.update","session":{
+        "modalities":["text"],
+        "input_audio_transcription":{"model":"qwen3-asr-flash-realtime"},
+        "turn_detection":{"type":"server_vad"},
+        "video":{"input":{"representation_compact":"normal"}},
+        "tools":tools
+    }})
 }
 
 fn visual_settings(instructions: String, tools: Value) -> Value {
@@ -623,11 +661,10 @@ fn incomplete_review(inputs: usize) -> Value {
     json!({"结果":"未完成","复核时的操作记录数":inputs})
 }
 
-fn visual_state(goal: &str, history: &[Value], receipt: &Value, review: Option<usize>, errors: &[Value]) -> Value {
+fn visual_state(goal: &str, history: &[Value], receipt: &Value, review: Option<usize>) -> Value {
     let mut state = json!({"本轮目标":goal,"输入记录（时间正序）":history,"当前操作记录数":history.len()});
     if !receipt.is_null() { state["上次操作回执"] = receipt.clone(); }
     if let Some(inputs) = review { state[REVIEW] = incomplete_review(inputs); }
-    if !errors.is_empty() { state["上轮工具错误"] = json!(errors); }
     state
 }
 
@@ -743,9 +780,6 @@ fn visual_context(state: &Value) -> String {
     for (i, action) in state["输入记录（时间正序）"].as_array().into_iter().flatten().enumerate() {
         lines.push(format!("{}. {}", i + 1, action_line(action)));
     }
-    for error in state["上轮工具错误"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str()) {
-        lines.push(format!("操作错误　{error}"));
-    }
     if let Some(count) = state[REVIEW]["复核时的操作记录数"].as_u64() {
         lines.push(format!("完成复核（{}）　任务未完成", step_label(count)));
     }
@@ -768,9 +802,9 @@ pub(super) fn local_settings(state: &Value) -> Value {
         }}
     }}));
     visual_settings(
-        format!("{COLLABORATION}\n{COORDINATES}{}\n\
+        format!("{COLLABORATION}\n{POINTER}\n\
             文字里的操作不会执行。输入已发送只说明操作已投递。结合用户要求、操作记录和最新画面判断实际进展。此处不播放语音。\n{}",
-            click_hint(), visual_context(state)),
+            visual_context(state)),
         Value::Array(tools),
     )
 }
@@ -800,8 +834,7 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
     }
 }
 
-// Reuse the Gemini visual session for one task. Qwen and delegated
-// single-condition checks keep independent visual turns.
+// One socket per visual task. A delegated condition checks each frame independently.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
@@ -818,11 +851,10 @@ pub(crate) async fn local(
     let mut incomplete_at = None;
     // Only a visual model's final response can request a completion review.
     let mut review: Option<(String, Option<String>, Option<Value>)> = None;
-    let mut errors = Vec::new();
     let mut frame_index = 0;
     let mut connecting = std::pin::pin!(connect(token));
     let mut ready = None;
-    let reuse = model() == GEMINI && delegated.is_none();
+    let reuse = delegated.is_none();
     let mut session: Option<Socket> = None;
     loop {
         live::wait_dispatch(app, key).await?;
@@ -836,7 +868,7 @@ pub(crate) async fn local(
             if let Some(plan) = &mut desktop.parallel { plan.incomplete(frame_index, inputs, result); }
             if let (Some(socket), Some(id)) = (&mut session, id) {
                 let feedback = json!({"复核":format!("{}，任务未完成", step_label(inputs as u64))});
-                socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &feedback)).await?;
+                socket.visual_receipt(&id, &json!("update_tasks"), &feedback).await?;
             }
         }
         if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
@@ -880,7 +912,7 @@ pub(crate) async fn local(
         let (settings, names, mut state) = if delegated.is_some() {
             (watch_settings(goal), Value::Null, Value::Null)
         } else {
-            let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at, &errors);
+            let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at);
             add_user_context(&app.state::<live::Service>(), key, &mut state);
             #[cfg(windows)]
             { state["当前前台窗口"] = json!(desktop.foreground_info()); }
@@ -898,7 +930,6 @@ pub(crate) async fn local(
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"review":state[REVIEW]}));
             (local_settings(&state), name_counts(&state), state)
         };
-        errors.clear();
         tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
             result = socket.visual(&settings, &image) => result?,
@@ -914,10 +945,8 @@ pub(crate) async fn local(
         let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
             Some(vision.prepare_click(app, frame, image))
         } else { None };
-        // Only independent Gemini checks need the next handshake.
-        let preconnect = !reuse && socket.gemini.is_some();
         let response = loop {
-            let mut event = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = until_stopped(stop) => return Err("已停止".into()),
                 decision = async { desktop.parallel.as_mut().unwrap().receive(trace).await }, if desktop.parallel.is_some() => {
@@ -929,24 +958,14 @@ pub(crate) async fn local(
                     if let Some(read) = &read {
                         desktop.parallel.as_mut().unwrap().share(app, key, &mut state, &read.jpeg, frame_index);
                     }
-                    if let Some(gemini) = &mut socket.gemini {
-                        if let Some(update) = gemini.visual_update(&local_settings(&state)["session"]) {
-                            socket.write(&update).await?;
-                            trace_plan(trace, &state, "context_update");
-                        }
+                    if socket.update_visual(&local_settings(&state)).await? {
+                        trace_plan(trace, &state, "context_update");
                     }
-                    continue;
                 }
-                value = &mut connecting, if preconnect && ready.is_none() => {
+                value = &mut connecting, if !reuse && ready.is_none() => {
                     ready = Some(value);
-                    continue;
                 }
-                value = socket.next() => value?,
-            };
-            match event["type"].as_str() {
-                Some("error") => return Err(format!("千问实时接口：{}", event["error"]["message"])),
-                Some("response.done") => break event["response"].take(),
-                _ => {}
+                value = socket.visual_response() => break value?,
             }
         };
         if !reuse { session = None; }
@@ -1032,13 +1051,12 @@ pub(crate) async fn local(
                 plan.timeline.record(frame_index, desktop.history.len(), &format!("操作错误　{error}"));
             }
             if let Some(socket) = &mut session {
-                socket.write(&Gemini::receipt(&item["call_id"], &item["name"], &result)).await?;
+                let scheduling = socket.visual_receipt(&item["call_id"], &item["name"], &result).await?;
                 trace.event("omni_tool_response",json!({"call_id":item["call_id"],"tool":item["name"],
                     "ok":result["ok"],"progress_recorded":result["progress_recorded"],
-                    "error":result["error"],"scheduling":"SILENT"}));
+                    "error":result["error"],"scheduling":scheduling}));
             }
             if result["ok"] == false { break; }
-            if !reuse && result.get("error").is_some() { errors.push(result); }
         }
     }
 }
@@ -1072,7 +1090,7 @@ impl DirectCall {
         self.reply = Some(tx);
         let id = self.id.clone();
         async move {
-            output(&id, rx.await.unwrap_or_else(|_| json!({"error":"操作已中断，没有执行回执"})))
+            output(&id, &rx.await.unwrap_or_else(|_| json!({"error":"操作已中断，没有执行回执"})))
         }
     }
 
@@ -1159,7 +1177,7 @@ mod tests {
         let mut g = Gemini::default();
         let mut voice = super::super::omni_settings();
         voice["session"]["instructions"] = json!("当前窗口");
-        let setup = g.voice_input(&voice).unwrap();
+        let setup = g.input(&voice).unwrap();
         let declarations = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
         let tools = voice["session"]["tools"].as_array().unwrap();
         assert_eq!(declarations.len(), tools.len());
@@ -1168,7 +1186,7 @@ mod tests {
             assert_eq!(decl["parameters"], tool["function"]["parameters"]);
             assert_eq!(decl["behavior"], "NON_BLOCKING");
         }
-        let update = g.voice_input(&json!({"type":"session.update","session":{"instructions":"新窗口"}})).unwrap();
+        let update = g.input(&json!({"type":"session.update","session":{"instructions":"新窗口"}})).unwrap();
         assert_eq!(update, json!({"contextUpdate":{"systemInstruction":{"parts":[{"text":"新窗口"}]}}}));
         let watch = Gemini::setup(&watch_settings("窗口已打开")["session"], false);
         assert!(watch["setup"].get("tools").is_none());
@@ -1197,7 +1215,7 @@ mod tests {
         assert_eq!(action.args, json!({"direction":"up","amount":2}));
         g.receive(json!({"voiceActivity":{"type":"ACTIVITY_START"}}));
         let result = json!({"ok":false,"result":"窗口已变化"});
-        let receipt = g.voice_input(&output(&action.id, result.clone())).unwrap();
+        let receipt = g.input(&output(&action.id, &result)).unwrap();
         assert_eq!(receipt["toolResponse"]["functionResponses"][0],
             json!({"id":"a","name":"scroll","response":result,"scheduling":"SILENT"}));
         assert!(g.transcript.is_empty());
@@ -1207,41 +1225,106 @@ mod tests {
         assert!(g.reply.is_empty());
     }
 
-    #[test]
-    fn gemini_visual_session_refreshes_context_without_restarting_or_triggering_a_reply() {
-        let mut g = Gemini::default();
-        let first = local_settings(&json!({"本轮目标":"编辑文字"}));
-        let setup = g.visual_update(&first["session"]).unwrap();
-        assert_eq!(setup, Gemini::setup(&first["session"], false));
-        assert!(g.visual_update(&first["session"]).is_none());
-        let failed = json!({"tool":"click","ok":false,"result":"窗口已切换"});
-        let output = Gemini::receipt(&json!("v1"), &json!("click"), &failed);
-        assert_eq!(output["toolResponse"]["functionResponses"][0],
-            json!({"id":"v1","name":"click","response":failed,"scheduling":"SILENT"}));
-        let changed = local_settings(&json!({"用户原话（时间正序）":["换个窗口"]}));
-        let update = g.visual_update(&changed["session"]).unwrap();
-        assert_eq!(update["contextUpdate"]["systemInstruction"]["parts"][0]["text"],
-            changed["session"]["instructions"]);
-        assert!(update.get("setup").is_none());
-        assert!(Gemini::default().visual_update(&changed["session"]).unwrap().get("setup").is_some());
+    async fn visual_pair(google: bool) -> (Socket, WebSocketStream<tokio::net::TcpStream>) {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let ws = WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
+        let api = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        (Socket { ws, gemini: google.then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() }, api)
     }
 
-    #[test]
-    fn advice_updates_the_running_visual_turn_without_resetting_pending_calls() {
-        let mut g = Gemini::default();
-        let mut state = visual_state("继续当前任务", &[], &Value::Null, None, &[]);
-        assert!(g.visual_update(&local_settings(&state)["session"]).unwrap().get("setup").is_some());
-        g.receive(json!({"toolCall":{"functionCalls":[{
-            "id":"a","name":"update_tasks","args":{"ask_executor":"当前目标在哪里"}
-        }]}}));
-        state[ADVICE] = json!({"消息":"目标已移动","发起分析时已有的操作记录数":0});
-        let update = g.visual_update(&local_settings(&state)["session"]).unwrap();
-        assert!(update["contextUpdate"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("目标已移动"));
-        assert!(update.get("clientContent").is_none());
-        g.receive(json!({"serverContent":{"turnComplete":true}}));
-        let event = g.events.pop_front().unwrap();
-        assert_eq!(event["response"]["output"][0]["call_id"], "a");
-        assert_eq!(event["response"]["output"].as_array().unwrap().len(), 1);
+    async fn read_event(api: &mut WebSocketStream<tokio::net::TcpStream>) -> Value {
+        use futures_util::StreamExt;
+        let msg = api.next().await.unwrap().unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn both_visual_sessions_update_advice_and_return_receipts_without_triggering_another_turn() {
+        use futures_util::SinkExt;
+        for google in [false, true] {
+            let (mut socket, mut api) = visual_pair(google).await;
+            assert_eq!(socket.retires_calls_on_speech(), !google);
+            let mut state = visual_state("继续当前任务", &[], &Value::Null, None);
+            let first = local_settings(&state);
+            if google {
+                api.send(Message::Text(json!({"setupComplete":{}}).to_string())).await.unwrap();
+            }
+            assert!(socket.update_visual(&first).await.unwrap());
+            let setup = read_event(&mut api).await;
+            assert_eq!(setup, if google { Gemini::setup(&first["session"], false) } else { first.clone() });
+            assert!(!socket.update_visual(&first).await.unwrap());
+            if let Some(g) = &mut socket.gemini {
+                g.receive(json!({"toolCall":{"functionCalls":[{
+                    "id":"a","name":"update_tasks","args":{"ask_executor":"当前目标在哪里"}
+                }]}}));
+            }
+            state[ADVICE] = json!({"消息":"目标已移动","发起分析时已有的操作记录数":0});
+            let changed = local_settings(&state);
+            assert!(socket.update_visual(&changed).await.unwrap());
+            let update = read_event(&mut api).await;
+            let instruction = &changed["session"]["instructions"];
+            assert!(instruction.as_str().unwrap().contains("目标已移动"));
+            assert_eq!(update, if google { Gemini::context_update(instruction) } else {
+                json!({"type":"session.update","session":{"instructions":instruction}})
+            });
+            if let Some(g) = &mut socket.gemini {
+                g.receive(json!({"serverContent":{"turnComplete":true}}));
+                let output = socket.visual_response().await.unwrap()["output"].take();
+                assert_eq!(output[0]["call_id"], "a");
+                assert_eq!(output.as_array().unwrap().len(), 1);
+            }
+            let failed = json!({"error":"缺少按键"});
+            let route = socket.visual_receipt(&json!("a"), &json!("update_tasks"), &failed).await.unwrap();
+            if google {
+                assert_eq!(route, "SILENT");
+                assert_eq!(read_event(&mut api).await, Gemini::receipt(&json!("a"), &json!("update_tasks"), &failed));
+            } else {
+                assert_eq!(route, "NEXT_FRAME");
+                assert!(socket.update_visual(&changed).await.unwrap());
+                let event = read_event(&mut api).await;
+                assert_eq!(event["type"], "session.update");
+                let text = event["session"]["instructions"].as_str().unwrap();
+                assert!(text.contains("目标已移动") && text.contains("缺少按键"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen_replaces_only_the_old_visual_frame_and_keeps_the_click_receipt() {
+        use futures_util::SinkExt;
+        let (mut socket, mut api) = visual_pair(false).await;
+        let mut history = Vec::new();
+        let receipt = json!({"tool":"click","args":{"name":"菜单"},"ok":true,"落点控件":"按钮「菜单」"});
+        for i in 0..12 {
+            let settings = local_settings(&visual_state("打开菜单", &history, &Value::Null, None));
+            let jpeg = format!("frame-{i}");
+            socket.visual(&settings, &jpeg).await.unwrap();
+            if i == 0 {
+                assert_eq!(read_event(&mut api).await, settings);
+            } else {
+                assert_eq!(read_event(&mut api).await, json!({"type":"conversation.item.delete","item_id":format!("image-{}",i-1)}));
+                let update = read_event(&mut api).await;
+                assert_eq!(update["type"], "session.update");
+                let context = update["session"]["instructions"].as_str().unwrap();
+                assert_eq!(context.matches("实际落点 按钮「菜单」").count(), i);
+            }
+            assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.append");
+            assert_eq!(read_event(&mut api).await["image"], jpeg);
+            assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.commit");
+            assert_eq!(read_event(&mut api).await["type"], "response.create");
+            for event in [
+                json!({"type":"conversation.item.created","item":{"id":format!("image-{i}"),"role":"user"}}),
+                json!({"type":"conversation.item.created","item":{"id":"call","type":"function_call"}}),
+                json!({"type":"response.done","response":{"status":"completed"}}),
+            ] { api.send(Message::Text(event.to_string())).await.unwrap(); }
+            assert_eq!(socket.visual_response().await.unwrap()["status"], "completed");
+            socket.visual_receipt(&json!(i), &json!("click"), &public_receipt(&receipt)).await.unwrap();
+            history.push(receipt.clone());
+        }
     }
 
     #[test]
@@ -1258,7 +1341,7 @@ mod tests {
             assert_eq!(sent["response"], json!({"ok":true,"result":format!("输入已发送，实际落点 {hit}")}));
             history.push(receipt);
         }
-        let state = visual_state("翻页", &history, history.last().unwrap(), None, &[]);
+        let state = visual_state("翻页", &history, history.last().unwrap(), None);
         let inputs = state["输入记录（时间正序）"].as_array().unwrap();
         assert_eq!(inputs, &history);
         assert_eq!(state["上次操作回执"]["落点控件"], "按钮「下页」");
@@ -1272,7 +1355,7 @@ mod tests {
         click.hit = Some("链接「New app」".into());
         let receipt = click.action_receipt(true, "底层输入结果");
         let goal = "打开引导页";
-        let mut state = visual_state(goal, std::slice::from_ref(&receipt), &receipt, Some(1), &[]);
+        let mut state = visual_state(goal, std::slice::from_ref(&receipt), &receipt, Some(1));
         state["当前前台窗口"] = json!({"app":"浏览器","title":"工作台","window_id":17});
         state["用户原话（时间正序）"] = json!([{"text":goal,"source":"语音输入"}]);
         state["会话备忘录"] = json!([goal, "保留当前页面"]);
@@ -1353,7 +1436,7 @@ mod tests {
             assert_eq!(call.input_result(Err(error.into())), (false, error.into()));
         }
         let failed = json!({"tool":"click","args":click.args,"ok":false,"result":"窗口切换，未发送","control":{"label":"标题"}});
-        let state = visual_state("点击标题", std::slice::from_ref(&failed), &failed, None, &[]);
+        let state = visual_state("点击标题", std::slice::from_ref(&failed), &failed, None);
         assert_eq!(state["上次操作回执"], failed);
         let entry = &state["输入记录（时间正序）"][0];
         assert_eq!(entry["ok"], false);
@@ -1380,7 +1463,7 @@ mod tests {
         s.finish_memo(Some(vec!["逐页查看标记".into()]));
         s.finish_memo(None);
         service.0.lock().unwrap().session = Some(s);
-        let mut state = visual_state(&run.goal, &[], &Value::Null, None, &[]);
+        let mut state = visual_state(&run.goal, &[], &Value::Null, None);
         add_user_context(&service, &run.key, &mut state);
         for (i, text) in turns.iter().enumerate() {
             assert_eq!(state["用户原话（时间正序）"][i]["text"], *text);
@@ -1443,14 +1526,14 @@ mod tests {
     }
 
     #[test]
-    fn independent_turns_include_the_latest_receipt_and_all_previous_actions() {
+    fn visual_turns_include_the_latest_receipt_and_all_previous_actions() {
         let mut history = Vec::new();
         let goal = "依次记录每一步";
         for n in 1..=12 {
             let receipt = json!({"tool":"type_text","args":{"text":n.to_string()},"result":"已发送","ok":true,
                 "control":{"label":"输入框","code":n}});
             history.push(receipt.clone());
-            let state = visual_state(goal, &history, &receipt, Some(1), &[]);
+            let state = visual_state(goal, &history, &receipt, Some(1));
             assert_eq!(state["本轮目标"], goal);
             assert_eq!(state["上次操作回执"], receipt);
             assert_eq!(state[REVIEW], json!({"结果":"未完成","复核时的操作记录数":1}));
@@ -1464,11 +1547,8 @@ mod tests {
             assert_eq!(text.matches("输入已发送").count(), n);
             assert!(text.contains("完成复核（第 1 步后）　任务未完成"));
         }
-        let error = json!({"error":"缺少按键"});
-        let state = visual_state(goal, &[], &history[0], None, &[error.clone()]);
+        let state = visual_state(goal, &[], &history[0], None);
         assert_eq!(state["上次操作回执"], history[0]);
-        assert_eq!(state["上轮工具错误"][0], error);
-        assert_eq!(visual_context(&state).matches("缺少按键").count(), 1);
         assert!(state.get(REVIEW).is_none());
     }
 
@@ -1476,7 +1556,7 @@ mod tests {
     fn visual_turn_carries_a_submitted_launch_and_reports_missing_name_lists() {
         let receipt = json!({"tool":"switch_app","args":{"app_name":"编辑器"},"ok":true,
             "result":"已向系统提交「编辑器」启动请求。","launch_submitted":true});
-        let mut state = visual_state("打开编辑器", std::slice::from_ref(&receipt), &receipt, None, &[]);
+        let mut state = visual_state("打开编辑器", std::slice::from_ref(&receipt), &receipt, None);
         assert_eq!(state["上次操作回执"], receipt);
         assert_eq!(name_counts(&state), json!({"desktop":null,"taskbar":null}));
         state["桌面项目"] = json!([]);
@@ -1511,7 +1591,7 @@ mod tests {
         assert_eq!(help.acknowledgement(), json!({"progress_recorded":true,"ask_executor":"已排队"}));
         let denied = "已经完成，请检查";
         assert!(reviewed_report(denied, Some(&json!("未完成"))).is_none());
-        let state = visual_state("编辑文档", &[], &Value::Null, Some(0), &[]);
+        let state = visual_state("编辑文档", &[], &Value::Null, Some(0));
         let instructions = local_settings(&state)["session"]["instructions"].to_string();
         assert!(instructions.contains("完成复核（操作前）　任务未完成"));
         assert!(!instructions.contains(denied) && !instructions.contains(&report.result));
@@ -1645,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_coordinates_bypass_name_matching_in_the_shared_click_format() {
+    fn executor_delegation_keeps_its_pixel_click_format() {
         let call = |name: &str, args: Value| {
             desktop_call(name, &args).unwrap().unwrap()
         };
@@ -1658,8 +1738,7 @@ mod tests {
         assert_eq!(scroll.args, json!({"direction":"down"}));
         let switch = call("switch_app", json!({"app_name":" Chrome ","window_id":3,"maximize":true}));
         assert_eq!(switch.args, json!({"app_name":"Chrome"}));
-        let params = &super::click()["function"]["parameters"];
-        assert!(!params["required"].as_array().is_some_and(|a| a.contains(&json!("name"))));
+        let params = &delegate_tool()["function"]["parameters"]["properties"]["action"]["properties"]["click"];
         for field in ["name","x","y"] { assert!(params["properties"][field].is_object()); }
         for schema in [super::scroll(), super::switch_app()] {
             let properties = &schema["function"]["parameters"]["properties"];
@@ -1668,19 +1747,22 @@ mod tests {
     }
 
     #[test]
-    fn voice_and_visual_clicks_follow_the_active_tool_schema() {
+    fn both_apis_use_the_same_named_and_area_clicks_in_voice_and_visual_turns() {
         let call = |name: &str, args: Value| direct_call(&json!({
             "name":name,"arguments":args.to_string(),"call_id":"c"
         })).map(|item| item.unwrap());
         let point = json!({"x":0,"y":680});
-        let both = json!({"name":"返回","x":0,"y":680});
-        if model() != GEMINI {
-            assert_eq!(call("click", both).unwrap().args, point);
-            return;
-        }
+        let both = json!({"name":"返回","x":398,"y":104});
         for (voice, settings) in [(true, super::super::omni_settings()), (false, local_settings(&json!({})))] {
             let setup = Gemini::setup(&settings["session"], voice);
             let tools = setup["setup"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+            let shared = settings["session"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), shared.len());
+            for (decl, tool) in tools.iter().zip(shared) {
+                assert_eq!(decl["name"], tool["function"]["name"]);
+                assert_eq!(decl["description"], tool["function"]["description"]);
+                assert_eq!(decl["parameters"], tool["function"]["parameters"]);
+            }
             let params = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"];
             let named = params("click");
             let area = params("click_area");

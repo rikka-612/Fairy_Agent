@@ -1,7 +1,7 @@
 //! Local visual timeline for an open Live session. A preview is never a
 //! driver capture, a snapshot ID, or evidence that an edit succeeded.
 use super::{Observation, WindowGeometry, WindowTarget, actions, live_window, platform};
-use crate::{kit::ocr, live::{realtime, trace::Trace}};
+use crate::{kit::ocr, live::trace::Trace};
 #[cfg(windows)]
 use crate::kit::ocr::recognize_bgra as screen_text;
 #[cfg(target_os = "macos")]
@@ -486,7 +486,7 @@ impl Vision {
         }
         // Sample each resolved point before the click can change the UI, including
         // later calls in the same response that no longer own a screenshot.
-        if tool == "click" && realtime::model() == realtime::GEMINI
+        if tool == "click"
             && let Ok((x, y)) = actions::point(tool, &args["steps"][0][tool], obs.geometry, "x", "y")
         {
             let hit = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
