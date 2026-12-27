@@ -295,7 +295,7 @@ fn omni_settings() -> Value {
     for tool in &mut tools {
         let props = &mut tool["function"]["parameters"]["properties"];
         props["multi_step_task"] = json!({
-            "type":"boolean","description":format!("{MULTI_STEP_TASK}true 时你继续看图操作，Terra 同时分析。false 时操作后复核。")
+            "type":"boolean","description":format!("{MULTI_STEP_TASK}true 时你继续看图操作，执行 Agent 同时分析。false 时操作后复核。")
         });
         props["reply_to_task"] = json!({
             "type":"integer","description":"用户答复的问题所对应的任务编号。独立请求省略。"
@@ -531,7 +531,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy。{}{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，Terra 并行分析。{MULTI_STEP_TASK}操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COORDINATES, realtime::click_hint(), realtime::COLLABORATION);
+            let next = format!("{}\n{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，执行 Agent 并行分析。{MULTI_STEP_TASK}操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COLLABORATION, realtime::COORDINATES, realtime::click_hint());
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -830,6 +830,8 @@ mod tests {
                     let props = &t["function"]["parameters"]["properties"];
                     if name == "update_tasks" {
                         assert!(props.get("realtime_control").is_none());
+                        assert!(props.get("executor").is_none());
+                        assert_eq!(props["ask_executor"]["type"] == "string", !voice);
                         assert_eq!(props["progress"]["type"] == "string", !voice);
                     } else {
                         assert_eq!(props["multi_step_task"]["type"] == "boolean", voice);

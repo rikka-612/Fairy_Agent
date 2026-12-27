@@ -21,19 +21,33 @@ pub(super) struct Cadence<'a> {
     pub controls: Option<super::live_vision::ControlRead>,
 }
 
-const COLLABORATION: &str = "你是执行 Agent（Terra），与实时模型共同完成用户任务。当前由实时模型操作，它能持续看图，执行点击、两点拖动、按键、输入、滚动和切换应用。你接手后可使用完整的桌面和应用工具，包括读取控件、精确点击和多点拖动。思考期间画面和操作进展可能变化。
-由你结合任务目标、双方能力、实际进展和时效性决定是否接手。share_plan 可发送建议、请求下一帧或明确接手。实时模型的求助不改变操作权。";
+const COLLABORATION: &str = "你是 Fairy 的执行 Agent，与实时模型共同完成用户的任务。当前由实时模型操作桌面，你负责并行分析、提供协助并决定由谁执行剩余任务。目标是高效、准确地完成用户的要求。
+
+双方的能力与局限
+实时模型响应快，能持续观察画面，擅长快速反应、连续操作和把握时机。它可以按控件名称、文字、图标或画面坐标点击，也能按键、输入文字、滚动和切换应用。它的精细定位可能有偏差，拖动仅支持两点间的直线，可用工具较少，可能在复杂规划、长步骤执行和纠错上遇到困难。
+你擅长复杂任务理解、规划、推理和错误分析。接手后可以读取控件、放大局部画面，通过控件标识或截图像素精确定位，沿连续多点轨迹拖动，批量执行操作。你还可以用专用工具处理 Word、Excel、PowerPoint 文档、网页、文件和图片，有时能用更少的步骤完成任务。
+你每轮观察和思考通常需要数秒，期间画面和环境可能变化。需要连续反馈或把握操作时机时，你的响应速度可能不足。
+
+如何协助实时模型
+你可以提供任务规划、操作方法、界面结构分析、目标定位信息、错误原因和解决方案，也可以在工具可用时预写后续步骤。
+结合用户要求、画面、操作记录、进度和求助判断实际效果。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置、界面状态和具体建议可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
+
+如何决定是否接手
+每轮分析都用 decide_execution 明确选择执行者。综合考虑任务所需的理解、规划、精度和工具，操作的实时性要求和你的响应延迟，以及双方完成剩余任务各自需要的时间、步骤和成功可能性。
+实时模型是否取得了有效进展，是否反复遇到相同的困难，能否识别和纠正错误？此前的建议是否有效？继续指导与直接接手相比，哪种方式更有利于完成任务？
+你可以从一开始就接手，也可以随进展重新判断。即使实时模型能够完成任务，你也可以基于效率、准确性或工具优势接手。画面过时后，任务性质和能力需求仍可能不变，你可以据此决定分工，接手后再结合最新画面和回执确定具体操作。
+选择 realtime 表示实时模型继续操作，message 提供建议或协助。选择 executor 表示由你接手，message 说明接手原因。求助不改变操作权。交接前实时模型仍可继续操作，双方不会同时操作桌面。";
 
 const AUTO_PROGRESS: &str = "实时模型继续操作时，新操作或进度会随画面自动送达。";
 
-fn share_plan() -> Value {
+fn decide_execution() -> Value {
     json!({"type":"function","function":{
-        "name":"share_plan","description":"向实时模型提供协作信息，或决定接手当前任务。",
+        "name":"decide_execution","description":"决定由谁执行剩余任务，并给出协作建议或接手原因。",
         "parameters":{"type":"object","properties":{
-            "message":{"type":"string","description":"给实时模型的建议或接手说明。"},
-            "take_over":{"type":"boolean","description":"true 表示你决定接手，当前正在执行的操作结束后由你控制桌面。false 或省略时实时模型继续操作。"},
-            "request_next_frame":{"type":"boolean","description":"即使没有新操作或进度，也再接收一次新画面和操作记录。"}
-        },"required":["message"]}
+            "executor":{"type":"string","enum":["realtime","executor"],"description":"realtime 由实时模型继续操作。executor 由你在当前操作结束后接手。"},
+            "message":{"type":"string","description":"给实时模型的建议或你接手的原因。"},
+            "request_next_frame":{"type":"boolean","description":"实时模型继续操作时，即使没有新操作或进度，也再接收一次新画面和操作记录。"}
+        },"required":["executor","message"]}
     }})
 }
 
@@ -101,7 +115,7 @@ impl Parallel {
         };
         checkpoint.todo.remind(&mut input, Some(target), "");
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
-        menu.as_array_mut().unwrap().push(share_plan());
+        menu.as_array_mut().unwrap().push(decide_execution());
         let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n{origin}交接时框架会自动读取最新窗口画面和控件。\
             你的公开回复和预写工具调用会提供给实时模型。预写本身不接手。\
             接手时能与回执衔接的预写步骤可直接执行，其余作为参考。");
@@ -126,20 +140,29 @@ impl Parallel {
         let Some(request) = &mut self.request else { return std::future::pending().await };
         let out = request.next(true, trace).await;
         self.request = None;
+        let mut executor = None;
         let mut takeover = None;
         if let Outcome::Tools { calls, .. } = &out {
-            for call in calls.iter().filter(|c| c.name == "share_plan") {
+            for call in calls.iter().filter(|c| c.name == "decide_execution") {
                 let args = call.json();
-                if args["take_over"] == true {
-                    takeover = Some(args["message"].as_str().unwrap_or_default().to_owned());
+                match (args["executor"].as_str(), args["message"].as_str()) {
+                    (Some("executor"), Some(reason)) => {
+                        executor = Some("executor");
+                        takeover = Some(reason.to_owned());
+                        self.next_frame = false;
+                        break;
+                    }
+                    (Some("realtime"), Some(_)) => {
+                        executor = Some("realtime");
+                        self.next_frame |= args["request_next_frame"] == true;
+                    }
+                    _ => {}
                 }
-                self.next_frame |= args["request_next_frame"] == true;
             }
         }
         trace.event("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
             "frame":self.frame,"based_on_inputs":self.inputs,
-            "take_over":takeover.is_some(),"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}));
-        if takeover.is_some() { self.next_frame = false; }
+            "executor":executor,"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}));
         self.draft = Some((self.started, self.inputs, out));
         takeover
     }
@@ -157,7 +180,7 @@ impl Parallel {
             state["执行 Agent 的消息和预写（尚未执行）"] = json!({
                 "发起分析时已有的操作记录数":inputs,
                 "请求发起距今毫秒":at.elapsed().as_millis(),
-                "内容":if matches!(out, Outcome::Failed) { json!({"error":"Terra 并行分析未返回结果"}) } else { preview(out) }
+                "内容":if matches!(out, Outcome::Failed) { json!({"error":"执行 Agent 并行分析未返回结果"}) } else { preview(out) }
             });
         }
         if self.request.is_some() {
@@ -167,7 +190,7 @@ impl Parallel {
         }
     }
 
-    // The same frame is available both at capture and when Terra finishes mid-turn.
+    // The same frame is available both at capture and when the executor finishes mid-turn.
     // Advance the cursor only when starting a request, coalescing intervening work.
     fn follow_up(&mut self, state: &mut Value, frame: usize) -> bool {
         if self.request.is_some() || self.frame == frame { return false; }
@@ -179,7 +202,7 @@ impl Parallel {
         self.inputs = inputs;
         progress.clone_into(&mut self.progress);
         if self.sent < self.questions.len() {
-            state["实时模型给 Terra 的求助"] = json!(self.questions[self.sent..]);
+            state["实时模型给执行 Agent 的求助"] = json!(self.questions[self.sent..]);
             self.sent = self.questions.len();
         }
         self.next_frame = false;
@@ -191,7 +214,7 @@ impl Parallel {
         if self.follow_up(state, frame) {
             let automatic = if self.continuous { AUTO_PROGRESS } else { "" };
             let input = vec![
-                json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 share_plan。{automatic}\n{}", live_context::AGENT)}),
+                json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{automatic}\n{}", live_context::AGENT)}),
                 planning_message(state.to_string(), Some(image)),
             ];
             self.started = Instant::now();
@@ -199,7 +222,7 @@ impl Parallel {
                 "frame":frame,"inputs":self.inputs}),
                 || json!({"messages":crate::live::trace::model_messages(&input)}));
             self.request = Some(Flight::start(app.clone(), key.into(), self.generation, 0, input,
-                json!([share_plan()]), ModelErrors::default().channel(), self.responsive));
+                json!([decide_execution()]), ModelErrors::default().channel(), self.responsive));
             self.update(state);
         }
     }
@@ -229,7 +252,7 @@ impl Parallel {
             Outcome::Tools { calls, response_items, .. } if !self.for_review && window.is_some_and(live_window::visible) => {
                 // The coordination tool has already been consumed, never dispatch it as a desktop step.
                 let count = calls.len();
-                calls.retain(|c| c.name != "share_plan");
+                calls.retain(|c| c.name != "decide_execution");
                 if calls.len() != count { response_items.clear(); }
                 let matched = if calls.is_empty() { None } else { remaining(calls, self.destination.as_deref(), target, history) };
                 if matched.is_some_and(|n| n > 0) {
@@ -553,6 +576,17 @@ mod tests {
     }
 
     #[test]
+    fn execution_decision_requires_role_and_message() {
+        let tools = llm::tools_to_responses(&json!([decide_execution()]));
+        let tool = &tools[0];
+        assert_eq!(tool["name"], "decide_execution");
+        let params = &tool["parameters"];
+        assert_eq!(params["required"], json!(["executor","message"]));
+        assert_eq!(params["properties"]["executor"]["enum"], json!(["realtime","executor"]));
+        assert_eq!(params["properties"]["request_next_frame"]["type"], "boolean");
+    }
+
+    #[test]
     fn planning_sends_the_frame_to_the_model_but_omits_pixels_from_the_log() {
         let message = planning_message("操作前".into(), Some("YWJj"));
         assert_eq!(message["content"][0]["text"], "操作前");
@@ -564,9 +598,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_plan_can_request_a_frame_without_acting_or_blocking_the_live_turn() {
-        let message = json!({"message":"可以接手后半段，目标还在变化。","request_next_frame":true});
+        let message = json!({"executor":"realtime","message":"可以接手后半段，目标还在变化。","request_next_frame":true});
         let mut plan = pending_draft(None, Outcome::Tools {
-            calls: vec![ToolCall { name:"share_plan".into(), args:message.to_string(), ..Default::default() }],
+            calls: vec![ToolCall { name:"decide_execution".into(), args:message.to_string(), ..Default::default() }],
             content: String::new(), reasoning: "private".into(), response_items: vec![json!("opaque")],
         });
         let trace = Trace::run(None);
@@ -582,7 +616,7 @@ mod tests {
         assert!(plan.follow_up(&mut state, 1));
         assert!(state.get("执行 Agent 正在并行分析（毫秒）").is_none());
         let note = &state["执行 Agent 的消息和预写（尚未执行）"];
-        assert_eq!(note["内容"], json!({"text":"","calls":[{"tool":"share_plan","args":message}]}));
+        assert_eq!(note["内容"], json!({"text":"","calls":[{"tool":"decide_execution","args":message}]}));
         assert!(note["请求发起距今毫秒"].is_number());
         assert!(!plan.follow_up(&mut state, 1));
 
@@ -596,7 +630,7 @@ mod tests {
 
     fn coordination(args: Value) -> Outcome {
         Outcome::Tools {
-            calls: vec![ToolCall {name:"share_plan".into(),args:args.to_string(),..Default::default()}],
+            calls: vec![ToolCall {name:"decide_execution".into(),args:args.to_string(),..Default::default()}],
             content: String::new(), reasoning: String::new(), response_items: vec![],
         }
     }
@@ -636,7 +670,7 @@ mod tests {
         assert!(!plan.follow_up(&mut state, 2));
         state["上次进度报告"] = json!("读取完毕");
         assert!(plan.follow_up(&mut state, 3));
-        plan.request = pending_draft(None, coordination(json!({"message":"继续观察","request_next_frame":true}))).request;
+        plan.request = pending_draft(None, coordination(json!({"executor":"realtime","message":"继续观察","request_next_frame":true}))).request;
         assert!(plan.receive(trace).await.is_none());
         assert!(!plan.follow_up(&mut state, 3));
         assert!(plan.follow_up(&mut state, 4));
@@ -644,7 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_actions_still_only_consult_terra_on_demand() {
+    async fn standalone_actions_still_only_consult_the_executor_on_demand() {
         let mut plan = pending_draft(None, Outcome::Answer("建议".into()));
         plan.request = None;
         plan.continuous = false;
@@ -657,14 +691,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_explicit_decision_can_take_over_while_the_visual_turn_is_pending() {
+    async fn incomplete_or_unknown_choices_cannot_transfer_control_or_request_a_frame() {
+        for args in [
+            json!({"message":"我来","request_next_frame":true}),
+            json!({"executor":"executor"}),
+            json!({"executor":"unknown","message":"我来","request_next_frame":true}),
+        ] {
+            let mut plan = pending_draft(None, coordination(args));
+            assert!(plan.receive(Trace::run(None)).await.is_none());
+            assert!(!plan.next_frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_choice_transfers_control_while_the_visual_turn_is_pending() {
         let trace = Trace::run(None);
-        let mut advice = pending_draft(None, coordination(json!({"message":"我可以接手","take_over":false})));
+        let mut advice = pending_draft(None, coordination(json!({"executor":"realtime","message":"我可以接手"})));
         assert!(advice.receive(trace).await.is_none());
         let mut state = json!({});
         advice.update(&mut state);
         assert!(state.to_string().contains("我可以接手"));
-        let mut plan = pending_draft(None, coordination(json!({"message":"接下来的部分由我来做","take_over":true})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","message":"接下来的部分由我来做","request_next_frame":true})));
         let decision = tokio::select! {
             reason = plan.receive(trace) => reason,
             _ = std::future::pending::<()>() => unreachable!(),
@@ -680,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn help_during_analysis_survives_until_a_new_frame_and_is_forwarded_once() {
         let trace = Trace::run(None);
-        let mut plan = pending_draft(None, coordination(json!({"message":"我的第一条建议","request_next_frame":true})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"realtime","message":"我的第一条建议","request_next_frame":true})));
         plan.ask("这里怎么继续？".into());
         plan.ask("还有其他办法吗？".into());
         let mut state = json!({});
@@ -689,19 +736,19 @@ mod tests {
         state["上次操作回执"] = json!({"ok":true});
         plan.update(&mut state);
         assert!(plan.follow_up(&mut state, 1));
-        assert_eq!(state["实时模型给 Terra 的求助"], json!(["这里怎么继续？","还有其他办法吗？"]));
+        assert_eq!(state["实时模型给执行 Agent 的求助"], json!(["这里怎么继续？","还有其他办法吗？"]));
         assert!(state.to_string().contains("我的第一条建议"));
         assert_eq!(state["上次操作回执"]["ok"], true);
         assert!(!plan.follow_up(&mut json!({}), 2));
         plan.ask("后来的问题".into());
         assert!(plan.follow_up(&mut state, 3));
-        assert_eq!(state["实时模型给 Terra 的求助"], json!(["后来的问题"]));
+        assert_eq!(state["实时模型给执行 Agent 的求助"], json!(["后来的问题"]));
     }
 
     #[tokio::test]
     async fn a_ready_transfer_is_observed_between_actions_even_after_a_cancelled_poll() {
         let trace = Trace::run(None);
-        let mut plan = pending_draft(None, coordination(json!({"message":"我来","take_over":true})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","message":"我来"})));
         tokio::select! {
             biased;
             _ = plan.receive(trace) => unreachable!(),

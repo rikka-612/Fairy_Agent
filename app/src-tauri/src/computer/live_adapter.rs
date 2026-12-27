@@ -402,8 +402,8 @@ async fn run_omni(
     for call in direct.calls {
         if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
             trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
-                || json!({"goal":run.goal,"terra_take_over":reason}));
-            run.checkpoint.todo.shared.push_str(&format!("\nTerra 接手说明：{reason}\n"));
+                || json!({"goal":run.goal,"takeover_reason":reason}));
+            run.checkpoint.todo.shared.push_str(&format!("\n执行 Agent 接手说明：{reason}\n"));
             return Ok(None);
         }
         let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
@@ -423,13 +423,13 @@ async fn run_omni(
     let report = realtime::local(app, &run.key, &run.stop, &run.goal, None, completion, &mut desktop).await?;
     trace.record("omni_decision",
         json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
-        || json!({"goal":run.goal,"result":report.result,"terra_take_over":report.takeover,"question":report.question}));
+        || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover,"question":report.question}));
     if let Some(question) = report.question {
         run.checkpoint.question = Some(question.clone());
         return Ok(Some(question));
     }
     let Some(reason) = report.takeover else { return Ok(Some(report.result)) };
-    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\nTerra 接手说明：{reason}\n", report.result));
+    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\n执行 Agent 接手说明：{reason}\n", report.result));
     Ok(None)
 }
 

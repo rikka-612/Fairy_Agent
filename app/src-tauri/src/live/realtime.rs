@@ -257,12 +257,10 @@ pub(super) fn click_hint() -> &'static str {
     } else { "" }
 }
 
-pub(super) const COLLABORATION: &str = "你和执行 Agent（Terra）共同完成用户的任务。
-你擅长连续观察画面、快速响应变化和实时操作。你可以点击、两点拖动、滚动、按键、输入文字和切换应用。
-Terra 具备更丰富的桌面操作和应用工具。它可以读取窗口控件、放大局部画面、通过控件标识或截图像素定位目标，沿连续多点轨迹精细拖动，并批量执行多个操作。它还可以通过可用的应用工具直接读写 Word、Excel、PowerPoint 文档，处理网页内容、图片和文件。
-对于需要精细操作、复杂规划或大量连续步骤的工作，Terra 可能以更少的交互完成任务，取得更好的结果。
-Terra 每轮观察和思考通常需要数秒，实时响应能力较弱。它思考期间画面可能已经改变，依赖旧画面位置或时机的方案可能失效。
-多步任务中，新操作和进度会自动随画面交给 Terra。你能收到 Terra 的建议和预写，以及分析开始时的操作记录数。由 Terra 决定是否接手。接手前你仍可继续观察和操作，Terra 不会同时操作桌面。";
+pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责持续观察画面、快速响应和操作桌面。
+执行 Agent 擅长复杂规划、精确定位、多点拖动和批量操作，还能使用 Office、网页和文件等工具。
+多步任务中，执行 Agent 会并行跟进你的操作和进度。它每轮思考通常需要数秒，建议和预写可能基于较早的画面。结合最新画面和操作回执判断是否仍然适用。
+执行 Agent 可以主动接手。接手前你仍可继续观察和操作，无需等待回复。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -323,9 +321,9 @@ pub(super) fn desktop_tools() -> Vec<Value> {
     let mut tools = if model() == GEMINI {
         vec![
             json!({"type":"function","function":{
-                "name":"click","description":"按名称点击控件、文字或图标。",
+                "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
                 "parameters":{"type":"object","properties":{
-                    "name":{"type":"string","description":"控件的真实名称、画面原文或图标含义。"}
+                    "name":{"type":"string","description":"用控件的真实名称、画面原文或图标含义指明这一步要点击的可见对象。若最终目标尚未显示，结合当前画面判断下一步点什么。"}
                 },"required":["name"]}
             }}),
             json!({"type":"function","function":{
@@ -502,7 +500,7 @@ pub(super) fn message_text(output: &Value) -> String {
 pub(crate) struct Report {
     #[serde(default, rename = "progress")]
     pub result: String,
-    ask_terra: Option<String>,
+    ask_executor: Option<String>,
     #[serde(skip)]
     pub takeover: Option<String>,
     pub question: Option<String>,
@@ -638,18 +636,18 @@ pub(super) fn name_counts(state: &Value) -> Value {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"更新任务进度、向 Terra 求助、向用户提问或报告完成结果。",
+        "name":"update_tasks","description":"更新任务进度、向执行 Agent 求助、向用户提问或报告完成结果。",
         "parameters":{"type":"object","properties":{
             "progress":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
-            "ask_terra":{"type":"string","description":"向 Terra 说明进展、困难或希望得到的协助。求助不交出操作权，Terra 可回建议或决定接手。"},
+            "ask_executor":{"type":"string","description":"向执行 Agent 说明进展、困难或需要的协助。求助不交出操作权。"},
             "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
             "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
         }}
     }}));
     visual_settings(
-        format!("你是 Fairy，正在操作当前窗口。{COORDINATES}{}每次会收到回执和新画面。\
-            {COLLABORATION}\n\
-            你可用 update_tasks 的 ask_terra 向 Terra 求助。消息会随新画面和操作记录交给它。它的回复可能基于较早的画面。\n\
+        format!("{COLLABORATION}\n\
+            你正在操作当前窗口。{COORDINATES}{}每次会收到回执和新画面。\
+            你可用 update_tasks 的 ask_executor 向执行 Agent 求助。消息会随新画面和操作记录交给它。\n\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和最新画面，判断之前的操作是否取得了预期进展。\n\
             文字里的操作不会执行。\n任务上下文：{state}\n\
@@ -870,10 +868,10 @@ pub(crate) async fn local(
                             break;
                         }
                         let mut receipt = json!({"ok":true});
-                        if let Some(question) = report.ask_terra {
-                            trace.record("omni_ask_terra", json!({"index":frame_index}), || json!({"message":question}));
+                        if let Some(question) = report.ask_executor {
+                            trace.record("omni_ask_executor", json!({"index":frame_index}), || json!({"message":question}));
                             desktop.parallel.as_mut().unwrap().ask(question);
-                            receipt["ask_terra"] = json!("已排队，实时模型仍可操作");
+                            receipt["ask_executor"] = json!("已排队，实时模型仍可操作");
                         }
                         if !report.result.is_empty() {
                             live::step(app, key, &report.result, None);
@@ -1078,7 +1076,7 @@ mod tests {
         let mut state = visual_state("继续当前任务", &[], &Value::Null, "", &[]);
         assert!(g.visual_update(&local_settings(&state)["session"]).unwrap().get("setup").is_some());
         g.receive(json!({"toolCall":{"functionCalls":[{
-            "id":"a","name":"update_tasks","args":{"ask_terra":"当前目标在哪里"}
+            "id":"a","name":"update_tasks","args":{"ask_executor":"当前目标在哪里"}
         }]}}));
         state["执行 Agent 的消息和预写（尚未执行）"] = json!({"内容":{"text":"目标已移动"}});
         let update = g.visual_update(&local_settings(&state)["session"]).unwrap();
@@ -1312,11 +1310,12 @@ mod tests {
     #[test]
     fn visual_messages_can_request_help_but_cannot_grant_control() {
         let settings = local_settings(&json!({}));
+        assert!(!settings.to_string().contains("decide_execution"));
         let update = settings["session"]["tools"].as_array().unwrap().iter()
             .find(|t| t["function"]["name"] == "update_tasks").unwrap();
         let params = &update["function"]["parameters"];
         assert!(params.get("required").is_none());
-        for field in ["progress", "ask_terra", "question", "finish"] {
+        for field in ["progress", "ask_executor", "question", "finish"] {
             assert_eq!(params["properties"][field]["type"], "string");
         }
         assert!(params["properties"].get("handoff").is_none());
@@ -1324,8 +1323,8 @@ mod tests {
         assert_eq!(progress.result, "等画面更新");
         assert!(params["properties"].get("delegate").is_none());
         assert!(progress.takeover.is_none());
-        let request: Report = serde_json::from_value(json!({"progress":"已打开","ask_terra":"整理文档","delegate":"旧字段","takeover":"不可越权"})).unwrap();
-        assert_eq!(request.ask_terra.as_deref(), Some("整理文档"));
+        let request: Report = serde_json::from_value(json!({"progress":"已打开","ask_executor":"整理文档","executor":"executor","takeover":"不可越权"})).unwrap();
+        assert_eq!(request.ask_executor.as_deref(), Some("整理文档"));
         assert!(request.takeover.is_none());
         let ask: Report = serde_json::from_value(json!({"question":"发给哪位同事"})).unwrap();
         assert_eq!(ask.question.as_deref(), Some("发给哪位同事"));
