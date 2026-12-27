@@ -1,8 +1,17 @@
-# 严重警告　特别注意测试清理时误删用户数据的风险
+# 严重警告　特别注意保护用户文件，严禁测试清理误删上层目录
 
-2026 年 12 月 27 日，Agent 在 Desktop（`desktop-5cs9sup`）清理 Fairy 计算器测试副本时，误删了 `C:\Users\arpes\AppData\Roaming` 和 `Local` 下的大量程序、配置、浏览器资料和本地历史。事发时段共查到 88,402 条文件删除记录、14,184 条目录删除记录。回收站没有这些文件，大量数据未能找回。
+**测试清理只允许删除本次测试创建的具体目录和文件。递归删除前，核对执行端最终展开的绝对路径与本次创建的完整路径。子目录名为空、路径指向上层目录或无法确认归属时，停止删除，保留现场。**
 
-**这次事故中，工作目录检查通过了，实际递归删除的目标却是两个用户数据根目录。** JavaScript 的 `String.raw` 模板中，Windows 路径分隔符 `\` 紧挨 `${…}`，阻止了测试目录名插值。PowerShell 将残留的变量引用展开为空，`Remove-Item -Recurse -Force` 因而作用于整个父目录。`-LiteralPath` 和 `Test-Path` 都没有识别这个错误。
+2026 年 12 月 27 日，Agent 在 Desktop（`desktop-5cs9sup`）清理 Fairy 计算器测试副本时，误删了用户的程序、配置、浏览器资料和本地历史。事发时段内两个 AppData 目录共查到 88,402 条文件删除记录和 14,184 条目录删除记录。回收站没有这些文件，大量数据未能找回。
+
+### 为什么递归删除会波及上层目录
+
+1. 原计划只清理 `Roaming` 和 `Local` 下名为 `com.rikka.calcyddhufze` 的测试子目录。生成 PowerShell 脚本的 JavaScript `String.raw` 模板写成了 `"$env:APPDATA\${load('dirid')}"` 和 `"$env:LOCALAPPDATA\${load('dirid')}"`。
+2. Windows 路径分隔符 `\` 紧挨 `${`，在 JavaScript 模板中转义了插值起始符。`String.raw` 保留了原文，`load('dirid')` 没有执行。PowerShell 在双引号内又把 `${load('dirid')}` 当成变量引用。这次该变量未定义，展开为空字符串。
+3. 传给 `Remove-Item -LiteralPath … -Force -Recurse` 的目标因此变成 `C:\Users\arpes\AppData\Roaming\` 和 `C:\Users\arpes\AppData\Local\`。删除开始前目标就已经是父目录，递归随后从这两个目录向下遍历了其他应用的文件。
+4. 当时检查的 `$pwd` 是 D 盘工作目录，无法证明另外两个 C 盘目标正确。`Test-Path` 对实际存在的父目录同样返回真。`-LiteralPath` 只能避免通配符解释，无法撤销此前的变量展开。`-ErrorAction SilentlyContinue` 又隐藏了删除报错。
+
+**保护文件的关键是核对实际删除对象。** 本次场景可在 PowerShell 中用 `Join-Path` 拼接已明确传入的测试目录名，保留创建时的完整路径供清理时核对。创建与清理共用同一条错误拼接表达式，也可能让两个错误路径相等。
 
 # RikkaAgent 工作约定
 
