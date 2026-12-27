@@ -5,10 +5,8 @@
 //!   worked out automatically: direct connection or the system proxy, which models the
 //!   account offers, the agent runtime shipped with the app, a global hotkey that is
 //!   actually free. Then the app restarts into its normal state and Fairy says hello.
-//! - There is no settings screen. Later changes go through Fairy (`get_settings`,
-//!   `update_settings`, and `api_key_setup`, which shows a key form in the chat so the
-//!   key never goes through the model). Settings take effect after an automatic restart,
-//!   once no task is running.
+//! - The settings page accepts credentials directly. Other preferences are also
+//!   available through get_settings and update_settings.
 
 use crate::config::{Config, ProviderAccount, MAX_PROACTIVE_PER_DAY, PROACTIVE_GAP_SECS};
 use crate::App;
@@ -110,7 +108,7 @@ pub fn intro_text() -> String {
 - **连接个人微信**：想在手机上随时和我对话、派活或收任务完成提醒，直接说「帮我连微信」，用个人微信扫个码就能绑上。\n\
 - **动手办事**：整理文件、查资料、后台浏览网页或操作软件这些活，我会派助手在后台做，做完告诉你。\n\
 - **顺手留意新动态**：平时聊到喜欢的演出、展览、游戏或作品，我会在后台帮你盯着，有好消息主动告诉你。\n\n\
-想改什么设置（快捷键、开机自启、主动提醒频率、换 API Key……）也直接跟我说就好。";
+改快捷键、开机自启或主动提醒频率可以直接跟我说。更换 API Key 请点左上角图钉右侧的设置按钮。";
     text
 }
 
@@ -417,8 +415,9 @@ fn store_api_key(cfg: &mut Config, slot: &str, account: ProviderAccount, spec: O
 }
 
 #[tauri::command]
-pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, slot: Option<String>) -> KeyCheck {
+pub async fn setup_api_key(app: AppHandle, window: tauri::WebviewWindow, key: String, slot: Option<String>) -> KeyCheck {
     let fail = |e: &str| KeyCheck { ok: false, has_search: false, error: Some(e.to_string()), warning: None, hotkey: String::new() };
+    if window.label() != "main" { return fail("请在 Fairy 设置中配置模型。"); }
     let slot = slot.as_deref().unwrap_or("primary");
     let primary = slot == "primary";
     if !matches!(slot, "primary" | "deep" | "fast" | "agent") {
@@ -527,12 +526,6 @@ pub async fn setup_api_key(app: AppHandle, key: String, msg_id: Option<String>, 
     let has_search = (primary && (is_official_deepseek || matched_spec.is_some_and(|s| s.has_search)))
         || !cfg.scout_api_key.trim().is_empty()
         || crate::scout::search_url_for(&cfg.base_url, cfg.scout_custom_search).is_some();
-    // Asked for in the chat: that form is done (it must not come back after the restart).
-    if let Some(id) = msg_id.filter(|id| !id.is_empty()) {
-        if let Some(st) = app.try_state::<App>() {
-            st.fairy.set_form(&id, "apikey_done");
-        }
-    }
     let hotkey = {
         let (h, _) = ACTIVE_HOTKEYS.lock().unwrap().clone();
         if h.is_empty() { cfg.hotkey.clone() } else { h }
@@ -938,7 +931,7 @@ pub fn tools() -> Vec<Value> {
         }}),
         json!({"type": "function", "function": {
             "name": "update_settings",
-            "description": "按用户的要求修改设置，只传要改的项。保存后应用会在没有任务进行时自动重启生效（几秒钟）。API Key 不在这里改，用 api_key_setup。",
+            "description": "按用户的要求修改设置，只传要改的项。保存后应用会在没有任务进行时自动重启生效（几秒钟）。API Key 由用户在左上角的设置中填写。",
             "parameters": {"type": "object", "properties": {
                 "hotkey": {"type": "string", "description": "叫出 Fairy 的全局快捷键，如 Alt+Space、Ctrl+Alt+Space、Ctrl+Shift+K"},
                 "main_hotkey": {"type": "string", "description": "直接打开主对话的快捷键；空字符串表示不要"},
@@ -969,19 +962,12 @@ pub fn tools() -> Vec<Value> {
                 "use_proxy": {"type": "boolean", "description": "访问主默认供应商时走系统代理"}
             }}
         }}),
-        json!({"type": "function", "function": {
-            "name": "api_key_setup",
-            "description": "用户要设置或更换 API Key 时调用：会在你这条回复下面显示填写框，用户在框里粘贴新 Key。不要让用户把 Key 发在聊天里。",
-            "parameters": {"type": "object", "properties": {
-                "slot": {"type": "string", "enum": ["primary", "deep", "fast", "agent", "voice"], "description": "voice 用于豆包语音转写，deep 用于主对话与深度模型，fast 用于轻量后台与短对话，agent 用于后台干活助手，primary 为主默认供应商。密钥必须由用户在表单填写。"}
-            }}
-        }}),
     ]
 }
 
 /// Settings tools only in turns the user started themself (never in a turn about mail
 /// or a task's report, whose text someone else wrote).
-pub const USER_ONLY: &[&str] = &["update_settings", "api_key_setup"];
+pub const USER_ONLY: &[&str] = &["update_settings"];
 
 fn mask(key: &str) -> String {
     let n = key.chars().count();
@@ -1054,8 +1040,6 @@ pub fn run_tool(app: &AppHandle, name: &str, args: &Value) -> String {
             }
             Err(e) => format!("没有保存：{e}"),
         },
-        "api_key_setup" if args["slot"] == "voice" => "已显示豆包语音配置。请用户在密码框内验证并保存，无需重启。".into(),
-        "api_key_setup" => "填写框已经显示在你这条回复下面。请用户把新的 API Key 粘贴到框里，不要发在聊天里。".into(),
         _ => format!("工具 {name} 不可用。"),
     }
 }
@@ -1163,7 +1147,7 @@ fn apply(dir: &Path, args: &Value) -> Result<Vec<String>, String> {
     ] {
         if let Some(id) = s(key) {
             if !id.is_empty() && !c.providers.contains_key(&id) {
-                return Err(format!("{key} 的供应商「{id}」还没配置，请先用 api_key_setup 绑定 API Key"));
+                return Err(format!("{key} 的供应商「{id}」还没配置，请在左上角设置中绑定 API Key"));
             }
             if id != *current {
                 let target = if id.is_empty() { "主默认供应商" } else { &id };

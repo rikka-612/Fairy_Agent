@@ -103,14 +103,14 @@ export function ChatgptCard() {
                   type="button"
                   className={`wx-btn ${preferApi ? "chatgpt-continue" : "wx-btn-subtle"}`}
                   disabled={waiting || !status.hasApiKey}
-                  title={status.hasApiKey ? "优先使用已配置的 API Key，底部可热切换 API 模型" : "请先在下方配置 API Key"}
+                  title={status.hasApiKey ? "优先使用已配置的 API Key，底部可热切换 API 模型" : "请先在设置中配置模型 API Key"}
                   aria-pressed={preferApi}
                   onClick={() => void setPriority(true)}
                 >
                   优先 API Key
                 </button>
                 <button type="button" className="wx-btn wx-btn-subtle" onClick={openUsage}>
-                  Manage usage
+                  查看用量
                 </button>
               </div>
             </>
@@ -119,7 +119,7 @@ export function ChatgptCard() {
               已登录 {status?.email}，但没有允许使用 ChatGPT 套餐额度。可以断开后重新登录并允许。
               <div className="chatgpt-actions">
                 <button type="button" className="wx-btn" onClick={openUsage}>
-                  Manage usage
+                  查看用量
                 </button>
               </div>
             </>

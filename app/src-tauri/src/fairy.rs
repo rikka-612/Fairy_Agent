@@ -73,8 +73,8 @@ pub(crate) const RULES: &str = concat!(
 用户想给助手加能力、装 skill（技能说明包，比如一个 GitHub 链接或本地文件夹）时调用 install_skill；它会先显示确认卡片，用户点安装才算装上，别说成已经装好。\
 skill 是给后台助手用的：之后派的任务里，助手遇到匹配的活会自己加载。查看已装的用 list_skills，卸载用 remove_skill。\
 系统调研文献、精读整篇论文、跨来源撰写长报告、润色或翻译学术文字这类以搜索、阅读和写作为主的活，用 start_task 派给后台助手（它能搜索和读网页，并装有对应的 skill），不要用 start_computer_use。\n\
-用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改；换 API Key 用 api_key_setup。没有单独的设置界面，设置都由你来改。\n\
-用户可以用 api_key_setup(slot=...) 给不同模型槽位绑定不同供应商的官方 Key，再用 update_settings 切换到已配置的供应商。\n\
+用户想改设置（快捷键、开机自启、主动提醒、桌面陪伴、模型等）时，先 get_settings 看现状，再用 update_settings 改。左上角的设置界面可管理 ChatGPT、模型 API Key、豆包语音、视频流和决策模型。\n\
+用户可在设置的密码框中给不同用途绑定供应商的 Key，update_settings 可切换到已配置的供应商。\n\
 后台任务都由官方 Codex 来做：用户用 ChatGPT 账号登录过 Fairy 就用他的 ChatGPT 套餐额度，没登录就用后台任务那一栏的 API Key（DeepSeek 等支持 Responses API 的模型）；套餐额度用完时会自动改用 API Key 接着做。\
 用户想用 ChatGPT 套餐跑任务，或任务报“还没配置”“登录失效”时，调用 chatgpt_setup。代理地址用 update_settings 改 codex_proxy。\n\
 remember 只存用户亲口说出的长期偏好或习惯，或用户明确叫你记住的事；任务结果、电脑环境这类信息不要存。\n\
@@ -495,7 +495,7 @@ const CHANGING: &[&str] = &[
     "start_task", "tell_task", "stop_task", "start_computer_use", "remember", "forget_fact", "schedule_add", "plan_followup",
     "schedule_remove", "mail_rule", "mail_undo", "mail_disconnect", "mail_setup",
     "wechat_setup", "wechat_disconnect", "qq_setup", "qq_disconnect", "chatgpt_setup", "chatgpt_disconnect",
-    "update_settings", "api_key_setup", "remove_skill", "watch_add", "watch_remove", "watch_update", "watch_settings",
+    "update_settings", "remove_skill", "watch_add", "watch_remove", "watch_update", "watch_settings",
 ];
 
 /// Words by which a reply says something was done or set up.
@@ -854,9 +854,7 @@ impl Fairy {
     /// Change the form under a message (a filled-in form stays done after a restart).
     pub fn set_form(&self, msg_id: &str, form: &str) {
         let mut d = self.data.lock().unwrap();
-        if let Some(m) = d.messages.iter_mut().find(|m| m.id == msg_id && m.form.as_deref().is_some_and(|current| {
-            form != "apikey_done" || current == "apikey" || current.starts_with("apikey:")
-        })) {
+        if let Some(m) = d.messages.iter_mut().find(|m| m.id == msg_id && m.form.is_some()) {
             m.form = Some(form.to_string());
             let m = m.clone();
             self.save_message(&m);
@@ -1817,21 +1815,11 @@ fn expand_slash(text: &str) -> String {
     text.to_string()
 }
 
-/// Keep /key local even if a secret is pasted after the command by mistake.
-/// Only the canonical command is safe to persist in the conversation.
-fn parse_local_key_command(text: &str) -> Option<(&'static str, &'static str)> {
+/// Never send credentials pasted with a retired shortcut into chat.
+fn legacy_key_input(text: &str) -> bool {
     let mut parts = text.split_whitespace();
-    let cmd = parts.next()?;
-    if !cmd.eq_ignore_ascii_case("/key") && !cmd.eq_ignore_ascii_case("/apikey") {
-        return None;
-    }
-    Some(match parts.next().unwrap_or_default().to_ascii_lowercase().as_str() {
-        "deep" | "main" => ("/key deep", "apikey:deep"),
-        "fast" | "quick" => ("/key fast", "apikey:fast"),
-        "agent" => ("/key agent", "apikey:agent"),
-        "voice" | "语音" => ("/key voice", "apikey:voice"),
-        _ => ("/key", "apikey"),
-    })
+    parts.next().is_some_and(|s| s.eq_ignore_ascii_case("/key") || s.eq_ignore_ascii_case("/apikey"))
+        && parts.next().is_some()
 }
 
 fn tool_activity(name: &str) -> &'static str {
@@ -1872,7 +1860,7 @@ fn tool_activity(name: &str) -> &'static str {
         "tracker_list" | "watch_list" => "正在查看持续跟踪项…",
         "watch_update" | "watch_settings" => "正在调整关注推送…",
         "react_to_message" => "正在回应消息…",
-        "get_settings" | "update_settings" | "api_key_setup" => "正在处理设置…",
+        "get_settings" | "update_settings" => "正在处理设置…",
         "install_skill" | "list_skills" | "remove_skill" => "正在处理技能…",
         mcp::SEARCH => "正在查找外部工具…",
         crate::kit::MORE => "正在拿更多工具…",
@@ -1903,16 +1891,10 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
     let _running = RunningGuard(&st.fairy.running);
     let turn_cfg = st.turn_cfg.lock().unwrap().clone();
     let mailbox = st.mail.mailbox();
-    if let Some((command, form)) = input.user_text().and_then(parse_local_key_command) {
+    if input.user_text().is_some_and(legacy_key_input) {
         st.fairy.next_voice.store(false, std::sync::atomic::Ordering::SeqCst);
         st.fairy.next_images.lock().unwrap().clear();
-        st.fairy.push_user(command, None, &mailbox);
-        let reply = match form {
-            "apikey:voice" => "请在下方配置豆包语音。验证通过后，下次录音直接生效。",
-            "apikey" => "可在下方配置模型和豆包语音。密钥只填在对应的密码框里。",
-            _ => "请在下方填写对应的模型 API Key。保存后 Fairy 会自动重启。",
-        };
-        st.fairy.push_full("fairy", reply, None, None, !main_shown(&app), None, Some(form.into()), None, None, None);
+        st.fairy.push("fairy", "这条输入没有发送。请在左上角的设置中管理密钥。", None, None, !main_shown(&app));
         main_changed(&app);
         return;
     }
@@ -2207,18 +2189,13 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                 if input.is_user() {
                     if st.fairy.llm.take_plan_exhausted() {
                         form = Some("chatgpt".into());
-                        break "ChatGPT 套餐额度已用完，且当前没有配置备用 API Key。你可以点下方卡片查看用量，或输入 `/key deep` 绑定一个备用 API Key。".into();
+                        break "ChatGPT 套餐额度已用完，且当前没有配置备用 API Key。你可以点下方卡片查看用量，或在左上角设置中绑定备用 API Key。".into();
                     } else if st.fairy.llm.take_auth_failed() {
                         if st.chatgpt.ready() {
                             form = Some("chatgpt".into());
-                            break "ChatGPT 账号登录可能已失效或权限不足。请在下方重新登录，或输入 `/key deep` 改用 API Key。".into();
+                            break "ChatGPT 账号登录可能已失效或权限不足。请在下方重新登录，或在左上角设置中改用 API Key。".into();
                         }
-                        form = Some(if !st.cfg.deep_provider.trim().is_empty() {
-                            "apikey:deep".into()
-                        } else {
-                            "apikey".into()
-                        });
-                        break "当前模型的 API Key 可能已失效、被删除或余额不足（鉴权失败）。你可以直接在下方粘贴新 Key，或随时输入 `/key` 更换。".into();
+                        break "当前模型鉴权失败。请在左上角的设置中检查 API Key 和账户余额。".into();
                     } else if let Some(note) = failure_note {
                         break note.into();
                     }
@@ -2566,12 +2543,6 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                             Err(error) => error,
                         }
                     } else {
-                        if c.name == "api_key_setup" {
-                            form = Some(match c.json()["slot"].as_str() {
-                                Some(slot @ ("deep" | "fast" | "agent" | "voice")) => format!("apikey:{slot}"),
-                                _ => "apikey".into(),
-                            });
-                        }
                         if c.name == "mail_setup" {
                             form = Some("mail".into());
                         }
@@ -2798,7 +2769,7 @@ fn run_tool(app: &AppHandle, c: &llm::ToolCall) -> String {
         "chatgpt_setup" | "chatgpt_disconnect" => crate::chatgpt::run_tool(app, &c.name),
         "mail_undo" => crate::mail::undo(&st, args["id"].as_str().unwrap_or_default()),
         "mail_rule" => crate::mail::rules::run_tool(&st, &args),
-        "get_settings" | "update_settings" | "api_key_setup" => crate::onboard::run_tool(app, &c.name, &args),
+        "get_settings" | "update_settings" => crate::onboard::run_tool(app, &c.name, &args),
         "list_skills" | "remove_skill" => crate::skills::run_tool(app, &c.name, &args),
         "watch_add" | "watch_list" | "watch_remove" | "watch_update" | "watch_settings" => crate::scout::run_tool(&st, &c.name, &args),
         other => format!("工具 {other} 现在不可用。"),
@@ -3183,19 +3154,11 @@ mod tests {
     }
 
     #[test]
-    fn local_key_forms_never_forward_or_echo_inline_credentials() {
-        for (cmd, expected) in [
-            ("/key", ("/key", "apikey")),
-            ("/key deep", ("/key deep", "apikey:deep")),
-            ("/key agent", ("/key agent", "apikey:agent")),
-            ("/Apikey quick", ("/key fast", "apikey:fast")),
-            ("/key 语音", ("/key voice", "apikey:voice")),
-            ("/KEY VOICE accidental-token", ("/key voice", "apikey:voice")),
-            ("/key accidental-token", ("/key", "apikey")),
-        ] {
-            assert_eq!(super::parse_local_key_command(cmd), Some(expected));
-        }
-        assert!(super::parse_local_key_command("/keyboard").is_none());
+    fn retired_shortcut_does_not_expose_pasted_credentials() {
+        assert!(super::legacy_key_input("/KEY VOICE accidental-token"));
+        assert!(super::legacy_key_input("/apikey accidental-token"));
+        assert!(!super::legacy_key_input("/keyboard"));
+        assert!(!super::legacy_key_input("/key"));
     }
 
     #[test]

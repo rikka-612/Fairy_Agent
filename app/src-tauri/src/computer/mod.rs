@@ -1560,7 +1560,7 @@ async fn execute_loop(
             trace.event("vision_state",v.status(surface));
             if let Some(list)=round_tools.as_array_mut(){
                 list.push(live_vision::schema());
-                realtime_token = crate::live::realtime::api_key().ok().flatten();
+                realtime_token = crate::live::settings::session_key(app).ok().flatten();
                 if realtime_token.is_some() {
                     list.push(crate::live::realtime::delegate_tool());
                 }
@@ -2842,7 +2842,7 @@ async fn execute_loop(
                             if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
                             else { (true, format!("已加载 {}", names.join("、"))) }
                         }
-                        "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args), realtime_token.as_deref()) {
+                        "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args), realtime_token.as_ref()) {
                             (Some(w), Ok((condition, action)), Some(token)) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
                                     parallel: None,

@@ -23,11 +23,11 @@ It's a personal project. I use it every day, but expect rough edges.
 - **Desktop Computer Use.** It can observe and operate other desktop apps—or the whole screen—and run local shell commands (`PowerShell` on Windows, `zsh` on macOS). Short chats run desktop actions directly and keep the steps in the same conversation. `Esc` stops it at any time.
 - **Built-in local toolkit (Fairy Kit) & custom tools.** File search, reversible batch organization, compression, format conversion (including Office/PDF), printing, QR codes, screenshots/recording/annotation, OCR, clipboard history, folder watching, and academic paper lookup—all shared with Codex tasks over a local MCP server. Fairy can also write and install reusable `x_*` script tools (auto-audited before installation).
 - **WeChat, QQ, mail and calendar.** Chat with Fairy and dispatch tasks from personal WeChat (including sending files back to your phone) or your own official QQ bot. Connect an IMAP account (QQ, 163, Gmail, iCloud, etc.) to surface important mail and add calendar invites in the right time zone.
-- **Voice input.** Type `/key voice` to [configure Doubao](docs/fairy-live.md#配置) for cloud transcription. The new key takes effect on the next recording. With the Live mic on, finalized sentences become commands. Chat dictation stays editable and uses local Whisper when no speech key is configured.
+- **Voice input.** Open **Settings → Speech transcription** to [configure Doubao](docs/fairy-live.md#配置) for cloud transcription. The new key takes effect on the next recording. With the Live mic on, finalized sentences become commands. Chat dictation stays editable and uses local Whisper when no speech key is configured.
 - **Memory.** Conversations and facts it learns about you go into a local SQLite database, searched by full text plus vectors. Every so often it reviews them and drops what's out of date.
 - **Keep track of things you're interested in.** Fairy can look into a new interest once or follow a topic over time. It shares relevant developments and useful background, with source links for web findings.
 - **Stay out of the way.** While you're full screen or focused, non-urgent notices wait until you're back.
-- **Change its own settings.** There's no settings page. To change the hotkey or model, or to install skills, just ask Fairy.
+- **Settings.** Click the gear beside the pin to manage ChatGPT, API keys and Live models. You can also ask Fairy to change the hotkey or model, or install skills.
 
 ## Download
 

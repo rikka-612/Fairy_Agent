@@ -617,3 +617,13 @@ html:not(.zzz-off) .fig .c-blue   { --f: #0C447C; --s: #85B7EB; --t1: #B5D4F4; -
 html:not(.zzz-off) .fig .c-green  { --f: #27500A; --s: #97C459; --t1: #C0DD97; --t2: #97C459; }
 html:not(.zzz-off) .fig .c-amber  { --f: #633806; --s: #EF9F27; --t1: #FAC775; --t2: #EF9F27; }
 html:not(.zzz-off) .fig .c-red    { --f: #791F1F; --s: #F09595; --t1: #F7C1C1; --t2: #F09595; }
+
+.settings-tabs { background: var(--well); box-shadow: inset 0 0 0 1.5px var(--line-strong); }
+.settings-tabs button[aria-pressed="true"] {
+  background: var(--signal);
+  color: var(--on-accent);
+  font: italic 800 13px/1.2 var(--font-display);
+  box-shadow: 0 1px 0 1.5px var(--ink);
+}
+.settings-scroll .mail-form .wx-btn { padding: 6px 12px; font-size: 12px; }
+.settings-scroll .wx-head .settings-source { font-weight: 600; }

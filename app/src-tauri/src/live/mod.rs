@@ -3,6 +3,7 @@
 //! keyboard shortcut, keyword or pointer event is interpreted as an instruction here.
 pub(crate) mod ink;
 mod session;
+pub(crate) mod settings;
 pub(crate) mod shell;
 #[cfg(all(test, windows))]
 mod smoke;
@@ -58,6 +59,7 @@ pub(crate) async fn wait_dispatch(app: &AppHandle, key: &str) -> Result<(), Stri
 struct Host {
     next: u64,
     session: Option<Session>,
+    video: Option<Result<settings::VideoKey, String>>,
     #[cfg(any(windows, target_os = "macos"))]
     vision: Option<std::sync::Arc<computer::live_vision::Vision>>,
 }
@@ -81,6 +83,7 @@ impl Host {
             vision.stop();
         }
         self.session.take();
+        self.video = None;
         Ok(())
     }
 }
@@ -235,11 +238,17 @@ pub(crate) fn live_open(app: AppHandle) -> View {
     };
     let service = app.state::<Service>();
     let mut host = service.0.lock().unwrap();
+    if host.session.is_none() {
+        let doc = crate::db::DocStore::new(app.state::<App>().db.clone(), "live_video_model");
+        let model = settings::selected(&doc);
+        host.video = model.key().transpose();
+        crate::log!("Live model: {}, credential available: {}", model.id(), matches!(host.video, Some(Ok(_))));
+    }
     let view = host.open(foreground);
     #[cfg(any(windows, target_os = "macos"))]
     if host.vision.is_none() {
         let st = app.state::<crate::App>();
-        if let Some(route) = st.turn_cfg.lock().unwrap().providers.get("systemone") {
+        if let Some(route) = st.turn_cfg.lock().unwrap().system_one() {
             st.llm.warm_system_one(route);
             #[cfg(windows)]
             tauri::async_runtime::spawn_blocking(|| {

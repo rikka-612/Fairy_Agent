@@ -862,7 +862,7 @@ async fn sign_in_inner(app: &AppHandle) -> Result<Status, String> {
 
 fn has_any_api_key(cfg: &crate::config::Config) -> bool {
     !cfg.api_key.trim().is_empty()
-        || cfg.providers.values().any(|p| !p.api_key.trim().is_empty())
+        || cfg.providers.iter().any(|(id, p)| id != "systemone" && !p.api_key.trim().is_empty())
 }
 
 #[tauri::command]

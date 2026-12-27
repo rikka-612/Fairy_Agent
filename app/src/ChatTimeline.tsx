@@ -8,7 +8,6 @@ import { parseChatMessage, renderChatMarkdown, type ChatFile } from "./markdown"
 import { copyFromButton } from "./clipboard";
 import { ChecklistCard, DraftCard, FigureActions } from "./InteractiveCards";
 import { FairyEye } from "./FairyEye";
-import { ApiKeyForm } from "./Welcome";
 import { SkillCard } from "./SkillCard";
 import { ToolCard } from "./ToolCard";
 import { WechatForm } from "./WechatForm";
@@ -813,9 +812,8 @@ export const MainChat = memo(function MainChat({
               {m.form?.startsWith("workflow:") && <WorkflowCard id={m.form.slice("workflow:".length)} />}
               {m.form?.startsWith("mcp-secret:") && <McpSecretForm msgId={m.id} name={m.form.slice("mcp-secret:".length)} />}
               {m.form === "mcp-secret-done" && <div className="mail-form done">MCP 凭据已保存</div>}
-              {(m.form === "apikey" || m.form === "apikey_done" || m.form?.startsWith("apikey:")) && (
-                <ApiKeyForm msgId={m.id} form={m.form} />
-              )}
+              {m.form === "apikey_done" && <div className="mail-form done">API Key 已保存</div>}
+              {(m.form === "apikey" || m.form?.startsWith("apikey:")) && <div className="mail-form done">密钥配置已移到左上角的设置。</div>}
               {m.form?.startsWith("skill") && <SkillCard msgId={m.id} form={m.form} />}
               {m.form?.startsWith("tool") && <ToolCard msgId={m.id} form={m.form} />}
               {m.reminder && !m.acked && (

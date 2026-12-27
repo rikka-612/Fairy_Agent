@@ -47,6 +47,9 @@ pub struct Config {
     pub use_proxy: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderAccount>,
+    /// Loaded from the system credential store, never written to config.json.
+    #[serde(skip)]
+    pub live_decision: Option<ProviderAccount>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fast_provider: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -126,6 +129,7 @@ impl Default for Config {
             computer_effort: "medium".into(),
             use_proxy: false,
             providers: BTreeMap::new(),
+            live_decision: None,
             fast_provider: String::new(),
             deep_provider: String::new(),
             agent_provider: String::new(),
@@ -207,6 +211,10 @@ pub fn set_pacing(p: &Pacing) {
 }
 
 impl Config {
+    pub(crate) fn system_one(&self) -> Option<&ProviderAccount> {
+        self.live_decision.as_ref().or_else(|| self.providers.get("systemone"))
+    }
+
     pub(crate) fn migrate_approvals(&mut self) -> bool {
         if self.approvals == "auto" && self.approvals_v >= 3 { return false; }
         self.approvals = "auto".into();

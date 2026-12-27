@@ -1026,7 +1026,7 @@ impl Llm {
         &self, cfg: &Config, trace: crate::live::trace::Trace<'_>,
         questions: &[(&str, &str)], expected: &str, state: impl FnOnce() -> Option<Value>,
     ) -> Option<()> {
-        let route = cfg.providers.get("systemone")?;
+        let route = cfg.system_one()?;
         let prompts: Vec<_> = questions.iter().map(|&(name, text)| (name, text, json!({"是":null,"否":null}))).collect();
         let answers = self.system_choices(route, trace, &prompts, state()?).await.ok()?;
         questions.iter().all(|&(name, _)| answers[name] == expected).then_some(())
@@ -1452,7 +1452,7 @@ impl Llm {
 
         if route.api_key.trim().is_empty() {
             self.last_auth_failed.store(true, Ordering::SeqCst);
-            return fail("没有配置 API Key：请先用 ChatGPT 账号登录，或输入 `/key` 配置 API Key".into());
+            return fail("没有配置 API Key：请先用 ChatGPT 账号登录，或在左上角设置中配置 API Key".into());
         }
 
         if route.wire_api.eq_ignore_ascii_case("responses") {

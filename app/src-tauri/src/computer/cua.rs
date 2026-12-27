@@ -1494,7 +1494,7 @@ impl Driver {
             return Err("前台窗口或布局已变化，操作未发送".into());
         }
         let st = app.state::<crate::App>();
-        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+        let route = st.turn_cfg.lock().unwrap().system_one().cloned();
         let Some(route) = route else { return Ok(Some(ClickTarget::Window(None))) };
         let trace = crate::live::trace::Trace::run(Some(task));
         let query = live_click::Query {
@@ -1519,7 +1519,7 @@ impl Driver {
         let p = step.get("click").unwrap_or(&step["args"]);
         let Some(name) = p["name"].as_str().map(str::to_owned) else { return Ok(ClickTarget::Window(None)) };
         let st = app.state::<crate::App>();
-        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+        let route = st.turn_cfg.lock().unwrap().system_one().cloned();
         let Some(route) = route else { return Ok(ClickTarget::Window(None)) };
         let trace = crate::live::trace::Trace::run(Some(task));
         let start = std::time::Instant::now();

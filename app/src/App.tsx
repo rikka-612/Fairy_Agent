@@ -9,6 +9,7 @@ import { DeliverablesContext, useChecklistStates } from "./InteractiveCards";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import { useComputerUseStatus } from "./CuOverlay";
 import { UsageView } from "./UsageView";
+import { SettingsView } from "./SettingsView";
 import { MicButton, useVoice } from "./Voice";
 import { isActive, type MemoryOp, type Notice, type PresenceState, type Step, type Task } from "./tasks";
 import {
@@ -252,7 +253,6 @@ const slashCommands = [
   { name: "/record", hint: "开始示范录制浏览器工作流", input: "/record" },
   { name: "/workflow", hint: "查看和运行已保存的工作流", input: "/workflow" },
   { name: "/schedule", hint: "定时任务 · 后面接一句话就是新加一个", input: "/schedule " },
-  { name: "/key", hint: "配置模型和豆包语音 · /key voice", input: "/key " },
 ];
 
 // Geometry shared by the layout and the expand animation, in window coordinates.
@@ -913,9 +913,9 @@ export default function App() {
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [compactStatus, setCompactStatus] = useState<{ target: string | null; text: string } | null>(null);
-  const [showUsage, setShowUsage] = useState(false);
+  const [page, setPage] = useState<"usage" | "settings" | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
-  const usageReturnScrollRef = useRef<{ atBottom: boolean; top: number } | null>(null);
+  const pageReturnScrollRef = useRef<{ atBottom: boolean; top: number } | null>(null);
   const cuStatus = useComputerUseStatus();
   const showCdpPill = !!cuStatus.taskId && !cuStatus.fullOverlay;
   const mainRequest = useRef(0);
@@ -1099,6 +1099,7 @@ export default function App() {
       setDock("unfolding");
     });
     const unHide = listen("panel:hide", () => {
+      setPage(null);
       // Exit animation, then let Rust order the window out. Ending fully transparent
       // means the next show starts from a blank frame instead of flashing old content.
       setLeaving(true);
@@ -1107,6 +1108,7 @@ export default function App() {
       setTimeout(() => invoke("finish_hide"), 170);
     });
     const unHidden = listen("window:hidden", () => {
+      setPage(null);
       panelOpenRequest.current += 1;
       setWindowVisible(false);
       setLeaving(true);
@@ -1411,7 +1413,7 @@ export default function App() {
     el.style.height = `${next}px`;
     el.style.overflowY = el.scrollHeight > INPUT_MAX_H ? "auto" : "hidden";
     setInputH((prev) => (prev === next ? prev : next));
-  }, [input, mode, openSeq]);
+  }, [input, mode, openSeq, page]);
 
   const glitchKey = `${eyeSeq}:${openSeq}`;
   useEffect(() => {
@@ -1497,8 +1499,9 @@ export default function App() {
   /** The card shows the main conversation with Fairy. */
   const isMain = mode === "card" && state?.view === "main";
   const compactTarget = isMain ? null : state?.convId ?? "";
-  const keyCommand = /^\/(?:api)?key(?:\s|$)/i.test(input.trimStart());
-  const localCommand = keyCommand || input.trim().toLowerCase() === "/compact";
+  // Never submit a key pasted with a retired shortcut, including in short chats.
+  const legacyKeyInput = /^\/(?:api)?key\s+\S/i.test(input.trimStart());
+  const localCommand = input.trim().toLowerCase() === "/compact";
   const slashMatches = isMain && inputFocused && input !== slashDismissed && /^\/[a-z]*$/i.test(input)
     ? slashCommands.filter(({ name }) => name.startsWith(input.toLowerCase()))
     : [];
@@ -1513,28 +1516,30 @@ export default function App() {
       inputRef.current?.setSelectionRange(value.length, value.length);
     });
   };
-  const openUsage = useCallback(() => {
+  const openPage = useCallback((next: "usage" | "settings") => {
     const el = scrollRef.current;
     if (el) {
       const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
-      usageReturnScrollRef.current = { atBottom: dist <= 24, top: el.scrollTop };
+      pageReturnScrollRef.current = { atBottom: dist <= 24, top: el.scrollTop };
     } else {
-      usageReturnScrollRef.current = { atBottom: true, top: 0 };
+      pageReturnScrollRef.current = { atBottom: true, top: 0 };
     }
-    dictatedRef.current = false;
-    setInput("");
-    setSlashDismissed(null);
-    setSlashIndex(0);
+    if (next === "usage") {
+      dictatedRef.current = false;
+      setInput("");
+      setSlashDismissed(null);
+      setSlashIndex(0);
+    }
     setShowScrollBottom(false);
-    setShowUsage(true);
+    setPage(next);
     if (mode === "compact") expandToCard();
   }, [mode]);
 
   useLayoutEffect(() => {
-    if (showUsage) return;
-    const saved = usageReturnScrollRef.current;
+    if (page) return;
+    const saved = pageReturnScrollRef.current;
     if (!saved) return;
-    usageReturnScrollRef.current = null;
+    pageReturnScrollRef.current = null;
     const el = scrollRef.current;
     if (!el) return;
     el.style.scrollBehavior = "auto";
@@ -1545,21 +1550,21 @@ export default function App() {
     const dist = el.scrollHeight - el.clientHeight - el.scrollTop;
     mainAtBottom.current = dist <= 24;
     setShowScrollBottom(false);
-  }, [showUsage, isMain]);
+  }, [page, isMain]);
 
   useEffect(() => {
-    if (!showUsage) return;
+    if (!page) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setShowUsage(false);
+        setPage(null);
         requestAnimationFrame(() => inputRef.current?.focus());
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [showUsage]);
+  }, [page]);
 
   const runCompactCommand = (value: string) => {
     if (value.trim().toLowerCase() !== "/compact") return false;
@@ -1577,7 +1582,7 @@ export default function App() {
   const fillSlashCommand = (command: (typeof slashCommands)[number]) => {
     if (runCompactCommand(command.input)) return;
     if (command.name === "/usage") {
-      openUsage();
+      openPage("usage");
       return;
     }
     fillComposer(command.input);
@@ -1637,14 +1642,9 @@ export default function App() {
   };
 
   const send = async (deep: boolean) => {
-    if (runCompactCommand(input)) return;
-    if (keyCommand) {
-      // Key setup belongs in the main chat, never in a short task's prompts.
-      await openMain();
-      return sendMain();
-    }
+    if (legacyKeyInput || runCompactCommand(input)) return;
     if (input.trim().toLowerCase() === "/usage") {
-      openUsage();
+      openPage("usage");
       return;
     }
     // With selected text, pasted images, or attached files, an empty input is still valid.
@@ -2006,9 +2006,9 @@ export default function App() {
 
   /** Say something to Fairy; its reply streams in. */
   const sendMain = async () => {
-    if (runCompactCommand(input)) return;
+    if (legacyKeyInput || runCompactCommand(input)) return;
     if (input.trim().toLowerCase() === "/usage") {
-      openUsage();
+      openPage("usage");
       return;
     }
     // A bare /schedule shows the list; with words after it, it goes to Fairy to add.
@@ -2100,8 +2100,7 @@ export default function App() {
       }
       if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
         e.preventDefault();
-        if (e.key === "Enter" && keyCommand) void sendMain();
-        else fillSlashCommand(slashMatches[slashActive]);
+        fillSlashCommand(slashMatches[slashActive]);
         return;
       }
     }
@@ -2194,7 +2193,7 @@ export default function App() {
   const liveShown = taskShown ? null : live;
   // Guess the next line whenever the conversation on screen settles on a new state.
   const ghost = useComposerSuggestion(input, {
-    settled: mode === "card" && !busy && mainLive === null && !collapsing,
+    settled: mode === "card" && !page && !legacyKeyInput && !busy && mainLive === null && !collapsing,
     view: state?.view,
     conversationId: state?.convId,
     turnCount: state?.turns.length,
@@ -2262,6 +2261,7 @@ export default function App() {
   const composer = (
     <div className={`composer in-${mode} ${pastedImages.length || reading || attachmentError ? "has-paste" : ""}`}>
       {steerError && agentBusy && <div role="alert">{steerError}</div>}
+      {legacyKeyInput && <div className="slash-popover compaction-status" role="alert">请在左上角设置中填写密钥，当前输入不会发送。</div>}
       {!input && compactStatus?.target === compactTarget && (
         <div className="slash-popover compaction-status" role="status">{compactStatus.text}</div>
       )}
@@ -2563,14 +2563,14 @@ export default function App() {
         />
         <div className="card-inner" ref={cardInnerRef}>
           <header className="card-head" onMouseDown={startDrag}>
-            {showUsage ? (
+            {page ? (
               <>
                 <button
                   type="button"
                   className="usage-back-btn"
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={() => {
-                    setShowUsage(false);
+                    setPage(null);
                     requestAnimationFrame(() => inputRef.current?.focus());
                   }}
                 >
@@ -2579,7 +2579,7 @@ export default function App() {
                   </svg>
                   <span>返回</span>
                 </button>
-                <span className="head-ctx main-title">Usage</span>
+                <span className="head-ctx main-title">{page === "settings" ? "设置" : "Usage"}</span>
               </>
             ) : (
               <>
@@ -2589,6 +2589,12 @@ export default function App() {
               </button>
               <button className={state?.pinned ? "on" : ""} onClick={togglePin} data-tip={state?.pinned ? "取消钉住" : "钉住"} data-tip-side="below" aria-label="钉住" aria-pressed={!!state?.pinned}>
                 <svg viewBox="0 0 16 16" width="14" height="14"><path d="M6 2.5h4l-.6 4 2.1 2H4.5l2.1-2zM8 8.5V14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" /></svg>
+              </button>
+              <button type="button" onClick={() => openPage("settings")} data-tip="设置" data-tip-side="below" aria-label="设置">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden>
+                  <path d="M10 2h4l.6 2.6 1.7.7 2.3-1.4 2.8 2.8-1.4 2.3.7 1.7 2.3.6v3.4l-2.3.6-.7 1.7 1.4 2.3-2.8 2.8-2.3-1.4-1.7.7L14 24h-4l-.6-2.6-1.7-.7-2.3 1.4-2.8-2.8L4 17l-.7-1.7-2.3-.6v-3.4l2.3-.6L4 9 2.6 6.7l2.8-2.8 2.3 1.4 1.7-.7Z" transform="translate(1.2 .3) scale(.9)" />
+                  <circle cx="12" cy="12" r="3.3" />
+                </svg>
               </button>
             </div>
             {isMain ? (
@@ -2627,12 +2633,12 @@ export default function App() {
               </>
             )}
           </header>
-          {showUsage ? (
+          {page === "settings" ? <SettingsView /> : page === "usage" ? (
             <div className="scroll usage-scroll">
               <UsageView />
             </div>
-          ) : (
-          <>
+          ) : null}
+          <div style={{ display: page ? "none" : "contents" }}>
           {!isMain && notices.length > 0 && (
             <div className="notice-strip">
               <NoticeRow n={notices[0]} onOpen={openNotice} more={notices.length - 1} />
@@ -2670,7 +2676,7 @@ export default function App() {
               setShowScrollBottom(false);
             }
           }}>
-            {state && !state.hasApiKey && <div className="notice">输入 /key 登录 ChatGPT 或配置模型和语音。</div>}
+            {state && !state.hasApiKey && <div className="notice">在左上角设置中登录 ChatGPT 或配置 API Key。</div>}
             {isMain && (
               <MainChat
                 view={mainView}
@@ -2782,8 +2788,7 @@ export default function App() {
             {composer}
             {mode === "card" && windowVisible && <ModelControls key={String(isMain)} short={!isMain} />}
           </footer>
-          </>
-          )}
+          </div>
         </div>
         {draggingFiles && <div className="card-dropzone" role="status"><span>松开以添加文件</span></div>}
         {!collapsing && dock !== "docked" && (

@@ -604,7 +604,7 @@ type Events = tauri::ipc::Channel<Event>;
 
 enum Cloud {
     Doubao(doubao::Key),
-    Omni(u64, String),
+    Omni(u64, crate::live::settings::VideoKey),
 }
 
 // Each recording has its own channel, owner and cancellation signal. A closing
@@ -689,13 +689,13 @@ pub fn voice_start(
         return Err("语音输入窗口无效".into());
     }
     let st = app.state::<crate::App>();
-    let cloud = if let Some(s) = session && let Some(key) = crate::live::realtime::api_key()? {
+    let cloud = if let Some(s) = session && let Some(key) = crate::live::settings::session_key(&app)? {
         Some(Cloud::Omni(s, key))
     } else {
         st.voice.key()?.map(Cloud::Doubao)
     };
     if session.is_some() && cloud.is_none() {
-        return Err("请在 Fairy 输入 /key voice 配置豆包语音。".into());
+        return Err("请在左上角设置里配置视频流模型或豆包语音。".into());
     }
     if cloud.is_none() && !st.voice.ready() {
         return Err("本地语音模型尚未就绪".into());

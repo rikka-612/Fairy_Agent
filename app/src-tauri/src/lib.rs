@@ -1938,7 +1938,7 @@ async fn run_task(
         if !st.chatgpt.ready() {
             return match key_auth() {
                 Some(auth) => run(auth, codex_text).await,
-                None => Err("后台任务还没配置：用 ChatGPT 账号登录（chatgpt_setup），或在 /key agent 填一个 API Key".into()),
+                None => Err("后台任务还没配置：用 ChatGPT 账号登录（chatgpt_setup），或在左上角设置中填写任务助手的 API Key".into()),
             };
         }
         let token = match st.chatgpt.access_token(&chatgpt::http(cfg)).await {
@@ -2800,8 +2800,6 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             let mut cfg = Config::load(&config_dir);
             log!("config: {}", Config::path(&config_dir).display());
-            log!("Live model: {}, credential available: {}", live::realtime::model(),
-                live::realtime::api_key().is_ok_and(|key| key.is_some()));
             onboard::auto_configure(app.handle(), &mut cfg);
             config::set_pacing(&cfg.pacing);
             // Empty or unparsable: no main-conversation hotkey.
@@ -2816,6 +2814,8 @@ pub fn run() {
             let db = Arc::new(db::Db::open(&data.join("rikka.db")).map_err(|e| format!("opening the database failed: {e}"))?);
             app.manage(checklists::Checklists::new(db.clone()));
             let doc = |name| db::DocStore::new(db.clone(), name);
+            let video = live::settings::selected(&doc("live_video_model"));
+            log!("Live model: {}, credential available: {}", video.id(), video.key().is_ok_and(|key| key.is_some()));
             let embedder = Arc::new(embed::Embedder::new(data.join("models")));
             let mut history = session::load_history(&db, &data.join("history.json"));
             let memory = Arc::new(Memory::new(data.join("memory"), db.clone(), embedder.clone()));
@@ -2848,6 +2848,10 @@ pub fn run() {
             chatgpt.set_prefer_api_key(cfg.prefer_api_key);
             llm::init_chatgpt(chatgpt.clone());
             let llm = Llm::new(&cfg);
+            let mut turn_cfg = cfg.clone();
+            if let Err(error) = live::settings::load_decision(&mut turn_cfg) {
+                log!("SystemOne: {error}");
+            }
             app.manage(live::Service::default());
             app.manage(App {
                 chatgpt,
@@ -2870,7 +2874,7 @@ pub fn run() {
                 llm,
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
                 computer: computer::ComputerUse::new(&cfg),
-                turn_cfg: Mutex::new(cfg.clone()),
+                turn_cfg: Mutex::new(turn_cfg),
                 model_catalogs: Mutex::default(),
                 model_catalog_fetch: tokio::sync::Mutex::default(),
                 compacting_conversations: Mutex::default(),
@@ -3103,6 +3107,7 @@ pub fn run() {
             computer::cdp_browser_key,
             computer::cdp_browser_navigate,
             computer::cdp_browser_resume,
+            live::settings::live_settings,
             voice::settings::voice_key_status,
             voice::settings::voice_key_update,
             voice::voice_status,

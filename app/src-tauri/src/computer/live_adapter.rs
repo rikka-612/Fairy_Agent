@@ -390,7 +390,7 @@ impl OmniDesktop<'_> {
 #[cfg(any(target_os = "macos", windows))]
 async fn run_omni(
     app: &AppHandle,
-    token: &str,
+    token: &crate::live::settings::VideoKey,
     run: &mut crate::live::Run,
     switched: &mut Option<(String, WindowTarget)>,
     parallel: Option<&mut live_stream::Parallel>,
@@ -440,7 +440,7 @@ async fn run_segment(
 ) -> Result<String, String> {
     use crate::live::trace::{Trace, window as trace_window};
     crate::live::wait_dispatch(app, &run.key).await?;
-    if run.omni && let Ok(Some(token)) = crate::live::realtime::api_key() {
+    if run.omni && let Ok(Some(token)) = crate::live::settings::session_key(app) {
         let mut switched = None;
         let front = live_front();
         let image = run.direct.first().and_then(|call| call.read.as_ref())

@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChatgptCard } from "./ChatgptCard";
-import { VoiceKeyForm } from "./VoiceKeyForm";
 import { invoke } from "@tauri-apps/api/core";
 import { FairyEye, type FairyGlitch, type FairyState } from "./FairyEye";
 import "./App.css";
 
-/** What `setup_api_key` (onboard.rs) answers. */
-export type KeyCheck = { ok: boolean; hasSearch: boolean; error: string | null; warning: string | null; hotkey: string };
 type SearchKeyCheck = { ok: boolean; error: string | null };
 
 type WelcomeKeyProbe = {
@@ -95,17 +91,6 @@ function emptySlot(): SlotState {
     efforts: [],
     effort: "",
   };
-}
-
-/** Check a key; network failures come back as an error message too. */
-export async function checkKey(key: string, msgId: string | null = null, slot: string | null = null): Promise<KeyCheck> {
-  return invoke<KeyCheck>("setup_api_key", { key, msgId, slot }).catch((e) => ({
-    ok: false,
-    hasSearch: false,
-    error: String(e),
-    warning: null,
-    hotkey: "",
-  }));
 }
 
 function EnterIcon() {
@@ -868,65 +853,5 @@ export default function Welcome() {
 
       {error && <div className="welcome-err">{error}</div>}
     </div>
-  );
-}
-
-const API_KEY_PLACEHOLDERS: Partial<Record<string, string>> = {
-  deep: "粘贴主对话 / 深度模型 API Key",
-  fast: "粘贴轻量后台 / 短对话 API Key",
-  agent: "粘贴后台干活助手 API Key",
-};
-
-/** In-chat form for a new key (Fairy's `api_key_setup`): the key never goes to the model. */
-export function ApiKeyForm({ msgId, form }: { msgId: string; form: string }) {
-  const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [ok, setOk] = useState<KeyCheck | null>(null);
-  const slot = form.startsWith("apikey:") ? form.slice("apikey:".length) : null;
-  if (slot === "voice") return <VoiceKeyForm />;
-  if (form === "apikey_done") return <div className="mail-form done">API Key 已保存</div>;
-  if (ok)
-    return (
-      <div className="mail-form done">
-        新的 Key 可用，正在重启 Fairy…{ok.warning ? `（${ok.warning}）` : ""}
-      </div>
-    );
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (busy || !key.trim()) return;
-    setBusy(true);
-    setError(null);
-    const r = await checkKey(key, msgId, slot);
-    setBusy(false);
-    if (!r.ok) {
-      setError(r.error);
-      return;
-    }
-    setKey("");
-    setOk(r);
-    window.setTimeout(() => invoke("setup_finish").catch(() => {}), 1400);
-  };
-  const keyForm = (
-    <form className="mail-form" onSubmit={submit}>
-      <div className="mail-form-note">
-        模型 API Key · 国内模型优先直连，国外模型默认使用代理。
-      </div>
-      <input
-        type="password"
-        placeholder={(slot && API_KEY_PLACEHOLDERS[slot]) || "粘贴主默认供应商 API Key"}
-        value={key}
-        onChange={(e) => setKey(e.target.value)}
-      />
-      <button type="submit" disabled={busy || !key.trim()}>{busy ? "检查中…" : "确认"}</button>
-      {error && <div className="mail-err">{error}</div>}
-    </form>
-  );
-  return (
-    <>
-      <ChatgptCard />
-      {keyForm}
-      {!slot && <VoiceKeyForm />}
-    </>
   );
 }

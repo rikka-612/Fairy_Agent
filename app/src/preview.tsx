@@ -66,6 +66,10 @@ const state = {
   view: "main",
 };
 
+const chat = { signedIn: params.get("signedin") !== "0", email: "rikka@example.com", planUsage: true,
+  signingIn: false, usageUrl: "https://chatgpt.com/settings/usage", hasApiKey: true, preferApiKey: false };
+const live: Record<string, string> = { active: "qwen", qwen: "environment", gemini: "unset", systemOne: "file" };
+const speech = { configured: true, source: "stored", error: null };
 const handlers: Record<string, (args: any) => unknown> = {
   panel_state: () => state,
   main_state: () => ({ messages, tasks: [], pending: [] }),
@@ -77,8 +81,29 @@ const handlers: Record<string, (args: any) => unknown> = {
     { id: "s2", kind: "followup", title: "量子信息研讨会报名", text: "", next_run: Math.floor(now / 1000) + 200000, rule: "2026-12-11 09:00", repeats: false, by: "fairy", sender: null },
   ],
   // `?signedin=0`: not signed in yet (the welcome window then starts with the choice).
-  chatgpt_status: () => ({ signedIn: params.get("signedin") !== "0", email: "rikka@example.com", planUsage: true, signingIn: false, usageUrl: "https://chatgpt.com/settings/usage" }),
-  chatgpt_sign_in: () => new Promise((r) => setTimeout(() => r({ signedIn: true, email: "rikka@example.com", planUsage: true }), 600)),
+  chatgpt_status: () => ({ ...chat }),
+  chatgpt_sign_in: () => { chat.signedIn = true; return { ...chat }; },
+  chatgpt_sign_out: () => { chat.signedIn = false; return { ...chat }; },
+  chatgpt_set_priority: ({ preferApiKey }) => { chat.preferApiKey = preferApiKey; return { ...chat }; },
+  model_state: () => ({ model: state.deepModel, models: [], effort: "medium", efforts: [] }),
+  setup_api_key: () => ({ ok: true }),
+  live_settings: ({ change }) => {
+    if (change) {
+      const { model, action } = change;
+      if (action === "select" || action === "saveVideo") live.active = model;
+      if (action === "saveVideo") live[model] = "stored";
+      if (action === "removeVideo") live[model] = model === "qwen" ? "environment" : "unset";
+      if (action === "saveDecision") live.systemOne = "stored";
+      if (action === "removeDecision") live.systemOne = "file";
+    }
+    return { ...live };
+  },
+  voice_key_status: () => ({ ...speech }),
+  voice_key_update: ({ change }) => {
+    if (change.action !== "test") speech.configured = change.action === "save";
+    speech.source = speech.configured ? "stored" : "unset";
+    return { ...speech };
+  },
   chatgpt_models: () => ({
     models: [{ slug: "gpt-6.2-sol", displayName: "GPT-6.2-Sol" }, { slug: "gpt-6.1-terra", displayName: "GPT-6.1 Terra" }, { slug: "gpt-6-luna", displayName: "GPT-6-Luna" }],
     defaultDeep: "gpt-6.2-sol", defaultFast: "gpt-6.1-terra", currentDeep: "gpt-6.2-sol", currentFast: "gpt-6.1-terra", currentCodex: "",

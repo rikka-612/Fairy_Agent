@@ -3535,3 +3535,38 @@ button.thinking-line { cursor: pointer; }
   transition: left 0.26s cubic-bezier(0.22, 1.18, 0.36, 1);
 }
 .effort-slider[data-dragging="true"] :is(.effort-thumb, .effort-fill) { transition: none; }
+
+/* Settings share the chat card's header and scroll independently of the conversation. */
+.settings-tabs {
+  display: flex;
+  flex-shrink: 0;
+  gap: 3px;
+  margin: 4px 16px 6px;
+  border-radius: 999px;
+  padding: 4px;
+  background: var(--fill);
+}
+.settings-tabs button {
+  flex: 1;
+  border-radius: inherit;
+  min-height: 30px;
+  color: var(--fg-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+.settings-tabs button:hover { color: var(--fg); background: var(--fill); }
+.settings-tabs button[aria-pressed="true"] { background: var(--accent); color: white; }
+.settings-scroll { padding: 8px 16px 20px; }
+.settings-scroll > :is(.wx-card, .mail-form) { padding: 15px 16px; margin: 0 0 14px; }
+.settings-scroll .wx-head { margin: 0 0 6px; flex-wrap: wrap; }
+.settings-scroll .wx-head :is(select, .settings-source) { margin-left: auto; }
+.settings-scroll select { padding: 5px 8px; font-size: 12px; }
+.settings-scroll .chatgpt-actions { flex-wrap: wrap; }
+.settings-scroll .chatgpt-actions .wx-btn { margin-left: 0; }
+.settings-scroll .settings-tabs { margin: 12px 0 10px; }
+.settings-scroll .settings-key { padding: 0; background: none; box-shadow: none; }
+.settings-scroll :is(.mail-hint, .settings-source) { font-size: 12px; color: var(--fg-2); line-height: 1.6; }
+.settings-scroll .speech-actions .settings-source { margin-right: auto; }
+.settings-entry { display: flex; gap: 6px; align-items: center; }
+.settings-entry input { flex: 1; min-width: 0; height: 32px; }
+.settings-scroll .wx-btn:disabled { opacity: .5; cursor: default; }

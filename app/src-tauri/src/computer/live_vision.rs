@@ -396,7 +396,7 @@ impl Vision {
         use tauri::Manager;
         let ClickFrame { target, geometry, image, .. } = frame;
         let original = image.clone();
-        let enabled = app.state::<crate::App>().turn_cfg.lock().unwrap().providers.contains_key("systemone");
+        let enabled = app.state::<crate::App>().turn_cfg.lock().unwrap().system_one().is_some();
         #[cfg(windows)]
         let gallery = enabled.then(|| {
             let frame = image.clone();

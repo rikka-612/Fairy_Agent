@@ -523,7 +523,7 @@ async fn summarize_dialogue(app: &tauri::AppHandle, text: String) -> (usize, Opt
 }
 
 pub(crate) async fn omni(
-    app: &tauri::AppHandle, session: u64, id: &str, key: String,
+    app: &tauri::AppHandle, session: u64, id: &str, key: crate::live::settings::VideoKey,
     mut audio: tokio::sync::mpsc::Receiver<Vec<u8>>, events: tauri::ipc::Channel<crate::voice::Event>,
 ) -> Result<(), String> {
     use crate::voice::Event;
@@ -571,7 +571,7 @@ pub(crate) async fn omni(
                 socket.send_event(&update).await?;
                 revision += 1;
                 names = realtime::name_counts(&context);
-                log.event("omni_context", json!({"model":realtime::model(),"recording":id,"revision":revision,"names":names}));
+                log.event("omni_context", json!({"model":key.model.id(),"recording":id,"revision":revision,"names":names}));
             }
         }
         let event = tokio::select! {

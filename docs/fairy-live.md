@@ -8,12 +8,11 @@ Live 执行完一件事后仍可接收下一件事。暂停、取消、执行失
 
 ## 实时语音与桌面操作
 
-Live 的语音、后续画面判断和 `delegate_live` 使用同一个实时模型。千问和 Gemini Live 共用提示词、桌面工具、操作记录、回执和复核流程。两边的凭据配置好后，切换只需调整 `FAIRY_OMNI_MODEL` 并重启 Fairy。执行 Agent、SystemOne 和主聊天各自沿用原有配置。
+点击聊天面板左上角图钉右侧的齿轮，打开「设置 → 视频流与决策」。选择 Gemini Live 或千问 Omni，填写对应的 API Key 并点「保存并启用」。切换到已配置的模型时点「启用」。更改在下次打开 Live 时生效，无需重启 Fairy。当前会话的语音、画面判断和 `delegate_live` 继续共用同一个实时模型。实时语音、窗口画面、任务上下文和工具回执会发送到所选服务。
 
-- **千问**　默认读取 `FAIRY_OMNI_API_KEY`。未配置时沿用原来的语音入口。
-- **Gemini Live**　将当前用户的环境变量 `FAIRY_OMNI_MODEL` 设为 `gemini-live-1`，在系统凭据库保存 Google AI Studio 密钥。服务名为 `com.rikka.agent.voice`，账户为 `gemini-live-1`。Windows 通用凭据的目标名为 `gemini-live-1.com.rikka.agent.voice`。密钥和千问配置分开保存。
+「决策模型」目前仅支持豆包 SystemOne，使用火山方舟 API Key，负责桌面操作中的点击定位和结果复核。设置中保存的视频流与决策密钥彼此独立，存放在本机系统凭据库。页面显示密钥来源，连接时由对应服务验证密钥。
 
-切换后重启 Fairy，`agent.log` 的 `Live model` 行显示实际模型和凭据读取状态。移除 `FAIRY_OMNI_MODEL` 并重启即可恢复千问。启用 Gemini Live 时，实时语音、窗口画面、任务上下文和工具回执会发送到 Google。
+未在设置中选择过视频流模型时，沿用 `FAIRY_OMNI_MODEL`，值为 `gemini-live-1` 时使用 Gemini Live，默认使用千问 Omni。Gemini Live 沿用系统凭据 `com.rikka.agent.voice` 下的 `gemini-live-1`。千问和 SystemOne 若无系统凭据，分别读取 `FAIRY_OMNI_API_KEY` 和原有的 `config.json` 中的 `providers.systemone`。移除保存的密钥后，已有的环境变量或文件配置会恢复生效。打开 Live 时，`agent.log` 的 `Live model` 行显示实际模型和凭据读取状态。
 
 | 工具 | 能力 |
 | --- | --- |
@@ -119,7 +118,7 @@ Windows Live 直接从目标窗口句柄批量读取可见控件，包括前台�
 
 ### 配置
 
-在 [豆包语音控制台](https://www.volcengine.com/product/speech) 开通实时语音识别。按 `Alt + Space` 输入 `/key`，找到「豆包语音」，也可直接输入 `/key voice`。把语音 API Key 粘贴到密码框，点「验证并保存」。验证会创建实时识别会话，不录音，不发送音频。验证失败时保留原配置。保存后从下一次录音生效。
+在 [豆包语音控制台](https://www.volcengine.com/product/speech) 开通实时语音识别。在聊天面板左上角打开「设置 → 语音转写」，找到「豆包语音」。把语音 API Key 粘贴到密码框，点「验证并保存」。验证会创建实时识别会话，不录音，不发送音频。验证失败时保留原配置。保存后从下一次录音生效。
 
 可以测试连接、更换密钥或移除在 Fairy 中保存的密钥。移除后，如有手动配置的本机文件，会恢复使用该文件。不要把密钥写在聊天消息里。
 
@@ -127,7 +126,7 @@ Windows Live 直接从目标窗口句柄批量读取可见控件，包括前台�
 
 1. 运行进程的环境变量 `FAIRY_DOUBAO_API_KEY`。
 2. 仅限开发版的 `app/src-tauri/doubao-voice.local.key`。
-3. 在 `/key voice` 中保存的本机系统凭据。
+3. 在「设置 → 语音转写」中保存的本机系统凭据。
 4. 用户配置目录中与 `config.json` 同级的 `doubao-voice.local.key`。Windows 默认路径为 `%APPDATA%\com.rikka.agent\doubao-voice.local.key`。
 
 密钥文件只写一行密钥，不加引号，限制为当前用户可读。Git 会忽略同名文件。构建不嵌入个人密钥，其他电脑需要单独配置。当前使用 [豆包实时语音识别](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) 的 `seed-asr-realtime-2.0`，低延迟模式，16 kHz 单声道 PCM16，80 毫秒分包，语音停顿阈值为 500 毫秒。

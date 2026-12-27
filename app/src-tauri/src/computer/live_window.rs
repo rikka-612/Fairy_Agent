@@ -134,7 +134,7 @@ fn selected_window(windows: &[(WindowTarget, String, String)], choice: &Value) -
 #[cfg(windows)]
 async fn match_window(app: &AppHandle, task: &str, name: &str) -> Result<Option<WindowTarget>, String> {
     let st = app.state::<App>();
-    let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned();
+    let route = st.turn_cfg.lock().unwrap().system_one().cloned();
     let Some(route) = route else { return Ok(None) };
     let windows = tokio::task::spawn_blocking(platform::live_app_windows).await.map_err(|e| e.to_string())?;
     if windows.is_empty() { return Ok(None); }

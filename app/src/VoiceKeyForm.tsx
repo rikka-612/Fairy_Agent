@@ -38,7 +38,7 @@ export function VoiceKeyForm() {
         const current = await invoke<KeyInfo>("voice_key_status");
         if (active && request === version) setInfo(current);
       } catch {
-        if (active) setError("无法读取语音设置，请重新打开 /key。");
+        if (active) setError("无法读取语音设置，请重新打开设置。");
       }
     };
     const clear = () => {
@@ -99,7 +99,7 @@ export function VoiceKeyForm() {
           ? (info.configured ? "已配置 · " : info.error ? "不可用 · " : "") + sources[info.source]
           : "读取中…"}</span>
       </div>
-      <div className="mail-hint">启用后，普通聊天、Fairy Live 和已配对手机的录音会发往豆包转写。</div>
+      <div className="mail-hint">普通聊天和已配对手机的录音会发往豆包转写。Fairy Live 未配置视频流密钥时也使用此服务。</div>
       {locked && <div className="mail-hint">由{sources[info.source]}指定。要在这里更换，请先取消该配置并重启 Fairy。</div>}
       {showInput && <input type="password" ref={password} aria-label="豆包语音 API Key"
         placeholder="粘贴豆包语音 API Key" autoComplete="off" spellCheck={false}

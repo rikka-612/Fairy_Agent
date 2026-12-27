@@ -10,21 +10,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
-const GEMINI: &str = "gemini-live-1";
-const QWEN: &str = "qwen3.8-omni-flash-realtime";
-
-pub(crate) fn model() -> &'static str {
-    if std::env::var("FAIRY_OMNI_MODEL").as_deref() == Ok(GEMINI) { GEMINI } else { QWEN }
-}
-
-pub(crate) fn api_key() -> Result<Option<String>, String> {
-    if model() == GEMINI {
-        return keyring::Entry::new("com.rikka.agent.voice", GEMINI)
-            .and_then(|entry| entry.get_password()).map(Some)
-            .map_err(|e| format!("无法读取 Gemini Live 凭据：{e}"));
-    }
-    Ok(std::env::var("FAIRY_OMNI_API_KEY").ok().filter(|key| !key.trim().is_empty()))
-}
+use crate::live::settings::{Video, VideoKey, GEMINI, QWEN};
 
 pub(super) struct Socket {
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
@@ -34,8 +20,9 @@ pub(super) struct Socket {
     frame_notices: String,
 }
 
-pub(super) async fn connect(key: &str) -> Result<Socket, String> {
-    let google = model() == GEMINI;
+fn handshake(credential: &VideoKey) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    let google = credential.model == Video::Gemini;
+    let key = &credential.secret;
     let (url, header, value) = if google {
         ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
             "x-goog-api-key", key.trim().to_owned())
@@ -47,8 +34,13 @@ pub(super) async fn connect(key: &str) -> Result<Socket, String> {
     let mut auth = HeaderValue::from_str(&value).map_err(|_| "实时模型密钥格式无效")?;
     auth.set_sensitive(true);
     request.headers_mut().insert(header, auth);
+    Ok(request)
+}
+
+pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
+    let request = handshake(credential)?;
     let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
-    Ok(Socket { ws, gemini: google.then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
+    Ok(Socket { ws, gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
 
 // Adapt the Live wire format at the socket boundary. Execution, receipts and
@@ -278,7 +270,7 @@ impl Socket {
             let event: Value = match message {
                 Message::Text(s) => serde_json::from_str(&s),
                 Message::Binary(data) if self.gemini.is_some() => serde_json::from_slice(&data),
-                Message::Close(reason) => return Err(format!("{} 连接已关闭：{reason:?}", model())),
+                Message::Close(reason) => return Err(format!("{} 连接已关闭：{reason:?}", if self.gemini.is_some() { GEMINI } else { QWEN })),
                 _ => continue,
             }.map_err(|e| e.to_string())?;
             if let Some(gemini) = &mut self.gemini {
@@ -625,7 +617,7 @@ async fn review_completion(
     let started = std::time::Instant::now();
     let check = async {
         let st = app.state::<crate::App>();
-        let route = st.turn_cfg.lock().unwrap().providers.get("systemone").cloned().ok_or("未配置 SystemOne")?;
+        let route = st.turn_cfg.lock().unwrap().system_one().cloned().ok_or("未配置 SystemOne")?;
         let image = match image {
             Some(jpeg) => Ok(jpeg),
             None => crate::live::vision(app).ok_or("当前 Live 会话已关闭")?.foreground_image().await,
@@ -838,7 +830,7 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
-    token: &str,
+    token: &VideoKey,
     key: &str,
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
@@ -887,7 +879,7 @@ pub(crate) async fn local(
                 },
             };
             if !reuse { connecting.set(connect(token)); }
-            trace.event("omni_connected", json!({"model":model(),"index":frame_index,
+            trace.event("omni_connected", json!({"model":token.model.id(),"index":frame_index,
                 "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
             session = Some(socket);
         }
@@ -971,7 +963,7 @@ pub(crate) async fn local(
         if !reuse { session = None; }
         trace.record(
             "omni_frame_response",
-            json!({"model":model(),"index":frame_index,"status":response["status"],"response":response["id"],
+            json!({"model":token.model.id(),"index":frame_index,"status":response["status"],"response":response["id"],
                 "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],
                 "response_ms":sent.elapsed().as_millis(),"duration_ms":start.elapsed().as_millis(),
                 "usage":response["usage"]}),
@@ -1171,6 +1163,20 @@ impl DirectCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_credentials_follow_the_session_provider() {
+        let google = handshake(&VideoKey { model: Video::Gemini, secret: "google-test".into() }).unwrap();
+        assert_eq!(google.uri().host(), Some("generativelanguage.googleapis.com"));
+        assert_eq!(google.headers()["x-goog-api-key"], "google-test");
+        assert!(!google.headers().contains_key("authorization"));
+        let qwen = handshake(&VideoKey { model: Video::Qwen, secret: "qwen-test".into() }).unwrap();
+        assert_eq!(qwen.uri().host(), Some("cn-beijing.maas.qianwenaiapi.com"));
+        assert_eq!(qwen.headers()["authorization"], "Bearer qwen-test");
+        assert!(!qwen.headers().contains_key("x-goog-api-key"));
+        assert!(qwen.headers()["authorization"].is_sensitive());
+        assert!(google.headers()["x-goog-api-key"].is_sensitive());
+    }
 
     #[test]
     fn gemini_uses_the_live_tools_and_refreshes_voice_context_without_a_second_setup() {
