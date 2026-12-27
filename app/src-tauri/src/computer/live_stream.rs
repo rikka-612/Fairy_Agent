@@ -30,24 +30,27 @@ const COLLABORATION: &str = "你是 Fairy 的执行 Agent，与实时模型共�
 
 如何协助实时模型
 你可以提供任务规划、操作方法、界面结构分析、目标定位信息、错误原因和解决方案，也可以在工具可用时预写后续步骤。
-结合用户要求、画面、操作记录、进度和求助判断实际效果。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置、界面状态和具体建议可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
+结合用户要求和更正、当前画面、操作及回执、求助和复核结果判断实际效果。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置和界面状态可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
 
 如何决定是否接手
 每轮分析都用 decide_execution 明确选择执行者。综合考虑任务所需的理解、规划、精度和工具，操作的实时性要求和你的响应延迟，以及双方完成剩余任务各自需要的时间、步骤和成功可能性。
-实时模型是否取得了有效进展，是否反复遇到相同的困难，能否识别和纠正错误？此前的建议是否有效？继续指导与直接接手相比，哪种方式更有利于完成任务？
+实时模型是否取得了有效进展，是否反复遇到相同的困难，能否识别和纠正错误？继续指导与直接接手相比，哪种方式更有利于完成任务？
 你可以从一开始就接手，也可以随进展重新判断。即使实时模型能够完成任务，你也可以基于效率、准确性或工具优势接手。画面过时后，任务性质和能力需求仍可能不变，你可以据此决定分工，接手后再结合最新画面和回执确定具体操作。
-选择 realtime 表示实时模型继续操作，message 提供建议或协助。选择 executor 表示由你接手，message 说明接手原因。求助不改变操作权。交接前实时模型仍可继续操作，双方不会同时操作桌面。";
+每轮独立判断，在 reason 中简要说明为什么所选执行者适合完成剩余任务。选择 realtime 表示实时模型继续操作，message 给出建议或协助。选择 executor 表示由你接手，message 说明交接事项。求助不改变操作权。交接前实时模型仍可继续操作，双方不会同时操作桌面。";
 
-const AUTO_PROGRESS: &str = "实时模型继续操作时，新操作或进度会随画面自动送达。";
+const AUTO_PROGRESS: &str = "实时模型继续操作时，新操作或进度报告变化会触发新一轮分析，届时会收到最新画面和操作记录。";
+const ADVICE: &str = "执行 Agent 的消息和预写（尚未执行）";
+const ANALYSIS_AGE: &str = "执行 Agent 正在并行分析（毫秒）";
 
 fn decide_execution() -> Value {
     json!({"type":"function","function":{
-        "name":"decide_execution","description":"决定由谁执行剩余任务，并给出协作建议或接手原因。",
+        "name":"decide_execution","description":"决定由谁执行剩余任务，分别说明选择理由和协作事项。",
         "parameters":{"type":"object","properties":{
             "executor":{"type":"string","enum":["realtime","executor"],"description":"realtime 由实时模型继续操作。executor 由你在当前操作结束后接手。"},
-            "message":{"type":"string","description":"给实时模型的建议或你接手的原因。"},
+            "reason":{"type":"string","description":"结合当前任务和实际进展，简要说明为什么选择该执行者。"},
+            "message":{"type":"string","description":"实时模型继续时给它的建议或协助，你接手时的交接事项。"},
             "request_next_frame":{"type":"boolean","description":"实时模型继续操作时，即使没有新操作或进度，也再接收一次新画面和操作记录。"}
-        },"required":["executor","message"]}
+        },"required":["executor","reason","message"]}
     }})
 }
 
@@ -58,6 +61,19 @@ fn planning_message(text: String, image: Option<&str>) -> Value {
         None => Value::String(text),
     };
     json!({"role":"user","content":content})
+}
+
+// A frame can already contain advice sent to the realtime model earlier in this turn.
+fn decision_message(state: &Value, image: &str, incomplete_at: Option<usize>) -> Value {
+    let mut input = state.clone();
+    let fields = input.as_object_mut().unwrap();
+    fields.remove("上次进度报告");
+    fields.remove(ADVICE);
+    fields.remove(ANALYSIS_AGE);
+    if let Some(inputs) = incomplete_at {
+        input["SystemOne 完成复核"] = json!({"结果":"未完成","复核时的操作记录数":inputs});
+    }
+    planning_message(input.to_string(), Some(image))
 }
 
 // Only the public reply and proposed calls cross the model boundary.
@@ -77,6 +93,7 @@ pub(crate) struct Parallel {
     frame: usize,
     inputs: usize,
     progress: String,
+    pub(crate) incomplete_at: Option<usize>,
     next_frame: bool,
     pub(super) questions: Vec<String>,
     sent: usize,
@@ -92,7 +109,7 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
-            continuous: !run.direct.standalone, frame: 0, inputs: 0, progress: String::new(),
+            continuous: !run.direct.standalone, frame: 0, inputs: 0, progress: String::new(), incomplete_at: None,
             request: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
             generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
             destination: None, started: Instant::now(), for_review: false,
@@ -140,29 +157,30 @@ impl Parallel {
         let Some(request) = &mut self.request else { return std::future::pending().await };
         let out = request.next(true, trace).await;
         self.request = None;
-        let mut executor = None;
+        let mut decision = Value::Null;
         let mut takeover = None;
         if let Outcome::Tools { calls, .. } = &out {
             for call in calls.iter().filter(|c| c.name == "decide_execution") {
                 let args = call.json();
-                match (args["executor"].as_str(), args["message"].as_str()) {
-                    (Some("executor"), Some(reason)) => {
-                        executor = Some("executor");
+                match (args["executor"].as_str(), args["reason"].as_str(), args["message"].as_str()) {
+                    (Some("executor"), Some(reason), Some(_)) => {
                         takeover = Some(reason.to_owned());
+                        decision = args;
                         self.next_frame = false;
                         break;
                     }
-                    (Some("realtime"), Some(_)) => {
-                        executor = Some("realtime");
+                    (Some("realtime"), Some(_), Some(_)) => {
                         self.next_frame |= args["request_next_frame"] == true;
+                        decision = args;
                     }
                     _ => {}
                 }
             }
         }
-        trace.event("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
+        trace.record("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
             "frame":self.frame,"based_on_inputs":self.inputs,
-            "executor":executor,"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}));
+            "executor":decision["executor"],"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}),
+            || decision);
         self.draft = Some((self.started, self.inputs, out));
         takeover
     }
@@ -177,16 +195,16 @@ impl Parallel {
 
     fn update(&self, state: &mut Value) {
         if let Some((at, inputs, out)) = &self.draft {
-            state["执行 Agent 的消息和预写（尚未执行）"] = json!({
+            state[ADVICE] = json!({
                 "发起分析时已有的操作记录数":inputs,
                 "请求发起距今毫秒":at.elapsed().as_millis(),
                 "内容":if matches!(out, Outcome::Failed) { json!({"error":"执行 Agent 并行分析未返回结果"}) } else { preview(out) }
             });
         }
         if self.request.is_some() {
-            state["执行 Agent 正在并行分析（毫秒）"] = json!(self.started.elapsed().as_millis());
+            state[ANALYSIS_AGE] = json!(self.started.elapsed().as_millis());
         } else {
-            state.as_object_mut().unwrap().remove("执行 Agent 正在并行分析（毫秒）");
+            state.as_object_mut().unwrap().remove(ANALYSIS_AGE);
         }
     }
 
@@ -210,12 +228,11 @@ impl Parallel {
     }
 
     pub(crate) fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str, frame: usize) {
-        self.update(state);
         if self.follow_up(state, frame) {
             let automatic = if self.continuous { AUTO_PROGRESS } else { "" };
             let input = vec![
                 json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{automatic}\n{}", live_context::AGENT)}),
-                planning_message(state.to_string(), Some(image)),
+                decision_message(state, image, self.incomplete_at),
             ];
             self.started = Instant::now();
             Trace::run(Some(key)).record("executor_parallel_followup", json!({"questions":self.sent,
@@ -223,8 +240,8 @@ impl Parallel {
                 || json!({"messages":crate::live::trace::model_messages(&input)}));
             self.request = Some(Flight::start(app.clone(), key.into(), self.generation, 0, input,
                 json!([decide_execution()]), ModelErrors::default().channel(), self.responsive));
-            self.update(state);
         }
+        self.update(state);
     }
 
     pub fn ready(&mut self, trace: Trace<'_>) -> bool {
@@ -560,7 +577,7 @@ mod tests {
     // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
-            continuous: true, frame: 0, inputs: 0, progress: String::new(),
+            continuous: true, frame: 0, inputs: 0, progress: String::new(), incomplete_at: None,
             draft: None, generation: 1, responsive: true, next_frame: false, questions: vec![], sent: 0,
             request: Some(Flight {
                 rx: watch::channel(None).1,
@@ -576,13 +593,15 @@ mod tests {
     }
 
     #[test]
-    fn execution_decision_requires_role_and_message() {
+    fn execution_decision_requires_role_reason_and_message() {
         let tools = llm::tools_to_responses(&json!([decide_execution()]));
         let tool = &tools[0];
         assert_eq!(tool["name"], "decide_execution");
         let params = &tool["parameters"];
-        assert_eq!(params["required"], json!(["executor","message"]));
+        assert_eq!(params["required"], json!(["executor","reason","message"]));
         assert_eq!(params["properties"]["executor"]["enum"], json!(["realtime","executor"]));
+        assert_eq!(params["properties"]["reason"]["type"], "string");
+        assert_eq!(params["properties"]["message"]["type"], "string");
         assert_eq!(params["properties"]["request_next_frame"]["type"], "boolean");
     }
 
@@ -598,7 +617,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plan_can_request_a_frame_without_acting_or_blocking_the_live_turn() {
-        let message = json!({"executor":"realtime","message":"可以接手后半段，目标还在变化。","request_next_frame":true});
+        let message = json!({"executor":"realtime","reason":"目标还在变化。","message":"可以接手后半段。","request_next_frame":true});
         let mut plan = pending_draft(None, Outcome::Tools {
             calls: vec![ToolCall { name:"decide_execution".into(), args:message.to_string(), ..Default::default() }],
             content: String::new(), reasoning: "private".into(), response_items: vec![json!("opaque")],
@@ -636,6 +655,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_decision_sees_receipts_help_and_review_without_the_previous_choice_or_progress() {
+        let mut plan = pending_draft(None, coordination(json!({
+            "executor":"realtime","reason":"需要实时观察","message":"上一轮建议"
+        })));
+        let hit = json!({"tool":"click","args":{"name":"目标"},"ok":true,"实际目标":"其他控件"});
+        let mut state = json!({
+            "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
+            "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
+            "上次进度报告":"已选好","上轮工具错误":[{"error":"参数缺失"}]
+        });
+        // The same frame was already sent while a previous analysis was running.
+        plan.update(&mut state);
+        assert!(state[ANALYSIS_AGE].is_number());
+        assert!(plan.receive(Trace::run(None)).await.is_none());
+        plan.incomplete_at = Some(1);
+        plan.ask("该怎么选？".into());
+        assert!(plan.follow_up(&mut state, 2));
+        let before = decision_message(&state, "YWJj", plan.incomplete_at);
+        plan.update(&mut state);
+        let message = decision_message(&state, "YWJj", plan.incomplete_at);
+        assert_eq!(message, before);
+        assert_eq!(message["content"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj");
+        let input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(input, json!({
+            "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
+            "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
+            "上轮工具错误":[{"error":"参数缺失"}],"实时模型给执行 Agent 的求助":["该怎么选？"],
+            "SystemOne 完成复核":{"结果":"未完成","复核时的操作记录数":1}
+        }));
+        assert_eq!(state["上次进度报告"], "已选好");
+        assert_eq!(state[ADVICE]["内容"]["calls"][0]["args"]["message"], "上一轮建议");
+    }
+
+    #[tokio::test]
     async fn progress_accumulates_while_busy_and_the_returned_advice_keeps_its_basis() {
         let trace = Trace::run(None);
         let mut plan = pending_draft(None, Outcome::Answer("首轮建议".into()));
@@ -670,7 +723,7 @@ mod tests {
         assert!(!plan.follow_up(&mut state, 2));
         state["上次进度报告"] = json!("读取完毕");
         assert!(plan.follow_up(&mut state, 3));
-        plan.request = pending_draft(None, coordination(json!({"executor":"realtime","message":"继续观察","request_next_frame":true}))).request;
+        plan.request = pending_draft(None, coordination(json!({"executor":"realtime","reason":"画面仍在变化","message":"继续观察","request_next_frame":true}))).request;
         assert!(plan.receive(trace).await.is_none());
         assert!(!plan.follow_up(&mut state, 3));
         assert!(plan.follow_up(&mut state, 4));
@@ -693,9 +746,11 @@ mod tests {
     #[tokio::test]
     async fn incomplete_or_unknown_choices_cannot_transfer_control_or_request_a_frame() {
         for args in [
-            json!({"message":"我来","request_next_frame":true}),
-            json!({"executor":"executor"}),
-            json!({"executor":"unknown","message":"我来","request_next_frame":true}),
+            json!({"reason":"需要精确操作","message":"我来","request_next_frame":true}),
+            json!({"executor":"executor","reason":"需要精确操作"}),
+            json!({"executor":"executor","message":"我来"}),
+            json!({"executor":"realtime","message":"继续","request_next_frame":true}),
+            json!({"executor":"unknown","reason":"需要精确操作","message":"我来","request_next_frame":true}),
         ] {
             let mut plan = pending_draft(None, coordination(args));
             assert!(plan.receive(Trace::run(None)).await.is_none());
@@ -706,17 +761,17 @@ mod tests {
     #[tokio::test]
     async fn only_an_explicit_choice_transfers_control_while_the_visual_turn_is_pending() {
         let trace = Trace::run(None);
-        let mut advice = pending_draft(None, coordination(json!({"executor":"realtime","message":"我可以接手"})));
+        let mut advice = pending_draft(None, coordination(json!({"executor":"realtime","reason":"需要快速响应","message":"我可以接手"})));
         assert!(advice.receive(trace).await.is_none());
         let mut state = json!({});
         advice.update(&mut state);
         assert!(state.to_string().contains("我可以接手"));
-        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","message":"接下来的部分由我来做","request_next_frame":true})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","reason":"需要精确操作","message":"接下来的部分由我来做","request_next_frame":true})));
         let decision = tokio::select! {
             reason = plan.receive(trace) => reason,
             _ = std::future::pending::<()>() => unreachable!(),
         };
-        assert_eq!(decision.as_deref(), Some("接下来的部分由我来做"));
+        assert_eq!(decision.as_deref(), Some("需要精确操作"));
         assert!(plan.collect(trace).await.is_none());
         assert!(!plan.follow_up(&mut state, 1));
         let mut messages = Vec::new();
@@ -727,7 +782,7 @@ mod tests {
     #[tokio::test]
     async fn help_during_analysis_survives_until_a_new_frame_and_is_forwarded_once() {
         let trace = Trace::run(None);
-        let mut plan = pending_draft(None, coordination(json!({"executor":"realtime","message":"我的第一条建议","request_next_frame":true})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"realtime","reason":"需要实时观察","message":"我的第一条建议","request_next_frame":true})));
         plan.ask("这里怎么继续？".into());
         plan.ask("还有其他办法吗？".into());
         let mut state = json!({});
@@ -748,14 +803,14 @@ mod tests {
     #[tokio::test]
     async fn a_ready_transfer_is_observed_between_actions_even_after_a_cancelled_poll() {
         let trace = Trace::run(None);
-        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","message":"我来"})));
+        let mut plan = pending_draft(None, coordination(json!({"executor":"executor","reason":"需要多点操作","message":"我来"})));
         tokio::select! {
             biased;
             _ = plan.receive(trace) => unreachable!(),
             _ = std::future::ready(()) => (),
         }
         tokio::task::yield_now().await;
-        assert_eq!(plan.collect(trace).await.as_deref(), Some("我来"));
+        assert_eq!(plan.collect(trace).await.as_deref(), Some("需要多点操作"));
         assert!(plan.collect(trace).await.is_none());
     }
 

@@ -712,6 +712,10 @@ pub(crate) async fn local(
             if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
                 return Ok(report);
             }
+            // Only an explicit "未完成" continues the loop. Keep it separate from the model's report.
+            if let Some(plan) = &mut desktop.parallel {
+                plan.incomplete_at = Some(desktop.history.len());
+            }
             progress = format!("{result}\nSystemOne 复核：未完成。");
             if let (Some(socket), Some(id)) = (&mut session, id) {
                 socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &json!({"progress":progress}))).await?;

@@ -34,22 +34,24 @@ Live 的语音、后续画面判断和 `delegate_live` 使用同一个实时模�
 
 连续看图时，实时模型用 `update_tasks` 报告进度（`progress`）、向执行 Agent 求助（`ask_executor`）、向用户提问（`question`）或报告完成（`finish`）。求助后实时模型仍能继续操作。后续画面会带上上一帧从开始读取到收到模型判断的实际耗时。
 
-并行分析开始时，执行 Agent 收到任务、本轮待执行的动作和已有的操作前画面。多步任务中，每当出现新的操作回执或进度报告内容有变化，执行 Agent 会结合最新画面自动跟进。操作记录按尝试次数计数，包含失败的操作。实时模型与执行 Agent 都能看到建议所依据的操作记录数和当前记录数，用来判断期间发生了哪些变化。输入已发送只说明框架完成了投递。
+并行分析开始时，执行 Agent 收到任务、本轮待执行的动作和已有的操作前画面。多步任务中，新操作回执或进度报告内容变化会触发执行 Agent 自动跟进。操作记录按尝试次数计数，包含失败的操作。实时模型能看到建议所依据的记录数和当前记录数，用来判断期间发生了哪些变化。输入已发送只说明框架完成了投递。
 
-语音和连续看图共用实时模型的简短协作说明。实时模型可以持续操作、向执行 Agent 求助，并根据最新画面和回执判断建议是否适用。判断是否接手的提示词只发给执行 Agent。首轮和后续分析时，它会比较双方的能力、响应速度和预计效率，同时考虑实际进展和此前协助的效果。即使画面已经变化，它也可以根据任务性质判断分工。
+语音和连续看图共用实时模型的简短协作说明。实时模型可以持续操作、向执行 Agent 求助，并根据最新画面和回执判断建议是否适用。判断是否接手的提示词只发给执行 Agent。它每轮独立评估实际进展，比较双方的能力、响应速度和预计效率。即使画面已经变化，它也可以根据任务性质判断分工。
 
-执行 Agent 每轮用 `decide_execution(executor, message, request_next_frame?)` 选择角色。`executor` 和 `message` 必填，角色名与配置的模型无关。
+执行 Agent 每轮用 `decide_execution(executor, reason, message, request_next_frame?)` 选择角色。前三个参数必填，角色名与配置的模型无关。两种选择都用 `reason` 简述为什么所选执行者适合完成剩余任务。
 
 | `executor` | 操作权 | `message` |
 |---|---|---|
 | `realtime` | 实时模型继续操作 | 给实时模型的建议 |
-| `executor` | 执行 Agent 接手 | 接手原因 |
+| `executor` | 执行 Agent 接手 | 交接事项 |
 
 单独的求助、预写调用或缺少有效决定的回复不会触发主动交接。接手时，已开始的输入先完成并记录回执，未发出的实时动作不再执行。实时会话本身报错退出的处理见下文。
 
 实时模型等待视觉回复时，Fairy 也监听执行 Agent 的结果。收到接手决定可以结束当前的视觉等待。普通建议经 Gemini 的 `contextUpdate` 发送，并随下一帧继续提供。千问的画面判断使用独立连接，在下一帧接收。已发出的模型请求不一定能利用刚到的建议。日志中 `executor_parallel_received` 表示框架收到分析，`executor_parallel_shared` 记录建议送出的通道，均不能证明模型实际采用了建议。
 
-对同一任务，执行 Agent 同时只处理一个分析请求。已发出的请求无法追加输入。分析期间的操作和求助会合并到下一次请求，附上用户目标、操作记录、最新进度、上一份建议和新画面。实时模型还在等待画面判断时，执行 Agent 可以直接使用已经采集到、尚未分析的最新帧。没有变化时暂停自动分析。实时模型仍可主动求助，执行 Agent 也可用 `request_next_frame` 在操作和进度没有变化时再看一帧。单步操作保留按需求助。
+后续分工判断使用用户目标、原话和更正、最新画面、按时间排列的全部操作及回执、工具错误和新求助。SystemOne 最近一次判定未完成时的操作记录数会随复核结果单独提供。实时模型自述的进度、执行 Agent 此前的选择、理由、建议和预写都不进入下一轮分工判断。
+
+对同一任务，执行 Agent 同时只处理一个分析请求。已发出的请求无法追加输入。分析期间的操作和求助会合并到下一次请求。实时模型还在等待画面判断时，执行 Agent 可以直接使用已经采集到、尚未分析的最新帧。没有变化时暂停自动分析。实时模型仍可主动求助，执行 Agent 也可用 `request_next_frame` 在操作和进度没有变化时再看一帧。单步操作保留按需求助。
 
 后续并行分析只开放 `decide_execution`。执行 Agent 确认接手后可使用完整的桌面和应用工具，也能看到求助记录。任务结束或被中断后，未完成的分析随本次任务释放。
 
@@ -83,7 +85,7 @@ Gemini Live 的点击确定坐标后，Fairy 在发送前通过系统无障碍�
 
 `omni_completion` 记录结束前复核的判断、错误和耗时。`omni_decision` 记录实时模型持续操作结束时的输入次数、交接状态和实际返回内容。
 
-`executor_parallel_started` 的 `has_image` 表示首轮分析是否带图。`omni_ask_executor` 记录实时模型发出的求助，`executor_parallel_followup` 的 `frame` 和 `inputs` 记录后续分析的帧号和操作记录数。`executor_parallel_received` 记录执行 Agent 的 `executor` 选择、`request_next_frame` 和分析依据的 `based_on_inputs`。没有有效选择时 `executor` 为 `null`。交接原因见 `omni_decision` 的 `takeover_reason`。`executor_parallel_shared` 的 `route` 表示经上下文更新或随画面发送，`age_ms` 从对应分析发起时算起。`inputs` 减去 `based_on_inputs` 是分析发起后增加的操作记录数。同一份建议可以随多帧发送。
+`executor_parallel_started` 的 `has_image` 表示首轮分析是否带图。`omni_ask_executor` 记录实时模型发出的求助，`executor_parallel_followup` 的 `frame` 和 `inputs` 记录后续分析的帧号和操作记录数。`executor_parallel_received` 记录执行 Agent 的 `executor` 选择、`request_next_frame` 和分析依据的 `based_on_inputs`。详细日志中的 `reason` 和 `message` 分别记录分工理由和协作消息。没有有效选择时 `executor` 为 `null`。接手时，`omni_decision` 的 `takeover_reason` 来自 `reason`。`executor_parallel_shared` 的 `route` 表示经上下文更新或随画面发送，`age_ms` 从对应分析发起时算起。`inputs` 减去 `based_on_inputs` 是分析发起后增加的操作记录数。同一份建议可以随多帧发送。
 
 `executor_parallel_pending` 表示交接时请求还在进行。`executor_parallel_draft` 记录交接时收到的原始草稿。`executor_parallel_joined` 的 `elapsed_ms` 包括与桌面操作和画面读取重叠的时间，`wait_ms` 是交接时处理草稿的耗时，`receipts` 是实际回执数，`reused` 表示框架是否直接发送预写调用，`skipped` 是从草稿中扣除的步骤数，不含作为起点的应用切换。
 
