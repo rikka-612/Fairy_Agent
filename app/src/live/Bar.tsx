@@ -28,8 +28,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const [expanded, showMore] = useState(false);
   const [visible, show] = useState(true);
   const [sending, setSending] = useState(false);
-  const task = view.tasks.reduce((a,b)=>b.revision>a.revision ? b : a, view.tasks[0]);
-  const question = !view.dispatch_held && task?.question;
+  const question = !view.dispatch_held && view.question;
   const working = view.activity==="working";
   const marks = view.board.marks;
   const listening = voice && ["starting","recording","transcribing"].includes(voice.phase);
@@ -39,15 +38,14 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   useEffect(()=>{if (voice?.error) setError(voice.error);},[voice?.error]);
   const reply = view.feedback;
   const message = error || notice || question || (working ? "" : reply);
-  const phase = task?.phase;
-  const outcome = phase==="partial" ? "部分完成" :
-    phase==="done" ? "已完成" :
+  const phase = view.phase;
+  const outcome = phase==="done" ? "已完成" :
     phase==="failed" ? "执行失败" : "Fairy Live";
   const status = voice?.partial || (voice?.phase==="starting" ? "正在打开麦克风…" :
     voice?.phase==="transcribing" ? "正在定稿…" :
     question ? "等你回复" :
     listening && !working ? "正在听…" :
-    view.dispatch_held ? "正在理解…" : working ? task?.objective || "正在处理…" : outcome);
+    view.dispatch_held ? "正在理解…" : working ? view.objective || "正在处理…" : outcome);
 
   const act = useCallback(async (cmd: Command) => {
     setError("");
@@ -109,10 +107,10 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   },[resize,place]);
   useEffect(()=>{
     show(true); showMore(false);
-    if (!message || question || error || notice || message === task?.result) return;
+    if (!message || question || error || notice || message === view.result) return;
     const timer = window.setTimeout(()=>show(false), 7000);
     return ()=>clearTimeout(timer);
-  },[message, question, error, notice, task?.result]);
+  },[message, question, error, notice, view.result]);
   const lastFocus=useRef(0);
   useEffect(()=>{
     if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }

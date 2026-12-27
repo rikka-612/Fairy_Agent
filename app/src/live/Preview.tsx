@@ -55,8 +55,8 @@ function Slide({slide:s, index}: {slide:typeof slides[number]; index:number}) {
     <div className="caption">{s.caption}</div>
   </div>;
 }
-const init:View = {session:1,sequence:0,activity:"waiting",feedback:"",pending:0,current:null,
-  tasks:[],question:"",dispatch_held:false,board:{version:0,marks:[]}};
+const init:View = {session:1,sequence:0,activity:"waiting",feedback:"",objective:"",phase:null,
+  result:"",question:"",dispatch_held:false,board:{version:0,marks:[]}};
 const examples = ["把标题调大", "再换成红色", "圈出太阳", "写个检查清单"];
 function Demo() {
   const [deck,update]=useState(slides);

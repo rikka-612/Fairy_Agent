@@ -330,6 +330,11 @@ fn resolve_window(target: WindowTarget) -> Result<AxEl, String> {
     Err("目标窗口已关闭或身份无法确认，请重新 observe".into())
 }
 
+pub(super) fn window_info(w: WindowTarget) -> serde_json::Value {
+    let title = on_screen_window(w).and_then(|window| window.title);
+    serde_json::json!({"title":title,"window_id":w.id})
+}
+
 fn on_screen_window(target: WindowTarget) -> Option<WindowInfo> {
     windows_for_pid(target.pid as i32, true).into_iter()
         .find(|window| i64::from(window.id) == target.id)

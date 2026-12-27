@@ -287,7 +287,7 @@ impl Socket {
     }
 }
 
-pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。能用控件名、可读文字或图标含义指明目标时，用 click 只传 name。没有可识别名称的区域才用 click_area。";
+pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。左键点击能用控件名、可读文字或图标含义指明目标时，用 click 的 name 定位。没有可识别名称的区域才用 click_area。右键单击用 right_click。";
 
 pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观察画面、快速响应和操作桌面。
 执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
@@ -353,7 +353,14 @@ pub(super) fn desktop_tools() -> Vec<Value> {
     if cfg!(windows) {
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    vec![click(), area, drag, scroll(), switch_app(), text, key]
+    let right = json!({"type":"function","function":{
+        "name":"right_click","description":"在当前窗口右键单击一次。用 name 指明可见目标，或提供画面坐标 x、y（左上角 0,0，右下角 1000,1000）。是否出现菜单取决于应用。",
+        "parameters":{"type":"object","properties":{
+            "name":{"type":"string","description":"可见的控件名、文字或图标含义"},
+            "x":{"type":"number"},"y":{"type":"number"}
+        },"required":[]}
+    }});
+    vec![click(), area, right, drag, scroll(), switch_app(), text, key]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -392,7 +399,7 @@ pub(crate) struct DirectCall {
     pub name: &'static str,
     pub args: Value,
     pub(crate) executor_pixels: bool,
-    pub(super) reply_to_task: Option<usize>,
+    pub(super) goal: String,
     pub control: Option<Value>,
     pub hit: Option<String>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -402,7 +409,7 @@ pub(crate) struct DirectCall {
 }
 
 pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
-    if item["name"] == "update_tasks" { return Ok(None); }
+    if item["name"] == "report" { return Ok(None); }
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = match item["name"].as_str().unwrap_or_default() {
@@ -455,13 +462,13 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
         },
     };
     call.id = item["call_id"].clone();
-    call.reply_to_task = args["reply_to_task"].as_u64().map(|id| id as usize);
+    call.goal = args["goal"].as_str().unwrap_or_default().trim().to_owned();
     Ok(Some(call))
 }
 
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
-        "click" => {
+        "click" | "right_click" => {
             let mut params = if args["x"].is_number() && args["y"].is_number() {
                 json!({"x":args["x"],"y":args["y"]})
             } else if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -469,8 +476,12 @@ fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> 
             } else {
                 return Err("点击需要目标名称或完整的坐标 x、y".into());
             };
-            if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
-            ("click", params)
+            if name == "right_click" {
+                ("right_click", params)
+            } else {
+                if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
+                ("click", params)
+            }
         }
         "switch_app" => {
             let app = args["app_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少应用名称")?;
@@ -582,15 +593,13 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         }
         input
     }).collect();
-    json!({"本轮目标":goal, "输入记录（时间正序）":inputs})
+    json!({(GOAL):goal, "输入记录（时间正序）":inputs})
 }
 
-// Include corrections made while the memo is being updated.
 fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
-    if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
-        state["用户原话（时间正序）"] = json!(s.dialogue.user_history);
-        state["会话备忘录"] = json!(s.current_memo());
+    if let Some(s) = &host.session && let Some(run) = s.running.as_ref().filter(|r| r.key == key) {
+        state["用户原话（时间正序）"] = json!(&s.dialogue.user_history[..run.user_turns]);
     }
 }
 
@@ -654,7 +663,7 @@ fn incomplete_review(inputs: usize) -> Value {
 }
 
 fn visual_state(goal: &str, history: &[Value], receipt: &Value, review: Option<usize>) -> Value {
-    let mut state = json!({"本轮目标":goal,"输入记录（时间正序）":history,"当前操作记录数":history.len()});
+    let mut state = json!({(GOAL):goal,"输入记录（时间正序）":history,"当前操作记录数":history.len()});
     if !receipt.is_null() { state["上次操作回执"] = receipt.clone(); }
     if let Some(inputs) = review { state[REVIEW] = incomplete_review(inputs); }
     state
@@ -669,8 +678,11 @@ pub(super) fn name_counts(state: &Value) -> Value {
 // description of an input, including the distinction between match and hit.
 pub(crate) fn action_text(name: &str, args: &Value) -> String {
     let mut action = match name {
-        "click" if args["name"].is_string() => format!("点击 {}", args["name"]),
-        "click" => format!("点击 ({}, {})", args["x"], args["y"]),
+        "click" | "right_click" => {
+            let verb = if name == "right_click" { "右键点击" } else { "点击" };
+            if args["name"].is_string() { format!("{verb} {}", args["name"]) }
+            else { format!("{verb} ({}, {})", args["x"], args["y"]) }
+        }
         "drag" => format!("从 ({}, {}) 拖到 ({}, {})", args["from_x"], args["from_y"], args["to_x"], args["to_y"]),
         "type_text" => format!("{}输入 {}{}", if args["replace"] == true { "全选后" } else { "" },
             args["text"], if args["press_enter"] == true { " 并回车" } else { "" }),
@@ -704,6 +716,8 @@ pub(crate) fn result_text(r: &Value) -> String {
         result.push_str(&format!("，匹配 {label}"));
     }
     if let Some(hit) = r["落点控件"].as_str() { result.push_str(&format!("，实际落点 {hit}")); }
+    if let Some(window) = r["操作窗口"].as_str() { result.push_str(&format!("，操作窗口「{window}」")); }
+    if let Some(change) = r["观察变化"].as_str() { result.push_str(&format!("，{change}")); }
     result
 }
 
@@ -723,9 +737,13 @@ pub(crate) fn user_lines(turns: &[Value], goal: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, turn) in turns.iter().enumerate() {
         let text = turn["text"].as_str().unwrap_or_default();
-        if i + 1 == turns.len() && text == goal { continue; }
+        if i + 1 == turns.len() && text == goal && turn["source"] == "键盘输入" {
+            lines.push("本轮来源　键盘输入".into());
+            continue;
+        }
         let source = turn["source"].as_str().unwrap_or_default();
-        lines.push(format!("{source}「{text}」"));
+        let when = if i + 1 == turns.len() && !goal.is_empty() { "本轮" } else { "此前" };
+        lines.push(format!("用户原话（{when}，{source}）「{text}」"));
     }
     lines
 }
@@ -738,21 +756,25 @@ pub(super) fn desktop_lines(state: &Value, lines: &mut Vec<String>) {
     }
 }
 
+pub(super) fn window_label(info: &Value) -> String {
+    ["app", "title"].iter().filter_map(|&k| info[k].as_str()).collect::<Vec<_>>().join(" ")
+}
+
+const GOAL: &str = "本轮目标（模型理解）";
+
+pub(crate) fn goal_line(goal: &str) -> String {
+    format!("{GOAL}　{goal}")
+}
+
 pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
-    let goal = state["本轮目标"].as_str().unwrap_or_default();
-    let mut lines = vec![format!("本轮目标　{goal}")];
+    let goal = state[GOAL].as_str().unwrap_or_default();
     let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
-    lines.extend(user_lines(turns, goal));
-    for note in state["会话备忘录"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        if note != goal && !turns.iter().any(|t| t["text"] == note) {
-            lines.push(format!("备忘　{note}"));
-        }
-    }
+    let mut lines = user_lines(turns, goal);
+    lines.push(goal_line(goal));
     let window = &state["当前前台窗口"];
-    if let Some(title) = window["title"].as_str() {
-        let app = window["app"].as_str().unwrap_or_default();
-        let name = format!("{app} {title}");
-        lines.push(format!("当前窗口　{}", name.trim()));
+    if window.is_object() {
+        lines.push(format!("当前窗口　{}", window_label(window)));
+        if let Some(tabs) = window["tabs"].as_str() { lines.push(tabs.to_owned()); }
     }
     if state["当前操作记录数"] == 0 && state["上次操作回执"].is_object() {
         lines.push(format!("此前操作　{}", action_line(&state["上次操作回执"])));
@@ -785,7 +807,7 @@ fn visual_context(state: &Value) -> String {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"更新任务进度、向执行 Agent 求助、向用户提问或报告完成结果。",
+        "name":"report","description":"说明进展、向执行 Agent 求助、向用户提问或报告完成结果。",
         "parameters":{"type":"object","properties":{
             "progress":{"type":"string","description":"记录中间进度，继续接收画面和建议，可只观察。"},
             "ask_executor":{"type":"string","description":"向执行 Agent 说明困难或需要的协助。"},
@@ -860,7 +882,7 @@ pub(crate) async fn local(
             if let Some(plan) = &mut desktop.parallel { plan.incomplete(frame_index, inputs, result); }
             if let (Some(socket), Some(id)) = (&mut session, id) {
                 let feedback = json!({"复核":format!("{}，任务未完成", step_label(inputs as u64))});
-                socket.visual_receipt(&id, &json!("update_tasks"), &feedback).await?;
+                socket.visual_receipt(&id, &json!("report"), &feedback).await?;
             }
         }
         if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
@@ -888,6 +910,10 @@ pub(crate) async fn local(
         if delegated.is_none() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
         let capture = std::time::Instant::now();
+        #[cfg(windows)]
+        let tabs = delegated.is_none().then(|| tokio::task::spawn_blocking(move || {
+            crate::computer::live_vision::tab_summary(target)
+        }));
         let (image, frame) = match vision.next_frame(target, capture).await {
             Ok(frame) => frame,
             Err(error) => {
@@ -904,10 +930,20 @@ pub(crate) async fn local(
         let (settings, names, mut state) = if delegated.is_some() {
             (watch_settings(goal), Value::Null, Value::Null)
         } else {
-            let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at);
-            add_user_context(&app.state::<live::Service>(), key, &mut state);
+            let front = crate::computer::live_vision::window_info(target);
             #[cfg(windows)]
-            { state["当前前台窗口"] = json!(desktop.foreground_info()); }
+            let mut front = front;
+            #[cfg(windows)]
+            if let Some(read) = tabs && let Ok(Some(text)) = read.await { front["tabs"] = json!(text); }
+            let service = app.state::<live::Service>();
+            let scene = window_label(&front);
+            if let Some(last) = desktop.history.last_mut() {
+                observe_change(last, target, &scene);
+                *desktop.receipt.lock().unwrap() = last.clone();
+            }
+            let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at);
+            add_user_context(&service, key, &mut state);
+            state["当前前台窗口"] = front;
             if let Some(plan) = &mut desktop.parallel {
                 if let Some(reason) = plan.collect(trace).await {
                     return Ok(Report::transfer(reason));
@@ -917,7 +953,6 @@ pub(crate) async fn local(
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
-                "memo_lines":state["会话备忘录"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"review":state[REVIEW]}));
             (local_settings(&state), name_counts(&state), state)
@@ -934,7 +969,7 @@ pub(crate) async fn local(
                 "session_reused":resumed,"dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
-        let mut read = if delegated.as_ref().is_none_or(|call| call.name == "click" && call.args["name"].is_string()) {
+        let mut read = if delegated.as_ref().is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string()) {
             Some(vision.prepare_click(app, frame, image))
         } else { None };
         let response = loop {
@@ -1000,7 +1035,7 @@ pub(crate) async fn local(
             if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
                 return Ok(Report::transfer(reason));
             }
-            let result = if item["name"] == "update_tasks" {
+            let result = if item["name"] == "report" {
                 match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
                     Ok(report) => {
                         if report.question.is_some() {
@@ -1021,7 +1056,6 @@ pub(crate) async fn local(
                             plan.ask(question);
                         }
                         if !report.result.is_empty() {
-                            live::progress(app, key, &report.result);
                             plan.progress(frame_index, desktop.history.len(), report.result);
                         }
                         receipt
@@ -1053,10 +1087,23 @@ pub(crate) async fn local(
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn observe_change(receipt: &mut Value, current: crate::computer::WindowTarget, scene: &str) {
+    let old = &receipt["window"];
+    let (Some(pid), Some(id)) = (old["pid"].as_i64(), old["id"].as_i64()) else { return };
+    let before = crate::computer::WindowTarget { pid, id };
+    if current != before {
+        let status = crate::computer::live_vision::previous_window_status(before).unwrap_or("前台窗口已变化");
+        receipt["观察变化"] = json!(format!("{status}，前台变为「{scene}」"));
+    } else if receipt["操作窗口"] != scene && !scene.is_empty() {
+        receipt["观察变化"] = json!(format!("同一窗口标题变为「{scene}」"));
+    }
+}
+
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, reply_to_task: None, control: None, hit: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, goal: String::new(), control: None, hit: None, id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -1101,6 +1148,8 @@ impl DirectCall {
         let trace = live::Trace::run(Some(key));
         let started = std::time::Instant::now();
         live::step(app, key, self.name, None);
+        let before = desktop.target;
+        let origin = before.map(crate::computer::live_vision::window_info);
         trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let result = if self.name == "switch_app" {
@@ -1122,6 +1171,10 @@ impl DirectCall {
             });
         }
         let mut value = self.action_receipt(ok, &text);
+        if let Some(info) = origin {
+            value["window"] = live::trace::window(before);
+            value["操作窗口"] = json!(window_label(&info));
+        }
         if ok && self.name == "switch_app" && desktop.launch_submitted {
             value["launch_submitted"] = json!(true);
         }
@@ -1200,6 +1253,31 @@ mod tests {
     }
 
     #[test]
+    fn gemini_forwards_both_the_transcript_and_the_goal_to_vision() {
+        let mut g = Gemini::default();
+        g.receive(json!({"voiceActivity":{"type":"ACTIVITY_START"}}));
+        g.receive(json!({"serverContent":{"inputTranscription":{"text":"把它"}}}));
+        g.receive(json!({"voiceActivity":{"type":"ACTIVITY_END"}}));
+        g.receive(json!({"serverContent":{"inputTranscription":{"text":"关掉"}}}));
+        g.receive(json!({"toolCall":{"functionCalls":[{"id":"c","name":"click",
+            "args":{"name":"关闭","goal":"关闭刚打开的文档，保留编辑器"}}]}}));
+        g.receive(json!({"serverContent":{"turnComplete":true}}));
+        let mut turn = super::super::OmniTurn::default();
+        for event in g.events { turn.receive(&event).unwrap(); }
+        let decisions = super::super::omni_output(&turn.response.unwrap()["output"]).0;
+        let mut s = crate::live::Session::new(1, "编辑器".into());
+        s.queue_turn("mic", turn.transcript.unwrap(), None, decisions);
+        s.apply_ready();
+        let run = s.poll().unwrap();
+        assert_eq!(run.direct[0].recorded_args(), json!({"name":"关闭"}));
+        let state = json!({(GOAL):run.goal,"用户原话（时间正序）":s.dialogue.user_history});
+        let setup = Gemini::setup(&local_settings(&state)["session"], false);
+        let instruction = setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(instruction.contains("「把它关掉」\n本轮目标（模型理解）　关闭刚打开的文档，保留编辑器"));
+        assert!(!setup.to_string().contains("update_tasks"));
+    }
+
+    #[test]
     fn gemini_keeps_voice_turns_separate_and_routes_delayed_receipts_to_their_calls() {
         let mut g = Gemini::default();
         g.receive(json!({"voiceActivity":{"type":"ACTIVITY_START"}}));
@@ -1265,7 +1343,7 @@ mod tests {
             assert!(!socket.update_visual(&first).await.unwrap());
             if let Some(g) = &mut socket.gemini {
                 g.receive(json!({"toolCall":{"functionCalls":[{
-                    "id":"a","name":"update_tasks","args":{"ask_executor":"当前目标在哪里"}
+                    "id":"a","name":"report","args":{"ask_executor":"当前目标在哪里"}
                 }]}}));
             }
             state[ADVICE] = json!({"消息":"目标已移动","发起分析时已有的操作记录数":0});
@@ -1284,10 +1362,10 @@ mod tests {
                 assert_eq!(output.as_array().unwrap().len(), 1);
             }
             let failed = json!({"error":"缺少按键"});
-            let route = socket.visual_receipt(&json!("a"), &json!("update_tasks"), &failed).await.unwrap();
+            let route = socket.visual_receipt(&json!("a"), &json!("report"), &failed).await.unwrap();
             if google {
                 assert_eq!(route, "SILENT");
-                assert_eq!(read_event(&mut api).await, Gemini::receipt(&json!("a"), &json!("update_tasks"), &failed));
+                assert_eq!(read_event(&mut api).await, Gemini::receipt(&json!("a"), &json!("report"), &failed));
             } else {
                 assert_eq!(route, "NEXT_FRAME");
                 assert!(socket.update_visual(&changed).await.unwrap());
@@ -1363,8 +1441,7 @@ mod tests {
         let goal = "打开引导页";
         let mut state = visual_state(goal, std::slice::from_ref(&receipt), &receipt, Some(1));
         state["当前前台窗口"] = json!({"app":"浏览器","title":"工作台","window_id":17});
-        state["用户原话（时间正序）"] = json!([{"text":goal,"source":"语音输入"}]);
-        state["会话备忘录"] = json!([goal, "保留当前页面"]);
+        state["用户原话（时间正序）"] = json!([{"text":"保留当前页面","source":"语音输入"}]);
         state[ADVICE] = json!({"消息":"入口在左上角","发起分析时已有的操作记录数":1,"请求发起距今毫秒":4000});
         let setup = Gemini::setup(&local_settings(&state)["session"], false);
         let text = setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
@@ -1452,10 +1529,10 @@ mod tests {
     }
 
     #[test]
-    fn visual_turns_keep_corrections_across_direct_calls_and_refresh_the_memo() {
+    fn visual_turns_and_review_keep_the_users_words_and_resolved_goal() {
         let service = crate::live::Service::default();
         let mut s = crate::live::Session::new(1, "编辑器".into());
-        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页"}"#}]);
+        let output = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"下一页","goal":"略过封面，逐页查看标记"}"#}]);
         let turns = ["逐页查看标记", "略过封面", "继续"];
         let mut previous = None;
         for text in turns {
@@ -1465,26 +1542,28 @@ mod tests {
             previous = s.poll();
         }
         let run = previous.unwrap();
-        assert_eq!(run.goal, "继续");
-        s.finish_memo(Some(vec!["逐页查看标记".into()]));
-        s.finish_memo(None);
+        assert_eq!(run.goal, "略过封面，逐页查看标记");
+        let later = json!([{"type":"message","content":[{"text":"还在进行中。"}]}]);
+        s.queue_turn("mic", "进度怎么样了".into(), None, super::super::omni_output(&later).0);
+        s.apply_ready();
         service.0.lock().unwrap().session = Some(s);
         let mut state = visual_state(&run.goal, &[], &Value::Null, None);
         add_user_context(&service, &run.key, &mut state);
         for (i, text) in turns.iter().enumerate() {
             assert_eq!(state["用户原话（时间正序）"][i]["text"], *text);
         }
-        assert_eq!(state["会话备忘录"], json!([]));
-        let memo = "逐页查看标记，略过封面";
-        service.0.lock().unwrap().session.as_mut().unwrap().finish_memo(Some(vec![memo.into()]));
-        add_user_context(&service, &run.key, &mut state);
-        assert!(local_settings(&state)["session"]["instructions"].as_str().unwrap().contains(memo));
+        let settings = local_settings(&state);
+        let prompt = settings["session"]["instructions"].as_str().unwrap();
+        assert!(prompt.contains("「继续」\n本轮目标（模型理解）　略过封面，逐页查看标记"));
+        assert!(prompt.contains("用户原话（本轮") && prompt.contains("用户原话（此前"));
+        assert!(!prompt.contains("进度怎么样了"));
+        assert!(!prompt.contains("备忘"));
         let mut review = task_state(&run.goal, &[]);
         add_user_context(&service, &run.key, &mut review);
         let payload = completion_state(review, "已翻页", Ok("jpeg".into()));
         let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(review["用户原话（时间正序）"], state["用户原话（时间正序）"]);
-        assert_eq!(review["会话备忘录"], json!([memo]));
+        assert_eq!(review["本轮目标（模型理解）"], run.goal);
     }
 
     #[test]
@@ -1540,7 +1619,7 @@ mod tests {
                 "control":{"label":"输入框","code":n}});
             history.push(receipt.clone());
             let state = visual_state(goal, &history, &receipt, Some(1));
-            assert_eq!(state["本轮目标"], goal);
+            assert_eq!(state[GOAL], goal);
             assert_eq!(state["上次操作回执"], receipt);
             assert_eq!(state[REVIEW], json!({"结果":"未完成","复核时的操作记录数":1}));
             assert!(state.get("上次进度报告").is_none());
@@ -1579,7 +1658,7 @@ mod tests {
         let report = "已选中画笔，画布仍为空白";
         let payload = completion_state(task_state("画一个手柄", &[click]), report, Err("窗口已变化".into()));
         let state: Value = serde_json::from_str(payload.as_str().unwrap()).unwrap();
-        assert_eq!(state["本轮目标"], "画一个手柄");
+        assert_eq!(state["本轮目标（模型理解）"], "画一个手柄");
         assert_eq!(state["输入记录（时间正序）"][0]["实际目标"], "画笔");
         assert_eq!(state["执行报告"], report);
         assert_eq!(state["画面读取失败"], "窗口已变化");
@@ -1591,7 +1670,7 @@ mod tests {
         let report: Report = serde_json::from_value(json!({"progress":"我已完成"})).unwrap();
         let response = report.acknowledgement();
         assert_eq!(response, json!({"progress_recorded":true}));
-        let wire = Gemini::receipt(&json!("1"), &json!("update_tasks"), &response);
+        let wire = Gemini::receipt(&json!("1"), &json!("report"), &response);
         assert_eq!(wire["toolResponse"]["functionResponses"][0]["response"], response);
         let help: Report = serde_json::from_value(json!({"progress":"我已完成","ask_executor":"请协助"})).unwrap();
         assert_eq!(help.acknowledgement(), json!({"progress_recorded":true,"ask_executor":"已排队"}));
@@ -1620,7 +1699,7 @@ mod tests {
         let settings = local_settings(&json!({}));
         assert!(!settings.to_string().contains("decide_execution"));
         let update = settings["session"]["tools"].as_array().unwrap().iter()
-            .find(|t| t["function"]["name"] == "update_tasks").unwrap();
+            .find(|t| t["function"]["name"] == "report").unwrap();
         let params = &update["function"]["parameters"];
         assert!(params.get("required").is_none());
         for field in ["progress", "ask_executor", "question", "finish"] {
@@ -1682,7 +1761,7 @@ mod tests {
             json!({"condition":" ","action":{"click":{"name":"继续"}}}),
             json!({"condition":"加载完成","action":{"click":{"x":1}}}),
             json!({"condition":"加载完成","action":{"click":{"name":"继续"},"scroll":{"direction":"up"}}}),
-            json!({"condition":"加载完成","action":{"update_tasks":{}}}),
+            json!({"condition":"加载完成","action":{"report":{}}}),
         ] {
             assert!(delegation(&args).is_err());
         }
@@ -1727,7 +1806,7 @@ mod tests {
         let message = json!({"type":"message","content":[{"text":"已进入"},{"text":"入门页"}]});
         let report = final_message(&json!([message])).unwrap();
         assert_eq!(report, "已进入入门页");
-        assert!(final_message(&json!([message, {"type":"function_call","name":"update_tasks"}])).is_none());
+        assert!(final_message(&json!([message, {"type":"function_call","name":"report"}])).is_none());
     }
 
     #[test]
@@ -1772,13 +1851,17 @@ mod tests {
             let params = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"];
             let named = params("click");
             let area = params("click_area");
-            assert_eq!(named["required"], json!(["name"]));
-            assert_eq!(area["required"], json!(["x","y"]));
+            let right = params("right_click");
+            for field in ["name", "x", "y"] { assert!(right["properties"][field].is_object()); }
+            assert!(right["properties"].get("hold_ms").is_none());
+            assert_eq!(right["required"], if voice { json!(["goal"]) } else { json!([]) });
+            assert_eq!(named["required"], if voice { json!(["name","goal"]) } else { json!(["name"]) });
+            assert_eq!(area["required"], if voice { json!(["x","y","goal"]) } else { json!(["x","y"]) });
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
-            for schema in [named, area] {
+            for schema in [named, area, right] {
                 assert!(schema["properties"].get("multi_step_task").is_none());
-                assert_eq!(schema["properties"]["reply_to_task"].is_object(), voice);
+                assert_eq!(schema["properties"]["goal"].is_object(), voice);
             }
         }
         assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
@@ -1788,6 +1871,15 @@ mod tests {
         assert!(!area.executor_pixels);
         assert_eq!(area.name, "click");
         assert_eq!(area.args, point);
+        let right = call("right_click", json!({"name":"图片","goal":"查看菜单","hold_ms":800,"count":2})).unwrap();
+        assert_eq!(right.name, "right_click");
+        assert_eq!(right.args, json!({"name":"图片"}));
+        assert_eq!(right.goal, "查看菜单");
+        assert!(super::action_text(right.name, &right.args).contains("右键"));
+        let right = call("right_click", point.clone()).unwrap();
+        assert!(!right.executor_pixels);
+        assert_eq!(right.args, point);
+        assert!(call("right_click", json!({"x":300})).is_err());
     }
 
     #[tokio::test]

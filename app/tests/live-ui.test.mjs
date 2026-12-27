@@ -19,7 +19,7 @@ after(async () => server?.close());
 
 function render(view = {}) {
   return renderToStaticMarkup(createElement(Bar, {
-    view: {session:1, activity:"waiting",current:"work-1",tasks:[],question:"",feedback:"",
+    view: {session:1, activity:"waiting",objective:"",phase:null,result:"",question:"",feedback:"",
       board:{version:0,marks:[]},...view},
     tool:null, send:async()=>{}, side:"center",focus:0,escape:0,
   }));
@@ -32,20 +32,19 @@ it("Live can wait after an answer and escapes screen text",()=>{
 });
 it("Live leaves a stop control available while routing or executing",()=>{
   assert.match(render({activity:"working",dispatch_held:true}),/停止任务/);
-  assert.match(render({activity:"working",tasks:[{id:"work-1",phase:"running",objective:"运行中"}]}),/运行中/);
+  assert.match(render({activity:"working",phase:"running",objective:"运行中"}),/运行中/);
 });
 it("Live shows the executor's question and hides the old reply while handling the answer",()=>{
-  const tasks=[{id:"work-1", app:"Edge", phase:"question", question:"用哪个账号？"}];
-  const pending=render({tasks});
+  const question={phase:"question", question:"用哪个账号？"};
+  const pending=render(question);
   assert.match(pending,/用哪个账号？/);
   assert.match(pending,/等你回复/);
   assert.match(pending,/>回复<\/button>/);
-  assert.doesNotMatch(render({tasks, dispatch_held:true}),/用哪个账号？|>回复<\/button>/);
+  assert.doesNotMatch(render({...question, dispatch_held:true}),/用哪个账号？|>回复<\/button>/);
 });
 it("Live shows progress and stop without prompting for task permission",()=>{
   for (const phase of ["ready","running"]) {
-    const tasks=[{id:"work-1",app:"Writer",objective:"修改标题",acceptance:["正文"],phase}];
-    const html=render({tasks,activity:"working"});
+    const html=render({phase,objective:"修改标题",activity:"working"});
     assert.match(html,/修改标题/);
     assert.match(html,/停止任务/);
     assert.doesNotMatch(html,/允许操作|请确认|>允许<|>取消</);
@@ -61,7 +60,7 @@ it("stroke decimation preserves endpoints and positions snap to the three anchor
 
 it("Live does not listen by default and makes continuous dictation explicit",()=>{
   const renderSpeech=(voice)=>renderToStaticMarkup(createElement(Bar,{
-    view:{session:1,activity:"waiting",tasks:[],feedback:"",question:"",board:{version:0,marks:[]}},
+    view:{session:1,activity:"waiting",objective:"",phase:null,result:"",feedback:"",question:"",board:{version:0,marks:[]}},
     tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
   }));
   assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后判断是否在对 Fairy 说话/);
@@ -71,12 +70,10 @@ it("Live does not listen by default and makes continuous dictation explicit",()=
   assert.doesNotMatch(speaking,/停止任务/);
 });
 
-it("Live shows the most recent result regardless of task order",()=>{
-  for (const [phase,label] of [["partial","部分完成"],["failed","执行失败"],["done","已完成"]]) {
-    const tasks=[{id:"work-2",revision:2,phase,result:"进度说明"},
-      {id:"work-1",revision:1,phase:"question",question:"之前的问题"}];
-    const html=render({tasks,feedback:"进度说明"});
-    assert.doesNotMatch(html,/之前的问题/);
+it("Live shows the current result without a task list",()=>{
+  for (const [phase,label] of [["failed","执行失败"],["done","已完成"]]) {
+    const html=render({phase, result:"进度说明",feedback:"进度说明"});
+    assert.doesNotMatch(html,/等你回复/);
     assert.ok(html.includes(label));
     assert.match(html,/进度说明/);
     assert.doesNotMatch(html,/停止任务/);

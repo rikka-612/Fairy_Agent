@@ -50,6 +50,19 @@ impl ClickFrame {
     }
 }
 
+pub(crate) fn window_info(window: WindowTarget) -> serde_json::Value {
+    platform::window_info(window)
+}
+
+#[cfg(windows)]
+pub(crate) fn tab_summary(window: WindowTarget) -> Option<String> {
+    platform::tab_summary(window)
+}
+
+pub(crate) fn previous_window_status(window: WindowTarget) -> Option<&'static str> {
+    live_window::check_target(window).err()
+}
+
 pub(crate) struct ClickRead {
     pub(crate) image: Arc<DynamicImage>,
     #[cfg(windows)]
@@ -431,10 +444,15 @@ impl Vision {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
         live_window::check_target(target).map_err(|e| format!("{e}，操作未发送"))?;
-        let tool = if call.name == "press_key" && call.args["modifiers"].is_array() {
-            "hotkey"
-        } else { call.name };
+        let tool = match call.name {
+            "press_key" if call.args["modifiers"].is_array() => "hotkey",
+            "right_click" => "click",
+            name => name,
+        };
         let mut args = json!({"delivery_mode":"foreground","steps":[{(tool):call.args}],"observe":false});
+        if call.name == "right_click" {
+            args["steps"][0]["click"]["button"] = json!("right");
+        }
         let current;
         let obs = if call.executor_pixels {
             // The executor's screenshot defines the click, independent of the watcher's preview.
@@ -463,9 +481,14 @@ impl Vision {
             }
             let Some(selected) = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?
                 else { return Ok(None) };
+            // Name matching can suggest a double-click. A right_click is one press.
+            if call.name == "right_click" { click.remove("count"); }
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
+                if call.name == "right_click" {
+                    return Err("任务栏控件只支持调用主操作，未发送右键点击".into());
+                }
                 crate::live::wait_dispatch(app, key).await?;
                 live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
                 super::ForegroundInput { target, stop }.check()?;

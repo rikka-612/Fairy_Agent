@@ -71,30 +71,9 @@ struct Reference {
 #[derive(Default)]
 pub(super) struct Memory {
     references: Vec<Reference>,
-    pub(super) notes: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl Memory {
-    pub(super) fn note(&mut self, text: &str, clear: bool) -> (bool, String) {
-        if clear {
-            self.references.clear();
-        }
-        if !text.is_empty() {
-            let note = text.chars().take(800).collect::<String>();
-            let mut notes = self.notes.lock().unwrap();
-            notes.retain(|s| s != &note);
-            notes.push_back(note.clone());
-            if notes.len() > 6 {
-                notes.pop_front();
-            }
-            (true, format!("已记下：{note}"))
-        } else if clear {
-            (true, "已解除参考图。".into())
-        } else {
-            (false, "note 是空的".into())
-        }
-    }
-
     pub(super) fn pin(&mut self, label: &str, asset: &str, url: String) {
         let label = label.chars().take(80).collect::<String>();
         self.references
@@ -109,16 +88,8 @@ impl Memory {
     pub(super) fn project(
         &self,
         input: &mut Vec<Value>,
-        resources: &mut String,
         trace: crate::live::trace::Trace<'_>,
     ) {
-        let notes = self.notes.lock().unwrap();
-        if !notes.is_empty() {
-            resources.push_str(&format!(
-                "\n本任务的笔记和判断（仅供参考）：{}\n",
-                json!(*notes)
-            ));
-        }
         if self.references.is_empty() {
             return;
         }
@@ -134,7 +105,7 @@ impl Memory {
             .rposition(|m| m["role"] == "user" && m["content"].is_array())
             .unwrap_or(input.len());
         input.insert(i, json!({"role":"user", "content":parts}));
-        trace.event("visual_references", json!({"assets":self.references.iter().map(|r|&r.asset).collect::<Vec<_>>(),"notes":notes.len()}));
+        trace.event("visual_references", json!({"assets":self.references.iter().map(|r|&r.asset).collect::<Vec<_>>()}));
     }
 }
 
@@ -149,7 +120,7 @@ mod tests {
             memory.pin(name, name, name.into());
         }
         let mut input = vec![];
-        memory.project(&mut input, &mut String::new(), Default::default());
+        memory.project(&mut input, Default::default());
         let images: Vec<_> = input[0]["content"].as_array().unwrap().iter()
             .filter_map(|p| p["image_url"]["url"].as_str()).collect();
         assert_eq!(images, ["one", "two", "three", "four", "five"]);
@@ -160,19 +131,16 @@ mod tests {
         let mut cp = super::super::LiveCheckpoint::default();
         cp.memory.pin("shape", "img1", "first".into());
         cp.memory.pin("shape", "img2", "second".into());
-        cp.memory.note("source", false);
         let current =
             json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"current"}}]});
         let mut input = vec![current.clone()];
-        let mut resources = String::new();
         cp.memory
-            .project(&mut input, &mut resources, Default::default());
+            .project(&mut input, Default::default());
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["content"][1]["image_url"]["url"], "second");
         assert_eq!(input[1], current);
-        assert!(resources.contains("source"));
-        cp.release_task();
-        assert!(cp.memory.references.is_empty() && cp.memory.notes.lock().unwrap().is_empty());
+        cp = super::super::LiveCheckpoint::default();
+        assert!(cp.memory.references.is_empty());
     }
     #[test]
     fn bounded_view_history_never_reassigns_handles() {

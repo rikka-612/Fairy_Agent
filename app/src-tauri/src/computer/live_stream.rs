@@ -149,7 +149,7 @@ impl Parallel {
             frame: 0, inputs: 0, timeline: Timeline::new(run.started),
             last_report: None, pending_report: None,
             request: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
-            generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
+            generation: checkpoint.generation + 1, responsive: checkpoint.context.responsive,
             destination: None, started: Instant::now(), for_review: false,
         };
         let pending = run.direct.iter().map(|c| realtime::action_text(c.name, &c.args)).collect::<Vec<_>>().join(" → ");
@@ -157,7 +157,7 @@ impl Parallel {
         let target = destination.unwrap_or(current);
         let (mut input, mut tools) = desktop_request(target, &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
-        input.push(json!({"role":"user","content":run.goal}));
+        input.push(json!({"role":"user","content":realtime::goal_line(&run.goal)}));
         let origin = if run.direct.is_empty() {
             "实时模型正在看当前窗口，从本轮操作前开始。".into()
         } else if destination.is_some() {
@@ -165,7 +165,7 @@ impl Parallel {
         } else {
             format!("实时模型待执行（未确认）　{pending}。预写从本轮操作前开始，包含正在尝试的动作。")
         };
-        checkpoint.todo.remind(&mut input, Some(current), "");
+        checkpoint.context.remind(&mut input, Some(current), "");
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(decide_execution());
         let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n{origin}交接时框架会自动读取最新窗口画面和控件。\
@@ -741,7 +741,7 @@ mod tests {
         })));
         let hit = json!({"tool":"click","args":{"name":"目标"},"ok":true,"落点控件":"其他控件"});
         let mut state = json!({
-            "本轮目标":"更改选项","用户原话（时间正序）":[{"text":"请改第二项","source":"键盘输入"}],
+            "本轮目标（模型理解）":"更改选项","用户原话（时间正序）":[{"text":"请改第二项","source":"键盘输入"}],
             "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
             "上轮工具错误":[{"error":"参数缺失"}]
         });
@@ -989,7 +989,7 @@ mod tests {
     async fn failed_handoff_gives_the_agent_the_receipts_and_whole_late_draft_without_dispatch() {
         let mut cp = super::super::LiveCheckpoint::default();
         cp.receive("查找并打开记录", None);
-        cp.todo.omni_receipts = vec![
+        cp.context.omni_receipts = vec![
             json!({"tool":"click","args":{"name":"查找"},"ok":true,"result":"已点击"}),
             json!({"tool":"click","args":{"name":"打开"},"ok":false,"result":"没有匹配的控件"}),
         ];
@@ -1003,13 +1003,13 @@ mod tests {
         });
         early.for_review = true;
         assert!(!early.ready(Trace::run(None)));
-        assert_eq!(cp.messages[5]["content"], realtime::result_text(&cp.todo.omni_receipts[1]));
+        assert_eq!(cp.messages[5]["content"], realtime::result_text(&cp.context.omni_receipts[1]));
         tokio::task::yield_now().await;
         assert!(early.ready(Trace::run(None)));
-        assert!(early.join(Trace::run(None), "桌面", None, &mut cp.messages, &cp.todo.omni_receipts).await.is_none());
+        assert!(early.join(Trace::run(None), "桌面", None, &mut cp.messages, &cp.context.omni_receipts).await.is_none());
         let input = super::super::live_prompt::project(&cp.messages, Default::default(), None, false, None);
-        assert_eq!(input[3]["content"], realtime::result_text(&cp.todo.omni_receipts[0]));
-        assert_eq!(input[5]["content"], realtime::result_text(&cp.todo.omni_receipts[1]));
+        assert_eq!(input[3]["content"], realtime::result_text(&cp.context.omni_receipts[0]));
+        assert_eq!(input[5]["content"], realtime::result_text(&cp.context.omni_receipts[1]));
         assert_eq!(input[6]["role"], "user");
         let draft = input[6]["content"].as_str().unwrap();
         assert!(draft.contains("未发送"));

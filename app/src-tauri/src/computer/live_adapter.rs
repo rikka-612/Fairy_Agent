@@ -30,10 +30,10 @@ pub(crate) struct LiveCheckpoint {
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
     pub(super) loaded_tools: std::collections::HashSet<String>,
-    pub(crate) todo: super::live_todo::Todo,
+    pub(crate) context: super::live_input::LiveInput,
     pub(super) requested: bool,
     pub(super) receipt: std::sync::Arc<std::sync::Mutex<Value>>,
-    pub(super) deliveries: super::live_todo::Deliveries,
+    pub(super) deliveries: super::live_input::Deliveries,
     pub question: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
     pub(super) next_window: Option<(String, WindowTarget)>,
@@ -61,41 +61,22 @@ pub(crate) struct LiveCheckpoint {
 }
 
 impl LiveCheckpoint {
-    pub(crate) fn release_task(&mut self) {
-        let responsive = self.todo.responsive;
-        *self = Self {
-            visited: std::mem::take(&mut self.visited),
-            deliveries: std::mem::take(&mut self.deliveries),
-            ..Default::default()
-        };
-        self.todo.responsive = responsive;
-    }
-
-    pub(crate) fn resources(&self) -> String {
-        self.deliveries.describe()
-    }
-
     #[cfg(any(windows, target_os = "macos"))]
-    pub(crate) fn use_resources(&mut self, sources: &[usize], shared: &str) {
+    pub(crate) fn use_resources(&mut self, turn: usize) {
         let mut edits = self.edits.lock().unwrap();
-        edits.images.task = self.todo.task;
-        edits.images.sources = sources.to_vec();
-        edits.images.views.task = self.todo.task;
-        self.todo.shared = shared.to_owned();
+        edits.images.task = turn;
+        edits.images.views.task = turn;
     }
 
-    // The dialogue reads live progress while the executor owns the desktop.
+    // The dialogue can read the last actual receipt while the writer is running.
     pub(crate) fn take_for_run(&mut self) -> Self {
         let run = std::mem::take(self);
-        self.todo.items = run.todo.items.clone();
         self.receipt = run.receipt.clone();
-        self.memory.notes = run.memory.notes.clone();
         run
     }
 
-    pub(crate) fn progress(&self) -> Value {
-        json!({"note":self.memory.notes.lock().unwrap().back(),
-            "receipt":*self.receipt.lock().unwrap()})
+    pub(crate) fn receipt(&self) -> Value {
+        self.receipt.lock().unwrap().clone()
     }
 
     pub(crate) fn receive(
@@ -112,9 +93,9 @@ impl LiveCheckpoint {
         self.steps = 0;
         self.elapsed = Duration::ZERO;
         self.requested = false;
-        self.todo.omni_receipts.clear();
+        self.context.omni_receipts.clear();
         let turn = &mut self.turn;
-        turn.input = Some(goal.to_owned());
+        turn.input = Some(crate::live::realtime::goal_line(goal));
         turn.focus = target.filter(|w| w.pid != i64::from(std::process::id()));
         self.question = None;
     }
@@ -135,7 +116,7 @@ impl LiveCheckpoint {
         }
         if let Some(line) = self.turn.input.take() {
             self.messages.push(json!({"role":"user","content":line}));
-            for (i, receipt) in self.todo.omni_receipts.iter().enumerate() {
+            for (i, receipt) in self.context.omni_receipts.iter().enumerate() {
                 let call = llm::ToolCall {
                     id: format!("omni_{}_{i}", self.generation),
                     name: receipt["tool"].as_str().unwrap_or_default().into(),
@@ -355,11 +336,6 @@ impl OmniDesktop<'_> {
         Ok(text)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn foreground_info(&self) -> Option<Value> {
-        self.target.map(platform::window_info)
-    }
-
     pub(crate) fn follow_foreground(&mut self, app: &AppHandle, key: &str) {
         use crate::live::trace::{Trace, window};
         let front = live_front();
@@ -404,7 +380,7 @@ async fn run_omni(
         switched,
         launch_submitted: false,
         receipt: &run.checkpoint.receipt,
-        history: &mut run.checkpoint.todo.omni_receipts,
+        history: &mut run.checkpoint.context.omni_receipts,
     };
     let trace = crate::live::trace::Trace::run(Some(&run.key));
     for call in std::mem::take(&mut run.direct) {
@@ -450,7 +426,7 @@ async fn run_segment(
         *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
         let outcome = run_omni(app, &token, run, &mut switched, parallel.as_mut()).await;
         if let Some(draft) = parallel {
-            draft.for_review |= outcome.is_err() || run.checkpoint.todo.omni_receipts.iter().any(|r| r["ok"] == false);
+            draft.for_review |= outcome.is_err() || run.checkpoint.context.omni_receipts.iter().any(|r| r["ok"] == false);
         }
         match outcome {
             Ok(Some(result)) => {
@@ -460,9 +436,9 @@ async fn run_segment(
             Err(error) if run.stop.load(Ordering::SeqCst) => return Err(error),
             Err(error) => {
                 // prepare() includes action failures. Transport errors have no tool receipt.
-                let todo = &mut run.checkpoint.todo;
-                if !todo.omni_receipts.last().is_some_and(|r| r["result"] == error) {
-                    todo.shared.push_str(&format!("\n本次实时模型操作失败：{error}\n"));
+                let context = &mut run.checkpoint.context;
+                if !context.omni_receipts.last().is_some_and(|r| r["result"] == error) {
+                    context.shared.push_str(&format!("\n本次实时模型操作失败：{error}\n"));
                 }
                 Trace::run(Some(&run.key)).record("omni_failed_handoff", json!({}), || json!({"error":error}));
             }
@@ -471,7 +447,7 @@ async fn run_segment(
         run.checkpoint.warmup = None;
         if let Some(plan) = parallel {
             for question in &plan.questions {
-                run.checkpoint.todo.shared.push_str(&format!("实时模型曾请求协助：{question}\n"));
+                run.checkpoint.context.shared.push_str(&format!("实时模型曾请求协助：{question}\n"));
             }
         }
         run.handoff(app)?;
@@ -564,7 +540,7 @@ mod tests {
         let mut desktop = OmniDesktop {
             parallel: None,
             target: Some(other), frame: None, visited: &mut cp.visited, switched: &mut cp.next_window,
-            launch_submitted: false, receipt: &cp.receipt, history: &mut cp.todo.omni_receipts,
+            launch_submitted: false, receipt: &cp.receipt, history: &mut cp.context.omni_receipts,
         };
         desktop.bind("Editor".into(), root, dialog);
         assert_eq!(desktop.target, Some(dialog));
@@ -579,10 +555,9 @@ mod tests {
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn handoff_keeps_asset_and_model_note_without_replaying_old_screen() {
+    fn handoff_keeps_asset_without_replaying_old_screen() {
         use super::super::live_prompt;
         let mut cp = LiveCheckpoint::default();
-        cp.memory.note("img1 是未裁剪的原图", false);
         cp.messages = vec![
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","_live_snapshot":1,"content":[{"type":"image_url","image_url":{"url":"screen"}}]}),
@@ -590,40 +565,32 @@ mod tests {
         ];
         cp.drop_old_images();
         let mut input = live_prompt::project(&cp.messages, Default::default(), None, false, None);
-        let mut resources = String::new();
-        cp.memory.project(&mut input, &mut resources, Default::default());
+        cp.memory.project(&mut input, Default::default());
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["content"][0]["image_url"]["url"], "asset");
         assert!(input[1].get("_live_asset").is_none());
-        assert!(resources.contains("img1 是未裁剪的原图"));
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn task_references_share_image_data_without_mixing_histories() {
+    fn turns_share_image_handles_without_mixing_histories() {
         let mut a = LiveCheckpoint::default();
-        a.todo.task = 1;
-        a.use_resources(&[], "");
+        a.use_resources(1);
         let id = a.edits.lock().unwrap().images.store("file", "第一份素材".into(), vec![1]);
-        a.memory.note("第一份笔记", false);
         a.record_reply("第一份回执");
         let mut b = LiveCheckpoint { edits: a.edits.clone(), ..Default::default() };
-        b.todo.task = 2;
-        b.use_resources(&[], "");
+        b.use_resources(2);
         assert!(live_context::handoff(&b.edits, &b.visited).0.is_empty());
-        assert!(b.messages.is_empty() && b.progress()["note"].is_null());
-        b.use_resources(&[1], "");
-        assert!(live_context::handoff(&b.edits, &b.visited).0.contains(&id));
+        assert!(b.messages.is_empty());
         b.edits.lock().unwrap().images.store("file", "第二份素材".into(), vec![2]);
-        a.use_resources(&[], "");
+        a.use_resources(1);
         let resources = live_context::handoff(&a.edits, &a.visited).0;
         assert!(resources.contains(&id) && !resources.contains("第二份素材"));
-        assert_eq!(a.progress()["note"], "第一份笔记");
         assert_eq!(a.messages[0]["content"], "第一份回执");
         let run = a.take_for_run();
         *run.receipt.lock().unwrap() = json!({"ok":false,"result":"保存失败"});
-        assert_eq!(a.progress()["receipt"]["result"], "保存失败");
-        assert!(b.progress()["receipt"].is_null());
+        assert_eq!(a.receipt()["result"], "保存失败");
+        assert!(b.receipt().is_null());
     }
 
     #[test]
@@ -633,7 +600,7 @@ mod tests {
         cp.visited.insert(live_window::key("chrome.exe"), w);
         cp.window = Some(w);
         cp.next_window = Some(("Chrome".into(), w));
-        cp.release_task();
+        let cp = LiveCheckpoint { visited: cp.visited, ..Default::default() };
         assert_eq!(cp.visited.get(&live_window::key("Google Chrome")), Some(&w));
         assert!(cp.window.is_none() && cp.next_window.is_none());
     }
@@ -645,13 +612,13 @@ mod tests {
         cp.receive("打开应用再点下一页", None);
         cp.messages = vec![initial[0].clone(),
             json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"old"}}]})];
-        cp.todo.omni_receipts = vec![
+        cp.context.omni_receipts = vec![
             json!({"tool":"switch_app","args":{"app_name":"浏览器"},"ok":true,"result":"已切换"}),
             json!({"tool":"click","args":{"name":"下一页"},"ok":false,"result":"未找到"}),
         ];
         cp.prepare(initial.clone());
         assert!(!cp.messages[1].to_string().contains("old"));
-        for (i, receipt) in cp.todo.omni_receipts.iter().enumerate() {
+        for (i, receipt) in cp.context.omni_receipts.iter().enumerate() {
             let call = &cp.messages[3 + 2*i]["tool_calls"][0];
             let reply = &cp.messages[4 + 2*i];
             assert_eq!(call["function"]["name"], receipt["tool"]);
@@ -661,10 +628,10 @@ mod tests {
         cp.prepare(initial.clone());
         assert_eq!(cp.messages.len(), 7);
         let mut input = cp.messages.clone();
-        cp.todo.remind(&mut input, Some("浏览器"), "");
+        cp.context.remind(&mut input, Some("浏览器"), "");
         assert_eq!(json!(input).to_string().matches("未找到").count(), 1);
         cp.receive("继续", None);
-        assert!(cp.todo.omni_receipts.is_empty());
+        assert!(cp.context.omni_receipts.is_empty());
         cp.prepare(initial);
         assert_eq!(cp.messages.len(), 8);
     }
@@ -680,7 +647,7 @@ mod tests {
             cp.messages.push(json!({"role":"tool","tool_call_id":i,"content":i.to_string()}));
         }
         assert_eq!(cp.messages[3]["content"], "0");
-        cp.release_task();
+        cp = LiveCheckpoint::default();
         assert!(cp.messages.is_empty());
     }
 
@@ -699,7 +666,8 @@ mod tests {
             .push(json!({"role":"tool","tool_call_id":"a","content":"receipt"}));
         cp.receive("用户已挪动标题", None);
         cp.prepare(initial.clone());
-        assert_eq!(cp.messages[..2], initial[..]);
+        assert_eq!(cp.messages[0], initial[0]);
+        assert_eq!(cp.messages[1], json!({"role":"user","content":"本轮目标（模型理解）　initial"}));
         assert_eq!(cp.messages[3]["content"], "receipt");
         assert_eq!(cp.messages[4]["tool_call_id"], "b");
         assert!(

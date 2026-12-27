@@ -67,6 +67,7 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
+    tools.retain(|tool| tool["function"]["name"] != "note");
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
@@ -110,7 +111,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                 p["steps"]["items"]["properties"]["hold_ms"] = super::hold_ms_schema();
                 p["observe"]["description"] = json!("批次结束后的窗口观察，参数同 observe。");
                 p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
-                p["responsive"] = super::live_todo::responsive_schema();
+                p["responsive"] = super::live_input::responsive_schema();
             }
             Some("find_text") => f["description"] = json!("识别当前截图中的文字，返回每行文字、中心和边界框，单位为截图像素。"),
             Some("zoom") => {
@@ -125,11 +126,6 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                         json!("裁剪区域。window 用完整截图像素，其他来源按原图 0..1000 归一化。");
                 }
                 f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
-            }
-            Some("note") => {
-                f["description"] = json!("记录跨窗口保留的事实和来源。clear_references=true 解除对照图。");
-                f["parameters"]["properties"]["clear_references"] = json!({"type":"boolean"});
-                f["parameters"]["required"] = json!([]);
             }
             Some("read_text") => {
                 f["parameters"]["required"] = json!([]);
@@ -201,7 +197,7 @@ mod tests {
         assert!(has(&menu, "browser_tab"));
         cp.loaded_tools.insert("qr_make".into());
         assert!(has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
-        cp.release_task();
+        cp = LiveCheckpoint::default();
         assert!(!has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
         assert!(cp.loaded_tools.is_empty());
     }

@@ -15,13 +15,9 @@ export type Edit =
   | { op: "add"; shape: Shape }
   | { op: "clear" | "undo" }
   | { op: "pin" | "remove"; id: string };
-export type Task = {
-  id: string; app: string; objective: string; phase: string; question: string;
-  revision: number; result: string; steps: string[];
-};
 export type View = {
-  session: number; sequence: number; current: string | null;
-  feedback: string; tasks: Task[]; question: string; pending: number;
+  session: number; sequence: number; objective: string; phase: string | null;
+  feedback: string; result: string; question: string;
   dispatch_held: boolean; activity: "waiting" | "working";
   board: Board;
 };

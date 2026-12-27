@@ -20,7 +20,7 @@ pub(super) struct Catalog {
 
 impl Catalog {
     // Only publish the page after web_image has revalidated it at both ends.
-    pub fn remember(&self, deliveries: &mut super::live_todo::Deliveries) {
+    pub fn remember(&self, deliveries: &mut super::live_input::Deliveries) {
         deliveries.page(&self.browser, &json!({"url":self.page,"title":self.title}));
     }
 
@@ -233,7 +233,7 @@ mod tests {
         let w = WindowTarget { pid: 21, id: 5 };
         let mut page = json!({"url":"https://www.starbucks.com.cn/","title":"星巴克","images":[{"url":"a"},{"url":"b"}]});
         let c = Catalog::build(w, "Chrome", &page, 2, 15).unwrap();
-        let mut deliveries = super::super::live_todo::Deliveries::default();
+        let mut deliveries = super::super::live_input::Deliveries::default();
         c.remember(&mut deliveries);
         assert!(
             deliveries

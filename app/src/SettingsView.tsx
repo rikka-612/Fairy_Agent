@@ -127,7 +127,7 @@ function LiveSettings() {
             onClick={() => { setPicked(model); setError(""); }}>{videos[model]}</button>
         ))}
       </div>
-      <div className="mail-hint">Fairy Live 会把语音和画面发给所选模型。更改在下次打开 Live 时生效。</div>
+      <div className="mail-hint">Live 会把语音和画面发给所选模型。切换后，在浮条的「⋯」里选择「退出 Live」，下次进入时生效。普通聊天的语音转文字不受影响。</div>
       <LiveKeyEditor key={video} status={status} model={video} busy={busy} update={update} />
     </section>
     <section className="wx-card">

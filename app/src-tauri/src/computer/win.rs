@@ -673,6 +673,35 @@ fn with_uia<T>(read: impl FnOnce(&IUIAutomation) -> windows::core::Result<T>) ->
     }
 }
 
+// Read native tab items in any window. Do not expose the contents of background tabs.
+pub(super) fn tab_summary(target: WindowTarget) -> Option<String> {
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_NamePropertyId,
+        UIA_SelectionItemIsSelectedPropertyId, UIA_TabItemControlTypeId,
+    };
+    if target.is_desktop() { return None; }
+    with_uia(|uia| unsafe {
+        let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.AddProperty(UIA_NamePropertyId)?;
+        cache.AddProperty(UIA_SelectionItemIsSelectedPropertyId)?;
+        let tabs = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &tabs, &cache)?;
+        let count = items.Length()?;
+        if count == 0 { return Ok(None); }
+        let selected = (0..count).filter_map(|i| {
+            let el = items.GetElement(i).ok()?;
+            let flag = el.GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId).ok()?;
+            if !bool::try_from(&flag).ok()? { return None; }
+            Some(el.CachedName().ok()?.to_string())
+        }).collect::<Vec<_>>();
+        let mut text = format!("检测到 {count} 个标签项");
+        if !selected.is_empty() { text.push_str(&format!("，选中「{}」", selected.join("、"))); }
+        Ok(Some(text))
+    }).ok().flatten()
+}
+
 // Live uses screen coordinates. Read the target HWND itself (including owned
 // popups) and cache the visible controls in one UIA query without driver tokens.
 pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observation, String> {

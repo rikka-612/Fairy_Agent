@@ -27,7 +27,6 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Images {
     pub(super) task: usize,
-    pub(super) sources: Vec<usize>,
     next: u64,
     list: VecDeque<Entry>,
     pub(super) views: super::live_memory::Views,
@@ -74,7 +73,7 @@ impl Images {
     }
     pub(super) fn describe(&self) -> String {
         let mut out = String::new();
-        for e in self.list.iter().filter(|e| e.task == self.task || self.sources.contains(&e.task)) {
+        for e in self.list.iter().filter(|e| e.task == self.task) {
             if out.is_empty() { out.push_str("已有图片（按取得顺序，编号不变）"); }
             out.push_str(&format!("\n{} [{}] ", e.id, e.origin));
             if let Some(label) = &e.label {
@@ -475,7 +474,7 @@ mod tests {
         images.set_label(&id, "侧面图");
         images.task = 2;
         assert!(images.describe().is_empty());
-        images.sources.push(1);
+        images.task = 1;
         let list = images.describe();
         assert!(list.contains("img1 [web] \"侧面图\" 300×400\nimg2 [web] 600×800"));
         assert!(!list.contains("旧名"));

@@ -88,46 +88,6 @@ impl Host {
     }
 }
 
-pub(crate) fn append_memo(app: &AppHandle, key: &str, goal: &str, resources: &mut String) {
-    let service = app.state::<Service>();
-    let host = service.0.lock().unwrap();
-    if let Some(s) = host.session.as_ref().filter(|s| s.matches_run(key)) {
-        // The memo can arrive after the first action. Keep the original goal
-        // in its user turn rather than repeating it after the receipts.
-        let memo = s.current_memo().iter().map(String::as_str)
-            .filter(|line| *line != goal).collect::<Vec<_>>();
-        if !memo.is_empty() {
-            resources.push_str(&format!("\n会话备忘录\n{}", memo.join("\n")));
-        }
-    }
-}
-
-// The event being processed stays at the front until its result is applied.
-async fn maintain_memo(app: AppHandle, session: u64, mut input: serde_json::Value) {
-    let st = app.state::<App>();
-    let service = app.state::<Service>();
-    loop {
-        let cfg = st.turn_cfg.lock().unwrap().clone();
-        let started = std::time::Instant::now();
-        let messages = vec![
-            json!({"role":"system","content":r#"维护跨轮备忘录，只转述用户亲口或打字提出、尚待完成的要求。把本轮补充和更正合入旧要求，保留未变的部分和用户给出的具体线索、名称、限制。尽量沿用原话，别解释意图或添加猜测、确认步骤和建议。执行报告与回执只用来移除已完成的事项。返回 JSON {"memo":["任务及要求"]}，无待办为 {"memo":[]}。"#}),
-            json!({"role":"user","content":input.to_string()}),
-        ];
-        let next = st.llm.complete_json(&cfg, &cfg.model, messages).await
-            .and_then(|mut v| serde_json::from_value(v["memo"].take()).ok());
-        let ok = next.is_some();
-        let mut host = service.0.lock().unwrap();
-        let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
-        s.finish_memo(next);
-        service.1.notify_waiters();
-        Trace::session(session).record("memo_updated", json!({
-            "ok":ok,"duration_ms":started.elapsed().as_millis()
-        }), || json!({"event":input["变化"],"memo":s.memo}));
-        let Some(next) = s.memo_input() else { return };
-        input = next;
-    }
-}
-
 /// Ask for a different route inside the same job. Only the executor can act;
 /// this advice cannot replace the user's goal or enqueue another job.
 pub(crate) async fn replan(
@@ -175,32 +135,28 @@ fn transact(
     update: impl FnOnce(&mut Session) -> Result<(), String>,
 ) -> Result<View, String> {
     let service = app.state::<Service>();
-    let (view, run, memo) = {
+    let (view, run) = {
         let mut host = service.0.lock().unwrap();
         let s = host
             .session
             .as_mut()
             .filter(|s| s.id == session)
             .ok_or("协作会话已结束")?;
-        let idle = s.memo_events.is_empty();
         update(s)?;
         let run = s.poll();
         let view = s.view();
         #[cfg(windows)]
         shell::BUSY.store(
             matches!(view.activity, session::Activity::Working)
-                && view.executing.is_none()
+                && s.running.is_none()
                 && app.get_webview_window("live-bar").is_some(),
             std::sync::atomic::Ordering::Release,
         );
-        (view, run, if idle { s.memo_input() } else { None })
+        (view, run)
     };
     service.1.notify_waiters();
     let _ = app.emit("live:state", &view);
     dispatch(app, session, run);
-    if let Some(input) = memo {
-        tauri::async_runtime::spawn(maintain_memo(app.clone(), session, input));
-    }
     Ok(view)
 }
 
@@ -427,8 +383,8 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
                 _=>Err("provider")
             },
             Some(())=st.llm.system_one(&cfg, Trace::session(session).request(id),
-                &[("proposal", "结合对话和当前任务，用户这句原话可以完整地作为交给 Fairy 的独立新桌面任务吗？")], "是",
-                || Some(input.context.clone())) => Ok(json!({"create":[input.context["speech"]]}).to_string()),
+                &[("proposal", "结合对话和当前操作，用户这句原话可以直接表达完整的桌面操作目标吗？")], "是",
+                || Some(input.context.clone())) => Ok(json!({"goal":input.context["speech"]}).to_string()),
         };
         let mut outcome = (None, None);
         if transact(&app, session, |s| {
@@ -552,10 +508,6 @@ pub(crate) fn scrolled(app: &AppHandle, key: &str, window: computer::WindowTarge
 
 pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
     update_run(app, key, |s| s.step(key, label, ok));
-}
-
-pub(crate) fn progress(app: &AppHandle, key: &str, text: &str) {
-    update_run(app, key, |s| s.progress(text));
 }
 
 #[cfg(any(windows, target_os = "macos"))]

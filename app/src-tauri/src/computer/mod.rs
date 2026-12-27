@@ -21,7 +21,7 @@ mod ask;
 pub(crate) mod browser_route;
 use browser_route::Route;
 mod live_adapter;
-pub(crate) mod live_todo;
+pub(crate) mod live_input;
 #[cfg(any(windows, target_os = "macos"))]
 mod image_asset;
 #[cfg(any(windows, target_os = "macos"))]
@@ -1430,7 +1430,7 @@ async fn execute_loop(
     let trace = crate::live::trace::Trace::run(is_live.then_some(task_id));
     use crate::live::trace::window as trace_window;
     let root = checkpoint.window.filter(|_| is_live);
-    let mut previous_click = checkpoint.todo.omni_receipts.last()
+    let mut previous_click = checkpoint.context.omni_receipts.last()
         .filter(|r| !checkpoint.requested && r["ok"] == true && r["control"].is_object())
         .map(|r| json!({"用户要求":goal,"control":r["control"]}));
     #[cfg(windows)]
@@ -1459,7 +1459,7 @@ async fn execute_loop(
     let launch_preview = checkpoint.launch_preview;
     let mut include_frame = true;
     let mut refresh = root.filter(|&w| checkpoint.pending_batch.is_some()
-        || !checkpoint.requested && !checkpoint.todo.omni_receipts.is_empty()
+        || !checkpoint.requested && !checkpoint.context.omni_receipts.is_empty()
         || crate::live::marks(app, task_id, w).is_some())
         .map(|_| LiveCheckpoint::observe(checkpoint.generation, target_app));
     let mut msgs = &mut checkpoint.messages;
@@ -1655,13 +1655,13 @@ async fn execute_loop(
             }
             if let Some(mut early) = parallel.take_if(|p| p.ready(trace)) {
                 early.for_review |= dialog || snapshot.is_none();
-                if let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await {
+                if let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.context.omni_receipts).await {
                     previous_click = None;
                     return observer.unguided(output);
                 }
             }
             let mut input = if is_live {
-                live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
+                live_prompt::project(msgs, trace, snapshot, checkpoint.context.responsive,
                     Some((&checkpoint.edits, target_app)))
             } else {msgs.clone()};
             if is_live {
@@ -1728,14 +1728,13 @@ async fn execute_loop(
                     resources.push_str(&titles.take().unwrap_or_else(||platform::window_choices(goal)));
                 }
                 checkpoint.requested = true;
-                checkpoint.memory.project(&mut input, &mut resources, trace);
-                crate::live::append_memo(app, task_id, goal, &mut resources);
-                checkpoint.todo.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
+                checkpoint.memory.project(&mut input, trace);
+                checkpoint.context.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
             }
             let menu = if is_live {
                 live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
             } else { round_tools.clone() };
-            let responsive = is_live && checkpoint.todo.responsive;
+            let responsive = is_live && checkpoint.context.responsive;
             if is_live {
                 let cfg = st.turn_cfg.lock().unwrap().clone();
                 let chatgpt = llm::Llm::chatgpt_ready();
@@ -1748,8 +1747,7 @@ async fn execute_loop(
                     "slot": "agent", "scripts_enabled":false, "configured_model": cfg.agent_model, "chatgpt_ready": chatgpt,
                     "tool_count":menu.as_array().map(Vec::len),
                     "requested_effort": effort, "responsive": responsive, "message_count": input.len(),
-                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": menu,
-                    "todo": checkpoint.todo}));
+                }), || json!({"messages": crate::live::trace::model_messages(&input), "tools": menu}));
                 let mut job=live_stream::Flight::start(app.clone(),task_id.to_owned(),checkpoint.generation,round,
                     input,menu,sink.clone(),responsive);
                 let previous = last_plan.replace(msgs.len());
@@ -1837,11 +1835,9 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
-                    let status = checkpoint.todo.items.phase();
-                    let answer = checkpoint.todo.items.summary(Some(answer));
-                    trace.record("finish_reported", json!({"status":status,"direct":true}),
-                        || json!({"summary":answer,"todo":checkpoint.todo}));
-                    return Ok(answer);
+                    trace.record("finish_reported", json!({"status":"done","direct":true}),
+                        || json!({"summary":answer}));
+                    return Ok(answer.to_owned());
                 }
                 let verdict = progress.review(answer)?;
                 let Some(hint) = verdict else { return Ok(answer.to_string()) };
@@ -1866,7 +1862,7 @@ async fn execute_loop(
                 let model_started=started;
                 failures = 0;
                 if !automatic_read && resume.is_none() {
-                    if is_live { checkpoint.todo.pace(&calls); }
+                    if is_live { checkpoint.context.pace(&calls); }
                     msgs.push(llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items));
                     observer.ahead.start(&st, &calls, &msgs, &round_tools);
                 }
@@ -2164,14 +2160,12 @@ async fn execute_loop(
                         "finish" => {
                             let summary = args["summary"].as_str().unwrap_or("").trim();
                             if is_live {
-                                let status = checkpoint.todo.items.phase();
-                                let text = checkpoint.todo.items.summary(Some(summary));
                                 finish_step(true, started.elapsed().as_millis() as u64);
-                                terminal(true, &text);
+                                terminal(true, summary);
                                 step.reply(msgs, "本轮已结束。");
-                                trace.record("finish_reported", json!({"id": c.id, "status":status}),
-                                    || json!({"summary": text, "todo":checkpoint.todo}));
-                                return Ok(text);
+                                trace.record("finish_reported", json!({"id":c.id,"status":"done"}),
+                                    || json!({"summary":summary}));
+                                return Ok(summary.to_owned());
                             }
                             let verdict = progress.review(summary);
                             finish_step(matches!(verdict, Ok(None)), started.elapsed().as_millis() as u64);
@@ -2831,8 +2825,7 @@ async fn execute_loop(
                         },
                         "note" => {
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
-                            if is_live { checkpoint.memory.note(&text, args["clear_references"] == true) }
-                            else if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
+                            if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
                         crate::kit::MORE if is_live => {
                             let names: Vec<_> = args["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
@@ -2870,7 +2863,7 @@ async fn execute_loop(
                             let receipts=msgs.iter().rev().filter(|m|m["role"]=="tool")
                                 .filter_map(|m|m["content"].as_str()).take(6)
                                 .map(|s|s.chars().take(450).collect::<String>()).collect::<Vec<_>>();
-                            let input=json!({"goal":goal,"todo":checkpoint.todo,"app":target_app,"obstacle":args["obstacle"],"latest_first":receipts});
+                            let input=json!({"goal":goal,"app":target_app,"obstacle":args["obstacle"],"latest_first":receipts});
                             trace.record("replan_started",json!({"requested":true}), || input.clone());
                             tokio::select!{
                                 advice=crate::live::replan(app,input,trace)=>match advice {
@@ -3089,7 +3082,7 @@ async fn execute_loop(
                             break;
                         };
                         if final_reply {
-                            checkpoint.todo.pace(&ext.calls);
+                            checkpoint.context.pace(&ext.calls);
                             flight.take();
                             tail_read = ext.readback(step.number);
                         }
