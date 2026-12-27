@@ -262,7 +262,7 @@ pub(super) const COLLABORATION: &str = "你和执行 Agent（Terra）共同完�
 Terra 具备更丰富的桌面操作和应用工具。它可以读取窗口控件、放大局部画面、通过控件标识或截图像素定位目标，沿连续多点轨迹精细拖动，并批量执行多个操作。它还可以通过可用的应用工具直接读写 Word、Excel、PowerPoint 文档，处理网页内容、图片和文件。
 对于需要精细操作、复杂规划或大量连续步骤的工作，Terra 可能以更少的交互完成任务，取得更好的结果。
 Terra 每轮观察和思考通常需要数秒，实时响应能力较弱。它思考期间画面可能已经改变，依赖旧画面位置或时机的方案可能失效。
-并行分析时，你能收到 Terra 的建议、预写或接手请求。交接前 Terra 不会操作桌面。";
+并行分析时，你能收到 Terra 的建议和预写。由 Terra 决定是否接手。接手前你仍可继续观察和操作，Terra 不会同时操作桌面。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -502,9 +502,17 @@ pub(super) fn message_text(output: &Value) -> String {
 pub(crate) struct Report {
     #[serde(default, rename = "progress")]
     pub result: String,
-    pub delegate: Option<String>,
+    ask_terra: Option<String>,
+    #[serde(skip)]
+    pub takeover: Option<String>,
     pub question: Option<String>,
     finish: Option<String>,
+}
+
+impl Report {
+    pub(crate) fn transfer(reason: String, progress: String) -> Self {
+        Self { takeover: Some(reason), result: progress, ..Default::default() }
+    }
 }
 
 fn final_message(output: &Value) -> Option<String> {
@@ -623,10 +631,10 @@ pub(super) fn name_counts(state: &Value) -> Value {
 pub(super) fn local_settings(state: &Value) -> Value {
     let mut tools = desktop_tools();
     tools.push(json!({"type":"function","function":{
-        "name":"update_tasks","description":"更新任务进度、向用户提问、报告完成结果，或将任务交给执行 Agent 接手。",
+        "name":"update_tasks","description":"更新任务进度、向 Terra 求助、向用户提问或报告完成结果。",
         "parameters":{"type":"object","properties":{
             "progress":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
-            "delegate":{"type":"string","description":"交接事项。结束你的连续观察和操作，由执行 Agent 接手。它也可以另行委托你根据画面条件执行一次指定动作。"},
+            "ask_terra":{"type":"string","description":"向 Terra 说明进展、困难或希望得到的协助。求助不交出操作权，Terra 可回建议或决定接手。"},
             "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
             "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
         }}
@@ -634,16 +642,11 @@ pub(super) fn local_settings(state: &Value) -> Value {
     visual_settings(
         format!("你是 Fairy，正在操作当前窗口。{COORDINATES}{}每次会收到回执和新画面。\
             {COLLABORATION}\n\
-            你可以根据当前阶段的目标、双方的能力和画面变化速度，随时调整分工。\n\
-            画面和目标稳定，Terra 能通过批量操作、精细操作或应用工具更高效完成时，优先交给 Terra。\n\
-            画面会自行变化、错过时机就无法补做，且你能执行下一步时，优先保留操作权，结合 Terra 的建议和最新画面行动。\n\
-            Terra 的单次思考耗时较长，但你连续多轮操作和尝试所需的总时间也可能更长。\n\
+            你可用 update_tasks 的 ask_terra 向 Terra 求助。消息会随新画面和操作记录交给它。它的回复可能基于较早的画面。\n\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和最新画面，判断之前的操作是否取得了预期进展。\n\
-            当操作反复没有达到预期效果、复核发现结果不符，或者你难以通过现有工具实现目标时，重新评估双方的分工。考虑 Terra 是否拥有更合适的操作能力，以及继续自行尝试和交给 Terra 各自需要的时间。\n\
-            即使你已经开始执行，也可以随时交接。你无需等待 Terra 返回并行分析结果，也无需先证明自己无法完成。\n\
-            交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
-            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 progress 更新进度，question 向用户提问并等待回答，delegate 交给 Terra，finish 报告完成结果。", click_hint()),
+            文字里的操作不会执行。\n任务上下文：{state}\n\
+            对照用户原话和当前画面判断整项任务的进展。此处不播放语音。update_tasks 的 progress 更新进度，question 向用户提问并等待回答，finish 报告完成结果。", click_hint()),
         Value::Array(tools),
     )
 }
@@ -662,6 +665,13 @@ fn condition_met(output: &Value) -> Result<bool, String> {
         "0" => Ok(false),
         expired if expired.starts_with('2') => Err(format!("委托条件已失效，未执行动作。实时模型返回：{expired}")),
         _ => Err(format!("未收到画面条件的判断，动作未执行。实时模型返回：{text}")),
+    }
+}
+
+fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
+    if let Some(note) = state.get("执行 Agent 的消息和预写（尚未执行）") {
+        trace.record("executor_parallel_shared", json!({"route":route,"age_ms":note["请求发起距今毫秒"]}),
+            || note["内容"].clone());
     }
 }
 
@@ -701,6 +711,9 @@ pub(crate) async fn local(
                 socket.write(&Gemini::receipt(&id, &json!("update_tasks"), &json!({"progress":progress}))).await?;
             }
         }
+        if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+            return Ok(Report::transfer(reason, progress));
+        }
         frame_index += 1;
         let start = std::time::Instant::now();
         let resumed = session.is_some();
@@ -730,8 +743,8 @@ pub(crate) async fn local(
         })?;
         let capture_ms = capture.elapsed().as_millis();
         let dimensions = frame.dimensions();
-        let (settings, names) = if delegated.is_some() {
-            (watch_settings(goal), Value::Null)
+        let (settings, names, mut state) = if delegated.is_some() {
+            (watch_settings(goal), Value::Null, Value::Null)
         } else {
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
             if let Some(ms) = last_frame_ms {
@@ -740,22 +753,27 @@ pub(crate) async fn local(
             add_user_context(&app.state::<live::Service>(), key, &mut state);
             #[cfg(windows)]
             { state["当前前台窗口"] = json!(desktop.foreground_info()); }
-            desktop.share_plan(app, key, &mut state, &image).await;
+            if let Some(plan) = &mut desktop.parallel {
+                if let Some(reason) = plan.collect(trace).await {
+                    return Ok(Report::transfer(reason, progress));
+                }
+                plan.share(app, key, &mut state, &image);
+            }
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
                 "memo_lines":state["会话备忘录"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"progress":progress}));
-            (local_settings(&state), name_counts(&state))
+            (local_settings(&state), name_counts(&state), state)
         };
-        progress.clear();
         errors.clear();
         tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
             result = socket.visual(&settings, &image) => result?,
         }
         let sent = std::time::Instant::now();
+        trace_plan(trace, &state, "frame");
         trace.event(
             "omni_frame_sent",
             json!({"index":frame_index,"target":live::trace::window(Some(target)),
@@ -769,7 +787,23 @@ pub(crate) async fn local(
         let preconnect = !reuse && socket.gemini.is_some();
         let response = loop {
             let mut event = tokio::select! {
+                biased;
                 _ = until_stopped(stop) => return Err("已停止".into()),
+                decision = async { desktop.parallel.as_mut().unwrap().receive(trace).await }, if desktop.parallel.is_some() => {
+                    if let Some(reason) = decision {
+                        return Ok(Report::transfer(reason, progress));
+                    }
+                    // A persistent Gemini turn can receive context while still generating.
+                    // Qwen's next independent turn will receive the same draft with its image.
+                    if let Some(gemini) = &mut socket.gemini {
+                        desktop.parallel.as_ref().unwrap().update(&mut state);
+                        if let Some(update) = gemini.visual_update(&local_settings(&state)["session"]) {
+                            socket.write(&update).await?;
+                            trace_plan(trace, &state, "context_update");
+                        }
+                    }
+                    continue;
+                }
                 value = &mut connecting, if preconnect && ready.is_none() => {
                     ready = Some(value);
                     continue;
@@ -812,20 +846,32 @@ pub(crate) async fn local(
             if item["type"] != "function_call" {
                 continue;
             }
+            if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+                return Ok(Report::transfer(reason, progress));
+            }
             let result = if item["name"] == "update_tasks" {
                 match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
                     Ok(report) => {
-                        if report.question.is_some() || report.delegate.as_ref().is_some_and(|task| !task.trim().is_empty()) {
+                        if report.question.is_some() {
                             return Ok(report);
                         }
                         if let Some(result) = report.finish {
                             review = Some((result, read.map(|r| r.jpeg), Some(item["call_id"].clone())));
                             break;
                         }
-                        live::step(app, key, &report.result, None);
-                        live::step(app, key, &report.result, Some(true));
-                        progress = report.result;
-                        json!({"ok":true,"progress":progress})
+                        let mut receipt = json!({"ok":true});
+                        if let Some(question) = report.ask_terra {
+                            trace.record("omni_ask_terra", json!({"index":frame_index}), || json!({"message":question}));
+                            desktop.parallel.as_mut().unwrap().ask(question);
+                            receipt["ask_terra"] = json!("已排队，实时模型仍可操作");
+                        }
+                        if !report.result.is_empty() {
+                            live::step(app, key, &report.result, None);
+                            live::step(app, key, &report.result, Some(true));
+                            progress = report.result;
+                            receipt["progress"] = json!(progress);
+                        }
+                        receipt
                     }
                     Err(e) => json!({"tool":item["name"],"error":e.to_string()}),
                 }
@@ -1014,6 +1060,24 @@ mod tests {
             changed["session"]["instructions"]);
         assert!(update.get("setup").is_none());
         assert!(Gemini::default().visual_update(&changed["session"]).unwrap().get("setup").is_some());
+    }
+
+    #[test]
+    fn advice_updates_the_running_visual_turn_without_resetting_pending_calls() {
+        let mut g = Gemini::default();
+        let mut state = visual_state("继续当前任务", &[], &Value::Null, "", &[]);
+        assert!(g.visual_update(&local_settings(&state)["session"]).unwrap().get("setup").is_some());
+        g.receive(json!({"toolCall":{"functionCalls":[{
+            "id":"a","name":"update_tasks","args":{"ask_terra":"当前目标在哪里"}
+        }]}}));
+        state["执行 Agent 的消息和预写（尚未执行）"] = json!({"内容":{"text":"目标已移动"}});
+        let update = g.visual_update(&local_settings(&state)["session"]).unwrap();
+        assert!(update["contextUpdate"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap().contains("目标已移动"));
+        assert!(update.get("clientContent").is_none());
+        g.receive(json!({"serverContent":{"turnComplete":true}}));
+        let event = g.events.pop_front().unwrap();
+        assert_eq!(event["response"]["output"][0]["call_id"], "a");
+        assert_eq!(event["response"]["output"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -1218,21 +1282,23 @@ mod tests {
     }
 
     #[test]
-    fn visual_messages_can_ask_finish_or_handoff_without_a_progress_update() {
+    fn visual_messages_can_request_help_but_cannot_grant_control() {
         let settings = local_settings(&json!({}));
         let update = settings["session"]["tools"].as_array().unwrap().iter()
             .find(|t| t["function"]["name"] == "update_tasks").unwrap();
         let params = &update["function"]["parameters"];
         assert!(params.get("required").is_none());
-        for field in ["progress", "delegate", "question", "finish"] {
+        for field in ["progress", "ask_terra", "question", "finish"] {
             assert_eq!(params["properties"][field]["type"], "string");
         }
         assert!(params["properties"].get("handoff").is_none());
         let progress: Report = serde_json::from_value(json!({"progress":"等画面更新"})).unwrap();
         assert_eq!(progress.result, "等画面更新");
-        assert!(progress.delegate.is_none());
-        let request: Report = serde_json::from_value(json!({"progress":"已打开","delegate":"整理文档"})).unwrap();
-        assert_eq!(request.delegate.as_deref(), Some("整理文档"));
+        assert!(params["properties"].get("delegate").is_none());
+        assert!(progress.takeover.is_none());
+        let request: Report = serde_json::from_value(json!({"progress":"已打开","ask_terra":"整理文档","delegate":"旧字段","takeover":"不可越权"})).unwrap();
+        assert_eq!(request.ask_terra.as_deref(), Some("整理文档"));
+        assert!(request.takeover.is_none());
         let ask: Report = serde_json::from_value(json!({"question":"发给哪位同事"})).unwrap();
         assert_eq!(ask.question.as_deref(), Some("发给哪位同事"));
         assert!(ask.finish.is_none());

@@ -16,7 +16,8 @@ enum Action { Pause, Resume, Cancel }
 struct Decision {
     #[serde(skip)]
     direct: realtime::Direct,
-    realtime_control: Option<bool>,
+    #[serde(skip)]
+    start_live: bool,
     answer: Option<bool>,
     responsive: Option<bool>,
     action: Option<Action>,
@@ -70,9 +71,7 @@ impl Dialogue {
 
 fn parse(raw: &str) -> Option<Decision> {
     let raw = raw.trim().trim_start_matches("```json").trim_matches('`').trim();
-    let mut d: Decision = serde_json::from_str(raw).ok()?;
-    d.realtime_control = None;
-    Some(d)
+    serde_json::from_str(raw).ok()
 }
 
 impl Session {
@@ -210,7 +209,7 @@ impl Session {
             let mut turn = self.dialogue.queue.pop_front().unwrap();
             let id = turn.id;
             turn.ready.retain(|d| d.action.is_some() || !d.changes.is_empty() || !d.reply.trim().is_empty()
-                || !d.direct.calls.is_empty() || d.realtime_control.is_some());
+                || !d.direct.calls.is_empty());
             if !turn.ready.is_empty() {
                 let source = if turn.recording == "keyboard" { "键盘输入" } else { "语音转写，可能存在识别错误" };
                 self.dialogue.user_history.push(json!({"turn":id,"source":source,"text":turn.text}));
@@ -229,7 +228,7 @@ impl Session {
 
     fn apply_voice(&mut self, mut d: Decision, turn: &mut Final) -> Option<String> {
         let current = self.current().map(|j| j.id);
-        if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() && d.realtime_control.is_none() {
+        if d.changes.is_empty() && d.action.is_none() && !d.direct.calls.is_empty() {
             if let Some(task) = d.direct.calls.iter().find_map(|call| call.reply_to_task) {
                 d.changes.task = Some(task);
                 d.changes.add.push(turn.text.clone());
@@ -237,12 +236,12 @@ impl Session {
                 d.changes.create.push(turn.text.clone());
             }
             d.direct.standalone = !d.direct.calls.iter().any(|call| call.multi_step_task);
-            d.realtime_control = Some(!d.direct.standalone);
+            d.start_live = !d.direct.standalone;
         }
         if let (Some(Action::Resume), Some(id)) = (d.action, d.changes.task) {
             d.changes.order.insert(0, id);
         }
-        let task = if !d.changes.is_empty() || d.action == Some(Action::Resume) || d.realtime_control.is_some() {
+        let task = if !d.changes.is_empty() || d.action == Some(Action::Resume) {
             let id = match self.queue_goal(d.changes, turn.target, d.responsive) {
                 Ok(id) => id,
                 Err(error) => {
@@ -251,7 +250,7 @@ impl Session {
                 }
             };
             if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
-                if let Some(omni) = d.realtime_control { j.omni = omni; }
+                if d.start_live { j.omni = true; }
                 if let Some(answer) = d.answer { j.answer = answer; }
             }
             if self.current().is_some_and(|j| j.id == id) && let Some(line) = self.inbox.as_mut() {
@@ -305,11 +304,10 @@ fn omni_settings() -> Value {
     });
     tools.push(json!({"type":"function","function":{
         "name":"update_tasks",
-        "description":"创建、调整或交接任务，可指代画面内容。返回任务状态。",
+        "description":"创建或调整任务，可指代画面内容。返回任务状态。",
         "parameters":{"type":"object","properties":{
             "create":list("新任务要求","string"),
             "answer":{"type":"boolean","description":"用户确实提出问题、需要执行后回答时为 true。将任务结果作为答复。"},
-            "realtime_control":{"type":"boolean","description":"true 由你持续看图操作，false 交给 Terra。省略时已有任务沿用原执行者，新任务由 Terra 处理。"},
             "task":{"type":"integer","description":"current 或 other_tasks 中的 task 编号"},
             "responsive":crate::computer::live_todo::responsive_schema(),
             "add":list("追加到 task 的新要求，含已完成任务的后续操作","string"),
@@ -406,14 +404,15 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
                 }
                 Ok(None) if item["name"] == "update_tasks" => {
                     let args = item["arguments"].as_str().unwrap_or_default();
-                    let Ok(d) = serde_json::from_str::<Decision>(args) else {
+                    let Ok(mut d) = serde_json::from_str::<Decision>(args) else {
                         receipts.push((&item["call_id"], Some(json!({"error":"任务参数无效"}))));
                         continue;
                     };
-                    if d.action.is_none() && d.changes.is_empty() && d.realtime_control.is_none() {
+                    if d.action.is_none() && d.changes.is_empty() {
                         receipts.push((&item["call_id"], Some(json!({"error":"没有任务变化"}))));
                         continue;
                     }
+                    d.start_live = !d.changes.create.is_empty();
                     decisions.push(d);
                     None
                 }
@@ -530,7 +529,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy。{}{}{}通过 update_tasks 调整任务、交接，也可和桌面动作在同一轮调用。multi_step_task 表示整项任务是否需要多步。realtime_control 表示任务由谁操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COORDINATES, realtime::click_hint(), realtime::COLLABORATION);
+            let next = format!("你是 Fairy。{}{}{}通过 update_tasks 创建或调整任务，也可和桌面动作在同一轮调用。新建任务时你继续看图操作，Terra 并行分析。multi_step_task 表示整项任务是否需要多步。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::COORDINATES, realtime::click_hint(), realtime::COLLABORATION);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -664,7 +663,7 @@ pub(crate) async fn omni(
             s.speaking = false;
             if !decisions.is_empty() {
                 #[cfg(any(windows, target_os = "macos"))]
-                if decisions.iter().any(|d| !d.changes.is_empty() && d.realtime_control != Some(true)) {
+                if decisions.iter().any(|d| !d.changes.is_empty() && !d.start_live) {
                     s.prepare_voice(app, &text, false);
                 }
                 s.queue_turn(id, text, turn.target, decisions);
@@ -826,7 +825,7 @@ mod tests {
                     let name = t["function"]["name"].as_str().unwrap();
                     let props = &t["function"]["parameters"]["properties"];
                     if name == "update_tasks" {
-                        assert_eq!(props["realtime_control"]["type"] == "boolean", voice);
+                        assert!(props.get("realtime_control").is_none());
                         assert_eq!(props["progress"]["type"] == "string", !voice);
                     } else {
                         assert_eq!(props["multi_step_task"]["type"] == "boolean", voice);
@@ -901,7 +900,7 @@ mod tests {
         s.queue_turn("mic","打开 Chrome，访问文档".into(),None,omni_output(&output).0);
         s.apply_ready();
         let run = s.poll().unwrap();
-        assert!(!run.direct.standalone && !run.omni);
+        assert!(!run.direct.standalone && run.omni);
         assert_eq!(run.direct.calls.len(), 1);
         assert_eq!(s.jobs.len(),1);
         let mut input = Vec::new();
@@ -976,10 +975,10 @@ mod tests {
     }
 
     #[test]
-    fn omni_can_return_the_same_goal_to_the_executor() {
+    fn speech_cannot_force_a_transfer_when_creating_or_editing_a_task() {
         let mut s = Session::new(17,"Edge".into());
         let window = crate::computer::WindowTarget {pid:2,id:4};
-        let local = omni_output(&call(r#"{"create":["看这行的进度"],"realtime_control":true}"#)).0;
+        let local = omni_output(&call(r#"{"create":["看这行的进度"],"realtime_control":false}"#)).0;
         s.queue_turn("mic","看进度".into(),Some(window),local);
         s.apply_ready();
         let run = s.poll().unwrap();
@@ -991,10 +990,18 @@ mod tests {
         assert!(run.stop.load(Ordering::SeqCst));
         s.finish(run,Err("已中断".into()));
         let agent = s.poll().unwrap();
-        assert!(!agent.omni);
+        assert!(agent.omni);
         assert_eq!(agent.goal,"看这行的进度\n比较结果");
         assert_eq!(agent.checkpoint.todo.task,1);
         assert_eq!(s.jobs.len(),1);
+    }
+
+    #[test]
+    fn changing_only_the_deprecated_owner_field_does_not_restart_the_writer() {
+        let output = call(r#"{"task":1,"realtime_control":false}"#);
+        let (updates, receipts) = omni_output(&output);
+        assert!(updates.is_empty());
+        assert_eq!(receipts[0].1.as_ref().unwrap()["error"], "没有任务变化");
     }
 
     #[test]

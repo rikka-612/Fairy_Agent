@@ -325,7 +325,7 @@ pub(crate) async fn run_live(
 // root, which can differ from the visible window when a dialog is open.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) struct OmniDesktop<'a> {
-    pub(super) parallel: Option<&'a mut live_stream::Parallel>,
+    pub(crate) parallel: Option<&'a mut live_stream::Parallel>,
     pub target: Option<WindowTarget>,
     pub(super) frame: Option<&'a Observation>,
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
@@ -337,12 +337,6 @@ pub(crate) struct OmniDesktop<'a> {
 
 #[cfg(any(target_os = "macos", windows))]
 impl OmniDesktop<'_> {
-    pub(crate) async fn share_plan(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str) {
-        if let Some(plan) = &mut self.parallel {
-            plan.share(app, key, state, image).await;
-        }
-    }
-
     pub(crate) async fn switch_app(
         &mut self,
         app: &AppHandle,
@@ -404,7 +398,14 @@ async fn run_omni(
     let direct = std::mem::take(&mut run.direct);
     let mut results = Vec::new();
     let mut observe = !direct.standalone && run.omni;
+    let trace = crate::live::trace::Trace::run(Some(&run.key));
     for call in direct.calls {
+        if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+            trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
+                || json!({"goal":run.goal,"terra_take_over":reason}));
+            run.checkpoint.todo.shared.push_str(&format!("\nTerra 接手说明：{reason}\n"));
+            return Ok(None);
+        }
         let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
         if !sent {
             observe = true;
@@ -413,22 +414,22 @@ async fn run_omni(
         results.push(result);
     }
     observe |= desktop.launch_submitted;
-    crate::live::trace::Trace::run(Some(&run.key)).event("omni_after_direct", json!({
+    trace.event("omni_after_direct", json!({
         "standalone":direct.standalone,"launch_submitted":desktop.launch_submitted,
         "next":if observe { "omni_frame" } else if direct.standalone { "completion" } else { "executor" },
         "target":crate::live::trace::window(desktop.target)}));
     if !observe && !direct.standalone { return Ok(None); }
     let completion = (!observe).then(|| results.join("\n"));
     let report = realtime::local(app, &run.key, &run.stop, &run.goal, None, completion, &mut desktop).await?;
-    crate::live::trace::Trace::run(Some(&run.key)).record("omni_decision",
-        json!({"handoff":report.delegate.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
-        || json!({"goal":run.goal,"result":report.result,"delegate":report.delegate,"question":report.question}));
+    trace.record("omni_decision",
+        json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
+        || json!({"goal":run.goal,"result":report.result,"terra_take_over":report.takeover,"question":report.question}));
     if let Some(question) = report.question {
         run.checkpoint.question = Some(question.clone());
         return Ok(Some(question));
     }
-    let Some(task) = report.delegate else { return Ok(Some(report.result)) };
-    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\n委托事项：{task}\n", report.result));
+    let Some(reason) = report.takeover else { return Ok(Some(report.result)) };
+    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\nTerra 接手说明：{reason}\n", report.result));
     Ok(None)
 }
 
@@ -444,12 +445,12 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni || !run.direct.calls.is_empty() {
         let mut switched = None;
-        if !run.direct.standalone {
-            let image = run.direct.calls.first().and_then(|call| call.read.as_ref())
+        let image = if run.direct.standalone { None } else {
+            run.direct.calls.first().and_then(|call| call.read.as_ref())
                 .map(|read| read.jpeg.clone())
-                .or_else(|| crate::live::vision(app)?.speech_frame(run.checkpoint.turn.focus?).ok().map(|v| v.0));
-            *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
-        }
+                .or_else(|| crate::live::vision(app)?.speech_frame(run.checkpoint.turn.focus?).ok().map(|v| v.0))
+        };
+        *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
         let outcome = run_omni(app, run, &mut switched, parallel.as_mut()).await;
         if let Some(draft) = parallel {
             draft.for_review |= outcome.is_err() || run.checkpoint.todo.omni_receipts.iter().any(|r| r["ok"] == false);
@@ -468,6 +469,11 @@ async fn run_segment(
             Ok(None) => {}
         }
         run.checkpoint.warmup = None;
+        if let Some(plan) = parallel {
+            for question in &plan.questions {
+                run.checkpoint.todo.shared.push_str(&format!("实时模型曾请求协助：{question}\n"));
+            }
+        }
         if run.omni { run.handoff(app)?; }
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
