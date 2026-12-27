@@ -25,7 +25,7 @@ It's a personal project. I use it every day, but expect rough edges.
 - **WeChat, QQ, mail and calendar.** Chat with Fairy and dispatch tasks from personal WeChat (including sending files back to your phone) or your own official QQ bot. Connect an IMAP account (QQ, 163, Gmail, iCloud, etc.) to surface important mail and add calendar invites in the right time zone.
 - **Voice input.** Type `/key voice` to [configure Doubao](docs/fairy-live.md#配置) for cloud transcription. The new key takes effect on the next recording. With the Live mic on, finalized sentences become commands. Chat dictation stays editable and uses local Whisper when no speech key is configured.
 - **Memory.** Conversations and facts it learns about you go into a local SQLite database, searched by full text plus vectors. Every so often it reviews them and drops what's out of date.
-- **Keep track of things you're interested in.** Mention a band's tour or a game's redeem codes and it checks every 12 to 72 hours. When something new turns up, it tells you with the source link.
+- **Keep track of things you're interested in.** Fairy can look into a new interest once or follow a topic over time. It shares relevant developments and useful background, with source links for web findings.
 - **Stay out of the way.** While you're full screen or focused, non-urgent notices wait until you're back.
 - **Change its own settings.** There's no settings page. To change the hotkey or model, or to install skills, just ask Fairy.
 

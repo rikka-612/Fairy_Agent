@@ -1,4 +1,4 @@
-//! Short-lived conversation threads. These never dispatch tasks or run tools.
+//! One-off interests and personal follow-ups share scheduling, not subscriptions.
 use super::*;
 use fairy::ScoutOutcome;
 use serde::Deserialize;
@@ -505,12 +505,7 @@ pub fn tick(app: &AppHandle, now: i64) {
                 urgent: false,
                 topic: x.title.clone(),
                 context: x.about.clone(),
-                summary: if x.temporary() {
-                    "一次性探索"
-                } else {
-                    "关心结果"
-                }
-                .into(),
+                summary: String::new(),
                 sources: vec![],
             },
         )
