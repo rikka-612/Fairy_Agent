@@ -23,6 +23,14 @@ pub(crate) enum Phase {
     Cancelled,
 }
 
+// The task card displays both kinds as strings. Only actions are execution history.
+#[derive(Serialize, Clone)]
+#[serde(untagged)]
+pub(crate) enum Step {
+    Action(String),
+    Progress(String),
+}
+
 #[derive(Serialize, Clone)]
 pub(crate) struct Card {
     pub id: String,
@@ -32,7 +40,21 @@ pub(crate) struct Card {
     pub phase: Phase,
     pub question: String,
     pub result: String,
-    pub steps: VecDeque<String>,
+    pub steps: VecDeque<Step>,
+}
+
+impl Card {
+    fn actions(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Action(text) => Some(text.as_str()),
+            Step::Progress(_) => None,
+        })
+    }
+
+    fn push_step(&mut self, step: Step) {
+        if self.steps.len() == 8 { self.steps.pop_front(); }
+        self.steps.push_back(step);
+    }
 }
 
 struct Job {
@@ -108,6 +130,7 @@ struct Utterance {
 }
 pub(crate) struct Run {
     pub key: String,
+    pub started: Instant,
     pub omni: bool,
     pub direct: speech::realtime::Direct,
     pub goal: String,
@@ -363,6 +386,7 @@ impl Session {
             || json!({"input":goal,"task":j.id}));
         Some(Run {
             key,
+            started: Instant::now(),
             omni: j.omni,
             direct: input.direct,
             goal,
@@ -425,14 +449,19 @@ impl Session {
         Ok(!self.interactive && !self.voice_busy() && self.inbox.is_none())
     }
 
+    pub fn progress(&mut self, text: &str) {
+        if let Some(j) = self.writer() {
+            j.card.push_step(Step::Progress(format!("进度 {text}").chars().take(480).collect()));
+        }
+    }
+
     pub fn step(&mut self, key: &str, label: &str, result: Option<bool>) {
         if !self.matches_run(key) {
             return;
         }
         let Some(j) = self.writer() else { return };
-        let steps = &mut j.card.steps;
         if let Some(ok) = result {
-            if let Some(s) = steps.back_mut()
+            if let Some(Step::Action(s)) = j.card.steps.back_mut()
                 && let Some(name) = s.strip_prefix("进行中 ")
             {
                 *s = format!(
@@ -445,8 +474,7 @@ impl Session {
                 );
             }
         } else {
-            if steps.len() == 8 { steps.pop_front(); }
-            steps.push_back(format!("进行中 {label}").chars().take(480).collect());
+            j.card.push_step(Step::Action(format!("进行中 {label}").chars().take(480).collect()));
         }
     }
 
@@ -464,7 +492,7 @@ impl Session {
         let question = checkpoint.question.take();
         self.visited = std::mem::take(&mut checkpoint.visited);
         j.history = checkpoint;
-        if let Some(s) = j.card.steps.back_mut()
+        if let Some(Step::Action(s)) = j.card.steps.back_mut()
             && let Some(name) = s.strip_prefix("进行中 ")
         {
             *s = format!("结果待核对 {name}");
@@ -476,7 +504,7 @@ impl Session {
         let text = question.unwrap_or_else(|| outcome.unwrap_or_else(|error| error));
         self.memo_events.push_back(json!({
             "任务":j.id, "本轮目标":run.goal, "执行端报告":text,
-            "操作记录":j.card.steps, "最近回执":j.history.progress()["receipt"]
+            "操作记录":j.card.actions().collect::<Vec<_>>(), "最近回执":j.history.progress()["receipt"]
         }));
         j.history.record_reply(&text);
         j.card.phase = status;

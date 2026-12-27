@@ -208,14 +208,13 @@ fn dispatch(app: &AppHandle, session: u64, run: Option<Run>) {
     if let Some(mut run) = run {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let started = std::time::Instant::now();
             let result = llm::COMPUTER_MODEL_RETRIES
                 .scope((), computer::run_live(&app, &mut run))
                 .await;
             let trace = Trace::run(Some(&run.key));
             let status = run.status(&result);
             trace.record("run_finished", json!({
-                "duration_ms": started.elapsed().as_millis(), "ok": status == Phase::Done,
+                "duration_ms": run.started.elapsed().as_millis(), "ok": status == Phase::Done,
                 "status":status,"execution_ok":result.is_ok(),
                 "stopped": run.stop.load(std::sync::atomic::Ordering::SeqCst),
                 "question": run.checkpoint.question.is_some(),
@@ -518,6 +517,10 @@ pub(crate) fn live_close(app: AppHandle, session: u64) -> Result<(), String> {
 }
 
 pub(crate) fn stop_run(app: &AppHandle, key: &str) -> bool {
+    update_run(app, key, Session::stop)
+}
+
+fn update_run(app: &AppHandle, key: &str, update: impl FnOnce(&mut Session)) -> bool {
     let service = app.state::<Service>();
     let id = service.0.lock().unwrap().session.as_ref().map(|s| s.id);
     id.is_some_and(|id| {
@@ -525,7 +528,7 @@ pub(crate) fn stop_run(app: &AppHandle, key: &str) -> bool {
             if !s.matches_run(key) {
                 return Err("执行器已切换".into());
             }
-            s.stop();
+            update(s);
             Ok(())
         })
         .is_ok()
@@ -542,17 +545,11 @@ pub(crate) fn scrolled(app: &AppHandle, key: &str, window: computer::WindowTarge
 }
 
 pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
-    let service = app.state::<Service>();
-    let id = service.0.lock().unwrap().session.as_ref().map(|s| s.id);
-    if let Some(id) = id {
-        let _ = transact(app, id, |s| {
-            if !s.matches_run(key) {
-                return Err("执行器已切换".into());
-            }
-            s.step(key, label, ok);
-            Ok(())
-        });
-    }
+    update_run(app, key, |s| s.step(key, label, ok));
+}
+
+pub(crate) fn progress(app: &AppHandle, key: &str, text: &str) {
+    update_run(app, key, |s| s.progress(text));
 }
 
 #[cfg(any(windows, target_os = "macos"))]

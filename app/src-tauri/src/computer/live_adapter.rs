@@ -403,10 +403,9 @@ async fn run_omni(
         if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
             trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
                 || json!({"goal":run.goal,"takeover_reason":reason}));
-            run.checkpoint.todo.shared.push_str(&format!("\n执行 Agent 接手说明：{reason}\n"));
             return Ok(None);
         }
-        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop).await?;
+        let (sent, result) = call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0).await?;
         if !sent {
             observe = true;
             break;
@@ -428,9 +427,7 @@ async fn run_omni(
         run.checkpoint.question = Some(question.clone());
         return Ok(Some(question));
     }
-    let Some(reason) = report.takeover else { return Ok(Some(report.result)) };
-    run.checkpoint.todo.shared.push_str(&format!("\n实时模型进度：{}\n执行 Agent 接手说明：{reason}\n", report.result));
-    Ok(None)
+    Ok(report.takeover.is_none().then_some(report.result))
 }
 
 #[cfg(any(target_os = "macos", windows))]

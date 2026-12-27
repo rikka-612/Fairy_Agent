@@ -30,7 +30,7 @@ const COLLABORATION: &str = "你是 Fairy 的执行 Agent，与实时模型共�
 
 如何协助实时模型
 你可以提供任务规划、操作方法、界面结构分析、目标定位信息、错误原因和解决方案，也可以在工具可用时预写后续步骤。
-结合用户要求和更正、当前画面、操作及回执、求助和复核结果判断实际效果。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置和界面状态可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
+结合用户要求和更正、当前画面、执行时间线、操作及回执、求助和复核结果判断实际效果。时间线从本次任务开始计时，第 0 帧对应连续看图前的操作。输入已发送不代表取得了预期效果。任务目标、操作方法和界面布局可能持续有效，对象位置和界面状态可能已经变化。结合信息产生的时间和此后的操作判断哪些信息仍适用。
 
 如何决定是否接手
 每轮分析都用 decide_execution 明确选择执行者。综合考虑任务所需的理解、规划、精度和工具，操作的实时性要求和你的响应延迟，以及双方完成剩余任务各自需要的时间、步骤和成功可能性。
@@ -63,24 +63,53 @@ fn planning_message(text: String, image: Option<&str>) -> Value {
     json!({"role":"user","content":content})
 }
 
-// A frame can already contain advice sent to the realtime model earlier in this turn.
-fn decision_message(state: &Value, image: &str, incomplete_at: Option<usize>) -> Value {
-    let mut input = state.clone();
-    let fields = input.as_object_mut().unwrap();
-    fields.remove("上次进度报告");
-    fields.remove(ADVICE);
-    fields.remove(ANALYSIS_AGE);
-    if let Some(inputs) = incomplete_at {
-        input["SystemOne 完成复核"] = json!({"结果":"未完成","复核时的操作记录数":inputs});
+// Times are relative to the run, not to the most recent parallel request.
+pub(crate) struct Timeline {
+    started: Instant,
+    last_sent_ms: Option<u128>,
+    events: Vec<Value>,
+}
+
+impl Timeline {
+    fn new(started: Instant) -> Self {
+        Self { started, last_sent_ms: None, events: Vec::new() }
     }
-    planning_message(input.to_string(), Some(image))
+
+    pub(crate) fn record(&mut self, frame: usize, inputs: usize, event: &str) -> u128 {
+        let ms = self.started.elapsed().as_millis();
+        self.events.push(json!({"毫秒":ms,"帧":frame,"操作记录数":inputs,"事件":event}));
+        ms
+    }
+
+    pub(crate) fn input(&mut self, frame: usize, inputs: usize, sent: bool) {
+        let ms = self.record(frame, inputs, if sent { "输入已发送" } else { "输入未发送" });
+        if sent { self.last_sent_ms = Some(ms); }
+    }
+
+    // The same frame can already carry advice addressed to the realtime model.
+    fn decision_message(&self, state: &Value, image: &str) -> Value {
+        let mut input = state.clone();
+        let fields = input.as_object_mut().unwrap();
+        fields.remove(ADVICE);
+        fields.remove(ANALYSIS_AGE);
+        let ms = self.started.elapsed().as_millis();
+        input["执行时间线"] = json!({"任务已用毫秒":ms, "距上次发送输入毫秒":self.last_sent_ms.map(|t| ms-t),
+            "事件（时间正序）":self.events});
+        planning_message(input.to_string(), Some(image))
+    }
 }
 
 // Only the public reply and proposed calls cross the model boundary.
 fn preview(out: &Outcome) -> Value {
     match out {
         Outcome::Tools { calls, content, .. } => json!({"text":content,
-            "calls":calls.iter().map(|c| json!({"tool":c.name,"args":c.json()})).collect::<Vec<_>>()}),
+            "calls":calls.iter().map(|c| {
+                let mut args = c.json();
+                if c.name == "decide_execution" && let Some(fields) = args.as_object_mut() {
+                    fields.remove("reason");
+                }
+                json!({"tool":c.name,"args":args})
+            }).collect::<Vec<_>>()}),
         Outcome::Answer(text) => json!({"text":text}),
         Outcome::Failed => Value::Null,
     }
@@ -92,8 +121,10 @@ pub(crate) struct Parallel {
     continuous: bool,
     frame: usize,
     inputs: usize,
-    progress: String,
-    pub(crate) incomplete_at: Option<usize>,
+    pub(crate) timeline: Timeline,
+    // (report, reviewed) is only a change signal. Never include the text in a model request.
+    last_report: Option<(String, bool)>,
+    pending_report: Option<(String, bool)>,
     next_frame: bool,
     pub(super) questions: Vec<String>,
     sent: usize,
@@ -109,7 +140,8 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
-            continuous: !run.direct.standalone, frame: 0, inputs: 0, progress: String::new(), incomplete_at: None,
+            continuous: !run.direct.standalone, frame: 0, inputs: 0, timeline: Timeline::new(run.started),
+            last_report: None, pending_report: None,
             request: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
             generation: checkpoint.generation + 1, responsive: checkpoint.todo.responsive,
             destination: None, started: Instant::now(), for_review: false,
@@ -150,6 +182,16 @@ impl Parallel {
 
     pub(crate) fn ask(&mut self, question: String) {
         self.questions.push(question);
+    }
+
+    pub(crate) fn progress(&mut self, frame: usize, inputs: usize, text: String) {
+        self.timeline.record(frame, inputs, "报告进度");
+        self.pending_report = Some((text, false));
+    }
+
+    pub(crate) fn incomplete(&mut self, frame: usize, inputs: usize, text: String) {
+        self.timeline.record(frame, inputs, "SystemOne 复核未完成");
+        self.pending_report = Some((text, true));
     }
 
     // Polled alongside the visual socket. Only the dispatcher can act on this decision.
@@ -213,12 +255,12 @@ impl Parallel {
     fn follow_up(&mut self, state: &mut Value, frame: usize) -> bool {
         if self.request.is_some() || self.frame == frame { return false; }
         let inputs = state["输入记录（时间正序）"].as_array().map_or(0, Vec::len);
-        let progress = state["上次进度报告"].as_str().unwrap_or_default();
-        let changed = self.continuous && (inputs != self.inputs || progress != self.progress);
+        let report_changed = self.pending_report.is_some() && self.pending_report != self.last_report;
+        let changed = self.continuous && (inputs != self.inputs || report_changed);
         if !changed && !self.next_frame && self.sent == self.questions.len() { return false; }
         self.frame = frame;
         self.inputs = inputs;
-        progress.clone_into(&mut self.progress);
+        if self.pending_report.is_some() { self.last_report = self.pending_report.take(); }
         if self.sent < self.questions.len() {
             state["实时模型给执行 Agent 的求助"] = json!(self.questions[self.sent..]);
             self.sent = self.questions.len();
@@ -232,7 +274,7 @@ impl Parallel {
             let automatic = if self.continuous { AUTO_PROGRESS } else { "" };
             let input = vec![
                 json!({"role":"system","content":format!("{COLLABORATION}\n本轮是并行分析，只提供 decide_execution。{automatic}\n{}", live_context::AGENT)}),
-                decision_message(state, image, self.incomplete_at),
+                self.timeline.decision_message(state, image),
             ];
             self.started = Instant::now();
             Trace::run(Some(key)).record("executor_parallel_followup", json!({"questions":self.sent,
@@ -577,7 +619,8 @@ mod tests {
     // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
-            continuous: true, frame: 0, inputs: 0, progress: String::new(), incomplete_at: None,
+            continuous: true, frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
+            last_report: None, pending_report: None,
             draft: None, generation: 1, responsive: true, next_frame: false, questions: vec![], sent: 0,
             request: Some(Flight {
                 rx: watch::channel(None).1,
@@ -635,7 +678,8 @@ mod tests {
         assert!(plan.follow_up(&mut state, 1));
         assert!(state.get("执行 Agent 正在并行分析（毫秒）").is_none());
         let note = &state["执行 Agent 的消息和预写（尚未执行）"];
-        assert_eq!(note["内容"], json!({"text":"","calls":[{"tool":"decide_execution","args":message}]}));
+        assert_eq!(note["内容"], json!({"text":"","calls":[{"tool":"decide_execution",
+            "args":{"executor":"realtime","message":"可以接手后半段。","request_next_frame":true}}]}));
         assert!(note["请求发起距今毫秒"].is_number());
         assert!(!plan.follow_up(&mut state, 1));
 
@@ -663,29 +707,69 @@ mod tests {
         let mut state = json!({
             "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
             "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
-            "上次进度报告":"已选好","上轮工具错误":[{"error":"参数缺失"}]
+            "SystemOne 最近一次完成复核":{"结果":"未完成","复核时的操作记录数":1},
+            "上轮工具错误":[{"error":"参数缺失"}]
         });
         // The same frame was already sent while a previous analysis was running.
         plan.update(&mut state);
         assert!(state[ANALYSIS_AGE].is_number());
         assert!(plan.receive(Trace::run(None)).await.is_none());
-        plan.incomplete_at = Some(1);
+        plan.incomplete(1, 1, "已完成".into());
+        plan.progress(2, 2, "已选好".into());
         plan.ask("该怎么选？".into());
         assert!(plan.follow_up(&mut state, 2));
-        let before = decision_message(&state, "YWJj", plan.incomplete_at);
+        let before = plan.timeline.decision_message(&state, "YWJj");
+        assert!(!before.to_string().contains(ANALYSIS_AGE));
         plan.update(&mut state);
-        let message = decision_message(&state, "YWJj", plan.incomplete_at);
-        assert_eq!(message, before);
+        let message = plan.timeline.decision_message(&state, "YWJj");
         assert_eq!(message["content"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj");
-        let input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mut input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
+        let timeline = input.as_object_mut().unwrap().remove("执行时间线").unwrap();
+        assert_eq!(timeline["事件（时间正序）"][0]["事件"], "SystemOne 复核未完成");
         assert_eq!(input, json!({
             "本轮目标":"更改选项","用户原话（时间正序）":["更改选项","请改第二项"],
             "输入记录（时间正序）":[hit,hit],"当前操作记录数":2,"上次操作回执":hit,
             "上轮工具错误":[{"error":"参数缺失"}],"实时模型给执行 Agent 的求助":["该怎么选？"],
-            "SystemOne 完成复核":{"结果":"未完成","复核时的操作记录数":1}
+            "SystemOne 最近一次完成复核":{"结果":"未完成","复核时的操作记录数":1}
         }));
-        assert_eq!(state["上次进度报告"], "已选好");
+        assert!(state.get("执行时间线").is_none());
+        assert!(!state.to_string().contains("已选好"));
+        assert!(!state.to_string().contains("需要实时观察"));
         assert_eq!(state[ADVICE]["内容"]["calls"][0]["args"]["message"], "上一轮建议");
+    }
+
+    #[tokio::test]
+    async fn timeline_preserves_empty_turns_and_repeated_reviews_at_the_same_input_count() {
+        let mut plan = pending_draft(None, Outcome::Answer("继续".into()));
+        plan.receive(Trace::run(None)).await;
+        let mut state = json!({"输入记录（时间正序）":[{"ok":true},{"ok":false}]});
+        plan.timeline.input(0, 1, true);
+        let sent = plan.timeline.last_sent_ms;
+        plan.timeline.input(1, 2, false);
+        assert_eq!(plan.timeline.last_sent_ms, sent);
+        assert!(plan.follow_up(&mut state, 2));
+        plan.timeline.record(2, 2, "空响应");
+        assert!(!plan.follow_up(&mut state, 3));
+        for (frame, report) in [(3, "我已完成"), (4, "完成了")] {
+            plan.timeline.record(frame, 2, "文字报告完成");
+            plan.incomplete(frame, 2, report.into());
+            assert!(plan.follow_up(&mut state, frame + 1));
+        }
+        let message = plan.timeline.decision_message(&state, "YWJj");
+        let input: Value = serde_json::from_str(message["content"][0]["text"].as_str().unwrap()).unwrap();
+        let timing = &input["执行时间线"];
+        assert_eq!(timing["距上次发送输入毫秒"], timing["任务已用毫秒"].as_u64().unwrap() - sent.unwrap() as u64);
+        let events = timing["事件（时间正序）"].as_array().unwrap();
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[2]["事件"], "空响应");
+        for (index, frame) in [(4, 3), (6, 4)] {
+            assert_eq!(events[index]["帧"], frame);
+            assert_eq!(events[index]["操作记录数"], 2);
+            assert_eq!(events[index]["事件"], "SystemOne 复核未完成");
+        }
+        assert!(!message.to_string().contains("完成了"));
+        plan.incomplete(5, 2, "完成了".into());
+        assert!(!plan.follow_up(&mut state, 6));
     }
 
     #[tokio::test]
@@ -718,10 +802,12 @@ mod tests {
         let trace = Trace::run(None);
         let mut plan = pending_draft(None, Outcome::Answer("建议".into()));
         assert!(plan.receive(trace).await.is_none());
-        let mut state = json!({"上次进度报告":"正在读取"});
+        let mut state = json!({});
+        plan.progress(0, 0, "正在读取".into());
         assert!(plan.follow_up(&mut state, 1));
+        plan.progress(1, 0, "正在读取".into());
         assert!(!plan.follow_up(&mut state, 2));
-        state["上次进度报告"] = json!("读取完毕");
+        plan.progress(2, 0, "读取完毕".into());
         assert!(plan.follow_up(&mut state, 3));
         plan.request = pending_draft(None, coordination(json!({"executor":"realtime","reason":"画面仍在变化","message":"继续观察","request_next_frame":true}))).request;
         assert!(plan.receive(trace).await.is_none());
@@ -735,11 +821,12 @@ mod tests {
         let mut plan = pending_draft(None, Outcome::Answer("建议".into()));
         plan.request = None;
         plan.continuous = false;
-        let mut state = json!({"输入记录（时间正序）":[{"ok":false}],"上次进度报告":"未完成"});
+        let mut state = json!({"输入记录（时间正序）":[{"ok":false}]});
+        plan.incomplete(0, 1, "已打开".into());
         assert!(!plan.follow_up(&mut state, 1));
         plan.ask("如何继续？".into());
         assert!(plan.follow_up(&mut state, 2));
-        state["上次进度报告"] = json!("已经打开");
+        plan.progress(2, 1, "已经打开".into());
         assert!(!plan.follow_up(&mut state, 3));
     }
 
@@ -777,6 +864,7 @@ mod tests {
         let mut messages = Vec::new();
         assert!(plan.join(trace, "窗口", None, &mut messages, &[]).await.is_none());
         assert!(messages[0]["content"].as_str().unwrap().contains("接下来的部分由我来做"));
+        assert!(!messages[0]["content"].as_str().unwrap().contains("需要精确操作"));
     }
 
     #[tokio::test]

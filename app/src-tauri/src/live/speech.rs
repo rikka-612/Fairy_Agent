@@ -136,7 +136,7 @@ impl Session {
         let current = self.current();
         let task = current.map(|j| {
             json!({"task":j.id,"realtime_control":j.omni,"requirements":j.history.todo.items,"phase":j.card.phase,
-                "progress":j.history.progress(),"last_step":j.card.steps.back()})
+                "progress":j.history.progress(),"last_step":j.card.actions().next_back()})
         });
         let others = self.jobs.iter().filter(|j| Some(j.id) != current.map(|c| c.id))
             .map(|j| {
@@ -1045,9 +1045,13 @@ mod tests {
         assert!(s.dispatch_ready(&run.key).unwrap());
         s.step(&run.key, "新建演示文稿", None);
         s.step(&run.key, "新建演示文稿", Some(true));
+        s.progress("自述已写完五页");
+        assert_eq!(json!(s.view().tasks[0].steps)[1], "进度 自述已写完五页");
+        assert_eq!(s.task_context()["current"]["last_step"], "工具返回成功 新建演示文稿");
+        assert!(!s.task_context().to_string().contains("自述已写完五页"));
         s.finish(run, Ok("已完成".into()));
         let report = &s.memo_input().unwrap()["变化"];
-        assert_eq!(report["操作记录"][0], "工具返回成功 新建演示文稿");
+        assert_eq!(report["操作记录"], json!(["工具返回成功 新建演示文稿"]));
         assert_eq!(report["执行端报告"], "已完成");
         s.finish_memo(None);
         assert_eq!(s.task_context()["memo"], json!(["五页科普讲义"]));

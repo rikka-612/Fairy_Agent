@@ -189,7 +189,7 @@ fn interruption_keeps_progress_until_the_user_resumes() {
     let next = s.poll().unwrap();
     assert_eq!(next.goal, "查找资料");
     assert_eq!(next.checkpoint.todo.other_tasks, ["编辑报告"]);
-    assert!(!s.view().tasks[0].steps.iter().any(|x| x.contains("旧操作")));
+    assert!(!json!(s.view().tasks[0].steps).to_string().contains("旧操作"));
     s.finish(next, Ok("查到资料".into()));
     assert!(s.poll().is_none());
     let a = s.hear("mic", "继续编辑报告".into(), None).unwrap();
