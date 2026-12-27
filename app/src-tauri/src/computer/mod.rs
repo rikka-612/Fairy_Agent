@@ -1632,12 +1632,12 @@ async fn execute_loop(
                     msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
             }
-            if let Some(early) = parallel.take_if(|p| p.ready(trace)) && (early.for_review || !dialog && snapshot.is_some())
-                && let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await
-            {
-                // All Qwen actions were already accounted for in the prefix.
-                previous_click = None;
-                return observer.unguided(output);
+            if let Some(mut early) = parallel.take_if(|p| p.ready(trace)) {
+                early.for_review |= dialog || snapshot.is_none();
+                if let Some(output) = early.join(trace, target_app, surface, msgs, &checkpoint.todo.omni_receipts).await {
+                    previous_click = None;
+                    return observer.unguided(output);
+                }
             }
             let mut input = if is_live {
                 live_prompt::project(msgs, trace, snapshot, checkpoint.todo.responsive,
@@ -2822,6 +2822,7 @@ async fn execute_loop(
                         "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args)) {
                             (Some(w), Ok((condition, action))) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
+                                    parallel: None,
                                     target: Some(w),
                                     frame: last_obs.as_ref(),
                                     visited: &mut checkpoint.visited,

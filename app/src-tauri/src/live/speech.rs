@@ -530,7 +530,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("你是 Fairy。{}也可通过 update_tasks 调整任务、与执行 Agent 交接。多步请求中你能直接做第一步时，调用该动作并带上 parallel=true。你可以根据每步的回执和新画面继续操作，执行 Agent 同时接收用户整句并预写步骤，交接后才操作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::DESKTOP_ACTIONS);
+            let next = format!("你是 Fairy。{}{}通过 update_tasks 调整任务、交接，也可和桌面动作在同一轮调用。parallel=true 时你继续接收回执和新画面，执行 Agent 同时收到用户整句和本轮动作。操作请求直接用行动回应，不做口头预告或完成确认。只有用户确实提问时才用文字回答。waiting_for 是 current 的提问。reply_to_task 把用户的回答连同操作送回对应任务。单独的操作会新建任务。上下文 {context}", realtime::DESKTOP_ACTIONS, realtime::COLLABORATION);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;

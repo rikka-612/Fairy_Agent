@@ -325,6 +325,7 @@ pub(crate) async fn run_live(
 // root, which can differ from the visible window when a dialog is open.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) struct OmniDesktop<'a> {
+    pub(super) parallel: Option<&'a mut live_stream::Parallel>,
     pub target: Option<WindowTarget>,
     pub(super) frame: Option<&'a Observation>,
     pub(super) visited: &'a mut std::collections::HashMap<String, WindowTarget>,
@@ -336,6 +337,12 @@ pub(crate) struct OmniDesktop<'a> {
 
 #[cfg(any(target_os = "macos", windows))]
 impl OmniDesktop<'_> {
+    pub(crate) async fn share_plan(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str) {
+        if let Some(plan) = &mut self.parallel {
+            plan.share(app, key, state, image).await;
+        }
+    }
+
     pub(crate) async fn switch_app(
         &mut self,
         app: &AppHandle,
@@ -381,9 +388,11 @@ async fn run_omni(
     app: &AppHandle,
     run: &mut crate::live::Run,
     switched: &mut Option<(String, WindowTarget)>,
+    parallel: Option<&mut live_stream::Parallel>,
 ) -> Result<Option<String>, String> {
     use crate::live::realtime;
     let mut desktop = OmniDesktop {
+        parallel,
         target: run.checkpoint.turn.focus,
         frame: None,
         visited: &mut run.checkpoint.visited,
@@ -438,7 +447,7 @@ async fn run_segment(
         if !run.direct.standalone {
             *parallel = Some(live_stream::Parallel::start(app, run, current));
         }
-        let outcome = run_omni(app, run, &mut switched).await;
+        let outcome = run_omni(app, run, &mut switched, parallel.as_mut()).await;
         if let Some(draft) = parallel {
             draft.for_review |= outcome.is_err() || run.checkpoint.todo.omni_receipts.iter().any(|r| r["ok"] == false);
         }
@@ -460,7 +469,7 @@ async fn run_segment(
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = platform::foreground_window();
         if switched.as_ref().map(|s| s.1).or(window).map(live_window::active) != front {
-            parallel.take_if(|draft| !draft.for_review);
+            if let Some(draft) = parallel { draft.for_review = true; }
             switched = front.and_then(|w| front_binding(Some(w)));
             // The previous application can have closed or lost focus to the desktop.
             window = None;
@@ -532,6 +541,7 @@ mod tests {
         let dialog = WindowTarget { pid: 12, id: 56 };
         let other = WindowTarget { pid: 78, id: 90 };
         let mut desktop = OmniDesktop {
+            parallel: None,
             target: Some(other), frame: None, visited: &mut cp.visited, switched: &mut cp.next_window,
             launch_submitted: false, receipt: &cp.receipt, history: &mut cp.todo.omni_receipts,
         };

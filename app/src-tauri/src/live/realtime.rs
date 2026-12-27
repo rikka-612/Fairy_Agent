@@ -251,6 +251,7 @@ impl Socket {
 }
 
 pub(super) const DESKTOP_ACTIONS: &str = "你可点击、拖动鼠标、按方向滚动、按名称打开和切换应用、输入文字、使用按键或组合键。点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。";
+pub(super) const COLLABORATION: &str = "并行时你能连续观察当前窗口、直接操作，同时接收执行 Agent 的建议、预写或接手请求。执行 Agent 能批量操作、沿多点轨迹拖动、按键和使用应用工具，交接前不会操作。它看图后思考可能用几秒，期间画面可能自行变化。";
 
 fn click() -> Value {
     json!({"type":"function","function":{
@@ -316,7 +317,7 @@ pub(crate) fn delegate_tool() -> Value {
     if cfg!(windows) { click["hold_ms"] = crate::computer::hold_ms_schema(); }
     json!({"type":"function","function":{
         "name":"delegate_live",
-        "description":"实时模型观察当前窗口，画面条件满足时执行一次指定动作，随即返回操作回执。",
+        "description":"实时模型观察当前窗口，画面条件满足时执行一次指定动作并返回回执。判断条件已失效时，不执行动作并返回原因。",
         "parameters":{"type":"object","properties":{
             "condition":{"type":"string","description":"等待出现的画面条件"},
             "action":{"type":"object","description":"已确定的一个动作及参数",
@@ -588,15 +589,16 @@ pub(super) fn local_settings(state: &Value) -> Value {
     tools.push(json!({"type":"function","function":{
         "name":"update_tasks","description":"需要文字回复时通过参数发送，不用语音。",
         "parameters":{"type":"object","properties":{
-            "result":{"type":"string","description":"中间进度，继续接收新画面。"},
-            "delegate":{"type":"string","description":"交给执行 Agent 处理的具体事项。"},
+            "result":{"type":"string","description":"中间进度。保留操作权，继续接收新画面和并行分析结果，可只观察而不操作。"},
+            "delegate":{"type":"string","description":"交接事项。结束你的连续观察和操作，由执行 Agent 接手。它也可以另行委托你根据画面条件执行一次指定动作。"},
             "question":{"type":"string","description":"请用户回答的问题，暂停任务等待答复。"},
             "finish":{"type":"string","description":"整项任务完成后向用户报告可确认的结果，触发完成复核。"}
         }}
     }}));
     visual_settings(
         format!("你是 Fairy，正在操作当前窗口。{DESKTOP_ACTIONS}每次会收到回执和新画面。\
-            执行 Agent 可以按坐标点击、沿指定轨迹拖动鼠标、使用键盘和应用工具，交接前不会操作。\
+            {COLLABORATION}你可以结合最新画面、方案的时效和双方的工具能力决定分工。\
+            画面会自行变化、错过时机就无法补做，且你能执行下一步时，优先保留操作权，边观察边参考执行 Agent 的建议。\
             操作回执描述输入发送情况，实际目标是本次输入命中的对象。画面显示操作后的状态。\
             结合操作记录和当前画面，比较之前操作的预期效果和实际变化。没有进展时，重新审视自己对画面和交互方式的理解。\
             交接时会一并传递当前情况和操作记录。文字里的操作不会执行。\n任务上下文：{state}\n\
@@ -607,7 +609,7 @@ pub(super) fn local_settings(state: &Value) -> Value {
 
 fn watch_settings(condition: &str) -> Value {
     visual_settings(
-        format!("判断最新一帧画面是否满足条件。条件：{condition}\n只输出一个数字。满足输出 1，尚未满足输出 0。"),
+        format!("判断最新一帧画面是否满足条件。条件：{condition}\n满足时只输出 1，尚未满足、继续等时只输出 0。条件已失效时输出 2 和失效原因。"),
         json!([]),
     )
 }
@@ -617,6 +619,7 @@ fn condition_met(output: &Value) -> Result<bool, String> {
     match text.trim() {
         "1" => Ok(true),
         "0" => Ok(false),
+        expired if expired.starts_with('2') => Err(format!("委托条件已失效，未执行动作。实时模型返回：{expired}")),
         _ => Err(format!("未收到画面条件的判断，动作未执行。实时模型返回：{text}")),
     }
 }
@@ -641,6 +644,7 @@ pub(crate) async fn local(
     let mut review = completion.map(|result| (result, None, None));
     let mut errors = Vec::new();
     let mut frame_index = 0;
+    let mut last_frame_ms = None;
     let mut connecting = std::pin::pin!(connect(&token));
     let mut ready = None;
     let reuse = model() == GEMINI && delegated.is_none();
@@ -689,9 +693,13 @@ pub(crate) async fn local(
             (watch_settings(goal), Value::Null)
         } else {
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), &progress, &errors);
+            if let Some(ms) = last_frame_ms {
+                state["上一帧从读取到收到判断的耗时（毫秒）"] = json!(ms);
+            }
             add_user_context(&app.state::<live::Service>(), key, &mut state);
             #[cfg(windows)]
             { state["当前前台窗口"] = json!(desktop.foreground_info()); }
+            desktop.share_plan(app, key, &mut state, &image).await;
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
@@ -733,6 +741,7 @@ pub(crate) async fn local(
                 _ => {}
             }
         };
+        last_frame_ms = Some(capture.elapsed().as_millis());
         if !reuse { session = None; }
         trace.record(
             "omni_frame_response",
@@ -1213,10 +1222,12 @@ mod tests {
     }
 
     #[test]
-    fn watcher_returns_one_bit_and_cannot_replace_the_action() {
+    fn watcher_can_report_expiry_without_firing_or_replacing_the_action() {
         let answer = |s: &str| json!([{"type":"message","content":[{"text":s}]}]);
         assert!(!condition_met(&answer("0")).unwrap());
         assert!(condition_met(&answer("1")).unwrap());
+        assert_eq!(condition_met(&answer("2，时间已超过25秒。")).unwrap_err(),
+            "委托条件已失效，未执行动作。实时模型返回：2，时间已超过25秒。");
         assert!(condition_met(&answer("已完成")).is_err());
         assert!(condition_met(&json!([{"type":"function_call","name":"click"}])).is_err());
     }
