@@ -1211,7 +1211,7 @@ impl Driver {
     #[cfg(any(windows, test))]
     pub(in crate::computer) async fn wait_for_click_frame(&self) -> Option<std::time::Instant> {
         let clicked = (*self.last_live_click.lock().unwrap())?;
-        let ready = clicked + Duration::from_millis(100);
+        let ready = clicked + Duration::from_millis(250);
         if ready > std::time::Instant::now() {
             tokio::time::sleep_until(ready.into()).await;
         }
@@ -2402,7 +2402,7 @@ mod tests {
         let clicked = std::time::Instant::now();
         *driver.last_live_click.lock().unwrap() = Some(clicked);
         let ready = reader.wait_for_click_frame().await.unwrap();
-        assert_eq!(ready, clicked + Duration::from_millis(100));
+        assert_eq!(ready, clicked + Duration::from_millis(250));
         assert!(std::time::Instant::now() >= ready);
         assert_eq!(futures_util::FutureExt::now_or_never(driver.wait_for_click_frame()), Some(Some(ready)));
     }
