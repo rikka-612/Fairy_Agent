@@ -11,7 +11,7 @@ use tokio_tungstenite::{
 };
 
 pub(crate) const GEMINI: &str = "gemini-live-1";
-const QWEN: &str = "qwen3.8-omni-flash-realtime";
+pub(super) const QWEN: &str = "qwen3.8-omni-flash-realtime";
 
 pub(crate) fn model() -> &'static str {
     if std::env::var("FAIRY_OMNI_MODEL").as_deref() == Ok(GEMINI) { GEMINI } else { QWEN }

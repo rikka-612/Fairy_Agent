@@ -152,16 +152,42 @@ fn send_inputs(inputs: &[WinInput]) -> Result<(), String> {
 }
 
 fn send_press(input: ForegroundInput<'_>, down: &[WinInput], up: &[WinInput], hold: Duration) -> Result<(), String> {
-    send_inputs(down)?;
-    let start = Instant::now();
-    while let Some(left) = hold.checked_sub(start.elapsed()) {
-        if input.stop.load(std::sync::atomic::Ordering::SeqCst) {
-            send_inputs(up)?;
-            return Err("已停止，已松开按键".into());
+    let press = || {
+        send_inputs(down)?;
+        let start = Instant::now();
+        while let Some(left) = hold.checked_sub(start.elapsed()) {
+            if input.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                send_inputs(up)?;
+                return Err("已停止，已松开按键".into());
+            }
+            std::thread::sleep(left.min(MIN_HOLD));
         }
-        std::thread::sleep(left.min(MIN_HOLD));
+        send_inputs(up)
+    };
+    // Let Tokio hand off queued microphone work before this thread waits for
+    // release. Single-threaded desktop runners cannot use block_in_place.
+    if tokio::runtime::Handle::try_current().is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(press)
+    } else {
+        press()
     }
-    send_inputs(up)
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn held_input_allows_another_task_to_interrupt_it() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    // Queue the interrupt on the same worker as the hold. Empty event lists
+    // exercise the real wait and cancellation without sending Windows input.
+    let result = tokio::spawn(async {
+        let stop = Arc::new(AtomicBool::new(false));
+        let interrupt = stop.clone();
+        tokio::spawn(async move { interrupt.store(true, Ordering::SeqCst); });
+        let input = ForegroundInput { target: WindowTarget::DESKTOP, stop: &stop };
+        send_press(input, &[], &[], Duration::from_secs(1))
+    }).await.unwrap();
+    assert_eq!(result.unwrap_err(), "已停止，已松开按键");
 }
 
 fn mouse_event(flags: u32, data: u32) -> WinInput {

@@ -421,6 +421,11 @@ impl OmniTurn {
                     _ => return Err(format!("千问响应失败：{}", response["status_details"])),
                 }
             }
+            // A receipt already in flight can cross the server's speech_started.
+            // Qwen rejects just that receipt and keeps the voice socket open.
+            "error" if event["error"]["param"] == "call_id"
+                && event["error"]["message"].as_str().is_some_and(|m| m.starts_with("Unknown function call id: ")) =>
+                return Ok(false),
             "error" => return Err(format!("千问实时接口：{}", event["error"]["message"])),
             _ => {}
         }
@@ -652,9 +657,16 @@ pub(crate) async fn omni(
         }
         let finished = turn.receive(&event)?;
         match event["type"].as_str().unwrap_or_default() {
+            "error" => log.record("omni_receipt_rejected", json!({}), || event["error"].clone()),
             "session.updated" => ready = true,
             "conversation.item.created" => history.created(&event["item"]),
             "input_audio_buffer.speech_started" => {
+                // Qwen retires outstanding call IDs at voice onset. Drop only the
+                // reply listeners. Desktop actions still record their actual results.
+                if realtime::model() == realtime::QWEN && !delivered.is_empty() {
+                    log.event("omni_receipts_retired", json!({"count":delivered.len()}));
+                    delivered.clear();
+                }
                 live::speech_started(app, session, id)?;
                 #[cfg(any(windows, target_os = "macos"))]
                 { turn.target = crate::computer::live_front().filter(|w| w.pid != std::process::id() as i64); }
@@ -782,6 +794,34 @@ mod tests {
         assert_eq!(h.earlier, pending);
         h.apply_summary(sent.len(), Some("数字1728".into()));
         assert_eq!(h.earlier, "摘要 数字1728\n用户 加一呢\nFairy 1729\n");
+    }
+
+    #[test]
+    fn late_qwen_receipt_does_not_interrupt_the_next_utterance() {
+        let mut turn = OmniTurn::default();
+        let rejected = json!({"type":"error","error":{"type":"invalid_request_error","param":"call_id",
+            "message":"Unknown function call id: call_old"}});
+        for event in [
+            json!({"type":"input_audio_buffer.speech_started","item_id":"next"}),
+            json!({"type":"input_audio_buffer.speech_stopped","item_id":"next"}),
+            json!({"type":"response.created","response":{"id":"r2"}}),
+            json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"next","transcript":"按一次回车"}),
+            rejected,
+        ] { assert!(!turn.receive(&event).unwrap()); }
+        let done = json!({"type":"response.done","response":{"id":"r2","status":"completed","output":[
+            {"type":"function_call","name":"press_key","call_id":"call_new","arguments":r#"{"key":"Enter"}"#}
+        ]}});
+        assert!(turn.receive(&done).unwrap());
+        assert_eq!(turn.transcript.as_deref(), Some("按一次回车"));
+        assert_eq!(turn.response.unwrap()["output"][0]["call_id"], "call_new");
+    }
+
+    #[test]
+    fn other_realtime_errors_still_surface() {
+        for (param, message) in [("call_id","Missing call id"),("session","Invalid session")] {
+            let event = json!({"type":"error","error":{"param":param,"message":message}});
+            assert!(OmniTurn::default().receive(&event).unwrap_err().contains(message));
+        }
     }
 
     #[test]
