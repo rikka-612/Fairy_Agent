@@ -819,22 +819,25 @@ fn activate_button(uia: &IUIAutomation, el: &IUIAutomationElement) -> windows::c
     }
 }
 
-// A click-through overlay may win UIA hit testing while Windows routes input
-// to the window underneath. In that case look inside the actual recipient.
+// Control view can merge several clickable regions into one element. Keep the
+// raw hit and its raw ancestors so each region retains its own action.
 fn point_element(uia: &IUIAutomation, point: POINT) -> Option<IUIAutomationElement> {
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
     };
     unsafe {
         let hit = WindowFromPoint(point);
-        let el = uia.ElementFromPoint(point).ok()?;
+        let raw = uia.RawViewCondition().ok()?;
+        let cache = uia.CreateCacheRequest().ok()?;
+        cache.SetTreeFilter(&raw).ok()?;
+        let el = uia.ElementFromPointBuildCache(point, &cache).ok()?;
         if window_pid(hit) == el.CurrentProcessId().ok()? as u32 { return Some(el); }
 
+        // A click-through overlay can win UIA hit testing. Search the actual recipient.
         let root = uia.ElementFromHandle(GetAncestor(hit, GA_ROOT)).ok()?;
-        let cache = uia.CreateCacheRequest().ok()?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
         cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
-        let items = root.FindAllBuildCache(TreeScope_Descendants, &uia.ControlViewCondition().ok()?, &cache).ok()?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &raw, &cache).ok()?;
         // A container can be a later sibling of the button that it surrounds.
         (0..items.Length().ok()?).rev().filter_map(|i| {
             let item = items.GetElement(i).ok()?;
@@ -849,15 +852,13 @@ fn point_element(uia: &IUIAutomation, point: POINT) -> Option<IUIAutomationEleme
 // A text child and its actionable parent are the same click target. Use
 // the same UIA identity for matching and invoking the control.
 fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<(IUIAutomationElement, Option<PrimaryAction>)> {
-    use windows::Win32::UI::Accessibility::UIA_SplitButtonControlTypeId;
     unsafe {
         let mut el = point_element(uia, POINT { x: x.round() as i32, y: y.round() as i32 })?;
         loop {
-            if el.CurrentControlType().ok()? == UIA_SplitButtonControlTypeId { return None; }
             let action = PrimaryAction::for_element(&el);
             if action.is_some() || el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok()
                 || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some((el, action)); }
-            el = distinct_neighbor(uia, &el, uia.ControlViewWalker().ok()?.GetParentElement(&el))?;
+            el = distinct_neighbor(uia, &el, uia.RawViewWalker().ok()?.GetParentElement(&el))?;
         }
     }
 }
