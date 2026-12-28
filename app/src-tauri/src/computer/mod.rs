@@ -333,12 +333,21 @@ impl Observation {
 // The button is down for the whole path. Schedule moves from the same clock so
 // event delivery and sleep jitter don't accumulate across segments.
 fn drag_motion(path: &[(f64, f64)], hold_ms: Option<u64>) -> impl Iterator<Item = (f64, f64)> + '_ {
+    drag_schedule(path, hold_ms, None).filter_map(|(wait, point)| {
+        std::thread::sleep(wait);
+        point
+    })
+}
+
+// Foreground input can be interrupted even while waiting for a long drag step.
+fn drag_schedule(path: &[(f64, f64)], hold_ms: Option<u64>, steps: Option<u32>)
+    -> impl Iterator<Item = (std::time::Duration, Option<(f64, f64)>)> + '_ {
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let interval_ms = 14;
     let ms = hold_ms.unwrap_or(12 * interval_ms);
     let segments = (path.len() - 1) as u64;
-    let steps = ms.div_ceil(interval_ms * segments).max(1);
+    let steps = steps.map(u64::from).unwrap_or_else(|| ms.div_ceil(interval_ms * segments)).max(1);
     let tick = Duration::from_millis(ms).div_f64((steps * segments + 1) as f64);
     let mut due = tick;
     (0..=steps * segments).filter_map(move |index| {
@@ -346,16 +355,15 @@ fn drag_motion(path: &[(f64, f64)], hold_ms: Option<u64>) -> impl Iterator<Item 
         let wait = due.checked_sub(start.elapsed());
         due += tick;
         // Only interpolation samples can fall behind. Every supplied point stays.
-        if let Some(wait) = wait {
-            std::thread::sleep(wait);
-        } else if i < steps {
-            return None;
-        }
+        if wait.is_none() && i < steps { return None; }
         let segment = (index / steps) as usize;
-        let (x, y) = path[segment];
-        let &(tx, ty) = path.get(segment + 1)?;
-        let t = i as f64 / steps as f64;
-        Some((x + (tx - x) * t, y + (ty - y) * t))
+        // The final tick only waits for the release time.
+        let point = path.get(segment + 1).map(|&(tx, ty)| {
+            let (x, y) = path[segment];
+            let t = i as f64 / steps as f64;
+            (x + (tx - x) * t, y + (ty - y) * t)
+        });
+        Some((wait.unwrap_or_default(), point))
     })
 }
 

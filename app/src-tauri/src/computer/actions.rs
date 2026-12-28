@@ -409,7 +409,7 @@ fn semantic_action(target: WindowTarget, name: &str, args: &Value, element: &UiE
             if !element.actions.iter().any(|name| name == action) {
                 return ActionResult::refused(Reason::BackgroundUnsupported, "请选择控件在 observe 中列出的动作");
             }
-            platform::ax_press(target, element, action, false)
+            platform::ax_press(target, element, action)
         }
         _ => match args["value"].as_str() {
             Some(value) => platform::ax_set_value(target, element, value),
@@ -549,27 +549,23 @@ fn screen_point(geometry: WindowGeometry, x: f64, y: f64) -> (f64, f64) {
 }
 
 #[cfg(any(windows, test))]
-fn click_presses(name: &str, args: &Value) -> (u32, bool) {
-    let explicit = if name == "double_click" { Some(2) } else { args["count"].as_u64() };
-    let presses = explicit.or_else(|| args["mouse_count"].as_u64()).unwrap_or(1).clamp(1, 3);
-    let primary = name == "click" && args["button"].as_str().unwrap_or("left") == "left"
-        && explicit.unwrap_or(1) <= 1 && args.get("hold_ms").is_none();
-    (presses as u32, primary)
+fn click_presses(name: &str, args: &Value) -> u32 {
+    if name == "double_click" { return 2; }
+    args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32
 }
 
 #[cfg(windows)]
-async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value, composed: bool) -> Result<String, ActionResult> {
+pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value, recipient: WindowTarget) -> Result<String, ActionResult> {
     let position = |x, y| point(name, args, geometry, x, y).map_err(invalid);
     match name {
         "click" | "double_click" | "right_click" => {
             let (x, y) = position("x", "y")?;
             let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
-            let (presses, primary) = click_presses(name, args);
-            let window = platform::check_pointer(input, x, y, composed)
+            let window = platform::check_pointer(input, x, y, recipient)
                 .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
+            let mut mouse = platform::Mouse::begin().await.map_err(ActionResult::uncertain)?;
             session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
-            let hold = args.get("hold_ms").map(|_| hold_duration(args));
-            platform::click(input, window, (x, y), button, presses, hold, primary).await
+            mouse.click(input, window, (x, y), button, click_presses(name, args), hold_duration(args)).await
         }
         "type_text" => {
             let text = args["text"].as_str().ok_or_else(|| invalid("text 必须是文本"))?;
@@ -603,14 +599,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn inferred_mouse_count_allows_one_control_action_but_explicit_gestures_do_not() {
-        assert_eq!(click_presses("click", &json!({})), (1, true));
-        assert_eq!(click_presses("click", &json!({"mouse_count":2})), (2, true));
-        assert_eq!(click_presses("click", &json!({"count":2})), (2, false));
-        assert_eq!(click_presses("double_click", &json!({})), (2, false));
-        assert_eq!(click_presses("right_click", &json!({})), (1, false));
-        assert_eq!(click_presses("click", &json!({"button":"right"})), (1, false));
-        assert_eq!(click_presses("click", &json!({"hold_ms":350})), (1, false));
+    fn clicks_use_the_requested_press_count() {
+        assert_eq!(click_presses("click", &json!({})), 1);
+        assert_eq!(click_presses("click", &json!({"count":2})), 2);
+        assert_eq!(click_presses("double_click", &json!({})), 2);
+        assert_eq!(click_presses("right_click", &json!({})), 1);
+        assert_eq!(click_presses("click", &json!({"hold_ms":350})), 1);
     }
 
     #[test]

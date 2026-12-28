@@ -1,5 +1,5 @@
 //! Windows Computer Use backend: UI Automation (`IUIAutomation`), window-only screenshots
-//! (`context::win::window_image`), window mouse messages and keyboard input,
+//! (`context::win::window_image`), foreground SendInput, background window messages,
 //! clipboard, and app/URL launch.
 //!
 //! Nothing here goes through `cmd.exe` or PowerShell: apps and URLs are opened with
@@ -17,15 +17,6 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::Controls::{
-    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
-    POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
-};
-use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
-    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
-    POINTER_INFO, POINTER_TOUCH_INFO,
-};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -39,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_OWNER, PT_TOUCH, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_MOUSEMOVE,
+    GW_OWNER, WM_MOUSEMOVE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -790,45 +781,14 @@ impl PrimaryAction {
         }
     }
 
-    fn execute(self, uia: &IUIAutomation, el: &IUIAutomationElement, foreground: bool) -> windows::core::Result<()> {
-        use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
+    fn execute(self) -> windows::core::Result<()> {
         unsafe {
             match self {
                 Self::Invoke(pattern) => pattern.Invoke(),
                 Self::Toggle(pattern) => pattern.Toggle(),
-                Self::Legacy(pattern) => {
-                    // UIA's bridge can advertise "Press" without a backing MSAA object.
-                    // GetIAccessible returns S_OK with a null pointer for these providers.
-                    if foreground && el.CurrentControlType()? == UIA_ButtonControlTypeId
-                        && pattern.GetIAccessible().is_err_and(|e| e.code().is_ok())
-                        && el.CurrentIsKeyboardFocusable()?.as_bool()
-                    {
-                        return activate_button(uia, el);
-                    }
-                    pattern.DoDefaultAction()
-                }
+                Self::Legacy(pattern) => pattern.DoDefaultAction(),
             }
         }
-    }
-}
-
-// Address the button's own input window. Never send a global Enter.
-fn activate_button(uia: &IUIAutomation, el: &IUIAutomationElement) -> windows::core::Result<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, WM_KEYDOWN, WM_KEYUP};
-    unsafe {
-        el.SetFocus()?;
-        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        GetGUIThreadInfo(0, &mut gui)?;
-        let window = gui.hwndFocus;
-        if window.0.is_null() || window_pid(window) != el.CurrentProcessId()? as u32
-            || !uia.CompareElements(&uia.GetFocusedElement()?, el)?.as_bool()
-        {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "目标按钮未获得焦点，未发送激活消息"));
-        }
-        let enter = 0x0D;
-        let down = 1 | (MapVirtualKeyW(enter, MAPVK_VK_TO_VSC_EX) << 16);
-        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(enter as usize), LPARAM(down as isize))?;
-        PostMessageW(Some(window), WM_KEYUP, WPARAM(enter as usize), LPARAM((down | 0xC0000000) as i32 as isize))
     }
 }
 
@@ -862,15 +822,13 @@ fn point_element(uia: &IUIAutomation, point: POINT) -> Option<IUIAutomationEleme
     }
 }
 
-// A text child and its actionable parent are the same click target. Use
-// the same UIA identity for matching and invoking the control.
-fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<(IUIAutomationElement, Option<PrimaryAction>)> {
+// Compare candidates by their actionable parent, without invoking it.
+fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<IUIAutomationElement> {
     unsafe {
         let mut el = point_element(uia, POINT { x: x.round() as i32, y: y.round() as i32 })?;
         loop {
-            let action = PrimaryAction::for_element(&el);
-            if action.is_some() || el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok()
-                || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some((el, action)); }
+            if PrimaryAction::for_element(&el).is_some() || el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok()
+                || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some(el); }
             el = distinct_neighbor(uia, &el, uia.RawViewWalker().ok()?.GetParentElement(&el))?;
         }
     }
@@ -878,8 +836,8 @@ fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<(IUIAutomation
 
 pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
     with_uia(|uia| unsafe {
-        let Some((a, _)) = click_owner(uia, a) else { return Ok(false) };
-        let Some((b, _)) = click_owner(uia, b) else { return Ok(false) };
+        let Some(a) = click_owner(uia, a) else { return Ok(false) };
+        let Some(b) = click_owner(uia, b) else { return Ok(false) };
         Ok(uia.CompareElements(&a, &b)?.as_bool())
     }).unwrap_or(false)
 }
@@ -899,7 +857,7 @@ pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    check_pointer(input, x, y, false).map(drop)
+    check_pointer(input, x, y, input.target).map(drop)
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
@@ -1081,7 +1039,7 @@ fn desktop_accepts_taskbar_hits_without_unbinding_ordinary_windows() {
 // Live captures the composed screen, including popups that can be hosted by
 // a different process. Bind that visible recipient before the glide. Window-only
 // captures and element references still belong to the original window.
-pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, composed: bool) -> Result<isize, String> {
+pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, recipient: WindowTarget) -> Result<isize, String> {
     input.check()?;
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
@@ -1089,7 +1047,7 @@ pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, composed
     if root.0.is_null() {
         return Err("坐标处没有可识别的窗口，请重新观察".into());
     }
-    if !composed && !accepts_pointer(input.target, root) {
+    if !accepts_pointer(recipient, root) {
         let mut title = [0u16; 128];
         let n = unsafe { GetWindowTextW(root, &mut title) }.max(0) as usize;
         let name = String::from_utf16_lossy(&title[..n]);
@@ -1098,173 +1056,20 @@ pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, composed
     Ok(hit.0 as isize)
 }
 
-// Keep button-up and the entire drag on the original recipient even if the
-// user's pointer crosses another window while the gesture is in progress.
-pub(super) struct Pointer {
-    window: isize,
-    position: LPARAM,
-    release: Option<u32>,
-}
+#[path = "win_pointer.rs"]
+mod pointer;
+pub(super) use pointer::Mouse;
 
-impl Pointer {
-    fn post(&self, message: u32, buttons: usize) -> Result<(), String> {
-        unsafe { PostMessageW(Some(HWND(self.window as *mut _)), message, WPARAM(buttons), self.position) }
-            .map_err(|e| format!("窗口鼠标消息投递失败：{e}"))
+// Hover has no button or drag lifetime. Keep it local to the target window.
+pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+    let window = check_pointer(input, x, y, input.target)?;
+    let mut pt = POINT { x: x.round() as i32, y: y.round() as i32 };
+    let hwnd = HWND(window as *mut _);
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        return Err("无法转换目标窗口坐标".into());
     }
-
-    fn move_to(&mut self, x: f64, y: f64, buttons: usize) -> Result<(), String> {
-        let mut pt = POINT { x: x.round() as i32, y: y.round() as i32 };
-        if !unsafe { ScreenToClient(HWND(self.window as *mut _), &mut pt) }.as_bool() {
-            return Err("无法转换目标窗口坐标".into());
-        }
-        self.position = mouse_position(pt)?;
-        self.post(WM_MOUSEMOVE, buttons)
-    }
-
-    fn press(&mut self, down: u32, mask: usize, up: u32) -> Result<(), String> {
-        self.post(down, mask)?;
-        self.release = Some(up);
-        Ok(())
-    }
-
-    pub(super) fn up(&mut self) -> Result<(), String> {
-        if let Some(up) = self.release.take() { self.post(up, 0)?; }
-        Ok(())
-    }
-}
-
-impl Drop for Pointer {
-    fn drop(&mut self) { let _ = self.up(); }
-}
-
-pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
-    let window = check_pointer(input, x, y, false)?;
-    hover_at(window, x, y)
-}
-
-fn hover_at(window: isize, x: f64, y: f64) -> Result<Pointer, String> {
-    let mut pointer = Pointer { window, position: LPARAM(0), release: None };
-    pointer.move_to(x, y, 0)?;
-    Ok(pointer)
-}
-
-// A WinUI content island consumes pointer input from the system queue. Pick
-// one transport at the start of the stroke, without posting a second gesture.
-pub(super) enum Drag {
-    Mouse(Pointer),
-    Touch(Touch),
-}
-
-pub(super) struct Touch {
-    device: isize,
-    origin: POINT,
-    last: Option<POINT>,
-}
-
-fn winui_content(window: HWND) -> bool {
-    let mut class = [0u16; 128];
-    let n = unsafe { GetClassNameW(window, &mut class) } as usize;
-    class[..n].iter().copied().eq("Microsoft.UI.Content.DesktopChildSiteBridge".encode_utf16())
-}
-
-fn touch_frame(origin: POINT, point: POINT, flags: POINTER_FLAGS) -> POINTER_TYPE_INFO {
-    // Synthetic contacts are relative to the virtual desktop's upper-left.
-    let position = POINT { x: point.x - origin.x, y: point.y - origin.y };
-    let flags = if flags.contains(POINTER_FLAG_UP) { flags } else { flags | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT };
-    let touch = POINTER_TOUCH_INFO {
-        pointerInfo: POINTER_INFO {
-            pointerType: PT_TOUCH, pointerFlags: flags, ptPixelLocation: position,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    POINTER_TYPE_INFO { r#type: PT_TOUCH, Anonymous: POINTER_TYPE_INFO_0 { touchInfo: touch } }
-}
-
-impl Touch {
-    fn send(&self, point: POINT, flags: POINTER_FLAGS) -> Result<(), String> {
-        let frame = touch_frame(self.origin, point, flags);
-        unsafe { InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE(self.device as _), &[frame]) }
-            .map_err(|e| format!("虚拟触摸投递失败：{e}"))
-    }
-
-    fn contact(&mut self, x: f64, y: f64, phase: POINTER_FLAGS) -> Result<(), String> {
-        let point = POINT { x: x.round() as i32, y: y.round() as i32 };
-        self.send(point, phase)?;
-        self.last = Some(point);
-        Ok(())
-    }
-
-    fn release(&mut self, flags: POINTER_FLAGS) -> Result<(), String> {
-        if let Some(point) = self.last.take() {
-            self.send(point, POINTER_FLAG_UP | flags)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Touch {
-    fn drop(&mut self) {
-        let _ = self.release(POINTER_FLAG_CANCELED);
-        unsafe { DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE(self.device as _)) };
-    }
-}
-
-impl Drag {
-    pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-        check_pointer(input, x, y, false)?;
-        match self {
-            Self::Mouse(pointer) => pointer.move_to(x, y, 1),
-            Self::Touch(touch) => touch.contact(x, y, POINTER_FLAG_UPDATE),
-        }
-    }
-
-    pub(super) fn up(&mut self) -> Result<(), String> {
-        match self {
-            Self::Mouse(pointer) => pointer.up(),
-            Self::Touch(touch) => touch.release(POINTER_FLAGS::default()),
-        }
-    }
-}
-
-pub(super) fn begin_drag(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Drag, String> {
-    let window = check_pointer(input, x, y, false)?;
-    if !winui_content(HWND(window as _)) {
-        let mut pointer = hover_at(window, x, y)?;
-        pointer.press(WM_LBUTTONDOWN, 1, WM_LBUTTONUP)?;
-        return Ok(Drag::Mouse(pointer));
-    }
-    let device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE) }
-        .map_err(|e| format!("无法创建虚拟触摸设备：{e}"))?;
-    let origin = unsafe { POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN.0), y: GetSystemMetrics(SM_YVIRTUALSCREEN.0) } };
-    let mut touch = Touch { device: device.0 as isize, origin, last: None };
-    // Unlike PostMessage, touch down is routed by screen position at injection time.
-    if check_pointer(input, x, y, false)? != window { return Err("落点窗口已变化".into()); }
-    touch.contact(x, y, POINTER_FLAG_DOWN)?;
-    Ok(Drag::Touch(touch))
-}
-
-#[test]
-fn touch_stroke_keeps_one_contact_and_releases_on_the_last_pixel() {
-    let origin = POINT { x: -1920, y: -120 };
-    let start = POINT { x: -1800, y: -20 };
-    let end = POINT { x: 35, y: 400 };
-    for (phase, point, x, y, contacting) in [
-        (POINTER_FLAG_DOWN, start, 120, 100, true),
-        (POINTER_FLAG_UPDATE, end, 1955, 520, true),
-        (POINTER_FLAG_UP, end, 1955, 520, false),
-        (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, end, 1955, 520, false),
-    ] {
-        let frame = touch_frame(origin, point, phase);
-        assert_eq!(frame.r#type, PT_TOUCH);
-        let info = unsafe { frame.Anonymous.touchInfo.pointerInfo };
-        assert_eq!(info.pointerType, PT_TOUCH);
-        assert_eq!(info.pointerId, 0);
-        assert_eq!(info.ptPixelLocation, POINT { x, y });
-        assert!(info.pointerFlags.contains(phase));
-        assert_eq!(info.pointerFlags.contains(POINTER_FLAG_INCONTACT), contacting);
-        assert_eq!(info.pointerFlags.contains(POINTER_FLAG_INRANGE), contacting);
-    }
+    unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), mouse_position(pt)?) }
+        .map_err(|e| format!("窗口鼠标消息投递失败：{e}"))
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -1705,7 +1510,7 @@ fn uia_actions(element: &IUIAutomationElement) -> Vec<String> {
 }
 
 pub(crate) fn ax_press(
-    target: WindowTarget, snapshot: &UiElement, action: &str, foreground: bool,
+    target: WindowTarget, snapshot: &UiElement, action: &str,
 ) -> Result<Effect, ActionResult> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()
@@ -1716,7 +1521,7 @@ pub(crate) fn ax_press(
             let element = resolve_uia(&uia, target.id as isize, snapshot)?;
             let unsupported = || ActionResult::refused(Reason::BackgroundUnsupported, "控件当前不支持该动作，请重新 observe");
             if action == "invoke" {
-                PrimaryAction::for_element(&element).ok_or_else(unsupported)?.execute(&uia, &element, foreground)
+                PrimaryAction::for_element(&element).ok_or_else(unsupported)?.execute()
                     .map_err(|e| ActionResult::uncertain(e.to_string()))?;
                 return Ok(Effect::Unverifiable);
             }
@@ -1884,45 +1689,6 @@ fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<
         CoUninitialize();
         res
     }
-}
-
-pub(super) async fn click(
-    input: ForegroundInput<'_>, window: isize, (x, y): (f64, f64),
-    button: &str, count: u32, hold: Option<Duration>, primary: bool,
-) -> Result<(), String> {
-    let still_at_point = || {
-        if check_pointer(input, x, y, true)? != window {
-            return Err("落点窗口已变化".to_owned());
-        }
-        Ok(())
-    };
-    // A control action consumes the whole click. Never follow it with mouse messages.
-    if primary {
-        still_at_point()?;
-        let invoked = with_uia(|uia| {
-            let Some((el, Some(action))) = click_owner(uia, (x, y)) else { return Ok(false) };
-            action.execute(uia, &el, true)?;
-            Ok(true)
-        }).map_err(|e| e.to_string())?;
-        if invoked { return Ok(()); }
-    }
-    let hold = hold.unwrap_or(MIN_HOLD);
-    let (down, up, double, mask) = button_messages(button);
-    for i in 0..count {
-        still_at_point()?;
-        let mut pointer = Pointer { window, position: LPARAM(0), release: None };
-        pointer.move_to(x, y, 0)?;
-        let dbl = i == 1 && unsafe { GetClassLongW(HWND(pointer.window as *mut _), GCL_STYLE) } & CS_DBLCLKS.0 != 0;
-        pointer.press(if dbl { double } else { down }, mask, up)?;
-        let stopped = tokio::select! {
-            _ = tokio::time::sleep(hold) => false,
-            _ = super::until_stopped(input.stop) => true,
-        };
-        pointer.up()?;
-        if stopped { return Err("已停止，已松开虚拟按键".into()); }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    Ok(())
 }
 
 /// Prefer a running application, then resolve an installed one without changing the

@@ -595,8 +595,8 @@ fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Valu
     match tool {
         "click" | "double_click" | "right_click" if cfg!(windows) && p.get("name").is_none()
             && (p.get("element_token").is_some() || p.get("x").is_some() && p.get("y").is_some()) => Some((tool, p)),
-        "drag" if p.get("duration_ms").is_none() && p.get("steps").is_none()
-            && p.get("button").is_none_or(|b| b == "left") => Some((tool, p)),
+        "drag" if cfg!(windows) || (p.get("duration_ms").is_none() && p.get("steps").is_none()
+            && p.get("button").is_none_or(|b| b == "left")) => Some((tool, p)),
         _ => None,
     }
 }
@@ -1508,6 +1508,7 @@ impl Driver {
         };
         let Some(selected) = selected else { return Ok(None) };
         *params = selected.params;
+        if let ClickTarget::Taskbar(_, button) = &selected.target { control_point(params, button)?; }
         Ok(Some(selected.target))
     }
 
@@ -1822,7 +1823,7 @@ impl Driver {
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
                     Some(match referenced_click(obs, params) {
-                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, false).await,
+                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, input.target).await,
                         Err(e) => Err(e),
                     })
                 }
@@ -1830,7 +1831,8 @@ impl Driver {
                 Some((name, params)) => {
                     let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
                     let composed = live.is_some() && obs.capture.window_pixels().is_some();
-                    Some(foreground_action(self, input, geometry, name, params, composed).await)
+                    let recipient = if composed { WindowTarget::DESKTOP } else { input.target };
+                    Some(foreground_action(self, input, geometry, name, params, recipient).await)
                 }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
@@ -2126,28 +2128,49 @@ async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Obs
             point("drag", args, geometry, "to_x", "to_y").map_err(invalid)?,
         ]
     };
-    session.cursor(path[0], None, false, input.stop).await.map_err(ActionResult::uncertain)?;
-    let mut pointer = platform::begin_drag(input, path[0].0, path[0].1).map_err(ActionResult::uncertain)?;
     #[cfg(windows)]
-    let touch = matches!(pointer, platform::Drag::Touch(_));
+    let (duration, steps) = {
+        let duration = args["duration_ms"].as_u64().or_else(|| args["hold_ms"].as_u64());
+        let steps = args.get("steps").map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| invalid("拖动步数必须是整数"))).transpose()?;
+        (duration, steps)
+    };
+    #[cfg(windows)]
+    let (mut pointer, window) = {
+        let window = platform::check_pointer(input, path[0].0, path[0].1, input.target).map_err(ActionResult::uncertain)?;
+        (platform::Mouse::begin().await.map_err(ActionResult::uncertain)?, window)
+    };
+    session.cursor(path[0], None, false, input.stop).await.map_err(ActionResult::uncertain)?;
+    #[cfg(windows)]
+    pointer.press(input, window, path[0], args["button"].as_str().unwrap_or("left")).map_err(ActionResult::uncertain)?;
+    #[cfg(target_os = "macos")]
+    let mut pointer = platform::begin_drag(input, path[0].0, path[0].1).map_err(ActionResult::uncertain)?;
+    #[cfg(target_os = "macos")]
+    let (duration, steps) = (args["hold_ms"].as_u64(), None);
     let mut at = path[0];
     let movement = async {
-        for (x, y) in super::super::drag_motion(&path, args["hold_ms"].as_u64()) {
+        for (wait, point) in super::super::drag_schedule(&path, duration, steps) {
+            #[cfg(windows)]
+            if !wait.is_zero() { tokio::time::sleep(wait).await; }
+            #[cfg(target_os = "macos")]
+            std::thread::sleep(wait);
+            let Some((x, y)) = point else { break };
             pointer.drag(input, x, y)?;
             at = (x, y);
             session.cursor(at, Some(true), false, input.stop).await?;
         }
         Ok::<_, String>(())
-    }.await;
-    // An interrupted contact is cancelled by Drop at its last accepted point.
+    };
+    #[cfg(windows)]
+    let movement = platform::Mouse::interruptible(input, movement).await;
+    #[cfg(target_os = "macos")]
+    let movement = movement.await;
+    // Drop also releases a held button if movement is cancelled or fails.
     let release = movement.and_then(|()| pointer.up());
     drop(pointer);
     let visual = session.cursor(at, Some(false), false, &AtomicBool::new(false)).await;
     release.and(visual).map_err(ActionResult::uncertain)?;
-    let receipt = drag_receipt(obs, &path);
-    #[cfg(windows)]
-    if touch { return Ok(format!("虚拟触摸{receipt}")); }
-    Ok(receipt)
+    Ok(drag_receipt(obs, &path))
 }
 
 fn drag_receipt(obs: &Observation, path: &[(f64, f64)]) -> String {
@@ -2380,9 +2403,9 @@ async fn execute(
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
         let detail = if name == "ax_press" {
-            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, false).await?
+            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, input.target).await?
         } else {
-            foreground_action(session, input, pointer_geometry(obs, current), name, args, false).await?
+            foreground_action(session, input, pointer_geometry(obs, current), name, args, input.target).await?
         };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
@@ -2992,7 +3015,7 @@ mod tests {
         #[cfg(windows)]
         {
             let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
-            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, false).await.unwrap_err();
+            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, input.target).await.unwrap_err();
             assert!(matches!(err.delivery, Delivery::Refused));
         }
     }
@@ -3287,6 +3310,7 @@ mod tests {
             {"click":{"name":"Shape"}}, {"click":{"x":500,"y":100,"button":"right"}},
             {"tool":"drag","args":{"points":[[10,20],[30,40]]}},
             {"drag":{"points":[[10,20],[30,40],[90,80]]}},
+            {"drag":{"points":[[10,20],[30,40]],"button":"right","duration_ms":750,"steps":5}},
             {"drag":{"from_x":10,"from_y":20,"to_x":30,"to_y":40}},
             {"double_click":{"x":500,"y":200}}, {"right_click":{"x":500,"y":300}}
         ]});

@@ -1,8 +1,8 @@
 # Fairy Windows 输入实现对照与回归记录
 
-2026-12-28 · 基线 Fairy `53a2e6e` · [Live 说明](fairy-live.md)
+2026-12-28 · 早期基线 Fairy `53a2e6e` · [Live 说明](fairy-live.md)
 
-**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置，修复虚拟光标浮层后重放通过。misaka 的 Windows 11 画图用鼠标消息无法落笔，虚拟触摸能落笔，但系统会隐藏箭头。现在 Fairy 的普通前台拖动在起点命中 WinUI 内容窗口时使用虚拟触摸。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
+**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置，修复虚拟光标浮层后重放通过。misaka 的 Windows 11 画图用鼠标消息无法落笔，虚拟触摸能落笔，但系统会隐藏箭头。Fairy 现将普通前台点击和拖动统一为[系统鼠标输入][pointer]，正常结束时归位，用户接手时保留接手位置。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
 
 ## 先找实际执行路径
 
@@ -15,10 +15,11 @@
 | `e87d862` 点击激活 | [click_presses][actions]、[任务栏与坐标分发][vision]、[PrimaryAction][win] | 区分控件主操作和鼠标按压次数，处理透传浮层与旧式辅助功能接口。 |
 | `53a2e6e` 按落点区分主按钮和箭头 | [point_element、click_owner、same_click][win] | 这次改动只涉及控件命中和归属。当前拖动没有调用这三个函数。 |
 
-[构建脚本][build]锁定 CUA `fb3fb6b9`，Windows 另应用[光标补丁][patch]和[控件树补丁][uipatch]。根据日志中 `run_steps` 的 `delivery_mode` 和手势参数，可以对照 [local_pointer][localcua] 确认分支。多点轨迹走本地前台路径。两点拖动还要看是否带有 `duration_ms`、`steps`、非左键等参数。
+[构建脚本][build]锁定 CUA `fb3fb6b9`，Windows 另应用[光标补丁][patch]和[控件树补丁][uipatch]。根据日志中 `run_steps` 的 `delivery_mode` 和手势参数，可以对照 [local_pointer][localcua] 确认分支。多点轨迹走本地前台路径。普通两点拖动也走这条路径，支持时长、步数和鼠标键参数。
 
-- **Live 前台拖动和单步前台拖动**共用 [foreground_drag][localcua]。虚拟光标滑到起点后，[begin_drag][win] 用 `WindowFromPoint` 确定接收窗口。命中 `Microsoft.UI.Content.DesktopChildSiteBridge` 时建立一个虚拟触点，其他窗口沿用 `WM_LBUTTONDOWN`、带左键标志的 `WM_MOUSEMOVE` 和 `WM_LBUTTONUP`。同一笔只选一次输入方式，共用 [drag_motion][motion] 的采样点和虚拟光标动画。普通点击、单独悬停和后台操作保持原有路径。
-- **直接交给 CUA 的 Windows 拖动**经过 Fairy 补丁中的 `post_drag_screen`，沿用[上游窗口消息实现][cuamouse]。它从根窗口找起点子窗口，在两个端点之间插值。只改这段驱动代码，覆盖不到前一条路径。
+- **普通前台点击和拖动**分别经过 [foreground_action][actions] 和 [foreground_drag][localcua]，共用 [Mouse][pointer]。先绑定实际命中窗口，保留原位箭头的可穿透副本，让虚拟光标滑到目标，再用 [SendInput][sendinput] 移动、按下、沿轨迹更新、松开和归位。系统指针在动作期间实际移动，应用仍可能在目标处显示它。没有全局隐藏箭头或按窗口类分流。
+- **接手和停止。** 手势期间监听鼠标按键、移动和滚轮。钩子按注入标志和本进程的 32 位标记识别本次输入。其他鼠标输入会唤醒手势，停止后续移动和按下，释放 Fairy 按下的键并保留接手位置。普通取消或报错仍会释放并归位。触控板和其他软件的鼠标输入也能中断。已落下的笔迹可能保留。
+- **带条件或修饰键的驱动步骤**以及未解析的选择器仍由 CUA 处理。直接交给 CUA 的 Windows 拖动经过补丁中的 `post_drag_screen`，沿用[窗口消息实现][cuamouse]。后台操作和单独悬停保留原路径。
 - **外观与输入分开验证。** [原版 CUA][cuamove] 的桌面移动会移动系统指针，窗口移动可以只画浮层。Fairy 通过同一个 `move_cursor` 显示滑行和点击反馈，拖动途中用 `pressed` 跟随已计时的采样点。光标到位时，窗口仍可能拒收或忽略动作。
 
 ## 拖动为何容易出现假成功
@@ -56,11 +57,11 @@
 
 在同一新画布上单独试了一笔 [Windows 合成触摸][injectms]。起点和终点相差 240 × 20 屏幕像素，中间发送了 20 次更新。局部像素从全白变为连续 243 列、706 个有色像素，间隔 600 ms 再读结果相同。触摸前、触摸中、抬起后分别采样 229、395、814 次，系统鼠标位置均未变化。但在触摸中的 331 次和抬起后约 800 ms 的全部 814 次采样中，系统均报告 [`CURSOR_SUPPRESSED`][cursor]。之后确认箭头恢复可见。测试窗口已关闭，未保存画作。
 
-**Fairy 的适用范围。** [CUA 的 WinUI 判断][cuawinui]检查顶层窗口类 `WinUIDesktopWin32WindowClass`。它对识别出的 WinUI 3 [后台拖动][cuadrag]返回不可用，通用[前台拖动][cuafg]使用系统鼠标。此次画图顶层为 `MSPaintApp`。Fairy 只看起点实际命中的 WinUI 子窗口类，不判断应用名。这个类也承载工具栏，触摸可能被理解为平移或滚动。其他宿主还可能发生触摸转鼠标。Fairy 不调用鼠标移动或归位接口。
+**旧版虚拟触摸的适用范围。** [CUA 的 WinUI 判断][cuawinui]检查顶层窗口类 `WinUIDesktopWin32WindowClass`。它对识别出的 WinUI 3 [后台拖动][cuadrag]返回不可用，通用[前台拖动][cuafg]使用系统鼠标。此次画图顶层为 `MSPaintApp`。`a67476c` 只看起点实际命中的 WinUI 子窗口类，不判断应用名。这个类也承载工具栏，触摸可能被理解为平移或滚动。其他宿主还可能发生触摸转鼠标。这个旧版本不调用鼠标移动或归位接口。
 
 每笔触摸使用一个设备。坐标按虚拟桌面左上角换算，关闭触摸反馈图形，保留 Fairy 的光标。按下后逐点更新，正常结束时在最后成功送达的坐标抬起。中断时在该点发送带取消标志的抬起事件并销毁设备。失败不重放整笔。回执中的「虚拟触摸已发送」记录投递结果，无法证明应用留下了笔迹。
 
-**Desktop 集成验证。** 在 Windows 10 的 WinUI 3 测试画布上通过 Fairy 的 `run_steps` 重放原始四笔。应用读回的触摸轨迹按序匹配全部 54 个输入点，四笔均独立抬起。Windows 有时会在一次移动通知中合并多个采样点。仅取当前点时第一笔缺角，测试画布通过 `GetIntermediatePoints` 读回了合并的点。另测中断后重新起笔，前一笔已结束，未发生跨笔连线。旧版 Win32 画图的 5 次点击和 4 笔拖动也重放通过。misaka 上只做过上述独立的触摸实验，未用集成后的程序再次绘制。
+**旧版触摸的 Desktop 集成验证。** 在 Windows 10 的 WinUI 3 测试画布上通过 Fairy 的 `run_steps` 重放原始四笔。应用读回的触摸轨迹按序匹配全部 54 个输入点，四笔均独立抬起。Windows 有时会在一次移动通知中合并多个采样点。仅取当前点时第一笔缺角，测试画布通过 `GetIntermediatePoints` 读回了合并的点。另测中断后重新起笔，前一笔已结束，未发生跨笔连线。旧版 Win32 画图的 5 次点击和 4 笔拖动也重放通过。misaka 上只做过上述独立的触摸实验，未用集成后的程序再次绘制。
 
 另一个独立对照是 Desktop 上的 WPF InkCanvas。系统鼠标停在测试窗口外时，窗口能读到两组共 36 条原始鼠标消息，画布收到的鼠标事件和笔画数均为 0。把测试窗口放在静止的鼠标下方，两组各留下一笔。[WPF 输入实现][wpfover]在输入源尚未激活时检查捕获窗口与真实鼠标落点。这项实验解释了 WPF 行为，WinUI 的处理细节仍需单独核对。
 
@@ -68,10 +69,9 @@
 
 [WinUI 模板][split]把主按钮和箭头都放在 UIA 原始视图中。[父级 Invoke][action] 会走主按钮，[Expand][peer] 才是展开语义。[CUA][cuaclick] 能显式请求展开，[FlaUI][flaexpand] 在不同框架下调用内部按钮或展开接口。Fairy 保留一个 `click` 入口，模型不需要知道内部按钮名称或箭头朝向。
 
-- **按位置找动作。** [Appium Windows][appium] 保留元素内偏移，也支持默认中心。中心点会丢失拆分按钮的区域信息。Fairy 通过 [ElementFromPointBuildCache][hitms] 指定原始视图，从文字或图标沿原始父链找操作归属。[落点比较和执行][win]共用归属逻辑。遇到只提供展开或选择接口的节点也会停止上溯，当前代码没有把所有这类节点都改成自动展开。
-- **按实际能力激活。** 普通左键在可用时调用一次 `Invoke`、`Toggle` 或旧式 [DoDefaultAction][actionms]。兼容层有动作名称却没有实际 MSAA 对象的可聚焦前台按钮，核对焦点与进程后可向按钮输入窗口投递回车。没有可调用的主操作时走鼠标消息。控件调用报错后不会叠加点击，避免开关翻转两次。
-- **区分入口和次数。** [任务栏名称命中][vision]走 `ax_press`，坐标点击走 [foreground_action][actions]。SystemOne 的 `count` 来自候选选择结果，转为 `mouse_count` 后只影响鼠标消息次数。控件自报的默认动作文字「双击」、模型推测双击、显式双击是三件事。显式多击、右键、长按保留手势语义，任务栏名称路径不支持右键。
-- **区分浮层和接收窗口。** UIA 和实际接收窗口进程不同时，Fairy 会在接收窗口内找覆盖落点的可见元素。这条路径可能枚举许多子控件。[pywinauto][pyraw] 也记录了原始视图遍历的开销。弹出菜单可能有独立窗口，沿用菜单出现前的窗口可能被拒绝。
+- **按实际落点操作。** [Appium Windows][appium] 支持元素内偏移或中心点。Fairy 保留传入的坐标，按钮主区域、箭头、弹出选项如何处理鼠标由目标应用决定。前台点击不再调用控件主操作，也不在操作后额外折叠菜单。后台控件操作仍有 `Invoke`、`Toggle` 和 [DoDefaultAction][actionms]。
+- **按名称定位。** [任务栏名称命中][vision]与控件引用都从控件范围得到中心点，任务栏坐标相对任务栏窗口换算。普通点击按实际传入的次数发出鼠标按压。`double_click` 发两次，按名称定位时的 `right_click` 发一次。控件自报的默认动作名称不决定次数。
+- **控件归属。** [ElementFromPointBuildCache][hitms] 和原始父链仍用于识别点击候选、比较是否同一控件。不同进程的透传浮层可能需要在接收窗口内查找可见控件。[pywinauto][pyraw] 也记录了原始视图遍历的开销。
 
 ### Desktop 对照结果
 
@@ -93,7 +93,7 @@
 
 **并行。** [UIA 缓存][cachems]减少跨进程往返，[微软的桌面查询说明][findms]指出整棵桌面子树可达数千项。Program Manager 是系统桌面窗口，旧的标签摘要路径可能把整个桌面当作应用窗口遍历。修复只跳过这次标签查询。[观察][vision]的截图与控件可以并行返回。[按名称定位][match]有预读时并行处理控件、OCR 和可用的图标候选，两路一致可提早结束，未形成一致时可能继续等待和仲裁。没有预读数据时只有控件路径。
 
-**只读快照。** [标签摘要、窗口控件和图标标签][win]使用 [UIA 的 AutomationElementMode_None][cachems]，只获取需要的缓存数据。实际点击仍在执行时获取可操作的控件。Desktop 画图对照中，两版都读到 107 个控件，其中 66 个带主操作，13 个支持展开。
+**只读快照。** [标签摘要、窗口控件和图标标签][win]使用 [UIA 的 AutomationElementMode_None][cachems]，只获取需要的缓存数据。普通前台点击按位置发送，后台控件操作在执行时解析相应控件。Desktop 画图对照中，两版都读到 107 个控件，其中 66 个带主操作，13 个支持展开。
 
 **实测时间线。** misaka 11:30:43 的一次预读中，窗口控件读取 2,960 ms，调用方等待 0 ms。11:33:28 的另一次定位中，`omni_controls.window_ms=648`，`wait_ms=0`。OCR 在定位开始后 1,109 ms 提出候选，图标候选在 3,745 ms 到达。仲裁本身用了 1,845 ms，结束时累计 5,631 ms。这次主要等图标候选和仲裁。把所有并行耗时相加、把累计耗时归给控件读取，都会误判。
 
@@ -107,6 +107,14 @@
 | 定位为何卡住 | `omni_controls`、`omni_ocr`、`omni_gallery`、`system_one`、`omni_match`、`omni_consensus`、`omni_arbitration` | 按同一请求和时间顺序核对读取总时长、剩余等待、候选来源、次数与仲裁。 |
 | 光标到了，操作生效了吗 | `omni_dispatch` 或同一调用的 `tool_started` 与 `tool_result`，再对照目标应用 | 区分未发出、已投递、途中停止和应用已变化。日志缺少应用状态时保留未知。 |
 
+## 系统鼠标的 Desktop 验证
+
+在 Windows 10 交互桌面向 `run_steps` 提供日志坐标，绕过模型选点。在新画图窗口中展开画笔、选中蜡笔、换色并画出四笔，缩小窗口后仍有完整树冠、树干和星星。该轮鼠标从 `(991, 528)` 回到同一位置，348 次采样均为可见。WinUI 3 测试画布的四笔按顺序读回全部 54 个点，均独立抬起。另测取消再起笔，没有跨笔连线。
+
+Desktop 的 WPF 测试画板沿用与 Skydive 对照时的控件。打开颜色、选绿色、画一条横线。两次动作都记录为按钮点击，没有记录 `Invoke`、`Expand` 或 `Collapse` 调用。选色约 26 毫秒后记录到菜单关闭，第一条绿色线的首尾相差 520 × 0 像素。另在 WinUI 3 画布连续原地点击三次、双击、长按、拖动，共收到七对按下和松开。
+
+在空白测试区按下后，原位截图能看见箭头副本，松开后该区域恢复空白。另一进程在长按和拖动期间注入移动、按键或滚轮，确认 Fairy 报告中断、系统按键松开、坐标保留在接手位置。此处模拟的是外部鼠标输入，没有测量真实硬件的延迟。以上结果未覆盖 Win11 画图和游戏。
+
 ## 关联回归用例
 
 [CUA 的 WPF 滑块用例][wpf]在拖动后重新读取滑块的值。[WinUI 滑块用例][winuitest]验证的是直接写值。两者会得到相似的界面结果，却覆盖了不同的输入路径。下面是开发时的对照用例，不给日常模型调用增加检查、重试或工具约束。
@@ -117,14 +125,16 @@
 | 坐标、绑定、缩放 | 偏移窗口、不同 DPI、透传浮层、弹出菜单独立窗口、移动中的窗口 | 点击和拖动指向可见位置，命中记录与应用结果一致。旧窗口被拒与已投递无响应分开记录。 |
 | 点击和次数 | Chrome、Edge、开始、搜索。对照名称和坐标、普通按钮、开关、显式双击、右键、长按 | 记录初始状态。目标窗口、菜单或搜索焦点按预期变化，开关只翻转一次，显式手势产生对应效果。 |
 | 拆分控件和菜单 | 主按钮与箭头、左右或上下布局、文字与图标、展开后选蜡笔再落笔 | 主操作、展开、选项改变和画布笔迹分别核对。主按钮内邻近点归属相同，箭头独立。 |
-| 拖动与中断 | 真实画布上画折线、首尾重合三角形、短线，再单独拖滑块。中途停止后开始下一笔 | 对照操作前后画布，排除浮层。拐角、各边和闭合处有持久笔迹，无错误直连或跨笔连线。滑块回读数值。停止时记录已有部分。 |
+| 拖动与中断 | 真实画布上画折线、首尾重合三角形、短线，再单独拖滑块。中途停止后开始下一笔 | 对照操作前后画布，排除浮层。拐角、各边和闭合处有持久笔迹，无错误直连或跨笔连线。滑块回读数值。停止时记录已有部分。正常结束核对原位，外部移动、按键和滚轮中断后核对接手位置及按键状态。 |
 | 文字、语音、观察和切窗 | 同一输入目标、模型配置与初始桌面，分别覆盖冷启动、已有窗口、最小化窗口 | 对比工具可见性与实际选择，分别记录首个动作、定位、启动提交、窗口可见和可交互时间。 |
 
-仓库已有的测试入口包括 [共享光标和缩放坐标][localcua] 的 `local_and_cua_moves_share_one_virtual_cursor`、`omni_click_and_drag_match_live_pixels_on_an_offset_scaled_window`，[路径拐点][motion] 的 `drag_times_the_whole_path_and_visits_each_corner`，[点击次数][actions] 的 `inferred_mouse_count_allows_one_control_action_but_explicit_gestures_do_not` 和[首轮决策][speech]的 `keyboard_and_microphone_schedule_the_same_first_action`。实机结果另按[日常任务对照](../eval/live-real/README.md)记录。源码链接固定到本次核对的上游提交，Fairy 路径指向本仓库。
+仓库已有的测试入口包括 [共享光标和缩放坐标][localcua] 的 `local_and_cua_moves_share_one_virtual_cursor`、`omni_click_and_drag_match_live_pixels_on_an_offset_scaled_window`，[路径拐点][motion] 的 `drag_times_the_whole_path_and_visits_each_corner`，[点击次数][actions] 的 `clicks_use_the_requested_press_count`、[系统鼠标释放与归位][pointer]的 `foreground_stroke_releases_and_restores_the_pointer` 和[首轮决策][speech]的 `keyboard_and_microphone_schedule_the_same_first_action`。实机结果另按[日常任务对照](../eval/live-real/README.md)记录。源码链接固定到本次核对的上游提交，Fairy 路径指向本仓库。
 
 [localcua]: ../app/src-tauri/src/computer/cua.rs
 [patch]: ../app/scripts/cua-pointer.patch
 [win]: ../app/src-tauri/src/computer/win.rs
+[pointer]: ../app/src-tauri/src/computer/win_pointer.rs
+[sendinput]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput
 [actions]: ../app/src-tauri/src/computer/actions.rs
 [capture]: ../app/src-tauri/src/context/win.rs
 [live]: ../app/src-tauri/src/live/mod.rs

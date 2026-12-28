@@ -499,30 +499,18 @@ impl Vision {
                 else { return Ok(None) };
             // Name matching can suggest a double-click. A right_click is one press.
             if call.name == "right_click" { click.remove("count"); }
-            // The inferred count describes mouse presses, not repetitions of a control action.
-            #[cfg(windows)]
-            if let Some(count) = click.remove("count") { click.insert("mouse_count".into(), count); }
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
-                if call.name == "right_click" {
-                    return Err("任务栏控件只支持调用主操作，未发送右键点击".into());
-                }
                 crate::live::wait_dispatch(app, key).await?;
                 live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
                 let dispatch = Instant::now();
-                if let Some((x, y, w, h)) = button.frame {
-                    let rect = platform::window_geometry(bar)?.rect;
-                    let at = super::norm_to_screen(rect, x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.);
-                    self.driver.cursor(at, None, true, stop).await?;
-                }
-                super::ForegroundInput { target, stop }.check()?;
+                let geometry = platform::window_geometry(bar)?;
+                let input = super::ForegroundInput { target, stop };
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
-                let result = tokio::task::spawn_blocking(move || {
-                    platform::ax_press(bar, &button, "invoke", true)
-                        .map(|_| format!("已调用任务栏按钮「{}」", button.label))
-                        .map_err(|err| err.tool_output().1)
-                }).await.map_err(|e| e.to_string())?;
+                let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar)
+                    .await.map(|_| format!("已点击任务栏按钮「{}」", button.label))
+                    .map_err(|err| err.tool_output().1);
                 Trace::run(Some(key)).event("omni_dispatch", json!({
                     "tool":"click","scope":"taskbar","duration_ms":dispatch.elapsed().as_millis(),"ok":result.is_ok()
                 }));
