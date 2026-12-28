@@ -628,13 +628,9 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         if let Some(hit) = r.get("落点控件") {
             input["落点控件"] = hit.clone();
         }
-        // A gallery number is local to a frame that the reviewer no longer has.
-        // Preserve the center's accessible name separately from the later hit test.
-        if let Some(center) = r["control"].get("center_name") {
-            input["图册中心控件"] = center.clone();
-        }
         if let Some(label) = r["control"].get("label") {
-            let matched = r["ok"] == false || r.get("落点控件").is_some() || r["control"].get("center_name").is_some();
+            // A gallery number identifies a crop, not the control that received the input.
+            let matched = r["ok"] == false || r.get("落点控件").is_some() || r["control"]["role"] == "图册区域";
             input[if matched { "匹配目标" } else { "实际目标" }] = label.clone();
         }
         if let Some(role) = r["control"].get("role") {
@@ -764,8 +760,8 @@ pub(crate) fn result_text(r: &Value) -> String {
         None => text.to_owned(),
     };
     let control = &r["control"];
-    let matched = if control["role"] == "图册区域" { &control["center_name"] } else { &control["label"] }.as_str();
-    if let Some(label) = matched && Some(label) != r["args"]["name"].as_str() {
+    if control["role"] != "图册区域" && let Some(label) = control["label"].as_str()
+        && Some(label) != r["args"]["name"].as_str() {
         result.push_str(&format!("，匹配 {label}"));
     }
     if let Some(hit) = r["落点控件"].as_str() { result.push_str(&format!("，实际落点 {hit}")); }
@@ -1616,10 +1612,10 @@ mod tests {
     #[test]
     fn compact_results_keep_errors_and_distinguish_match_from_hit() {
         let mut r = json!({"tool":"click","args":{"name":"打开"},"ok":true,
-            "control":{"role":"图册区域","label":"图册第3格","center_name":"打开方式"},
+            "control":{"role":"按钮","label":"打开方式"},
             "落点控件":"按钮「更多」"});
         assert_eq!(result_text(&r), "输入已发送，匹配 打开方式，实际落点 按钮「更多」");
-        r["control"]["center_name"] = Value::Null;
+        r["control"] = json!({"role":"图册区域","label":"图册第3格"});
         assert_eq!(result_text(&r), "输入已发送，实际落点 按钮「更多」");
         let error = json!({"tool":"switch_app","args":{"app_name":"编辑器"},"ok":true,
             "launch_submitted":true,"result":"已提交启动请求。窗口不可用"});
@@ -1735,9 +1731,9 @@ mod tests {
     }
 
     #[test]
-    fn completion_receives_gallery_name_even_when_the_popup_has_closed() {
+    fn completion_keeps_the_gallery_match_separate_from_the_actual_hit() {
         let mut receipt = json!({"tool":"click","args":{"name":"目录"},"ok":true,
-            "control":{"role":"图册区域","label":"图册第7格","center_name":"列表项目 目录"}});
+            "control":{"role":"图册区域","label":"图册第7格"}});
         for hit in [None, Some("按钮「返回」")] {
             if let Some(name) = hit { receipt["落点控件"] = json!(name); }
             let state = task_state("选择目录", std::slice::from_ref(&receipt));
@@ -1745,7 +1741,7 @@ mod tests {
             let review: Value = serde_json::from_str(payload[0]["text"].as_str().unwrap()).unwrap();
             let input = &review["输入记录（时间正序）"][0];
             assert_eq!(input["匹配目标"], "图册第7格");
-            assert_eq!(input["图册中心控件"], "列表项目 目录");
+            assert!(input.get("图册中心控件").is_none());
             assert_eq!(input["落点控件"].as_str(), hit);
             assert!(input.get("实际目标").is_none());
         }

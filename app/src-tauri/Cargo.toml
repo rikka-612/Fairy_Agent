@@ -75,6 +75,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMediaTimingFunction"] }
 
 [target."cfg(windows)".dependencies]
+icon-pixels = { path = "icon-pixels" }
 oar-ocr = { version = "0.12", default-features = false, features = ["download-binaries"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "directml"] }
 # The notification-area icon (lib.rs setup_tray); the Mac has the menu-bar panel instead.

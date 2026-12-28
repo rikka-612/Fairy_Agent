@@ -1,0 +1,10 @@
+[package]
+name = "icon-pixels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+fast_image_resize = { version = "6.2", features = ["image", "only_u8x4"] }
+image = { version = "0.25", default-features = false }

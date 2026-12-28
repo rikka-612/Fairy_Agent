@@ -431,7 +431,7 @@ impl Vision {
             let frame = image.clone();
             let dir = app.path().app_data_dir();
             tokio::spawn(async move {
-                super::live_icons::gallery(dir.map_err(|e| e.to_string())?.join("models"), frame, target, geometry).await
+                super::live_icons::gallery(dir.map_err(|e| e.to_string())?.join("models"), frame).await
             })
         });
         let text = tokio::task::spawn_blocking(move || {

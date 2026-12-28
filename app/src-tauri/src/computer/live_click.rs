@@ -66,7 +66,7 @@ impl Pick {
             ClickTarget::Window(Some(c)) => {
                 let role = c["role"].as_str().unwrap_or_default();
                 let name = c["label"].as_str().unwrap_or_default();
-                let detail = c["center_name"].as_str().or_else(|| c["ocr_line"].as_str()).unwrap_or_default();
+                let detail = c["ocr_line"].as_str().unwrap_or_default();
                 format!("{role}「{name}」 {detail}")
             }
             ClickTarget::Taskbar(_, button) => format!("任务栏按钮「{}」", button.label),
@@ -218,28 +218,29 @@ impl Query<'_> {
         &self,
         job: tokio::task::JoinHandle<Result<Option<crate::computer::live_icons::Gallery>, String>>,
     ) -> Result<Option<Pick>, String> {
+        let ready = job.is_finished();
         let wait = Instant::now();
         let result = job.await.map_err(|e| e.to_string())?;
+        let wait_ms = wait.elapsed().as_millis();
         let sheet = result.as_ref().ok().and_then(Option::as_ref);
         self.trace.record(
             "omni_gallery",
-            json!({"wait_ms":wait.elapsed().as_millis(),"ok":result.is_ok(),
+            json!({"wait_ms":wait_ms,"ready":ready,"ok":result.is_ok(),
+            "prepare_ms":sheet.map(|g|g.prepare_ms),"inference_ms":sheet.map(|g|g.inference_ms),
+            "draw_ms":sheet.map(|g|g.draw_ms),
             "duration_ms":sheet.map(|g|g.duration_ms),"regions":sheet.map_or(0,|g|g.regions.len())}),
             || json!({"error":result.as_ref().err()}),
         );
         let Ok(Some(sheet)) = result else { return Ok(None) };
         let mut state = self.state();
         let mut groups = Vec::new();
-        add_gallery(&mut state, &mut groups, sheet.image, &sheet.regions, &sheet.names);
+        add_gallery(&mut state, &mut groups, sheet.image, &sheet.regions);
         let Some((id, count)) = self.choose("gallery", state, groups).await? else { return Ok(None) };
         let mut params = self.params.clone();
-        let Some((mut control, index)) = gallery_click(self.obs, &mut params, &sheet.regions, &id, count) else {
+        let Some((control, index)) = gallery_click(self.obs, &mut params, &sheet.regions, &id, count) else {
             return Ok(None);
         };
         let region = Region::visual(sheet.regions[index]);
-        if let Some(name) = sheet.names.get(index).filter(|n| !n.trim().is_empty()) {
-            control["center_name"] = json!(name);
-        }
         Ok(Some(Pick {
             source: "gallery",
             region: Some(region),

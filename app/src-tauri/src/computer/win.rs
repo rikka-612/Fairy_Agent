@@ -730,30 +730,6 @@ pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observa
     Ok(obs)
 }
 
-// An icon ID remains a visual choice. Its accessible name, when present,
-// describes the actual center even if the window has no enumerable tree.
-pub(super) fn icon_labels(target: WindowTarget, view: WindowGeometry, regions: &[[f64; 4]]) -> Vec<String> {
-    use windows::Win32::UI::Accessibility::{UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId};
-    with_uia(|uia| unsafe {
-        let cache = uia.CreateCacheRequest()?;
-        cache.SetAutomationElementMode(AutomationElementMode_None)?;
-        cache.AddProperty(UIA_NamePropertyId)?;
-        cache.AddProperty(UIA_ProcessIdPropertyId)?;
-        cache.AddProperty(UIA_LocalizedControlTypePropertyId)?;
-        Ok(regions.iter().map(|&[x, y, _, _]| {
-            let (x, y) = super::norm_to_screen(view.rect, x * 1000., y * 1000.);
-            let point = POINT { x: x.round() as i32, y: y.round() as i32 };
-            uia.ElementFromPointBuildCache(point, &cache).ok()
-                .filter(|e| e.CachedProcessId().ok().map(i64::from) == Some(target.pid))
-                .map(|e| {
-                    let role = e.CachedLocalizedControlType().unwrap_or_default();
-                    let name = clip(e.CachedName().unwrap_or_default().to_string(), 60);
-                    format!("{role} {name}")
-                }).unwrap_or_default()
-        }).collect())
-    }).unwrap_or_default()
-}
-
 // Read the accessible name and role, never the field's value.
 fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -> Option<(String, String)> {
     with_uia(|uia| Ok(find(uia).map(|el| (element_role(&el), element_label(&el))))).ok().flatten()

@@ -90,11 +90,10 @@ fn append_choices(groups: &mut Vec<Value>, targets: impl Iterator<Item=(String, 
 }
 
 #[cfg(any(windows, test))]
-fn add_gallery(state: &mut Value, targets: &mut Vec<Value>, image: String, regions: &[[f64; 4]], names: &[String]) {
+fn add_gallery(state: &mut Value, targets: &mut Vec<Value>, image: String, regions: &[[f64; 4]]) {
     append_choices(targets, regions.iter().enumerate().map(|(index, &[x, y, _, _])| {
         let i = index + 1;
-        let label = names.get(index).map(String::as_str).unwrap_or("");
-        (format!("v{i}"), format!("{label} ({:.0},{:.0})", x * 1000., y * 1000.))
+        (format!("v{i}"), format!("({:.0},{:.0})", x * 1000., y * 1000.))
     }));
     *state = json!([{"type":"text","text":state.take()},{"type":"image","image_url":image}]);
 }
@@ -138,7 +137,7 @@ fn click_questions<'a>(
     ids: &'a [String], targets: Vec<Value>, state: &mut Value, source: Option<&str>,
 ) -> Vec<(&'a str, &'static str, Value)> {
     let question = if source == Some("gallery") {
-        "第一张图是图册，各格上方是编号，下方是截图。每项列出中心处控件类型、名称及位置。本次点击目标对应哪一项？none 表示图册中没有该目标。"
+        "第一张图是图册，各格上方是编号，下方是截图。每项列出该格在原图中的中心位置。本次点击目标对应哪一项？none 表示图册中没有该目标。"
     } else if source.is_some() {
         "本组哪个选项是本次指定的点击目标？none 表示本组没有该目标。"
     } else {
@@ -2703,7 +2702,8 @@ mod tests {
         let ocr = click_choices(&[], &hits, obs.geometry, None);
         let mut icons = Vec::new();
         let mut state = json!({"本次点击目标":{"name":"目录"}});
-        add_gallery(&mut state, &mut icons, "sheet".into(), &[[0.1, 0.2, 0.1, 0.1]], &["目录".into()]);
+        add_gallery(&mut state, &mut icons, "sheet".into(), &[[0.1, 0.2, 0.1, 0.1]]);
+        assert_eq!(icons[0]["v1"], "(100,200)");
         for (choices, keys) in [(controls, vec!["1","t1"]), (ocr, vec!["ocr0"]), (icons, vec!["v1"])] {
             assert_eq!(choices[0].as_object().unwrap().len(), keys.len() + 1);
             for key in keys { assert!(choices[0][key].is_string()); }
@@ -2729,7 +2729,7 @@ mod tests {
         let mut state = json!({"goal":"打开目录"});
         let mut regions = vec![[0.25, 0.5, 0.1, 0.1]; 254];
         regions.push([0.75, 0.5, 0.1, 0.1]);
-        add_gallery(&mut state, &mut groups, "sheet".into(), &regions, &[]);
+        add_gallery(&mut state, &mut groups, "sheet".into(), &regions);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].as_object().unwrap().len(), 255);
         assert!(groups[0]["v254"].as_str().unwrap().contains("(250,500)"));

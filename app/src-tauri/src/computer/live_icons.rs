@@ -2,8 +2,8 @@
 //! refer only to this frame. The detector never chooses a click target.
 use super::live_vision;
 use crate::kit::shots;
-use ab_glyph::{Font, ScaleFont};
-use image::{DynamicImage, GenericImage, Rgba, RgbaImage, imageops::FilterType};
+use icon_pixels::Resizer;
+use image::{DynamicImage, RgbaImage};
 use ort::{ep, session::Session, value::TensorRef};
 use std::{
     path::PathBuf,
@@ -22,7 +22,9 @@ pub(crate) struct Gallery {
     pub image: String,
     /// Center and extent in fractions of the source image, in displayed order.
     pub regions: Vec<[f64; 4]>,
-    pub names: Vec<String>,
+    pub prepare_ms: u128,
+    pub inference_ms: u128,
+    pub draw_ms: u128,
     pub duration_ms: u128,
 }
 
@@ -57,13 +59,17 @@ fn load(path: &std::path::Path) -> ort::Result<Session> {
     // OAR and the icon detector must share the process-wide ORT environment.
     let env = oar_ocr::core::inference::initialize_ort_environment()?;
     let gpu = ep::DirectML::default().with_performance_preference(ep::directml::PerformancePreference::HighPerformance);
-    let mut session = Session::builder(&env)?
+    let mut builder = Session::builder(&env)?
         .with_memory_pattern(false)?
-        .with_execution_providers([gpu.build()])?
         .with_dimension_override("batch", 1)?
         .with_dimension_override("width", EDGE as i64)?
-        .with_dimension_override("height", EDGE as i64)?
-        .commit_from_file(path)?;
+        .with_dimension_override("height", EDGE as i64)?;
+    // ORT normally continues on CPU if DirectML registration fails.
+    match gpu.build().register(&mut builder) {
+        Ok(()) => crate::log!("Live icon detector: DirectML registered"),
+        Err(e) => crate::log!("Live icon detector: CPU (DirectML unavailable: {e})"),
+    }
+    let mut session = builder.commit_from_file(path)?;
     // Compile the GPU graph once, away from the first decision.
     infer(&mut session, &vec![0.; 3 * PLANE])?;
     Ok(session)
@@ -112,24 +118,19 @@ fn infer(session: &mut Session, pixels: &[f32]) -> ort::Result<Vec<Rect>> {
 }
 
 impl Detector {
-    fn detect(&self, image: &DynamicImage) -> Result<Vec<Rect>, String> {
+    fn detect(&self, image: &DynamicImage, resizer: &mut Resizer) -> Result<(Vec<Rect>, u128, u128), String> {
+        let prepare = Instant::now();
         let scale = EDGE as f32 / image.width().max(image.height()) as f32;
         let w = ((image.width() as f32 * scale).round() as usize).max(1);
         let h = ((image.height() as f32 * scale).round() as usize).max(1);
         let (dx, dy) = ((EDGE - w) / 2, (EDGE - h) / 2);
-        // The capture and encoder both use BGRA. Only the model needs RGB.
-        let small = image.resize_exact(w as u32, h as u32, FilterType::Triangle).into_rgba8();
-        let mut input = vec![114. / 255.; 3 * PLANE];
-        let planes = input.as_mut_slice();
-        for (y, row) in small.as_raw().as_chunks::<4>().0.chunks_exact(w).enumerate() {
-            let at = (dy + y) * EDGE + dx;
-            for (x, &[b, g, r, _]) in row.iter().enumerate() {
-                planes[at + x] = r as f32 / 255.;
-                planes[PLANE + at + x] = g as f32 / 255.;
-                planes[2 * PLANE + at + x] = b as f32 / 255.;
-            }
-        }
-        let mut boxes = infer(&mut self.session.lock().unwrap(), &input).map_err(|e| e.to_string())?;
+        let input = icon_pixels::detector_input(resizer, image, EDGE, w, h)?;
+        let prepare_ms = prepare.elapsed().as_millis();
+        let mut session = self.session.lock().unwrap();
+        let inference = Instant::now();
+        let mut boxes = infer(&mut session, &input).map_err(|e| e.to_string())?;
+        let inference_ms = inference.elapsed().as_millis();
+        drop(session);
         for b in &mut boxes {
             b.x = (b.x - dx as f32) / scale;
             b.y = (b.y - dy as f32) / scale;
@@ -137,51 +138,38 @@ impl Detector {
             b.h /= scale;
         }
         boxes.sort_by_key(|b| (((b.y + b.h / 2.) / 20.) as i32, (b.x + b.w / 2.) as i32));
-        Ok(boxes)
+        Ok((boxes, prepare_ms, inference_ms))
     }
 }
 
-fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec) -> Result<String, String> {
+fn draw(image: &DynamicImage, boxes: &[Rect], font: &ab_glyph::FontVec, resizer: &mut Resizer) -> Result<String, String> {
     let (iw, ih) = (image.width(), image.height());
     let cols = (boxes.len() as f64).sqrt().ceil() as u32;
     let rows = (boxes.len() as u32).div_ceil(cols);
     let (w, h) = (1024 / cols, 1024 / rows);
     let top = (0.27 * h as f32).round() as u32;
     let mut sheet = RgbaImage::from_raw(cols * w, rows * h, vec![255; (cols * w * rows * h * 4) as usize]).unwrap();
-    let px = top as f32 * 0.84;
-    let scaled = font.as_scaled(px);
+    let tw = w.saturating_sub(12).max(1);
+    let th = (h - top).saturating_sub(10).max(1);
     for (i, b) in boxes.iter().enumerate() {
         let (ox, oy) = (i as u32 % cols * w, i as u32 / cols * h);
         let x = (b.x.round() as u32).saturating_sub(1);
         let y = (b.y.round() as u32).saturating_sub(1);
         let right = ((b.x + b.w).round() as u32 + 1).min(iw);
         let bottom = ((b.y + b.h).round() as u32 + 1).min(ih);
-        let tile = image
-            .crop_imm(x, y, right - x, bottom - y)
-            .resize(w.saturating_sub(12).max(1), (h - top).saturating_sub(10).max(1), FilterType::Triangle)
-            .into_rgba8();
-        sheet
-            .copy_from(&tile, ox + (w - tile.width()) / 2, oy + top + (h - top - tile.height()) / 2)
-            .map_err(|e| e.to_string())?;
-        let id = format!("v{}", i + 1);
-        let width: f32 = id.chars().map(|c| scaled.h_advance(scaled.glyph_id(c))).sum();
-        shots::text(
-            &mut sheet,
-            font,
-            (ox as f32 + (w as f32 - width) / 2. - px * 0.3, oy as f32),
-            &id,
-            px,
-            Rgba([18, 18, 18, 255]),
-        );
+        icon_pixels::draw_tile(resizer, image, [x, y, right - x, bottom - y], &mut sheet,
+            [ox + (w - tw) / 2, oy + top + (h - top - th) / 2, tw, th])?;
+        icon_pixels::draw_id(&mut sheet, font, i + 1, [ox, oy, w, top]);
     }
     Ok(live_vision::url(&live_vision::encode_bgra(&sheet, 1024).map_err(|e| e.to_string())?))
 }
 
-pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>, target: super::WindowTarget, geometry: super::WindowGeometry) -> Result<Option<Gallery>, String> {
+pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>) -> Result<Option<Gallery>, String> {
     let start = Instant::now();
     let model = detector(dir).await?;
     tokio::task::spawn_blocking(move || {
-        let mut boxes = model.detect(&image)?;
+        let mut resizer = Resizer::new();
+        let (mut boxes, prepare_ms, inference_ms) = model.detect(&image, &mut resizer)?;
         // The model also sees letterbox padding, which has no window coordinates.
         boxes.retain(|b| {
             (0.0..image.width() as f32).contains(&(b.x + b.w / 2.))
@@ -195,14 +183,42 @@ pub(super) async fn gallery(dir: PathBuf, image: Arc<DynamicImage>, target: supe
             (b.x + b.w / 2.) as f64 / w, (b.y + b.h / 2.) as f64 / h,
             b.w as f64 / w, b.h as f64 / h,
         ]).collect();
-        let (image, names) = std::thread::scope(|scope| {
-            let labels = scope.spawn(|| super::platform::icon_labels(target, geometry, &regions));
-            let sheet = draw(&image, &boxes, &model.font);
-            (sheet, labels.join().unwrap())
-        });
-        let image = image?;
-        Ok(Some(Gallery { image, regions, names, duration_ms: start.elapsed().as_millis() }))
+        let drawing = Instant::now();
+        let image = draw(&image, &boxes, &model.font, &mut resizer)?;
+        Ok(Some(Gallery { image, regions, prepare_ms, inference_ms,
+            draw_ms: drawing.elapsed().as_millis(), duration_ms: start.elapsed().as_millis() }))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn icon_input_preserves_bgra_even_when_capture_alpha_is_zero() {
+        let frame = DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 4, Rgba([10, 50, 200, 0])));
+        let input = icon_pixels::detector_input(&mut Resizer::new(), &frame, 4, 4, 2).unwrap();
+        for (plane, byte) in input.chunks_exact(16).zip([200., 50., 10.]) {
+            assert_eq!(plane[..4], [114. / 255.; 4]);
+            assert_eq!(plane[4..12], [byte / 255.; 8]);
+            assert_eq!(plane[12..], [114. / 255.; 4]);
+        }
+    }
+
+    #[test]
+    fn gallery_tile_samples_only_its_crop_and_keeps_the_header_clear() {
+        let white = Rgba([255; 4]);
+        let ink = Rgba([40, 80, 120, 255]);
+        let frame = DynamicImage::ImageRgba8(RgbaImage::from_fn(8, 4, |x, _| {
+            if x < 4 { white } else { ink }
+        }));
+        let mut sheet = RgbaImage::from_pixel(10, 8, white);
+        icon_pixels::draw_tile(&mut Resizer::new(), &frame, [4, 0, 4, 4], &mut sheet, [1, 2, 8, 6]).unwrap();
+        for (x, y, &pixel) in sheet.enumerate_pixels() {
+            assert_eq!(pixel, if (2..8).contains(&x) && y >= 2 { ink } else { white });
+        }
+    }
 }
