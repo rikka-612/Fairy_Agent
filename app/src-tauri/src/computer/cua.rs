@@ -391,7 +391,7 @@ impl Client {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         let mut child = cmd
-            .args(["mcp", "--direct"])
+            .args(["mcp", "--direct", "--glide-ms", "160"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1231,7 +1231,7 @@ impl Driver {
 
     // Local events share the driver's implicit MCP session and its screen-space
     // cursor. A drag tracks each sample directly after the glide to its start.
-    pub(super) async fn cursor(&self, at: (f64, f64), pressed: Option<bool>, pulse: bool, stop: &AtomicBool) -> Result<(), String> {
+    pub(in crate::computer) async fn cursor(&self, at: (f64, f64), pressed: Option<bool>, pulse: bool, stop: &AtomicBool) -> Result<(), String> {
         let mut args = json!({"x":at.0, "y":at.1});
         if let Some(pressed) = pressed { args["pressed"] = json!(pressed); }
         if pulse { args["pulse"] = json!(true); }
@@ -1822,14 +1822,15 @@ impl Driver {
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
                     Some(match referenced_click(obs, params) {
-                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point).await,
+                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, false).await,
                         Err(e) => Err(e),
                     })
                 }
                 #[cfg(windows)]
                 Some((name, params)) => {
                     let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
-                    Some(foreground_action(self, input, geometry, name, params).await)
+                    let composed = live.is_some() && obs.capture.window_pixels().is_some();
+                    Some(foreground_action(self, input, geometry, name, params, composed).await)
                 }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
@@ -2364,9 +2365,9 @@ async fn execute(
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
         let detail = if name == "ax_press" {
-            foreground_action(session, input, current, "click", &referenced_click(obs, args)?).await?
+            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, false).await?
         } else {
-            foreground_action(session, input, pointer_geometry(obs, current), name, args).await?
+            foreground_action(session, input, pointer_geometry(obs, current), name, args, false).await?
         };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
@@ -2943,7 +2944,7 @@ mod tests {
         #[cfg(windows)]
         {
             let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
-            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click).await.unwrap_err();
+            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, false).await.unwrap_err();
             assert!(matches!(err.delivery, Delivery::Refused));
         }
     }

@@ -14,6 +14,7 @@ use std::{
 const SOURCE: &str =
     "iaa2005/OmniParser-v2-icon-detect-ONNX/resolve/b2c82d53d9f464e916ac203a6803ae30452413ac/model.onnx";
 const SHA256: &str = "f0d35b8d80f1c22eafb2977e835e297eeea7f3ee9ec603e75d495051a0b00f5a";
+pub(crate) const MODEL_FILE: &str = "omniparser-v2-icons.onnx";
 const EDGE: usize = 960;
 const PLANE: usize = EDGE * EDGE;
 
@@ -34,13 +35,15 @@ async fn detector(dir: PathBuf) -> Result<&'static Detector, String> {
     static MODEL: tokio::sync::OnceCell<Detector> = tokio::sync::OnceCell::const_new();
     MODEL
         .get_or_try_init(|| async move {
-            let path = dir.join("omniparser-v2-icons.onnx");
+            let path = dir.join(MODEL_FILE);
             if !path.is_file() {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 crate::embed::model_file(&reqwest::Client::new(), SOURCE, &path, Some(SHA256)).await?;
             }
             tokio::task::spawn_blocking(move || {
+                let start = Instant::now();
                 let session = load(&path).map_err(|e| e.to_string())?;
+                crate::log!("Live icon detector ready in {} ms", start.elapsed().as_millis());
                 let font = shots::font().ok_or("无法加载图册编号字体")?;
                 Ok(Detector { session: Mutex::new(session), font })
             })
@@ -66,8 +69,10 @@ fn load(path: &std::path::Path) -> ort::Result<Session> {
     Ok(session)
 }
 
-pub(crate) async fn warm(dir: PathBuf) -> Result<(), String> {
-    detector(dir).await.map(|_| ())
+pub(crate) fn warm(dir: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = detector(dir).await { crate::log!("Live icon detector: {e}"); }
+    });
 }
 
 #[derive(Clone, Copy)]

@@ -2816,6 +2816,12 @@ pub fn run() {
             let doc = |name| db::DocStore::new(db.clone(), name);
             let video = live::settings::selected(&doc("live_video_model"));
             log!("Live model: {}, credential available: {}", video.id(), video.key().is_ok_and(|key| key.is_some()));
+            // Start compiling the cached GPU graph before the first Live click.
+            // First-time model downloads still start when Live opens.
+            #[cfg(windows)]
+            if cfg.system_one().is_some() && data.join("models").join(computer::live_icons::MODEL_FILE).is_file() {
+                computer::live_icons::warm(data.join("models"));
+            }
             let embedder = Arc::new(embed::Embedder::new(data.join("models")));
             let mut history = session::load_history(&db, &data.join("history.json"));
             let memory = Arc::new(Memory::new(data.join("memory"), db.clone(), embedder.clone()));

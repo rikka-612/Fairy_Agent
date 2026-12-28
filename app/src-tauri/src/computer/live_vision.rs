@@ -469,7 +469,14 @@ impl Vision {
         if call.name == "right_click" {
             args["steps"][0]["click"]["button"] = json!("right");
         }
-        let current;
+        // Later actions in the response do not own the first action's frame.
+        if call.read.is_none() && named_click(&mut args["steps"][0]).is_some() {
+            match self.next_frame(target, Instant::now()).await {
+                Ok((jpeg, frame)) => call.read = Some(self.prepare_click(app, frame, jpeg)),
+                Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
+            }
+        }
+        let mut current;
         let obs = if call.executor_pixels {
             // The executor's screenshot defines the click, independent of the watcher's preview.
             let frame = desktop.frame.ok_or("没有执行 Agent 的窗口截图，操作未发送")?;
@@ -480,21 +487,14 @@ impl Vision {
             if call.read.as_ref().is_some_and(|r| r.target != target || r.geometry != current.geometry) {
                 return Err("截图对应的窗口或布局已变化，操作未发送".into());
             }
-            // Only the first action in a response owns the original frame.
+            current.capture.original = call.read.as_ref().map(|r| r.image.clone());
             let (_, _, w, h) = current.geometry.rect;
             let (w, h) = call.read.as_ref().map_or((w as u32, h as u32), |r| (r.image.width(), r.image.height()));
             unpad_omni(tool, &mut args["steps"][0][tool], w, h);
             &current
         };
         if let Some(click) = named_click(&mut args["steps"][0]) {
-            // A second action from the same response cannot reuse the first one's frame.
-            let mut read = call.read.take();
-            if read.is_none() {
-                match self.next_frame(target, Instant::now()).await {
-                    Ok((jpeg, frame)) => read = Some(self.prepare_click(app, frame, jpeg)),
-                    Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
-                }
-            }
+            let read = call.read.take();
             let Some(selected) = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?
                 else { return Ok(None) };
             // Name matching can suggest a double-click. A right_click is one press.
@@ -507,8 +507,13 @@ impl Vision {
                 }
                 crate::live::wait_dispatch(app, key).await?;
                 live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
-                super::ForegroundInput { target, stop }.check()?;
                 let dispatch = Instant::now();
+                if let Some((x, y, w, h)) = button.frame {
+                    let rect = platform::window_geometry(bar)?.rect;
+                    let at = super::norm_to_screen(rect, x as f64 + w as f64 / 2., y as f64 + h as f64 / 2.);
+                    self.driver.cursor(at, None, true, stop).await?;
+                }
+                super::ForegroundInput { target, stop }.check()?;
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
                 let result = tokio::task::spawn_blocking(move || {
                     platform::ax_press(bar, &button, "invoke")

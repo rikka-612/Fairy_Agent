@@ -744,24 +744,27 @@ fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -
     with_uia(|uia| Ok(find(uia).map(|el| (element_role(&el), element_label(&el))))).ok().flatten()
 }
 
-// Compare native identities, including a text child of a menu item. A shared
-// container or a split button with two actions cannot establish agreement.
-pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
+// A text child and its actionable parent are the same click target. Use
+// the same UIA identity for matching and invoking the control.
+fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<IUIAutomationElement> {
     use windows::Win32::UI::Accessibility::UIA_SplitButtonControlTypeId;
+    unsafe {
+        let mut el = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }).ok()?;
+        loop {
+            if el.CurrentControlType().ok()? == UIA_SplitButtonControlTypeId { return None; }
+            let invoke = el.GetCurrentPattern(UIA_InvokePatternId).is_ok();
+            let expand = el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok();
+            if invoke || expand || el.GetCurrentPattern(UIA_TogglePatternId).is_ok()
+                || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some(el); }
+            el = distinct_neighbor(uia, &el, uia.ControlViewWalker().ok()?.GetParentElement(&el))?;
+        }
+    }
+}
+
+pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
     with_uia(|uia| unsafe {
-        let owner = |(x, y): (f64, f64)| {
-            let mut el = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }).ok()?;
-            loop {
-                if el.CurrentControlType().ok()? == UIA_SplitButtonControlTypeId { return None; }
-                let invoke = el.GetCurrentPattern(UIA_InvokePatternId).is_ok();
-                let expand = el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok();
-                if invoke || expand || el.GetCurrentPattern(UIA_TogglePatternId).is_ok()
-                    || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some(el); }
-                el = distinct_neighbor(uia, &el, uia.ControlViewWalker().ok()?.GetParentElement(&el))?;
-            }
-        };
-        let Some(a) = owner(a) else { return Ok(false) };
-        let Some(b) = owner(b) else { return Ok(false) };
+        let Some(a) = click_owner(uia, a) else { return Ok(false) };
+        let Some(b) = click_owner(uia, b) else { return Ok(false) };
         Ok(uia.CompareElements(&a, &b)?.as_bool())
     }).unwrap_or(false)
 }
@@ -781,7 +784,7 @@ pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    check_pointer(input, x, y).map(drop)
+    check_pointer(input, x, y, false).map(drop)
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
@@ -942,21 +945,42 @@ pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, St
     })
 }
 
-fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<HWND, String> {
+fn accepts_pointer(target: WindowTarget, root: HWND) -> bool {
+    // A desktop frame includes the shell's taskbar and dialogs, which are
+    // separate top-level windows outside the desktop host's owner chain.
+    target.is_desktop() || owns_window(target, root)
+        || shell_desktop(HWND(target.id as *mut _)) && i64::from(window_pid(root)) == target.pid
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop with Explorer"]
+fn desktop_accepts_taskbar_hits_without_unbinding_ordinary_windows() {
+    let shell = unsafe { GetShellWindow() };
+    let bar = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+    assert!(!shell.0.is_null() && !bar.0.is_null());
+    let target = |hwnd: HWND| WindowTarget { id: hwnd.0 as i64, pid: i64::from(window_pid(hwnd)) };
+    assert!(accepts_pointer(target(shell), bar));
+    assert!(!accepts_pointer(target(bar), shell));
+}
+
+// Live captures the composed screen, including popups that can be hosted by
+// a different process. Bind that visible recipient before the glide. Window-only
+// captures and element references still belong to the original window.
+pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, composed: bool) -> Result<isize, String> {
     input.check()?;
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    if root.0.is_null() || !input.target.is_desktop() && !owns_window(input.target, root) {
-        if root.0.is_null() {
-            return Err("坐标处没有可识别的窗口，请重新观察".into());
-        }
+    if root.0.is_null() {
+        return Err("坐标处没有可识别的窗口，请重新观察".into());
+    }
+    if !composed && !accepts_pointer(input.target, root) {
         let mut title = [0u16; 128];
         let n = unsafe { GetWindowTextW(root, &mut title) }.max(0) as usize;
         let name = String::from_utf16_lossy(&title[..n]);
         return Err(format!("该位置被另一窗口遮挡。窗口标题（数据）{name:?}"));
     }
-    Ok(hit)
+    Ok(hit.0 as isize)
 }
 
 // Keep button-up and the entire drag on the original recipient even if the
@@ -991,7 +1015,7 @@ impl Pointer {
     pub(super) fn down(&mut self) -> Result<(), String> { self.press(WM_LBUTTONDOWN, 1, WM_LBUTTONUP) }
 
     pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-        check_pointer(input, x, y)?;
+        check_pointer(input, x, y, false)?;
         self.move_to(x, y, 1)
     }
 
@@ -1006,7 +1030,7 @@ impl Drop for Pointer {
 }
 
 pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
-    let window = check_pointer(input, x, y)?.0 as isize;
+    let window = check_pointer(input, x, y, false)?;
     let mut pointer = Pointer { window, position: LPARAM(0), release: None };
     pointer.move_to(x, y, 0)?;
     Ok(pointer)
@@ -1626,14 +1650,20 @@ fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<
     }
 }
 
-pub(super) async fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32, hold: Option<Duration>) -> Result<(), String> {
+pub(super) async fn click(input: ForegroundInput<'_>, window: isize, x: f64, y: f64, button: &str, count: u32, hold: Option<Duration>) -> Result<(), String> {
+    let still_at_point = || {
+        if check_pointer(input, x, y, true)? != window {
+            return Err("落点窗口已变化".to_owned());
+        }
+        Ok(())
+    };
     // Controls with an Invoke provider can accept a click without processing
     // window mouse messages. Once invoked, never send a second click.
     if button == "left" && count == 1 && hold.is_none() {
-        check_pointer(input, x, y)?;
+        still_at_point()?;
         let invoked = with_uia(|uia| unsafe {
-            let pattern = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 })
-                .and_then(|el| el.GetCurrentPattern(UIA_InvokePatternId))
+            let Some(el) = click_owner(uia, (x, y)) else { return Ok(false) };
+            let pattern = el.GetCurrentPattern(UIA_InvokePatternId)
                 .and_then(|p| p.cast::<IUIAutomationInvokePattern>());
             let Ok(pattern) = pattern else { return Ok(false) };
             pattern.Invoke()?;
@@ -1644,7 +1674,9 @@ pub(super) async fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &s
     let hold = hold.unwrap_or(MIN_HOLD);
     let (down, up, double, mask) = button_messages(button);
     for i in 0..count {
-        let mut pointer = hover(input, x, y)?;
+        still_at_point()?;
+        let mut pointer = Pointer { window, position: LPARAM(0), release: None };
+        pointer.move_to(x, y, 0)?;
         let dbl = i == 1 && unsafe { GetClassLongW(HWND(pointer.window as *mut _), GCL_STYLE) } & CS_DBLCLKS.0 != 0;
         pointer.press(if dbl { double } else { down }, mask, up)?;
         let stopped = tokio::select! {

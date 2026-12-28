@@ -214,11 +214,7 @@ pub(crate) fn live_open(app: AppHandle) -> View {
             });
             #[cfg(windows)]
             if let Ok(data) = app.path().app_data_dir() {
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = computer::live_icons::warm(data.join("models")).await {
-                        crate::log!("Live icon detector: {e}");
-                    }
-                });
+                computer::live_icons::warm(data.join("models"));
             }
         }
         drop(cfg);

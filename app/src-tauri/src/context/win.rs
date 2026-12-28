@@ -592,9 +592,10 @@ pub fn screen_image() -> Option<image::DynamicImage> {
 use windows::Win32::Graphics::Gdi::HDC;
 
 fn desktop_region(x: i32, y: i32, w: i32, h: i32) -> impl FnOnce(HDC, HDC) -> Result<(), String> {
-    use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, ROP_CODE, SRCCOPY};
+    use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
     move |screen, mem| {
-        unsafe { BitBlt(mem, 0, 0, w, h, Some(screen), x, y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)) }
+        // CAPTUREBLT can briefly hide the system pointer on every Live frame.
+        unsafe { BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY) }
             .map_err(|e| e.to_string())
     }
 }

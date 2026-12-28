@@ -778,7 +778,9 @@ pub(crate) fn user_lines(turns: &[Value], goal: &str) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, turn) in turns.iter().enumerate() {
         let text = turn["text"].as_str().unwrap_or_default();
-        if i + 1 == turns.len() && text == goal && turn["source"] == "键盘输入" {
+        // With history, omitting the current quote leaves only older requests
+        // labelled as the user's words next to the inferred goal.
+        if turns.len() == 1 && text == goal && turn["source"] == "键盘输入" {
             lines.push("本轮来源　键盘输入".into());
             continue;
         }
@@ -1629,6 +1631,18 @@ mod tests {
         assert_eq!(entry["control"]["label"], "标题");
         assert!(visual_context(&state).contains("窗口切换，未发送"));
         assert!(entry.get("实际目标").is_none());
+    }
+
+    #[test]
+    fn current_typed_request_stays_visible_even_when_it_matches_the_goal() {
+        let turns = [
+            json!({"source":"键盘输入","text":"打开 Chrome"}),
+            json!({"source":"键盘输入","text":"打开 Edge"}),
+        ];
+        assert_eq!(user_lines(&turns, "打开 Edge"), [
+            "用户原话（此前，键盘输入）「打开 Chrome」",
+            "用户原话（本轮，键盘输入）「打开 Edge」",
+        ]);
     }
 
     #[test]
