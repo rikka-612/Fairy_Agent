@@ -135,7 +135,7 @@ fn transact(
     update: impl FnOnce(&mut Session) -> Result<(), String>,
 ) -> Result<View, String> {
     let service = app.state::<Service>();
-    let (view, run) = {
+    let (view, run, selection) = {
         let mut host = service.0.lock().unwrap();
         let s = host
             .session
@@ -152,11 +152,17 @@ fn transact(
                 && app.get_webview_window("live-bar").is_some(),
             std::sync::atomic::Ordering::Release,
         );
-        (view, run)
+        let selection = s.selection().and_then(|batch| {
+            Some((host.video.as_ref()?.as_ref().ok()?.clone(), batch))
+        });
+        (view, run, selection)
     };
     service.1.notify_waiters();
     let _ = app.emit("live:state", &view);
     dispatch(app, session, run);
+    if let Some((key, batch)) = selection {
+        tauri::async_runtime::spawn(session::speech::duo::organize(app.clone(), session, key, batch));
+    }
     Ok(view)
 }
 
@@ -444,6 +450,7 @@ fn close_mic(app: &AppHandle, session: u64, id: &str, cancel: bool) {
         s.dialogue.clear_partial();
         if cancel {
             s.dialogue.reset_queue();
+            s.cancel_pending_voice();
         }
         Trace::session(session).event("voice_closed", json!({"recording": id,"cancelled":cancel}));
         Ok(())
@@ -458,6 +465,9 @@ fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(v) = vision(app) {
         v.pulse(true);
+    }
+    if let Some(key) = settings::session_key(app)? && key.model == settings::Video::Qwen {
+        return session::speech::duo::keyboard(app,session,key,message,target);
     }
     let mut first = None;
     let view = transact(app, session, |s| {

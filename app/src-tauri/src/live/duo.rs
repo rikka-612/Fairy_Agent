@@ -1,0 +1,772 @@
+//! Qwen Live. Only the conversation listens continuously. The operator gets
+//! the same audio on an idle turn, then keeps its connection for desktop frames.
+use super::*;
+use crate::live::settings::VideoKey;
+use realtime::{DirectCall, Socket};
+use tauri::AppHandle;
+use tokio::sync::mpsc;
+
+// Only the conversation sees a tentative transcript. It enters the operator's
+// history when the desktop accepts work, never for an ignored turn.
+pub(in crate::live::session) struct Pending {
+    ticket: u64,
+    pub(super) text: Option<String>,
+}
+
+#[derive(Default)]
+pub(in crate::live) struct Duo {
+    next: u64,
+    pub(in crate::live::session) pending: Option<Pending>,
+    pub(in crate::live::session) queue: VecDeque<Utterance>,
+    pub(in crate::live::session) facts: Vec<Value>,
+    revision: u64,
+    compacted: u64,
+    selecting: bool,
+}
+
+impl Duo {
+    pub(in crate::live::session) fn record(&mut self, mut fact: Value) {
+        self.revision += 1;
+        fact["id"] = json!(self.revision);
+        self.facts.push(fact);
+    }
+
+    fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
+        if self.selecting || self.compacted == self.revision || self.pending.is_some() {
+            return None;
+        }
+        self.selecting = true;
+        Some((self.revision, self.facts.clone()))
+    }
+
+    // The chat model can select existing IDs only. Late results cannot replace
+    // newer records, change their order, or introduce generated text.
+    fn compact(&mut self, through: u64, output: &Value) {
+        self.selecting = false;
+        if through <= self.compacted {
+            return;
+        }
+        self.compacted = through;
+        let Some(ids) = output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|call| call["name"] == "retain")
+            .and_then(|call| call["arguments"].as_str())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|args| serde_json::from_value::<Vec<u64>>(args["ids"].clone()).ok())
+        else {
+            return;
+        };
+        self.facts.retain(|fact| {
+            let id = fact["id"].as_u64().unwrap();
+            id > through || ids.contains(&id)
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Turn {
+    ticket: u64,
+    // None means both models heard this turn, even if the first action
+    // finished before the conversation responded.
+    working: Option<u64>,
+}
+
+impl Session {
+    pub(in crate::live) fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
+        self.duo.selection()
+    }
+
+    pub(in crate::live) fn cancel_pending_voice(&mut self) {
+        self.duo.pending = None;
+    }
+
+    pub(super) fn working(&self) -> Option<u64> {
+        self.duo
+            .pending
+            .as_ref()
+            .map(|p| p.ticket)
+            .or_else(|| self.inbox.as_ref()?.operator.as_ref().map(|o| o.ticket))
+            .or_else(|| self.running.as_ref()?.operator)
+    }
+
+    fn begin_duo(&mut self) -> Turn {
+        self.duo.next += 1;
+        let turn = Turn { ticket: self.duo.next, working: self.working() };
+        if turn.working.is_none() {
+            self.duo.pending = Some(Pending { ticket: turn.ticket, text: None });
+        }
+        Trace::session(self.id).event(
+            "duo_input",
+            json!({"ticket":turn.ticket,"working":turn.working,
+            "operator":turn.working.is_none(),"facts":self.duo.facts.len()}),
+        );
+        turn
+    }
+
+    fn first_action(
+        &mut self,
+        turn: Turn,
+        text: String,
+        target: Option<crate::computer::WindowTarget>,
+        calls: Vec<DirectCall>,
+        socket: Option<Socket>,
+    ) {
+        if !self.duo.pending.as_ref().is_some_and(|p| p.ticket == turn.ticket) {
+            return;
+        }
+        self.duo.pending = None;
+        if calls.is_empty() {
+            return;
+        }
+        self.submit(Utterance {
+            goal: text,
+            window: target,
+            direct: calls,
+            operator: Some(Operator { ticket: turn.ticket, socket }),
+            ..Default::default()
+        });
+    }
+
+    fn control(&mut self, turn: Turn, text: &str, name: &str) -> bool {
+        let Some(working) = turn.working else { return false };
+        if self.working().is_some_and(|current| current != working) {
+            return false;
+        }
+        match name {
+            "stop" if self.working().is_some() => self.park(Phase::Cancelled),
+            "update" | "append" if !text.trim().is_empty() => {
+                let input = Utterance {
+                    goal: text.to_owned(),
+                    operator: Some(Operator { ticket: turn.ticket, socket: None }),
+                    ..Default::default()
+                };
+                if name == "update" {
+                    if let Some(original) = self.duo.pending.take().and_then(|p| p.text) {
+                        self.duo.record(json!({"用户原话":original}));
+                    }
+                    self.submit(input);
+                } else {
+                    self.duo.queue.push_back(input);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn tool(name: &str, description: &str) -> Value {
+    json!({"type":"function","function":{"name":name,"description":description,
+        "parameters":{"type":"object","properties":{}}}})
+}
+
+fn operator_settings(scene: String, first: bool) -> Value {
+    let mut tools = realtime::desktop_tools();
+    tools.push(if first {
+        tool("ignore", "本句无需操作电脑。")
+    } else {
+        tool("finish", "结束本次桌面操作。")
+    });
+    realtime::visual_settings(
+        format!(
+            "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。交流由聊天模型负责。你只通过工具行动，不回复用户。{}\n{}",
+            realtime::POINTER,
+            scene
+        ),
+        Value::Array(tools),
+    )
+}
+
+fn first_settings(context: &Value, facts: &[Value]) -> Value {
+    let mut lines = vec![format!("此前原始记录　{}", json!(facts))];
+    if let Some(front) = context["foreground"].as_str() {
+        lines.push(format!("当前窗口　{front}"));
+    }
+    realtime::desktop_lines(context, &mut lines);
+    operator_settings(lines.join("\n"), true)
+}
+
+pub(super) fn working_settings(state: &Value, goal: &str, history: &[Value]) -> Value {
+    let mut lines = vec![
+        format!("此前原始记录　{}", state["此前记录"]),
+        format!("本轮用户原话　{goal}"),
+        format!("本轮工具回执　{}", json!(history)),
+        format!("当前窗口　{}", state["当前前台窗口"]),
+    ];
+    realtime::desktop_lines(state, &mut lines);
+    operator_settings(lines.join("\n"), false)
+}
+
+pub(super) fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
+    let mut calls = vec![];
+    let mut ended = false;
+    for item in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
+        if item["name"] == end {
+            ended = true;
+        } else {
+            calls.push(realtime::direct_call(item)?.ok_or("操作模型返回了未知工具")?);
+        }
+    }
+    if !calls.is_empty() {
+        return Ok(Some(calls));
+    }
+    if ended {
+        return Ok(None);
+    }
+    Err("操作模型没有返回工具调用。".into())
+}
+
+pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
+    let mut tools = Vec::new();
+    let mode = if busy {
+        tools.extend([
+            tool("stop", "停止正在判断或执行的任务，取消待执行任务。"),
+            tool("update", "用用户本句原话更新当前任务，停止旧操作。"),
+            tool("append", "将用户本句原话追加为后续任务。"),
+        ]);
+        "操作模型正在工作，听不到这句话。你可通过工具调度任务。"
+    } else {
+        "本句同时发送给操作模型，由它独立决定是否行动。你不提交任务，尚无本轮操作回执。"
+    };
+    let mut settings = realtime::voice_settings(tools);
+    settings["session"]["instructions"] = json!(format!(
+        "你是 Fairy 的聊天模型，负责与用户交流和整理记录。{mode} 口头答应不会执行操作。操作进展依据实际回执。\n{}",
+        dialogue_text(context)
+    ));
+    settings
+}
+
+fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Option<String>, Vec<Value>) {
+    let mut receipts = vec![];
+    let mut dispatched = false;
+    for call in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
+        let name = call["name"].as_str().unwrap_or_default();
+        let handled = !dispatched && s.control(turn, text, name);
+        dispatched |= handled;
+        receipts.push(realtime::output(&call["call_id"], &json!({"调度已受理":handled,"对应任务":turn.working})));
+        Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"applied":handled}));
+    }
+    let reply = realtime::message_text(output);
+    if !reply.trim().is_empty() {
+        s.dialogue.last_reply = Some(reply.clone());
+        s.feedback = reply.clone();
+        return (Some(reply), receipts);
+    }
+    (None, receipts)
+}
+
+fn transcript(s: &mut Session, turn: Turn, text: &str) {
+    Trace::session(s.id).request(turn.ticket).record(
+        "input_received",
+        json!({"bytes":text.len(),"shared":turn.working.is_none()}),
+        || json!({"text":text}),
+    );
+    if let Some(pending) = s.duo.pending.as_mut().filter(|p| p.ticket == turn.ticket) {
+        pending.text = Some(text.to_owned());
+    }
+}
+
+fn apply_first(
+    app: &AppHandle,
+    session: u64,
+    turn: Turn,
+    text: String,
+    frame: OmniTurn,
+    socket: Socket,
+    response: Value,
+) -> Result<(), String> {
+    let log = Trace::session(session).request(turn.ticket);
+    log.record(
+        "operator_response",
+        json!({"status":response["status"],
+        "after_speech_ms":frame.stopped.map(|at| at.elapsed().as_millis()),"usage":response["usage"]}),
+        || json!({"output":response["output"]}),
+    );
+    if response["status"] != "completed" {
+        return Err(format!("操作模型响应失败：{}", response["status"]));
+    }
+    let mut calls = actions(&response["output"], "ignore")?.unwrap_or_default();
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(first) = calls.first_mut() {
+        first.read = frame.read;
+    }
+    live::transact(app, session, |s| {
+        s.first_action(turn, text, frame.target, calls, Some(socket));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn failed(app: &AppHandle, session: u64, turn: Turn, error: String) {
+    Trace::session(session).request(turn.ticket).record("operator_failed", json!({}), || json!({"error":error}));
+    let _ = live::transact(app, session, |s| {
+        if s.duo.pending.as_ref().is_some_and(|p| p.ticket == turn.ticket) {
+            s.duo.pending = None;
+            s.feedback = error;
+        }
+        Ok(())
+    });
+}
+
+enum Input {
+    Media(Value),
+    Commit(OmniTurn),
+    Transcript(String),
+}
+
+async fn listen(
+    app: &AppHandle,
+    session: u64,
+    turn: Turn,
+    key: VideoKey,
+    settings: Value,
+    mut rx: mpsc::UnboundedReceiver<Input>,
+) -> Result<(), String> {
+    let mut socket = realtime::connect(&key).await?;
+    socket.isolate();
+    socket.send_event(&settings).await?;
+    let frame = loop {
+        match rx.recv().await {
+            Some(Input::Media(event)) => socket.send_event(&event).await?,
+            Some(Input::Commit(frame)) => break frame,
+            _ => return Err("语音未完成".into()),
+        }
+    };
+    socket.send_event(&json!({"type":"input_audio_buffer.commit"})).await?;
+    socket.send_event(&json!({"type":"response.create"})).await?;
+    let (response, text) = tokio::join!(socket.visual_response(), rx.recv());
+    let Some(Input::Transcript(text)) = text else {
+        return Err("没有收到语音转写".into());
+    };
+    apply_first(app, session, turn, text, frame, socket, response?)
+}
+
+// A background chat request must not share VAD conversation items. A
+// response.create crossing speech_started can otherwise answer the background
+// request in place of the user's interruption.
+async fn select_records(key: &VideoKey, facts: &[Value]) -> Result<Value, String> {
+    let tools = json!([{"type":"function","function":{"name":"retain",
+        "description":"选择保留的原始记录编号。","parameters":{"type":"object",
+        "properties":{"ids":{"type":"array","items":{"type":"integer"}}},"required":["ids"]}}}]);
+    let settings = realtime::visual_settings(
+        "你是 Fairy 的聊天模型，正在整理操作上下文。用 retain 选择保留的用户原话和实际操作记录。只返回编号，不改写，不推断。".into(),tools);
+    let mut socket = realtime::connect(key).await?;
+    socket.manual_turn(&settings, None, Some(&json!(facts).to_string())).await?;
+    let mut response = socket.visual_response().await?;
+    if response["status"] != "completed" {
+        return Err(response["status"].to_string());
+    }
+    Ok(response["output"].take())
+}
+
+pub(in crate::live) async fn organize(
+    app: AppHandle,
+    session: u64,
+    key: VideoKey,
+    (through, facts): (u64, Vec<Value>),
+) {
+    let started = Instant::now();
+    let result = select_records(&key, &facts).await;
+    let _ = live::transact(&app, session, |s| {
+        let before = s.duo.facts.len();
+        s.duo.compact(through, result.as_ref().unwrap_or(&Value::Null));
+        Trace::session(session).record(
+            "duo_compact",
+            json!({"through":through,"before":before,
+            "after":s.duo.facts.len(),"duration_ms":started.elapsed().as_millis()}),
+            || json!({"output":result.as_ref().ok(),"error":result.as_ref().err()}),
+        );
+        Ok(())
+    });
+}
+
+#[derive(Default)]
+pub(super) struct Voice {
+    turn: Option<Turn>,
+    // 16 kHz mono PCM. Keep the onset while the server detects speech.
+    prefix: VecDeque<(u64, Value)>,
+    bytes: u64,
+    stream: Option<mpsc::UnboundedSender<Input>>,
+    // The next VAD onset can supersede a chat reply before ASR arrives.
+    transcription: Option<(String, Turn, mpsc::UnboundedSender<Input>)>,
+}
+
+impl Voice {
+    pub(super) fn audio(&mut self, event: &Value, bytes: usize, speaking: bool) {
+        self.bytes += bytes as u64;
+        if speaking {
+            if let Some(tx) = &self.stream {
+                let _ = tx.send(Input::Media(event.clone()));
+            }
+        } else {
+            self.prefix.push_back((self.bytes, event.clone()));
+            while self.prefix.front().is_some_and(|(end, _)| end + 32000 < self.bytes) {
+                self.prefix.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn image(&self, event: &Value) {
+        if let Some(tx) = &self.stream {
+            let _ = tx.send(Input::Media(event.clone()));
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        app: &AppHandle,
+        session: u64,
+        key: &VideoKey,
+        context: &Value,
+        start_ms: u64,
+    ) -> Result<(), String> {
+        let mut first = None;
+        live::transact(app, session, |s| {
+            let turn = s.begin_duo();
+            self.turn = Some(turn);
+            if turn.working.is_none() {
+                first = Some((turn, first_settings(context, &s.duo.facts)));
+            }
+            Ok(())
+        })?;
+        self.stream = None;
+        if let Some((turn, settings)) = first {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for (_, event) in self.prefix.drain(..).filter(|(end, _)| *end > start_ms * 32) {
+                let _ = tx.send(Input::Media(event));
+            }
+            self.stream = Some(tx);
+            let key = key.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                if let Err(error) = listen(&app, session, turn, key, settings, rx).await {
+                    failed(&app, session, turn, error);
+                }
+            });
+        }
+        self.prefix.clear();
+        Ok(())
+    }
+
+    pub(super) fn commit(&mut self, frame: &mut OmniTurn) {
+        if let Some(tx) = self.stream.take() {
+            let _ = tx.send(Input::Commit(OmniTurn {
+                stopped: frame.stopped,
+                target: frame.target,
+                #[cfg(any(windows, target_os = "macos"))]
+                read: frame.read.take(),
+                ..Default::default()
+            }));
+            self.transcription = Some((frame.item.clone(), self.turn.unwrap(), tx));
+        }
+    }
+
+    pub(super) fn transcription(&mut self, app: &AppHandle, session: u64, event: &Value) -> Result<(), String> {
+        if event["type"] != "conversation.item.input_audio_transcription.completed" {
+            return Ok(());
+        }
+        let text = event["transcript"].as_str().unwrap_or_default();
+        if self.transcription.as_ref().is_some_and(|(id, _, _)| event["item_id"] == *id) {
+            let (_, turn, tx) = self.transcription.take().unwrap();
+            live::transact(app, session, |s| {
+                transcript(s, turn, text);
+                Ok(())
+            })?;
+            let _ = tx.send(Input::Transcript(text.to_owned()));
+        } else if let Some(turn) = self.turn {
+            Trace::session(session).request(turn.ticket).record(
+                "input_received",
+                json!({"bytes":text.len(),"shared":false}),
+                || json!({"text":text}),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn reply(
+        &mut self,
+        app: &AppHandle,
+        session: u64,
+        id: &str,
+        text: &str,
+        output: &Value,
+    ) -> Result<(Option<String>, Vec<Value>), String> {
+        let mut result = (None, vec![]);
+        live::transact(app, session, |s| {
+            if s.microphone.as_deref() != Some(id) {
+                return Err("语音会话已结束".into());
+            }
+            s.speaking = false;
+            if let Some(turn) = self.turn.take() {
+                result = chat_result(s, turn, text, output);
+            }
+            Ok(())
+        })?;
+        self.stream = None;
+        live::voice_reply(app, session, result.0.clone());
+        Ok(result)
+    }
+}
+
+pub(in crate::live) fn keyboard(
+    app: &AppHandle,
+    session: u64,
+    key: VideoKey,
+    text: String,
+    target: Option<crate::computer::WindowTarget>,
+) -> Result<crate::live::View, String> {
+    let mut prepared = None;
+    let view = live::transact(app, session, |s| {
+        if text.trim().is_empty() {
+            return Err("请输入指令".into());
+        }
+        s.interactive = false;
+        let turn = s.begin_duo();
+        let mut context = s.desktop_context();
+        context["last_reply"] = json!(s.dialogue.last_reply);
+        let facts = s.duo.facts.clone();
+        transcript(s, turn, &text);
+        prepared = Some((turn, context, facts));
+        Ok(())
+    })?;
+    let (turn, mut context, facts) = prepared.unwrap();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut frame = OmniTurn { target, stopped: Some(Instant::now()), ..Default::default() };
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(window) = target
+            && let Some(vision) = live::vision(&app)
+        {
+            context["foreground"] =
+                json!(realtime::window_label(&crate::computer::live_vision::window_info(window)));
+            vision.add_desktop_names(Some(window), &mut context);
+            if let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now()).await {
+                frame.read = Some(vision.prepare_click(&app, pixels, jpeg));
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        let image = frame.read.as_ref().map(|read| read.jpeg.clone());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let image: Option<String> = None;
+        let operator = async {
+            if turn.working.is_some() {
+                return Ok(());
+            }
+            let mut socket = realtime::connect(&key).await?;
+            socket.isolate();
+            socket.manual_turn(&first_settings(&context, &facts), image.as_deref(), Some(&text)).await?;
+            let response = socket.visual_response().await?;
+            apply_first(&app, session, turn, text.clone(), frame, socket, response)
+        };
+        let chat = async {
+            let mut socket = realtime::connect(&key).await?;
+            let mut settings = chat_settings(&context, turn.working.is_some());
+            settings["session"]["turn_detection"] = Value::Null;
+            settings["session"]["input_audio_transcription"] = Value::Null;
+            socket.manual_turn(&settings, image.as_deref(), Some(&text)).await?;
+            let response = socket.visual_response().await?;
+            Trace::session(session).request(turn.ticket).record(
+                "omni_response",
+                json!({"source":"keyboard","status":response["status"],"usage":response["usage"]}),
+                || json!({"output":response["output"]}),
+            );
+            let mut reply = None;
+            live::transact(&app, session, |s| {
+                reply = chat_result(s, turn, &text, &response["output"]).0;
+                Ok(())
+            })?;
+            live::voice_reply(&app, session, reply);
+            Ok::<_, String>(())
+        };
+        tokio::join!(
+            async {
+                if let Err(error) = operator.await {
+                    failed(&app, session, turn, error);
+                }
+            },
+            async {
+                if let Err(error) = chat.await {
+                    live::voice_reply(&app, session, Some(error));
+                }
+            }
+        );
+    });
+    Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn calls() -> Vec<DirectCall> {
+        actions(&json!([{"type":"function_call","name":"switch_app","arguments":r#"{"app_name":"画图","goal":"模型猜测"}"#}]),"ignore").unwrap().unwrap()
+    }
+    fn start(s: &mut Session) -> (Turn, Run) {
+        let turn = s.begin_duo();
+        let text = "打开画图";
+        transcript(s, turn, text);
+        s.first_action(turn, text.into(), None, calls(), None);
+        (turn, s.poll().unwrap())
+    }
+
+    #[test]
+    fn chat_cannot_start_or_repeat_an_idle_action() {
+        let mut s = Session::new(1, "桌面".into());
+        let (turn, run) = start(&mut s);
+        assert_eq!(run.goal, "打开画图");
+        assert!(!s.control(turn, "再开一次", "append"));
+        s.finish(run, Ok("模型推断".into()));
+        assert!(s.view().feedback.is_empty());
+        assert!(!s.control(turn, "再开一次", "update"));
+        assert!(s.poll().is_none());
+        let turn = s.begin_duo();
+        let output = json!([{"type":"function_call","name":"ignore","arguments":"{}"}]);
+        assert!(actions(&output, "ignore").unwrap().is_none());
+        s.first_action(turn, "你好".into(), None, vec![], None);
+        assert!(s.poll().is_none());
+        assert_eq!(s.view().activity, Activity::Waiting);
+    }
+
+    #[test]
+    fn ignored_speech_is_chat_only_even_during_background_selection() {
+        let mut s = Session::new(1, "画图".into());
+        let (_, run) = start(&mut s);
+        s.finish(run, Ok(String::new()));
+        let (through, original) = s.selection().unwrap();
+        let turn = s.begin_duo();
+        transcript(&mut s, turn, "周末天气怎样");
+        let chat = json!([{"type":"message","content":[{"text":"你在哪个城市？"}]}]);
+        chat_result(&mut s, turn, "周末天气怎样", &chat);
+        assert_eq!(s.duo.facts, original);
+        s.first_action(turn, "周末天气怎样".into(), None, vec![], None);
+        s.duo.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[1,2]}"#}]));
+        assert_eq!(s.duo.facts, original);
+        assert!(s.selection().is_none());
+        assert_eq!(s.dialogue.last_reply.as_deref(), Some("你在哪个城市？"));
+        let next = first_settings(&s.desktop_context(), &s.duo.facts).to_string();
+        assert!(next.contains("打开画图"));
+        assert!(!next.contains("周末") && !next.contains("城市"));
+    }
+
+    #[test]
+    fn a_new_pending_request_never_inherits_the_previous_cancelled_state() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        s.park(Phase::Cancelled);
+        s.finish(run, Err("已停止".into()));
+        let next = s.begin_duo();
+        let pending = s.desktop_context();
+        assert!(pending["goal"].is_null());
+        assert_eq!(pending["phase"], "正在判断本轮输入");
+        transcript(&mut s, next, "打开计算器");
+        let context = s.desktop_context();
+        assert_eq!(context["goal"], "打开计算器");
+        assert!(!context.to_string().contains("画图"));
+        assert!(s.working().is_some());
+    }
+
+    #[test]
+    fn stop_while_thinking_invalidates_the_first_action_without_closing_the_mic() {
+        let mut s = Session::new(1, "桌面".into());
+        s.microphone = Some("mic".into());
+        let first = s.begin_duo();
+        assert_eq!(s.view().activity, Activity::Working);
+        let stop = s.begin_duo();
+        assert_eq!(stop.working, Some(first.ticket));
+        let control = json!([{"type":"function_call","name":"stop","call_id":"stop1","arguments":"{}"}]);
+        let (_, receipts) = chat_result(&mut s, stop, "不用了", &control);
+        assert_eq!(receipts[0]["item"]["call_id"], "stop1");
+        let receipt: Value = serde_json::from_str(receipts[0]["item"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["调度已受理"], true);
+        s.first_action(first, "打开画图".into(), None, calls(), None);
+        assert!(s.poll().is_none());
+        assert_eq!(s.microphone.as_deref(), Some("mic"));
+        assert_eq!(s.view().phase, Some(Phase::Cancelled));
+    }
+
+    #[test]
+    fn update_and_append_use_verbatim_speech_and_one_writer() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let side = s.begin_duo();
+        chat_result(&mut s, side, "你好", &json!([{"type":"message","content":[{"text":"聊天答复"}]}]));
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        let extra = s.begin_duo();
+        assert!(s.control(extra, "然后打开 Word", "append"));
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        let update = s.begin_duo();
+        chat_result(
+            &mut s,
+            update,
+            "换成蓝色",
+            &json!([{"type":"function_call","name":"update",
+            "arguments":r#"{"goal":"擅自改写"}"#}]),
+        );
+        assert!(s.dispatch_ready(&run.key).is_err());
+        assert!(s.poll().is_none());
+        s.finish(run, Err("旧操作结束".into()));
+        let second = s.poll().unwrap();
+        assert_eq!(second.goal, "换成蓝色");
+        assert!(!s.control(side, "过期的停止", "stop"));
+        assert!(!json!(s.duo.facts).to_string().contains("聊天答复"));
+        assert!(!json!(s.duo.facts).to_string().contains("擅自改写"));
+        s.finish(second, Ok(String::new()));
+        let third = s.poll().unwrap();
+        assert_eq!(third.goal, "然后打开 Word");
+        s.finish(third, Ok(String::new()));
+        assert!(s.poll().is_none());
+    }
+
+    #[test]
+    fn compaction_selects_original_records_and_preserves_new_receipts() {
+        let mut d = Duo::default();
+        d.record(json!({"用户原话":"我画的是圣诞树"}));
+        d.record(json!({"工具回执":{"tool":"wait","ok":true}}));
+        let (through, _) = d.selection().unwrap();
+        assert!(d.selection().is_none());
+        d.record(json!({"工具回执":{"tool":"click","ok":false,"result":"没有匹配目标"}}));
+        let snapshot = d.facts.clone();
+        d.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[1,1,87],"summary":"已画好"}"#}]));
+        assert_eq!(d.facts, vec![snapshot[0].clone(), snapshot[2].clone()]);
+        d.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[]}"#}]));
+        assert_eq!(d.facts.len(), 2);
+        let prompt = first_settings(
+            &json!({"goal":"模型猜测","last_reply":"已成功","result":"已画好",
+            "foreground":"画图"}),
+            &d.facts,
+        )
+        .to_string();
+        assert!(prompt.contains("圣诞树") && prompt.contains("没有匹配目标"));
+        for excluded in ["模型猜测", "已成功", "已画好", "desktop_request", "reply"] {
+            assert!(!prompt.contains(excluded));
+        }
+    }
+
+    #[test]
+    fn only_busy_conversation_exposes_task_controls() {
+        let names = |settings: Value| {
+            settings["session"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let idle = names(chat_settings(&json!({}), false));
+        let working = names(chat_settings(&json!({}), true));
+        for name in ["stop", "update", "append"] {
+            assert!(!idle.contains(&name.to_owned()));
+            assert!(working.contains(&name.to_owned()));
+        }
+        assert!(idle.is_empty());
+        assert!(!working.contains(&"ignore".into()));
+        assert!(!working.contains(&"click".into()));
+        assert!(!working.contains(&"retain".into()));
+        assert!(!idle.contains(&"retain".into()));
+        let settings = first_settings(&json!({}), &[]);
+        assert!(!settings.to_string().contains("\"goal\""));
+        assert!(names(settings).contains(&"ignore".to_owned()));
+        assert!(actions(&json!([{"type":"message","content":[{"text":"好的"}]}]), "ignore").is_err());
+    }
+}

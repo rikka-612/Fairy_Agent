@@ -372,7 +372,10 @@ async fn run_omni(
     parallel: Option<&mut live_stream::Parallel>,
 ) -> Result<Option<String>, String> {
     use crate::live::realtime;
-    let connecting = realtime::preconnect(token);
+    let connecting = match run.operator.as_mut().and_then(|op| op.socket.take()) {
+        Some(socket) => realtime::continuing(token, socket),
+        None => realtime::preconnect(token),
+    };
     let mut desktop = OmniDesktop {
         parallel,
         target: live_front(),
@@ -385,6 +388,7 @@ async fn run_omni(
     };
     let trace = crate::live::trace::Trace::run(Some(&run.key));
     for call in std::mem::take(&mut run.direct) {
+        crate::live::wait_dispatch(app, &run.key).await?;
         let outcome = if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
             realtime::Applied::Takeover(reason)
         } else {
@@ -426,6 +430,10 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni && let Ok(Some(token)) = crate::live::settings::session_key(app) {
         let mut switched = None;
+        if run.operator.is_some() {
+            return run_omni(app, &token, run, &mut switched, None).await?
+                .ok_or_else(|| "操作模型未返回结果".into());
+        }
         let front = live_front();
         let image = run.direct.first().and_then(|call| call.read.as_ref())
             .filter(|read| Some(read.target) == front)

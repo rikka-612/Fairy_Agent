@@ -46,6 +46,7 @@ pub(crate) struct View {
 
 #[derive(Default)]
 struct Utterance {
+    operator: Option<Operator>,
     goal: String,
     user_turns: usize,
     resume: bool,
@@ -54,7 +55,13 @@ struct Utterance {
     warmup: Option<crate::computer::live_warmup::Warmup>,
     window: Option<crate::computer::WindowTarget>,
 }
+pub(crate) struct Operator {
+    pub ticket: u64,
+    pub socket: Option<speech::realtime::Socket>,
+}
+
 pub(crate) struct Run {
+    pub operator: Option<Operator>,
     pub key: String,
     pub started: Instant,
     pub omni: bool,
@@ -96,6 +103,8 @@ impl Run {
 pub(super) mod speech;
 
 pub(super) struct InFlight {
+    operator: Option<u64>,
+    facts: Option<Vec<serde_json::Value>>,
     key: String,
     user_turns: usize,
     stop: Arc<AtomicBool>,
@@ -123,6 +132,7 @@ pub(super) struct Session {
     checkpoint: LiveCheckpoint,
     visited: std::collections::HashMap<String, crate::computer::WindowTarget>,
     inbox: Option<Utterance>,
+    duo: speech::duo::Duo,
     pub(super) running: Option<InFlight>,
 }
 
@@ -150,6 +160,7 @@ impl Session {
             checkpoint: Default::default(),
             visited: Default::default(),
             inbox: None,
+            duo: Default::default(),
             running: None,
         }
     }
@@ -197,7 +208,13 @@ impl Session {
     pub fn poll(&mut self) -> Option<Run> {
         self.sequence += 1;
         if self.interactive || self.running.is_some() { return None; }
-        let input = self.inbox.take()?;
+        if self.duo.pending.is_some() { return None; }
+        let input = self.inbox.take().or_else(|| self.duo.queue.pop_front())?;
+        let facts = input.operator.as_ref().map(|_| {
+            let prior = self.duo.facts.clone();
+            self.duo.record(json!({"用户原话":input.goal}));
+            prior
+        });
         self.serial += 1;
         if !input.resume {
             self.checkpoint = LiveCheckpoint::default();
@@ -222,11 +239,12 @@ impl Session {
         }
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        self.running = Some(InFlight { key: key.clone(), user_turns: input.user_turns, stop: stop.clone() });
+        self.running = Some(InFlight { operator: input.operator.as_ref().map(|o| o.ticket), facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone() });
         super::Trace::run(Some(&key)).record("run_scheduled",
             json!({"direct":!input.direct.is_empty(),"target":super::trace::window(input.window)}),
             || json!({"input":self.goal}));
         Some(Run {
+            operator: input.operator,
             key, started: Instant::now(), omni: self.omni, direct: input.direct,
             goal: self.goal.clone(), stop, checkpoint,
         })
@@ -239,6 +257,8 @@ impl Session {
     fn park(&mut self, phase: Phase) {
         self.interrupt();
         self.inbox = None;
+        self.duo.pending = None;
+        self.duo.queue.clear();
         self.feedback.clear();
         self.question.clear();
         self.phase = Some(phase);
@@ -275,6 +295,9 @@ impl Session {
         if self.matches_run(key) {
             if !label.is_empty() { self.last_step = label.into(); }
             if let Some(ok) = result {
+                if self.running.as_ref().is_some_and(|r| r.facts.is_some()) {
+                    self.duo.record(json!({"工具回执":self.checkpoint.receipt()}));
+                }
                 self.last_step.push_str(if ok { "（工具返回成功）" } else { "（未确认）" });
             }
         }
@@ -288,6 +311,10 @@ impl Session {
         self.visited = std::mem::take(&mut checkpoint.visited);
         if status == Phase::Cancelled {
             if self.phase == Some(Phase::Paused) { self.checkpoint = checkpoint; }
+            return;
+        }
+        if run.operator.is_some() && status == Phase::Done {
+            self.phase = Some(status);
             return;
         }
         let text = checkpoint.question.take().unwrap_or_else(|| outcome.unwrap_or_else(|error| error));

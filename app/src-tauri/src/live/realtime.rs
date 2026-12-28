@@ -12,7 +12,9 @@ use tokio_tungstenite::{
 
 use crate::live::settings::{Video, VideoKey, GEMINI, QWEN};
 
-pub(super) struct Socket {
+pub(crate) struct Socket {
+    isolated: bool,
+    items: Vec<String>,
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     gemini: Option<Gemini>,
     visual_context: Option<String>,
@@ -40,7 +42,7 @@ fn handshake(credential: &VideoKey) -> Result<tokio_tungstenite::tungstenite::ha
 pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
     let request = handshake(credential)?;
     let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
-    Ok(Socket { ws, gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
+    Ok(Socket { ws, isolated: false, items: Vec::new(), gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
 
 // Only the handshake overlaps desktop input. Instructions and pixels still
@@ -53,6 +55,10 @@ pub(crate) struct VisualConnection<'a> {
 pub(crate) fn preconnect(token: &VideoKey) -> VisualConnection<'_> {
     let key = token.clone();
     VisualConnection { token, task: tokio::spawn(async move { connect(&key).await }) }
+}
+
+pub(crate) fn continuing(token: &VideoKey, socket: Socket) -> VisualConnection<'_> {
+    VisualConnection { token, task: tokio::spawn(async move { Ok(socket) }) }
 }
 
 impl Drop for VisualConnection<'_> {
@@ -193,6 +199,19 @@ impl Gemini {
 }
 
 impl Socket {
+    pub(super) fn isolate(&mut self) {
+        self.isolated = true;
+    }
+
+    // A fresh task or frame is reconstructed from user quotes and tool receipts.
+    // Remove the native audio, pictures, assistant text and proposed calls together.
+    async fn clear_items(&mut self) -> Result<(), String> {
+        for id in std::mem::take(&mut self.items) {
+            self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn retires_calls_on_speech(&self) -> bool {
         self.gemini.is_none()
     }
@@ -235,6 +254,7 @@ impl Socket {
     }
 
     pub(super) async fn manual_turn(&mut self, settings: &Value, image: Option<&str>, text: Option<&str>) -> Result<(), String> {
+        self.clear_items().await?;
         // Qwen counts prior images as input again. The task history travels in the instructions.
         if let Some(id) = self.frame_id.take() {
             self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
@@ -274,6 +294,9 @@ impl Socket {
         loop {
             let mut event = self.next().await?;
             match event["type"].as_str() {
+                Some("conversation.item.created") if self.isolated => {
+                    if let Some(id) = event["item"]["id"].as_str() { self.items.push(id.to_owned()); }
+                }
                 Some("conversation.item.created") if event["item"]["role"] == "user" => {
                     self.frame_id = event["item"]["id"].as_str().map(str::to_owned);
                 }
@@ -612,7 +635,7 @@ pub(super) fn voice_settings(tools: Vec<Value>) -> Value {
     }})
 }
 
-fn visual_settings(instructions: String, tools: Value) -> Value {
+pub(super) fn visual_settings(instructions: String, tools: Value) -> Value {
     json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
         "video":{"input":{"representation_compact":"normal"}},
@@ -647,7 +670,11 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
 fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
     if let Some(s) = &host.session && let Some(run) = s.running.as_ref().filter(|r| r.key == key) {
-        state["用户原话（时间正序）"] = json!(&s.dialogue.user_history[..run.user_turns]);
+        if let Some(facts) = &run.facts {
+            state["此前记录"] = json!(facts);
+        } else {
+            state["用户原话（时间正序）"] = json!(&s.dialogue.user_history[..run.user_turns]);
+        }
     }
 }
 
@@ -921,6 +948,7 @@ pub(crate) async fn local(
     let mut frame_index = 0;
     let token = connecting.token;
     let reuse = delegated.is_none();
+    let operator = delegated.is_none() && desktop.parallel.is_none();
     let mut session: Option<Socket> = None;
     loop {
         live::wait_dispatch(app, key).await?;
@@ -945,12 +973,13 @@ pub(crate) async fn local(
         let resumed = session.is_some();
         if !resumed {
             let prewarmed = connecting.task.is_finished();
-            let socket = tokio::select! {
+            let mut socket = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
                 value = &mut connecting.task => value.map_err(|e| e.to_string())??,
             };
             trace.event("omni_connected", json!({"model":token.model.id(),"index":frame_index,
                 "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
+            if operator { socket.isolate(); }
             session = Some(socket);
         }
         let socket = session.as_mut().unwrap();
@@ -1014,7 +1043,12 @@ pub(crate) async fn local(
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"review":state[REVIEW]}));
-            (local_settings(&state), name_counts(&state), state)
+            let settings = if operator {
+                super::duo::working_settings(&state, goal, desktop.history)
+            } else {
+                local_settings(&state)
+            };
+            (settings, name_counts(&state), state)
         };
         let sending = std::time::Instant::now();
         tokio::select! {
@@ -1074,6 +1108,21 @@ pub(crate) async fn local(
                 Applied::Failed(error) => Err(error),
                 Applied::Takeover(reason) => Ok(Report::transfer(reason)),
             };
+        }
+        if operator {
+            match super::duo::actions(&response["output"], "finish")? {
+                None => return Ok(Report::default()),
+                Some(calls) => {
+                    for mut call in calls {
+                        live::wait_dispatch(app, key).await?;
+                        call.read = read.take();
+                        if let Applied::Failed(_) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
         }
         let inputs = desktop.history.len();
         if let Some(result) = final_message(&response["output"]) {
@@ -1430,13 +1479,33 @@ mod tests {
         let (server, _) = listener.accept().await.unwrap();
         let ws = WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None).await;
         let api = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        (Socket { ws, gemini: google.then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() }, api)
+        (Socket { ws, isolated: false, items: Vec::new(), gemini: google.then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() }, api)
     }
 
     async fn read_event(api: &mut WebSocketStream<tokio::net::TcpStream>) -> Value {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn operator_reuses_socket_without_native_reasoning_or_audio() {
+        use futures_util::SinkExt;
+        let (mut socket, mut api) = visual_pair(false).await;
+        socket.isolate();
+        for (id,role) in [("audio","user"),("reasoning","assistant"),("call","assistant")] {
+            let event = json!({"type":"conversation.item.created","item":{"id":id,"role":role}});
+            api.send(Message::Text(event.to_string())).await.unwrap();
+        }
+        api.send(Message::Text(json!({"type":"response.done","response":{"status":"completed"}}).to_string())).await.unwrap();
+        socket.visual_response().await.unwrap();
+        socket.manual_turn(&visual_settings("操作原文".into(),json!([])),None,Some("当前画面")).await.unwrap();
+        for id in ["audio","reasoning","call"] {
+            assert_eq!(read_event(&mut api).await,json!({"type":"conversation.item.delete","item_id":id}));
+        }
+        assert_eq!(read_event(&mut api).await["type"],"session.update");
+        assert_eq!(read_event(&mut api).await["item"]["content"][0]["text"],"当前画面");
+        assert_eq!(read_event(&mut api).await["type"],"response.create");
     }
 
     #[tokio::test]
