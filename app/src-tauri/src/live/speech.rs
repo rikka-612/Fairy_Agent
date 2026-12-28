@@ -13,7 +13,7 @@ pub(crate) mod realtime;
 enum Action { Pause, Resume, Cancel }
 
 #[derive(Default, Deserialize)]
-struct Decision {
+pub(in crate::live) struct Decision {
     #[serde(skip)]
     direct: Vec<realtime::DirectCall>,
     #[serde(default)]
@@ -48,6 +48,7 @@ struct Final {
 pub(in crate::live) struct Input {
     pub(in crate::live) id: u64,
     pub(in crate::live) context: Value,
+    target: Option<crate::computer::WindowTarget>,
 }
 impl Dialogue {
     pub(in crate::live) fn reset_queue(&mut self) {
@@ -171,10 +172,11 @@ impl Session {
         context["speech"] = json!(turn.text);
         Trace::session(self.id).event("voice_decision_started", json!({
             "ticket":turn.id,"bytes":turn.text.len(),"waiting":!self.question.is_empty(),
-            "queue_ms":turn.at.elapsed().as_millis(),"slot":"agent","requested_effort":"low"
+            "queue_ms":turn.at.elapsed().as_millis(),"source":context["source"]
         }));
         Some(Input {
             id: turn.id,
+            target: turn.target,
             context,
         })
     }
@@ -183,23 +185,30 @@ impl Session {
         id: u64,
         raw: Result<&str, &str>,
     ) -> (Option<Input>, Option<String>) {
+        let decision = raw.and_then(|text| parse(text).ok_or("invalid_decision"));
+        self.resolve_turn(id, decision, raw.ok())
+    }
+
+    pub(in crate::live) fn resolve_turn(
+        &mut self, id: u64, result: Result<Decision, &str>, raw: Option<&str>,
+    ) -> (Option<Input>, Option<String>) {
         if !self.has_turn(id) {
             return (None, None);
         }
         let turn = self.dialogue.queue.front_mut().unwrap();
         let log = Trace::session(self.id);
-        if let Some(d) = raw.ok().and_then(parse) {
+        if let Ok(d) = result {
             log.record("voice_decision", json!({"ticket":id,"action":d.action,
                 "elapsed_ms":turn.at.elapsed().as_millis()}), || json!({
-                "raw":trace::raw_decision(raw.ok())
+                "raw":trace::raw_decision(raw)
             }));
             turn.ready.push(d);
         } else {
             log.record(
                 "voice_decision_failed",
-                json!({"ticket":id,"error":raw.err().unwrap_or("invalid_decision"),
+                json!({"ticket":id,"error":result.err(),
                 "elapsed_ms":turn.at.elapsed().as_millis()}),
-                || json!({"raw":trace::raw_decision(raw.ok())}),
+                || json!({"raw":trace::raw_decision(raw)}),
             );
             self.dialogue.queue.pop_front();
             let notice = self.apply_ready().or_else(|| Some("刚才那句没听明白，没有执行新指令，请再说一次。".into()));
@@ -284,6 +293,66 @@ fn omni_settings() -> Value {
         }}
     }}));
     realtime::voice_settings(tools)
+}
+
+fn omni_instructions(context: &Value) -> String {
+    format!("{}\n{}你正在和用户交流。结合对话和画面理解指代。操作参数描述眼前这一步。goal 会和用户原话一起交给看图端，回答「这整件事做完时，用户想要什么结果？」环境人声和用户与他人的交谈无需回应或操作。\n{}",
+        realtime::COLLABORATION, realtime::POINTER, dialogue_text(context))
+}
+
+fn keyboard_settings(context: &Value) -> Value {
+    let mut settings = omni_settings();
+    let session = &mut settings["session"];
+    session["turn_detection"] = Value::Null;
+    session["input_audio_transcription"] = Value::Null;
+    session["instructions"] = json!(omni_instructions(context));
+    settings
+}
+
+impl Input {
+    pub(in crate::live) async fn realtime(
+        &self, app: &tauri::AppHandle, session: u64, key: &crate::live::settings::VideoKey,
+    ) -> Result<Decision, String> {
+        let trace = Trace::session(session).request(self.id);
+        let mut context = self.context.clone();
+        // The user's words go in a user message, not the session instructions.
+        let text = context["speech"].take();
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut read = None;
+        let prepare = async {
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(target) = self.target {
+                context["foreground"] = json!(realtime::window_label(&crate::computer::live_vision::window_info(target)));
+                if let Some(vision) = live::vision(app) {
+                    #[cfg(windows)]
+                    vision.add_desktop_names(Some(target), &mut context);
+                    match vision.next_frame(target, Instant::now()).await {
+                        Ok((jpeg, frame)) => read = Some(vision.prepare_click(app, frame, jpeg)),
+                        Err(reason) => trace.event("omni_frame_skipped", json!({"target":trace::window(self.target),"reason":reason})),
+                    }
+                }
+            }
+        };
+        let (socket, ()) = tokio::join!(realtime::connect(key), prepare);
+        let mut socket = socket?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let image = read.as_ref().map(|r| r.jpeg.as_str());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let image = None;
+        socket.manual_turn(&keyboard_settings(&context), image, text.as_str()).await?;
+        let response = socket.visual_response().await?;
+        trace.record("omni_response", json!({"model":key.model.id(),"source":"keyboard",
+            "status":response["status"],"frames_sent":usize::from(image.is_some()),
+            "names":realtime::name_counts(&context),"usage":response["usage"]}),
+            || json!({"output":response["output"]}));
+        if response["status"] != "completed" { return Err(format!("实时模型响应失败：{}", response["status"])); }
+        let (mut decisions, receipts) = omni_output(&response["output"]);
+        let mut decision = decisions.pop().ok_or_else(|| receipts.iter()
+            .find_map(|(_, e)| e.as_ref()?["error"].as_str()).unwrap_or("实时模型未返回答复或操作").to_owned())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(first) = decision.direct.first_mut() { first.read = read; }
+        Ok(decision)
+    }
 }
 
 // Transcription and the model response may finish in either order. A new
@@ -468,8 +537,7 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let next = format!("{}\n{}你正在和用户交流。结合对话和画面理解指代。操作参数描述眼前这一步。goal 会和用户原话一起交给看图端，回答「这整件事做完时，用户想要什么结果？」环境人声和用户与他人的交谈无需回应或操作。\n{}",
-                realtime::COLLABORATION, realtime::POINTER, dialogue_text(&context));
+            let next = omni_instructions(&context);
             if instructions != next {
                 let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
                 instructions = next;
@@ -986,6 +1054,27 @@ mod tests {
             "output":call(r#"{"action":"cancel"}"#)}});
         assert!(turn.receive(&done).unwrap());
         assert!(turn.response.is_none());
+    }
+
+    #[test]
+    fn keyboard_and_microphone_schedule_the_same_first_action() {
+        let output = json!([{"type":"function_call","name":"switch_app","call_id":"s",
+            "arguments":r#"{"app_name":"编辑器","goal":"打开编辑器"}"#}]);
+        let mut typed = Session::new(1, "桌面".into());
+        let turn = typed.hear("keyboard", "打开它".into(), None).unwrap();
+        let decision = omni_output(&output).0.pop().unwrap();
+        typed.resolve_turn(turn.id, Ok(decision), None);
+        let mut spoken = Session::new(2, "桌面".into());
+        spoken.queue_turn("mic", "打开它".into(), None, omni_output(&output).0);
+        spoken.apply_ready();
+        for s in [&mut typed, &mut spoken] {
+            let run = s.poll().unwrap();
+            assert_eq!(run.goal, "打开编辑器");
+            assert_eq!(run.direct.len(), 1);
+            assert_eq!(run.direct[0].name, "switch_app");
+            assert_eq!(run.direct[0].args, json!({"app_name":"编辑器"}));
+            assert_eq!(s.dialogue.user_history[0]["text"], "打开它");
+        }
     }
 
     #[test]

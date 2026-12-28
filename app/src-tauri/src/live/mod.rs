@@ -342,18 +342,39 @@ pub(crate) fn speech_final(
     Ok(())
 }
 
-async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::Input) {
+async fn text_decision(app: &AppHandle, session: u64, input: &session::speech::Input) -> Result<String, String> {
     let service = app.state::<Service>();
     let st = app.state::<App>();
+    let cfg = st.turn_cfg.lock().unwrap().clone();
+    let model = service.4.get_or_init(|| llm::Llm::new(&cfg));
+    let messages = vec![
+        json!({"role":"system","content":session::speech::PROMPT}),
+        json!({"role":"user","content":session::speech::dialogue_text(&input.context)}),
+    ];
+    let quiet = Channel::new(|_| Ok(()));
+    tokio::select! {
+        biased;
+        r=trace::speech(session,input.id,model.stream_slot(&cfg,llm::Slot::Agent,"low",messages,None,&quiet))=>match r{
+            llm::Outcome::Answer(raw)=>Ok(raw),
+            _=>Err("provider".into())
+        },
+        Some(())=st.llm.system_one(&cfg, Trace::session(session).request(input.id),
+            &[("proposal", "结合对话和当前操作，用户这句原话可以直接表达完整的桌面操作目标吗？")], "是",
+            || Some(input.context.clone())) => Ok(json!({"goal":input.context["speech"]}).to_string()),
+    }
+}
+
+async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::Input) {
+    enum Answer { Realtime(session::speech::Decision), Text(String) }
+    let service = app.state::<Service>();
     loop {
         let id = input.id;
-        let cfg = st.turn_cfg.lock().unwrap().clone();
-        let model = service.4.get_or_init(|| llm::Llm::new(&cfg));
-        let messages = vec![
-            json!({"role":"system","content":session::speech::PROMPT}),
-            json!({"role":"user","content":session::speech::dialogue_text(&input.context)}),
-        ];
-        let quiet = Channel::new(|_| Ok(()));
+        let decide = async {
+            match settings::session_key(&app)? {
+                Some(key) => input.realtime(&app, session, &key).await.map(Answer::Realtime),
+                None => text_decision(&app, session, &input).await.map(Answer::Text),
+            }
+        };
         let obsolete = async {
             loop {
                 let changed = service.1.notified();
@@ -376,18 +397,16 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
                 Trace::session(session).event("voice_decision_cancelled",json!({"ticket":id}));
                 return
             },
-            _=tokio::time::sleep(Duration::from_secs(20))=>Err("timeout"),
-            r=trace::speech(session,id,model.stream_slot(&cfg,llm::Slot::Agent,"low",messages,None,&quiet))=>match r{
-                llm::Outcome::Answer(raw)=>Ok(raw),
-                _=>Err("provider")
-            },
-            Some(())=st.llm.system_one(&cfg, Trace::session(session).request(id),
-                &[("proposal", "结合对话和当前操作，用户这句原话可以直接表达完整的桌面操作目标吗？")], "是",
-                || Some(input.context.clone())) => Ok(json!({"goal":input.context["speech"]}).to_string()),
+            _=tokio::time::sleep(Duration::from_secs(20))=>Err("timeout".into()),
+            r=decide=>r,
         };
         let mut outcome = (None, None);
         if transact(&app, session, |s| {
-            outcome = s.resolve_voice(id, result.as_deref().map_err(|e| *e));
+            outcome = match result {
+                Ok(Answer::Text(raw)) => s.resolve_voice(id, Ok(&raw)),
+                Ok(Answer::Realtime(d)) => s.resolve_turn(id, Ok(d), None),
+                Err(e) => s.resolve_turn(id, Err(&e), None),
+            };
             Ok(())
         })
         .is_err()

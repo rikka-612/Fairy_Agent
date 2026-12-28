@@ -231,15 +231,20 @@ impl Socket {
     }
 
     async fn visual(&mut self, settings: &Value, image: &str) -> Result<(), String> {
+        self.manual_turn(settings, Some(image), None).await
+    }
+
+    pub(super) async fn manual_turn(&mut self, settings: &Value, image: Option<&str>, text: Option<&str>) -> Result<(), String> {
         // Qwen counts prior images as input again. The task history travels in the instructions.
         if let Some(id) = self.frame_id.take() {
             self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
         }
         self.update_visual(settings).await?;
         if self.gemini.is_some() {
-            return self.write(&json!({"clientContent":{"turns":[{"role":"user","parts":[
-                {"inlineData":{"mimeType":"image/jpeg","data":image}}
-            ]}],"turnComplete":true}})).await;
+            let mut parts = Vec::new();
+            if let Some(image) = image { parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":image}})); }
+            if let Some(text) = text { parts.push(json!({"text":text})); }
+            return self.write(&json!({"clientContent":{"turns":[{"role":"user","parts":parts}],"turnComplete":true}})).await;
         }
         use base64::{Engine, engine::general_purpose::STANDARD};
         use futures_util::SinkExt;
@@ -247,17 +252,25 @@ impl Socket {
             json!({"type":"input_audio_buffer.append","audio":STANDARD.encode([0u8;3200])}).to_string()
         });
         // Keep separate WebSocket messages in order. response.create flushes the batch.
-        for event in [
-            SILENCE.clone(),
-            json!({"type":"input_image_buffer.append","image":image}).to_string(),
-            json!({"type":"input_audio_buffer.commit"}).to_string(),
-        ] {
-            self.ws.feed(Message::Text(event)).await.map_err(|e| e.to_string())?;
+        if let Some(image) = image {
+            for event in [
+                SILENCE.clone(),
+                json!({"type":"input_image_buffer.append","image":image}).to_string(),
+                json!({"type":"input_audio_buffer.commit"}).to_string(),
+            ] {
+                self.ws.feed(Message::Text(event)).await.map_err(|e| e.to_string())?;
+            }
+        }
+        // Qwen consumes the frame through its media buffer and text as a user item.
+        if let Some(text) = text {
+            self.write(&json!({"type":"conversation.item.create","item":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+            }})).await?;
         }
         self.write(&json!({"type":"response.create"})).await
     }
 
-    async fn visual_response(&mut self) -> Result<Value, String> {
+    pub(super) async fn visual_response(&mut self) -> Result<Value, String> {
         loop {
             let mut event = self.next().await?;
             match event["type"].as_str() {
@@ -1428,6 +1441,44 @@ mod tests {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn keyboard_turn_sends_a_user_message_with_the_voice_tools() {
+        use futures_util::SinkExt;
+        let text = "打开应用\n继续上一项工作";
+        let settings = super::super::keyboard_settings(&json!({"foreground":"桌面"}));
+        assert_eq!(settings["session"]["tools"], super::super::omni_settings()["session"]["tools"]);
+        assert!(settings["session"]["turn_detection"].is_null());
+        for google in [false, true] {
+            for frame in [None, Some("jpeg")] {
+                let (mut socket, mut api) = visual_pair(google).await;
+                if google {
+                    api.send(Message::Text(json!({"setupComplete":{}}).to_string())).await.unwrap();
+                }
+                socket.manual_turn(&settings, frame, Some(text)).await.unwrap();
+                let setup = read_event(&mut api).await;
+                assert!(!setup.to_string().contains("继续上一项工作"));
+                if google {
+                    let input = read_event(&mut api).await;
+                    let turn = &input["clientContent"]["turns"][0];
+                    assert_eq!(turn["role"], "user");
+                    assert_eq!(turn["parts"][usize::from(frame.is_some())]["text"], text);
+                    if frame.is_some() { assert_eq!(turn["parts"][0]["inlineData"]["data"], "jpeg"); }
+                    assert_eq!(input["clientContent"]["turnComplete"], true);
+                } else {
+                    if frame.is_some() {
+                        assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.append");
+                        assert_eq!(read_event(&mut api).await["image"], "jpeg");
+                        assert_eq!(read_event(&mut api).await["type"], "input_audio_buffer.commit");
+                    }
+                    let input = read_event(&mut api).await;
+                    assert_eq!(input["item"]["role"], "user");
+                    assert_eq!(input["item"]["content"][0], json!({"type":"input_text","text":text}));
+                    assert_eq!(read_event(&mut api).await["type"], "response.create");
+                }
+            }
+        }
     }
 
     #[tokio::test]
