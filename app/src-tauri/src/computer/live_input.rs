@@ -83,8 +83,8 @@ impl Deliveries {
                 .iter()
                 .find(|k| args.get(**k).is_some())
                 .map(|k| k.to_string());
-        } else if tool == "web_image" && args["action"] == "copy"
-            || tool == "image_asset" && args["copy"] == true
+        } else if tool == "get_image_from_web" && args["action"] == "copy"
+            || tool == "get_image_from_computer" && args["copy"] == true
         {
             self.clipboard = Some("image".to_string());
         }

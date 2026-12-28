@@ -188,14 +188,15 @@ fn first_settings(context: &Value, facts: &[Value]) -> Value {
     operator_settings(lines.join("\n"), true)
 }
 
-pub(super) fn working_settings(state: &Value, goal: &str, history: &[Value]) -> Value {
+pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     let mut lines = vec![
         format!("此前原始记录　{}", state["此前记录"]),
         format!("本轮用户原话　{goal}"),
-        format!("本轮工具回执　{}", json!(history)),
+        format!("本轮工具回执　{}", state["输入记录（时间正序）"]),
         format!("当前窗口　{}", state["当前前台窗口"]),
     ];
     realtime::desktop_lines(state, &mut lines);
+    realtime::advice_lines(state, &mut lines);
     operator_settings(lines.join("\n"), false)
 }
 
@@ -248,7 +249,7 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
         receipts.push(realtime::output(&call["call_id"], &json!({"调度已受理":handled,"对应任务":turn.working})));
         Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"applied":handled}));
     }
-    let reply = realtime::message_text(output);
+    let reply = crate::llm::clean_reply(&realtime::message_text(output));
     if !reply.trim().is_empty() {
         s.dialogue.last_reply = Some(reply.clone());
         s.feedback = reply.clone();
@@ -608,6 +609,55 @@ mod tests {
         transcript(s, turn, text);
         s.first_action(turn, text.into(), None, calls(), None);
         (turn, s.poll().unwrap())
+    }
+
+    #[test]
+    fn chat_displays_prose_and_dispatches_only_structured_calls() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let turn = s.begin_duo();
+        for leaked in ["<tool_call>\n<function=computer_use>\n</function>\n</tool_call>",
+                       "<tool_call>\n<function=computer_use>\n<parameter=coordinate"] {
+            let output = json!([{"type":"message","content":[{"text":format!("好的。 {leaked}")}]}]);
+            let (reply, receipts) = chat_result(&mut s, turn, "你好", &output);
+            assert_eq!(reply.as_deref(), Some("好的。"));
+            assert_eq!(s.dialogue.last_reply.as_deref(), Some("好的。"));
+            assert_eq!(s.feedback, "好的。");
+            assert!(receipts.is_empty() && s.dispatch_ready(&run.key).unwrap());
+        }
+        let output = json!([{"type":"message","content":[{"text":"<tool_call>"}]},
+            {"type":"function_call","name":"stop","call_id":"stop1","arguments":"{}"}]);
+        let (reply, receipts) = chat_result(&mut s, turn, "停一下", &output);
+        assert!(reply.is_none());
+        assert_eq!(receipts.len(), 1);
+        assert!(s.dispatch_ready(&run.key).is_err());
+    }
+
+    #[test]
+    fn operator_sees_current_advice_without_storing_it_as_history() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let update = s.begin_duo();
+        assert!(s.control(update, "改成蓝色", "update"));
+        s.finish(run, Err("已停止".into()));
+        let mut next = s.poll().unwrap();
+        let state = json!({"此前记录":s.running.as_ref().unwrap().facts,
+            "输入记录（时间正序）":[{"tool":"click","result":"点击未发送"}],
+            "当前前台窗口":"画图","last_reply":"聊天内容",
+            (realtime::ADVICE):{"发起分析时已有的操作记录数":1,"消息":"看左侧工具栏"}});
+        let settings = working_settings(&state, &next.goal);
+        let prompt = settings["session"]["instructions"].as_str().unwrap();
+        for text in ["打开画图", "改成蓝色", "点击未发送", "看左侧工具栏", "第 1 步后"] {
+            assert!(prompt.contains(text), "{prompt}");
+        }
+        assert!(!prompt.contains("聊天内容"));
+        assert!(!json!(s.duo.facts).to_string().contains("看左侧工具栏"));
+        assert!(next.checkpoint.context.shared.contains("打开画图"));
+        assert!(next.checkpoint.context.shared.contains("改成蓝色"));
+        next.omni = false;
+        s.finish(next, Ok("已完成绘制".into()));
+        assert_eq!(s.result, "已完成绘制");
+        assert!(!json!(s.duo.facts).to_string().contains("已完成绘制"));
     }
 
     #[test]

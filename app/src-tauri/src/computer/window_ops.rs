@@ -813,7 +813,7 @@ mod tests {
             c.after("inspect_files", ok, Some((1, 2, 1)));
             assert!(c.direct("sheet_update"));
         }
-        c.after("image_asset", true, Some((1, 2, 2)));
+        c.after("get_image_from_computer", true, Some((1, 2, 2)));
         assert!(!c.direct("sheet_update"));
         let mut c = scoped();
         c.view.as_mut().unwrap().memory = true;

@@ -19,7 +19,7 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    // Only publish the page after web_image has revalidated it at both ends.
+    // Only publish the page after get_image_from_web has revalidated it at both ends.
     pub fn remember(&self, deliveries: &mut super::live_input::Deliveries) {
         deliveries.page(&self.browser, &json!({"url":self.page,"title":self.title}));
     }
@@ -30,7 +30,7 @@ impl Catalog {
 
     pub fn expose(&self, tools: &mut Value) {
         if let Some(tool) = tools.as_array_mut().and_then(|list|
-            list.iter_mut().find(|t| t["function"]["name"] == "web_image"))
+            list.iter_mut().find(|t| t["function"]["name"] == "get_image_from_web"))
         {
             tool["function"]["parameters"]["properties"]["image_ref"] =
                 json!({"type":"string","description":"预读清单中的图片引用，仅在来源页面和图片仍有效时可用"});

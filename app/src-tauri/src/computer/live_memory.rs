@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub(super) fn reference_schema() -> Value {
-    json!({"type":"string","description":"参考图名称。名称保留在素材清单中，本任务跨窗口附带缩略图，同名替换。"})
+    json!({"type":"string","description":"给这张图取个名字。本次任务的后续步骤都会附上它的缩略图，切换窗口后也能看到。名字会保存在素材清单里，重用同一个名字会替换旧图。"})
 }
 
 #[derive(Default)]
@@ -48,7 +48,7 @@ impl Views {
         if frames.clone().count() < 2 {
             return String::new();
         }
-        let mut text = String::from("\n历史画面（旧→新，image_asset(source=view编号)）");
+        let mut text = String::from("\n历史画面（旧→新，get_image_from_computer(source=view编号)）");
         let mut previous = "";
         for (_, id, app, _) in frames {
             if previous != app {

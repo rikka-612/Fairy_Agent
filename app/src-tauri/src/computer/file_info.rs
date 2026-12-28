@@ -14,7 +14,7 @@ use std::{
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
         "name":"inspect_files",
-        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX、DOCX、XLSX 的 media_sample 列出内嵌媒体，PPTX 的 slide_images 按实际页序列出前 12 页的直接嵌入图片。image_asset 可按 slide 或 part 直接提取原图。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
+        "description":"一次查看多个本地文件是否存在、实际路径、大小、修改时间、图片格式和尺寸。PPTX、DOCX、XLSX 的 media_sample 列出内嵌媒体，PPTX 的 slide_images 按实际页序列出前 12 页的直接嵌入图片。get_image_from_computer 可按 slide 或 part 直接提取原图。可比较文件哈希，检查透明度和颜色。无需打开应用或写命令。单文件返回 path、bytes 等字段。",
         "parameters":{"type":"object","properties":{
             "paths":{"type":"array","items":{"type":"string"},"minItems":1},
             "sha256":{"type":"boolean","description":"需要确认内容是否相同或是否改动时计算"},

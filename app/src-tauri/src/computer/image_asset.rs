@@ -87,10 +87,10 @@ impl Images {
 
 pub(super) fn schema() -> Value {
     json!({"type":"function","function":{
-        "name":"image_asset",
-        "description":"读取并暂存图片，返回可跨应用复用的 asset 编号和像素尺寸。支持本地图片、Office 内嵌图片、剪贴板、窗口截图和已有编号。PPT 取图直接传 path 和 slide，按实际页序找图。可同时预览、裁剪、复制或另存 PNG。未裁剪的 PNG 原样提取并逐字节回读，copy 会核对剪贴板全部 RGBA 像素。",
+        "name":"get_image_from_computer",
+        "description":"从电脑上的文件、Office 文档、剪贴板、窗口截图或已暂存的图片中取图。返回图片尺寸和可跨应用复用的素材编号 asset。可同时预览、裁剪、复制或另存为 PNG。",
         "parameters":{"type":"object","properties":{
-            "source":{"type":"string","description":"file、clipboard、window、已暂存图片编号如 img1，或 web、chart"},
+            "source":{"type":"string","description":"file 读取本地文件，clipboard 读取剪贴板，window 截取当前窗口。也可填素材编号、历史画面编号、web（最近获取的网页图片）或 chart（最近获取的图表）。"},
             "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},
             "slide":{"type":"integer","minimum":1,"description":"PowerPoint 页码，从 1 开始。多图时返回可选 part。"},
             "part":{"type":"string","description":"文档有多张图时从 inspect_files 的 media_sample 选择 part，如 ppt/media/image1.png"},
@@ -98,7 +98,7 @@ pub(super) fn schema() -> Value {
             "region":{"type":"object","description":"仅在需要裁剪时指定，按原图或窗口 0..1000 归一化","properties":{
                 "x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}
             },"required":["x","y","w","h"]},
-            "preview":{"type":"boolean","description":"默认返回图片预览，仅传递时传 false"},
+            "preview":{"type":"boolean","description":"本次返回图片预览，默认开启。"},
             "copy":{"type":"boolean","description":"同时将图片复制到剪贴板并读回"},
             "save_as":{"type":"string","description":"需要落盘时指定新 PNG 文件的完整路径"}
         }}
@@ -250,7 +250,7 @@ fn zoom_frame(frame: &DynamicImage, args: &Value) -> Result<String, String> {
 }
 
 pub(super) fn reference(args: &Value) -> Option<&str> {
-    args["reference"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    args["show_in_later_steps_as"].as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
 pub(super) fn preview(img: &DynamicImage, reference: bool) -> Result<String, String> {

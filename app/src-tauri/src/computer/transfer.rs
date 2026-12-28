@@ -170,9 +170,9 @@ pub(crate) fn contrast_hint(pic: &image::RgbaImage) -> &'static str {
 }
 
 pub(super) fn schema() -> Value {
-    json!({"type":"function","function":{"name":"web_image","description":"选一个来源获取图片。完整公开 URL 可直接取图，无需打开网页或切换窗口。stage 暂存，copy 同时复制，download 同时另存 PNG 并返回 path 和 bytes。均返回像素宽高 width、height 和跨应用素材编号 asset。","parameters":{"type":"object","properties":{
-        "preview":{"type":"boolean","description":"同时查看所选原图的等比预览"},"index":{"type":"integer","minimum":1,"description":"当前网页图片清单中的编号，从 1 开始，不是窗口控件编号"},"url":{"type":"string","description":"公开图片的完整 HTTP(S) 地址，不是详情页地址"},
-        "action":{"type":"string","enum":["copy","stage","download"]},"path":{"type":"string","description":"仅 download 使用。输出格式固定为 PNG。省略时自动命名，或传 .png 文件名（下载目录）或 .png 绝对路径。不覆盖"}
+    json!({"type":"function","function":{"name":"get_image_from_web","description":"从网页图片清单或公开图片网址取图。返回图片尺寸和可跨应用复用的素材编号 asset。可同时预览、复制到剪贴板或下载为 PNG。直接使用图片网址时无需打开网页。","parameters":{"type":"object","properties":{
+        "preview":{"type":"boolean","description":"本次返回图片的等比预览，默认关闭。"},"index":{"type":"integer","minimum":1,"description":"当前网页图片清单中的序号，从 1 开始。"},"url":{"type":"string","description":"图片文件本身的完整 HTTP(S) 网址。"},
+        "action":{"type":"string","enum":["copy","stage","download"],"description":"stage 暂存图片，copy 同时复制到剪贴板，download 同时保存为 PNG 并返回文件路径和字节数。"},"path":{"type":"string","description":"download 的保存位置。可填下载目录中的 .png 文件名或 .png 绝对路径。省略时自动命名，不覆盖已有文件。"}
     },"required":["action"]}}})
 }
 

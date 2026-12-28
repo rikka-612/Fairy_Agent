@@ -430,10 +430,6 @@ async fn run_segment(
     crate::live::wait_dispatch(app, &run.key).await?;
     if run.omni && let Ok(Some(token)) = crate::live::settings::session_key(app) {
         let mut switched = None;
-        if run.operator.is_some() {
-            return run_omni(app, &token, run, &mut switched, None).await?
-                .ok_or_else(|| "操作模型未返回结果".into());
-        }
         let front = live_front();
         let image = run.direct.first().and_then(|call| call.read.as_ref())
             .filter(|read| Some(read.target) == front)

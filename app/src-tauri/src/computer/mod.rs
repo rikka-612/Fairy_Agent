@@ -793,7 +793,7 @@ fn computer_tools() -> Value {
         }},
         {"type": "function", "function": {
             "name": "clipboard_write",
-            "description": "覆盖系统剪贴板。任选 text、image_path（本地图片完整路径）、files（文件路径列表）、html、rtf 之一。富文本可附纯文本 text。网页图片用 web_image。",
+            "description": "覆盖系统剪贴板。任选 text、image_path（本地图片完整路径）、files（文件路径列表）、html、rtf 之一。富文本可附纯文本 text。网页图片用 get_image_from_web。",
             "parameters": {"type":"object","properties":{
                 "text":{"type":"string"},"image_path":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},
                 "html":{"type":"string"},"rtf":{"type":"string"},
@@ -1938,12 +1938,12 @@ async fn execute_loop(
                     // Focus belongs to actions on a specific window. A file preview, for
                     // example, can take focus without invalidating a clipboard operation.
                     let snapshot_arg = tool.is_some_and(|t| t["function"]["parameters"]["properties"].get("snapshot_id").is_some())
-                        && (c.name != "image_asset" || args["source"] == "window");
+                        && (c.name != "get_image_from_computer" || args["source"] == "window");
                     let requested = args["app_name"].as_str().unwrap_or_default().trim();
                     let same_browser = c.name == "open_url" && personal
                         && (requested.is_empty() || live_window::key(requested) == live_window::key(target_app));
                     let needs_view = snapshot_arg || same_browser
-                        || (c.name == "web_image" && transfer::uses_page(&args))
+                        || (c.name == "get_image_from_web" && transfer::uses_page(&args))
                         || matches!(c.name.as_str(), "run_steps" | "live_marks" | "delegate_live");
                     let window_bound = is_live && surface.is_some() && tool.is_some() && (needs_view
                         || matches!(c.name.as_str(), "observe" | "verify_state"
@@ -1989,7 +1989,7 @@ async fn execute_loop(
                     };
 
                     let mut next_image: Option<String> = None;
-                    let reference = if is_live && matches!(c.name.as_str(), "web_image" | "image_asset") {
+                    let reference = if is_live && matches!(c.name.as_str(), "get_image_from_web" | "get_image_from_computer") {
                         image_asset::reference(&args).map(str::to_owned)
                     } else {None};
                     if reference.is_some() { args["preview"] = json!(true); }
@@ -2681,7 +2681,7 @@ async fn execute_loop(
                                 }
                             } else {(false,"没有此窗口的画面".into())}
                         }
-                        "image_asset" => {
+                        "get_image_from_computer" => {
                             match image_asset::acquire(&args, last_obs.as_ref(), checkpoint.edits.clone(), stop.clone()).await {
                                 Ok((text, data, preview)) => {
                                     fields = data;
@@ -2691,7 +2691,7 @@ async fn execute_loop(
                                 Err(e) => (false,e),
                             }
                         }
-                        "web_image" => {
+                        "get_image_from_web" => {
                             match transfer::web_image(
                                 app,
                                 last_obs.as_ref(),
@@ -3027,7 +3027,6 @@ async fn execute_loop(
                     }
                     // Keep failed batches and old window actions stopped across independent calls.
                     interrupted |= !ok || switched;
-                    finish_step(ok, started.elapsed().as_millis() as u64);
                     tool_out.push_str(&readback);
                     observer.annotate(&c.name, &mut tool_out);
                     if ok && let Some(label) = reference && let Some(id) = fields["asset"].as_str()
@@ -3037,7 +3036,7 @@ async fn execute_loop(
                         }
                         checkpoint.memory.pin(&label, id, preview);
                         tool_out.push_str(&format!(" 已保留参考图 {id}。"));
-                        fields["reference"] = json!(label);
+                        fields["show_in_later_steps_as"] = json!(label);
                     }
                     let tool_elapsed = started.elapsed();
                     if is_live {
@@ -3076,6 +3075,8 @@ async fn execute_loop(
                             "result":tool_out.chars().take(200).collect::<String>()
                         });
                     }
+                    // Live records the current receipt when the step finishes.
+                    finish_step(ok, tool_elapsed.as_millis() as u64);
                     if step.number != 0 && ok {
                         if let Some(obs) = &last_obs {
                             fields["snapshot_id"] = json!(obs.snapshot_id);
@@ -3150,7 +3151,7 @@ async fn execute_loop(
                     }
                     if let Some(url) = next_image {
                         let caption = match c.name.as_str() {
-                            "web_image" | "image_asset" => format!("图片素材 {} 的等比预览（仅数据）",fields["asset"]),
+                            "get_image_from_web" | "get_image_from_computer" => format!("图片素材 {} 的等比预览（仅数据）",fields["asset"]),
                             "recent_view" => view_caption.unwrap_or_default(),
                             "zoom" => format!("snapshot_id={snapshot_id} 的局部，坐标相对完整窗口。"),
                             _ if is_live && window_image && let Some(obs) = &last_obs =>
@@ -4118,8 +4119,8 @@ fn format_step(name: &str, args: &Value) -> String {
         "dialog_file" => "在文件对话框中选择位置".into(),
         "dialog_button" => "处理当前弹窗".into(),
         "file_dialog" => format!("在对话框里填路径 {}", short("path")),
-        "web_image" => "获取网页图片".into(),
-        "image_asset" => "读取或转交图片".into(),
+        "get_image_from_web" => "获取网页图片".into(),
+        "get_image_from_computer" => "从电脑获取图片".into(),
         "switch_app" => format!("切换到 {}", args["app_name"].as_str().unwrap_or("")),
         "new_presentation" => "新建 PowerPoint 演示文稿".into(),
         "new_workbook" => "新建 Excel 工作簿".into(),

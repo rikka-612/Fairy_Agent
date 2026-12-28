@@ -232,9 +232,12 @@ impl Session {
         {
             checkpoint.edits = self.edits.clone();
             if !input.resume { checkpoint.use_resources(self.serial as usize); }
-            checkpoint.context.shared = speech::realtime::user_lines(
-                &self.dialogue.user_history[..input.user_turns], &self.goal,
-            ).join("\n");
+            checkpoint.context.shared = match &facts {
+                Some(prior) => format!("此前原始记录　{}\n本轮用户原话　{}", json!(prior), self.goal),
+                None => speech::realtime::user_lines(
+                    &self.dialogue.user_history[..input.user_turns], &self.goal,
+                ).join("\n"),
+            };
             checkpoint.warmup = input.warmup;
         }
         let key = format!("live:{}:{}", self.id, self.serial);
@@ -313,7 +316,7 @@ impl Session {
             if self.phase == Some(Phase::Paused) { self.checkpoint = checkpoint; }
             return;
         }
-        if run.operator.is_some() && status == Phase::Done {
+        if run.operator.is_some() && run.omni && status == Phase::Done {
             self.phase = Some(status);
             return;
         }

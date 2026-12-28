@@ -202,7 +202,7 @@ impl LiveDoc {
             data,
         );
         Ok(format!(
-            "已读取第 {index} 张 Excel 图表，{w}×{h} 像素。会话图片 {id}。可用 insert_picture(source={id}) 或 image_asset 预览、导入其他应用。"
+            "已读取第 {index} 张 Excel 图表，{w}×{h} 像素。会话图片 {id}。可用 insert_picture(source={id}) 或 get_image_from_computer 预览、导入其他应用。"
         ))
     }
     pub(super) fn picture(

@@ -57,7 +57,10 @@ pub(crate) fn preconnect(token: &VideoKey) -> VisualConnection<'_> {
     VisualConnection { token, task: tokio::spawn(async move { connect(&key).await }) }
 }
 
-pub(crate) fn continuing(token: &VideoKey, socket: Socket) -> VisualConnection<'_> {
+pub(crate) fn continuing(token: &VideoKey, mut socket: Socket) -> VisualConnection<'_> {
+    // The first keyboard turn cached the idle tools. Send the working tools
+    // with the first frame, then update just the instructions on later frames.
+    socket.visual_context = None;
     VisualConnection { token, task: tokio::spawn(async move { Ok(socket) }) }
 }
 
@@ -849,7 +852,12 @@ pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
     let goal = state[GOAL].as_str().unwrap_or_default();
     let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines = user_lines(turns, goal);
-    lines.push(goal_line(goal));
+    if let Some(prior) = state.get("此前记录") {
+        lines.push(format!("此前原始记录　{prior}"));
+        lines.push(format!("本轮用户原话　{goal}"));
+    } else {
+        lines.push(goal_line(goal));
+    }
     let window = &state["当前前台窗口"];
     if window.is_object() {
         lines.push(format!("当前窗口　{}", window_label(window)));
@@ -876,11 +884,15 @@ fn visual_context(state: &Value) -> String {
     if let Some(count) = state[REVIEW]["复核时的操作记录数"].as_u64() {
         lines.push(format!("完成复核（{}）　任务未完成", step_label(count)));
     }
+    advice_lines(state, &mut lines);
+    lines.join("\n")
+}
+
+pub(super) fn advice_lines(state: &Value, lines: &mut Vec<String>) {
     if let Some(message) = state[ADVICE]["消息"].as_str() {
         let n = state[ADVICE]["发起分析时已有的操作记录数"].as_u64().unwrap();
         lines.push(format!("{ADVICE}（依据{}的画面）　{message}", step_label(n)));
     }
-    lines.join("\n")
 }
 
 pub(super) fn local_settings(state: &Value) -> Value {
@@ -948,7 +960,10 @@ pub(crate) async fn local(
     let mut frame_index = 0;
     let token = connecting.token;
     let reuse = delegated.is_none();
-    let operator = delegated.is_none() && desktop.parallel.is_none();
+    let operator = delegated.is_none() && token.model == Video::Qwen;
+    let frame_settings = |state: &Value| {
+        if operator { super::duo::working_settings(state, goal) } else { local_settings(state) }
+    };
     let mut session: Option<Socket> = None;
     loop {
         live::wait_dispatch(app, key).await?;
@@ -1043,12 +1058,7 @@ pub(crate) async fn local(
                 "user_turns":state["用户原话（时间正序）"].as_array().map(Vec::len),
                 "target":live::trace::window(Some(target))}), || json!({
                     "receipt":state["上次操作回执"],"foreground":state["当前前台窗口"],"review":state[REVIEW]}));
-            let settings = if operator {
-                super::duo::working_settings(&state, goal, desktop.history)
-            } else {
-                local_settings(&state)
-            };
-            (settings, name_counts(&state), state)
+            (frame_settings(&state), name_counts(&state), state)
         };
         let sending = std::time::Instant::now();
         tokio::select! {
@@ -1079,7 +1089,7 @@ pub(crate) async fn local(
                     if let Some(read) = &read {
                         desktop.parallel.as_mut().unwrap().share(app, key, &mut state, &read.jpeg, frame_index);
                     }
-                    if socket.update_visual(&local_settings(&state)).await? {
+                    if socket.update_visual(&frame_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");
                     }
                 }
@@ -1110,16 +1120,19 @@ pub(crate) async fn local(
             };
         }
         if operator {
-            match super::duo::actions(&response["output"], "finish")? {
-                None => return Ok(Report::default()),
-                Some(calls) => {
-                    for mut call in calls {
-                        live::wait_dispatch(app, key).await?;
-                        call.read = read.take();
-                        if let Applied::Failed(_) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
-                            break;
-                        }
-                    }
+            let Some(calls) = super::duo::actions(&response["output"], "finish")? else {
+                return Ok(Report::default());
+            };
+            for mut call in calls {
+                live::wait_dispatch(app, key).await?;
+                if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+                    return Ok(Report::transfer(reason));
+                }
+                call.read = read.take();
+                match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
+                    Applied::Takeover(reason) => return Ok(Report::transfer(reason)),
+                    Applied::Failed(_) => break,
+                    Applied::Done(_) => {}
                 }
             }
             continue;
@@ -1486,6 +1499,24 @@ mod tests {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn continuing_keyboard_task_replaces_ignore_with_finish_on_the_same_socket() {
+        let (mut socket, mut api) = visual_pair(false).await;
+        let idle = visual_settings("空闲".into(), json!([{"name":"ignore"}]));
+        socket.manual_turn(&idle, None, Some("切回画图")).await.unwrap();
+        assert_eq!(read_event(&mut api).await, idle);
+        assert_eq!(read_event(&mut api).await["type"], "conversation.item.create");
+        assert_eq!(read_event(&mut api).await["type"], "response.create");
+        let token = VideoKey { model: Video::Qwen, secret: String::new() };
+        let mut connection = continuing(&token, socket);
+        let mut socket = (&mut connection.task).await.unwrap().unwrap();
+        let working = super::super::duo::working_settings(&json!({}), "切回画图");
+        socket.update_visual(&working).await.unwrap();
+        let tools = read_event(&mut api).await["session"]["tools"].clone();
+        assert!(tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "finish"));
+        assert!(!tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "ignore"));
     }
 
     #[tokio::test]

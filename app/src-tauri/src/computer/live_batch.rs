@@ -58,7 +58,7 @@ pub(super) fn scale_coordinates(tool: &str, args: &mut Value, scale: [f64; 2]) {
         "live_marks" => if let Some(shape) = args.get_mut("shape") {
             scale_points(&mut shape["points"], scale, true);
         },
-        "image_asset" if args["source"] == "window" => {
+        "get_image_from_computer" if args["source"] == "window" => {
             if let Some(Value::Object(region)) = args.get_mut("region") { convert(region); }
         }
         "zoom" | "hover" | "click" | "drag" | "scroll" => {
@@ -123,7 +123,7 @@ impl Step {
         if let Some(fields) = args.as_object_mut() {
             fields.retain(|k, v| match (self.call.name.as_str(), k.as_str()) {
                 ("switch_app", "window_id") => !v.is_null() && v != 0,
-                ("web_image", "image_ref") => !v.is_null() && v != "",
+                ("get_image_from_web", "image_ref") => !v.is_null() && v != "",
                 ("clipboard_write", "files") => !v.is_null() && !v.as_array().is_some_and(Vec::is_empty),
                 ("clipboard_write", "html" | "rtf" | "image_path" | "text") => !v.is_null() && v != "",
                 _ => true,
@@ -133,7 +133,7 @@ impl Step {
         if self.number != 0 {
             resolve(&mut args, outputs)?;
         }
-        if self.call.name == "image_asset" {
+        if self.call.name == "get_image_from_computer" {
             super::image_asset::normalize(&mut args);
         }
         Ok(args)
@@ -392,7 +392,7 @@ impl Continuation {
             let args = call.json();
             let stale = args.get("snapshot_id").is_some()
                 || call.name == "run_steps" && uses_view(&args)
-                || call.name == "web_image" && args.get("index").is_some();
+                || call.name == "get_image_from_web" && args.get("index").is_some();
             step.error = stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned());
         }
         std::mem::take(&mut self.tail)
@@ -658,7 +658,7 @@ mod tests {
             id: "real".into(),
             name: "run_steps".into(),
             args: json!({
-              "steps":[{"web_image":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
+              "steps":[{"get_image_from_web":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
               {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
             })
             .to_string(),
@@ -707,7 +707,7 @@ mod tests {
             (json!({"click":{"x":1,"y":2}}), true),
             (json!({"tool":"drag","args":{"points":[[10,20],[30,40],[50,60]]}}), true),
             (json!({"tool":"click","args":{"ref_id":7}}), true),
-            (json!({"web_image":{"index":4}}), true),
+            (json!({"get_image_from_web":{"index":4}}), true),
             (json!({"office_save":{"snapshot_id":123}}), true),
             (json!({"press_key":{"key":"tab","snapshot_id":7}}), true),
             (json!({"tool":"send_hotkey","args":{"key":"v","modifiers":["ctrl"]}}), false),
@@ -772,7 +772,7 @@ mod tests {
     fn asset_preview_ignores_unused_options_without_losing_real_edits() {
         let preview = |region: Value, save: &str| {
             let call = ToolCall {
-                name: "image_asset".into(),
+                name: "get_image_from_computer".into(),
                 args: json!({"source":"img2","preview":true,"save_as":save,
                     "path":"","part":"","region":region}).to_string(),
                 ..Default::default()
@@ -807,10 +807,11 @@ mod tests {
     #[test]
     fn asset_reference_survives_batch_expansion() {
         let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"steps":[
-            {"tool":"image_asset","args":{"source":"file"}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
+            {"tool":"get_image_from_computer","args":{"source":"file","show_in_later_steps_as":" 草图 "}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
         ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, true);
         assert_eq!(batch.len(), 2);
+        assert_eq!(super::super::image_asset::reference(&batch[0].args(&[]).unwrap()), Some("草图"));
         assert_eq!(batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"], "img2");
     }
 
@@ -836,7 +837,7 @@ mod tests {
         let calls = [
             ToolCall {
                 name: "run_steps".into(),
-                args: json!({"steps":[{"web_image":{"index":1,"action":"stage","preview":true}}]})
+                args: json!({"steps":[{"get_image_from_web":{"index":1,"action":"stage","preview":true}}]})
                     .to_string(),
                 ..Default::default()
             },
@@ -856,7 +857,7 @@ mod tests {
                 .iter()
                 .map(|s| s.call.name.as_str())
                 .collect::<Vec<_>>(),
-            ["web_image", "slide_action", "insert_picture", "office_save"]
+            ["get_image_from_web", "slide_action", "insert_picture", "office_save"]
         );
         assert_eq!(result[0].args(&[]).unwrap()["index"], 1);
         assert_eq!(result[1].args(&[]).unwrap()["color"], "#163C83");
@@ -867,12 +868,12 @@ mod tests {
     #[test]
     fn work_and_a_switch_can_share_a_batch() {
         let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
-            {"tool":"web_image","args":{"action":"stage","index":1}},
+            {"tool":"get_image_from_web","args":{"action":"stage","index":1}},
             {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
         ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, true);
         let names: Vec<_> = batch.iter().map(|s| s.call.name.as_str()).collect();
-        assert_eq!(names, ["web_image", "switch_app"]);
+        assert_eq!(names, ["get_image_from_web", "switch_app"]);
         assert_eq!(batch[1].args(&[]).unwrap()["app_name"], "PowerPoint");
     }
 }

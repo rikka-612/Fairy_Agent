@@ -120,12 +120,13 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
                     f["parameters"]["properties"][axis] = json!({"type":"number"});
                 }
             }
-            Some("web_image" | "image_asset") => {
-                if f["name"] == "image_asset" {
+            Some("get_image_from_web" | "get_image_from_computer") => {
+                if f["name"] == "get_image_from_computer" {
                     f["parameters"]["properties"]["region"]["description"] =
                         json!("裁剪区域。window 用完整截图像素，其他来源按原图 0..1000 归一化。");
                 }
-                f["parameters"]["properties"]["reference"] = super::live_memory::reference_schema();
+                f["description"] = json!(format!("{} 填写 show_in_later_steps_as 可在切换窗口后继续看到这张图。", f["description"].as_str().unwrap()));
+                f["parameters"]["properties"]["show_in_later_steps_as"] = super::live_memory::reference_schema();
             }
             Some("read_text") => {
                 f["parameters"]["required"] = json!([]);
@@ -167,10 +168,17 @@ mod tests {
         let mut all = tools.clone();
         let menu = super::menu(&mut all, &cp.loaded_tools);
         let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
-        assert!(has(&menu, "observe") && has(&menu, "web_image") && has(&menu, crate::kit::MORE));
+        assert!(has(&menu, "observe") && has(&menu, "get_image_from_web") && has(&menu, crate::kit::MORE));
         assert!(!has(&all, "update_plan"));
         assert!(!has(&menu, "qr_make"));
         let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
+        for name in ["get_image_from_web", "get_image_from_computer"] {
+            let schema = &tool(name)["function"];
+            let props = &schema["parameters"]["properties"];
+            assert_eq!(props["show_in_later_steps_as"]["type"], "string");
+            assert!(props.get("reference").is_none());
+            assert!(schema["description"].as_str().unwrap().contains("show_in_later_steps_as"));
+        }
         assert!(tool("find_text")["function"]["description"].as_str().unwrap().contains("截图像素"));
         let batch = &tool("run_steps")["function"];
         let props = &batch["parameters"]["properties"];
@@ -235,7 +243,7 @@ mod tests {
                 assert!(names.contains(&name), "{name}");
             }
             assert_eq!(names.contains(&"browser_tab"), browser);
-            let image = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "web_image").unwrap();
+            let image = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "get_image_from_web").unwrap();
             let props = &image["function"]["parameters"]["properties"];
             assert!(props["url"].is_object());
             assert_eq!(props["index"].is_object(), browser);
