@@ -493,6 +493,11 @@ fn hold_duration(args: &Value) -> Duration {
     Duration::from_millis(args["hold_ms"].as_u64().unwrap_or_default()).max(MIN_HOLD)
 }
 
+#[cfg(any(windows, test))]
+fn click_hold(args: &Value) -> Duration {
+    if args.get("hold_ms").is_some() { hold_duration(args) } else { Duration::from_millis(35) }
+}
+
 fn scroll_delta(args: &Value, axis: &str, default: i64) -> i32 {
     args[axis].as_i64().unwrap_or(default).clamp(-10_000, 10_000) as i32
 }
@@ -565,7 +570,7 @@ pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<
                 .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
             let mut mouse = platform::Mouse::begin().await.map_err(ActionResult::uncertain)?;
             session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
-            mouse.click(input, window, (x, y), button, click_presses(name, args), hold_duration(args)).await
+            mouse.click(input, window, (x, y), button, click_presses(name, args), click_hold(args)).await
         }
         "type_text" => {
             let text = args["text"].as_str().ok_or_else(|| invalid("text 必须是文本"))?;
@@ -608,10 +613,12 @@ mod tests {
     }
 
     #[test]
-    fn press_duration_defaults_to_twenty_ms_and_allows_longer_holds() {
+    fn click_and_key_defaults_are_independent_and_respect_explicit_holds() {
         assert_eq!(hold_duration(&json!({})), Duration::from_millis(20));
+        assert_eq!(click_hold(&json!({})), Duration::from_millis(35));
         for ms in [-1, 0, 1, 19, 20, 21, 850] {
             assert_eq!(hold_duration(&json!({"hold_ms":ms})), Duration::from_millis(ms.max(20) as u64));
+            assert_eq!(click_hold(&json!({"hold_ms":ms})), Duration::from_millis(ms.max(20) as u64));
         }
     }
 

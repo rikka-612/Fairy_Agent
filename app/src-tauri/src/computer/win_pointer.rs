@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
     Graphics::Gdi::*,
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::*,
@@ -85,41 +85,79 @@ fn origin_image(info: &CURSORINFO) -> windows::core::Result<HWND> {
             None,
             None,
         )?;
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let image = CreateCompatibleBitmap(screen, size.cx, size.cy);
-        let old = SelectObject(dc, image.into());
-        let key = COLORREF(0x00dfdedf);
-        let brush = CreateSolidBrush(key);
-        FillRect(dc, &RECT { right: size.cx, bottom: size.cy, ..Default::default() }, brush);
-        let result = DrawIconEx(dc, 0, 0, icon, size.cx, size.cy, 0, None, DI_NORMAL).and_then(|_| {
-            UpdateLayeredWindow(
-                hwnd,
-                Some(screen),
-                Some(&pos),
-                Some(&size),
-                Some(dc),
-                Some(&POINT::default()),
-                key,
-                None,
-                ULW_COLORKEY,
-            )
-        });
-        SelectObject(dc, old);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(image.into());
-        let _ = DeleteDC(dc);
-        ReleaseDC(None, screen);
+        let result = paint_cursor(hwnd, icon, pos, size);
         if let Err(e) = result {
             let _ = DestroyWindow(hwnd);
             return Err(e);
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }
 }
 
-fn watch(ready: std::sync::mpsc::Sender<Result<(u32, POINT), String>>) {
+// Rendering over black gives premultiplied RGB. The extra light over white
+// is 255 - alpha, independent of the background the user is pointing at.
+fn restore_alpha(pixels: &mut [[u8; 4]]) {
+    let (black, white) = pixels.split_at_mut(pixels.len() / 2);
+    for (pixel, light) in black.iter_mut().zip(white) {
+        pixel[3] = 255 - light[0].saturating_sub(pixel[0]);
+    }
+}
+
+fn paint_cursor(hwnd: HWND, icon: HICON, pos: POINT, size: SIZE) -> windows::core::Result<()> {
+    let (w, h) = (size.cx, size.cy);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -2 * h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let image = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, image.into());
+        let result = (|| {
+            let len = w as usize * h as usize;
+            let pixels = bits.cast::<[u8; 4]>();
+            pixels.write_bytes(0, len);
+            pixels.add(len).write_bytes(255, len);
+            for y in [0, h] {
+                DrawIconEx(dc, 0, y, icon, w, h, 0, None, DI_NORMAL)?;
+            }
+            GdiFlush().ok()?;
+            restore_alpha(std::slice::from_raw_parts_mut(pixels, len * 2));
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pos),
+                Some(&size),
+                Some(dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        })();
+        SelectObject(dc, old);
+        let _ = DeleteObject(image.into());
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+fn watch(ready: std::sync::mpsc::Sender<Result<(u32, POINT, Option<isize>), String>>) {
     unsafe {
         let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0) {
             Ok(h) => h,
@@ -139,7 +177,7 @@ fn watch(ready: std::sync::mpsc::Sender<Result<(u32, POINT), String>>) {
             if info.flags == CURSOR_SHOWING {
                 overlay = Some(origin_image(&info).map_err(|e| format!("无法显示原位光标：{e}"))?);
             }
-            Ok((GetCurrentThreadId(), info.ptScreenPos))
+            Ok((GetCurrentThreadId(), info.ptScreenPos, overlay.map(|w| w.0 as isize)))
         });
         let listening = start.is_ok();
         if ready.send(start).is_ok() && listening {
@@ -188,6 +226,7 @@ pub(in crate::computer) struct Mouse {
     thread: Option<std::thread::JoinHandle<()>>,
     tid: u32,
     origin: POINT,
+    overlay: Option<isize>,
     moved: bool,
     release: Option<u32>,
 }
@@ -199,8 +238,24 @@ impl Mouse {
         let (tx, rx) = std::sync::mpsc::channel();
         let thread =
             std::thread::Builder::new().name("fairy-mouse".into()).spawn(move || watch(tx)).map_err(|e| e.to_string())?;
-        let (tid, origin) = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { _owner: owner, thread: Some(thread), tid, origin, moved: false, release: None })
+        let (tid, origin, overlay) = rx.recv().map_err(|e| e.to_string())??;
+        Ok(Self { _owner: owner, thread: Some(thread), tid, origin, overlay, moved: false, release: None })
+    }
+
+    // During the glide the real cursor is still at the origin. Drawing a second
+    // copy there would make translucent pixels darker even before the click.
+    fn move_pointer(&mut self, point: POINT) -> Result<(), String> {
+        let away = point != self.origin;
+        if away != self.moved
+            && let Some(window) = self.overlay
+        {
+            unsafe {
+                let _ = ShowWindow(HWND(window as _), if away { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        move_to(point)?;
+        self.moved = away;
+        Ok(())
     }
 
     pub(in crate::computer) fn press(
@@ -220,8 +275,7 @@ impl Mouse {
         };
         still_here()?;
         let point = POINT { x: x.round() as i32, y: y.round() as i32 };
-        move_to(point)?;
-        self.moved = true;
+        self.move_pointer(point)?;
         still_here()?;
         let mut actual = POINT::default();
         unsafe { GetCursorPos(&mut actual) }.map_err(|e| e.to_string())?;
@@ -241,7 +295,7 @@ impl Mouse {
     pub(in crate::computer) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
         active()?;
         check_pointer(input, x, y, input.target)?;
-        move_to(POINT { x: x.round() as i32, y: y.round() as i32 })
+        self.move_pointer(POINT { x: x.round() as i32, y: y.round() as i32 })
     }
 
     fn release(&mut self) -> Result<(), String> {
@@ -254,6 +308,10 @@ impl Mouse {
 
     pub(in crate::computer) fn up(&mut self) -> Result<(), String> {
         self.release()?;
+        self.restore()
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.moved) {
             move_to(self.origin)?;
         }
@@ -272,13 +330,16 @@ impl Mouse {
         Self::interruptible(input, async {
             for i in 0..count {
                 if i > 0 {
-                    self.release()?;
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 self.press(input, window, at, button)?;
                 tokio::time::sleep(hold).await;
+                self.release()?;
             }
-            self.up()
+            // Applications can query the live cursor when consuming button-up.
+            // Keep the hook active so user input during this wait cancels the return.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.restore()
         })
         .await
     }
@@ -311,6 +372,20 @@ impl Drop for Mouse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_preserves_transparent_edges_and_opaque_pixels() {
+        let mut pixels = [
+            [0, 0, 0, 0],
+            [15, 42, 93, 0],
+            [27, 14, 255, 0],
+            [255, 255, 255, 255],
+            [142, 169, 220, 255],
+            [27, 14, 255, 255],
+        ];
+        restore_alpha(&mut pixels);
+        assert_eq!(pixels[..3], [[0, 0, 0, 0], [15, 42, 93, 128], [27, 14, 255, 255]]);
+    }
 
     #[test]
     fn absolute_mouse_coordinates_round_trip_across_monitors() {
@@ -364,14 +439,20 @@ mod tests {
         let input = ForegroundInput { target: WindowTarget::DESKTOP, stop: &AtomicBool::new(false) };
         let end = POINT { x: origin.x + 20, y: origin.y };
         let mut mouse = Mouse::begin().await.unwrap();
+        let overlay = HWND(mouse.overlay.expect("test requires a visible system cursor") as _);
+        assert!(!unsafe { IsWindowVisible(overlay) }.as_bool());
         for pt in [origin, end] {
             assert_eq!(unsafe { WindowFromPoint(pt) }, window);
         }
         mouse.press(input, window.0 as isize, (origin.x as f64, origin.y as f64), "left").unwrap();
+        assert!(!unsafe { IsWindowVisible(overlay) }.as_bool());
         mouse.drag(input, end.x as f64, end.y as f64).unwrap();
+        assert!(unsafe { IsWindowVisible(overlay) }.as_bool());
+        assert_eq!(unsafe { WindowFromPoint(origin) }, window);
         assert_eq!(position(), end);
         assert!(unsafe { GetAsyncKeyState(1) } < 0);
         drop(mouse);
+        assert!(!unsafe { IsWindowVisible(overlay) }.as_bool());
         assert_eq!(position(), origin);
         assert!(unsafe { GetAsyncKeyState(1) } >= 0);
         unsafe { DestroyWindow(window) }.unwrap();

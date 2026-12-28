@@ -646,7 +646,7 @@ fn desktop_tool_list(personal: bool, shared: Vec<Value>) -> Value {
 }
 
 pub(crate) fn hold_ms_schema() -> Value {
-    json!({"type":"integer","description":"每次从按下到松开的总毫秒数。Windows 前台点击和按键省略或小于 20 时按 20 毫秒执行。"})
+    json!({"type":"integer","description":"每次从按下到松开的总毫秒数。Windows 前台点击默认 35 毫秒，按键默认 20 毫秒。显式指定时最短 20 毫秒。"})
 }
 
 #[cfg(any(target_os = "macos", windows))]

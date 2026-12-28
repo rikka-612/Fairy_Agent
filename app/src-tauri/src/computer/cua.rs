@@ -2826,7 +2826,7 @@ mod tests {
             let (_, params) = local_pointer(step, &batch["delivery_mode"]).unwrap();
             let p = referenced_click(&obs, params).ok().unwrap();
             assert_eq!(point("click", &p, obs.geometry, "x", "y").unwrap(), (120.,135.));
-            assert_eq!(hold_duration(&p), Duration::from_millis(20));
+            assert_eq!(click_hold(&p), Duration::from_millis(35));
             assert!(local_pointer(step, &json!("background")).is_none());
         }
     }
