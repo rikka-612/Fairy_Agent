@@ -1217,7 +1217,7 @@ impl CdpSession {
         let (ex, ey) = ((tx.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_W, (ty.clamp(0.0, 1000.0) / 1000.0) * VIEWPORT_H);
         self.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": sx, "y": sy }))?;
         self.call("Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "clickCount": 1 }))?;
-        let movement = super::drag_motion(&[(sx, sy), (ex, ey)], hold_ms, |x, y| {
+        let movement = super::drag_motion(&[(sx, sy), (ex, ey)], hold_ms).try_for_each(|(x, y)| {
             self.call("Input.dispatchMouseEvent", json!({
                 "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1
             })).map(|_| ())

@@ -1,5 +1,5 @@
 //! Windows Computer Use backend: UI Automation (`IUIAutomation`), window-only screenshots
-//! (`context::win::window_image`), Win32 `SendInput` (DPI / multi-monitor safe),
+//! (`context::win::window_image`), window mouse messages and keyboard input,
 //! clipboard, and app/URL launch.
 //!
 //! Nothing here goes through `cmd.exe` or PowerShell: apps and URLs are opened with
@@ -29,27 +29,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_OWNER, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GW_OWNER, WM_MOUSEMOVE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 // Direct user32 / shell32 / kernel32 FFI so no extra windows crate features are required.
-const INPUT_MOUSE: u32 = 0;
 const INPUT_KEYBOARD: u32 = 1;
-const MOUSEEVENTF_MOVE: u32 = 0x0001;
-const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
-const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
-const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
-const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
-const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
-const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
-const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
-const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
-const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
-const MOUSEEVENTF_WHEEL: u32 = 0x0800;
-const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
 const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
 const KEYEVENTF_KEYUP: u32 = 0x0002;
@@ -96,7 +83,6 @@ struct WinInput {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn GetCursorPos(point: *mut POINT) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn GetDpiForSystem() -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
@@ -188,15 +174,6 @@ async fn held_input_allows_another_task_to_interrupt_it() {
         send_press(input, &[], &[], Duration::from_secs(1))
     }).await.unwrap();
     assert_eq!(result.unwrap_err(), "已停止，已松开按键");
-}
-
-fn mouse_event(flags: u32, data: u32) -> WinInput {
-    WinInput {
-        r#type: INPUT_MOUSE,
-        u: InputUnion {
-            mi: MouseInput { dx: 0, dy: 0, mouse_data: data, dw_flags: flags, time: 0, dw_extra_info: 0 },
-        },
-    }
 }
 
 fn key_event(code: u16, flags: u32) -> WinInput {
@@ -804,7 +781,7 @@ pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    check_pointer(input, x, y)
+    check_pointer(input, x, y).map(drop)
 }
 
 fn window_pid(hwnd: HWND) -> u32 {
@@ -965,16 +942,12 @@ pub(crate) fn window_geometry(target: WindowTarget) -> Result<WindowGeometry, St
     })
 }
 
-fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<HWND, String> {
     input.check()?;
-    if input.target.is_desktop() {
-        // Whatever is shown there is the target.
-        return Ok(());
-    }
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
     let hit = unsafe { WindowFromPoint(point) };
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    if !owns_window(input.target, root) {
+    if root.0.is_null() || !input.target.is_desktop() && !owns_window(input.target, root) {
         if root.0.is_null() {
             return Err("坐标处没有可识别的窗口，请重新观察".into());
         }
@@ -983,34 +956,60 @@ fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), Strin
         let name = String::from_utf16_lossy(&title[..n]);
         return Err(format!("该位置被另一窗口遮挡。窗口标题（数据）{name:?}"));
     }
-    Ok(())
+    Ok(hit)
 }
 
-fn check_cursor(input: ForegroundInput<'_>, expected: Option<(f64, f64)>) -> Result<(), String> {
-    let mut current = POINT::default();
-    if unsafe { GetCursorPos(&mut current) } == 0
-        || expected.is_some_and(|(x, y)| current.x != x.round() as i32 || current.y != y.round() as i32)
-    {
-        return Err("指针位置已变化，操作可能已部分生效，请先 observe".into());
+// Keep button-up and the entire drag on the original recipient even if the
+// user's pointer crosses another window while the gesture is in progress.
+pub(super) struct Pointer {
+    window: isize,
+    position: LPARAM,
+    release: Option<u32>,
+}
+
+impl Pointer {
+    fn post(&self, message: u32, buttons: usize) -> Result<(), String> {
+        unsafe { PostMessageW(Some(HWND(self.window as *mut _)), message, WPARAM(buttons), self.position) }
+            .map_err(|e| format!("窗口鼠标消息投递失败：{e}"))
     }
-    check_pointer(input, current.x.into(), current.y.into())
+
+    fn move_to(&mut self, x: f64, y: f64, buttons: usize) -> Result<(), String> {
+        let mut pt = POINT { x: x.round() as i32, y: y.round() as i32 };
+        if !unsafe { ScreenToClient(HWND(self.window as *mut _), &mut pt) }.as_bool() {
+            return Err("无法转换目标窗口坐标".into());
+        }
+        self.position = mouse_position(pt)?;
+        self.post(WM_MOUSEMOVE, buttons)
+    }
+
+    fn press(&mut self, down: u32, mask: usize, up: u32) -> Result<(), String> {
+        self.post(down, mask)?;
+        self.release = Some(up);
+        Ok(())
+    }
+
+    pub(super) fn down(&mut self) -> Result<(), String> { self.press(WM_LBUTTONDOWN, 1, WM_LBUTTONUP) }
+
+    pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+        check_pointer(input, x, y)?;
+        self.move_to(x, y, 1)
+    }
+
+    pub(super) fn up(&mut self) -> Result<(), String> {
+        if let Some(up) = self.release.take() { self.post(up, 0)?; }
+        Ok(())
+    }
 }
 
-fn pointer_move_event(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<WinInput, String> {
-    check_pointer(input, x, y)?;
-    // Send the first move through the input queue too. Aim at the pixel center.
-    let absolute = |p: f64, origin, size| unsafe {
-        ((p.round() - GetSystemMetrics(origin) as f64 + 0.5) * 65536.0 / GetSystemMetrics(size) as f64) as i32
-    };
-    let mut event = mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
-        | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE, 0);
-    event.u.mi.dx = absolute(x, SM_XVIRTUALSCREEN.0, SM_CXVIRTUALSCREEN.0);
-    event.u.mi.dy = absolute(y, SM_YVIRTUALSCREEN.0, SM_CYVIRTUALSCREEN.0);
-    Ok(event)
+impl Drop for Pointer {
+    fn drop(&mut self) { let _ = self.up(); }
 }
 
-fn move_pointer(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    send_inputs(&[pointer_move_event(input, x, y)?])
+pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
+    let window = check_pointer(input, x, y)?.0 as isize;
+    let mut pointer = Pointer { window, position: LPARAM(0), release: None };
+    pointer.move_to(x, y, 0)?;
+    Ok(pointer)
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {
@@ -1627,22 +1626,36 @@ fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<
     }
 }
 
-pub(crate) fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32, hold: Duration) -> Result<(), String> {
-    let (down, up) = match button {
-        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-    };
-    for _ in 0..count.max(1) {
-        let press = [pointer_move_event(input, x, y)?, mouse_event(down, 0)];
-        send_press(input, &press, &[mouse_event(up, 0)], hold)?;
-        std::thread::sleep(std::time::Duration::from_millis(30));
+pub(super) async fn click(input: ForegroundInput<'_>, x: f64, y: f64, button: &str, count: u32, hold: Option<Duration>) -> Result<(), String> {
+    // Controls with an Invoke provider can accept a click without processing
+    // window mouse messages. Once invoked, never send a second click.
+    if button == "left" && count == 1 && hold.is_none() {
+        check_pointer(input, x, y)?;
+        let invoked = with_uia(|uia| unsafe {
+            let pattern = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 })
+                .and_then(|el| el.GetCurrentPattern(UIA_InvokePatternId))
+                .and_then(|p| p.cast::<IUIAutomationInvokePattern>());
+            let Ok(pattern) = pattern else { return Ok(false) };
+            pattern.Invoke()?;
+            Ok(true)
+        }).map_err(|e| e.to_string())?;
+        if invoked { return Ok(()); }
+    }
+    let hold = hold.unwrap_or(MIN_HOLD);
+    let (down, up, double, mask) = button_messages(button);
+    for i in 0..count {
+        let mut pointer = hover(input, x, y)?;
+        let dbl = i == 1 && unsafe { GetClassLongW(HWND(pointer.window as *mut _), GCL_STYLE) } & CS_DBLCLKS.0 != 0;
+        pointer.press(if dbl { double } else { down }, mask, up)?;
+        let stopped = tokio::select! {
+            _ = tokio::time::sleep(hold) => false,
+            _ = super::until_stopped(input.stop) => true,
+        };
+        pointer.up()?;
+        if stopped { return Err("已停止，已松开虚拟按键".into()); }
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
     Ok(())
-}
-
-pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-    move_pointer(input, x, y)
 }
 
 /// Prefer a running application, then resolve an installed one without changing the
@@ -1685,32 +1698,6 @@ fn open_receipt(path: &str) -> String {
         if w.title.is_empty() { break; }
     }
     receipt
-}
-
-pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)], hold_ms: Option<u64>) -> Result<(), String> {
-    let (fx, fy) = path[0];
-    move_pointer(input, fx, fy)?;
-    std::thread::sleep(Duration::from_millis(25));
-    check_cursor(input, None)?;
-    send_inputs(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-    let movement = super::drag_motion(path, hold_ms, |x, y| move_pointer(input, x, y));
-    let release = send_inputs(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)]);
-    movement.and(release)
-}
-
-pub(crate) fn scroll(input: ForegroundInput<'_>, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), String> {
-    move_pointer(input, x, y)?;
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    // Positive `dy` scrolls down; Win32 WHEEL_DELTA is negative for scrolling down.
-    if dy != 0 {
-        check_cursor(input, Some((x, y)))?;
-        send_inputs(&[mouse_event(MOUSEEVENTF_WHEEL, (-dy) as u32)])?;
-    }
-    if dx != 0 {
-        check_cursor(input, Some((x, y)))?;
-        send_inputs(&[mouse_event(MOUSEEVENTF_HWHEEL, dx as u32)])?;
-    }
-    Ok(())
 }
 
 pub(super) fn vk_code(key: &str) -> Option<u16> {
@@ -1900,12 +1887,20 @@ fn background_control(input: &BackgroundInput<'_>, point: POINT) -> Result<(HWND
     Err(background_unsupported("无法唯一定位目标子控件"))
 }
 
-fn mouse_position(point: POINT) -> Result<LPARAM, ActionResult> {
+fn button_messages(button: &str) -> (u32, u32, u32, usize) {
+    match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, 0x0002),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, 0x0010),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 0x0001),
+    }
+}
+
+fn mouse_position(point: POINT) -> Result<LPARAM, String> {
     let x = i16::try_from(point.x);
     let y = i16::try_from(point.y);
     match (x, y) {
         (Ok(x), Ok(y)) => Ok(LPARAM((u32::from(x as u16) | (u32::from(y as u16) << 16)) as isize)),
-        _ => Err(background_unsupported("坐标超出 Win32 鼠标消息可表示的范围")),
+        _ => Err("坐标超出 Win32 鼠标消息可表示的范围".into()),
     }
 }
 
@@ -1935,17 +1930,15 @@ pub(crate) fn background_action(input: &BackgroundInput<'_>, action: BackgroundA
     match action {
         BackgroundAction::Click { x, y, button, count } => {
             let screen = point(x, y);
-            let (down, up, double, mask) = match button {
-                "left" => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 0x0001),
-                "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, 0x0002),
-                "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, 0x0010),
-                _ => return Err(ActionResult::refused(Reason::InvalidArguments, "不支持的鼠标键")),
-            };
+            if !matches!(button, "left" | "right" | "middle") {
+                return Err(ActionResult::refused(Reason::InvalidArguments, "不支持的鼠标键"));
+            }
+            let (down, up, double, mask) = button_messages(button);
             let (window, local) = background_control(input, screen)?;
             if count > 1 && unsafe { GetClassLongW(window, GCL_STYLE) } & CS_DBLCLKS.0 == 0 {
                 return Err(background_unsupported("目标控件不接收 Win32 双击消息"));
             }
-            let position = mouse_position(local)?;
+            let position = mouse_position(local).map_err(background_unsupported)?;
             for n in 0..count {
                 if n > 0 && background_control(input, screen)? != (window, local) {
                     return Err(ActionResult::refused(Reason::GeometryChanged, "接收控件已变化，请重新 observe"));
@@ -1957,7 +1950,7 @@ pub(crate) fn background_action(input: &BackgroundInput<'_>, action: BackgroundA
         BackgroundAction::Scroll { x, y, dx, dy } => {
             let screen = point(x, y);
             let (window, local) = background_control(input, screen)?;
-            let position = mouse_position(screen)?;
+            let position = mouse_position(screen).map_err(background_unsupported)?;
             for (message, delta) in [(WM_MOUSEWHEEL, -dy), (WM_MOUSEHWHEEL, dx)] {
                 if delta != 0 {
                     if background_control(input, screen)? != (window, local) {

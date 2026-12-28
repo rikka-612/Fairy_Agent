@@ -549,22 +549,16 @@ fn screen_point(geometry: WindowGeometry, x: f64, y: f64) -> (f64, f64) {
 }
 
 #[cfg(windows)]
-fn foreground_action(input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, ActionResult> {
+async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value) -> Result<String, ActionResult> {
     let position = |x, y| point(name, args, geometry, x, y).map_err(invalid);
     match name {
         "click" | "double_click" | "right_click" => {
             let (x, y) = position("x", "y")?;
             let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
             let count = if name == "double_click" { 2 } else { args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32 };
-            platform::click(input, x, y, button, count, hold_duration(args))
-        }
-        "hover" => {
-            let (x, y) = position("x", "y")?;
-            platform::hover(input, x, y)
-        }
-        "scroll" => {
-            let (x, y) = position("x", "y")?;
-            platform::scroll(input, x, y, scroll_delta(args, "delta_x", 0), scroll_delta(args, "delta_y", 400))
+            session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
+            let hold = args.get("hold_ms").map(|_| hold_duration(args));
+            platform::click(input, x, y, button, count, hold).await
         }
         "type_text" => {
             let text = args["text"].as_str().ok_or_else(|| invalid("text 必须是文本"))?;

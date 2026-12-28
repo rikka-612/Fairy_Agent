@@ -332,10 +332,7 @@ impl Observation {
 
 // The button is down for the whole path. Schedule moves from the same clock so
 // event delivery and sleep jitter don't accumulate across segments.
-fn drag_motion(
-    path: &[(f64, f64)], hold_ms: Option<u64>,
-    mut move_to: impl FnMut(f64, f64) -> Result<(), String>,
-) -> Result<(), String> {
+fn drag_motion(path: &[(f64, f64)], hold_ms: Option<u64>) -> impl Iterator<Item = (f64, f64)> + '_ {
     use std::time::{Duration, Instant};
     let start = Instant::now();
     let interval_ms = 14;
@@ -344,23 +341,22 @@ fn drag_motion(
     let steps = ms.div_ceil(interval_ms * segments).max(1);
     let tick = Duration::from_millis(ms).div_f64((steps * segments + 1) as f64);
     let mut due = tick;
-    for pair in path.windows(2) {
-        let ((x, y), (tx, ty)) = (pair[0], pair[1]);
-        for i in 1..=steps {
-            let wait = due.checked_sub(start.elapsed());
-            due += tick;
-            // Only interpolation samples can fall behind. Every supplied point stays.
-            if let Some(wait) = wait {
-                std::thread::sleep(wait);
-            } else if i < steps {
-                continue;
-            }
-            let t = i as f64 / steps as f64;
-            move_to(x + (tx - x) * t, y + (ty - y) * t)?;
+    (0..=steps * segments).filter_map(move |index| {
+        let i = index % steps + 1;
+        let wait = due.checked_sub(start.elapsed());
+        due += tick;
+        // Only interpolation samples can fall behind. Every supplied point stays.
+        if let Some(wait) = wait {
+            std::thread::sleep(wait);
+        } else if i < steps {
+            return None;
         }
-    }
-    std::thread::sleep(due.saturating_sub(start.elapsed()));
-    Ok(())
+        let segment = (index / steps) as usize;
+        let (x, y) = path[segment];
+        let &(tx, ty) = path.get(segment + 1)?;
+        let t = i as f64 / steps as f64;
+        Some((x + (tx - x) * t, y + (ty - y) * t))
+    })
 }
 
 /// Convert normalized `0..1000` window-relative coordinates into OS screen coordinates.
@@ -4557,12 +4553,8 @@ mod tests {
     fn drag_times_the_whole_path_and_visits_each_corner() {
         let path = [(0., 0.), (5., 0.), (5., 10.), (0., 10.)];
         for points in [&path[..2], &path[..]] {
-            let mut moves = vec![];
             let start = std::time::Instant::now();
-            super::drag_motion(points, Some(84), |x, y| {
-                moves.push((x, y));
-                Ok(())
-            }).unwrap();
+            let moves: Vec<_> = super::drag_motion(points, Some(84)).collect();
             assert!(start.elapsed() >= std::time::Duration::from_millis(84));
             assert!(moves.len() > points.len() - 1);
             assert_eq!(moves.last(), points.last());

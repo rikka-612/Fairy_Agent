@@ -59,7 +59,7 @@ pnpm run release                  # build an installer
 
 To bundle optional local Whisper weights, run `sh scripts/fetch-voice-model.sh` or its Windows PowerShell counterpart, then `pnpm run release:offline`. The standard installer contains no speech credentials.
 
-On macOS the first Tauri development or build command fetches and verifies Cua Driver 0.73.7. To use a local archive run `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz` first. Desktop actions use Fairy’s Accessibility and Screen Recording permissions.
+The first Tauri development or build command builds Cua Driver 0.73.7 from pinned sources with Fairy’s virtual cursor changes. To use a local Git checkout containing that version, run `node scripts/build-cua.mjs /path/to/cua` from `app`. macOS requires a Swift 6 toolchain and uses Fairy’s Accessibility and Screen Recording permissions for desktop actions.
 
 For a Windows installer, also run `scripts/fetch-runtime.ps1` to bundle the Codex runtime for background tasks.
 

@@ -1,5 +1,5 @@
 //! End-to-end tests of desktop Computer Use on macOS, through the same action path the
-//! agent uses (minus Fairy's overlay). They move the real pointer and type, so they
+//! agent uses (minus Fairy's overlay). They change focus and type, so they
 //! are ignored by default:
 //!
 //!   cargo test --lib desktop_fixture_live -- --ignored --nocapture --test-threads=1
@@ -16,14 +16,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Point { x: f64, y: f64 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
-    fn CGWarpMouseCursorPosition(point: Point) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -337,7 +336,7 @@ fn run_desktop_suite(include_apps: bool) {
 
     if !include_apps {
         if !front_before.is_empty() { activate(&front_before); }
-        unsafe { CGWarpMouseCursorPosition(mouse_before); }
+        assert_eq!(mouse(), mouse_before, "desktop actions moved the system pointer");
         let _ = std::fs::remove_dir_all(&root);
         assert!(results.iter().all(|(_,result)|result.is_ok()),"{results:?}");
         return;
@@ -425,7 +424,7 @@ fn run_desktop_suite(include_apps: bool) {
     }
     if !textedit_running { let _ = Command::new("/usr/bin/pkill").args(["-x", "TextEdit"]).status(); }
     if !front_before.is_empty() { activate(&front_before); }
-    unsafe { CGWarpMouseCursorPosition(mouse_before); }
+    assert_eq!(mouse(), mouse_before, "desktop actions moved the system pointer");
     let _ = std::fs::remove_dir_all(&root);
     let failed: Vec<_> = results.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| n.as_str()).collect();
     println!("\n{}/{} passed", results.len() - failed.len(), results.len());
@@ -468,7 +467,7 @@ fn desktop_diag_finder_rename() {
     let obs3 = agent.observe("Finder").unwrap();
     let _ = agent.act(&obs3, "send_hotkey", json!({"key": "w", "modifiers": ["cmd"], "mode": "foreground"}));
     activate(&front_before);
-    unsafe { CGWarpMouseCursorPosition(mouse_before); }
+    assert_eq!(mouse(), mouse_before, "desktop actions moved the system pointer");
     let _ = std::fs::remove_dir_all(&root);
 }
 

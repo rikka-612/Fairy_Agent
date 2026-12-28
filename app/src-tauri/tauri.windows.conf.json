@@ -1,8 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeDevCommand": "node scripts/build-cua.mjs && pnpm dev",
+    "beforeBuildCommand": "node scripts/build-cua.mjs && pnpm build"
+  },
   "bundle": {
     "targets": ["nsis"],
     "resources": {
+      "cua/": "cua/",
       "runtime/win-x64/": "runtime/"
     },
     "windows": {

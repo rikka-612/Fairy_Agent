@@ -331,11 +331,11 @@ fn executable() -> Option<PathBuf> {
         } else {
             return None;
         };
-        (root, "cua-macos/cua-driver")
+        (root, "cua/fairy-cua-driver")
     };
     #[cfg(windows)]
     let (root, rel) = {
-        let candidate = dir.join("cua-win/cua-driver.exe");
+        let candidate = dir.join("cua/fairy-cua-driver.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -344,7 +344,7 @@ fn executable() -> Option<PathBuf> {
         } else {
             dir.to_path_buf()
         };
-        (root, "cua-win/cua-driver.exe")
+        (root, "cua/fairy-cua-driver.exe")
     };
     let path = root.join(rel);
     path.is_file().then_some(path)
@@ -1224,20 +1224,20 @@ impl Driver {
         let Ok(mut slot) = self.client.try_lock() else { return };
         if slot.is_some() { return; }
         let Some(path) = executable() else { return };
-        let start = async {
-            let client = Client::start(&path).await?;
-            // Live keeps the cursor visible without waiting for CUA's 600 ms glide.
-            #[cfg(windows)]
-            let client = {
-                let mut client = client;
-                client.call("set_agent_cursor_motion", json!({"glide_duration_ms":1,"dwell_after_click_ms":0})).await?;
-                client
-            };
-            Ok::<_, io::Error>(client)
-        };
-        if let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), start).await {
+        if let Ok(Ok(client)) = tokio::time::timeout(Duration::from_secs(3), Client::start(&path)).await {
             *slot = Some(client);
         }
+    }
+
+    // Local events share the driver's implicit MCP session and its screen-space
+    // cursor. A drag tracks each sample directly after the glide to its start.
+    pub(super) async fn cursor(&self, at: (f64, f64), pressed: Option<bool>, pulse: bool, stop: &AtomicBool) -> Result<(), String> {
+        let mut args = json!({"x":at.0, "y":at.1});
+        if let Some(pressed) = pressed { args["pressed"] = json!(pressed); }
+        if pulse { args["pulse"] = json!(true); }
+        let reply = self.call("move_cursor", args, stop).await?;
+        if reply["isError"] == true { return Err(content_text(&reply)); }
+        Ok(())
     }
 
     async fn call(&self, name: &str, args: Value, stop: &AtomicBool) -> Result<Value, String> {
@@ -1256,16 +1256,17 @@ impl Driver {
             return Err("已停止".into());
         }
         if slot.is_none()
-            && !matches!(
+            && (args.get("pressed").is_some() || !matches!(
                 name,
                 "get_window_state"
                     | "get_desktop_state"
                     | "list_windows"
+                    | "move_cursor"
                     | "run_steps"
                     | "run_script"
                     | "verify_state"
                     | "invoke_menu"
-            )
+            ))
         {
             return Err("驱动会话已失效，请重新 observe".into());
         }
@@ -1816,16 +1817,19 @@ impl Driver {
                     if params.get("delivery_mode").unwrap_or(&payload["delivery_mode"]) != "foreground" {
                         return Ok(rejected("多点拖动需要 foreground。"));
                     }
-                    Some(foreground_drag(input, obs, obs.geometry, params))
+                    Some(foreground_drag(self, input, obs, obs.geometry, params).await)
                 }
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
-                    Some(referenced_click(obs, params).and_then(|point| foreground_action(input, obs.geometry, name, &point)))
+                    Some(match referenced_click(obs, params) {
+                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point).await,
+                        Err(e) => Err(e),
+                    })
                 }
                 #[cfg(windows)]
                 Some((name, params)) => {
                     let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
-                    Some(foreground_action(input, geometry, name, params))
+                    Some(foreground_action(self, input, geometry, name, params).await)
                 }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
@@ -2111,7 +2115,7 @@ fn outcome(reply: &Value) -> ActionResult {
     ActionResult::uncertain("Cua Driver 效果未知，请先 observe，勿重复操作")
 }
 
-fn foreground_drag(input: ForegroundInput<'_>, obs: &Observation, current: WindowGeometry, args: &Value) -> Result<String, ActionResult> {
+async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Observation, current: WindowGeometry, args: &Value) -> Result<String, ActionResult> {
     let geometry = pointer_geometry(obs, current);
     let path = if let Some(points) = args.get("points") {
         screen_path(points, geometry).map_err(invalid)?
@@ -2121,7 +2125,21 @@ fn foreground_drag(input: ForegroundInput<'_>, obs: &Observation, current: Windo
             point("drag", args, geometry, "to_x", "to_y").map_err(invalid)?,
         ]
     };
-    platform::drag_path(input, &path, args["hold_ms"].as_u64()).map_err(ActionResult::uncertain)?;
+    session.cursor(path[0], None, false, input.stop).await.map_err(ActionResult::uncertain)?;
+    let mut pointer = platform::hover(input, path[0].0, path[0].1).map_err(ActionResult::uncertain)?;
+    pointer.down().map_err(ActionResult::uncertain)?;
+    let mut at = path[0];
+    let movement = async {
+        for (x, y) in super::super::drag_motion(&path, args["hold_ms"].as_u64()) {
+            pointer.drag(input, x, y)?;
+            at = (x, y);
+            session.cursor(at, Some(true), false, input.stop).await?;
+        }
+        Ok::<_, String>(())
+    }.await;
+    let release = pointer.up();
+    let visual = session.cursor(at, Some(false), false, &AtomicBool::new(false)).await;
+    movement.and(release).and(visual).map_err(ActionResult::uncertain)?;
     Ok(drag_receipt(obs, &path))
 }
 
@@ -2324,18 +2342,19 @@ async fn execute(
     } else {
         None
     };
-    // Direct MCP lacks the AppKit overlay required by move_cursor.
     if name == "hover" {
         let lease = lease.as_mut().ok_or_else(|| unsupported("悬停需要显式前台"))?;
-        let (x, y) = point(name, args, geometry, "x", "y").map_err(invalid)?;
         lease.raise(target, !target.is_desktop())?;
+        let current = current_geometry(target, geometry)?;
+        let (x, y) = point(name, args, pointer_geometry(obs, current), "x", "y").map_err(invalid)?;
+        session.cursor((x, y), None, false, stop).await.map_err(ActionResult::uncertain)?;
         return Ok(action_result(
-            platform::hover(ForegroundInput { target, stop }, x, y).map(|_| "已移动指针".into()),
+            platform::hover(ForegroundInput { target, stop }, x, y).map(|_| "已投递悬停事件".into()),
         ));
     }
     if name == "drag" && let Some(lease) = lease.as_mut() {
         lease.raise(target, !target.is_desktop())?;
-        let detail = foreground_drag(ForegroundInput { target, stop }, obs, current_geometry(target, geometry)?, args)?;
+        let detail = foreground_drag(session, ForegroundInput { target, stop }, obs, current_geometry(target, geometry)?, args).await?;
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
     #[cfg(windows)]
@@ -2345,9 +2364,9 @@ async fn execute(
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
         let detail = if name == "ax_press" {
-            foreground_action(input, current, "click", &referenced_click(obs, args)?)?
+            foreground_action(session, input, current, "click", &referenced_click(obs, args)?).await?
         } else {
-            foreground_action(input, pointer_geometry(obs, current), name, args)?
+            foreground_action(session, input, pointer_geometry(obs, current), name, args).await?
         };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
@@ -2397,6 +2416,26 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires the bundled Cua driver and an interactive desktop"]
+    async fn local_and_cua_moves_share_one_virtual_cursor() {
+        let driver = Driver::default();
+        let local = driver.clone();
+        let stop = AtomicBool::new(false);
+        local.cursor((124., 152.), None, false, &stop).await.unwrap();
+        let state = driver.call("get_agent_cursor_state", json!({}), &stop).await.unwrap();
+        let first = &state["structuredContent"];
+        assert_eq!(first["enabled"], true);
+        assert_eq!(first["position"], json!({"x":124., "y":152.}));
+        let point = json!({"x":370., "y":210.});
+        driver.call("move_cursor", point.clone(), &stop).await.unwrap();
+        let state = local.call("get_agent_cursor_state", json!({}), &stop).await.unwrap();
+        let second = &state["structuredContent"];
+        assert_eq!(second["session"], first["session"]);
+        assert_eq!(second["motion"], first["motion"]);
+        assert_eq!(second["position"], point);
+    }
 
     #[tokio::test]
     async fn live_click_frame_deadline_is_shared_and_does_not_restart() {
@@ -2890,8 +2929,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn out_of_frame_input_does_not_expose_internal_coordinates() {
+    #[tokio::test]
+    async fn out_of_frame_input_does_not_expose_internal_coordinates() {
         let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         obs.capture.bound_pixels = Some((1600, 1000));
         let mut args = json!({"steps":[{"click":{"x":1654,"y":987}},
@@ -2904,7 +2943,7 @@ mod tests {
         #[cfg(windows)]
         {
             let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
-            let err = foreground_action(input, obs.geometry, "click", click).unwrap_err();
+            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click).await.unwrap_err();
             assert!(matches!(err.delivery, Delivery::Refused));
         }
     }

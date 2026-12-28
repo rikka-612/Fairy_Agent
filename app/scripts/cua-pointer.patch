@@ -1,0 +1,1704 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver-contract/src/desktop.rs b/libs/cua-driver/rust/crates/cua-driver-contract/src/desktop.rs
+index 4d679b5..72682e4 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-contract/src/desktop.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-contract/src/desktop.rs
+@@ -201,5 +201,5 @@ fn move_cursor() -> ToolContract {
+     contract::<MoveCursorInput, ActionResult>(
+         "move_cursor",
+-        "Move the real OS pointer in get_desktop_state coordinates.",
++        "Move the agent cursor overlay.",
+         &["agent_cursor.move", "input.pointer.move"],
+         ToolAnnotations {
+diff --git a/libs/cua-driver/rust/crates/cua-driver-contract/src/inputs.rs b/libs/cua-driver/rust/crates/cua-driver-contract/src/inputs.rs
+index d211ed3..ead3fc4 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-contract/src/inputs.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-contract/src/inputs.rs
+@@ -644,4 +644,10 @@ impl ToolInput for GetCursorPositionInput {
+ #[serde(deny_unknown_fields)]
+ pub struct MoveCursorInput {
++    /// Display a click at the end of the glide.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub pulse: Option<bool>,
++    /// Already timed drag sample. Track it without another glide.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub pressed: Option<bool>,
+     /// Destination X: window-local screenshot pixels for a window target, native
+     /// get_desktop_state screenshot pixels for the desktop.
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/main.rs b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+index ffdfc13..2cbf0db 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/main.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+@@ -386,19 +386,23 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+     cua_driver_core::policy::validate_configured_policy()?;
+     let cursor = cursor_overlay::CursorConfig::from_args();
+-    // A plain stdio MCP process does not provide the required AppKit
+-    // main-thread host adapter. Explicit direct mode on macOS must therefore
+-    // expose facility_unavailable instead of initializing an overlay that can
+-    // report success without a usable UI owner. Private-worker and app-service
+-    // hosts keep the full facility.
+     #[cfg(target_os = "macos")]
+-    let cursor = {
+-        let mut cursor = cursor;
+-        cursor.enabled = false;
+-        cursor
+-    };
++    let enabled = cursor.enabled;
+     let driver = build_driver(cursor, true)?;
+     let runtime = tokio::runtime::Builder::new_multi_thread()
+         .enable_all()
+         .build()?;
++    #[cfg(target_os = "macos")]
++    {
++        // AppKit owns the main thread. The stdio worker still exits on EOF.
++        let code = Platform::run_long_lived(
++            move || match runtime.block_on(proxy::run_direct(driver, text_only)) {
++                Ok(()) => 0,
++                Err(error) => { eprintln!("{error}"); 1 }
++            },
++            || enabled,
++        );
++        anyhow::bail!("cursor host exited ({code})")
++    }
++    #[cfg(not(target_os = "macos"))]
+     runtime.block_on(proxy::run_direct(driver, text_only))
+ }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/cursor/overlay.rs b/libs/cua-driver/rust/crates/platform-macos/src/cursor/overlay.rs
+index a0c6a05..f4d3dfd 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/cursor/overlay.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/cursor/overlay.rs
+@@ -798,29 +798,17 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
+     );
+
+-    // Await arrival signal (fired from render thread when Dubins path ends).
+-    // Without a render loop nothing ever fires it (a daemon whose main
+-    // thread never entered `run_on_main_thread`): the command stays queued
+-    // for a loop that starts later, and the action proceeds now. Bounded
+-    // either way.
+-    await_arrival(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await;
++    // The direct host starts AppKit alongside stdio. A first move may
++    // already be queued while the main thread is creating its surfaces.
++    await_arrival(rx, true).await;
+ }
+
+-/// Waits for the cursor's arrival signal for as long as the current step's
+-/// pacing allows. A step of a batch waits only briefly for the glide (it plays
+-/// on), so a chain of actions is not held up by one cursor move per step.
+ pub(crate) async fn await_arrival(
+     rx: tokio::sync::oneshot::Receiver<()>,
+     render_loop_running: bool,
+ ) -> bool {
+-    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+-    if limit < ARRIVAL_TIMEOUT {
+-        wait_for_arrival_briefly(rx, render_loop_running, limit).await
+-    } else {
+-        wait_for_arrival(rx, render_loop_running, ARRIVAL_TIMEOUT).await
+-    }
++    wait_for_arrival(rx, render_loop_running, ARRIVAL_TIMEOUT).await
+ }
+
+-/// [`wait_for_arrival`] for a deliberately short wait: the cursor is still
+-/// gliding when the limit passes, which is expected and not logged.
++#[cfg(test)]
+ async fn wait_for_arrival_briefly(
+     rx: tokio::sync::oneshot::Receiver<()>,
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
+index b018ec4..cfc53f2 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
+@@ -33,5 +33,4 @@ enum MousePostMode {
+     SkyLightPreferred,
+     PublicOnly,
+-    HidOnly,
+ }
+
+@@ -43,5 +42,4 @@ enum PostRoute {
+     SkyLight,
+     PublicPid,
+-    Hid,
+     /// Legacy duplicate delivery: SkyLight, then the public API.
+     SkyLightAndPublic,
+@@ -53,5 +51,4 @@ fn post_route(mode: MousePostMode, skylight_available: bool) -> PostRoute {
+         MousePostMode::SkyLightPreferred if skylight_available => PostRoute::SkyLight,
+         MousePostMode::SkyLightPreferred | MousePostMode::PublicOnly => PostRoute::PublicPid,
+-        MousePostMode::HidOnly => PostRoute::Hid,
+     }
+ }
+@@ -77,5 +74,4 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
+         }
+         PostRoute::PublicPid => event.post_to_pid(pid as libc::pid_t),
+-        PostRoute::Hid => event.post(core_graphics::event::CGEventTapLocation::HID),
+         PostRoute::SkyLightAndPublic => {
+             crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
+@@ -85,11 +81,12 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
+ }
+
+-/// Move the hardware cursor to `point`.
+-fn warp_cursor(point: CGPoint) -> Result<(), core_graphics::base::CGError> {
+-    #[cfg(test)]
+-    if post_sink::record_warp(point) {
+-        return Ok(());
+-    }
+-    core_graphics::display::CGDisplay::warp_mouse_cursor_position(point)
++// Resolve once, before the press. Every event in the gesture is posted to
++// the same process and window, independently of the physical pointer.
++fn window_at(x: f64, y: f64) -> anyhow::Result<crate::windows::WindowInfo> {
++    crate::windows::on_screen_windows_any_layer().into_iter().find(|w| {
++        let b = &w.bounds;
++        w.pid != std::process::id() as i32 && x >= b.x && y >= b.y
++            && x < b.x + b.width && y < b.y + b.height
++    }).ok_or_else(|| anyhow::anyhow!("No window at ({x}, {y})"))
+ }
+
+@@ -141,14 +138,5 @@ pub fn click_at_xy(
+ }
+
+-/// Screen-absolute click posted to the GLOBAL HID tap (`CGEventTapLocation::HID`),
+-/// NOT routed to any pid — the OS delivers it to whichever window owns the
+-/// screen point, the macOS analogue of Windows' `WindowFromPoint` + `SendInput`
+-/// desktop-scope click. This backs the `capture_scope="desktop"`, window-less
+-/// (no pid/window_id) branch of the `click` tool: the agent has located the
+-/// target by vision in `get_desktop_state` and clicks true screen pixels.
+-///
+-/// Unlike the pid-routed `click_at_xy`, this honors the real foreground/Z order
+-/// (it lands on whatever is visually on top at the point) — exactly the
+-/// foreground, vision-driven model that complements the background contract.
++/// Post to the window at a screen point without moving the OS pointer.
+ pub fn click_at_xy_desktop(
+     prompt: PromptInput,
+@@ -194,135 +182,17 @@ fn click_at_xy_desktop_inner(
+     button: &str,
+     modifiers: &[&str],
+-    preserve_cursor: bool,
++    _preserve_cursor: bool,
+ ) -> anyhow::Result<()> {
+     crate::security_prompt::refuse_point(prompt, x, y)?;
+-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+-    let prior = if preserve_cursor {
+-        Some(
+-            CGEvent::new(source.clone())
+-                .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?
+-                .location(),
+-        )
+-    } else {
+-        None
+-    };
+-    let point = CGPoint::new(x, y);
+-    let (down_ty, up_ty, btn) = match button {
+-        "right" => (
+-            CGEventType::RightMouseDown,
+-            CGEventType::RightMouseUp,
+-            CGMouseButton::Right,
+-        ),
+-        "middle" => (
+-            CGEventType::OtherMouseDown,
+-            CGEventType::OtherMouseUp,
+-            CGMouseButton::Center,
+-        ),
+-        _ => (
+-            CGEventType::LeftMouseDown,
+-            CGEventType::LeftMouseUp,
+-            CGMouseButton::Left,
+-        ),
+-    };
+-    // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
+-    // pointer warp). A synthetic MouseMoved event does not relocate the hardware
+-    // cursor, and AppKit hit-tests some clicks against the actual cursor
+-    // position, so without the warp the down/up can miss the target. Desktop
+-    // scope is the foreground modality, so moving the visible cursor is expected.
+-    let _ = warp_cursor(point);
+-    // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
+-    // warped point, not the pre-warp one.
+-    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+-    std::thread::sleep(std::time::Duration::from_millis(40));
+-    let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
+-        if !modifiers.is_empty() {
+-            // Prime AppKit's cursor-tracking state after the physical modifiers
+-            // are down so the modified mouseDown preserves the existing
+-            // selection. Leave ordinary clicks on their established event path.
+-            let moved = CGEvent::new_mouse_event(
+-                source.clone(),
+-                CGEventType::MouseMoved,
+-                point,
+-                CGMouseButton::Left,
+-            )
+-            .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
+-            moved.set_flags(flags);
+-            dispatch_mouse_event(PostRoute::Hid, 0, &moved);
+-            std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+-        }
+-
+-        for pair_index in 0..count.max(1) {
+-            let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
+-                .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(down) failed"))?;
+-            down.set_flags(flags);
+-            down.set_integer_value_field(
+-                core_graphics::event::EventField::MOUSE_EVENT_CLICK_STATE,
+-                (pair_index + 1) as i64,
+-            );
+-            dispatch_mouse_event(PostRoute::Hid, 0, &down);
+-            std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+-            let up = CGEvent::new_mouse_event(source.clone(), up_ty, point, btn)
+-                .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(up) failed"))?;
+-            up.set_flags(flags);
+-            up.set_integer_value_field(
+-                core_graphics::event::EventField::MOUSE_EVENT_CLICK_STATE,
+-                (pair_index + 1) as i64,
+-            );
+-            dispatch_mouse_event(PostRoute::Hid, 0, &up);
+-            if count > 1 {
+-                std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
+-            }
+-        }
+-        Ok(())
+-    });
+-
+-    // Let AppKit consume the up event before the pointer is restored. The
+-    // exact foreground guard remains active around this entire helper.
+-    std::thread::sleep(std::time::Duration::from_millis(40));
+-    if let Some(prior) = prior {
+-        let _ = warp_cursor(prior);
+-        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
++    let w = window_at(x, y)?;
++    let (wx, wy) = (x - w.bounds.x, y - w.bounds.y);
++    match button {
++        "right" => right_click_at_xy_with_window_local(w.pid, x, y, wx, wy, w.window_id, modifiers),
++        "middle" => middle_click_at_xy_with_window_local(w.pid, x, y, wx, wy, w.window_id, modifiers),
++        _ => click_at_xy_with_window_local(w.pid, x, y, wx, wy, w.window_id, count,
++            modifiers, WindowClickDelivery::Foreground),
+     }
+-    result
+ }
+
+-/// Move the real hardware cursor to a logical desktop point.
+-///
+-/// A warp alone posts no mouse event. AppKit then only re-evaluates tracking
+-/// areas when the pointer crosses into a different window, so a second warp
+-/// inside the same window never fires `mouseEntered`/`mouseMoved`, and
+-/// hover-revealed controls stay hidden. Follow the warp with a `MouseMoved`
+-/// at the same point through the HID tap, as a physical mouse would.
+-pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
+-    let point = CGPoint::new(x, y);
+-    warp_cursor(point)
+-        .map_err(|error| anyhow::anyhow!("CGWarpMouseCursorPosition failed: {error:?}"))?;
+-    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+-    // Let WindowServer settle the warp first: a move posted in the same
+-    // instant was occasionally dropped (1 of 5 in the VM check). A second
+-    // move a moment later is harmless when the first one landed.
+-    for _ in 0..2 {
+-        std::thread::sleep(std::time::Duration::from_millis(15));
+-        post_pointer_moved(point)?;
+-    }
+-    Ok(())
+-}
+-
+-/// Post one `MouseMoved` at `point` through the global HID tap, so AppKit
+-/// re-evaluates tracking areas under the (already warped) pointer.
+-fn post_pointer_moved(point: CGPoint) -> anyhow::Result<()> {
+-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+-    let moved =
+-        CGEvent::new_mouse_event(source, CGEventType::MouseMoved, point, CGMouseButton::Left)
+-            .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
+-    dispatch_mouse_event(PostRoute::Hid, 0, &moved);
+-    Ok(())
+-}
+-
+-/// Scroll the foreground desktop surface at a logical screen point through the
+-/// global HID queue. Mirrors computer-server's pynput wheel behavior while
+-/// preserving cua-driver's explicit direction/amount contract.
+ pub fn scroll_wheel_desktop(
+     prompt: PromptInput,
+@@ -333,35 +203,8 @@ pub fn scroll_wheel_desktop(
+     ticks: usize,
+ ) -> anyhow::Result<()> {
+-    use core_graphics::event::ScrollEventUnit;
+-
+     crate::security_prompt::refuse_point(prompt, x, y)?;
+-    move_cursor_desktop(x, y)?;
+-    std::thread::sleep(std::time::Duration::from_millis(40));
+-    for _ in 0..ticks.max(1) {
+-        // AppKit does not reliably consume synthetic LINE-unit events posted
+-        // through the global HID queue. pynput's proven macOS desktop path uses
+-        // PIXEL units, a null source, and scales each logical wheel notch to ten
+-        // pixels. Keep that exact controller convention instead of attaching
+-        // synthetic source state unrelated to the physical pointer we warped.
+-        let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
+-        let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
+-        let event_ref = unsafe {
+-            CGEventCreateScrollWheelEvent2(
+-                std::ptr::null_mut(),
+-                ScrollEventUnit::PIXEL,
+-                2,
+-                wheel_y,
+-                wheel_x,
+-                0,
+-            )
+-        };
+-        if event_ref.is_null() {
+-            return Err(anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"));
+-        }
+-        let event = unsafe { CGEvent::from_ptr(event_ref) };
+-        dispatch_mouse_event(PostRoute::Hid, 0, &event);
+-        std::thread::sleep(std::time::Duration::from_millis(30));
+-    }
+-    Ok(())
++    let w = window_at(x, y)?;
++    scroll_wheel_at_xy(w.pid, x, y, Some((x - w.bounds.x, y - w.bounds.y)),
++        Some(w.window_id), delta_y_per_tick, delta_x_per_tick, ticks)
+ }
+
+@@ -379,22 +222,4 @@ pub fn click_at_xy_desktop_preserving_cursor(
+ }
+
+-extern "C" {
+-    /// Quartz's non-variadic scroll-event constructor. The public desktop
+-    /// path intentionally passes a null source to match real mouse-controller
+-    /// libraries such as pynput.
+-    fn CGEventCreateScrollWheelEvent2(
+-        source: core_graphics::sys::CGEventSourceRef,
+-        units: core_graphics::event::CGScrollEventUnit,
+-        wheel_count: u32,
+-        wheel1: i32,
+-        wheel2: i32,
+-        wheel3: i32,
+-    ) -> core_graphics::sys::CGEventRef;
+-
+-    /// Reconnect the mouse-delta stream to the (just-warped) cursor position so a
+-    /// synthesized click hit-tests at the new location, not the pre-warp one.
+-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+-}
+-
+ /// Like `click_at_xy` but also targets a specific window. Foreground delivery
+ /// uses the supplied window-local point with one public pid post. Background
+@@ -1257,5 +1082,5 @@ fn post_drag_mouse_event(
+     error_context: &str,
+ ) -> anyhow::Result<()> {
+-    debug_assert_eq!(mode, MousePostMode::HidOnly);
++    debug_assert_eq!(mode, MousePostMode::PublicOnly);
+     let event = new_global_mouse_event(event_type, point, button)
+         .map_err(|_| anyhow::anyhow!(error_context.to_owned()))?;
+@@ -1354,19 +1179,4 @@ where
+             });
+
+-            match spec.kind {
+-                ForegroundDragEventKind::Move => {
+-                    let _ = warp_cursor(spec.point);
+-                    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+-                    std::thread::sleep(std::time::Duration::from_millis(40));
+-                }
+-                ForegroundDragEventKind::Dragged => {
+-                    let _ = warp_cursor(spec.point);
+-                }
+-                ForegroundDragEventKind::Up => {
+-                    std::thread::sleep(std::time::Duration::from_millis(50));
+-                }
+-                ForegroundDragEventKind::Down => {}
+-            }
+-
+             post_drag_mouse_event(
+                 pid,
+@@ -1380,5 +1190,5 @@ where
+                 event_button_number,
+                 subtype,
+-                MousePostMode::HidOnly,
++                MousePostMode::PublicOnly,
+                 flags,
+                 "foreground drag event creation failed",
+@@ -1425,88 +1235,15 @@ pub fn drag_at_xy_foreground_observed<F>(
+     modifiers: &[&str],
+     button: DragButton,
+-    mut observe: F,
++    observe: F,
+ ) -> anyhow::Result<()>
+ where
+     F: FnMut(f64, f64),
+ {
+-    let (cg_button, down_type, dragged_type, up_type) = match button {
+-        DragButton::Left => (
+-            CGMouseButton::Left,
+-            CGEventType::LeftMouseDown,
+-            CGEventType::LeftMouseDragged,
+-            CGEventType::LeftMouseUp,
+-        ),
+-        DragButton::Right => (
+-            CGMouseButton::Right,
+-            CGEventType::RightMouseDown,
+-            CGEventType::RightMouseDragged,
+-            CGEventType::RightMouseUp,
+-        ),
+-        DragButton::Middle => (
+-            CGMouseButton::Center,
+-            CGEventType::OtherMouseDown,
+-            CGEventType::OtherMouseDragged,
+-            CGEventType::OtherMouseUp,
+-        ),
+-    };
+     refuse_drag_points(prompt, (from_x, from_y), (to_x, to_y))?;
+-    let events = foreground_drag_events(from_x, from_y, to_x, to_y, steps);
+-    let steps = steps.max(1);
+-    let step_delay_ms = if steps > 1 {
+-        duration_ms / steps as u64
+-    } else {
+-        duration_ms
+-    };
+-
+-    // Keep WindowServer's hardware cursor and event stream coupled. AppKit
+-    // hit-tests some pointer-capture surfaces against the actual cursor even
+-    // when the HID event carries an explicit location.
+-    let _ = warp_cursor(CGPoint::new(from_x, from_y));
+-    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+-    observe(from_x, from_y);
+-    std::thread::sleep(std::time::Duration::from_millis(40));
+-
+-    super::keyboard::with_global_modifier_keys(modifiers, |flags| {
+-        for spec in events {
+-            let event_type = match spec.kind {
+-                ForegroundDragEventKind::Move => CGEventType::MouseMoved,
+-                ForegroundDragEventKind::Down => down_type,
+-                ForegroundDragEventKind::Dragged => dragged_type,
+-                ForegroundDragEventKind::Up => up_type,
+-            };
+-            // A null source matches macOS's established global mouse-controller
+-            // path. WindowServer then carries the pressed-button state from the
+-            // down through every dragged event instead of treating each event as
+-            // an independent HIDSystemState snapshot.
+-            let event =
+-                new_global_mouse_event(event_type, spec.point, cg_button).map_err(|_| {
+-                    anyhow::anyhow!("foreground drag {:?} event creation failed", spec.kind)
+-                })?;
+-            event.set_flags(flags);
+-            dispatch_mouse_event(PostRoute::Hid, 0, &event);
+-
+-            match spec.kind {
+-                ForegroundDragEventKind::Move => {
+-                    std::thread::sleep(std::time::Duration::from_millis(30));
+-                }
+-                ForegroundDragEventKind::Down => {
+-                    std::thread::sleep(std::time::Duration::from_millis(16));
+-                }
+-                ForegroundDragEventKind::Dragged => {
+-                    observe(spec.point.x, spec.point.y);
+-                    if step_delay_ms > 0 {
+-                        std::thread::sleep(std::time::Duration::from_millis(step_delay_ms));
+-                    }
+-                }
+-                ForegroundDragEventKind::Up => {}
+-            }
+-        }
+-        Ok(())
+-    })?;
+-    // The foreground wrapper restores the previous app immediately after this
+-    // function returns. Let the target's run loop consume the queued HID
+-    // gesture, including pointer-capture release, before that restore happens.
+-    std::thread::sleep(std::time::Duration::from_millis(100));
+-    Ok(())
++    let w = window_at(from_x, from_y)?;
++    let local = |x, y| Some((x - w.bounds.x, y - w.bounds.y));
++    drag_at_xy_window_foreground_observed(prompt, w.pid, from_x, from_y, to_x, to_y,
++        local(from_x, from_y), local(to_x, to_y), Some(w.window_id), duration_ms,
++        steps, modifiers, button, observe)
+ }
+
+@@ -2416,5 +2153,4 @@ mod tests {
+         for available in [true, false] {
+             assert_eq!(post_route(PublicOnly, available), PublicPid);
+-            assert_eq!(post_route(HidOnly, available), Hid);
+         }
+     }
+@@ -2477,15 +2213,4 @@ mod tests {
+     }
+
+-    #[test]
+-    fn desktop_pointer_move_posts_one_hid_mouse_moved_at_the_target() {
+-        // Only the post half: the warp half would move the host's pointer.
+-        let capture = Capture::start(true);
+-        post_pointer_moved(CGPoint::new(163.0, 159.0)).unwrap();
+-        assert_eq!(
+-            capture.posted(),
+-            [Posted::new("MouseMoved", PostRoute::Hid, 0)]
+-        );
+-    }
+-
+     #[test]
+     fn window_less_right_click_posts_one_down_up_pair() {
+@@ -2846,6 +2571,6 @@ mod tests {
+             );
+             assert!(
+-                capture.posted().iter().all(|p| p.route == PostRoute::Hid),
+-                "{name} left the HID queue"
++                capture.posted().iter().all(|p| matches!(p.route, PostRoute::PublicPid | PostRoute::SkyLight)),
++                "{name} did not use targeted transport"
+             );
+         }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/pointer_shape.rs b/libs/cua-driver/rust/crates/platform-macos/src/pointer_shape.rs
+index 13a62a0..28ed557 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/pointer_shape.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/pointer_shape.rs
+@@ -14,9 +14,5 @@
+ //! - **System ("nscursor")**: `NSCursor.currentSystemCursor`, classified by
+ //!   [`crate::cursor::shape`].
+-//! - **Probe ("cgwarp")**: a `kCGEventMouseMoved` event posted at the HID tap,
+-//!   which moves the pointer *and* lets the app under it run its cursor
+-//!   update (a bare `CGWarpMouseCursorPosition` moves the pointer without
+-//!   any event, so AppKit cursor rects would not fire). No button is ever
+-//!   pressed. Then `CGAssociateMouseAndMouseCursorPosition(true)`.
++//! - Active probing is unavailable because it would move the user’s pointer.
+ //!
+ //! Limitations:
+@@ -35,6 +31,4 @@ use std::ffi::c_void;
+
+ use core_foundation::base::{CFRelease, CFTypeRef};
+-use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
+-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+ use core_graphics::geometry::CGPoint;
+ use cua_driver_core::pointer_shape::{
+@@ -62,5 +56,4 @@ extern "C" {
+     fn CGEventCreate(source: *const c_void) -> *mut c_void;
+     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+ }
+
+@@ -260,19 +253,6 @@ impl PointerShapeBackend for MacPointerShapes {
+     }
+
+-    fn warp_pointer(&self, x: f64, y: f64) -> bool {
+-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+-            return false;
+-        };
+-        let Ok(event) = CGEvent::new_mouse_event(
+-            source,
+-            CGEventType::MouseMoved,
+-            CGPoint::new(x, y),
+-            CGMouseButton::Left,
+-        ) else {
+-            return false;
+-        };
+-        event.post(CGEventTapLocation::HID);
+-        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+-        true
++    fn warp_pointer(&self, _x: f64, _y: f64) -> bool {
++        false
+     }
+
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
+index 527e3f7..bef16d5 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/click.rs
+@@ -59,5 +59,5 @@ fn middle_click_result(pid: i32, idx: usize, delivery: MiddleClickDelivery) -> T
+             "cgevent_fg",
+         ),
+-        MiddleClickDelivery::ForegroundHid => ("foreground HID", "cgevent_fg"),
++        MiddleClickDelivery::ForegroundHid => ("foreground virtual cursor", "cgevent_fg"),
+     };
+     ToolResult::text(format!(
+@@ -850,5 +850,5 @@ impl ClickTool {
+                      (desktop scope; not driver-verified)."
+                 ))
+-                .with_structured(serde_json::json!({ "path": "cgevent_hid", "verified": false, "effect": "unverifiable" })),
++                .with_structured(serde_json::json!({ "path": "cgevent_pid", "verified": false, "effect": "unverifiable" })),
+                 Ok(Err(e)) => crate::security_prompt::tool_result(&e).unwrap_or_else(|| {
+                     ToolResult::error(format!("desktop-scope click failed: {e}"))
+@@ -3146,5 +3146,5 @@ mod tests {
+                 MiddleClickDelivery::ForegroundHid,
+                 "cgevent_fg",
+-                "foreground HID",
++                "foreground virtual cursor",
+             ),
+         ] {
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/drag.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/drag.rs
+index 9ac3115..2eb6a9d 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/drag.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/drag.rs
+@@ -168,4 +168,5 @@ impl Tool for DragTool {
+                 ClickButton::Middle => DragButton::Middle,
+             };
++            crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), from_x, from_y).await;
+             let cursor_for_drag = cursor_key.clone();
+             crate::cursor::overlay::send_command(
+@@ -210,5 +211,5 @@ impl Tool for DragTool {
+                 .with_structured(serde_json::json!({
+                     "scope": "desktop",
+-                    "path": "hid",
++                    "path": "cgevent_pid",
+                     "effect": "unverifiable"
+                 })),
+@@ -572,6 +573,6 @@ impl Tool for DragTool {
+         let (route_note, path) = if fg {
+             (
+-                "delivery_mode:foreground; window fronted, hardware pointer moved, HID event tap",
+-                "cgevent_hid",
++                "delivery_mode:foreground; window fronted, virtual cursor",
++                "cgevent_pid",
+             )
+         } else {
+@@ -657,12 +658,4 @@ impl DragTool {
+         let mut result = self.invoke(foreground_args).await;
+
+-        // The foreground drag leaves the pointer on the drop point (after the
+-        // drop has finished, see `await_drag_session_end`); this step promised
+-        // to hand it back, so put it where the user left it.
+-        if let Some((x, y)) = pointer_before {
+-            let _ =
+-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
+-                    .await;
+-        }
+         let pointer_after = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
+             .await
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/move_cursor.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/move_cursor.rs
+index b11b057..2b1ed0e 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/move_cursor.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/move_cursor.rs
+@@ -3,10 +3,8 @@
+
+ use async_trait::async_trait;
+-use cua_driver_contract::MoveCursorInput;
+ use cua_driver_core::{
+     action_record::{ActionExecutionRecord, ActionTransport},
+     protocol::ToolResult,
+     tool::{Tool, ToolDef},
+-    tool_args::parse_typed_projection,
+ };
+ use serde_json::Value;
+@@ -30,14 +28,5 @@ fn def() -> &'static ToolDef {
+     DEF.get_or_init(|| ToolDef {
+         name: "move_cursor".into(),
+-        description: "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, \
+-            x/y are window screenshot pixels (as for click) and only the agent cursor moves \
+-            there; in a background app it also hovers through a route that leaves the real \
+-            pointer alone where one exists (AXShowAlternateUI on the element under the point, \
+-            or an Electron page) and says so. Without a target, moves only the agent cursor \
+-            overlay, in screen points. Other macOS hover and tooltips follow the real pointer, \
+-            so most background apps see no hover; for a web page in Chrome, Edge or Brave use \
+-            browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer \
+-            in native get_desktop_state screenshot coordinates; over a window of an app that is \
+-            not in front it refuses unless delivery_mode is \"foreground\".".into(),
++        description: "Move the agent cursor overlay.".into(),
+         input_schema: serde_json::json!({
+             "type": "object",
+@@ -45,9 +34,11 @@ fn def() -> &'static ToolDef {
+             "properties": {
+                 "session": cua_driver_core::tool_schema::session_schema(),
++                "pid": {"type":"integer"}, "window_id": {"type":"integer"},
+                 "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: native get_desktop_state screenshot pixels." },
+                 "y": { "type": "number", "description": "Destination Y, in the same space as x." },
+-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer." },
++                "scope": { "type": "string", "enum": ["window", "desktop"] },
++                "pressed": { "type": "boolean" }, "pulse": { "type": "boolean" },
+                 "cursor_id": { "type": "string", "description": "Cursor instance to move. Default: 'default'." },
+-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Desktop scope only. Default \"background\": refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer. \"foreground\": move the real pointer anyway; only when nobody is using this screen or the user agreed.")
++                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Moves only the agent cursor in either mode.")
+             },
+             "additionalProperties": false
+@@ -68,39 +59,4 @@ impl Tool for MoveCursorTool {
+     async fn invoke(&self, args: Value) -> ToolResult {
+         use cua_driver_core::tool_args::ArgsExt;
+-        if args.opt_str("scope").as_deref() == Some("desktop") {
+-            let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
+-                Ok(input) => input,
+-                Err(result) => return result,
+-            };
+-            let (x, y) = (input.x, input.y);
+-            let (x, y) = super::desktop_screenshot_point(x, y);
+-            if let Some(refusal) =
+-                super::desktop_pointer_guard::check("move_cursor", &args, vec![(x, y)]).await
+-            {
+-                return refusal;
+-            }
+-            let result =
+-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
+-                    .await;
+-            let note = tokio::task::spawn_blocking(move || inactive_app_under_point(x, y))
+-                .await
+-                .ok()
+-                .flatten()
+-                .map(|app| inactive_app_note(&app))
+-                .unwrap_or_default();
+-            return match result {
+-                Ok(Ok(())) => ToolResult::text(format!(
+-                    "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
+-                ))
+-                .with_action_record(ActionExecutionRecord::cursor_move(
+-                    ActionTransport::MacosCgEventHid,
+-                    &args,
+-                )),
+-                Ok(Err(error)) => {
+-                    ToolResult::error(format!("desktop pointer move failed: {error}"))
+-                }
+-                Err(error) => ToolResult::error(format!("desktop pointer task failed: {error}")),
+-            };
+-        }
+         if let (Some(pid), Some(wid)) = (args.opt_i64("pid"), args.opt_u64("window_id")) {
+             return self.move_over_window(&args, pid as i32, wid as u32).await;
+@@ -117,19 +73,26 @@ impl Tool for MoveCursorTool {
+             Err(e) => return e,
+         };
++        let (x, y) = if args["scope"] == "desktop" {
++            super::desktop_screenshot_point(x, y)
++        } else { (x, y) };
+         let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+-        crate::cursor::overlay::send_command(
+-            cursor_id.clone(),
+-            cursor_overlay::OverlayCommand::Unpin,
+-        );
+-
++        use crate::cursor::overlay::send_command;
++        use cursor_overlay::OverlayCommand;
+         self.state.cursor_registry.update_position(&cursor_id, x, y);
+-        // Drive the DRAWN cursor via the same path as click's animation. A raw
+-        // `MoveTo` doesn't reliably bring a brand-new session cursor on-screen —
+-        // it sits at the off-screen sentinel until a click seeds it, so the
+-        // visible cursor wouldn't move (the reported position would, but the
+-        // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
+-        // then glides in, identical to `click`. No-op for an empty (anonymous)
+-        // key or when the overlay is disabled for this cursor.
+-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
++        if let Some(pressed) = args["pressed"].as_bool() {
++            if pressed {
++                send_command(cursor_id.clone(), OverlayCommand::SetPressed(true));
++                send_command(cursor_id.clone(), cursor_overlay::track_pointer_command(x, y));
++            } else {
++                send_command(cursor_id.clone(), OverlayCommand::SetPressed(false));
++            }
++        } else {
++            send_command(cursor_id.clone(), OverlayCommand::Unpin);
++            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
++            if args["pulse"] == true {
++                self.state.cursor_registry.note_press(&cursor_id, x, y);
++                send_command(cursor_id.clone(), OverlayCommand::ClickPulse { x, y });
++            }
++        }
+         ToolResult::text(format!(
+             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
+@@ -304,49 +267,8 @@ const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the
+
+ /// What a window-target move does not do for a background app.
+-const BACKGROUND_HOVER_NOTE: &str = " The app is in the background, so it sees no hover: \
+-     macOS apps track hover and show tooltips from the real pointer, and nothing under this \
+-     point offers a background route (no AXShowAlternateUI, not an Electron page). For a web \
+-     page in Chrome use browser_pointer hover. A control that only appears on hover, or a \
+-     tooltip, cannot be revealed without the user's pointer (scope:\"desktop\") or the app in \
+-     front (bring_to_front); use either only if the user allows it. Look first for the same \
+-     command elsewhere: a menu item, a context menu, a keyboard shortcut, or help text in \
+-     get_window_state.";
+-
+-/// The app that owns the frontmost ordinary window under a desktop point,
+-/// when that app is not the active one. The driver's own windows (cursor
+-/// overlay) are skipped.
+-fn inactive_app_under_point(x: f64, y: f64) -> Option<String> {
+-    let own = std::process::id() as i32;
+-    let under = crate::windows::visible_windows()
+-        .into_iter()
+-        .filter(|w| w.layer == 0 && w.is_on_screen && w.pid != own)
+-        .filter(|w| {
+-            let b = &w.bounds;
+-            x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
+-        })
+-        .max_by_key(|w| w.z_index)?;
+-    (crate::apps::frontmost_pid() != Some(under.pid)).then_some(under.app_name)
+-}
+-
+-/// Hover tracking reaches an inactive app, but AppKit shows native tooltips
+-/// only in the active one (VM check: 3/3 with the app active, 0/3 without).
+-fn inactive_app_note(app: &str) -> String {
+-    format!(
+-        " {app} is not the active app: hover effects update, but native tooltips only \
+-         appear in the active app. To read a tooltip, bring_to_front its window first, \
+-         move the pointer onto the control and wait about a second before looking."
+-    )
+-}
++const BACKGROUND_HOVER_NOTE: &str = " The virtual cursor moved, but the app did not expose a background hover action.";
+
+ #[cfg(test)]
+ mod tests {
+-    #[test]
+-    fn the_background_hover_note_names_both_routes_and_the_alternatives() {
+-        let note = super::BACKGROUND_HOVER_NOTE;
+-        assert!(note.contains("scope:\"desktop\""));
+-        assert!(note.contains("bring_to_front"));
+-        assert!(note.contains("only if the user allows it"));
+-    }
+-
+     #[test]
+     fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
+@@ -371,22 +293,9 @@ mod tests {
+
+     #[test]
+-    fn desktop_scope_advertises_the_foreground_opt_in() {
+-        let def = super::def();
+-        assert!(def
+-            .description
+-            .contains("refuses unless delivery_mode is \"foreground\""));
+-        assert!(def.description.contains("browser_pointer hover"));
+-        let mode = &def.input_schema["properties"]["delivery_mode"];
+-        assert_eq!(
+-            mode["enum"],
+-            serde_json::json!(["background", "foreground"])
+-        );
+-    }
+-
+-    #[test]
+-    fn the_inactive_app_note_names_the_route_to_a_tooltip() {
+-        let note = super::inactive_app_note("BenchLab");
+-        assert!(note.starts_with(" BenchLab is not the active app"));
+-        assert!(note.contains("bring_to_front"));
++    fn desktop_and_window_cursor_share_the_overlay() {
++        let props = &super::def().input_schema["properties"];
++        for name in ["pid", "window_id", "pressed", "pulse"] {
++            assert!(props.get(name).is_some());
++        }
+     }
+ }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/pixel_route.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/pixel_route.rs
+index eb31ccf..23ddf20 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/pixel_route.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/pixel_route.rs
+@@ -140,6 +140,5 @@ pub(crate) fn delivery_note(route: PixelClickRoute) -> &'static str {
+     match route {
+         PixelClickRoute::ForegroundHid => {
+-            "foreground: exact window activated, hardware pointer moved to the target, \
+-             HID event tap; not driver-verified — confirm via screenshot"
++            "foreground: virtual cursor, posted to the target process, effect unverified"
+         }
+         PixelClickRoute::BackgroundAppKitActivated => {
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/scroll.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/scroll.rs
+index 17302fd..89399a1 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/scroll.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/scroll.rs
+@@ -171,4 +171,7 @@ impl Tool for ScrollTool {
+                 return refusal;
+             }
++            let key = super::cursor_tools::resolve_cursor_key(&args);
++            crate::cursor::overlay::animate_cursor_to(key.clone(), x, y).await;
++            self.state.cursor_registry.update_position(&key, x, y);
+             let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
+             let result = tokio::task::spawn_blocking(move || {
+@@ -182,5 +185,5 @@ impl Tool for ScrollTool {
+                 .with_structured(serde_json::json!({
+                     "scope": "desktop",
+-                    "path": "hid",
++                    "path": "cgevent_pid",
+                     "effect": "unverifiable"
+                 })),
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+index f140d4d..e0cd355 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs
+@@ -135,4 +135,33 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
+ }
+
++// Fairy sends pointer events only to the target window. Modifier keys remain
++// keyboard input, with their release paired even if posting the gesture fails.
++pub fn with_modifiers(modifiers: &[&str], gesture: impl FnOnce() -> Result<()>) -> Result<()> {
++    let (down, up) = super::keyboard::modifier_hold_inputs(modifiers);
++    let send = |keys: &[INPUT]| -> Result<()> {
++        if !keys.is_empty() && unsafe { SendInput(keys, std::mem::size_of::<INPUT>() as i32) } as usize != keys.len() {
++            bail!("Could not send modifier keys");
++        }
++        Ok(())
++    };
++    let result = send(&down).and_then(|()| gesture());
++    result.and(send(&up))
++}
++
++pub fn post_modified_click(
++    hwnd: u64, x: i32, y: i32, count: usize, button: &str, modifiers: &[&str],
++) -> Result<()> {
++    with_modifiers(modifiers, || post_click_screen(hwnd, x, y, count, button))
++}
++
++pub fn post_wheel(root: u64, x: i32, y: i32, ticks: i32, horizontal: bool) -> Result<()> {
++    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
++    let (child, _) = deepest_child(HWND(root as *mut _), POINT { x, y });
++    let message = if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
++    let delta = WPARAM((wheel_mouse_data(ticks) as u16 as usize) << 16);
++    unsafe { PostMessageW(Some(child), message, delta, make_lparam(x, y))? };
++    Ok(())
++}
++
+ /// Post a click at **client-area** coordinates of `root_hwnd`.
+ ///
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs b/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs
+index 44270af..d617f70 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs
+@@ -15,7 +15,5 @@
+ //!   the shared `LoadCursorW(NULL, IDC_*)` handles, which are the same handle
+ //!   in every process of the session.
+-//! - **Probe ("setcursorpos")**: `SetCursorPos`, which moves the pointer
+-//!   without any button and makes the window under it receive
+-//!   `WM_MOUSEMOVE` / `WM_SETCURSOR`, so it sets its cursor.
++//! - Active probing is unavailable because it would move the user’s pointer.
+ //!
+ //! Coordinates are physical screen pixels; cua-spacesd runs per-monitor DPI
+@@ -44,5 +42,5 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+ use windows::Win32::UI::WindowsAndMessaging::{
+     GetAncestor, GetCursorInfo, GetCursorPos, GetWindowRect, LoadCursorW, SendMessageTimeoutW,
+-    SetCursorPos, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, SMTO_ABORTIFHUNG,
++    WindowFromPoint, CURSORINFO, CURSOR_SHOWING, GA_ROOT, SMTO_ABORTIFHUNG,
+     WM_NCHITTEST,
+ };
+@@ -157,6 +155,6 @@ impl PointerShapeBackend for WindowsPointerShapes {
+     }
+
+-    fn warp_pointer(&self, x: f64, y: f64) -> bool {
+-        unsafe { SetCursorPos(x.round() as i32, y.round() as i32) }.is_ok()
++    fn warp_pointer(&self, _x: f64, _y: f64) -> bool {
++        false
+     }
+
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+index 8b35a1d..3c97209 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs
+@@ -100,9 +100,4 @@ enum BackgroundElementClick {
+         failed_calls: Vec<ActionTransport>,
+     },
+-    Inject {
+-        x: i32,
+-        y: i32,
+-        failed_calls: Vec<ActionTransport>,
+-    },
+     Post {
+         x: i32,
+@@ -333,5 +328,5 @@ impl Tool for ClickTool {
+             let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+-                crate::input::send_click_synthesized_desktop_mods(
++                crate::input::mouse::post_modified_click(
+                     hwnd_u, sx, sy, count, &button, &mod_refs,
+                 )?;
+@@ -352,5 +347,5 @@ impl Tool for ClickTool {
+                     };
+                     ToolResult::text(format!(
+-                        "✅ Sent {click_word} via SendInput at screen ({sx},{sy}) on HWND 0x{hwnd_u:x} (desktop scope).{note}"
++                        "✅ Sent {click_word} via PostMessage at screen ({sx},{sy}) on HWND 0x{hwnd_u:x} (desktop scope).{note}"
+                     ))
+                     // SendInput dispatched but is not driver-verifiable (no read-back).
+@@ -582,5 +577,4 @@ impl Tool for ClickTool {
+                 };
+                 let mods_owned = modifiers.clone();
+-                let activate = delivery == DeliveryMode::Foreground;
+                 let send_result = tokio::task::spawn_blocking({
+                     let admitted = admitted.clone();
+@@ -588,13 +582,7 @@ impl Tool for ClickTool {
+                         let _admission = &admitted;
+                         let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+-                        if activate {
+-                            crate::input::send_click_synthesized_active_mods(
+-                                hwnd, tx, ty, count, &btn_fg, &mod_refs,
+-                            )
+-                        } else {
+-                            crate::input::send_click_synthesized_mods(
+-                                hwnd, tx, ty, count, &btn_fg, &mod_refs,
+-                            )
+-                        }
++                        crate::input::mouse::post_modified_click(
++                            hwnd, tx, ty, count, &btn_fg, &mod_refs,
++                        )
+                     }
+                 })
+@@ -604,5 +592,5 @@ impl Tool for ClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Performed SendInput click on MSAA [{idx}] {half} half at ({tx},{ty})."
++                        "✅ Posted click on MSAA [{idx}] {half} half at ({tx},{ty})."
+                     ))
+                     .with_structured(
+@@ -757,5 +745,5 @@ impl Tool for ClickTool {
+                         let _admission = &admitted;
+                         let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd, cx, cy, count, &btn_fg, &mod_refs,
+                         )
+@@ -766,5 +754,5 @@ impl Tool for ClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
++                        "✅ Posted click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+                     ))
+                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
+@@ -867,5 +855,5 @@ impl Tool for ClickTool {
+                     )
+                     .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
+-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
++                    return Ok(BackgroundElementClick::Post { x: cx, y: cy, failed_calls });
+                 }
+                 if use_uia_invoke {
+@@ -979,5 +967,5 @@ impl Tool for ClickTool {
+                     )
+                     .map_err(|result| anyhow::anyhow!(tool_result_text(result)))?;
+-                    return Ok(BackgroundElementClick::Inject { x: cx, y: cy, failed_calls });
++                    return Ok(BackgroundElementClick::Post { x: cx, y: cy, failed_calls });
+                 }
+                 if admitted.as_ref().is_some_and(|element| element.read_while_minimized) {
+@@ -994,5 +982,5 @@ impl Tool for ClickTool {
+                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
+             };
+-            let (x, y, failed_calls, inject) = match plan {
++            let (x, y, failed_calls) = match plan {
+                 BackgroundElementClick::Semantic {
+                     message,
+@@ -1002,6 +990,5 @@ impl Tool for ClickTool {
+                     return background_element_click_result(message, transport, failed_calls);
+                 }
+-                BackgroundElementClick::Inject { x, y, failed_calls } => (x, y, failed_calls, true),
+-                BackgroundElementClick::Post { x, y, failed_calls } => (x, y, failed_calls, false),
++                BackgroundElementClick::Post { x, y, failed_calls } => (x, y, failed_calls),
+             };
+             // Return to the dispatch task before capturing: task-local recording
+@@ -1020,29 +1007,13 @@ impl Tool for ClickTool {
+                 move || {
+                     let _admission = &admitted;
+-                    if inject {
+-                        crate::input::inject_click_screen(hwnd, x, y, count, &btn)
+-                    } else {
+-                        crate::input::post_click_screen(hwnd, x, y, count, &btn)
+-                    }
++                    crate::input::post_click_screen(hwnd, x, y, count, &btn)
+                 }
+             })
+             .await;
+             match sent {
+-                Ok(Ok(())) => {
+-                    let (message, transport) = if inject {
+-                        (format!("✅ Injected click on [{idx}] (screen ({x},{y}), background, no foreground swap)."),
+-                            ActionTransport::WindowsTargetedInjection)
+-                    } else {
+-                        (
+-                            format!("✅ Performed {action_name} on [{idx}] (screen ({x},{y}))."),
+-                            ActionTransport::WindowsPostMessage,
+-                        )
+-                    };
+-                    background_element_click_result(message, transport, failed_calls)
+-                }
+-                Ok(Err(error)) if inject => crate::input::delivery::background_injection_error(
+-                    hwnd,
+-                    EventKind::MouseClick,
+-                    &error,
++                Ok(Ok(())) => background_element_click_result(
++                    format!("✅ Posted {action_name} on [{idx}] (screen ({x},{y}))."),
++                    ActionTransport::WindowsPostMessage,
++                    failed_calls,
+                 ),
+                 Ok(Err(error)) => ToolResult::error(error.to_string()),
+@@ -1132,5 +1103,5 @@ impl Tool for ClickTool {
+                         let _admission = &admitted;
+                         let mod_refs: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd, sx as i32, sy as i32, count, &btn, &mod_refs,
+                         )
+@@ -1147,5 +1118,5 @@ impl Tool for ClickTool {
+                         };
+                         ToolResult::text(format!(
+-                            "✅ Sent {click_word} via SendInput to pid {pid} at ({sx},{sy}) (delivery_mode:foreground)."
++                            "✅ Sent {click_word} via PostMessage to pid {pid} at ({sx},{sy}) (delivery_mode:foreground)."
+                         ))
+                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
+@@ -1197,32 +1168,5 @@ impl Tool for ClickTool {
+                 };
+             }
+-            // As above, bypass Chromium's false-positive UIA Invoke and use
+-            // the coordinate actuator before attempting any accessibility hit
+-            // test. The actuator itself distinguishes visible delivery from a
+-            // fully occluded structured refusal.
+-            if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
+-                let btn2 = btn.clone();
+-                let inj = tokio::task::spawn_blocking({
+-                    let admitted = admitted.clone();
+-                    move || {
+-                        let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, sx as i32, sy as i32, count, &btn2)
+-                    }
+-                })
+-                .await;
+-                return match inj {
+-                    Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected click to pid {pid} at ({sx},{sy}) (background, no foreground swap)."
+-                    ))
+-                    .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
+-                    Ok(Err(error)) => crate::input::delivery::background_injection_error(
+-                        hwnd,
+-                        EventKind::MouseClick,
+-                        &error,
+-                    ),
+-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+-                };
+-            }
+-            let use_uia = (btn == "left" || btn == "middle") && count == 1;
++            let use_uia = btn == "left" && count == 1;
+             if use_uia {
+                 let outcome = tokio::task::spawn_blocking({
+@@ -1244,39 +1188,4 @@ impl Tool for ClickTool {
+             }
+
+-            // UIA completed with a miss or was not applicable. Known dropped surfaces other than direct
+-            // Chromium (handled above) get one targeted injection attempt.
+-            if delivery.is_background()
+-                && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
+-            {
+-                let btn2 = btn.clone();
+-                let inj = tokio::task::spawn_blocking({
+-                    let admitted = admitted.clone();
+-                    move || {
+-                        let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, sx as i32, sy as i32, count, &btn2)
+-                    }
+-                })
+-                .await;
+-                return match inj {
+-                    Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected click to pid {pid} at ({sx},{sy}) (background, no foreground swap)."
+-                    ))
+-                    .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
+-                    Ok(Err(error)) => crate::input::delivery::background_injection_error(
+-                        hwnd,
+-                        EventKind::MouseClick,
+-                        &error,
+-                    ),
+-                    Err(error) => ToolResult::error(format!("Task error: {error}")),
+-                };
+-            }
+-
+-            // delivery_mode:"background", non-dropped + non-UIA click. This
+-            // includes plain Win32 targets with no invokable UIA element.
+-            // Attempt PostMessage without a
+-            // foreground swap; the caller must verify the resulting fixture state.
+-            // Foreground was handled at the top, and known dropped surfaces use
+-            // the targeted-injection path above.
+-
+             // bitmap pixels -> screen (DWM-frame origin + inset). Use
+             // post_click_screen so we don't double-ClientToScreen.
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
+index 245f2e9..c142532 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/double_click.rs
+@@ -191,5 +191,5 @@ impl Tool for DoubleClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, cx, cy, 2, "left")
++                        crate::input::post_click_screen(hwnd, cx, cy, 2, "left")
+                     }
+                 })
+@@ -197,5 +197,5 @@ impl Tool for DoubleClickTool {
+                 return match inj {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected double-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
++                        "✅ Posted double-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
+                     )),
+                     Ok(Err(e)) => crate::input::delivery::background_injection_error(
+@@ -216,5 +216,5 @@ impl Tool for DoubleClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd,
+                             cx,
+@@ -230,5 +230,5 @@ impl Tool for DoubleClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
++                        "✅ Sent double-click via PostMessage on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+                     )),
+                     Ok(Err(e)) => ToolResult::error(e.to_string()),
+@@ -312,5 +312,5 @@ impl Tool for DoubleClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, sx_i, sy_i, 2, "left")
++                        crate::input::post_click_screen(hwnd, sx_i, sy_i, 2, "left")
+                     }
+                 })
+@@ -318,5 +318,5 @@ impl Tool for DoubleClickTool {
+                 return match inj {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected double-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
++                        "✅ Posted double-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
+                     )),
+                     Ok(Err(e)) => crate::input::delivery::background_injection_error(
+@@ -337,5 +337,5 @@ impl Tool for DoubleClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd,
+                             sx_i,
+@@ -351,5 +351,5 @@ impl Tool for DoubleClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
++                        "✅ Sent double-click via PostMessage to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
+                     )),
+                     Ok(Err(e)) => ToolResult::error(e.to_string()),
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
+index 4b8818b..1f0a233 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs
+@@ -14,5 +14,5 @@ use std::sync::Arc;
+ use super::impl_::{
+     bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key,
+-    restore_foreground_polling_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
++    screenshot_scale, winui3_background_gesture, ToolState,
+ };
+
+@@ -121,7 +121,8 @@ impl Tool for DragTool {
+                 Err(error) => return ToolResult::error(error.to_string()),
+             };
++            overlay_glide_to(&cursor_key, from_x as f64, from_y as f64).await;
+             let native_drag = tokio::task::spawn_blocking(move || {
+                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+-                crate::input::mouse::send_drag_synthesized(
++                crate::input::mouse::with_modifiers(&modifier_refs, || crate::input::mouse::post_drag_screen(
+                     hwnd,
+                     from_x,
+@@ -132,6 +133,5 @@ impl Tool for DragTool {
+                     steps,
+                     button,
+-                    &modifier_refs,
+-                )
++                ))
+             });
+             let visual_drag = track_overlay_drag(
+@@ -148,5 +148,5 @@ impl Tool for DragTool {
+                 ))
+                 .with_structured(json!({
+-                    "scope": "desktop", "path": "SendInput",
++                    "scope": "desktop", "path": "post_message",
+                     "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
+                     "effect": "unverifiable"
+@@ -265,122 +265,4 @@ impl Tool for DragTool {
+         }
+
+-        // delivery_mode:"background" — if a PostMessage drag would silently drop
+-        // (Chromium/WPF/GTK canvas content reads mouse from the system input
+-        // queue, not the per-window queue), fall back to coordinate-routed
+-        // synthetic-pen drag injection instead of refusing. No foreground swap,
+-        // no cursor move; the target is held non-activatable + cloaked for the
+-        // stroke (mirrors the click pen path).
+-        if delivery.is_background()
+-            && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
+-        {
+-            let target = hwnd;
+-            let btn = button.clone();
+-            pin_overlay_above(&cursor_key, hwnd);
+-            overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+-            crate::overlay::send_command(
+-                cursor_key.clone(),
+-                cursor_overlay::OverlayCommand::ClickPulse {
+-                    x: sx_from as f64,
+-                    y: sy_from as f64,
+-                },
+-            );
+-            let inj = tokio::task::spawn_blocking(move || {
+-                crate::input::inject::inject_drag_screen(
+-                    target,
+-                    sx_from,
+-                    sy_from,
+-                    sx_to,
+-                    sy_to,
+-                    steps.max(8),
+-                    &btn,
+-                )
+-            });
+-            let visual_drag = track_overlay_drag(
+-                cursor_key.clone(),
+-                (f64::from(sx_from), f64::from(sy_from)),
+-                (f64::from(sx_to), f64::from(sy_to)),
+-                duration_ms,
+-                steps,
+-            );
+-            let (inj, ()) = tokio::join!(inj, visual_drag);
+-            return match inj {
+-                Ok(Ok(())) => ToolResult::text(format!(
+-                    "✅ Sent drag via synthetic-pen injection on pid {raw_pid} \
+-                         from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
+-                         (delivery_mode:background, PostMessage would have been dropped)."
+-                )),
+-                Ok(Err(e)) => crate::input::delivery::background_injection_error(
+-                    hwnd,
+-                    EventKind::MouseMove,
+-                    &e,
+-                ),
+-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+-            };
+-        }
+-        // delivery_mode:"foreground" — SendInput-based drag. Required for WPF
+-        // Slider thumbs (and any framework that polls GetKeyState during
+-        // its drag handler — PostMessage doesn't update per-thread input
+-        // state, so those targets see a button-up world during the drag
+-        // and never start tracking). Like the foreground click, it activates
+-        // the target and refuses rather than drag in a window that covers it.
+-        if delivery == DeliveryMode::Foreground {
+-            let btn_fg = button.clone();
+-            pin_overlay_above(&cursor_key, hwnd);
+-            let prev_fg_addr = unsafe {
+-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
+-            };
+-            let send_result = tokio::task::spawn_blocking(move || {
+-                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+-                crate::input::mouse::send_drag_synthesized_active(
+-                    hwnd,
+-                    sx_from,
+-                    sy_from,
+-                    sx_to,
+-                    sy_to,
+-                    duration_ms,
+-                    steps,
+-                    &btn_fg,
+-                    &modifier_refs,
+-                )
+-            });
+-            let visual_drag = track_overlay_drag(
+-                cursor_key.clone(),
+-                (f64::from(sx_from), f64::from(sy_from)),
+-                (f64::from(sx_to), f64::from(sy_to)),
+-                duration_ms,
+-                steps,
+-            );
+-            let (send_result, ()) = tokio::join!(send_result, visual_drag);
+-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+-            let button_suffix = if button == "left" {
+-                String::new()
+-            } else {
+-                format!(" ({} button)", button)
+-            };
+-            return match send_result {
+-                Ok(Ok(())) => ToolResult::text(format!(
+-                    "✅ Sent drag{button_suffix} via SendInput on pid {raw_pid} \
+-                     from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
+-                     in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
+-                )),
+-                Ok(Err(e)) => {
+-                    let message = e.to_string();
+-                    if message.starts_with("foreground_unavailable:") {
+-                        // Nothing was sent; give callers the structured code
+-                        // and its recovery hint rather than bare text.
+-                        ToolResult::error(message).with_structured(json!({
+-                            "code": "foreground_unavailable",
+-                            "effect": "refused",
+-                            "pid": raw_pid,
+-                            "window_id": hwnd,
+-                        }))
+-                    } else {
+-                        ToolResult::error(message)
+-                    }
+-                }
+-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+-            };
+-        }
+-
+         // Background posted-message drags cannot move or resize a top-level
+         // window: a caption/border drag is handled by the OS's interactive
+@@ -404,6 +286,5 @@ impl Tool for DragTool {
+                     "the drag starts on the window's {region} (WM_NCHITTEST), and moving \
+                      or resizing a top-level window requires the OS interactive \
+-                     move/resize loop, which posted mouse messages cannot drive. \
+-                     Re-issue the same drag with delivery_mode:\"foreground\"."
++                     move/resize loop, which posted mouse messages cannot drive."
+                 ),
+             );
+@@ -433,5 +314,6 @@ impl Tool for DragTool {
+             // child control under the start point (e.g. a WinForms Panel),
+             // not the top-level frame that would ignore it.
+-            crate::input::mouse::post_drag_screen(
++            let modifier_refs: Vec<_> = modifiers.iter().map(String::as_str).collect();
++            crate::input::mouse::with_modifiers(&modifier_refs, || crate::input::mouse::post_drag_screen(
+                 hwnd,
+                 sx_from,
+@@ -442,5 +324,5 @@ impl Tool for DragTool {
+                 steps,
+                 &button_c,
+-            )
++            ))
+         });
+         let visual_drag = track_overlay_drag(
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
+index 55deb87..b60aa2f 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/impl_.rs
+@@ -81,5 +81,5 @@ fn pointer_position() -> Option<(f64, f64)> {
+ }
+
+-fn keyboard_window_center(hwnd: u64) -> Option<(f64, f64)> {
++pub(super) fn keyboard_window_center(hwnd: u64) -> Option<(f64, f64)> {
+     use windows::Win32::Foundation::{HWND, RECT};
+     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+@@ -312,39 +312,4 @@ pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target:
+         return;
+     }
+-    let pos = crate::overlay::current_position(key);
+-    if pos.is_none() {
+-        // Snap to target on first use; no animation to wait for.
+-        crate::overlay::send_command(
+-            key.to_owned(),
+-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
+-        );
+-        return;
+-    }
+-    // Fixed-duration glide → decouple the click from the render thread. When
+-    // `glide_duration_ms > 0` the path completes in exactly that wall-clock time
+-    // (see render_state::tick_motion), so instead of `await`-ing the render
+-    // thread's arrival oneshot — which couples click latency to overlay FPS and
+-    // degrades under many concurrent cursors — we fire the move and sleep the
+-    // known duration. The click then lands a deterministic time after dispatch
+-    // regardless of render load, while the cursor still animates visually on the
+-    // render thread. Speed-based glides (`== 0`, the default) keep the precise
+-    // arrival-await since their duration depends on distance.
+-    let motion = crate::overlay::current_motion(key);
+-    if motion.glide_duration_ms > 0.0 {
+-        crate::overlay::send_command(
+-            key.to_owned(),
+-            cursor_overlay::OverlayCommand::MoveTo {
+-                x: sx,
+-                y: sy,
+-                end_heading_radians: std::f64::consts::FRAC_PI_4,
+-                target,
+-            },
+-        );
+-        tokio::time::sleep(std::time::Duration::from_millis(
+-            motion.glide_duration_ms as u64,
+-        ))
+-        .await;
+-        return;
+-    }
+     crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;
+ }
+@@ -1052,5 +1017,5 @@ pub(crate) fn focus_cached_element_for_foreground(
+
+     if let Some((x, y)) = click_point {
+-        crate::input::send_click_synthesized_active_mods(hwnd, x, y, 1, "left", &[])?;
++        crate::input::mouse::post_modified_click(hwnd, x, y, 1, "left", &[])?;
+         if wait_for_cached_element_keyboard_focus(admitted, std::time::Duration::from_millis(500)) {
+             return Ok(());
+@@ -1084,5 +1049,5 @@ pub(crate) fn focus_cached_element_for_foreground(
+ /// silently. This mirrors that short-circuit for those tools (#1984): when
+ /// `hwnd` is a Chromium window, deliver `count` clicks of `button` at screen
+-/// `(sx, sy)` via SendInput with async foreground restore and return
++/// `(sx, sy)` via PostMessage with async foreground restore and return
+ /// `Some(result)`. Returns `None` for non-Chromium targets so the caller
+ /// proceeds to its normal PostMessage path.
+@@ -1110,5 +1075,5 @@ pub(crate) async fn chromium_click_short_circuit(
+     let button_owned = button.to_string();
+     let send_result = tokio::task::spawn_blocking(move || {
+-        crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
++        crate::input::post_click_screen(hwnd, sx, sy, count, &button_owned)
+     })
+     .await;
+@@ -1116,5 +1081,5 @@ pub(crate) async fn chromium_click_short_circuit(
+     Some(match send_result {
+         Ok(Ok(())) => ToolResult::text(format!(
+-            "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."
++            "✅ Sent {gesture} via PostMessage to pid {pid} at screen ({sx},{sy}) (Chromium target)."
+         )),
+         Ok(Err(e)) => ToolResult::error(e.to_string()),
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs
+index 99df799..697e6ac 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs
+@@ -3,10 +3,8 @@
+
+ use async_trait::async_trait;
+-use cua_driver_contract::MoveCursorInput;
+ use cua_driver_core::{
+     action_record::{ActionExecutionRecord, ActionTransport},
+     protocol::ToolResult,
+     tool::{Tool, ToolDef},
+-    tool_args::parse_typed_projection,
+ };
+ use serde_json::{json, Value};
+@@ -33,7 +31,8 @@ impl Tool for MoveCursorTool {
+             input_schema: json!({"type":"object","required":["x","y"],"properties":{
+                 "session": cua_driver_core::tool_schema::session_schema(),
+-                "scope":{"type":"string","enum":["window","desktop"],"description":"desktop moves the real OS pointer; window moves only the agent overlay."},
+-                "x":{"type":"number","description":"Destination X. Window scope: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels."},
+-                "y":{"type":"number","description":"Destination Y, in the same space as x."},
++                "pid": {"type":"integer"}, "window_id": {"type":"integer"},
++                "scope":{"type":"string","enum":["window","desktop"]},
++                "x":{"type":"number"}, "y":{"type":"number"},
++                "pressed":{"type":"boolean"}, "pulse":{"type":"boolean"},
+                 "cursor_id":{"type":"string","description":"Cursor instance to move. Default: 'default'."}
+             },"additionalProperties":false}),
+@@ -46,24 +45,15 @@ impl Tool for MoveCursorTool {
+     async fn invoke(&self, args: Value) -> ToolResult {
+         use cua_driver_core::tool_args::ArgsExt;
+-        if args.get("scope").and_then(Value::as_str) == Some("desktop") {
+-            let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
+-                Ok(input) => input,
+-                Err(error) => return error,
+-            };
+-            let x = input.x;
+-            let y = input.y;
+-            return match crate::input::mouse::move_cursor_desktop(x as i32, y as i32) {
+-                Ok(()) => ToolResult::text(format!(
+-                    "Moved the OS pointer to ({x:.1}, {y:.1}) (scope:desktop)."
+-                ))
+-                .with_action_record(ActionExecutionRecord::cursor_move(
+-                    ActionTransport::WindowsSetCursorPos,
+-                    &args,
+-                )),
+-                Err(error) => ToolResult::error(error.to_string()),
++        let (mut x, mut y) = (args.f64_or("x", 0.), args.f64_or("y", 0.));
++        if let (Some(pid), Some(hwnd)) = (args["pid"].as_u64(), args["window_id"].as_u64()) {
++            let (px, py) = match super::scroll_coordinates::window_bitmap_point(
++                &self.state.snapshots, &args, pid as u32, hwnd, x, y,
++            ) {
++                Ok(point) => point,
++                Err(refusal) => return refusal,
+             };
++            let (sx, sy) = super::impl_::bitmap_to_screen(hwnd, px, py);
++            (x, y) = (sx as f64, sy as f64);
+         }
+-        let x = args.f64_or("x", 0.0);
+-        let y = args.f64_or("y", 0.0);
+         // The trusted dispatch boundary always supplies a lifecycle key,
+         // including for an unnamed implicit session.
+@@ -74,11 +64,19 @@ impl Tool for MoveCursorTool {
+                 .update_position(&cursor_key, x, y);
+         }
+-        crate::overlay::send_command(cursor_key.clone(), cursor_overlay::OverlayCommand::Unpin);
+-        // End pointing upper-left (45°) — matches Swift's
+-        // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so
+-        // the cursor settles to the natural macOS-style pose.
+-        // Use the acknowledged animation path so a first-ever move seeds and
+-        // displays the session cursor just as reliably as a coordinate click.
+-        crate::overlay::animate_cursor_to(cursor_key.clone(), x, y).await;
++        use cursor_overlay::OverlayCommand;
++        if let Some(pressed) = args["pressed"].as_bool() {
++            if pressed {
++                crate::overlay::send_command(cursor_key.clone(), OverlayCommand::SetPressed(true));
++                crate::overlay::send_command(cursor_key.clone(), cursor_overlay::track_pointer_command(x, y));
++            } else {
++                crate::overlay::send_command(cursor_key.clone(), OverlayCommand::SetPressed(false));
++            }
++        } else {
++            crate::overlay::send_command(cursor_key.clone(), OverlayCommand::Unpin);
++            super::impl_::overlay_glide_to(&cursor_key, x, y).await;
++            if args["pulse"] == true {
++                crate::overlay::send_command(cursor_key.clone(), OverlayCommand::ClickPulse { x, y });
++            }
++        }
+         let shown = if cursor_key.is_empty() {
+             "default"
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
+index a63ba8c..190af16 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/right_click.rs
+@@ -202,5 +202,5 @@ impl Tool for RightClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, cx, cy, 1, "right")
++                        crate::input::post_click_screen(hwnd, cx, cy, 1, "right")
+                     }
+                 })
+@@ -208,5 +208,5 @@ impl Tool for RightClickTool {
+                 return match inj {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected right-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
++                        "✅ Posted right-click to [{idx}] at screen ({cx},{cy}) (background, no foreground swap)."
+                     )),
+                     Ok(Err(e)) => crate::input::delivery::background_injection_error(
+@@ -227,5 +227,5 @@ impl Tool for RightClickTool {
+                         let _admission = &admitted;
+                         let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd, cx, cy, 1, "right", &mod_refs,
+                         )
+@@ -236,5 +236,5 @@ impl Tool for RightClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Sent right-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
++                        "✅ Sent right-click via PostMessage on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
+                     )),
+                     Ok(Err(e)) => ToolResult::error(e.to_string()),
+@@ -316,5 +316,5 @@ impl Tool for RightClickTool {
+                     move || {
+                         let _admission = &admitted;
+-                        crate::input::inject_click_screen(hwnd, sx_i, sy_i, 1, "right")
++                        crate::input::post_click_screen(hwnd, sx_i, sy_i, 1, "right")
+                     }
+                 })
+@@ -322,5 +322,5 @@ impl Tool for RightClickTool {
+                 return match inj {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Injected right-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
++                        "✅ Posted right-click to pid {pid} at screen ({sx_i},{sy_i}) (background, no foreground swap)."
+                     )),
+                     Ok(Err(e)) => crate::input::delivery::background_injection_error(
+@@ -341,5 +341,5 @@ impl Tool for RightClickTool {
+                         let _admission = &admitted;
+                         let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+-                        crate::input::send_click_synthesized_active_mods(
++                        crate::input::mouse::post_modified_click(
+                             hwnd, sx_i, sy_i, 1, "right", &mod_refs,
+                         )
+@@ -350,5 +350,5 @@ impl Tool for RightClickTool {
+                 return match send_result {
+                     Ok(Ok(())) => ToolResult::text(format!(
+-                        "✅ Sent right-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
++                        "✅ Sent right-click via PostMessage to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."
+                     )),
+                     Ok(Err(e)) => ToolResult::error(e.to_string()),
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/scroll.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/scroll.rs
+index 938eaa7..7bd040c 100644
+--- a/libs/cua-driver/rust/crates/platform-windows/src/tools/scroll.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/scroll.rs
+@@ -97,12 +97,18 @@ impl Tool for ScrollTool {
+             };
+             let ticks = sign * amount as i32;
++            let root = match crate::input::mouse::window_root_at_point(sx, sy) {
++                Ok(root) => root,
++                Err(error) => return ToolResult::error(error.to_string()),
++            };
++            let key = super::impl_::resolve_cursor_key(&args);
++            super::impl_::overlay_glide_to(&key, sx as f64, sy as f64).await;
+             let dir_disp = direction.as_str();
+             let result = tokio::task::spawn_blocking(move || {
+-                crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
++                crate::input::mouse::post_wheel(root, sx, sy, ticks, horizontal)
+             })
+             .await;
+             return match result {
+                 Ok(Ok(())) => ToolResult::text(format!(
+-                    "✅ Scrolled {dir_disp} via SendInput wheel ({amount} tick(s)) at screen ({sx},{sy}) (desktop scope)."
++                    "✅ Scrolled {dir_disp} via PostMessage wheel ({amount} tick(s)) at screen ({sx},{sy}) (desktop scope)."
+                 )),
+                 Ok(Err(e)) => ToolResult::error(e.to_string()),
+@@ -168,4 +174,14 @@ impl Tool for ScrollTool {
+             );
+         }
++        if delivery.is_background() {
++            let point = admitted.as_ref().map(|el| el.center)
++                .map(|(x, y)| (x as f64, y as f64))
++                .or_else(|| super::impl_::keyboard_window_center(hwnd));
++            if let Some((x, y)) = point {
++                let key = super::impl_::resolve_cursor_key(&args);
++                super::impl_::pin_overlay_above(&key, hwnd);
++                super::impl_::overlay_glide_to(&key, x, y).await;
++            }
++        }
+         if let Some(idx) = elem_idx {
+             let prev_fg_addr = if delivery.is_background() {
+@@ -333,4 +349,7 @@ impl Tool for ScrollTool {
+             };
+             let dir_disp = direction.clone();
++            let key = super::impl_::resolve_cursor_key(&args);
++            super::impl_::pin_overlay_above(&key, hwnd);
++            super::impl_::overlay_glide_to(&key, cx as f64, cy as f64).await;
+             let tick_disp = ticks.abs();
+             let result = tokio::task::spawn_blocking({
+@@ -338,5 +357,5 @@ impl Tool for ScrollTool {
+                 move || {
+                     let _admission = &admitted;
+-                    crate::input::send_wheel_synthesized(cx, cy, ticks, horizontal)
++                    crate::input::mouse::post_wheel(hwnd, cx, cy, ticks, horizontal)
+                 }
+             })
+@@ -344,5 +363,5 @@ impl Tool for ScrollTool {
+             return match result {
+                 Ok(Ok(())) => ToolResult::text(format!(
+-                    "✅ Scrolled {dir_disp} via SendInput wheel ({tick_disp} tick(s)) at \
++                    "✅ Scrolled {dir_disp} via PostMessage wheel ({tick_disp} tick(s)) at \
+                      screen ({cx},{cy}) (delivery_mode:foreground)."
+                 )),

@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, string_length: usize, unicode_string: *const u16);
     fn CGEventCreateMouseEvent(source: *const c_void, mouse_type: u32, pos: CGPoint, button: u32) -> CGEventRef;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGGetDisplaysWithPoint(point: CGPoint, max: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
@@ -797,34 +798,55 @@ fn pointer_window(input: ForegroundInput<'_>, point: CGPoint) -> Result<PointerH
     Ok(PointerHit::Target)
 }
 
-pub(crate) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+pub(super) struct Pointer {
+    pid: i32,
+    pressed: bool,
+    point: CGPoint,
+}
+
+impl Pointer {
+    fn post(&self, kind: u32) -> Result<(), String> {
+        unsafe {
+            let event = CGEventCreateMouseEvent(std::ptr::null(), kind, self.point, K_CG_MOUSE_BUTTON_LEFT);
+            if event.is_null() { return Err("创建鼠标事件失败".into()); }
+            CGEventPostToPid(self.pid, event);
+            CFRelease(event);
+        }
+        Ok(())
+    }
+
+    pub(super) fn down(&mut self) -> Result<(), String> {
+        self.post(K_CG_EVENT_LEFT_MOUSE_DOWN)?;
+        self.pressed = true;
+        Ok(())
+    }
+
+    pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+        input.check()?;
+        self.point = CGPoint { x, y };
+        self.post(K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+    }
+
+    pub(super) fn up(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.pressed) { self.post(K_CG_EVENT_LEFT_MOUSE_UP)?; }
+        Ok(())
+    }
+}
+
+impl Drop for Pointer {
+    fn drop(&mut self) { let _ = self.up(); }
+}
+
+pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
     let point = CGPoint { x, y };
     check_pointer(input, point)?;
-    post_mouse(K_CG_EVENT_MOUSE_MOVED, point)
-}
-
-pub(crate) fn drag_path(input: ForegroundInput<'_>, path: &[(f64, f64)], hold_ms: Option<u64>) -> Result<(), String> {
-    let mut point = CGPoint { x: path[0].0, y: path[0].1 };
-    hover(input, point.x, point.y)?;
-    post_mouse(K_CG_EVENT_LEFT_MOUSE_DOWN, point)?;
-    let movement = super::drag_motion(path, hold_ms, |x, y| {
-        input.check()?;
-        point = CGPoint { x, y };
-        post_mouse(K_CG_EVENT_LEFT_MOUSE_DRAGGED, point)
-    });
-    movement.and(post_mouse(K_CG_EVENT_LEFT_MOUSE_UP, point))
-}
-
-fn post_mouse(kind: u32, point: CGPoint) -> Result<(), String> {
-    unsafe {
-        let mv = CGEventCreateMouseEvent(std::ptr::null(), kind, point, K_CG_MOUSE_BUTTON_LEFT);
-        if mv.is_null() {
-            return Err("创建鼠标事件失败".into());
-        }
-        CGEventPost(K_CG_SESSION_EVENT_TAP, mv);
-        CFRelease(mv);
+    let mut pid = input.target.pid as i32;
+    if input.target.is_desktop() && unsafe { AXUIElementGetPid(element_at(point)?.0, &mut pid) } != AX_SUCCESS {
+        return Err("无法定位虚拟光标下的应用".into());
     }
-    Ok(())
+    let pointer = Pointer { pid, point, pressed: false };
+    pointer.post(K_CG_EVENT_MOUSE_MOVED)?;
+    Ok(pointer)
 }
 
 pub(super) fn open_with(path: &str, name: &str) -> Result<String, String> {

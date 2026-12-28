@@ -59,7 +59,7 @@ pnpm run release                  # 打包安装程序
 
 若要把本地 Whisper 模型打进安装包，先运行 `sh scripts/fetch-voice-model.sh`（Windows 使用同名 PowerShell 脚本），再运行 `pnpm run release:offline`。默认安装包不附带语音密钥。
 
-macOS 首次运行 Tauri 开发或打包命令时会下载并校验 Cua Driver 0.73.7。离线时可提前运行 `sh scripts/fetch-cua-macos.sh /path/to/cua-driver-rs-0.73.7-darwin-universal.tar.gz`。桌面操作使用 Fairy 的辅助功能与屏幕录制权限。
+首次运行 Tauri 开发或打包命令会从固定版本的 Cua Driver 0.73.7 源码构建带有虚拟光标补丁的驱动。也可以在 `app` 目录下运行 `node scripts/build-cua.mjs /path/to/cua`，使用包含该版本的本地 Git 仓库。macOS 需要支持 Swift 6 的开发工具，桌面操作使用 Fairy 的辅助功能与屏幕录制权限。
 
 打 Windows 安装包前，还要运行 `scripts/fetch-runtime.ps1`，下载后台任务用的 Codex 运行时。
 
