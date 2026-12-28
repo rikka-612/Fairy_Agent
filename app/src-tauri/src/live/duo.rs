@@ -1,21 +1,28 @@
-//! Qwen Live. Only the conversation listens continuously. The operator gets
-//! the same audio on an idle turn, then keeps its connection for desktop frames.
+//! The microphone streams to ASR and, on idle turns, to the realtime operator.
+//! A separate Omni request handles each finished utterance alongside execution.
 use super::*;
+#[path = "chat.rs"]
+mod chat;
 use crate::live::settings::VideoKey;
 use realtime::{DirectCall, Socket};
 use tauri::AppHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 // Only the conversation sees a tentative transcript. It enters the operator's
 // history when the desktop accepts work, never for an ignored turn.
 pub(in crate::live::session) struct Pending {
     ticket: u64,
     pub(super) text: Option<String>,
+    details: String,
 }
 
 #[derive(Default)]
 pub(in crate::live) struct Duo {
     next: u64,
+    conversation: String,
+    cancelled_through: u64,
+    pub(in crate::live::session) waiting: Option<(u64, oneshot::Sender<String>)>,
     pub(in crate::live::session) pending: Option<Pending>,
     pub(in crate::live::session) queue: VecDeque<Utterance>,
     pub(in crate::live::session) facts: Vec<Value>,
@@ -71,6 +78,7 @@ struct Turn {
     // None means both models heard this turn, even if the first action
     // finished before the conversation responded.
     working: Option<u64>,
+    question: Option<u64>,
 }
 
 impl Session {
@@ -80,6 +88,29 @@ impl Session {
 
     pub(in crate::live) fn cancel_pending_voice(&mut self) {
         self.duo.pending = None;
+        self.duo.cancelled_through = self.duo.next;
+    }
+
+    pub(in crate::live) fn ask_user(&mut self, key: &str, question: &str) -> Option<oneshot::Receiver<String>> {
+        let run = self.running.as_ref()?;
+        run.operator?;
+        if run.key != key || run.stop.load(Ordering::SeqCst) { return None; }
+        let (tx, rx) = oneshot::channel();
+        self.duo.next += 1;
+        self.duo.waiting = Some((self.duo.next, tx));
+        self.phase = Some(Phase::Question);
+        self.question = question.to_owned();
+        Some(rx)
+    }
+
+    fn chat_context(&self) -> Value {
+        let mut context = self.desktop_context();
+        context["早先对话"] = json!(self.duo.conversation);
+        context["task_id"] = json!(self.working());
+        context["queued"] = json!(self.duo.queue.iter().map(|u|
+            json!({"task_id":u.operator.as_ref().map(|op|op.ticket), "用户原话":u.goal})
+        ).collect::<Vec<_>>());
+        context
     }
 
     pub(super) fn working(&self) -> Option<u64> {
@@ -88,14 +119,15 @@ impl Session {
             .as_ref()
             .map(|p| p.ticket)
             .or_else(|| self.inbox.as_ref()?.operator.as_ref().map(|o| o.ticket))
-            .or_else(|| self.running.as_ref()?.operator)
+            .or_else(|| self.running.as_ref().filter(|r| !r.stop.load(Ordering::SeqCst))?.operator)
     }
 
     fn begin_duo(&mut self) -> Turn {
         self.duo.next += 1;
-        let turn = Turn { ticket: self.duo.next, working: self.working() };
+        let turn = Turn { ticket: self.duo.next, working: self.working(),
+            question: self.duo.waiting.as_ref().map(|(id, _)| *id) };
         if turn.working.is_none() {
-            self.duo.pending = Some(Pending { ticket: turn.ticket, text: None });
+            self.duo.pending = Some(Pending { ticket: turn.ticket, text: None, details: String::new() });
         }
         Trace::session(self.id).event(
             "duo_input",
@@ -116,17 +148,36 @@ impl Session {
         if !self.duo.pending.as_ref().is_some_and(|p| p.ticket == turn.ticket) {
             return;
         }
-        self.duo.pending = None;
+        let details = self.duo.pending.take().unwrap().details;
         if calls.is_empty() {
             return;
         }
         self.submit(Utterance {
-            goal: text,
+            goal: text + &details,
             window: target,
             direct: calls,
             operator: Some(Operator { ticket: turn.ticket, socket }),
             ..Default::default()
         });
+    }
+
+    fn add_details(&mut self, id: u64, text: &str) -> bool {
+        if text.trim().is_empty() { return false; }
+        let detail = format!("\n用户补充　{text}");
+        if let Some(u) = self.inbox.iter_mut().chain(self.duo.queue.iter_mut())
+            .find(|u| u.operator.as_ref().is_some_and(|op| op.ticket == id)) {
+            u.goal.push_str(&detail);
+        } else if let Some(p) = self.duo.pending.as_mut().filter(|p| p.ticket == id) {
+            p.details.push_str(&detail);
+        } else if let Some(run) = self.running.as_mut()
+            .filter(|r| r.operator == Some(id) && !r.stop.load(Ordering::SeqCst)) {
+            run.details.push(text.to_owned());
+            self.goal.push_str(&detail);
+            self.duo.record(json!({"用户补充":text}));
+        } else {
+            return false;
+        }
+        true
     }
 
     fn control(&mut self, turn: Turn, text: &str, name: &str) -> bool {
@@ -135,6 +186,15 @@ impl Session {
             return false;
         }
         match name {
+            "forward_user_answer_to_operator" if !text.trim().is_empty() => {
+                let Some((_, tx)) = self.duo.waiting.take_if(|(id, _)| Some(*id) == turn.question) else {
+                    return false;
+                };
+                self.phase = Some(Phase::Running);
+                let question = std::mem::take(&mut self.question);
+                self.duo.record(json!({"操作端提问":question,"用户原话":text}));
+                return tx.send(text.to_owned()).is_ok();
+            }
             "stop" if self.working().is_some() => self.park(Phase::Cancelled),
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
@@ -164,6 +224,10 @@ fn tool(name: &str, description: &str) -> Value {
 
 fn operator_settings(scene: String, first: bool) -> Value {
     let mut tools = realtime::desktop_tools();
+    tools.push(json!({"type":"function","function":{
+        "name":"ask","description":"向用户提问，当前任务保持运行并等待用户的答复。返回用户原话。",
+        "parameters":{"type":"object","properties":{"question":{"type":"string","description":"给用户的问题"}},"required":["question"]}
+    }}));
     tools.push(if first {
         tool("ignore", "本句无需操作电脑。")
     } else {
@@ -171,7 +235,7 @@ fn operator_settings(scene: String, first: bool) -> Value {
     });
     realtime::visual_settings(
         format!(
-            "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。交流由聊天模型负责。你只通过工具行动，不回复用户。{}\n{}",
+            "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。交流由聊天模型负责。你只通过工具行动，可以用 ask 向用户提问。{}\n{}",
             realtime::POINTER,
             scene
         ),
@@ -195,6 +259,9 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
         format!("本轮工具回执　{}", state["输入记录（时间正序）"]),
         format!("当前窗口　{}", state["当前前台窗口"]),
     ];
+    if let Some(details) = state.get("用户补充") {
+        lines.push(format!("本轮用户补充　{details}"));
+    }
     realtime::desktop_lines(state, &mut lines);
     realtime::advice_lines(state, &mut lines);
     operator_settings(lines.join("\n"), false)
@@ -225,18 +292,24 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
         tools.extend([
             tool("stop", "停止正在判断或执行的任务，取消待执行任务。"),
             tool("update", "用用户本句原话更新当前任务，停止旧操作。"),
-            tool("append", "将用户本句原话追加为后续任务。"),
+            tool("append", "将用户本句原话排到队尾，作为一项独立任务。"),
+            json!({"type":"function","function":{"name":"add_details",
+                "description":"将用户本句原话补充到指定的当前任务或待办。保留该任务原有内容和进度。",
+                "parameters":{"type":"object","properties":{"task_id":{"type":"integer","description":"接收补充的任务编号"}},"required":["task_id"]}}}),
         ]);
-        "操作模型正在工作，听不到这句话。你可通过工具调度任务。"
+        if let Some(q) = context["waiting_for"].as_str().filter(|q| !q.is_empty()) {
+            tools.push(tool("forward_user_answer_to_operator", &format!(
+                "将用户本句原话交给执行端，作为用户本人对「{q}」的答复。此工具不会发送助手说的话。")));
+        }
+        "执行端正在工作，听不到对话。文字回复只给用户看，工具调用才会传到执行端。"
     } else {
         "本句同时发送给操作模型，由它独立决定是否行动。你不提交任务，尚无本轮操作回执。"
     };
-    let mut settings = realtime::voice_settings(tools);
-    settings["session"]["instructions"] = json!(format!(
-        "你是 Fairy 的聊天模型，负责与用户交流和整理记录。{mode} 口头答应不会执行操作。操作进展依据实际回执。\n{}",
-        dialogue_text(context)
-    ));
-    settings
+    let mut instructions = format!("你是 Fairy，负责和用户交谈、协调电脑任务。{mode}操作进展依据实际回执。\n{}", dialogue_text(context));
+    if busy {
+        instructions.push_str(&format!("\n当前任务编号　{}\n待办　{}", context["task_id"], context["queued"]));
+    }
+    json!({"session":{"instructions":instructions,"tools":tools}})
 }
 
 fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Option<String>, Vec<Value>) {
@@ -244,13 +317,19 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
     let mut dispatched = false;
     for call in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
         let name = call["name"].as_str().unwrap_or_default();
-        let handled = !dispatched && s.control(turn, text, name);
+        let handled = !dispatched && if name == "add_details" && turn.working.is_some() {
+            call["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|args| args["task_id"].as_u64()).is_some_and(|id| s.add_details(id, text))
+        } else {
+            s.control(turn, text, name)
+        };
         dispatched |= handled;
         receipts.push(realtime::output(&call["call_id"], &json!({"调度已受理":handled,"对应任务":turn.working})));
         Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"applied":handled}));
     }
     let reply = crate::llm::clean_reply(&realtime::message_text(output));
     if !reply.trim().is_empty() {
+        s.duo.conversation.push_str(&format!("Fairy　{reply}\n"));
         s.dialogue.last_reply = Some(reply.clone());
         s.feedback = reply.clone();
         return (Some(reply), receipts);
@@ -264,6 +343,7 @@ fn transcript(s: &mut Session, turn: Turn, text: &str) {
         json!({"bytes":text.len(),"shared":turn.working.is_none()}),
         || json!({"text":text}),
     );
+    s.duo.conversation.push_str(&format!("用户　{text}\n"));
     if let Some(pending) = s.duo.pending.as_mut().filter(|p| p.ticket == turn.ticket) {
         pending.text = Some(text.to_owned());
     }
@@ -383,30 +463,41 @@ pub(in crate::live) async fn organize(
     });
 }
 
+struct Transcription {
+    turn: Turn,
+    operator: Option<mpsc::UnboundedSender<Input>>,
+    chat: oneshot::Sender<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Voice {
-    turn: Option<Turn>,
-    // 16 kHz mono PCM. Keep the onset while the server detects speech.
-    prefix: VecDeque<(u64, Value)>,
+    turn: Option<(Turn, Value)>,
+    // Retain the onset while the transcription service detects speech.
+    prefix: VecDeque<(u64, Vec<u8>)>,
     bytes: u64,
+    pcm: Vec<u8>,
     stream: Option<mpsc::UnboundedSender<Input>>,
-    // The next VAD onset can supersede a chat reply before ASR arrives.
-    transcription: Option<(String, Turn, mpsc::UnboundedSender<Input>)>,
+    pending: std::collections::HashMap<String, Transcription>,
 }
 
 impl Voice {
-    pub(super) fn audio(&mut self, event: &Value, bytes: usize, speaking: bool) {
-        self.bytes += bytes as u64;
+    pub(super) fn audio(&mut self, event: &Value, pcm: &[u8], speaking: bool) {
+        self.bytes += pcm.len() as u64;
         if speaking {
+            self.pcm.extend_from_slice(pcm);
             if let Some(tx) = &self.stream {
                 let _ = tx.send(Input::Media(event.clone()));
             }
         } else {
-            self.prefix.push_back((self.bytes, event.clone()));
+            self.prefix.push_back((self.bytes, pcm.to_vec()));
             while self.prefix.front().is_some_and(|(end, _)| end + 32000 < self.bytes) {
                 self.prefix.pop_front();
             }
         }
+    }
+
+    pub(super) fn has_operator(&self) -> bool {
+        self.stream.is_some()
     }
 
     pub(super) fn image(&self, event: &Value) {
@@ -415,28 +506,27 @@ impl Voice {
         }
     }
 
-    pub(super) fn start(
-        &mut self,
-        app: &AppHandle,
-        session: u64,
-        key: &VideoKey,
-        context: &Value,
-        start_ms: u64,
-    ) -> Result<(), String> {
+    pub(super) fn start(&mut self, app: &AppHandle, session: u64, key: &VideoKey,
+        scene: &Value, start_ms: u64) -> Result<(), String> {
         let mut first = None;
         live::transact(app, session, |s| {
+            let mut context = s.chat_context();
+            context["foreground"] = scene["foreground"].clone();
             let turn = s.begin_duo();
-            self.turn = Some(turn);
             if turn.working.is_none() {
-                first = Some((turn, first_settings(context, &s.duo.facts)));
+                first = Some((turn, first_settings(scene, &s.duo.facts)));
             }
+            self.turn = Some((turn, context));
             Ok(())
         })?;
-        self.stream = None;
+        self.pcm.clear();
+        for (_, pcm) in self.prefix.drain(..).filter(|(end, _)| *end > start_ms * 32) {
+            self.pcm.extend_from_slice(&pcm);
+        }
         if let Some((turn, settings)) = first {
             let (tx, rx) = mpsc::unbounded_channel();
-            for (_, event) in self.prefix.drain(..).filter(|(end, _)| *end > start_ms * 32) {
-                let _ = tx.send(Input::Media(event));
+            if !self.pcm.is_empty() {
+                let _ = tx.send(Input::Media(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(&self.pcm)})));
             }
             self.stream = Some(tx);
             let key = key.clone();
@@ -447,12 +537,14 @@ impl Voice {
                 }
             });
         }
-        self.prefix.clear();
         Ok(())
     }
 
-    pub(super) fn commit(&mut self, frame: &mut OmniTurn) {
-        if let Some(tx) = self.stream.take() {
+    pub(super) fn commit(&mut self, app: &AppHandle, session: u64, key: &VideoKey,
+        frame: &mut OmniTurn, end_ms: Option<u64>) {
+        let Some((turn, mut context)) = self.turn.take() else { return };
+        let operator = self.stream.take();
+        if let Some(tx) = &operator {
             let _ = tx.send(Input::Commit(OmniTurn {
                 stopped: frame.stopped,
                 target: frame.target,
@@ -460,54 +552,47 @@ impl Voice {
                 read: frame.read.take(),
                 ..Default::default()
             }));
-            self.transcription = Some((frame.item.clone(), self.turn.unwrap(), tx));
         }
+        // A previous utterance may have added a queued task while this one
+        // was being spoken. Keep the task and question heard at voice onset.
+        if turn.working.is_some() {
+            use tauri::Manager;
+            let service = app.state::<live::Service>();
+            let host = service.0.lock().unwrap();
+            if let Some(s) = &host.session && s.id == session && s.working() == turn.working
+                && s.duo.waiting.as_ref().map(|(id, _)| *id) == turn.question
+            {
+                let mut latest = s.chat_context();
+                latest["foreground"] = context["foreground"].take();
+                context = latest;
+            }
+        }
+        let (chat, rx) = oneshot::channel();
+        self.pending.insert(frame.item.clone(), Transcription { turn, operator, chat });
+        let mut pcm = std::mem::take(&mut self.pcm);
+        if let Some(end) = end_ms {
+            pcm.truncate(pcm.len().saturating_sub(self.bytes.saturating_sub(end * 32) as usize));
+        }
+        chat::start(app, session, key, turn, context, chat::Input::Voice(pcm, rx), None);
     }
 
-    pub(super) fn transcription(&mut self, app: &AppHandle, session: u64, event: &Value) -> Result<(), String> {
-        if event["type"] != "conversation.item.input_audio_transcription.completed" {
-            return Ok(());
-        }
-        let text = event["transcript"].as_str().unwrap_or_default();
-        if self.transcription.as_ref().is_some_and(|(id, _, _)| event["item_id"] == *id) {
-            let (_, turn, tx) = self.transcription.take().unwrap();
-            live::transact(app, session, |s| {
-                transcript(s, turn, text);
-                Ok(())
-            })?;
-            let _ = tx.send(Input::Transcript(text.to_owned()));
-        } else if let Some(turn) = self.turn {
-            Trace::session(session).request(turn.ticket).record(
-                "input_received",
-                json!({"bytes":text.len(),"shared":false}),
-                || json!({"text":text}),
-            );
-        }
-        Ok(())
+    pub(super) fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
-    pub(super) fn reply(
-        &mut self,
-        app: &AppHandle,
-        session: u64,
-        id: &str,
-        text: &str,
-        output: &Value,
-    ) -> Result<(Option<String>, Vec<Value>), String> {
-        let mut result = (None, vec![]);
+    pub(super) fn transcription(&mut self, app: &AppHandle, session: u64,
+        item: &str, text: &str, speaking: bool) -> Result<(), String> {
+        let Some(job) = self.pending.remove(item) else { return Ok(()) };
         live::transact(app, session, |s| {
-            if s.microphone.as_deref() != Some(id) {
-                return Err("语音会话已结束".into());
-            }
-            s.speaking = false;
-            if let Some(turn) = self.turn.take() {
-                result = chat_result(s, turn, text, output);
-            }
+            s.speaking = speaking;
+            transcript(s, job.turn, text);
             Ok(())
         })?;
-        self.stream = None;
-        live::voice_reply(app, session, result.0.clone());
-        Ok(result)
+        if let Some(tx) = job.operator {
+            let _ = tx.send(Input::Transcript(text.to_owned()));
+        }
+        let _ = job.chat.send(text.to_owned());
+        Ok(())
     }
 }
 
@@ -524,9 +609,8 @@ pub(in crate::live) fn keyboard(
             return Err("请输入指令".into());
         }
         s.interactive = false;
+        let context = s.chat_context();
         let turn = s.begin_duo();
-        let mut context = s.desktop_context();
-        context["last_reply"] = json!(s.dialogue.last_reply);
         let facts = s.duo.facts.clone();
         transcript(s, turn, &text);
         prepared = Some((turn, context, facts));
@@ -561,38 +645,10 @@ pub(in crate::live) fn keyboard(
             let response = socket.visual_response().await?;
             apply_first(&app, session, turn, text.clone(), frame, socket, response)
         };
-        let chat = async {
-            let mut socket = realtime::connect(&key).await?;
-            let mut settings = chat_settings(&context, turn.working.is_some());
-            settings["session"]["turn_detection"] = Value::Null;
-            settings["session"]["input_audio_transcription"] = Value::Null;
-            socket.manual_turn(&settings, image.as_deref(), Some(&text)).await?;
-            let response = socket.visual_response().await?;
-            Trace::session(session).request(turn.ticket).record(
-                "omni_response",
-                json!({"source":"keyboard","status":response["status"],"usage":response["usage"]}),
-                || json!({"output":response["output"]}),
-            );
-            let mut reply = None;
-            live::transact(&app, session, |s| {
-                reply = chat_result(s, turn, &text, &response["output"]).0;
-                Ok(())
-            })?;
-            live::voice_reply(&app, session, reply);
-            Ok::<_, String>(())
-        };
-        tokio::join!(
-            async {
-                if let Err(error) = operator.await {
-                    failed(&app, session, turn, error);
-                }
-            },
-            async {
-                if let Err(error) = chat.await {
-                    live::voice_reply(&app, session, Some(error));
-                }
-            }
-        );
+        chat::start(&app, session, &key, turn, context.clone(), chat::Input::Keyboard(text.clone()), image.as_deref());
+        if let Err(error) = operator.await {
+            failed(&app, session, turn, error);
+        }
     });
     Ok(view)
 }
@@ -791,6 +847,63 @@ mod tests {
         for excluded in ["模型猜测", "已成功", "已画好", "desktop_request", "reply"] {
             assert!(!prompt.contains(excluded));
         }
+    }
+
+    #[test]
+    fn only_the_waiting_question_gets_the_users_own_answer() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let before = s.begin_duo();
+        let forward = "forward_user_answer_to_operator";
+        assert!(!chat_settings(&s.chat_context(), true).to_string().contains(forward));
+        let mut answer = s.ask_user(&run.key, "画在哪一边？").unwrap();
+        assert!(chat_settings(&s.chat_context(), true).to_string().contains(forward));
+        assert!(!s.control(before, "前一句", forward));
+        let clarify = s.begin_duo();
+        chat_result(&mut s, clarify, "你觉得呢？", &json!([{"type":"message","content":[{"text":"右边。"}]}]));
+        assert_eq!(s.view().question, "画在哪一边？");
+        let reply = s.begin_duo();
+        chat_result(&mut s, reply, "就左边吧", &json!([{"type":"function_call","name":forward,
+            "arguments":r#"{"answer":"右边"}"#}]));
+        assert_eq!(answer.try_recv().unwrap(), "就左边吧");
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        assert_eq!(s.view().phase, Some(Phase::Running));
+        assert!(!json!(s.duo.facts).to_string().contains("右边"));
+        let mut second = s.ask_user(&run.key, "画多大？").unwrap();
+        assert!(!s.control(clarify, "过期答复", forward));
+        let stop = s.begin_duo();
+        assert!(s.control(stop, "停一下", "stop"));
+        assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(s.dispatch_ready(&run.key).is_err());
+    }
+
+    #[test]
+    fn supplements_follow_the_target_id_without_creating_or_restarting_work() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        let photo = s.begin_duo();
+        assert!(s.control(photo, "然后找张照片", "append"));
+        let ticket = s.begin_duo();
+        assert!(s.control(ticket, "最后查车票", "append"));
+        let mut add = |id, text| {
+            let turn = s.begin_duo();
+            chat_result(&mut s, turn, text, &json!([{"type":"function_call","name":"add_details",
+                "arguments":json!({"task_id":id,"details":"模型的改写"}).to_string()}]));
+        };
+        add(ticket.ticket, "周六的");
+        add(photo.ticket, "要横版的");
+        add(first.ticket, "画一棵树");
+        assert_eq!(s.details(&run.key).unwrap(), ["画一棵树"]);
+        assert!(s.dispatch_ready(&run.key).unwrap());
+        assert_eq!(s.chat_context()["queued"][1]["task_id"], ticket.ticket);
+        s.finish(run, Ok(String::new()));
+        let next = s.poll().unwrap();
+        assert_eq!(next.goal, "然后找张照片\n用户补充　要横版的");
+        s.finish(next, Ok(String::new()));
+        let last = s.poll().unwrap();
+        assert_eq!(last.goal, "最后查车票\n用户补充　周六的");
+        s.finish(last, Ok(String::new()));
+        assert!(s.poll().is_none());
     }
 
     #[test]

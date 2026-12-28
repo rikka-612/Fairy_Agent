@@ -17,11 +17,11 @@ before(async () => {
 });
 after(async () => server?.close());
 
-function render(view = {}) {
+function render(view = {}, notice = "") {
   return renderToStaticMarkup(createElement(Bar, {
     view: {session:1, activity:"waiting",objective:"",phase:null,result:"",question:"",feedback:"",
       board:{version:0,marks:[]},...view},
-    tool:null, send:async()=>{}, side:"center",focus:0,escape:0,
+    tool:null, send:async()=>{}, side:"center",focus:0,escape:0,notice,
   }));
 }
 it("Live can wait after an answer and escapes screen text",()=>{
@@ -41,6 +41,9 @@ it("Live shows the executor's question and hides the old reply while handling th
   assert.match(pending,/等你回复/);
   assert.match(pending,/>回复<\/button>/);
   assert.doesNotMatch(render({...question, dispatch_held:true}),/用哪个账号？|>回复<\/button>/);
+  const chatting = render({...question, activity:"working"}, "有两个账号。");
+  assert.match(chatting,/用哪个账号？\n有两个账号。/);
+  assert.match(chatting,/停止任务/);
 });
 it("Live shows progress and stop without prompting for task permission",()=>{
   for (const phase of ["ready","running"]) {
@@ -63,7 +66,7 @@ it("Live does not listen by default and makes continuous dictation explicit",()=
     view:{session:1,activity:"waiting",objective:"",phase:null,result:"",feedback:"",question:"",board:{version:0,marks:[]}},
     tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
   }));
-  assert.match(renderSpeech({phase:"idle"}),/开启豆包实时转写，定稿后判断是否在对 Fairy 说话/);
+  assert.match(renderSpeech({phase:"idle"}),/开启麦克风，连续接收语音指令和对话/);
   const speaking=renderSpeech({phase:"recording",level:.65,partial:"请调整字号"});
   assert.match(speaking,/请调整字号/);
   assert.match(speaking,/关闭麦克风/);

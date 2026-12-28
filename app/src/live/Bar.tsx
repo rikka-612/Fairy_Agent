@@ -34,10 +34,11 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   const listening = voice && ["starting","recording","transcribing"].includes(voice.phase);
   const cancelSpeech=voice?.cancel;
   const micLabel=voice?.phase==="transcribing" ? "等待最后一句定稿" :
-    listening ? "关闭麦克风并提交最后一句" : "开启豆包实时转写，定稿后判断是否在对 Fairy 说话";
+    listening ? "关闭麦克风并提交最后一句" : "开启麦克风，连续接收语音指令和对话";
   useEffect(()=>{if (voice?.error) setError(voice.error);},[voice?.error]);
   const reply = view.feedback;
-  const message = error || notice || question || (working ? "" : reply);
+  const message = error || (question && notice && question !== notice
+    ? `${question}\n${notice}` : notice || question || (working ? "" : reply));
   const phase = view.phase;
   const outcome = phase==="done" ? "已完成" :
     phase==="failed" ? "执行失败" : "Fairy Live";

@@ -40,7 +40,19 @@ fn handshake(credential: &VideoKey) -> Result<tokio_tungstenite::tungstenite::ha
 }
 
 pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
-    let request = handshake(credential)?;
+    connect_for(credential, false).await
+}
+
+pub(super) async fn microphone(credential: &VideoKey) -> Result<Socket, String> {
+    connect_for(credential, credential.model == Video::Qwen).await
+}
+
+async fn connect_for(credential: &VideoKey, transcribe: bool) -> Result<Socket, String> {
+    let mut request = handshake(credential)?;
+    if transcribe {
+        *request.uri_mut() = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime"
+            .parse().map_err(|_| "千问转写地址无效")?;
+    }
     let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
     Ok(Socket { ws, isolated: false, items: Vec::new(), gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
@@ -485,6 +497,10 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
     let mut call = match item["name"].as_str().unwrap_or_default() {
+        "ask" => {
+            let question = args["question"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少问题")?;
+            DirectCall::new("ask", json!({"question":question}))
+        }
         "click" => {
             let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
             DirectCall::new("click", json!({"name":label}))
@@ -673,6 +689,9 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
 fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
     if let Some(s) = &host.session && let Some(run) = s.running.as_ref().filter(|r| r.key == key) {
+        if let Some(details) = s.details(key) {
+            state["用户补充"] = json!(details);
+        }
         if let Some(facts) = &run.facts {
             state["此前记录"] = json!(facts);
         } else {
@@ -772,6 +791,7 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
         "scroll" => format!("滚动 {}{}", args["direction"].as_str().unwrap_or_default(),
             args.get("amount").map(|v| format!(" {v} 格")).unwrap_or_default()),
         "switch_app" => format!("切换到 {}", args["app_name"]),
+        "ask" => format!("向用户提问 {}", args["question"]),
         "wait" => format!("等待 {} 毫秒", args["ms"]),
         _ => name.to_owned(),
     };
@@ -784,7 +804,7 @@ pub(crate) fn result_text(r: &Value) -> String {
     let text = r["result"].as_str().unwrap_or_default();
     let mut result = match r["ok"].as_bool() {
         Some(false) => format!("操作失败，{text}"),
-        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "wait" => text.to_owned(),
+        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "wait" || r["tool"] == "ask" => text.to_owned(),
         Some(true) if r["tool"] == "switch_app" => "已绑定窗口，前台可见".into(),
         Some(true) => "输入已发送".into(),
         None => text.to_owned(),
@@ -1294,7 +1314,9 @@ impl DirectCall {
         trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
         let mut takeover = None;
-        let result = if self.name == "wait" {
+        let result = if self.name == "ask" {
+            live::ask(app, key, self.args["question"].as_str().unwrap()).await
+        } else if self.name == "wait" {
             let ms = self.args["ms"].as_u64().unwrap();
             match wait_for_frame(ms, stop, async {
                 match &mut desktop.parallel {

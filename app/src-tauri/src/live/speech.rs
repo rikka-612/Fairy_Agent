@@ -513,7 +513,7 @@ pub(crate) async fn omni(
     use futures_util::StreamExt;
     use tauri::Manager;
 
-    let mut socket = realtime::connect(&key).await?;
+    let mut socket = realtime::microphone(&key).await?;
     let mut duo = (key.model == live::settings::Video::Qwen).then(duo::Voice::default);
     let mut scene = Value::Null;
     let send = |e| events.send(e).map_err(|_| "语音输入窗口已关闭");
@@ -532,10 +532,8 @@ pub(crate) async fn omni(
     let mut refresh = true;
 
     loop {
-        // Omni takes the instructions at voice onset, before speech_started is delivered.
+        // The idle operator gets the scene as soon as speech begins.
         let changed = service.1.notified();
-        // Qwen snapshots tools at the next speech onset. That can precede
-        // response.done for the previous utterance.
         if refresh && (turn.item.is_empty() || duo.is_some() && !turn.speaking) && !closing {
             refresh = false;
             let (mut context, busy) = {
@@ -555,23 +553,26 @@ pub(crate) async fn omni(
             if !history.earlier.is_empty() {
                 context["早先对话"] = json!(history.earlier);
             }
-            let (next, settings) = if duo.is_some() {
-                let update = duo::chat_settings(&context,busy);
-                (update["session"]["instructions"].as_str().unwrap().to_owned(), Some(update))
+            if duo.is_some() {
+                if revision == 0 {
+                    socket.send_event(&json!({"type":"session.update","session":{
+                        "modalities":["text"],"input_audio_format":"pcm","sample_rate":16000,
+                        "input_audio_transcription":{},"turn_detection":{"type":"server_vad"}
+                    }})).await?;
+                    revision += 1;
+                }
             } else {
-                (omni_instructions(&context), None)
-            };
-            if instructions != next {
-                let mut update = settings.unwrap_or_else(|| if instructions.is_empty() {
-                    omni_settings()
-                } else { json!({"type":"session.update"}) });
-                instructions = next;
-                update["session"]["instructions"] = json!(instructions);
-                socket.send_event(&update).await?;
-                revision += 1;
-                names = realtime::name_counts(&context);
-                log.event("omni_context", json!({"model":key.model.id(),"recording":id,"revision":revision,
-                    "names":names,"busy":busy,"tools":update["session"]["tools"].as_array().map(Vec::len)}));
+                let next = omni_instructions(&context);
+                if instructions != next {
+                    let mut update = if instructions.is_empty() { omni_settings() } else { json!({"type":"session.update"}) };
+                    instructions = next;
+                    update["session"]["instructions"] = json!(instructions);
+                    socket.send_event(&update).await?;
+                    revision += 1;
+                    names = realtime::name_counts(&context);
+                    log.event("omni_context", json!({"model":key.model.id(),"recording":id,"revision":revision,
+                        "names":names,"busy":busy,"tools":update["session"]["tools"].as_array().map(Vec::len)}));
+                }
             }
             scene = context;
         }
@@ -588,20 +589,25 @@ pub(crate) async fn omni(
                     Some(pcm) => pcm,
                     None => {
                         closing = true;
-                        if turn.item.is_empty() { break; }
+                        if turn.item.is_empty() && !duo.as_ref().is_some_and(duo::Voice::is_pending) { break; }
                         if !turn.speaking { continue; }
                         // Let server VAD finalize the last utterance when the microphone stops.
                         vec![0; 32000]
                     }
                 };
                 let audio_event = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(&pcm)});
-                if let Some(voice) = &mut duo { voice.audio(&audio_event, pcm.len(), turn.speaking); }
+                if let Some(voice) = &mut duo { voice.audio(&audio_event, &pcm, turn.speaking); }
                 socket.send_event(&audio_event).await?;
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame {
                     let started = Instant::now();
                     let front = crate::computer::live_front();
                     let vision = live::vision(app);
+                    if let Some(v) = &vision { v.pulse(false); }
+                    if duo.as_ref().is_some_and(|voice| !voice.has_operator()) {
+                        next_frame = Instant::now() + std::time::Duration::from_secs(1);
+                        continue;
+                    }
                     let attempt = (|| {
                         let w = front.ok_or("没有前台窗口")?;
                         let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w)?;
@@ -625,7 +631,7 @@ pub(crate) async fn omni(
                         let capture_ms = started.elapsed().as_millis();
                         let image_event = json!({"type":"input_image_buffer.append","image":frame});
                         if let Some(voice) = &duo { voice.image(&image_event); }
-                        socket.send_event(&image_event).await?;
+                        else { socket.send_event(&image_event).await?; }
                         turn.frames_sent += 1;
                         log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),
                             "target":trace::window(Some(w)),"dimensions":original.dimensions(),
@@ -647,14 +653,22 @@ pub(crate) async fn omni(
             fields["names"] = names.clone();
             log.record("omni_response", fields, || json!({"output":response["output"]}));
         }
-        if let Some(voice) = &mut duo {
-            voice.transcription(app, session, &event)?;
+        if let Some(voice) = &mut duo
+            && event["type"] == "conversation.item.input_audio_transcription.completed"
+        {
+            let item = event["item_id"].as_str().unwrap_or_default();
+            let text = event["transcript"].as_str().unwrap_or_default();
+            voice.transcription(app, session, item, text, turn.speaking)?;
+            send(Event::Final(text.to_owned()))?;
+            if item == turn.item { turn = OmniTurn::default(); }
+            if closing && !turn.speaking && !voice.is_pending() { break; }
+            continue;
         }
         let finished = turn.receive(&event)?;
         match event["type"].as_str().unwrap_or_default() {
             "error" => log.record("omni_receipt_rejected", json!({}), || event["error"].clone()),
             "session.updated" => ready = true,
-            "conversation.item.created" => history.created(&event["item"]),
+            "conversation.item.created" if duo.is_none() => history.created(&event["item"]),
             "input_audio_buffer.speech_started" => {
                 // Qwen retires outstanding call IDs at voice onset. Drop only the
                 // reply listeners. Desktop actions still record their actual results.
@@ -680,13 +694,14 @@ pub(crate) async fn omni(
                     turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame, std::mem::take(&mut last_frame)));
                 }
                 if let Some(voice) = &mut duo {
-                    voice.commit(&mut turn);
+                    voice.commit(app, session, &key, &mut turn, event["audio_end_ms"].as_u64());
                     refresh = true;
                 }
                 log.event("omni_speech_stopped", json!({"item":turn.item,"frames_sent":turn.frames_sent,
                     "frame_skips":turn.frame_skips,"target":trace::window(turn.target)}));
             }
-            "conversation.item.input_audio_transcription.delta" if event["item_id"] == turn.item => {
+            "conversation.item.input_audio_transcription.delta" | "conversation.item.input_audio_transcription.text"
+                if event["item_id"] == turn.item => {
                 let text = format!("{}{}",event["text"].as_str().unwrap_or_default(),event["stash"].as_str().unwrap_or_default());
                 if duo.is_none() { live::speech_partial(app,session,id,&text); }
                 send(Event::Partial(text))?;
@@ -694,22 +709,6 @@ pub(crate) async fn omni(
             _ => {}
         }
         if !finished { continue; }
-        if let Some(voice) = &mut duo {
-            let text = turn.transcript.take().unwrap_or_default();
-            send(Event::Final(text.clone()))?;
-            let response = turn.response.take().unwrap_or_default();
-            let (reply, receipts) = voice.reply(app, session, id, &text, &response["output"])?;
-            for receipt in receipts {
-                socket.send_event(&receipt).await?;
-            }
-            for item in history.finish(&text, reply.as_deref().unwrap_or_default()) {
-                socket.send_event(&json!({"type":"conversation.item.delete","item_id":item})).await?;
-            }
-            if closing { break; }
-            turn = OmniTurn::default();
-            refresh = true;
-            continue;
-        }
         let (mut decisions, receipts) = turn.response.as_ref().map(|r| omni_output(&r["output"])).unwrap_or_default();
         for d in &mut decisions {
             for call in &mut d.direct {

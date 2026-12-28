@@ -534,7 +534,28 @@ pub(crate) fn scrolled(app: &AppHandle, key: &str, window: computer::WindowTarge
     }
 }
 
+// A live question belongs to the running task. Stopping it drops the sender.
+pub(crate) async fn ask(app: &AppHandle, key: &str, question: &str) -> Result<Option<String>, String> {
+    let mut answer = None;
+    if !update_run(app, key, |s| answer = s.ask_user(key, question)) {
+        return Err("任务已结束".into());
+    }
+    let Some(answer) = answer else { return Ok(None) };
+    Trace::run(Some(key)).record("live_ask", json!({}), || json!({"question":question}));
+    answer.await.map(Some).map_err(|_| "任务已停止".into())
+}
+
+pub(crate) fn task_details(app: &AppHandle, key: &str) -> Option<String> {
+    let service = app.state::<Service>();
+    let host = service.0.lock().unwrap();
+    Some(host.session.as_ref()?.details(key)?.join("\n"))
+}
+
 pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if ok.is_none() && let Some(v) = vision(app) {
+        v.mark_step();
+    }
     update_run(app, key, |s| s.step(key, label, ok));
 }
 

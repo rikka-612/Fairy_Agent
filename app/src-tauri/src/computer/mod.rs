@@ -1747,6 +1747,9 @@ async fn execute_loop(
                 checkpoint.requested = true;
                 checkpoint.memory.project(&mut input, trace);
                 checkpoint.context.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
+                if let Some(details) = crate::live::task_details(app, task_id) {
+                    input.push(json!({"role":"user","content":format!("用户补充原话\n{details}")}));
+                }
             }
             let menu = if is_live {
                 live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
@@ -2614,13 +2617,21 @@ async fn execute_loop(
                             if !question.is_empty() {
                                 trace.record("tool_awaiting_user", json!({"id": c.id, "tool": c.name}),
                                     || json!({"question": question}));
-                                checkpoint.question = Some(question.to_owned());
-                                terminal(true, question);
-                                step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
-                                finish_step(true, 0);
-                                return Ok(question.to_owned());
+                                let asked = std::time::Instant::now();
+                                if let Some(answer) = crate::live::ask(app, task_id, question).await? {
+                                    paused += asked.elapsed();
+                                    last_obs = None;
+                                    (true, answer)
+                                } else {
+                                    checkpoint.question = Some(question.to_owned());
+                                    terminal(true, question);
+                                    step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
+                                    finish_step(true, 0);
+                                    return Ok(question.to_owned());
+                                }
+                            } else {
+                                (false, "请明确需要用户回答的问题。".into())
                             }
-                            (false, "请明确需要用户回答的问题。".into())
                         }
                         "ask_user" if personal => {
                             last_obs = None;

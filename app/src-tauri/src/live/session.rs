@@ -105,6 +105,7 @@ pub(super) mod speech;
 pub(super) struct InFlight {
     operator: Option<u64>,
     facts: Option<Vec<serde_json::Value>>,
+    details: Vec<String>,
     key: String,
     user_turns: usize,
     stop: Arc<AtomicBool>,
@@ -242,7 +243,7 @@ impl Session {
         }
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        self.running = Some(InFlight { operator: input.operator.as_ref().map(|o| o.ticket), facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone() });
+        self.running = Some(InFlight { details: Vec::new(), operator: input.operator.as_ref().map(|o| o.ticket), facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone() });
         super::Trace::run(Some(&key)).record("run_scheduled",
             json!({"direct":!input.direct.is_empty(),"target":super::trace::window(input.window)}),
             || json!({"input":self.goal}));
@@ -254,13 +255,14 @@ impl Session {
     }
 
     fn interrupt(&mut self) {
+        self.duo.waiting = None;
         if let Some(run) = &self.running { run.stop.store(true, Ordering::SeqCst); }
     }
 
     fn park(&mut self, phase: Phase) {
         self.interrupt();
         self.inbox = None;
-        self.duo.pending = None;
+        self.cancel_pending_voice();
         self.duo.queue.clear();
         self.feedback.clear();
         self.question.clear();
@@ -279,6 +281,11 @@ impl Session {
     pub fn observed(&mut self, key: &str, name: &str) {
         if self.matches_run(key) && !name.is_empty() { self.foreground = name.into(); }
     }
+    pub(super) fn details(&self, key: &str) -> Option<&[String]> {
+        let run = self.running.as_ref().filter(|run| run.key == key)?;
+        (!run.details.is_empty()).then_some(&run.details)
+    }
+
     pub fn matches_run(&self, key: &str) -> bool {
         self.running.as_ref().is_some_and(|r| r.key == key)
     }
@@ -309,6 +316,7 @@ impl Session {
     pub fn finish(&mut self, run: Run, outcome: Result<String, String>) {
         if !self.matches_run(&run.key) { return; }
         self.running = None;
+        self.duo.waiting = None;
         let status = run.status(&outcome);
         let mut checkpoint = run.checkpoint;
         self.visited = std::mem::take(&mut checkpoint.visited);
