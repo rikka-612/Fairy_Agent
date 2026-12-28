@@ -499,6 +499,9 @@ impl Vision {
                 else { return Ok(None) };
             // Name matching can suggest a double-click. A right_click is one press.
             if call.name == "right_click" { click.remove("count"); }
+            // The inferred count describes mouse presses, not repetitions of a control action.
+            #[cfg(windows)]
+            if let Some(count) = click.remove("count") { click.insert("mouse_count".into(), count); }
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
@@ -516,7 +519,7 @@ impl Vision {
                 super::ForegroundInput { target, stop }.check()?;
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::ax_press(bar, &button, "invoke")
+                    platform::ax_press(bar, &button, "invoke", true)
                         .map(|_| format!("已调用任务栏按钮「{}」", button.label))
                         .map_err(|err| err.tool_output().1)
                 }).await.map_err(|e| e.to_string())?;

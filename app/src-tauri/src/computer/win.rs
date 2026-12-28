@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW,
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, UIA_LegacyIAccessiblePatternId,
     IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_PATTERN_ID,
     UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
@@ -685,18 +686,20 @@ pub(super) fn tab_summary(target: WindowTarget) -> Option<String> {
 pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observation, String> {
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
-        UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
+        UIA_LegacyIAccessibleDefaultActionPropertyId, UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
     };
     let mut obs = Observation::window(target)?;
     obs.elements = with_uia(|uia| unsafe {
         let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
         let cache = uia.CreateCacheRequest()?;
         for field in [UIA_NamePropertyId, UIA_LocalizedControlTypePropertyId, UIA_BoundingRectanglePropertyId,
-            UIA_IsOffscreenPropertyId] {
+            UIA_IsOffscreenPropertyId, UIA_LegacyIAccessibleDefaultActionPropertyId] {
             cache.AddProperty(field)?;
         }
         cache.AddPattern(UIA_ExpandCollapsePatternId)?;
         cache.AddPattern(UIA_InvokePatternId)?;
+        cache.AddPattern(UIA_TogglePatternId)?;
+        cache.AddPattern(UIA_LegacyIAccessiblePatternId)?;
         let items = root.FindAllBuildCache(TreeScope_Descendants, &uia.ControlViewCondition()?, &cache)?;
         Ok((0..items.Length()?).filter_map(|i| {
             let el = items.GetElement(i).ok()?;
@@ -705,7 +708,14 @@ pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observa
             let frame = screen_rect_to_norm(obs.geometry.rect, (b.left.into(), b.top.into(),
                 (b.right - b.left).into(), (b.bottom - b.top).into()))?;
             let mut actions = Vec::new();
-            if el.GetCachedPattern(UIA_InvokePatternId).is_ok() { actions.push("invoke".into()); }
+            if el.GetCachedPattern(UIA_InvokePatternId).is_ok()
+                || el.GetCachedPattern(UIA_TogglePatternId).is_ok()
+                || el.GetCachedPattern(UIA_LegacyIAccessiblePatternId)
+                    .and_then(|p| p.cast::<IUIAutomationLegacyIAccessiblePattern>()?.CachedDefaultAction())
+                    .is_ok_and(|action| !action.is_empty())
+            {
+                actions.push("invoke".into());
+            }
             if el.GetCachedPattern(UIA_ExpandCollapsePatternId).is_ok() { actions.push("expand".into()); }
             Some(UiElement {
                 id: i as usize + 1, role: el.CachedLocalizedControlType().ok()?.to_string(),
@@ -745,18 +755,108 @@ fn uia_info(find: impl FnOnce(&IUIAutomation) -> Option<IUIAutomationElement>) -
     with_uia(|uia| Ok(find(uia).map(|el| (element_role(&el), element_label(&el))))).ok().flatten()
 }
 
+enum PrimaryAction {
+    Invoke(IUIAutomationInvokePattern),
+    Toggle(IUIAutomationTogglePattern),
+    Legacy(IUIAutomationLegacyIAccessiblePattern),
+}
+
+impl PrimaryAction {
+    fn for_element(el: &IUIAutomationElement) -> Option<Self> {
+        unsafe {
+            if let Ok(pattern) = el.GetCurrentPattern(UIA_InvokePatternId) {
+                return pattern.cast().ok().map(Self::Invoke);
+            }
+            if let Ok(pattern) = el.GetCurrentPattern(UIA_TogglePatternId) {
+                return pattern.cast().ok().map(Self::Toggle);
+            }
+            // A LegacyIAccessible provider can also describe static text with no action.
+            let legacy = el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId).ok()?
+                .cast::<IUIAutomationLegacyIAccessiblePattern>().ok()?;
+            (!legacy.CurrentDefaultAction().ok()?.is_empty()).then_some(Self::Legacy(legacy))
+        }
+    }
+
+    fn execute(self, uia: &IUIAutomation, el: &IUIAutomationElement, foreground: bool) -> windows::core::Result<()> {
+        use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
+        unsafe {
+            match self {
+                Self::Invoke(pattern) => pattern.Invoke(),
+                Self::Toggle(pattern) => pattern.Toggle(),
+                Self::Legacy(pattern) => {
+                    // UIA's bridge can advertise "Press" without a backing MSAA object.
+                    // GetIAccessible returns S_OK with a null pointer for these providers.
+                    if foreground && el.CurrentControlType()? == UIA_ButtonControlTypeId
+                        && pattern.GetIAccessible().is_err_and(|e| e.code().is_ok())
+                        && el.CurrentIsKeyboardFocusable()?.as_bool()
+                    {
+                        return activate_button(uia, el);
+                    }
+                    pattern.DoDefaultAction()
+                }
+            }
+        }
+    }
+}
+
+// Address the button's own input window. Never send a global Enter.
+fn activate_button(uia: &IUIAutomation, el: &IUIAutomationElement) -> windows::core::Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, WM_KEYDOWN, WM_KEYUP};
+    unsafe {
+        el.SetFocus()?;
+        let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(0, &mut gui)?;
+        let window = gui.hwndFocus;
+        if window.0.is_null() || window_pid(window) != el.CurrentProcessId()? as u32
+            || !uia.CompareElements(&uia.GetFocusedElement()?, el)?.as_bool()
+        {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "目标按钮未获得焦点，未发送激活消息"));
+        }
+        let enter = 0x0D;
+        let down = 1 | (MapVirtualKeyW(enter, MAPVK_VK_TO_VSC_EX) << 16);
+        PostMessageW(Some(window), WM_KEYDOWN, WPARAM(enter as usize), LPARAM(down as isize))?;
+        PostMessageW(Some(window), WM_KEYUP, WPARAM(enter as usize), LPARAM((down | 0xC0000000) as i32 as isize))
+    }
+}
+
+// A click-through overlay may win UIA hit testing while Windows routes input
+// to the window underneath. In that case look inside the actual recipient.
+fn point_element(uia: &IUIAutomation, point: POINT) -> Option<IUIAutomationElement> {
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+    };
+    unsafe {
+        let hit = WindowFromPoint(point);
+        let el = uia.ElementFromPoint(point).ok()?;
+        if window_pid(hit) == el.CurrentProcessId().ok()? as u32 { return Some(el); }
+
+        let root = uia.ElementFromHandle(GetAncestor(hit, GA_ROOT)).ok()?;
+        let cache = uia.CreateCacheRequest().ok()?;
+        cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
+        cache.AddProperty(UIA_IsOffscreenPropertyId).ok()?;
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &uia.ControlViewCondition().ok()?, &cache).ok()?;
+        // A container can be a later sibling of the button that it surrounds.
+        (0..items.Length().ok()?).rev().filter_map(|i| {
+            let item = items.GetElement(i).ok()?;
+            let r = item.CachedBoundingRectangle().ok()?;
+            if point.x < r.left || point.x >= r.right || point.y < r.top || point.y >= r.bottom
+                || item.CachedIsOffscreen().ok()?.as_bool() { return None; }
+            Some((u64::from(r.right.abs_diff(r.left)) * u64::from(r.bottom.abs_diff(r.top)), item))
+        }).min_by_key(|(area, _)| *area).map(|(_, item)| item)
+    }
+}
+
 // A text child and its actionable parent are the same click target. Use
 // the same UIA identity for matching and invoking the control.
-fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<IUIAutomationElement> {
+fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<(IUIAutomationElement, Option<PrimaryAction>)> {
     use windows::Win32::UI::Accessibility::UIA_SplitButtonControlTypeId;
     unsafe {
-        let mut el = uia.ElementFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }).ok()?;
+        let mut el = point_element(uia, POINT { x: x.round() as i32, y: y.round() as i32 })?;
         loop {
             if el.CurrentControlType().ok()? == UIA_SplitButtonControlTypeId { return None; }
-            let invoke = el.GetCurrentPattern(UIA_InvokePatternId).is_ok();
-            let expand = el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok();
-            if invoke || expand || el.GetCurrentPattern(UIA_TogglePatternId).is_ok()
-                || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some(el); }
+            let action = PrimaryAction::for_element(&el);
+            if action.is_some() || el.GetCurrentPattern(UIA_ExpandCollapsePatternId).is_ok()
+                || el.GetCurrentPattern(UIA_SelectionItemPatternId).is_ok() { return Some((el, action)); }
             el = distinct_neighbor(uia, &el, uia.ControlViewWalker().ok()?.GetParentElement(&el))?;
         }
     }
@@ -764,8 +864,8 @@ fn click_owner(uia: &IUIAutomation, (x, y): (f64, f64)) -> Option<IUIAutomationE
 
 pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
     with_uia(|uia| unsafe {
-        let Some(a) = click_owner(uia, a) else { return Ok(false) };
-        let Some(b) = click_owner(uia, b) else { return Ok(false) };
+        let Some((a, _)) = click_owner(uia, a) else { return Ok(false) };
+        let Some((b, _)) = click_owner(uia, b) else { return Ok(false) };
         Ok(uia.CompareElements(&a, &b)?.as_bool())
     }).unwrap_or(false)
 }
@@ -781,7 +881,7 @@ pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {
 
 pub(super) fn control_at(x: f64, y: f64) -> Option<(String, String)> {
     let point = POINT { x: x.round() as i32, y: y.round() as i32 };
-    uia_info(|uia| unsafe { uia.ElementFromPoint(point).ok() })
+    uia_info(|uia| point_element(uia, point))
 }
 
 pub(super) fn verify_hit(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
@@ -1457,7 +1557,6 @@ fn resolve_uia(uia: &IUIAutomation, hwnd: isize, snapshot: &UiElement) -> Result
 }
 
 const UIA_ACTIONS: &[(UIA_PATTERN_ID, &[&str])] = &[
-    (UIA_InvokePatternId, &["invoke"]),
     (UIA_TogglePatternId, &["toggle"]),
     (UIA_SelectionItemPatternId, &["select"]),
     (UIA_ExpandCollapsePatternId, &["expand", "collapse"]),
@@ -1465,17 +1564,19 @@ const UIA_ACTIONS: &[(UIA_PATTERN_ID, &[&str])] = &[
 ];
 
 fn uia_actions(element: &IUIAutomationElement) -> Vec<String> {
-    UIA_ACTIONS.iter().filter(|(pattern, _)| unsafe { element.GetCurrentPattern(*pattern) }.is_ok())
-        .flat_map(|(_, actions)| actions.iter().map(|name| (*name).to_owned()))
-        .collect()
+    let mut actions = Vec::new();
+    if PrimaryAction::for_element(element).is_some() { actions.push("invoke".to_owned()); }
+    for &(pattern, names) in UIA_ACTIONS {
+        if unsafe { element.GetCurrentPattern(pattern) }.is_ok() {
+            actions.extend(names.iter().map(|name| (*name).to_owned()));
+        }
+    }
+    actions
 }
 
 pub(crate) fn ax_press(
-    target: WindowTarget, snapshot: &UiElement, action: &str,
+    target: WindowTarget, snapshot: &UiElement, action: &str, foreground: bool,
 ) -> Result<Effect, ActionResult> {
-    let Some((pattern, _)) = UIA_ACTIONS.iter().find(|(_, names)| names.contains(&action)) else {
-        return Err(ActionResult::refused(Reason::InvalidArguments, "未知 UIA 控件动作"));
-    };
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()
             .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
@@ -1483,8 +1584,16 @@ pub(crate) fn ax_press(
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e.to_string()))?;
             let element = resolve_uia(&uia, target.id as isize, snapshot)?;
-            let pattern = element.GetCurrentPattern(*pattern)
-                .map_err(|_| ActionResult::refused(Reason::BackgroundUnsupported, "控件当前不支持该动作，请重新 observe"))?;
+            let unsupported = || ActionResult::refused(Reason::BackgroundUnsupported, "控件当前不支持该动作，请重新 observe");
+            if action == "invoke" {
+                PrimaryAction::for_element(&element).ok_or_else(unsupported)?.execute(&uia, &element, foreground)
+                    .map_err(|e| ActionResult::uncertain(e.to_string()))?;
+                return Ok(Effect::Unverifiable);
+            }
+            let Some((pattern, _)) = UIA_ACTIONS.iter().find(|(_, names)| names.contains(&action)) else {
+                return Err(ActionResult::refused(Reason::InvalidArguments, "未知 UIA 控件动作"));
+            };
+            let pattern = element.GetCurrentPattern(*pattern).map_err(|_| unsupported())?;
             execute_pattern(&element, &pattern, action).map_err(|e| ActionResult::uncertain(e.to_string()))
         })();
         CoUninitialize();
@@ -1497,10 +1606,6 @@ fn execute_pattern(
 ) -> windows::core::Result<Effect> {
     unsafe {
         match action {
-            "invoke" => {
-                pattern.cast::<IUIAutomationInvokePattern>()?.Invoke()?;
-                Ok(Effect::Unverifiable)
-            }
             "toggle" => {
                 let toggle = pattern.cast::<IUIAutomationTogglePattern>()?;
                 let before = toggle.CurrentToggleState().ok();
@@ -1651,23 +1756,22 @@ fn window_text(target: WindowTarget, max: usize, document_only: bool) -> Result<
     }
 }
 
-pub(super) async fn click(input: ForegroundInput<'_>, window: isize, x: f64, y: f64, button: &str, count: u32, hold: Option<Duration>) -> Result<(), String> {
+pub(super) async fn click(
+    input: ForegroundInput<'_>, window: isize, (x, y): (f64, f64),
+    button: &str, count: u32, hold: Option<Duration>, primary: bool,
+) -> Result<(), String> {
     let still_at_point = || {
         if check_pointer(input, x, y, true)? != window {
             return Err("落点窗口已变化".to_owned());
         }
         Ok(())
     };
-    // Controls with an Invoke provider can accept a click without processing
-    // window mouse messages. Once invoked, never send a second click.
-    if button == "left" && count == 1 && hold.is_none() {
+    // A control action consumes the whole click. Never follow it with mouse messages.
+    if primary {
         still_at_point()?;
-        let invoked = with_uia(|uia| unsafe {
-            let Some(el) = click_owner(uia, (x, y)) else { return Ok(false) };
-            let pattern = el.GetCurrentPattern(UIA_InvokePatternId)
-                .and_then(|p| p.cast::<IUIAutomationInvokePattern>());
-            let Ok(pattern) = pattern else { return Ok(false) };
-            pattern.Invoke()?;
+        let invoked = with_uia(|uia| {
+            let Some((el, Some(action))) = click_owner(uia, (x, y)) else { return Ok(false) };
+            action.execute(uia, &el, true)?;
             Ok(true)
         }).map_err(|e| e.to_string())?;
         if invoked { return Ok(()); }
