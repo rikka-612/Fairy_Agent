@@ -815,12 +815,6 @@ impl Pointer {
         Ok(())
     }
 
-    pub(super) fn down(&mut self) -> Result<(), String> {
-        self.post(K_CG_EVENT_LEFT_MOUSE_DOWN)?;
-        self.pressed = true;
-        Ok(())
-    }
-
     pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
         input.check()?;
         self.point = CGPoint { x, y };
@@ -835,6 +829,13 @@ impl Pointer {
 
 impl Drop for Pointer {
     fn drop(&mut self) { let _ = self.up(); }
+}
+
+pub(super) fn begin_drag(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
+    let mut pointer = hover(input, x, y)?;
+    pointer.post(K_CG_EVENT_LEFT_MOUSE_DOWN)?;
+    pointer.pressed = true;
+    Ok(pointer)
 }
 
 pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {

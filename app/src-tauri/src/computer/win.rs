@@ -17,6 +17,15 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+    POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
+use windows::Win32::UI::Input::Pointer::{
+    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_INFO, POINTER_TOUCH_INFO,
+};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
@@ -30,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClassNameW, GetClientRect,
     GetWindow, IsChild, PostMessageW, SetForegroundWindow, ShowWindow, WindowFromPoint, WM_NULL,
     CS_DBLCLKS, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
-    GW_OWNER, WM_MOUSEMOVE,
+    GW_OWNER, PT_TOUCH, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_MOUSEMOVE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -1118,13 +1127,6 @@ impl Pointer {
         Ok(())
     }
 
-    pub(super) fn down(&mut self) -> Result<(), String> { self.press(WM_LBUTTONDOWN, 1, WM_LBUTTONUP) }
-
-    pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
-        check_pointer(input, x, y, false)?;
-        self.move_to(x, y, 1)
-    }
-
     pub(super) fn up(&mut self) -> Result<(), String> {
         if let Some(up) = self.release.take() { self.post(up, 0)?; }
         Ok(())
@@ -1137,9 +1139,132 @@ impl Drop for Pointer {
 
 pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Pointer, String> {
     let window = check_pointer(input, x, y, false)?;
+    hover_at(window, x, y)
+}
+
+fn hover_at(window: isize, x: f64, y: f64) -> Result<Pointer, String> {
     let mut pointer = Pointer { window, position: LPARAM(0), release: None };
     pointer.move_to(x, y, 0)?;
     Ok(pointer)
+}
+
+// A WinUI content island consumes pointer input from the system queue. Pick
+// one transport at the start of the stroke, without posting a second gesture.
+pub(super) enum Drag {
+    Mouse(Pointer),
+    Touch(Touch),
+}
+
+pub(super) struct Touch {
+    device: isize,
+    origin: POINT,
+    last: Option<POINT>,
+}
+
+fn winui_content(window: HWND) -> bool {
+    let mut class = [0u16; 128];
+    let n = unsafe { GetClassNameW(window, &mut class) } as usize;
+    class[..n].iter().copied().eq("Microsoft.UI.Content.DesktopChildSiteBridge".encode_utf16())
+}
+
+fn touch_frame(origin: POINT, point: POINT, flags: POINTER_FLAGS) -> POINTER_TYPE_INFO {
+    // Synthetic contacts are relative to the virtual desktop's upper-left.
+    let position = POINT { x: point.x - origin.x, y: point.y - origin.y };
+    let flags = if flags.contains(POINTER_FLAG_UP) { flags } else { flags | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT };
+    let touch = POINTER_TOUCH_INFO {
+        pointerInfo: POINTER_INFO {
+            pointerType: PT_TOUCH, pointerFlags: flags, ptPixelLocation: position,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    POINTER_TYPE_INFO { r#type: PT_TOUCH, Anonymous: POINTER_TYPE_INFO_0 { touchInfo: touch } }
+}
+
+impl Touch {
+    fn send(&self, point: POINT, flags: POINTER_FLAGS) -> Result<(), String> {
+        let frame = touch_frame(self.origin, point, flags);
+        unsafe { InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE(self.device as _), &[frame]) }
+            .map_err(|e| format!("虚拟触摸投递失败：{e}"))
+    }
+
+    fn contact(&mut self, x: f64, y: f64, phase: POINTER_FLAGS) -> Result<(), String> {
+        let point = POINT { x: x.round() as i32, y: y.round() as i32 };
+        self.send(point, phase)?;
+        self.last = Some(point);
+        Ok(())
+    }
+
+    fn release(&mut self, flags: POINTER_FLAGS) -> Result<(), String> {
+        if let Some(point) = self.last.take() {
+            self.send(point, POINTER_FLAG_UP | flags)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Touch {
+    fn drop(&mut self) {
+        let _ = self.release(POINTER_FLAG_CANCELED);
+        unsafe { DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE(self.device as _)) };
+    }
+}
+
+impl Drag {
+    pub(super) fn drag(&mut self, input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
+        check_pointer(input, x, y, false)?;
+        match self {
+            Self::Mouse(pointer) => pointer.move_to(x, y, 1),
+            Self::Touch(touch) => touch.contact(x, y, POINTER_FLAG_UPDATE),
+        }
+    }
+
+    pub(super) fn up(&mut self) -> Result<(), String> {
+        match self {
+            Self::Mouse(pointer) => pointer.up(),
+            Self::Touch(touch) => touch.release(POINTER_FLAGS::default()),
+        }
+    }
+}
+
+pub(super) fn begin_drag(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<Drag, String> {
+    let window = check_pointer(input, x, y, false)?;
+    if !winui_content(HWND(window as _)) {
+        let mut pointer = hover_at(window, x, y)?;
+        pointer.press(WM_LBUTTONDOWN, 1, WM_LBUTTONUP)?;
+        return Ok(Drag::Mouse(pointer));
+    }
+    let device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_NONE) }
+        .map_err(|e| format!("无法创建虚拟触摸设备：{e}"))?;
+    let origin = unsafe { POINT { x: GetSystemMetrics(SM_XVIRTUALSCREEN.0), y: GetSystemMetrics(SM_YVIRTUALSCREEN.0) } };
+    let mut touch = Touch { device: device.0 as isize, origin, last: None };
+    // Unlike PostMessage, touch down is routed by screen position at injection time.
+    if check_pointer(input, x, y, false)? != window { return Err("落点窗口已变化".into()); }
+    touch.contact(x, y, POINTER_FLAG_DOWN)?;
+    Ok(Drag::Touch(touch))
+}
+
+#[test]
+fn touch_stroke_keeps_one_contact_and_releases_on_the_last_pixel() {
+    let origin = POINT { x: -1920, y: -120 };
+    let start = POINT { x: -1800, y: -20 };
+    let end = POINT { x: 35, y: 400 };
+    for (phase, point, x, y, contacting) in [
+        (POINTER_FLAG_DOWN, start, 120, 100, true),
+        (POINTER_FLAG_UPDATE, end, 1955, 520, true),
+        (POINTER_FLAG_UP, end, 1955, 520, false),
+        (POINTER_FLAG_UP | POINTER_FLAG_CANCELED, end, 1955, 520, false),
+    ] {
+        let frame = touch_frame(origin, point, phase);
+        assert_eq!(frame.r#type, PT_TOUCH);
+        let info = unsafe { frame.Anonymous.touchInfo.pointerInfo };
+        assert_eq!(info.pointerType, PT_TOUCH);
+        assert_eq!(info.pointerId, 0);
+        assert_eq!(info.ptPixelLocation, POINT { x, y });
+        assert!(info.pointerFlags.contains(phase));
+        assert_eq!(info.pointerFlags.contains(POINTER_FLAG_INCONTACT), contacting);
+        assert_eq!(info.pointerFlags.contains(POINTER_FLAG_INRANGE), contacting);
+    }
 }
 
 fn shell_open(file: &str, params: Option<&str>) -> Result<(), String> {

@@ -2127,8 +2127,9 @@ async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Obs
         ]
     };
     session.cursor(path[0], None, false, input.stop).await.map_err(ActionResult::uncertain)?;
-    let mut pointer = platform::hover(input, path[0].0, path[0].1).map_err(ActionResult::uncertain)?;
-    pointer.down().map_err(ActionResult::uncertain)?;
+    let mut pointer = platform::begin_drag(input, path[0].0, path[0].1).map_err(ActionResult::uncertain)?;
+    #[cfg(windows)]
+    let touch = matches!(pointer, platform::Drag::Touch(_));
     let mut at = path[0];
     let movement = async {
         for (x, y) in super::super::drag_motion(&path, args["hold_ms"].as_u64()) {
@@ -2138,10 +2139,15 @@ async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Obs
         }
         Ok::<_, String>(())
     }.await;
-    let release = pointer.up();
+    // An interrupted contact is cancelled by Drop at its last accepted point.
+    let release = movement.and_then(|()| pointer.up());
+    drop(pointer);
     let visual = session.cursor(at, Some(false), false, &AtomicBool::new(false)).await;
-    movement.and(release).and(visual).map_err(ActionResult::uncertain)?;
-    Ok(drag_receipt(obs, &path))
+    release.and(visual).map_err(ActionResult::uncertain)?;
+    let receipt = drag_receipt(obs, &path);
+    #[cfg(windows)]
+    if touch { return Ok(format!("虚拟触摸{receipt}")); }
+    Ok(receipt)
 }
 
 fn drag_receipt(obs: &Observation, path: &[(f64, f64)]) -> String {

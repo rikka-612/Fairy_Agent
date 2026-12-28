@@ -2,7 +2,7 @@
 
 2026-12-28 · 基线 Fairy `53a2e6e` · [Live 说明](fairy-live.md)
 
-**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置。修复虚拟光标浮层后，相同轨迹在 Windows 10 上重放通过。misaka 的 Windows 11 画图在没有浮层的情况下也能复现无笔迹。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
+**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置，修复虚拟光标浮层后重放通过。misaka 的 Windows 11 画图用鼠标消息无法落笔，虚拟触摸能落笔，但系统会隐藏箭头。现在 Fairy 的普通前台拖动在起点命中 WinUI 内容窗口时使用虚拟触摸。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
 
 ## 先找实际执行路径
 
@@ -17,7 +17,7 @@
 
 [构建脚本][build]锁定 CUA `fb3fb6b9`，Windows 另应用[光标补丁][patch]和[控件树补丁][uipatch]。根据日志中 `run_steps` 的 `delivery_mode` 和手势参数，可以对照 [local_pointer][localcua] 确认分支。多点轨迹走本地前台路径。两点拖动还要看是否带有 `duration_ms`、`steps`、非左键等参数。
 
-- **本次 Live 前台拖动**走 [foreground_drag][localcua]。滑到起点后，`hover` 用 `WindowFromPoint` 取接收窗口，`Pointer` 把屏幕点转为该窗口的客户区坐标。通过 `PostMessageW` 发送 `WM_LBUTTONDOWN`，逐点检查落点，向起点窗口发送带左键标志的 `WM_MOUSEMOVE` 并同步虚拟光标，最后发送 `WM_LBUTTONUP`。[drag_motion][motion] 只跳过迟到的插值点，保留传入的拐点。异常退出也有松开尝试。
+- **Live 前台拖动和单步前台拖动**共用 [foreground_drag][localcua]。虚拟光标滑到起点后，[begin_drag][win] 用 `WindowFromPoint` 确定接收窗口。命中 `Microsoft.UI.Content.DesktopChildSiteBridge` 时建立一个虚拟触点，其他窗口沿用 `WM_LBUTTONDOWN`、带左键标志的 `WM_MOUSEMOVE` 和 `WM_LBUTTONUP`。同一笔只选一次输入方式，共用 [drag_motion][motion] 的采样点和虚拟光标动画。普通点击、单独悬停和后台操作保持原有路径。
 - **直接交给 CUA 的 Windows 拖动**经过 Fairy 补丁中的 `post_drag_screen`，沿用[上游窗口消息实现][cuamouse]。它从根窗口找起点子窗口，在两个端点之间插值。只改这段驱动代码，覆盖不到前一条路径。
 - **外观与输入分开验证。** [原版 CUA][cuamove] 的桌面移动会移动系统指针，窗口移动可以只画浮层。Fairy 通过同一个 `move_cursor` 显示滑行和点击反馈，拖动途中用 `pressed` 跟随已计时的采样点。光标到位时，窗口仍可能拒收或忽略动作。
 
@@ -56,7 +56,11 @@
 
 在同一新画布上单独试了一笔 [Windows 合成触摸][injectms]。起点和终点相差 240 × 20 屏幕像素，中间发送了 20 次更新。局部像素从全白变为连续 243 列、706 个有色像素，间隔 600 ms 再读结果相同。触摸前、触摸中、抬起后分别采样 229、395、814 次，系统鼠标位置均未变化。但在触摸中的 331 次和抬起后约 800 ms 的全部 814 次采样中，系统均报告 [`CURSOR_SUPPRESSED`][cursor]。之后确认箭头恢复可见。测试窗口已关闭，未保存画作。
 
-**这条触摸路径只做过实验。** [CUA 的 WinUI 判断][cuawinui]检查顶层窗口类 `WinUIDesktopWin32WindowClass`。它对识别出的 WinUI 3 [后台拖动][cuadrag]返回不可用，通用[前台拖动][cuafg]使用系统鼠标。此次画图顶层为 `MSPaintApp`，实际命中的是子窗口 `Microsoft.UI.Content.DesktopChildSiteBridge`。这个类也承载工具栏，仅凭它无法判定控件会把触摸解释为画笔、平移还是滚动。现有实验没有验证其他宿主的指针行为。
+**Fairy 的适用范围。** [CUA 的 WinUI 判断][cuawinui]检查顶层窗口类 `WinUIDesktopWin32WindowClass`。它对识别出的 WinUI 3 [后台拖动][cuadrag]返回不可用，通用[前台拖动][cuafg]使用系统鼠标。此次画图顶层为 `MSPaintApp`。Fairy 只看起点实际命中的 WinUI 子窗口类，不判断应用名。这个类也承载工具栏，触摸可能被理解为平移或滚动。其他宿主还可能发生触摸转鼠标。Fairy 不调用鼠标移动或归位接口。
+
+每笔触摸使用一个设备。坐标按虚拟桌面左上角换算，关闭触摸反馈图形，保留 Fairy 的光标。按下后逐点更新，正常结束时在最后成功送达的坐标抬起。中断时在该点发送带取消标志的抬起事件并销毁设备。失败不重放整笔。回执中的「虚拟触摸已发送」记录投递结果，无法证明应用留下了笔迹。
+
+**Desktop 集成验证。** 在 Windows 10 的 WinUI 3 测试画布上通过 Fairy 的 `run_steps` 重放原始四笔。应用读回的触摸轨迹按序匹配全部 54 个输入点，四笔均独立抬起。Windows 有时会在一次移动通知中合并多个采样点。仅取当前点时第一笔缺角，测试画布通过 `GetIntermediatePoints` 读回了合并的点。另测中断后重新起笔，前一笔已结束，未发生跨笔连线。旧版 Win32 画图的 5 次点击和 4 笔拖动也重放通过。misaka 上只做过上述独立的触摸实验，未用集成后的程序再次绘制。
 
 另一个独立对照是 Desktop 上的 WPF InkCanvas。系统鼠标停在测试窗口外时，窗口能读到两组共 36 条原始鼠标消息，画布收到的鼠标事件和笔画数均为 0。把测试窗口放在静止的鼠标下方，两组各留下一笔。[WPF 输入实现][wpfover]在输入源尚未激活时检查捕获窗口与真实鼠标落点。这项实验解释了 WPF 行为，WinUI 的处理细节仍需单独核对。
 
