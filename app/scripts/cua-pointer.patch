@@ -918,6 +918,79 @@ index f140d4d..e0cd355 100644
 +
  /// Post a click at **client-area** coordinates of `root_hwnd`.
  ///
+diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
+--- a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
++++ b/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs
+@@ -10,5 +10,5 @@
+ //! - Render loop: dedicated STA thread, ~125 Hz (8ms timer via `SetTimer`).
+ //! - Pixel pipeline: `tiny-skia` → BGRA DIB → `UpdateLayeredWindow` per-pixel alpha.
+-//! - Z-ordering: every 80ms call `SetWindowPos` to stay just above the pinned target.
++//! - Z-ordering: repair the overlay slot only when it changes.
+ //! - Idle-hide: fade out over 180ms once `idle_hide_ms` has elapsed with no activity.
+ //!
+@@ -1487,6 +1487,6 @@
+             // Reassert immediately when the pin target changes. Otherwise
+             // reassert (throttled to 80 ms) whenever the overlay is observably
+-            // not in its slot, including on the slow idle heartbeat, and keep
+-            // the old once-per-80ms refresh while rendering.
++            // not in its slot. Changing z-order during a drag can make Windows
++            // send WM_MOUSEMOVE at the physical cursor to the capture owner.
+             if let Some(enforcer) = Z_ORDER.get() {
+                 let pin_key = pinned_wid.unwrap_or(0);
+@@ -1495,7 +1495,9 @@
+                 let last = LAST_ZTICK.load(std::sync::atomic::Ordering::Relaxed);
+                 let due = now_ms.wrapping_sub(last) >= 80;
+-                if pin_changed || (due && (upload.is_some() || !enforcer.is_settled(pinned_wid))) {
++                if pin_changed || (due && (upload.is_some() || pinned_wid.is_some())) {
+                     LAST_ZTICK.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+-                    enforcer.reassert(pinned_wid);
++                    if !enforcer.is_settled(pinned_wid) {
++                        enforcer.reassert(pinned_wid);
++                    }
+                 }
+             }
+@@ -1586,10 +1588,6 @@
+
+ impl WinZOrderEnforcer {
+-    /// True when the overlay already satisfies the target-bound contract:
+-    /// directly above `target` and outside the topmost band. Untargeted
+-    /// overlays have no observable slot to verify, so they are reported
+-    /// settled and rely on the periodic reassert while rendering. A target
+-    /// that lives in the topmost band cannot be matched from the ordinary
+-    /// band, so it is also reported settled rather than re-asserted forever.
++    /// Immediately above the target, or at the front of the ordinary band
++    /// for an unpinned cursor. A topmost target cannot be matched here.
+     fn is_settled(&self, target: Option<u64>) -> bool {
+         #[cfg(target_os = "windows")]
+@@ -1597,18 +1595,17 @@
+             use windows::Win32::Foundation::HWND;
+             use windows::Win32::UI::WindowsAndMessaging::*;
+-            let Some(target) = target else { return true };
+-            let target = HWND(target as *mut _);
+-            if !IsWindow(Some(target)).as_bool() {
+-                return true;
+-            }
+             let overlay = HWND(self.hwnd_isize as *mut _);
+-            let ex_style = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+-            if ex_style(target) & WS_EX_TOPMOST.0 != 0 {
+-                return true;
+-            }
+-            if ex_style(overlay) & WS_EX_TOPMOST.0 != 0 {
++            let topmost = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
++            if topmost(overlay) {
+                 return false;
+             }
+-            GetWindow(target, GW_HWNDPREV).ok() == Some(overlay)
++            match target {
++                None => GetWindow(overlay, GW_HWNDPREV).ok().is_none_or(topmost),
++                Some(id) => {
++                    let target = HWND(id as *mut _);
++                    !IsWindow(Some(target)).as_bool() || topmost(target)
++                        || GetWindow(target, GW_HWNDPREV).ok() == Some(overlay)
++                }
++            }
+         }
+         #[cfg(not(target_os = "windows"))]
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs b/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs
 index 44270af..d617f70 100644
 --- a/libs/cua-driver/rust/crates/platform-windows/src/pointer_shape.rs

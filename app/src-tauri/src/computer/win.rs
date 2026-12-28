@@ -18,7 +18,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitiali
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
+    AutomationElementMode_None, CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, UIA_LegacyIAccessiblePatternId,
     IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
@@ -663,6 +663,7 @@ pub(super) fn tab_summary(target: WindowTarget) -> Option<String> {
     with_uia(|uia| unsafe {
         let root = uia.ElementFromHandle(hwnd)?;
         let cache = uia.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
         cache.AddProperty(UIA_NamePropertyId)?;
         cache.AddProperty(UIA_SelectionItemIsSelectedPropertyId)?;
         let tabs = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0))?;
@@ -692,6 +693,8 @@ pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observa
     obs.elements = with_uia(|uia| unsafe {
         let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
         let cache = uia.CreateCacheRequest()?;
+        // This read only returns a snapshot. The click resolves a live element at dispatch.
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
         for field in [UIA_NamePropertyId, UIA_LocalizedControlTypePropertyId, UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId, UIA_LegacyIAccessibleDefaultActionPropertyId] {
             cache.AddProperty(field)?;
@@ -733,6 +736,7 @@ pub(super) fn icon_labels(target: WindowTarget, view: WindowGeometry, regions: &
     use windows::Win32::UI::Accessibility::{UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId};
     with_uia(|uia| unsafe {
         let cache = uia.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
         cache.AddProperty(UIA_NamePropertyId)?;
         cache.AddProperty(UIA_ProcessIdPropertyId)?;
         cache.AddProperty(UIA_LocalizedControlTypePropertyId)?;

@@ -2147,7 +2147,16 @@ async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Obs
 fn drag_receipt(obs: &Observation, path: &[(f64, f64)]) -> String {
     let (x, y) = obs.screenshot_point(path[0]);
     let (u, v) = obs.screenshot_point(path[path.len() - 1]);
-    format!("已发送，首尾位移 ({},{}) 截图像素", u - x, v - y)
+    // Endpoints alone lose the entire extent of a closed stroke.
+    let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
+    for &point in &path[1..] {
+        let (px, py) = obs.screenshot_point(point);
+        left = left.min(px);
+        top = top.min(py);
+        right = right.max(px);
+        bottom = bottom.max(py);
+    }
+    format!("已发送 {} 点轨迹，截图像素范围 ({left},{top})–({right},{bottom})，首尾位移 ({},{})", path.len(), u - x, v - y)
 }
 
 fn screen_path(points: &Value, geometry: WindowGeometry) -> Result<Vec<(f64, f64)>, &'static str> {
@@ -2436,6 +2445,39 @@ mod tests {
         assert_eq!(second["session"], first["session"]);
         assert_eq!(second["motion"], first["motion"]);
         assert_eq!(second["position"], point);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the bundled driver and an interactive desktop with the mouse stationary"]
+    async fn virtual_drag_does_not_generate_physical_mouse_moves() {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+        let driver = Driver::default();
+        let stop = AtomicBool::new(false);
+        // A private window under the stationary pointer receives Windows' synthetic
+        // moves on z-order changes. No capture or clicks into the user's apps.
+        let mut pos = POINT::default();
+        unsafe { GetCursorPos(&mut pos) }.unwrap();
+        let window = unsafe {
+            CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, windows::core::w!("BUTTON"),
+                windows::core::w!(""), WS_POPUP | WS_VISIBLE, pos.x - 16, pos.y - 16,
+                32, 32, None, None, None, None)
+        }.unwrap();
+        let moved = || unsafe {
+            PeekMessageW(&mut MSG::default(), Some(window), WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool()
+        };
+        driver.cursor((124., 152.), None, false, &stop).await.unwrap();
+        assert_eq!(unsafe { WindowFromPoint(pos) }, window);
+        while moved() {}
+        let mut unexpected = 0;
+        for i in 1..=20 {
+            driver.cursor((124. + 8. * i as f64, 152.), Some(true), false, &stop).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            unexpected += usize::from(moved());
+        }
+        driver.cursor((284., 152.), Some(false), false, &stop).await.unwrap();
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert_eq!(unexpected, 0, "extra WM_MOUSEMOVE during the virtual stroke");
     }
 
     #[tokio::test]
@@ -3194,10 +3236,21 @@ mod tests {
         let mut args = json!({"points":[[806,327],[882,302]]});
         crate::computer::live_batch::from_pixels("drag", &mut args, obs.live_size());
         let path = screen_path(&args["points"], obs.geometry).unwrap();
-        assert_eq!(drag_receipt(&obs, &path), "已发送，首尾位移 (76,-25) 截图像素");
+        assert_eq!(drag_receipt(&obs, &path), "已发送 2 点轨迹，截图像素范围 (806,302)–(882,327)，首尾位移 (76,-25)");
         let mut report = GuardedBatchReceipts::new(1);
         report.record("drag", "前台", &drag_receipt(&obs, &path));
-        assert_eq!(report.into_text(), "drag 前台 已发送，首尾位移 (76,-25) 截图像素");
+        assert_eq!(report.into_text(), "drag 前台 已发送 2 点轨迹，截图像素范围 (806,302)–(882,327)，首尾位移 (76,-25)");
+    }
+
+    #[test]
+    fn closed_drag_reports_the_interior_vertices_in_frame_pixels() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        obs.geometry.rect = (-2000., 50., 1920., 1080.);
+        obs.capture.bound_pixels = Some((1600, 900));
+        let mut args = json!({"points":[[480,195],[345,500],[615,500],[480,195]]});
+        crate::computer::live_batch::from_pixels("drag", &mut args, obs.live_size());
+        let path = screen_path(&args["points"], obs.geometry).unwrap();
+        assert_eq!(drag_receipt(&obs, &path), "已发送 4 点轨迹，截图像素范围 (345,195)–(615,500)，首尾位移 (0,0)");
     }
 
     #[test]
@@ -3215,7 +3268,7 @@ mod tests {
         let path = screen_path(&args["steps"][1]["drag"]["points"], geometry).unwrap();
         assert_eq!(path[0], start);
         assert_eq!(obs.screenshot_point(start), (765, 465));
-        assert_eq!(drag_receipt(&obs, &path), "已发送，首尾位移 (70,70) 截图像素");
+        assert_eq!(drag_receipt(&obs, &path), "已发送 2 点轨迹，截图像素范围 (765,465)–(835,535)，首尾位移 (70,70)");
         obs.capture.bound_pixels = Some((1600, 1000));
         assert_eq!(pointer_geometry(&obs, obs.geometry), obs.geometry);
     }
