@@ -2,7 +2,7 @@
 
 2026-12-28 · 基线 Fairy `53a2e6e` · [Live 说明](fairy-live.md)
 
-**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置。修复虚拟光标浮层后，相同轨迹在 Windows 10 上重放通过。misaka 的 Windows 11 画图有 21 次拖动返回「已发送」，用户反馈画布没有留下笔迹。后者的原因仍待核实。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
+**拖动有两种不同的症状。** Desktop 的画图曾把笔迹连到静止的系统鼠标位置。修复虚拟光标浮层后，相同轨迹在 Windows 10 上重放通过。misaka 的 Windows 11 画图在没有浮层的情况下也能复现无笔迹。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
 
 ## 先找实际执行路径
 
@@ -29,7 +29,7 @@
 | [WPF 鼠标设备][wpfd] 用 `GetKeyState` 查按键。[CUA 前台拖动][cuafg] 为这类控件使用系统输入。[CUA 的 WinUI 3 记录][cuadrag] 说明其测试宿主忽略投递的拖动，笔或触摸又可能激活窗口，因此该后台路径返回不可用。 | 消息里的 `MK_LBUTTON` 和系统感知的按下状态可以不同。后台不抢焦点、系统鼠标不动、应用收到连续笔划是三项独立要求。上述现象还不能确定 Win11 画图走了哪条内部路径。 |
 | ReactOS 画图在[画布内部按下][canvas]后设置绘制状态并捕获鼠标，[移动][paintmove]时根据状态绘制，[抬起][paintup]时释放并结束笔划。 | 这是可查源码的对照实现。只知道顶层窗口是画图，仍缺少实际接收子窗口、画布命中和工具状态的证据。 |
 | [FlaUI 拖动][flamouse] 经 [Position][flapos] 操作系统指针。[pywinauto 拖放][pywin] 有起拖微移，底层使用 [SetCursorPos][pymouse]。[Appium Windows][appdrag] 实现端点拖放。 | 可参考按下、移动、释放的顺序。起拖微移会给自由绘制添一小段线，端点拖放也无法表达闭合轮廓。直接采用系统鼠标输入会占用用户指针。 |
-| [CUA 触摸设备][cuadev] 试图减少触摸转鼠标的影响，但[实际实现][cuainj]只插入 1 至 3 次直线移动，还可能两次调用 `SetCursorPos` 归位。[中途失败][cuaerr]可能已有部分动作生效。 | 只量起点和终点会漏掉指针跳动，也可能覆盖用户同时进行的移动。重复发送整笔可能叠画。 |
+  | [CUA 触摸设备][cuadev] 试图减少触摸转鼠标的影响，但[实际实现][cuainj]只插入 1 至 3 次直线移动，还可能两次调用 `SetCursorPos` 归位。[中途失败][cuaerr]可能已有部分动作生效。 | 只量起点和终点会漏掉指针跳动，也可能覆盖用户同时进行的移动。重复发送整笔可能叠画。 |
 | [Sunshine][sun] 分开处理按下、接触中更新、抬起与取消，分别创建[触摸][sundev]和[笔][sunpen]设备。Windows 的 [CURSOR_SUPPRESSED][cursor] 表示触摸或笔输入期间系统抑制光标显示。 | 连续接触和取消处理值得借鉴。合成笔或触摸仍需独立验证画布反应、焦点和系统箭头的可见性，现有证据不足以把它当作无干扰方案。 |
 
 ### Desktop 的串线复现与修复
@@ -50,9 +50,15 @@
 
 15:38 的 22 次前台拖动中，21 次返回发送成功，最后一次停止，可能部分生效。成功返回的 21 次里有 12 次首尾重合。第一笔有 16 个点，在 1600 × 957 的截图上横跨 652–947、纵跨 350–665。`tool_started` 记录的是[转换前的截图像素](../app/src-tauri/src/computer/live_batch.rs)。旧回执只计算首尾位移，完整闭合路径也会显示 `(0,0)`。现在 [drag_receipt][localcua] 同时给出传入点数、截图像素范围和首尾位移。回执仅描述发送的轨迹。
 
-最值得复查的是切换窗口消息后画布是否接受这类输入。日志没有接收子窗口、当时画笔状态和笔迹前后对照。打开画笔菜单的修复和绘制失效在时间上相邻，现有证据无法把后者归因于前者。
+另开一张空白画布，在 Windows 11 画图 `11.2609.441.0` 上做输入对照。UIA 确认画笔已启用，起点和终点都在画布内。前台路径使用的 `WindowFromPoint` 和 CUA [逐层查找可见子窗口][childpoint]的算法都命中 `Microsoft.UI.Content.DesktopChildSiteBridge`。焦点在其零尺寸子窗口 `InputSiteWindowClass`。
 
-尚待在相同版本的 Windows 11 画图上对照两条输入路径。在相同缩放、相同工具和颜色下，分别从本地路径和驱动路径画同样的两点线段，再通过本地路径画折线。记录起点命中的子窗口和客户区位置，比较浮层消失后的画布。落点偏离画布可定位到窗口或坐标转换。落点正确却两路均无笔迹时，仍需核实画笔状态和应用是否消费窗口消息。直线正常但折线缺角时，可对照输入顶点与实际移动序列。
+绕过模型和浮层，直接发送悬停、按下、20 个带左键状态的移动点和抬起。对命中窗口和焦点窗口各试异步投递和同步发送，再分别向根窗口、`MSPaintView` 和 `AfxWnd140u` 投递。7 组均未在按下后采到鼠标捕获，抬起后检查每条线段所在的 320 × 100 区域，均未发现笔迹。单独投递 `WM_POINTERUPDATE` 时 Windows 返回错误 1002。系统生成的[指针事件][pointerinfo]另有与输入关联的数据。仅修改窗口句柄、换成同步发送或替换消息编号没有解决落笔问题。
+
+在同一新画布上单独试了一笔 [Windows 合成触摸][injectms]。起点和终点相差 240 × 20 屏幕像素，中间发送了 20 次更新。局部像素从全白变为连续 243 列、706 个有色像素，间隔 600 ms 再读结果相同。触摸前、触摸中、抬起后分别采样 229、395、814 次，系统鼠标位置均未变化。但在触摸中的 331 次和抬起后约 800 ms 的全部 814 次采样中，系统均报告 [`CURSOR_SUPPRESSED`][cursor]。之后确认箭头恢复可见。测试窗口已关闭，未保存画作。
+
+**这条触摸路径只做过实验。** [CUA 的 WinUI 判断][cuawinui]检查顶层窗口类 `WinUIDesktopWin32WindowClass`。它对识别出的 WinUI 3 [后台拖动][cuadrag]返回不可用，通用[前台拖动][cuafg]使用系统鼠标。此次画图顶层为 `MSPaintApp`，实际命中的是子窗口 `Microsoft.UI.Content.DesktopChildSiteBridge`。这个类也承载工具栏，仅凭它无法判定控件会把触摸解释为画笔、平移还是滚动。现有实验没有验证其他宿主的指针行为。
+
+另一个独立对照是 Desktop 上的 WPF InkCanvas。系统鼠标停在测试窗口外时，窗口能读到两组共 36 条原始鼠标消息，画布收到的鼠标事件和笔画数均为 0。把测试窗口放在静止的鼠标下方，两组各留下一笔。[WPF 输入实现][wpfover]在输入源尚未激活时检查捕获窗口与真实鼠标落点。这项实验解释了 WPF 行为，WinUI 的处理细节仍需单独核对。
 
 ## 一次 click 如何落到正确的控件
 
@@ -126,6 +132,11 @@
 [motion]: ../app/src-tauri/src/computer/mod.rs
 [overlay]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs#L1486-L1500
 [syntheticmove]: https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343
+[childpoint]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs#L104-L132
+[pointerinfo]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getpointerinfo
+[injectms]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-injectsyntheticpointerinput
+[cuawinui]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/delivery.rs#L243-L258
+[wpfover]: https://github.com/dotnet/wpf/blob/6bdc37ecaa75215588bf41ee80704df115756be8/src/Microsoft.DotNet.Wpf/src/PresentationCore/System/Windows/InterOp/HwndMouseInputProvider.cs#L1160-L1207
 [cuamouse]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs#L290-L357
 [cuamove]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs#L35-L60
 [ahk]: https://github.com/AutoHotkey/AutoHotkey/blob/b0c699403a188803c56f09e37aa30da7fccf6826/source/lib/win.cpp#L570-L603
