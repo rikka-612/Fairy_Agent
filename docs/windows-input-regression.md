@@ -1,0 +1,152 @@
+# Fairy Windows 输入实现对照与回归记录
+
+2026-12-28 · Fairy `53a2e6e` · [Live 说明](fairy-live.md)
+
+**当前缺口是自由绘制。** Desktop 已验证展开画笔菜单并选中蜡笔。misaka 有 21 次拖动返回「已发送」，用户反馈画布没有留下笔迹。两次验证覆盖了不同系统、不同输入路径。下文对照 13 个开源项目，逐项说明应用如何接收输入、哪些做法会动用户鼠标，以及用什么证据判断操作生效。
+
+## 先找实际执行路径
+
+| 变更 | Fairy 代码入口 | 影响范围和容易漏测的行为 |
+| --- | --- | --- |
+| `2fa8310` 共享光标 | [Driver::cursor][localcua]、[驱动补丁][patch]、[Windows Pointer][win] | 本地和驱动共用光标。Windows 前台拖动也从系统鼠标输入改为窗口消息，改变了应用能感知的按键状态。 |
+| `7e58c1e` 速度、窗口、采集 | [foreground_action][actions]、[check_pointer][win]、[屏幕取帧][capture] | 启动驱动时传入 `--glide-ms 160`。合成画面的坐标点击可命中弹层。窗口快照、控件引用和拖动仍有各自的窗口校验。 |
+| `f8bfbf5` 桌面延迟 | [tab_summary][win] | 复用系统桌面识别，遇到桌面直接结束标签查询。截图、控件读取和名称匹配仍可耗时。 |
+| `2faf4b1` 键盘与语音 | [route_speech][live]、[首轮决策][speech]、[实时会话][realtime] | 共用首轮决策、工具和目标解析。部署版本、模型配置、输入内容和上下文仍会影响工具选择。 |
+| `e87d862` 点击激活 | [click_presses][actions]、[任务栏与坐标分发][vision]、[PrimaryAction][win] | 区分控件主操作和鼠标按压次数，处理透传浮层与旧式辅助功能接口。 |
+| `53a2e6e` 按落点区分主按钮和箭头 | [point_element、click_owner、same_click][win] | 这次改动只涉及控件命中和归属。当前拖动没有调用这三个函数。 |
+
+[构建脚本][build]锁定 CUA `fb3fb6b9`，Windows 另应用[光标补丁][patch]和[控件树补丁][uipatch]。根据日志中 `run_steps` 的 `delivery_mode` 和手势参数，可以对照 [local_pointer][localcua] 确认分支。多点轨迹走本地前台路径。两点拖动还要看是否带有 `duration_ms`、`steps`、非左键等参数。
+
+- **本次 Live 前台拖动**走 [foreground_drag][localcua]。滑到起点后，`hover` 用 `WindowFromPoint` 取接收窗口，`Pointer` 把屏幕点转为该窗口的客户区坐标。通过 `PostMessageW` 发送 `WM_LBUTTONDOWN`，逐点检查落点，向起点窗口发送带左键标志的 `WM_MOUSEMOVE` 并同步虚拟光标，最后发送 `WM_LBUTTONUP`。[drag_motion][motion] 只跳过迟到的插值点，保留传入的拐点。异常退出也有松开尝试。
+- **直接交给 CUA 的 Windows 拖动**经过 Fairy 补丁中的 `post_drag_screen`，沿用[上游窗口消息实现][cuamouse]。它从根窗口找起点子窗口，在两个端点之间插值。只改这段驱动代码，覆盖不到前一条路径。
+- **外观与输入分开验证。** [原版 CUA][cuamove] 的桌面移动会移动系统指针，窗口移动可以只画浮层。Fairy 通过同一个 `move_cursor` 显示滑行和点击反馈，拖动途中用 `pressed` 跟随已计时的采样点。光标到位时，窗口仍可能拒收或忽略动作。
+
+## 拖动为何容易出现假成功
+
+| 源码证据 | 对 Fairy 的含义 |
+| --- | --- |
+| [AutoHotkey ControlClick][ahk] 向目标控件投递按下和抬起。[PostMessageW][post] 在消息入队后即可返回。 | 即使每次调用都成功，应用仍可能没有进入绘制状态。把等待加长无法补齐系统按键状态。 |
+| [WPF 鼠标设备][wpfd] 用 `GetKeyState` 查按键。[CUA 前台拖动][cuafg] 为这类控件使用系统输入。[CUA 的 WinUI 3 记录][cuadrag] 说明其测试宿主忽略投递的拖动，笔或触摸又可能激活窗口，因此该后台路径返回不可用。 | 消息里的 `MK_LBUTTON` 和系统感知的按下状态可以不同。后台不抢焦点、系统鼠标不动、应用收到连续笔划是三项独立要求。上述现象还不能确定 Win11 画图走了哪条内部路径。 |
+| ReactOS 画图在[画布内部按下][canvas]后设置绘制状态并捕获鼠标，[移动][paintmove]时根据状态绘制，[抬起][paintup]时释放并结束笔划。 | 这是可查源码的对照实现。只知道顶层窗口是画图，仍缺少实际接收子窗口、画布命中和工具状态的证据。 |
+| [FlaUI 拖动][flamouse] 经 [Position][flapos] 操作系统指针。[pywinauto 拖放][pywin] 有起拖微移，底层使用 [SetCursorPos][pymouse]。[Appium Windows][appdrag] 实现端点拖放。 | 可参考按下、移动、释放的顺序。起拖微移会给自由绘制添一小段线，端点拖放也无法表达闭合轮廓。直接采用系统鼠标输入会占用用户指针。 |
+| [CUA 触摸设备][cuadev] 试图减少触摸转鼠标的影响，但[实际实现][cuainj]只插入 1 至 3 次直线移动，还可能两次调用 `SetCursorPos` 归位。[中途失败][cuaerr]可能已有部分动作生效。 | 只量起点和终点会漏掉指针跳动，也可能覆盖用户同时进行的移动。重复发送整笔可能叠画。 |
+| [Sunshine][sun] 分开处理按下、接触中更新、抬起与取消，分别创建[触摸][sundev]和[笔][sunpen]设备。Windows 的 [CURSOR_SUPPRESSED][cursor] 表示触摸或笔输入期间系统抑制光标显示。 | 连续接触和取消处理值得借鉴。合成笔或触摸仍需独立验证画布反应、焦点和系统箭头的可见性，现有证据不足以把它当作无干扰方案。 |
+
+**misaka，15:38 的记录。** 22 次前台拖动中，21 次返回发送成功，最后一次停止，可能部分生效。成功返回的 21 次里有 12 次首尾重合。第一笔有 16 个点，归一化坐标横跨 652–947、纵跨 350–665。[drag_receipt][localcua] 只计算首尾位移，所以 `(0,0)` 也能对应一条完整闭合路径。
+
+最值得复查的是切换窗口消息后画布是否接受这类输入。日志没有接收子窗口、当时画笔状态和笔迹前后对照。打开画笔菜单的修复和绘制失效在时间上相邻，现有证据无法把后者归因于前者。
+
+能区分这些原因的对照实验，是在同版本画图、相同缩放、相同工具和颜色下，分别从本地路径和驱动路径画同样的两点线段，再通过本地路径画折线。记录起点命中的子窗口和客户区位置，比较浮层消失后的画布。落点偏离画布可定位到窗口或坐标转换。落点正确却两路均无笔迹时，仍需核实画笔状态和应用是否消费窗口消息。直线正常但折线缺角时，可对照输入顶点与实际移动序列。该实验尚未执行。
+
+## 一次 click 如何落到正确的控件
+
+[WinUI 模板][split]把主按钮和箭头都放在 UIA 原始视图中。[父级 Invoke][action] 会走主按钮，[Expand][peer] 才是展开语义。[CUA][cuaclick] 能显式请求展开，[FlaUI][flaexpand] 在不同框架下调用内部按钮或展开接口。Fairy 保留一个 `click` 入口，模型不需要知道内部按钮名称或箭头朝向。
+
+- **按位置找动作。** [Appium Windows][appium] 保留元素内偏移，也支持默认中心。中心点会丢失拆分按钮的区域信息。Fairy 通过 [ElementFromPointBuildCache][hitms] 指定原始视图，从文字或图标沿原始父链找操作归属。[落点比较和执行][win]共用归属逻辑。遇到只提供展开或选择接口的节点也会停止上溯，当前代码没有把所有这类节点都改成自动展开。
+- **按实际能力激活。** 普通左键在可用时调用一次 `Invoke`、`Toggle` 或旧式 [DoDefaultAction][actionms]。兼容层有动作名称却没有实际 MSAA 对象的可聚焦前台按钮，核对焦点与进程后可向按钮输入窗口投递回车。没有可调用的主操作时走鼠标消息。控件调用报错后不会叠加点击，避免开关翻转两次。
+- **区分入口和次数。** [任务栏名称命中][vision]走 `ax_press`，坐标点击走 [foreground_action][actions]。SystemOne 的 `count` 来自候选选择结果，转为 `mouse_count` 后只影响鼠标消息次数。控件自报的默认动作文字「双击」、模型推测双击、显式双击是三件事。显式多击、右键、长按保留手势语义，任务栏名称路径不支持右键。
+- **区分浮层和接收窗口。** UIA 和实际接收窗口进程不同时，Fairy 会在接收窗口内找覆盖落点的可见元素。这条路径可能枚举许多子控件。[pywinauto][pyraw] 也记录了原始视图遍历的开销。弹出菜单可能有独立窗口，沿用菜单出现前的窗口可能被拒绝。
+
+### Desktop 对照结果
+
+同一 WinUI 3 样例，两种相反的箭头布局，分别点主按钮和箭头。以下是修复前的独立对照实验，结果来自样例自身的事件记录。
+
+| 做法 | 主按钮两次 | 箭头两次 |
+| --- | --- | --- |
+| 向子窗口投递鼠标消息 | 均无响应 | 均未展开 |
+| 调用父控件 Invoke | 均触发主操作 | 均误触主操作 |
+| 按原始视图落点执行 | 均触发主操作 | 均展开并成功选择 |
+
+`53a2e6e` 的后续验证在 Windows 10 22H2 交互桌面通过实际 `run_steps` 做了 15 次点击。覆盖文字和图标、左右布局、普通和切换式拆分按钮、原生画图的刷子与蜡笔。画图菜单另起窗口，首次沿用旧窗口被拒，重新查询前台后选中蜡笔，画布辅助功能描述随之变化。6,189 次系统指针采样未发现移位或隐藏，图标句柄有 6 次变化。采样间隙仍可能漏掉瞬时变化。
+
+这组验证用测试入口提供坐标，未经过模型。WinUI 用普通 Flyout，独立 MenuFlyout 样例直接调用 `ShowAt` 也触发资源错误 `0x80073B01`，该变体未通过验证。这些结果没有覆盖 Win11 画图落笔或整轮浏览器启动。
+
+## 光标闪烁、控件并行和应用启动
+
+**捕获。** [OBS 的 GDI 路径][obsdc] 将 `SRCCOPY` 取图与绘入光标分开，[WinRT 路径][obs]单独控制是否采集指针。Fairy 的 [Live 桌面取帧][capture] 已去掉 `CAPTUREBLT`。[该标志][bltms]影响分层窗口是否进入图像。验证时可以对照空闲、仅连续取帧、仅虚拟滑行和实际操作，分别记录系统箭头位置、可见标志、图标句柄，以及截图里菜单和浮层是否完整。截图不含箭头、箭头换形、用户看到箭头消失各有不同证据。现有采样没有单独证明高频闪烁的根因。
+
+**并行。** [UIA 缓存][cachems]减少跨进程往返，[微软的桌面查询说明][findms]指出整棵桌面子树可达数千项。Program Manager 是系统桌面窗口，旧的标签摘要路径可能把整个桌面当作应用窗口遍历。修复只跳过这次标签查询。[观察][vision]的截图与控件可以并行返回。[按名称定位][match]有预读时并行处理控件、OCR 和可用的图标候选，两路一致可提早结束，未形成一致时可能继续等待和仲裁。没有预读数据时只有控件路径。
+
+**实测时间线。** misaka 11:30:43 的一次预读中，窗口控件读取 2,960 ms，调用方等待 0 ms。11:33:28 的另一次定位中，`omni_controls.window_ms=648`，`wait_ms=0`。OCR 在定位开始后 1,109 ms 提出候选，图标候选在 3,745 ms 到达。仲裁本身用了 1,845 ms，结束时累计 5,631 ms。这次主要等图标候选和仲裁。把所有并行耗时相加、把累计耗时归给控件读取，都会误判。
+
+**输入与切窗。** [OpenAI Agents JS 的实时会话][agents]通过同一传输对象接收文本和音频。Fairy 开启实时模型时，键盘整句和语音共用首轮决策与工具，输入载荷、音频结束检测和预读时机仍有差异。相同配置下可以比较两条路径拿到的工具与上下文，模型具体选择保留给模型。[PowerToys Window Walker][windowwalk] 单独处理已最小化窗口的恢复。[Playwright Chromium][play] 用浏览器协议向页面发送坐标和按键状态，其成功范围不含桌面任务栏和原生画布。
+
+| 排查的问题 | 日志或代码证据 | 可判断的范围 |
+| --- | --- | --- |
+| 有没有选择 `switch_app` | `input_received`、`omni_response`、`omni_action` 或 `tool_started` | 核对来源、上下文和实际调用。选了任务栏点击的请求没有走启动接口。 |
+| 是解析慢、启动慢还是页面慢 | [request_switch][switch] 的 `switch_resolved`、`launch_submitted`、`launch_window`，以及[前台绑定][adapter] | 名称解析、提交启动、窗口出现和页面可用分别计时。已有窗口和按窗口 ID 切换不一定产生启动事件。 |
+| 是截图、标签摘要还是控件慢 | `omni_frame_sent.capture_ms` 和 `tabs_wait_ms`，另对照 `observe` 的 `foreground_frame`、`window_controls_pending`、`window_controls.wait_ms` | 取帧和等待标签摘要分别计时。截图先返回时，后台控件可能尚未读完。 |
+| 定位为何卡住 | `omni_controls`、`omni_ocr`、`omni_gallery`、`system_one`、`omni_match`、`omni_consensus`、`omni_arbitration` | 按同一请求和时间顺序核对读取总时长、剩余等待、候选来源、次数与仲裁。 |
+| 光标到了，操作生效了吗 | `omni_dispatch` 或同一调用的 `tool_started` 与 `tool_result`，再对照目标应用 | 区分未发出、已投递、途中停止和应用已变化。日志缺少应用状态时保留未知。 |
+
+## 关联回归用例
+
+[CUA 的 WPF 滑块用例][wpf]在拖动后重新读取滑块的值。[WinUI 滑块用例][winuitest]验证的是直接写值。两者会得到相似的界面结果，却覆盖了不同的输入路径。下面是开发时的对照用例，不给日常模型调用增加检查、重试或工具约束。
+
+| 改到的部分 | 一起复查的场景 | 能证明生效的结果 |
+| --- | --- | --- |
+| 光标、动画、截图 | 本地和 CUA 交替移动，短移、长移、连续取帧、拖动中止 | 只有一个连续滑行的虚拟光标，拖动途中不反复起滑。全程采样系统箭头并对照录屏，松开后无残留按压。 |
+| 坐标、绑定、缩放 | 偏移窗口、不同 DPI、透传浮层、弹出菜单独立窗口、移动中的窗口 | 点击和拖动指向可见位置，命中记录与应用结果一致。旧窗口被拒与已投递无响应分开记录。 |
+| 点击和次数 | Chrome、Edge、开始、搜索。对照名称和坐标、普通按钮、开关、显式双击、右键、长按 | 记录初始状态。目标窗口、菜单或搜索焦点按预期变化，开关只翻转一次，显式手势产生对应效果。 |
+| 拆分控件和菜单 | 主按钮与箭头、左右或上下布局、文字与图标、展开后选蜡笔再落笔 | 主操作、展开、选项改变和画布笔迹分别核对。主按钮内邻近点归属相同，箭头独立。 |
+| 拖动与中断 | 真实画布上画折线、首尾重合三角形、短线，再单独拖滑块。中途停止后开始下一笔 | 对照操作前后画布，排除浮层。拐角、各边和闭合处有持久笔迹，无错误直连或跨笔连线。滑块回读数值。停止时记录已有部分。 |
+| 文字、语音、观察和切窗 | 同一输入目标、模型配置与初始桌面，分别覆盖冷启动、已有窗口、最小化窗口 | 对比工具可见性与实际选择，分别记录首个动作、定位、启动提交、窗口可见和可交互时间。 |
+
+仓库已有的测试入口包括 [共享光标和缩放坐标][localcua] 的 `local_and_cua_moves_share_one_virtual_cursor`、`omni_click_and_drag_match_live_pixels_on_an_offset_scaled_window`，[路径拐点][motion] 的 `drag_times_the_whole_path_and_visits_each_corner`，[点击次数][actions] 的 `inferred_mouse_count_allows_one_control_action_but_explicit_gestures_do_not` 和[首轮决策][speech]的 `keyboard_and_microphone_schedule_the_same_first_action`。实机结果另按[日常任务对照](../eval/live-real/README.md)记录。源码链接固定到本次核对的上游提交，Fairy 路径指向本仓库。
+
+[localcua]: ../app/src-tauri/src/computer/cua.rs
+[patch]: ../app/scripts/cua-pointer.patch
+[win]: ../app/src-tauri/src/computer/win.rs
+[actions]: ../app/src-tauri/src/computer/actions.rs
+[capture]: ../app/src-tauri/src/context/win.rs
+[live]: ../app/src-tauri/src/live/mod.rs
+[speech]: ../app/src-tauri/src/live/speech.rs
+[realtime]: ../app/src-tauri/src/live/realtime.rs
+[vision]: ../app/src-tauri/src/computer/live_vision.rs
+[build]: ../app/scripts/build-cua.mjs
+[uipatch]: ../app/scripts/cua-win-uia.patch
+[motion]: ../app/src-tauri/src/computer/mod.rs
+[cuamouse]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/mouse.rs#L290-L357
+[cuamove]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/tools/move_cursor.rs#L35-L60
+[ahk]: https://github.com/AutoHotkey/AutoHotkey/blob/b0c699403a188803c56f09e37aa30da7fccf6826/source/lib/win.cpp#L570-L603
+[post]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-postmessagew
+[wpfd]: https://github.com/dotnet/wpf/blob/6bdc37ecaa75215588bf41ee80704df115756be8/src/Microsoft.DotNet.Wpf/src/PresentationCore/System/Windows/Input/Win32MouseDevice.cs#L33-L64
+[cuafg]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs#L320-L355
+[cuadrag]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/tools/drag.rs#L253-L265
+[canvas]: https://github.com/reactos/reactos/blob/45216eb1b3a76ba0e5633803da55d81b969827cb/base/applications/mspaint/canvas.cpp#L510-L519
+[paintmove]: https://github.com/reactos/reactos/blob/45216eb1b3a76ba0e5633803da55d81b969827cb/base/applications/mspaint/canvas.cpp#L546-L589
+[paintup]: https://github.com/reactos/reactos/blob/45216eb1b3a76ba0e5633803da55d81b969827cb/base/applications/mspaint/canvas.cpp#L672-L689
+[flamouse]: https://github.com/FlaUI/FlaUI/blob/fd7cc64ab01908a0ae4cc7d05e704caa34f98d16/src/FlaUI.Core/Input/Mouse.cs#L290-L300
+[flapos]: https://github.com/FlaUI/FlaUI/blob/fd7cc64ab01908a0ae4cc7d05e704caa34f98d16/src/FlaUI.Core/Input/Mouse.cs#L73-L94
+[pywin]: https://github.com/pywinauto/pywinauto/blob/46b1b0ae8b6cc1a5cb066ada7f88e44677231a47/pywinauto/controls/win_base_wrapper.py#L270-L289
+[pymouse]: https://github.com/pywinauto/pywinauto/blob/46b1b0ae8b6cc1a5cb066ada7f88e44677231a47/pywinauto/windows/mouse.py#L217-L222
+[appdrag]: https://github.com/appium/appium-windows-driver/blob/83193ee24bc20c7d819ad886ce4457c680cbc4dc/lib/commands/gestures.ts#L348-L405
+[cuadev]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/inject.rs#L770-L798
+[cuainj]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/inject.rs#L842-L881
+[cuaerr]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/input/inject.rs#L261-L265
+[sun]: https://github.com/LizardByte/Sunshine/blob/65f14e1003f831e776c170621bd06d8292f65155/src/platform/windows/input.cpp#L782-L815
+[sundev]: https://github.com/LizardByte/Sunshine/blob/65f14e1003f831e776c170621bd06d8292f65155/src/platform/windows/input.cpp#L910-L922
+[sunpen]: https://github.com/LizardByte/Sunshine/blob/65f14e1003f831e776c170621bd06d8292f65155/src/platform/windows/input.cpp#L1039-L1066
+[cursor]: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-cursorinfo
+[split]: https://github.com/microsoft/microsoft-ui-xaml/blob/76e3bc4a30d40f2751eb0d5280a5694b170269b9/controls/dev/SplitButton/SplitButton.xaml#L227-L228
+[action]: https://github.com/microsoft/microsoft-ui-xaml/blob/76e3bc4a30d40f2751eb0d5280a5694b170269b9/controls/dev/SplitButton/SplitButton.cpp#L288-L310
+[peer]: https://github.com/microsoft/microsoft-ui-xaml/blob/76e3bc4a30d40f2751eb0d5280a5694b170269b9/controls/dev/SplitButton/SplitButtonAutomationPeer.cpp#L68-L89
+[cuaclick]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/platform-windows/src/tools/click.rs#L205-L217
+[flaexpand]: https://github.com/FlaUI/FlaUI/blob/fd7cc64ab01908a0ae4cc7d05e704caa34f98d16/src/FlaUI.Core/AutomationElements/ComboBox.cs#L182-L199
+[appium]: https://github.com/appium/appium-windows-driver/blob/83193ee24bc20c7d819ad886ce4457c680cbc4dc/lib/commands/gestures.ts#L168-L231
+[hitms]: https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-elementfrompointbuildcache
+[actionms]: https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationlegacyiaccessiblepattern-dodefaultaction
+[pyraw]: https://github.com/pywinauto/pywinauto/blob/46b1b0ae8b6cc1a5cb066ada7f88e44677231a47/pywinauto/windows/uia_element_info.py#L206-L207
+[obsdc]: https://github.com/obsproject/obs-studio/blob/1aa92f2402ef4ef79c867e412a57ddc2f344e276/plugins/win-capture/dc-capture.c#L153-L180
+[obs]: https://github.com/obsproject/obs-studio/blob/1aa92f2402ef4ef79c867e412a57ddc2f344e276/libobs-winrt/winrt-capture.cpp#L346-L357
+[bltms]: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-bitblt
+[cachems]: https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients
+[findms]: https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-findall
+[match]: ../app/src-tauri/src/computer/live_click.rs
+[agents]: https://github.com/openai/openai-agents-js/blob/9b9939f103ef280abd641f6bc4ec5dd886159d7b/packages/agents-realtime/src/realtimeSession.ts#L2278-L2338
+[windowwalk]: https://github.com/microsoft/PowerToys/blob/c3a7533c59bdc377281c897cf27468d07b65cd02/src/modules/launcher/Plugins/Microsoft.Plugin.WindowWalker/Components/Window.cs#L214-L236
+[play]: https://github.com/microsoft/playwright/blob/854ed017757ddb4c8f064fbc8360e1f6e2c8921e/packages/playwright-core/src/server/chromium/crInput.ts#L99-L153
+[switch]: ../app/src-tauri/src/computer/live_window.rs
+[adapter]: ../app/src-tauri/src/computer/live_adapter.rs
+[wpf]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_wpf_test.rs#L2043-L2068
+[winuitest]: https://github.com/trycua/cua/blob/fb3fb6b9a05ac64c9a3775e226814aab2718a0c9/libs/cua-driver/rust/crates/cua-driver-e2e/tests/harness_winui3_test.rs#L575-L618
