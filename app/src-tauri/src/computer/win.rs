@@ -657,9 +657,10 @@ pub(super) fn tab_summary(target: WindowTarget) -> Option<String> {
         TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_NamePropertyId,
         UIA_SelectionItemIsSelectedPropertyId, UIA_TabItemControlTypeId,
     };
-    if target.is_desktop() { return None; }
+    let hwnd = HWND(target.id as *mut _);
+    if target.is_desktop() || shell_desktop(hwnd) { return None; }
     with_uia(|uia| unsafe {
-        let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
+        let root = uia.ElementFromHandle(hwnd)?;
         let cache = uia.CreateCacheRequest()?;
         cache.AddProperty(UIA_NamePropertyId)?;
         cache.AddProperty(UIA_SelectionItemIsSelectedPropertyId)?;
