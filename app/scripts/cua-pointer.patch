@@ -16,7 +16,7 @@ index d211ed3..ead3fc4 100644
 @@ -644,4 +644,10 @@ impl ToolInput for GetCursorPositionInput {
  #[serde(deny_unknown_fields)]
  pub struct MoveCursorInput {
-+    /// Display a click at the end of the glide.
++    /// Place the cursor at the click point and display the click immediately.
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub pulse: Option<bool>,
 +    /// Already timed drag sample. Track it without another glide.
@@ -730,7 +730,7 @@ index b11b057..2b1ed0e 100644
 -        }
          if let (Some(pid), Some(wid)) = (args.opt_i64("pid"), args.opt_u64("window_id")) {
              return self.move_over_window(&args, pid as i32, wid as u32).await;
-@@ -117,19 +73,26 @@ impl Tool for MoveCursorTool {
+@@ -117,19 +73,28 @@ impl Tool for MoveCursorTool {
              Err(e) => return e,
          };
 +        let (x, y) = if args["scope"] == "desktop" {
@@ -762,15 +762,17 @@ index b11b057..2b1ed0e 100644
 +            }
 +        } else {
 +            send_command(cursor_id.clone(), OverlayCommand::Unpin);
-+            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
 +            if args["pulse"] == true {
++                send_command(cursor_id.clone(), cursor_overlay::track_pointer_command(x, y));
 +                self.state.cursor_registry.note_press(&cursor_id, x, y);
 +                send_command(cursor_id.clone(), OverlayCommand::ClickPulse { x, y });
++            } else {
++                crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
 +            }
 +        }
          ToolResult::text(format!(
              "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
-@@ -304,49 +267,8 @@ const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the
+@@ -304,49 +269,8 @@ const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the
 
  /// What a window-target move does not do for a background app.
 -const BACKGROUND_HOVER_NOTE: &str = " The app is in the background, so it sees no hover: \
@@ -821,7 +823,7 @@ index b11b057..2b1ed0e 100644
 -
      #[test]
      fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
-@@ -371,22 +293,9 @@ mod tests {
+@@ -371,22 +295,9 @@ mod tests {
 
      #[test]
 -    fn desktop_scope_advertises_the_foreground_opt_in() {
@@ -1646,7 +1648,7 @@ index 99df799..697e6ac 100644
 -        let y = args.f64_or("y", 0.0);
          // The trusted dispatch boundary always supplies a lifecycle key,
          // including for an unnamed implicit session.
-@@ -74,11 +64,19 @@ impl Tool for MoveCursorTool {
+@@ -74,11 +64,21 @@ impl Tool for MoveCursorTool {
                  .update_position(&cursor_key, x, y);
          }
 -        crate::overlay::send_command(cursor_key.clone(), cursor_overlay::OverlayCommand::Unpin);
@@ -1666,9 +1668,11 @@ index 99df799..697e6ac 100644
 +            }
 +        } else {
 +            crate::overlay::send_command(cursor_key.clone(), OverlayCommand::Unpin);
-+            super::impl_::overlay_glide_to(&cursor_key, x, y).await;
 +            if args["pulse"] == true {
++                crate::overlay::send_command(cursor_key.clone(), cursor_overlay::track_pointer_command(x, y));
 +                crate::overlay::send_command(cursor_key.clone(), OverlayCommand::ClickPulse { x, y });
++            } else {
++                super::impl_::overlay_glide_to(&cursor_key, x, y).await;
 +            }
 +        }
          let shown = if cursor_key.is_empty() {
