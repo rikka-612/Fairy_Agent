@@ -408,20 +408,20 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tools.push(tool("forward_user_answer_to_operator", &format!(
                 "将用户本句原话交给执行端，作为用户本人对「{q}」的答复。此工具不会发送助手说的话。")));
         }
-        "执行端没有收到本句。只有工具调用能转交用户原话或调整任务。"
+        "执行端未收到本句。可静默调用工具转交原话或调整任务。"
     } else {
-        "执行端也收到了用户原话，会自己看屏幕、决定如何操作。"
+        "执行端也收到了本句，会自行决定如何操作。"
     };
     tools.push(tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。"));
-    let mut instructions = format!("以下是对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context));
+    let mut instructions = format!(
+        "你是 Fairy 的聊天端。只有用户在本句明确提问时才回答，用 JSON 的 reply 字段简短回答所问。{mode}\n\
+         不替执行端规划或验收。进展以实际回执为准。仅在回答问题需要画面且已有信息不足时调用 observe。\n\n\
+         对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context)
+    );
     if busy {
         instructions.push_str(&format!("\n已有任务　{}\n当前任务编号　{}\n待办　{}", context["已有任务"], context["task_id"], context["queued"]));
     }
-    instructions.push_str(&format!(
-        "\n\n你是 Fairy 的聊天端。{mode}\n\
-         只有用户在本句明确提问时才回答，且只回答所问的问题。用 JSON 表达答复，reply 字段是向用户展示的答案。没有明确问题时保持沉默，返回空对象 {{}}。静默时仍可调用工具调度任务、转交用户原话。\n\
-         不要替执行端规划步骤或检查结果。操作进展依据实际回执。只有回答用户的问题确实需要知道屏幕上的可见信息，且已有对话和回执不足以回答，才调用 observe。"
-    ));
+    instructions.push_str("\n\n没有明确问题时保持沉默，返回 {}。不确认收到，不主动汇报，不追问。");
     json!({"session":{"instructions":instructions,"tools":tools}})
 }
 

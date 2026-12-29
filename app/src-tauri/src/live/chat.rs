@@ -294,11 +294,15 @@ mod tests {
     fn silent_turns_route_details_without_adding_an_assistant_reply() {
         let mut session = Session::new(1, "桌面".into());
         let first = session.begin_duo();
+        let mut context = session.chat_context();
+        context["早先对话"] = json!("用户　刚才点了哪里？\nFairy　已点击菜单。");
         for busy in [false, true] {
-            let body = request(&session.chat_context(), busy, &Input::Keyboard("整理这些照片".into()));
+            let body = request(&context, busy, &Input::Keyboard("整理这些照片".into()));
             let prompt = body["messages"][0]["content"].as_str().unwrap();
-            assert!(prompt.contains("只有用户在本句明确提问时才回答"));
-            assert!(prompt.contains("没有明确问题时保持沉默"));
+            let (role, history) = prompt.split_once("刚才点了哪里？").unwrap();
+            assert!(role.contains("只有用户在本句明确提问时才回答"));
+            assert_eq!(role.contains("转交原话或调整任务"), busy);
+            assert!(history.contains("没有明确问题时保持沉默，返回 {}"));
         }
         let (_, items) = split_observation(output(&json!({"content":""})));
         let (reply, controls) = chat_result(&mut session, first, "整理这些照片", &items);
