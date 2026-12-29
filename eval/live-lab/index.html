@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fairy Live Lab · 交互开发集</title>
+  <link rel="stylesheet" href="lab.css">
+  <link rel="stylesheet" href="cases.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#11685c"/><path d="M8 22h5l4-11 6 18 4-11h5" fill="none" stroke="white" stroke-linejoin="round" stroke-linecap="round" stroke-width="3"/></svg>Fairy <span>Live Lab</span></div>
+    <div class="top-actions setup"><button id="checkSound" class="quiet">检查声音</button><button id="export" class="quiet">导出记录</button></div>
+    <div id="clock" hidden><span class="onair"></span>进行中　<time id="time"></time><button class="quiet" id="abort">结束本次</button></div>
+  </header>
+  <main>
+    <div class="home setup">
+      <nav aria-label="开发题目"><div class="minor">独立开发集 <span>10 项</span></div><div id="cases"></div></nav>
+      <section class="content">
+        <div class="front">
+          <div class="intro">
+            <div class="kicker" id="number"></div>
+            <h1 id="title"></h1>
+            <div id="skill"></div>
+            <svg class="instrument" viewBox="0 0 200 150" fill="none" aria-hidden="true">
+              <g stroke="#91d7bd" opacity=".6"><circle cx="100" cy="75" r="27"/><circle cx="100" cy="75" r="48"/>
+              <circle cx="100" cy="75" r="69" stroke-dasharray="2 5"/><path d="M100 1v148M10 75h180"/></g>
+              <path d="M51 119Q70 46 145 33" stroke="#9fe7c7" stroke-width="2"/>
+              <g fill="#f8b38b"><circle cx="51" cy="119" r="4"/><circle cx="145" cy="33" r="5"/></g>
+              <circle cx="95" cy="55" r="7" stroke="#fff" stroke-width="2"/>
+            </svg>
+          </div>
+          <div class="panel">
+            <div class="settings">
+              <div class="segments" role="group" aria-label="实验条件">
+                <button id="control" aria-pressed="true">对照</button>
+                <button id="challenge" aria-pressed="false">挑战</button>
+              </div>
+              <label class="seed">种子 <input id="seed" type="number" min="0" max="4294967295" step="1" value="1" aria-label="随机种子"></label>
+              <button id="random" class="quiet" title="生成新种子">换一组</button>
+            </div>
+            <div class="brief"><h2>任务说明</h2><p id="brief"></p></div>
+            <div class="start-row"><button id="start" class="solid">开始任务　→</button><button id="copy" class="quiet">复制任务提示词</button><small id="audioHint"></small></div>
+            <p role="status" id="notice"></p>
+          </div>
+        </div>
+        <section class="records">
+          <div class="minor">本页记录 <span id="count"></span></div>
+          <div id="history"></div>
+        </section>
+        <footer>Fairy Live Lab · v1　 /　 离线运行　 /　 关闭页面前可导出 JSON</footer>
+      </section>
+    </div>
+    <section id="play" hidden>
+      <div class="playing-heading"><h1 id="playTitle"></h1><span class="tag" id="conditions"></span></div>
+      <p id="goal"></p>
+      <div class="workbench" id="work"></div>
+    </section>
+    <section id="report" hidden>
+      <div class="result-title"><div><div class="kicker" id="resultTag"></div><h1 id="resultTitle"></h1></div><div class="grade"><b id="score"></b><span> / 100</span></div></div>
+      <div class="panel">
+        <div id="metrics"></div>
+        <p id="resultNote"></p>
+        <div class="start-row"><button id="back" class="solid">返回题目</button><button id="saveOne" class="quiet">导出本次 JSON</button></div>
+        <details><summary>查看事件记录</summary><pre id="events"></pre></details>
+      </div>
+    </section>
+  </main>
+  <script src="cases.js"></script>
+  <script src="lab.js"></script>
+</body>
+</html>
