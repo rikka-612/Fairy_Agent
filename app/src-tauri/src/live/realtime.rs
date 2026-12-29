@@ -219,7 +219,7 @@ impl Socket {
         self.isolated = true;
     }
 
-    // A fresh task or frame is reconstructed from user quotes and tool receipts.
+    // Each frame carries its own context.
     // Remove the native audio, pictures, assistant text and proposed calls together.
     async fn clear_items(&mut self) -> Result<(), String> {
         for id in std::mem::take(&mut self.items) {
@@ -272,7 +272,7 @@ impl Socket {
 
     pub(super) async fn manual_turn(&mut self, settings: &Value, image: Option<&str>, text: Option<&str>) -> Result<(), String> {
         self.clear_items().await?;
-        // Qwen counts prior images as input again. The task history travels in the instructions.
+        // Qwen counts prior images as input again. The current context travels in the instructions.
         if let Some(id) = self.frame_id.take() {
             self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
         }
@@ -800,20 +800,12 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
 pub(super) fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
     if let Some(s) = &host.session && let Some(run) = s.running.as_ref().filter(|r| r.key == key) {
-        if let Some(id) = run.operator {
-            let mut context = s.duo.context();
-            // This turn's actions are rendered from desktop history with the
-            // screen changes observed after each input.
-            if let Some(&first) = run.receipts.first() {
-                context.retain(|v| v.get("工具回执").is_none() || v["id"].as_u64().unwrap() < first as u64);
-            }
-            state["此前记录"] = Value::Array(context);
-            state["本轮任务编号"] = json!(id);
+        if run.operator {
+            state["当前用户原话"] = json!(s.goal);
+            state["现场摘要"] = json!(s.duo.realtime_note());
+            state["此前记录"] = Value::Array(s.duo.notes(run.receipts.first().copied()));
             state["已整理操作数"] = json!(run.receipts.partition_point(|n| *n <= s.duo.compacted));
         } else {
-            if let Some(details) = s.details(key) {
-                state["用户补充"] = json!(details);
-            }
             state["用户原话（时间正序）"] = json!(&s.dialogue.user_history[..run.user_turns]);
         }
     }
@@ -1000,13 +992,10 @@ pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
     let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines = user_lines(turns, goal);
     if let Some(prior) = state.get("此前记录") {
-        lines.push(format!("会话记录　{prior}"));
-        lines.push(format!("本轮任务 {} 的用户原话　{goal}", state["本轮任务编号"]));
+        lines.push(format!("记事本　{prior}"));
+        lines.push(format!("当前用户原话　{}", state["当前用户原话"].as_str().unwrap_or(goal)));
     } else {
         lines.push(goal_line(goal));
-    }
-    if let Some(details) = state.get("用户补充") {
-        lines.push(format!("本轮用户补充　{details}"));
     }
     let window = &state["当前前台窗口"];
     if window.is_object() {
@@ -1154,7 +1143,6 @@ impl DirectPlan {
                 None => return Ok(None),
                 Some(Command::End) if sent == 0 && frame != 0 => return Ok(Some(Report::default())),
                 Some(Command::End) => continue,
-                Some(Command::Prior(_)) => return Err("补充的任务编号不在首轮".into()),
                 Some(Command::Resume) => {
                     if self.calls.is_empty() { return Err("没有待继续的操作".into()); }
                     trace.event("plan_resumed", json!({"remaining":self.calls.len()}));
@@ -1218,7 +1206,8 @@ pub(crate) async fn local(
         if delegated.is_some() && live::plan_changed(app, key) {
             return Err("用户补充了要求，条件动作未发送".into());
         }
-        if operator && live::take_plan_change(app, key) {
+        let new_input = operator && live::take_plan_change(app, key);
+        if new_input {
             if let Some(plan) = &mut desktop.parallel { plan.interrupt(); }
             trace.event("plan_interrupted", json!({"remaining":pending.calls.len()}));
         }
@@ -1312,7 +1301,7 @@ pub(crate) async fn local(
             state["当前前台窗口"] = front;
             pending.review(&mut state);
             if let Some(plan) = &mut desktop.parallel {
-                if pending.calls.is_empty() {
+                if new_input || pending.calls.is_empty() {
                     plan.share(app, key, &mut state, &image, frame_index);
                 } else {
                     plan.update(&mut state);
@@ -1867,7 +1856,7 @@ mod tests {
         let (mut socket, mut api) = visual_pair(false).await;
         let mut pending = DirectPlan::default();
         for interrupted in [false, true, false] {
-            let mut state = json!({"用户补充":["用蜡笔画"]});
+            let mut state = json!({"当前用户原话":"用蜡笔画"});
             if interrupted {
                 pending.calls.push_back(DirectCall::new("click", json!({"name":"三角形"})));
                 state[ADVICE] = json!({"发起分析时已有的操作记录数":0,"消息":"当前是形状工具栏"});
@@ -1888,7 +1877,7 @@ mod tests {
     #[tokio::test]
     async fn continuing_keyboard_task_replaces_ignore_with_finish_on_the_same_socket() {
         let (mut socket, mut api) = visual_pair(false).await;
-        let idle = super::super::duo::first_settings(&json!({}), &[]);
+        let idle = super::super::duo::first_settings(&json!({}), "");
         assert!(idle["session"]["instructions"].as_str().unwrap().contains("\nignore　"));
         socket.manual_turn(&idle, None, Some("切回画图")).await.unwrap();
         assert_eq!(read_event(&mut api).await, idle);

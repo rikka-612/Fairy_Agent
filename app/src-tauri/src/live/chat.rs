@@ -1,6 +1,7 @@
 //! Flash starts without images. Only its observe call reads the foreground.
-//! Concurrent transcription supplies the user's own words for task controls.
+//! Flash chooses whether to forward the original input. It has no desktop controls.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::OnceLock;
 use tauri::Manager;
 use tokio::sync::watch;
@@ -29,13 +30,13 @@ fn wav(pcm: &[u8]) -> String {
     format!("data:audio/wav;base64,{}", STANDARD.encode(bytes))
 }
 
-fn set_context(body: &mut Value, context: &Value, busy: bool) {
-    let mut settings = chat_settings(context, busy);
+fn set_context(body: &mut Value, context: &Value) {
+    let mut settings = chat_settings(context);
     body["messages"][0]["content"] = settings["session"]["instructions"].take();
     body["tools"] = settings["session"]["tools"].take();
 }
 
-fn request(context: &Value, busy: bool, input: &Input) -> Value {
+fn request(context: &Value, input: &Input) -> Value {
     let part = match input {
         Input::Voice(pcm, _) => {
             json!({"type":"input_audio","input_audio":{"format":"wav","data":wav(pcm)}})
@@ -44,7 +45,7 @@ fn request(context: &Value, busy: bool, input: &Input) -> Value {
     };
     let mut body = json!({"model":MODEL,"modalities":["text"],"reasoning_effort":"minimal",
         "messages":[{"role":"system"},{"role":"user","content":[part]}]});
-    set_context(&mut body, context, busy);
+    set_context(&mut body, context);
     body
 }
 
@@ -73,10 +74,10 @@ async fn complete(key: &VideoKey, body: &Value) -> Result<Value, String> {
 }
 
 // A stop can arrive after a newer utterance has already started.
-async fn while_active(mut cancelled: watch::Receiver<u64>, ticket: u64, chat: impl Future<Output = ()>) {
+async fn while_active(mut cancelled: watch::Receiver<u64>, seq: u64, chat: impl Future<Output = ()>) {
     tokio::select! {
         biased;
-        _ = cancelled.wait_for(|&through| ticket <= through) => {}
+        _ = cancelled.wait_for(|&through| seq <= through) => {}
         _ = chat => {}
     }
 }
@@ -91,15 +92,6 @@ fn output(message: &Value) -> Vec<Value> {
         items.push(json!({"type":"function_call","name":f["name"],"arguments":f["arguments"],"call_id":call["id"]}));
     }
     items
-}
-
-// A task control ends the chat turn, even if Flash also requested a picture.
-fn split_observation(mut items: Vec<Value>) -> (bool, Value) {
-    let observe = items.iter().any(|item| item["name"] == "observe");
-    if observe {
-        items.retain(|item| item["type"] == "function_call" && item["name"] != "observe");
-    }
-    (observe && items.is_empty(), Value::Array(items))
 }
 
 // Chat Completions takes the image in a user part after the tool receipts.
@@ -128,79 +120,107 @@ fn append_observation(
     }
 }
 
+enum Response {
+    Observe(Value),
+    Open(String),
+    Reply(Option<String>),
+}
+
+fn apply(s: &mut Session, turn: Turn, text: &str, message: &mut Value) -> Response {
+    let items = output(message);
+    if items.iter().any(|item| item["name"] == "forward") {
+        return match forward(s, turn, text) {
+            Some(note) => Response::Open(note),
+            None => Response::Reply(None),
+        };
+    }
+    if items.iter().any(|item| item["name"] == "observe") {
+        return Response::Observe(message.take());
+    }
+    Response::Reply(chat_result(s, &realtime::message_text(&Value::Array(items))))
+}
+
 pub(super) fn start(
     app: &AppHandle,
     session: u64,
     key: &VideoKey,
     turn: Turn,
     mut context: Value,
+    target: Option<crate::computer::WindowTarget>,
     input: Input,
 ) {
     let started = Instant::now();
-    let cancelled = {
+    // Flash requests run concurrently. Publish their decisions in speech
+    // order, releasing the next one before waiting for any desktop action.
+    let (published, done) = oneshot::channel();
+    let (cancelled, previous) = {
         let service = app.state::<live::Service>();
-        let host = service.0.lock().unwrap();
-        let Some(s) = host.session.as_ref().filter(|s| s.id == session) else { return };
-        if turn.working.is_some() {
+        let mut host = service.0.lock().unwrap();
+        let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
+        if !turn.first {
             s.refresh_chat(&mut context);
         }
-        s.duo.cancelled_through.subscribe()
+        (s.duo.cancelled_through.subscribe(), s.duo.previous_chat.replace(done))
     };
     let app = app.clone();
     let key = key.clone();
     let chat = async move {
-        let log = Trace::session(session).request(turn.ticket);
-        let mut body = request(&context, turn.working.is_some(), &input);
+        let log = Trace::session(session).request(turn.seq);
+        let mut body = request(&context, &input);
         let source = match input {
             Input::Voice(..) => "voice",
             Input::Keyboard(_) => "keyboard",
         };
         let original = async move {
             match input {
-                Input::Voice(_, text) => text.await.ok(),
                 Input::Keyboard(text) => Some(text),
+                Input::Voice(_, text) => text.await.ok(),
             }
         };
-        let (mut result, Some(text)) = tokio::join!(complete(&key, &body), original) else {
+        let (mut result, text) = tokio::join!(complete(&key, &body), original);
+        if let Some(previous) = previous { let _ = previous.await; }
+        let Some(text) = text else {
+            failed(&app, session, turn, "没有收到语音转写".into());
             return;
         };
         let mut frames = 0;
         loop {
-            let mut notice = None;
-            let mut follow_up = None;
+            let mut outcome = Response::Reply(None);
             let elapsed = started.elapsed().as_millis();
             let _ = live::transact(&app, session, |s| {
-                if turn.ticket <= *s.duo.cancelled_through.borrow() {
+                if turn.seq <= *s.duo.cancelled_through.borrow() {
                     return Ok(());
                 }
-                match result {
-                    Ok(mut response) => {
-                        let items = output(&response["choices"][0]["message"]);
+                outcome = match &mut result {
+                    Ok(response) => {
                         log.record("omni_response", json!({"model":MODEL,"source":source,"after_speech_ms":elapsed,
                             "frames_sent":frames,"usage":response["usage"],"status":response["choices"][0]["finish_reason"]}),
-                            || json!({"output":items}));
-                        let (observe, items) = split_observation(items);
-                        if observe {
-                            follow_up = Some(response["choices"][0]["message"].take());
-                        } else {
-                            notice = chat_result(s, turn, &text, &items).0;
-                        }
+                            || json!({"output":output(&response["choices"][0]["message"])}));
+                        apply(s, turn, &text, &mut response["choices"][0]["message"])
                     }
                     Err(e) => {
-                        s.duo.routing.remove(&turn.ticket);
-                        log.record(
-                            "duo_chat_failed",
-                            json!({"duration_ms":elapsed}),
-                            || json!({"error":e}),
-                        );
-                        notice = Some(e);
+                        log.record("duo_chat_failed", json!({"duration_ms":elapsed}), || json!({"error":e}));
+                        Response::Reply(Some(e.clone()))
                     }
+                };
+                if matches!(outcome, Response::Reply(_)) && s.duo.opening == Some(turn.seq) {
+                    s.duo.opening = None;
                 }
                 Ok(())
             });
-            let Some(message) = follow_up else {
-                live::voice_reply(&app, session, notice);
-                return;
+            let message = match outcome {
+                Response::Observe(message) => message,
+                Response::Open(note) => {
+                    let _ = published.send(());
+                    if let Err(error) = open_operator(&app, session, &key, turn, &context, target, &note, text, started).await {
+                        failed(&app, session, turn, error);
+                    }
+                    return;
+                }
+                Response::Reply(notice) => {
+                    live::voice_reply(&app, session, notice);
+                    return;
+                }
             };
             #[cfg(any(windows, target_os = "macos"))]
             let image = match live::vision(&app) {
@@ -223,11 +243,11 @@ pub(super) fn start(
             }
             frames += usize::from(image.is_ok());
             append_observation(&mut body, &message, image);
-            set_context(&mut body, &context, turn.working.is_some());
+            set_context(&mut body, &context);
             result = complete(&key, &body).await;
         }
     };
-    tauri::async_runtime::spawn(while_active(cancelled, turn.ticket, chat));
+    tauri::async_runtime::spawn(while_active(cancelled, turn.seq, chat));
 }
 
 #[cfg(test)]
@@ -235,121 +255,83 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn progress_and_finish_leave_the_current_reply_alone_until_the_next_call() {
-        let mut s = Session::new(1, "桌面".into());
-        let first = s.begin_duo();
-        transcript(&mut s, first, "打开编辑器");
-        s.add_details(first.ticket, s.duo.next, "使用已有文档");
-        let mut run = s.poll().unwrap();
-        run.omni = false;
-        let question = s.begin_duo();
-        let mut context = s.chat_context();
-        let input = Input::Keyboard("进行到哪一步了".into());
-        let mut body = request(&context, true, &input);
-        let (tx, rx) = oneshot::channel();
-        let mut answered = false;
-        let chat = while_active(s.duo.cancelled_through.subscribe(), question.ticket, async {
-            rx.await.unwrap();
-            answered = true;
-        });
-        tokio::join!(chat, async {
-            s.step(&run.key, "打开", Some(true));
-            tokio::task::yield_now().await;
-            s.step(&run.key, "保存", Some(false));
-            s.finish(run, Ok("已导出文件".into()));
-            tx.send(()).unwrap();
-        });
-        assert!(answered);
-        assert_eq!(s.duo.facts.len(), 5);
-        assert!(!body["messages"][0]["content"].as_str().unwrap().contains("已导出文件"));
-        s.refresh_chat(&mut context);
-        set_context(&mut body, &context, true);
-        assert!(body["messages"][0]["content"].as_str().unwrap().contains("已导出文件"));
-    }
-
-    #[tokio::test]
     async fn user_stop_interrupts_only_the_covered_requests() {
         let mut s = Session::new(1, "桌面".into());
         let first = s.begin_duo();
-        let stop = s.begin_duo();
-        let later = s.begin_duo();
         let cancelled = s.duo.cancelled_through.subscribe();
+        s.stop();
+        let later = s.begin_duo();
         let mut answered = false;
-        tokio::join!(
-            while_active(cancelled.clone(), first.ticket, async {
-                tokio::task::yield_now().await;
-                panic!("cancelled reply reached the user");
-            }),
-            while_active(cancelled, later.ticket, async {
-                tokio::task::yield_now().await;
-                answered = true;
-            }),
-            async { assert!(s.control(stop, "停止", "stop")); }
-        );
+        while_active(cancelled.clone(), first.seq, async {
+            panic!("cancelled reply reached the user");
+        }).await;
+        while_active(cancelled, later.seq, async { answered = true; }).await;
         assert!(answered);
     }
 
     #[test]
-    fn silent_turns_route_details_without_adding_an_assistant_reply() {
-        let mut session = Session::new(1, "桌面".into());
-        let first = session.begin_duo();
-        let mut context = session.chat_context();
-        context["早先对话"] = json!("用户　刚才点了哪里？\nFairy　已点击菜单。");
-        for busy in [false, true] {
-            let body = request(&context, busy, &Input::Keyboard("整理这些照片".into()));
-            let prompt = body["messages"][0]["content"].as_str().unwrap();
-            let (role, history) = prompt.split_once("刚才点了哪里？").unwrap();
-            assert!(role.contains("只回答本句明确向你提出的问题"));
-            assert_eq!(role.contains("转交原话或调整任务"), busy);
-            assert!(history.contains("其余非提问只输出 {}"));
-        }
-        let (_, items) = split_observation(output(&json!({"content":""})));
-        let (reply, controls) = chat_result(&mut session, first, "整理这些照片", &items);
-        assert!(reply.is_none() && controls.is_empty());
-        let turn = session.begin_duo();
-        let message = json!({"content":r#"{"reply":"已转交执行端处理。"}"#,"tool_calls":[
-            {"id":"detail","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}}]});
-        let (_, items) = split_observation(output(&message));
-        let (reply, controls) = chat_result(&mut session, turn, "按日期分组", &items);
-        assert!(reply.is_none() && controls.len() == 1);
-        assert!(session.duo.pending.as_ref().unwrap().details.contains("按日期分组"));
-        assert!(session.dialogue.last_reply.is_none() && session.duo.conversation.is_empty());
-        let question = session.begin_duo();
-        let (_, items) = split_observation(output(&json!({"content":r#"{"reply":"按日期分组。"}"#})));
-        let (reply, _) = chat_result(&mut session, question, "我刚才说按什么分组？", &items);
-        assert_eq!(reply.as_deref(), Some("按日期分组。"));
-    }
-
-    #[test]
-    fn unsolicited_prose_never_becomes_a_reply_or_history_even_after_observation() {
+    fn chat_only_displays_explicit_replies_and_cannot_dispatch() {
         let mut s = Session::new(1, "桌面".into());
-        let turn = s.begin_duo();
-        let (_, items) = split_observation(output(&json!({"content":r#"{"reply":"11 分。"}"#})));
-        assert_eq!(chat_result(&mut s, turn, "刚才多少分？", &items).0.as_deref(), Some("11 分。"));
+        assert_eq!(chat_result(&mut s, r#"{"reply":"11 分。"}"#).as_deref(), Some("11 分。"));
         let prior = s.duo.conversation.clone();
-        let next = s.begin_duo();
-        for text in ["{}", "（已转交执行端处理）", "已经在尝试了，稍等一下就好。", "已经关了。", r#"{"reply":""}"#] {
-            let (_, items) = split_observation(output(&json!({"content":text})));
-            let (reply, controls) = chat_result(&mut s, next, "再试一次。", &items);
-            assert!(reply.is_none() && controls.is_empty());
+        for text in ["{}", "正在尝试", "已经关了。", r#"{"reply":""}"#] {
+            assert!(chat_result(&mut s, text).is_none());
             assert_eq!(s.dialogue.last_reply.as_deref(), Some("11 分。"));
             assert_eq!(s.feedback, "11 分。");
             assert_eq!(s.duo.conversation, prior);
+            assert!(s.poll().is_none());
         }
+    }
+
+    #[test]
+    fn conversation_never_enters_the_notebook_or_answers_an_operator_question() {
+        let mut s = Session::new(1, "桌面".into());
+        let first = s.begin_duo();
+        let text = "打开画图";
+        transcript(&mut s, first, text);
+        let mut request = json!({"tool_calls":[{"function":{"name":"forward","arguments":"{}"}}]});
+        assert!(matches!(apply(&mut s, first, text, &mut request), Response::Open(_)));
+        let calls = actions(&json!([{"type":"message","content":[{"text":"switch_app \"画图\""}]}]), "ignore").unwrap().unwrap();
+        s.first_action(first, text.into(), None, calls, None);
+        let run = s.poll().unwrap();
+        for asking in [false, true] {
+            let mut rx = asking.then(|| s.ask_user(&run.key, "用蓝色吗？").unwrap().unwrap());
+            let before = s.duo.memory();
+            let turn = s.begin_duo();
+            let chat = "小王，晚上吃什么？";
+            transcript(&mut s, turn, chat);
+            assert!(matches!(apply(&mut s, turn, chat, &mut json!({"content":"{}"})), Response::Reply(None)));
+            assert_eq!(s.duo.memory(), before);
+            assert!(s.duo.conversation.contains(chat));
+            assert!(!s.duo.realtime_note().contains(chat));
+            assert!(!s.executor_context(&run.key).unwrap().contains(chat));
+            assert!(!s.review(&run.key, false));
+            if let Some(answer) = &mut rx {
+                assert!(matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+                let next = s.begin_duo();
+                let original = " 对。 ";
+                transcript(&mut s, next, original);
+                // Neither a tool argument nor assistant text can replace the user's words.
+                let mut reply = json!({"content":"模型改写","tool_calls":[
+                    {"function":{"name":"forward","arguments":"{\"text\":\"改写\"}"}}]});
+                apply(&mut s, next, original, &mut reply);
+                assert_eq!(answer.try_recv().unwrap(), original);
+            }
+        }
+        s.finish(run, Ok(String::new()));
+        assert!(s.poll().is_none());
     }
 
     #[test]
     fn voice_starts_with_audio_only_and_can_observe() {
         let audio = Input::Voice(vec![1, 2, 3, 4], oneshot::channel().1);
-        let body = request(&json!({}), false, &audio);
+        let body = request(&json!({}), &audio);
         assert_eq!(body["modalities"], json!(["text"]));
         assert_eq!(body["reasoning_effort"], "minimal");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(body["tools"][0]["function"]["name"], "observe");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert!(body["tools"].as_array().unwrap().iter().any(|v| v["function"]["name"] == "observe"));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
-        let busy = request(&json!({"task_id":1}), true, &audio);
-        assert_eq!(busy["messages"][1], body["messages"][1]);
         let wav = parts[0]["input_audio"]["data"]
             .as_str()
             .unwrap()
@@ -363,27 +345,9 @@ mod tests {
     }
 
     #[test]
-    fn task_control_ends_the_turn_even_with_an_observation_and_a_reply() {
-        let mut session = Session::new(1, "桌面".into());
-        let first = session.begin_duo();
-        let turn = session.begin_duo();
-        let text = "画上星星，现在树是什么颜色？";
-        let message = json!({"content":r#"{"reply":"我看看。"}"#,"tool_calls":[
-            {"id":"edit","type":"function","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}},
-            {"id":"read","type":"function","function":{"name":"observe","arguments":"{}"}}]});
-        let (observe, items) = split_observation(output(&message));
-        let (reply, controls) = chat_result(&mut session, turn, text, &items);
-        assert!(!observe && reply.is_none());
-        assert_eq!(controls.len(), 1);
-        assert_eq!(controls[0]["tool_call_id"], "edit");
-        assert!(session.duo.pending.as_ref().unwrap().details.contains(text));
-        assert!(session.dialogue.last_reply.is_none() && session.duo.conversation.is_empty());
-    }
-
-    #[test]
     fn observation_stays_in_this_turn_and_matches_the_call() {
         let input = Input::Keyboard("画的是什么？".into());
-        let mut body = request(&json!({"task_id":1}), true, &input);
+        let mut body = request(&json!({}), &input);
         let original = body["messages"].clone();
         assert_eq!(
             original[1]["content"],
@@ -391,7 +355,7 @@ mod tests {
         );
         let message = json!({"reasoning_content":"推理","tool_calls":[
             {"id":"read","type":"function","function":{"name":"observe","arguments":"{}"}}]});
-        assert!(split_observation(output(&message)).0);
+        assert_eq!(output(&message)[0]["name"], "observe");
         append_observation(&mut body, &message, Ok("jpeg".into()));
         let messages = &body["messages"];
         assert_eq!(messages[2]["tool_calls"], message["tool_calls"]);
@@ -402,10 +366,10 @@ mod tests {
             "data:image/jpeg;base64,jpeg"
         );
         let exchanges = messages.as_array().unwrap()[1..].to_vec();
-        set_context(&mut body, &json!({"phase":"done","receipt":{"app":"编辑器","result":"文件已保存"}}), true);
+        set_context(&mut body, &json!({"phase":"done","receipt":{"app":"编辑器","result":"文件已保存"}}));
         assert!(body["messages"][0]["content"].as_str().unwrap().contains("文件已保存"));
         assert_eq!(body["messages"].as_array().unwrap()[1..], exchanges);
-        let mut fresh = request(&json!({"task_id":1}), true, &input);
+        let mut fresh = request(&json!({}), &input);
         assert_eq!(fresh["messages"], original);
         append_observation(
             &mut fresh,
@@ -419,8 +383,8 @@ mod tests {
     #[test]
     fn reasoning_and_tool_arguments_stay_out_of_the_chat_bubble() {
         let items = output(&json!({"content":"收到。","reasoning_content":"推理",
-            "tool_calls":[{"id":"1","function":{"name":"add_details","arguments":"{\"task_id\":1}"}}]}));
-        assert_eq!(items[1]["name"], "add_details");
+            "tool_calls":[{"id":"1","function":{"name":"observe","arguments":"{}"}}]}));
+        assert_eq!(items[1]["name"], "observe");
         assert_eq!(realtime::message_text(&Value::Array(items)), "收到。");
     }
 }

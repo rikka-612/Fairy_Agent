@@ -115,7 +115,7 @@ impl Session {
     }
 
     pub(super) fn voice_busy(&self) -> bool {
-        self.speaking || self.duo.pending.is_some() || !self.duo.queue.is_empty() || !self.dialogue.queue.is_empty()
+        self.speaking || self.duo.opening.is_some() || !self.dialogue.queue.is_empty()
     }
     pub(in crate::live) fn has_turn(&self, id: u64) -> bool {
         self.dialogue.queue.front().is_some_and(|q| q.id == id)
@@ -157,13 +157,11 @@ impl Session {
         });
     }
     fn desktop_context(&self) -> Value {
-        // The active utterance has no desktop result yet. The previous
-        // task's phase and receipts describe a different request.
-        if let Some(pending) = &self.duo.pending {
-            return json!({"phase":"正在判断本轮输入","goal":pending.text});
+        if self.duo.opening.is_some() {
+            return json!({"phase":"正在判断本句输入"});
         }
         if let Some(next) = &self.inbox && next.operator.is_some() {
-            return json!({"phase":"等待上一项操作退出","goal":next.goal});
+            return json!({"phase":"收到新输入","goal":next.goal});
         }
         json!({"goal":self.goal,"phase":self.phase,"waiting_for":self.question,
             "last_step":self.last_step,"receipt":self.checkpoint.receipt(),"result":self.result})
@@ -532,14 +530,14 @@ pub(crate) async fn omni(
     let mut refresh = true;
 
     loop {
-        // The idle operator gets the scene as soon as speech begins.
+        // Capture the conversation context when speech begins.
         let changed = service.1.notified();
         if refresh && (turn.item.is_empty() || duo.is_some() && !turn.speaking) && !closing {
             refresh = false;
             let (mut context, busy) = {
                 let host = service.0.lock().unwrap();
                 let s = host.session.as_ref().filter(|s| s.id == session).ok_or("协作会话已结束")?;
-                (s.desktop_context(), s.working().is_some())
+                (s.desktop_context(), s.running.is_some())
             };
             #[cfg(any(windows, target_os = "macos"))]
             if let Some(w) = crate::computer::live_front() {
@@ -596,7 +594,7 @@ pub(crate) async fn omni(
                     }
                 };
                 let audio_event = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(&pcm)});
-                if let Some(voice) = &mut duo { voice.audio(&audio_event, &pcm, turn.speaking); }
+                if let Some(voice) = &mut duo { voice.audio(&pcm, turn.speaking); }
                 socket.send_event(&audio_event).await?;
                 #[cfg(any(windows, target_os = "macos"))]
                 if turn.speaking && Instant::now() >= next_frame {
@@ -604,13 +602,13 @@ pub(crate) async fn omni(
                     let front = crate::computer::live_front();
                     let vision = live::vision(app);
                     if let Some(v) = &vision { v.pulse(false); }
-                    if duo.as_ref().is_some_and(|voice| !voice.has_operator()) {
+                    if duo.is_some() {
                         next_frame = Instant::now() + std::time::Duration::from_secs(1);
                         continue;
                     }
                     let attempt = (|| {
                         let w = front.ok_or("没有前台窗口")?;
-                        let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w, duo.is_some())?;
+                        let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w, false)?;
                         Ok::<_, String>((w, image, original))
                     })();
                     let (w, frame, original) = match attempt {
@@ -630,8 +628,7 @@ pub(crate) async fn omni(
                     if frame != last_frame || turn.target != Some(w) {
                         let capture_ms = started.elapsed().as_millis();
                         let image_event = json!({"type":"input_image_buffer.append","image":frame});
-                        if let Some(voice) = &duo { voice.image(&image_event); }
-                        else { socket.send_event(&image_event).await?; }
+                        socket.send_event(&image_event).await?;
                         turn.frames_sent += 1;
                         log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),
                             "target":trace::window(Some(w)),"dimensions":original.dimensions(),
@@ -678,7 +675,7 @@ pub(crate) async fn omni(
                 }
                 live::speech_started(app, session, id)?;
                 if let Some(voice) = &mut duo {
-                    voice.start(app, session, &key, &scene, event["audio_start_ms"].as_u64().unwrap_or(0))?;
+                    voice.start(app, session, &scene, event["audio_start_ms"].as_u64().unwrap_or(0))?;
                 }
                 #[cfg(any(windows, target_os = "macos"))]
                 { turn.target = crate::computer::live_front().filter(|w| w.pid != std::process::id() as i64); }
@@ -696,7 +693,7 @@ pub(crate) async fn omni(
                     }
                 }
                 if let Some(voice) = &mut duo {
-                    voice.commit(app, session, &key, &mut turn, event["audio_end_ms"].as_u64());
+                    voice.commit(app, session, &key, &turn, event["audio_end_ms"].as_u64());
                     refresh = true;
                 }
                 log.event("omni_speech_stopped", json!({"item":turn.item,"frames_sent":turn.frames_sent,

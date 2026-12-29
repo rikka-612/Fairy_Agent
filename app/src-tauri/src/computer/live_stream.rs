@@ -181,7 +181,9 @@ impl Parallel {
         let target = destination.unwrap_or(current);
         let (mut input, mut tools) = desktop_request(target, &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
-        input.push(json!({"role":"user","content":realtime::goal_line(&run.goal)}));
+        if run.operator.is_none() {
+            input.push(json!({"role":"user","content":realtime::goal_line(&run.goal)}));
+        }
         let origin = if run.direct.is_empty() {
             "实时模型正在看当前窗口，从本轮操作前开始。".into()
         } else if destination.is_some() {
@@ -707,7 +709,7 @@ mod tests {
         plan.draft = Some((Instant::now(), 0, Outcome::Failed, "旧建议".into()));
         plan.interrupt();
         assert!(plan.request.is_none() && plan.draft.is_none());
-        let mut state = json!({"用户补充":["用蜡笔画"]});
+        let mut state = json!({"此前记录":[],"当前用户原话":"用蜡笔画"});
         assert!(plan.follow_up(&mut state, 2));
         assert!(plan.timeline.decision_message(&state, "frame").to_string().contains("用蜡笔画"));
     }

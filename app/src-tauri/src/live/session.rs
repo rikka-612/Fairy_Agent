@@ -1,4 +1,4 @@
-//! One desktop writer. A new instruction supersedes the previous one after it stops.
+//! A Live session owns one desktop writer. Only user input enters its inbox.
 use crate::computer::LiveCheckpoint;
 use serde::Serialize;
 use serde_json::json;
@@ -56,21 +56,7 @@ struct Utterance {
     window: Option<crate::computer::WindowTarget>,
 }
 pub(crate) struct Operator {
-    // ticket orders speech and cancellation. A later turn can edit an older task.
-    pub ticket: u64,
-    pub task_id: u64,
     pub stream: Option<speech::realtime::ActionStream>,
-    pub review: bool,
-}
-
-impl Utterance {
-    fn supplement(task_id: u64, ticket: u64, goal: String) -> Self {
-        Self {
-            goal,
-            operator: Some(Operator { ticket, task_id, stream: None, review: false }),
-            ..Default::default()
-        }
-    }
 }
 
 pub(crate) struct Run {
@@ -116,13 +102,9 @@ impl Run {
 pub(super) mod speech;
 
 pub(super) struct InFlight {
-    operator: Option<u64>,
-    ticket: u64,
-    // Positions of this run's receipts in the session log, in action order.
+    operator: bool,
+    // Positions of this run's receipts in the notebook, in action order.
     receipts: Vec<usize>,
-    details: Vec<String>,
-    // Index of the first addition the desktop writer hasn't picked up yet.
-    review: Option<usize>,
     key: String,
     user_turns: usize,
     stop: Arc<AtomicBool>,
@@ -184,7 +166,7 @@ impl Session {
     }
 
     pub fn view(&self) -> View {
-        let dispatch_held = (self.running.is_none() && self.voice_busy()) || self.inbox.is_some();
+        let dispatch_held = self.running.is_none() && (self.voice_busy() || self.inbox.is_some());
         View {
             board_version: self.board.version,
             feedback: self.feedback.clone(),
@@ -226,8 +208,7 @@ impl Session {
     pub fn poll(&mut self) -> Option<Run> {
         self.sequence += 1;
         if self.interactive || self.running.is_some() { return None; }
-        if self.duo.pending.is_some() { return None; }
-        let input = self.inbox.take().or_else(|| self.duo.queue.pop_front())?;
+        let input = self.inbox.take()?;
         self.serial += 1;
         if !input.resume {
             self.checkpoint = LiveCheckpoint::default();
@@ -240,25 +221,27 @@ impl Session {
         self.result.clear();
         let mut checkpoint = self.checkpoint.take_for_run();
         checkpoint.visited = std::mem::take(&mut self.visited);
-        checkpoint.receive(&self.goal, input.window);
+        let line = if input.operator.is_some() {
+            format!("开始操作时的用户原话　{}", self.goal)
+        } else {
+            speech::realtime::goal_line(&self.goal)
+        };
+        checkpoint.receive(line, input.window);
         #[cfg(any(windows, target_os = "macos"))]
         {
             checkpoint.edits = self.edits.clone();
             if !input.resume { checkpoint.use_resources(self.serial as usize); }
-            checkpoint.context.shared = match &input.operator {
-                Some(op) => format!("本轮任务 {} 的用户原话　{}", op.task_id, self.goal),
-                None => speech::realtime::user_lines(
+            if input.operator.is_none() {
+                checkpoint.context.shared = speech::realtime::user_lines(
                     &self.dialogue.user_history[..input.user_turns], &self.goal,
-                ).join("\n"),
-            };
+                ).join("\n");
+            }
             checkpoint.warmup = input.warmup;
         }
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
         self.running = Some(InFlight {
-            details: Vec::new(), operator: input.operator.as_ref().map(|o| o.task_id),
-            ticket: input.operator.as_ref().map_or(0, |o| o.ticket),
-            review: input.operator.as_ref().is_some_and(|o| o.review).then_some(0),
+            operator: input.operator.is_some(),
             receipts: Vec::new(), key: key.clone(), user_turns: input.user_turns, stop: stop.clone(),
         });
         super::Trace::run(Some(&key)).record("run_scheduled",
@@ -278,11 +261,6 @@ impl Session {
 
     fn park(&mut self, phase: Phase) {
         self.cancel_pending_voice();
-        self.duo.queue.clear();
-        self.park_current(phase);
-    }
-
-    fn park_current(&mut self, phase: Phase) {
         self.interrupt();
         self.inbox = None;
         self.feedback.clear();
@@ -302,24 +280,22 @@ impl Session {
     pub fn observed(&mut self, key: &str, name: &str) {
         if self.matches_run(key) && !name.is_empty() { self.foreground = name.into(); }
     }
-    pub(super) fn details(&self, key: &str) -> Option<&[String]> {
-        let run = self.running.as_ref().filter(|run| run.key == key)?;
-        (!run.details.is_empty()).then_some(&run.details)
-    }
 
     pub(super) fn executor_context(&self, key: &str) -> Option<String> {
-        let run = self.running.as_ref().filter(|r| r.key == key)?;
-        if run.operator.is_some() {
-            Some(format!("会话记录　{}", json!(self.duo.context())))
-        } else {
-            self.details(key).map(|lines| format!("用户补充原话\n{}", lines.join("\n")))
-        }
+        self.running.as_ref().filter(|r| r.key == key && r.operator)?;
+        Some(format!("记事本　{}\n当前用户原话　{}", json!(self.duo.memory()), self.goal))
     }
 
+    // A new utterance is consumed either here by the current writer or by
+    // poll() if the writer finished concurrently. It is never re-enqueued.
     pub(super) fn review(&mut self, key: &str, take: bool) -> bool {
-        let Some(run) = self.running.as_mut().filter(|r| r.key == key) else { return false };
-        if !take { return run.review.is_some(); }
-        run.review.take().is_some()
+        if !self.running.as_ref().is_some_and(|r| r.key == key && r.operator && !r.stop.load(Ordering::SeqCst)) {
+            return false;
+        }
+        if !take { return self.inbox.is_some(); }
+        let Some(input) = self.inbox.take() else { return false };
+        self.goal = input.goal;
+        true
     }
 
     pub fn matches_run(&self, key: &str) -> bool {
@@ -334,15 +310,15 @@ impl Session {
         {
             return Err("执行计划已失效".into());
         }
-        Ok(!self.interactive && self.inbox.is_none())
+        Ok(!self.interactive)
     }
 
     pub fn step(&mut self, key: &str, label: &str, result: Option<bool>) {
         if self.matches_run(key) {
             if !label.is_empty() { self.last_step = label.into(); }
             if let Some(ok) = result {
-                if let Some(run) = self.running.as_mut() && let Some(id) = run.operator {
-                    self.duo.record(json!({"task_id":id,"工具回执":self.checkpoint.receipt()}));
+                if let Some(run) = self.running.as_mut().filter(|r| r.operator) {
+                    self.duo.record(json!({"工具回执":self.checkpoint.receipt()}));
                     run.receipts.push(self.duo.facts.len());
                 }
                 self.last_step.push_str(if ok { "（工具返回成功）" } else { "（未确认）" });
@@ -351,14 +327,14 @@ impl Session {
     }
 
     pub(super) fn analysis(&mut self, inputs: usize, message: &str) {
-        if let Some(id) = self.running.as_ref().and_then(|r| r.operator) {
-            self.duo.record(json!({"task_id":id,"依据步骤":inputs,"执行端分析":message}));
+        if self.running.as_ref().is_some_and(|r| r.operator) {
+            self.duo.record(json!({"依据步骤":inputs,"执行端分析":message}));
         }
     }
 
     pub fn finish(&mut self, run: Run, outcome: Result<String, String>) {
         if !self.matches_run(&run.key) { return; }
-        let active = self.running.take().unwrap();
+        self.running = None;
         self.duo.waiting = None;
         let status = run.status(&outcome);
         let mut checkpoint = run.checkpoint;
@@ -367,16 +343,10 @@ impl Session {
             if self.phase == Some(Phase::Paused) { self.checkpoint = checkpoint; }
             return;
         }
-        // An edit can arrive between the final model decision and this handoff.
-        if let (Some(id), Some(start)) = (active.operator, active.review)
-            && start < active.details.len() {
-            self.duo.queue.push_front(Utterance::supplement(
-                id, active.ticket, active.details[start..].join("\n用户补充　")));
-        }
-        if let Some(id) = active.operator {
+        if run.operator.is_some() {
             match &outcome {
-                Ok(text) if !text.is_empty() => self.duo.record(json!({"task_id":id,"执行报告":text})),
-                Err(error) => self.duo.record(json!({"task_id":id,"执行错误":error})),
+                Ok(text) if !text.is_empty() => self.duo.record(json!({"执行报告":text})),
+                Err(error) => self.duo.record(json!({"执行错误":error})),
                 _ => {}
             }
         }

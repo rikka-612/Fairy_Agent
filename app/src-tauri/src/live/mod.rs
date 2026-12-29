@@ -562,17 +562,15 @@ pub(crate) fn scrolled(app: &AppHandle, key: &str, window: computer::WindowTarge
     }
 }
 
-// A live question belongs to the running task. Stopping it drops the sender.
+// Stopping the writer drops the answer channel.
 pub(crate) async fn ask(app: &AppHandle, key: &str, question: &str) -> Result<Option<String>, String> {
-    let mut answer = None;
+    let mut answer = Ok(None);
     if !update_run(app, key, |s| answer = s.ask_user(key, question)) {
-        return Err("任务已结束".into());
+        return Err("操作已结束".into());
     }
-    let Some(answer) = answer else { return Ok(None) };
+    let Some(answer) = answer? else { return Ok(None) };
     Trace::run(Some(key)).record("live_ask", json!({}), || json!({"question":question}));
-    answer.await.map(Some).map_err(|_| {
-        if plan_changed(app, key) { "用户补充了要求，已结束等待答复".into() } else { "任务已停止".into() }
-    })
+    answer.await.map(Some).map_err(|_| "操作已停止".into())
 }
 
 pub(crate) fn executor_context(app: &AppHandle, key: &str) -> Option<String> {

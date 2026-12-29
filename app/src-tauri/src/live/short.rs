@@ -13,7 +13,6 @@ const COMMANDS: &[&str] = &[
     "press_key key [modifiers] [hold_ms]",
     "wait ms",
     "ask question",
-    "add_details task_id",
     "ignore",
     "finish",
     "resumeplan",

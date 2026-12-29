@@ -82,7 +82,7 @@ impl LiveCheckpoint {
 
     pub(crate) fn receive(
         &mut self,
-        goal: &str,
+        input: impl Into<String>,
         target: Option<WindowTarget>,
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
@@ -97,7 +97,7 @@ impl LiveCheckpoint {
         self.requested = false;
         self.context.omni_receipts.clear();
         let turn = &mut self.turn;
-        turn.input = Some(crate::live::realtime::goal_line(goal));
+        turn.input = Some(input.into());
         turn.focus = target.filter(|w| w.pid != i64::from(std::process::id()));
         self.question = None;
     }
@@ -667,7 +667,7 @@ mod tests {
             json!({"role":"system","content":"rules"}),
             json!({"role":"user","content":"initial"}),
         ];
-        cp.receive("initial", None);
+        cp.receive(crate::live::realtime::goal_line("initial"), None);
         cp.prepare(initial.clone());
         cp.messages
             .push(json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}));
