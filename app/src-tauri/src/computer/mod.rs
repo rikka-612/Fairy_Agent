@@ -4666,10 +4666,14 @@ mod tests {
                 assert!(names.insert(name), "{route} duplicates {name}");
             }
             assert_eq!(names.contains("browser_tab"), matches!(route, "personal" | "live-browser"));
-            if route.starts_with("live") {
+            let live = route.starts_with("live");
+            for name in ["paper_search", "recent_files", "send_to_phone", "annotate_image", "file_ops"] {
+                assert_eq!(names.contains(name), !live, "{route} {name}");
+            }
+            if live {
                 assert!(!names.contains("open_app") && !names.contains("focus_window"));
                 assert!(!names.iter().any(|name| super::live_context::script_tool(name)));
-                for name in ["switch_app", "open_url", "run_steps", "window_control"] {
+                for name in ["switch_app", "open_url", "run_steps", "window_control", "find_files", "list_folder", "read_file"] {
                     assert!(names.contains(name), "{route} missing {name}");
                 }
             }

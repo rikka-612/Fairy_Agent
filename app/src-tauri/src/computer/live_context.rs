@@ -67,7 +67,10 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
-    tools.retain(|tool| tool["function"]["name"] != "note");
+    tools.retain(|tool| !matches!(
+        tool["function"]["name"].as_str(),
+        Some("note" | "paper_search" | "recent_files" | "send_to_phone" | "annotate_image" | "file_ops")
+    ));
     #[cfg(windows)]
     tools.push(json!({"type":"function","function":{
         "name":"new_presentation",
@@ -138,6 +141,7 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             Some("verify_state") => f["description"] = json!("按条件检查窗口或控件，返回 satisfied、unsatisfied 或 unknown。"),
             Some("wait_for") => f["description"] = json!("等待文字 text 或窗口标题 window_title 出现或消失。"),
             Some("browser_tab") => f["description"] = json!("操作当前浏览器标签页和导航。select 选第 1 至 8 页，last 选末页。"),
+            Some("file_undo") => f["description"] = json!("撤销 Fairy 记录的最近一批文件操作，包括压缩或解压。"),
             Some("file_dialog") => {
                 f["description"] = json!("填写已弹出的文件选择、打开或保存对话框。path 传完整路径，保存时包含文件名。");
             }
@@ -196,9 +200,9 @@ mod tests {
         for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
             assert!(!has(&menu, name) && actions.contains(&format!("{name}(")), "{name}");
         }
-        let more = tool(crate::kit::MORE);
+        let catalog = tool(crate::kit::MORE)["function"]["description"].as_str().unwrap();
         for name in crate::kit::SHARED {
-            assert!(more["function"]["description"].as_str().unwrap().contains(&format!("{name}(")));
+            assert_eq!(catalog.contains(&format!("{name}(")), has(&all, name), "{name}");
         }
         let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
         assert_eq!(live_batch::dispatch(&[batch], true)[0].call.name, "qr_make");
