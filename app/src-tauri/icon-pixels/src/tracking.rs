@@ -1,4 +1,4 @@
-//! Local, two-scale normalized cross-correlation on the original window captures.
+//! Local two-scale registration using the changes at both ends of a displacement.
 use image::{DynamicImage, GrayImage, imageops};
 
 fn gray(image: &DynamicImage, x: u32, y: u32, width: u32, height: u32) -> GrayImage {
@@ -15,69 +15,120 @@ fn gray(image: &DynamicImage, x: u32, y: u32, width: u32, height: u32) -> GrayIm
     region.into_luma8()
 }
 
-fn locate(search: &GrayImage, patch: &GrayImage, center: (u32, u32), radius: u32) -> Option<(u32, u32)> {
-    let (w, h) = patch.dimensions();
-    let (cx, cy) = center;
-    let stride = search.width() as usize;
-    let n = f64::from(w * h);
-    let sum = patch.iter().map(|&v| u32::from(v)).sum::<u32>() as f64;
-    let mut best = None;
-    let mut score = f64::NEG_INFINITY;
-    let mut distance = u32::MAX;
-    for y in cy.saturating_sub(radius)..=(cy + radius).min(search.height() - h) {
-        for x in cx.saturating_sub(radius)..=(cx + radius).min(search.width() - w) {
-            // A patch contains at most 96 * 48 bytes. All three sums fit in u32.
-            let (mut total, mut square, mut dot) = (0u32, 0u32, 0u32);
-            let mut offset = y as usize * stride + x as usize;
-            for row in patch.chunks_exact(w as usize) {
-                let pixels = &search.as_raw()[offset..offset + w as usize];
-                for (&a, &b) in row.iter().zip(pixels) {
-                    let b = u32::from(b);
-                    total += b;
-                    square += b * b;
-                    dot += u32::from(a) * b;
+// Compare moving the old patch here against leaving the point alone.
+// A good match explains changes at BOTH locations. An identical copy that
+// was already present has no change at the destination to explain.
+fn candidates(
+    before: &GrayImage,
+    after: &GrayImage,
+    origin: (u32, u32),
+    size: (u32, u32),
+    center: (u32, u32),
+    radius: u32,
+) -> impl Iterator<Item = ((u32, u32), i32, i32)> {
+    let (w, h) = size;
+    let stride = before.width() as usize;
+    let offset = move |(x, y): (u32, u32)| y as usize * stride + x as usize;
+    let (old, new) = (before.as_raw(), after.as_raw());
+    let xs = center.0.saturating_sub(radius)..=(center.0 + radius).min(before.width() - w);
+    let ys = center.1.saturating_sub(radius)..=(center.1 + radius).min(before.height() - h);
+    ys.flat_map(move |y| {
+        xs.clone().map(move |x| {
+            let (mut src, mut dst) = (offset(origin), offset((x, y)));
+            let (mut source_change, mut target_change, mut cost) = (0, 0, 0);
+            for _ in 0..h {
+                let a = &old[src..src + w as usize];
+                let b = &new[src..src + w as usize];
+                let c = &old[dst..dst + w as usize];
+                let d = &new[dst..dst + w as usize];
+                for i in 0..w as usize {
+                    let s = i32::from(a[i].abs_diff(b[i]));
+                    let t = i32::from(c[i].abs_diff(d[i]));
+                    let e = i32::from(a[i].abs_diff(d[i]));
+                    // Weight by how much changed, but also charge the full
+                    // squared alignment error, including unchanged edges.
+                    source_change += s * (s + t);
+                    target_change += t * (s + t);
+                    cost += e * (s + t + e);
                 }
-                offset += stride;
+                src += stride;
+                dst += stride;
             }
-            // The template norm is constant across all candidate positions.
-            let total = f64::from(total);
-            let norm = (n * f64::from(square) - total * total).sqrt();
-            if norm == 0.0 {
-                continue;
-            }
-            let candidate = (n * f64::from(dot) - sum * total) / norm;
-            let d = cx.abs_diff(x).pow(2) + cy.abs_diff(y).pow(2);
-            if candidate > score || (candidate == score && d < distance) {
-                (best, score, distance) = (Some((x, y)), candidate, d);
-            }
-        }
-    }
-    best
+            let change = source_change.min(target_change);
+            ((x, y), change - cost, change)
+        })
+    })
 }
 
 /// Preserve the point's offset within the patch, including at clipped window edges.
 pub fn track_point(before: &DynamicImage, after: &DynamicImage, (x, y): (u32, u32)) -> (u32, u32) {
     const RADIUS: u32 = 160;
+    const SCALE: u32 = 4;
     let (left, top) = (x.saturating_sub(48), y.saturating_sub(24));
     let (right, bottom) = ((x + 48).min(before.width()), (y + 24).min(before.height()));
-    let patch = gray(before, left, top, right - left, bottom - top);
+    let (w, h) = (right - left, bottom - top);
     let (sx, sy) = (left.saturating_sub(RADIUS), top.saturating_sub(RADIUS));
-    let search = gray(
-        after,
-        sx,
-        sy,
-        (right + RADIUS).min(after.width()) - sx,
-        (bottom + RADIUS).min(after.height()) - sy,
-    );
+    let crop = |im: &DynamicImage| {
+        gray(
+            im,
+            sx,
+            sy,
+            (right + RADIUS).min(before.width()) - sx,
+            (bottom + RADIUS).min(before.height()) - sy,
+        )
+    };
+    let (old, new) = (crop(before), crop(after));
     let origin = (left - sx, top - sy);
-    if !patch.iter().any(|v| *v != patch.as_raw()[0]) {
+    let patch = |im: &GrayImage| imageops::crop_imm(im, origin.0, origin.1, w, h).to_image();
+    let source = patch(&old);
+    // An unchanged source makes the maximum possible gain zero.
+    if source.iter().all(|v| *v == source.as_raw()[0]) || source == patch(&new) {
         return (x, y);
     }
-    let half = |img: &GrayImage| imageops::thumbnail(img, img.width().div_ceil(2), img.height().div_ceil(2));
-    let Some((u, v)) = locate(&half(&search), &half(&patch), (origin.0 / 2, origin.1 / 2), RADIUS / 2) else {
-        return (x, y);
+    let small = |im: &GrayImage| {
+        imageops::resize(
+            im,
+            im.width().div_ceil(SCALE),
+            im.height().div_ceil(SCALE),
+            imageops::FilterType::Triangle,
+        )
     };
-    let (i, j) = locate(&search, &patch, (2 * u, 2 * v), 8).unwrap_or(origin);
+    let start = (origin.0 / SCALE, origin.1 / SCALE);
+    // Keep a second peak outside the first refinement window. Two
+    // similar controls may move together but alias at the coarse scale.
+    let distance = |(x, y): (u32, u32), (u, v)| x.abs_diff(u).pow(2) + y.abs_diff(v).pow(2);
+    let peaks: Vec<_> = candidates(
+        &small(&old),
+        &small(&new),
+        start,
+        (w.div_ceil(SCALE), h.div_ceil(SCALE)),
+        start,
+        RADIUS / SCALE,
+    )
+    .map(|(p, gain, _)| (gain, std::cmp::Reverse(distance(p, start)), p))
+    .collect();
+    let first = peaks.iter().max().unwrap().2;
+    let second = peaks
+        .iter()
+        .filter(|&&(_, _, (u, v))| u.abs_diff(first.0) > 1 || v.abs_diff(first.1) > 1)
+        .max()
+        .map(|p| p.2);
+
+    // Compare the fraction of change explained at native resolution, so
+    // the larger change doesn't automatically win. Staying put gains zero.
+    let (mut best, mut score) = (origin, 0.0);
+    for (u, v) in std::iter::once(first).chain(second) {
+        let center = (u * SCALE, v * SCALE);
+        for (p, gain, change) in candidates(&old, &new, origin, (w, h), center, SCALE) {
+            let fraction = f64::from(gain) / f64::from(change.max(1));
+            if fraction > score
+                || (fraction == score && distance(p, origin) < distance(best, origin))
+            {
+                (best, score) = (p, fraction);
+            }
+        }
+    }
+    let (i, j) = best;
     (x - left + sx + i, y - top + sy + j)
 }
 
@@ -85,6 +136,75 @@ pub fn track_point(before: &DynamicImage, after: &DynamicImage, (x, y): (u32, u3
 mod tests {
     use super::*;
     use image::Luma;
+
+    fn tiles(xs: &[u32]) -> DynamicImage {
+        DynamicImage::ImageLuma8(GrayImage::from_fn(560, 164, |x, y| {
+            let tile = xs
+                .iter()
+                .any(|&cx| x.abs_diff(cx) < 30 && y.abs_diff(82) < 14);
+            Luma([if tile { 44 } else { 220 }])
+        }))
+    }
+
+    #[test]
+    fn an_existing_copy_is_not_evidence_of_motion() {
+        let before = tiles(&[160, 280]);
+        // The old copy is closer than the moved tile.
+        assert_eq!(
+            track_point(&before, &tiles(&[160, 424]), (287, 78)),
+            (431, 78)
+        );
+        assert_eq!(track_point(&before, &tiles(&[160]), (287, 78)), (287, 78));
+    }
+
+    #[test]
+    fn solid_tile_keeps_the_click_offset_when_its_edges_move() {
+        let before = tiles(&[280]);
+        for cx in [272, 281, 295, 356] {
+            assert_eq!(
+                track_point(&before, &tiles(&[cx]), (292, 82)),
+                (cx + 12, 82)
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_overlay_does_not_move_the_background_to_another_copy() {
+        let grid = |overlay: bool| {
+            DynamicImage::ImageLuma8(GrayImage::from_fn(460, 290, |x, y| {
+                let covered = overlay && x.abs_diff(201) <= 53 && y.abs_diff(152) <= 31;
+                Luma([if covered {
+                    18
+                } else if x % 34 < 2 || y % 28 < 2 {
+                    100
+                } else {
+                    224
+                }])
+            }))
+        };
+        assert_eq!(
+            track_point(&grid(false), &grid(true), (201, 152)),
+            (201, 152)
+        );
+    }
+
+    #[test]
+    fn scroll_keeps_the_target_with_its_surroundings() {
+        let list = |offset: u32| {
+            DynamicImage::ImageLuma8(GrayImage::from_fn(340, 400, |x, y| {
+                let y = y + offset;
+                let button = x.abs_diff(160) < 30 && (y.abs_diff(160) < 12 || y.abs_diff(253) < 12);
+                Luma([if button {
+                    48
+                } else if y % 34 < 3 {
+                    152
+                } else {
+                    237
+                }])
+            }))
+        };
+        assert_eq!(track_point(&list(0), &list(81), (164, 160)), (164, 79));
+    }
 
     #[test]
     fn follows_translation_and_clipped_patch() {
@@ -102,7 +222,10 @@ mod tests {
             track_point(&screen(260, 142), &screen(397, 104), (260, 142)),
             (397, 104)
         );
-        assert_eq!(track_point(&screen(18, 20), &screen(65, 98), (18, 20)), (65, 98));
+        assert_eq!(
+            track_point(&screen(18, 20), &screen(65, 98), (18, 20)),
+            (65, 98)
+        );
         assert_eq!(
             track_point(&screen(530, 275), &screen(420, 147), (530, 275)),
             (420, 147)
