@@ -32,7 +32,8 @@ impl LiveInput {
         if !self.omni_receipts.is_empty() {
             // prepare() already inserted the actual calls and receipts in order.
             // Repeating only Qwen's prefix here makes it look like the latest state.
-            body.push_str("实时模型和你执行的操作及回执按时间顺序列在对话中。结合双方回执和当前画面接着做剩余部分，不要重复已完成的动作。\n");
+            body.push_str("双方的操作和回执按时间排列。实时模型可能误操作，即使任务看似完成，也可能留下意外改动。\
+                结合用户原话、回执和当前画面，判断本轮哪些结果应保留、哪些偏差仍需纠正，并完成剩余工作。\n");
         }
         input.push(json!({"role":"user","content":body}));
     }
