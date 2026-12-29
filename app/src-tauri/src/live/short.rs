@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 
 // One positional order for both the wire description and the parser.
 const COMMANDS: &[&str] = &[
-    "click x y [count] [modifiers]",
+    "click x y [modifiers]",
+    "double_click x y [modifiers]",
     "click_area x y [modifiers]",
     "right_click [x y] [name] [modifiers]",
     "drag from_x from_y to_x to_y [hold_ms]",
@@ -29,20 +30,20 @@ pub(super) fn describe(tool: &Value) -> String {
     let f = &tool["function"];
     let name = f["name"].as_str().unwrap();
     let mut syntax = signature(name).unwrap();
-    if !cfg!(windows) && matches!(name, "click" | "click_area" | "right_click") {
-        syntax = syntax.trim_end_matches(" [modifiers]").trim_end_matches(" [count]");
+    if !cfg!(windows) && matches!(name, "click" | "double_click" | "click_area" | "right_click") {
+        syntax = syntax.trim_end_matches(" [modifiers]");
     }
     if !cfg!(windows) && name == "press_key" {
         syntax = syntax.trim_end_matches(" [hold_ms]");
     }
-    let description = if name == "click" {
-        "按中心点点击当前画面中可见的控件、文字或图标。每次点击一个目标。"
-    } else {
-        f["description"].as_str().unwrap()
+    let description = match name {
+        "click" => "在目标中心左键单击。",
+        "double_click" => "在目标中心左键双击。",
+        _ => f["description"].as_str().unwrap(),
     };
     let mut line = format!("{syntax}　{description}");
     for (key, field) in f["parameters"]["properties"].as_object().unwrap() {
-        if name == "click" && key == "name" {
+        if matches!(name, "click" | "double_click") && key == "name" {
             continue;
         }
         if let Some(desc) = field["description"].as_str() {
@@ -144,17 +145,17 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
             && matches!(token, "replace" | "press_enter");
         let field = if let Some(rest) = named {
             input = rest.trim_start();
-            if !fields().any(|f| f == token) && !(name == "click" && token == "name") {
+            if !fields().any(|f| f == token) && !(matches!(name, "click" | "double_click") && token == "name") {
                 return Err(format!("{name} 没有参数 {token}"));
             }
             token
         } else if flag {
             input = &input[token.len()..];
             token
-        } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
+        } else if matches!(name, "click" | "double_click" | "right_click") && next == Some("x") && input.starts_with(['"', '\'']) {
             "name"
-        } else if next == Some("count") && token.parse::<serde_json::Number>().is_err() {
-            "modifiers"
+        } else if matches!(name, "click" | "double_click") && next == Some("modifiers") && token.parse::<serde_json::Number>().is_ok() {
+            return Err(format!("{name} 的参数过多"));
         } else {
             next.ok_or_else(|| format!("{name} 的参数过多"))?
         };
@@ -177,11 +178,6 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
     }
     if args.get("x").is_some() != args.get("y").is_some() {
         return Err("点击需要完整的坐标 x、y".into());
-    }
-    if let Some(count) = args.get("count")
-        && !matches!(count.as_u64(), Some(1 | 2))
-    {
-        return Err("点击次数应为 1 或 2".into());
     }
     let name = if name == "click" && args["x"].is_number() {
         "click_area"

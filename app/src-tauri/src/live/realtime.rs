@@ -422,7 +422,7 @@ impl Socket {
     }
 }
 
-pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。左键点击能用控件名、可读文字或图标含义指明目标时，用 click 的 name 定位。没有可识别名称的区域才用 click_area。右键单击用 right_click。";
+pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。左键单击能用控件名、可读文字或图标含义指明目标时，用 click 的 name 定位。没有可识别名称的区域才用 click_area。左键双击用 double_click。右键单击用 right_click。";
 
 pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观察画面、快速响应和操作桌面。
 执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
@@ -433,14 +433,12 @@ pub(crate) fn click_modifiers_schema() -> Value {
 
 fn click() -> Value {
     let mut tool = json!({"type":"function","function":{
-        "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
+        "name":"click","description":"按名称匹配并左键单击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
         "parameters":{"type":"object","properties":{
             "name":{"type":"string","description":"用控件的真实名称、画面原文或图标含义指明这一步要点击的可见对象。若最终目标尚未显示，结合当前画面判断下一步点什么。"}
         },"required":["name"]}
     }});
     if cfg!(windows) {
-        tool["function"]["parameters"]["properties"]["count"] =
-            json!({"type":"integer","description":"点击次数，1 为单击，2 为双击。"});
         tool["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
     }
     tool
@@ -467,7 +465,7 @@ fn switch_app() -> Value {
 
 pub(super) fn desktop_tools() -> Vec<Value> {
     let mut area = json!({"type":"function","function":{
-        "name":"click_area","description":"点击没有可识别名称的画面区域。",
+        "name":"click_area","description":"左键单击没有可识别名称的画面区域。",
         "parameters":{"type":"object","properties":{
             "x":{"type":"number"},"y":{"type":"number"}
         },"required":["x","y"]}
@@ -499,21 +497,26 @@ pub(super) fn desktop_tools() -> Vec<Value> {
         area["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    let mut right = json!({"type":"function","function":{
-        "name":"right_click","description":"在当前窗口右键单击一次。用 name 指明可见目标，或提供画面坐标 x、y（左上角 0,0，右下角 1000,1000）。是否出现菜单取决于应用。",
-        "parameters":{"type":"object","properties":{
-            "name":{"type":"string","description":"可见的控件名、文字或图标含义"},
-            "x":{"type":"number"},"y":{"type":"number"}
-        },"required":[]}
-    }});
-    if cfg!(windows) {
-        right["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
-    }
+    let pointer = |name: &str, description: &str| {
+        let mut tool = json!({"type":"function","function":{
+            "name":name,"description":description,
+            "parameters":{"type":"object","properties":{
+                "name":{"type":"string","description":"可见的控件名、文字或图标含义"},
+                "x":{"type":"number"},"y":{"type":"number"}
+            },"required":[]}
+        }});
+        if cfg!(windows) {
+            tool["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
+        }
+        tool
+    };
+    let double = pointer("double_click", "在当前窗口左键双击。用 name 指明可见目标，或提供画面坐标 x、y（左上角 0,0，右下角 1000,1000）。");
+    let right = pointer("right_click", "在当前窗口右键单击一次。用 name 指明可见目标，或提供画面坐标 x、y（左上角 0,0，右下角 1000,1000）。是否出现菜单取决于应用。");
     let next = json!({"type":"function","function":{
         "name":"next","description":"结束本轮（next turn），已提交的动作执行后，看新画面继续当前任务，不额外等待。",
         "parameters":{"type":"object","properties":{},"required":[]}
     }});
-    vec![click(), area, right, drag, scroll(), switch_app(), text, key, next]
+    vec![click(), area, double, right, drag, scroll(), switch_app(), text, key, next]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -617,9 +620,6 @@ pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, Str
                 if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
                 json!({"x":args["x"],"y":args["y"]})
             };
-            if cfg!(windows) && let Some(count) = args["count"].as_u64() {
-                params["count"] = json!(count);
-            }
             if cfg!(windows) && let Some(keys) = args.get("modifiers") { params["modifiers"] = keys.clone(); }
             DirectCall::new("click", params)
         }
@@ -667,7 +667,7 @@ pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, Str
 
 fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let (name, params) = match name {
-        "click" | "right_click" => {
+        "click" | "double_click" | "right_click" => {
             let mut params = if args["x"].is_number() && args["y"].is_number() {
                 json!({"x":args["x"],"y":args["y"]})
             } else if let Some(label) = args["name"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -676,11 +676,13 @@ fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> 
                 return Err("点击需要目标名称或完整的坐标 x、y".into());
             };
             if cfg!(windows) && let Some(keys) = args.get("modifiers") { params["modifiers"] = keys.clone(); }
-            if name == "right_click" {
-                ("right_click", params)
-            } else {
-                if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
-                ("click", params)
+            match name {
+                "double_click" => ("double_click", params),
+                "right_click" => ("right_click", params),
+                _ => {
+                    if cfg!(windows) && let Some(hold) = args.get("hold_ms") { params["hold_ms"] = hold.clone(); }
+                    ("click", params)
+                }
             }
         }
         "switch_app" => {
@@ -896,8 +898,12 @@ pub(super) fn name_counts(state: &Value) -> Value {
 // description of an input, including the distinction between match and hit.
 pub(crate) fn action_text(name: &str, args: &Value) -> String {
     let mut action = match name {
-        "click" | "right_click" => {
-            let verb = if name == "right_click" { "右键点击" } else { "点击" };
+        "click" | "double_click" | "right_click" => {
+            let verb = match name {
+                "double_click" => "双击",
+                "right_click" => "右键点击",
+                _ => "单击",
+            };
             if args["name"].is_string() { format!("{verb} {}", args["name"]) }
             else { format!("{verb} ({}, {})", args["x"], args["y"]) }
         }
@@ -916,7 +922,7 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
         _ => name.to_owned(),
     };
     if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
-    if matches!(name, "click" | "right_click") && let Some(keys) = args["modifiers"].as_array() && !keys.is_empty() {
+    if matches!(name, "click" | "double_click" | "right_click") && let Some(keys) = args["modifiers"].as_array() && !keys.is_empty() {
         action.push_str(&format!("，按住 {}", keys.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+")));
     }
     if let Some(ms) = args.get("hold_ms") { action.push_str(&format!("，按住 {ms} 毫秒")); }
@@ -1279,7 +1285,7 @@ pub(crate) async fn local(
             (Some(frame), None)
         } else {
             let pixels = delegated.as_ref()
-                .is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string())
+                .is_none_or(|call| matches!(call.name, "click" | "double_click" | "right_click") && call.args["name"].is_string())
                 .then(|| vision.read_pixels(app, frame));
             (None, pixels)
         };
@@ -2523,24 +2529,31 @@ mod tests {
             let params = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["parameters"];
             let named = params("click");
             let area = params("click_area");
+            let double = params("double_click");
             let right = params("right_click");
+            assert_eq!(double, right);
             for field in ["name", "x", "y"] { assert!(right["properties"][field].is_object()); }
             assert!(right["properties"].get("hold_ms").is_none());
             assert_eq!(right["required"], if voice { json!(["goal"]) } else { json!([]) });
             assert_eq!(named["required"], if voice { json!(["name","goal"]) } else { json!(["name"]) });
-            assert_eq!(named["properties"]["count"].is_object(), cfg!(windows));
             assert_eq!(area["required"], if voice { json!(["x","y","goal"]) } else { json!(["x","y"]) });
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
-            for schema in [named, area, right] {
+            for schema in [named, area, double, right] {
+                assert!(schema["properties"].get("count").is_none());
                 assert_eq!(schema["properties"]["modifiers"].is_object(), cfg!(windows));
                 assert!(schema["properties"].get("multi_step_task").is_none());
                 assert_eq!(schema["properties"]["goal"].is_object(), voice);
             }
         }
         assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
-        #[cfg(windows)]
-        assert_eq!(call("click", json!({"name":"目录","count":2})).unwrap().args, json!({"name":"目录","count":2}));
+        assert_eq!(call("click", json!({"name":"目录","count":2})).unwrap().args, json!({"name":"目录"}));
+        let double = call("double_click", json!({"name":"目录","goal":"打开目录"})).unwrap();
+        assert_eq!(double.name, "double_click");
+        assert_eq!(double.args, json!({"name":"目录"}));
+        assert_eq!(double.goal, "打开目录");
+        assert_eq!(call("double_click", point.clone()).unwrap().args, point);
+        assert!(call("double_click", json!({"y":680})).is_err());
         assert!(call("click", point.clone()).is_err());
         assert!(call("click_area", json!({"name":"返回"})).is_err());
         let area = call("click_area", json!({"x":0,"y":680})).unwrap();

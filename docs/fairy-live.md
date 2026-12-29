@@ -40,8 +40,9 @@ Context Agent 使用已登录的 Fairy 套餐调用 Terra Medium，把前一份�
 
 | 工具 | 能力 |
 | --- | --- |
-| `click` | 用 `name` 指定本步要点击的可见控件、文字或图标，忽略额外传入的坐标。Windows 可用 `count` 指定单击（1）或双击（2）。工具不会为寻找隐藏目标自动展开菜单或切换页面。 |
-| `click_area` | 用 `x, y` 点击没有可识别名称的区域。语音和连续看图均可使用。 |
+| `click` | 左键单击。千问使用 `click x y`，Gemini 用 `name` 指定可见控件、文字或图标。 |
+| `double_click` | 左键双击。千问使用 `double_click x y`，Gemini 可用 `name` 或 `x, y` 指定目标。双击占一个动作，两次按下共用一次定位。 |
+| `click_area` | Gemini 用 `x, y` 左键单击没有可识别名称的区域。 |
 | `right_click` | 用 `name` 指定窗口中的可见目标，或用 `x, y` 指定位置，右键单击一次。Windows 默认按住 35 毫秒后松开，无长按参数。 |
 | `drag` | 从 `from_x, from_y` 拖至 `to_x, to_y`。实时模型的点击和拖拽使用整幅画面的 0 到 1000 归一化坐标。 |
 | `type_text` | 在当前焦点输入 `text`，可用 `replace` 在输入前全选，`press_enter` 在输入后按回车。 |
@@ -51,6 +52,8 @@ Context Agent 使用已登录的 Fairy 套餐调用 Terra Medium，把前一份�
 | `switch_app` | `app_name` 是应用名称。可打开应用或切换到已有窗口，与执行 Agent 共用窗口查找和应用启动逻辑。 |
 | `desktop_request` | 键盘或语音输入时传达完整目标，或用 `action` 暂停、继续或取消当前操作。 |
 | `report` | 看图端报告进度、向执行 Agent 求助、提问或报告完成。单独的文字答复也会触发完成复核。 |
+
+实时操作模型通过工具名区分单击、双击和右击。Windows 上三种动作都可以带 `modifiers`。相邻的两条 `click` 各自执行，操作记录分别保留。按名称定位时，SystemOne 只匹配目标，点击次数由动作确定。按坐标点击不调用 SystemOne。
 
 Gemini 首轮调用桌面工具时用 `goal` 表达根据对话和画面理解的完整请求，包括具体对象、操作范围、最终结果和用户限制。目标和动作随同一次返回交给框架，不额外调用模型。桌面驱动只接收动作参数。实时模型漏填目标时，框架使用同轮文字答复，两者都缺失时使用用户原话。
 

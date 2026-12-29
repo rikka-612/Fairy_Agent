@@ -223,13 +223,15 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
         tool("finish", "当前无需继续操作，停下来等待用户输入。")
     });
     if resume { tools.push(live::resume_tool()); }
-    let commands = tools.iter().map(short::describe).collect::<Vec<_>>().join("\n");
+    // The short click command already takes coordinates.
+    let commands = tools.iter().filter(|t| t["function"]["name"] != "click_area")
+        .map(short::describe).collect::<Vec<_>>().join("\n");
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
              记事本是已经发生的事。结合用户原话和当前画面判断是否需要操作。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
-             点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。click 的 x、y 是目标中心坐标。\n\
+             点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。点击指令的 x、y 是目标中心坐标。\n\
              每轮最多 {MAX_ACTIONS} 个动作。每行写完即执行，达到上限后看新画面继续。\n\
              动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
         ),
@@ -836,7 +838,7 @@ mod tests {
     #[test]
     fn operator_accepts_coordinate_variants_and_preserves_following_steps() {
         for text in [
-            "click 568 423 finish", "click(568, 423)", "click x=568 y=423", "click 568 423 count=1",
+            "click 568 423 finish", "click(568, 423)", "click x=568 y=423",
             r#"click(568, 423, name="晨雾")"#, "click 568,423", "click_area(568,423)",
         ] {
             let calls = actions(&line(text), "finish").unwrap().unwrap();
@@ -852,9 +854,21 @@ mod tests {
         assert_eq!(calls[1].args["amount"], 1000);
         assert_eq!(calls[2].args, json!({"x":140,"y":350}));
         for text in ["click 568", "click -1 423", "click 1001 1", "click x=5 x=10 y=7",
-                     "click 100 100 count=0", "click 7 foo 13", "click(22, 4"] {
+                     "click 100 100 count=2", "click 100 100 2", "double_click 7", "click 7 foo 13", "click(22, 4"] {
             assert!(actions(&line(text), "ignore").is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn double_click_is_one_action_and_two_single_clicks_stay_separate() {
+        let calls = actions(&line("click 40 60\nclick 40 60\ndouble_click(40, 60)"), "ignore").unwrap().unwrap();
+        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(), ["click", "click", "double_click"]);
+        for call in &calls {
+            assert_eq!(call.args, json!({"x":40,"y":60}));
+            assert!(!call.executor_pixels);
+        }
+        assert_eq!(realtime::action_text(calls[0].name, &calls[0].args), "单击 (40, 60)");
+        assert_eq!(realtime::action_text(calls[2].name, &calls[2].args), "双击 (40, 60)");
     }
 
     #[test]
@@ -879,12 +893,16 @@ mod tests {
             #[cfg(windows)]
             assert_eq!(realtime::action(name, &args).unwrap().unwrap().args, args);
         }
-        let (_, args, _) = short::next(r#"click "按钮" 2 ["ctrl","shift"]"#, true).unwrap().unwrap();
-        assert_eq!(args, json!({"name":"按钮","count":2,"modifiers":["ctrl","shift"]}));
+        let (name, args, tail) = short::next(r#"double_click 40 60 ["ctrl","shift"] next"#, true).unwrap().unwrap();
+        assert_eq!((name, tail), ("double_click", "next"));
+        assert_eq!(args, json!({"x":40,"y":60,"modifiers":["ctrl","shift"]}));
+        #[cfg(windows)]
+        assert_eq!(realtime::action(name, &args).unwrap().unwrap().args, args);
+        let (_, args, _) = short::next(r#"double_click "按钮" ctrl"#, true).unwrap().unwrap();
+        assert_eq!(args, json!({"name":"按钮","modifiers":["ctrl"]}));
         let (_, args, _) = short::next("right_click 40 60 shift", true).unwrap().unwrap();
         assert_eq!(args, json!({"x":40,"y":60,"modifiers":["shift"]}));
         assert!(realtime::action_text("right_click", &args).contains("按住 shift"));
-        assert_eq!(short::next("click 40 60 2", true).unwrap().unwrap().1, json!({"x":40,"y":60,"count":2}));
     }
 
     #[test]
@@ -988,7 +1006,12 @@ ask "click 568 423""#;
         assert_eq!(settings["session"]["video"]["input"]["representation_compact"], "none");
         assert!(settings["session"]["instructions"].as_str().unwrap().contains("\nignore　"));
         for config in [settings, working_settings(&json!({}), "测试")] {
-            assert!(config["session"]["instructions"].as_str().unwrap().contains("每轮最多 3 个动作"));
+            let prompt = config["session"]["instructions"].as_str().unwrap();
+            assert!(prompt.contains("每轮最多 3 个动作"));
+            for command in ["click x y", "double_click x y", "right_click [x y]"] {
+                assert!(prompt.contains(&format!("\n{command}")));
+            }
+            assert!(!prompt.contains("count") && !prompt.contains("click_area"));
         }
         assert!(actions(&json!([{"type":"message","content":[{"text":"好的"}]}]), "ignore").is_err());
     }

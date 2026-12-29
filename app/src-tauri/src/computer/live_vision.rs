@@ -202,6 +202,20 @@ fn named_click(step: &mut Value) -> Option<&mut serde_json::Map<String, Value>> 
     step.get_mut("click")?.as_object_mut().filter(|p| p.contains_key("name"))
 }
 
+// Keep each gesture as one driver step, with one tracked target.
+fn input_step(name: &'static str, mut params: Value) -> (&'static str, Value) {
+    let tool = match name {
+        "press_key" if params["modifiers"].is_array() => "hotkey",
+        "click" | "double_click" | "right_click" => {
+            params["count"] = json!(if name == "double_click" { 2 } else { 1 });
+            if name == "right_click" { params["button"] = json!("right"); }
+            "click"
+        }
+        _ => name,
+    };
+    (tool, params)
+}
+
 pub(super) fn click_description(hit: Option<(String, String)>) -> String {
     let (role, name) = hit.unwrap_or_default();
     if name.trim().is_empty() {
@@ -508,15 +522,8 @@ impl Vision {
         let target = desktop.target.ok_or("本轮没有绑定前台窗口，操作未发送")?;
         crate::live::wait_dispatch(app, key).await?;
         live_window::check_target(target).map_err(|e| format!("{e}，操作未发送"))?;
-        let tool = match call.name {
-            "press_key" if call.args["modifiers"].is_array() => "hotkey",
-            "right_click" => "click",
-            name => name,
-        };
-        let mut args = json!({"delivery_mode":"foreground","steps":[{(tool):call.args}],"observe":false});
-        if call.name == "right_click" {
-            args["steps"][0]["click"]["button"] = json!("right");
-        }
+        let (tool, params) = input_step(call.name, call.args.clone());
+        let mut args = json!({"delivery_mode":"foreground","steps":[{(tool):params}],"observe":false});
         // Named clicks still resolve through the original OCR and control matcher.
         if call.read.is_none() && named_click(&mut args["steps"][0]).is_some() {
             match self.next_frame(target, Instant::now(), false).await {
@@ -569,8 +576,6 @@ impl Vision {
                 result = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read) => result?,
             };
             let Some(selected) = selected else { return Ok(None) };
-            // Name matching can suggest a double-click. A right_click is one press.
-            if call.name == "right_click" { click.remove("count"); }
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
@@ -1140,6 +1145,21 @@ mod tests {
         let view = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((view.width(), view.height()), (1600, 900));
         assert!(Arc::ptr_eq(&frame.image, &source));
+    }
+
+    #[test]
+    fn realtime_clicks_keep_one_target_and_the_requested_button_and_count() {
+        for (name, count, button) in [("click", 1, "left"), ("double_click", 2, "left"), ("right_click", 1, "right")] {
+            for target in [json!({"name":"目录"}), json!({"x":250,"y":500,"modifiers":["ctrl"]})] {
+                let (tool, params) = input_step(name, target.clone());
+                assert_eq!(tool, "click");
+                assert_eq!(params["count"], count);
+                assert_eq!(params["button"].as_str().unwrap_or("left"), button);
+                for (key, value) in target.as_object().unwrap() {
+                    assert_eq!(&params[key], value);
+                }
+            }
+        }
     }
 
     #[test]
