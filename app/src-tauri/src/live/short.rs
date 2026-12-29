@@ -74,7 +74,21 @@ fn value(input: &mut &str, field: &str) -> Result<Value, String> {
     }
     *input = &input[v.len()..];
     match field {
-        "name" | "question" | "text" | "key" | "direction" | "app_name" => Ok(json!(v)),
+        "name" | "question" | "text" | "modifiers" | "direction" | "app_name" => Ok(json!(v)),
+        "key" => {
+            // Pass spaced chords through the same '+' parser as Ctrl+A.
+            let mut key = v.to_owned();
+            while key.ends_with('+') || input.trim_start().starts_with('+') {
+                let tail = input.trim_start();
+                let part = word(tail);
+                if part.is_empty() || signature(part).is_some() {
+                    return Err("缺少按键 key".into());
+                }
+                key.push_str(part);
+                *input = &tail[part.len()..];
+            }
+            Ok(Value::String(key))
+        }
         "replace" | "press_enter" => v
             .parse::<bool>()
             .map(Value::Bool)
@@ -137,7 +151,7 @@ pub(super) fn parse(mut input: &str) -> Result<Vec<(&str, Value)>, String> {
                 return Err(format!("{name} 的 {field} 参数重复"));
             }
             let v = if flag { Value::Bool(true) } else { value(&mut input, field)? };
-            args[field] = v;
+            args[field] = if field == "modifiers" && v.is_string() { json!([v]) } else { v };
             input = input.trim_start();
             if let Some(rest) = input.strip_prefix(',') {
                 input = rest;

@@ -191,6 +191,9 @@ impl Session {
         }
         if let Some(id) = prior && !self.duo.has_task(id) {
             self.feedback = format!("没有找到任务 {id} 的记录");
+            Trace::session(self.id).request(turn.ticket).record(
+                "operator_failed", json!({"task_id":id}), || json!({"error":self.feedback}),
+            );
             return;
         }
         self.submit(Utterance {
@@ -1184,6 +1187,16 @@ mod tests {
     }
 
     #[test]
+    fn missing_task_reference_reports_the_rejected_id_and_releases_the_turn() {
+        let mut s = Session::new(1, "桌面".into());
+        let turn = s.begin_duo();
+        s.first_action(turn, "补充图片".into(), None, Some(turn.ticket), vec![], None);
+        assert_eq!(s.feedback, format!("没有找到任务 {} 的记录", turn.ticket));
+        assert!(s.poll().is_none());
+        assert!(s.begin_duo().working.is_none());
+    }
+
+    #[test]
     fn idle_operator_can_continue_a_finished_task_without_a_second_chat_dispatch() {
         let mut s = Session::new(1, "桌面".into());
         let (first, run) = start(&mut s);
@@ -1292,6 +1305,25 @@ mod tests {
         assert_eq!(flags[1].name, "wait");
         let explicit = actions(&line("type_text example replace=false press_enter=true"), "finish").unwrap().unwrap();
         assert_eq!(explicit[0].args, json!({"text":"example","replace":false,"press_enter":true}));
+    }
+
+    #[test]
+    fn short_hotkeys_keep_their_modifiers_and_neighboring_actions() {
+        for text in ["press_key alt + f4", "press_key alt+ f4", "press_key alt +f4", "press_key f4 alt"] {
+            let calls = actions(&line(text), "ignore").unwrap().unwrap();
+            assert_eq!(calls[0].args, json!({"key":"f4","modifiers":["alt"]}), "{text}");
+        }
+        let edit = line("click 460 317\npress_key a ctrl\nclick 359 99\npress_key backspace\ntype_text \"轻音少女\"\nfinish");
+        let calls = actions(&edit, "finish").unwrap().unwrap();
+        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(),
+                   ["click", "press_key", "click", "press_key", "type_text"]);
+        assert_eq!(calls[1].args, json!({"key":"a","modifiers":["ctrl"]}));
+        assert_eq!(calls[3].args, json!({"key":"backspace"}));
+        let text = line(r#"press_key Ctrl + Shift + z type_text "alt + f4""#);
+        let calls = actions(&text, "ignore").unwrap().unwrap();
+        assert_eq!(calls[0].args, json!({"key":"z","modifiers":["Ctrl","Shift"]}));
+        assert_eq!(calls[1].args["text"], "alt + f4");
+        assert!(actions(&line("press_key ctrl +\nclick 1 2"), "ignore").is_err());
     }
 
     #[test]

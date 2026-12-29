@@ -280,7 +280,10 @@ impl Mouse {
         let mut actual = POINT::default();
         unsafe { GetCursorPos(&mut actual) }.map_err(|e| e.to_string())?;
         if actual != point {
-            return Err("系统鼠标未到达落点，未按下".into());
+            return Err(format!(
+                "系统鼠标未到达落点，未按下。屏幕像素目标 ({}, {})，实际 ({}, {})",
+                point.x, point.y, actual.x, actual.y,
+            ));
         }
         let (down, up) = match button {
             "middle" => (0x20, 0x40),
