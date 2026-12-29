@@ -1802,7 +1802,13 @@ impl Driver {
             if let Some(hit) = cadence.direct_click_hit.take()
                 && let Ok((x, y)) = point("click", &args["steps"][0]["click"], obs.geometry, "x", "y")
             {
+                let started = std::time::Instant::now();
                 let control = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
+                if let Some((key, _)) = live {
+                    crate::live::trace::Trace::run(Some(key)).event("omni_click_hit_test", json!({
+                        "duration_us":started.elapsed().as_micros(),"found":control.is_some()
+                    }));
+                }
                 *hit = Some(crate::computer::live_vision::click_description(control));
             }
             if let (Some(app), Some((key, _))) = (app, live) && crate::live::plan_changed(app, key) {
@@ -1850,7 +1856,7 @@ impl Driver {
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
                     Some(match referenced_click(obs, params) {
-                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, input.target).await,
+                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, input.target, live.map(|v| v.0)).await,
                         Err(e) => Err(e),
                     })
                 }
@@ -1859,7 +1865,7 @@ impl Driver {
                     let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
                     let composed = live.is_some() && obs.capture.window_pixels().is_some();
                     let recipient = if composed { WindowTarget::DESKTOP } else { input.target };
-                    Some(foreground_action(self, input, geometry, name, params, recipient).await)
+                    Some(foreground_action(self, input, geometry, name, params, recipient, live.map(|v| v.0)).await)
                 }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
@@ -2165,7 +2171,7 @@ async fn foreground_drag(session: &Driver, input: ForegroundInput<'_>, obs: &Obs
     #[cfg(windows)]
     let (mut pointer, window) = {
         let window = platform::check_pointer(input, path[0].0, path[0].1, input.target).map_err(ActionResult::uncertain)?;
-        (platform::Mouse::begin().await.map_err(ActionResult::uncertain)?, window)
+        (platform::Mouse::begin(None).await.map_err(ActionResult::uncertain)?, window)
     };
     session.cursor(path[0], None, false, input.stop).await.map_err(ActionResult::uncertain)?;
     #[cfg(windows)]
@@ -2430,9 +2436,9 @@ async fn execute(
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
         let detail = if name == "ax_press" {
-            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, input.target).await?
+            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, input.target, None).await?
         } else {
-            foreground_action(session, input, pointer_geometry(obs, current), name, args, input.target).await?
+            foreground_action(session, input, pointer_geometry(obs, current), name, args, input.target, None).await?
         };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
@@ -3047,7 +3053,7 @@ mod tests {
         #[cfg(windows)]
         {
             let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
-            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, input.target).await.unwrap_err();
+            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, input.target, None).await.unwrap_err();
             assert!(matches!(err.delivery, Delivery::Refused));
         }
     }

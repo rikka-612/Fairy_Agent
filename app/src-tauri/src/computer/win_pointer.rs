@@ -1,11 +1,12 @@
 //! Windows foreground clicks and strokes borrow the system pointer for one gesture.
 //! The original cursor image is a click-through window, never a second input device.
 use super::{ForegroundInput, InputUnion, MouseInput, WinInput, WindowTarget, check_pointer, send_inputs};
+use crate::computer::actions::ClickTiming;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, MutexGuard, Notify};
 use windows::Win32::{
-    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
     Graphics::Gdi::*,
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::*,
@@ -221,7 +222,8 @@ fn move_to(point: POINT) -> Result<(), String> {
     sent
 }
 
-pub(in crate::computer) struct Mouse {
+pub(in crate::computer) struct Mouse<'a> {
+    timing: Option<&'a mut ClickTiming>,
     _owner: MutexGuard<'static, ()>,
     thread: Option<std::thread::JoinHandle<()>>,
     tid: u32,
@@ -231,15 +233,34 @@ pub(in crate::computer) struct Mouse {
     release: Option<u32>,
 }
 
-impl Mouse {
-    pub(in crate::computer) async fn begin() -> Result<Self, String> {
+impl<'a> Mouse<'a> {
+    pub(in crate::computer) async fn begin(mut timing: Option<&'a mut ClickTiming>) -> Result<Self, String> {
         let owner = OWNER.lock().await;
+        if let Some(t) = &mut timing { t.mark("mouse_acquired"); }
         TAKEN.store(false, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         let thread =
             std::thread::Builder::new().name("fairy-mouse".into()).spawn(move || watch(tx)).map_err(|e| e.to_string())?;
         let (tid, origin, overlay) = rx.recv().map_err(|e| e.to_string())??;
-        Ok(Self { _owner: owner, thread: Some(thread), tid, origin, overlay, moved: false, release: None })
+        if let Some(t) = &mut timing {
+            t.point("origin", origin.x, origin.y);
+            let mut rect = RECT::default();
+            if unsafe { GetClipCursor(&mut rect) }.is_ok() {
+                t.clip = Some([rect.left, rect.top, rect.right, rect.bottom]);
+            }
+        }
+        Ok(Self { timing, _owner: owner, thread: Some(thread), tid, origin, overlay, moved: false, release: None })
+    }
+
+    pub(in crate::computer) fn mark(&mut self, stage: &'static str) {
+        if let Some(t) = &mut self.timing { t.mark(stage); }
+    }
+
+    fn sample(&mut self, stage: &'static str) {
+        if let Some(t) = &mut self.timing {
+            let mut pos = POINT::default();
+            if unsafe { GetCursorPos(&mut pos) }.is_ok() { t.point(stage, pos.x, pos.y); }
+        }
     }
 
     // During the glide the real cursor is still at the origin. Drawing a second
@@ -253,7 +274,9 @@ impl Mouse {
                 let _ = ShowWindow(HWND(window as _), if away { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
         }
+        self.mark("move_start");
         move_to(point)?;
+        self.mark("move_sent");
         self.moved = away;
         Ok(())
     }
@@ -273,13 +296,17 @@ impl Mouse {
             }
             Ok(())
         };
+        self.mark("check_before_move");
         still_here()?;
         let point = POINT { x: x.round() as i32, y: y.round() as i32 };
         self.move_pointer(point)?;
+        self.sample("after_move");
         still_here()?;
         let mut actual = POINT::default();
         unsafe { GetCursorPos(&mut actual) }.map_err(|e| e.to_string())?;
+        if let Some(t) = &mut self.timing { t.point("before_down", actual.x, actual.y); }
         if actual != point {
+            self.mark("position_mismatch");
             return Err(format!(
                 "系统鼠标未到达落点，未按下。屏幕像素目标 ({}, {})，实际 ({}, {})",
                 point.x, point.y, actual.x, actual.y,
@@ -290,7 +317,9 @@ impl Mouse {
             "right" => (0x08, 0x10),
             _ => (0x02, 0x04),
         };
+        self.mark("down_start");
         inject(down, 0, 0)?;
+        self.mark("down_sent");
         self.release = Some(up);
         active()
     }
@@ -303,7 +332,9 @@ impl Mouse {
 
     fn release(&mut self) -> Result<(), String> {
         if let Some(up) = self.release {
+            self.mark("up_start");
             inject(up, 0, 0)?;
+            self.mark("up_sent");
             self.release = None;
         }
         active()
@@ -316,7 +347,10 @@ impl Mouse {
 
     fn restore(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.moved) {
+            self.mark("restore_start");
             move_to(self.origin)?;
+            self.mark("restore_sent");
+            self.sample("after_restore");
         }
         Ok(())
     }
@@ -359,8 +393,9 @@ impl Mouse {
     }
 }
 
-impl Drop for Mouse {
+impl Drop for Mouse<'_> {
     fn drop(&mut self) {
+        self.mark("cleanup");
         let _ = self.up();
         unsafe {
             let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -369,6 +404,7 @@ impl Drop for Mouse {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.mark("hook_closed");
     }
 }
 
@@ -441,7 +477,7 @@ mod tests {
         .unwrap();
         let input = ForegroundInput { target: WindowTarget::DESKTOP, stop: &AtomicBool::new(false) };
         let end = POINT { x: origin.x + 20, y: origin.y };
-        let mut mouse = Mouse::begin().await.unwrap();
+        let mut mouse = Mouse::begin(None).await.unwrap();
         let overlay = HWND(mouse.overlay.expect("test requires a visible system cursor") as _);
         assert!(!unsafe { IsWindowVisible(overlay) }.as_bool());
         for pt in [origin, end] {

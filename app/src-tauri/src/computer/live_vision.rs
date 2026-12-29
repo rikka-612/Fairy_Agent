@@ -585,7 +585,7 @@ impl Vision {
                 let input = super::ForegroundInput { target, stop };
                 let _overlay = crate::cu_overlay::ForegroundOverlay::enter(app, None, false)?;
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
-                let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar)
+                let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar, Some(key))
                     .await.map(|_| format!("已点击任务栏按钮「{}」", button.label))
                     .map_err(|err| err.tool_output().1);
                 Trace::run(Some(key)).event("omni_dispatch", json!({

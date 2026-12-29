@@ -559,18 +559,68 @@ fn click_presses(name: &str, args: &Value) -> u32 {
     args["count"].as_u64().unwrap_or(1).clamp(1, 3) as u32
 }
 
+// Buffer monotonic timestamps until the gesture (including cleanup) has finished.
+// Repeated presses share one clock, so duplicate stage names are intentional.
+#[cfg(any(windows, test))]
+pub(super) struct ClickTiming {
+    start: std::time::Instant,
+    marks: Vec<(&'static str, u64)>,
+    points: Vec<(&'static str, [i32; 2])>,
+    pub(super) clip: Option<[i32; 4]>,
+}
+
+#[cfg(any(windows, test))]
+impl ClickTiming {
+    fn new() -> Self {
+        Self { start: std::time::Instant::now(), marks: Vec::with_capacity(32), points: Vec::with_capacity(8), clip: None }
+    }
+
+    pub(super) fn mark(&mut self, stage: &'static str) {
+        self.marks.push((stage, self.start.elapsed().as_micros() as u64));
+    }
+
+    pub(super) fn point(&mut self, stage: &'static str, x: i32, y: i32) {
+        self.mark(stage);
+        self.points.push((stage, [x, y]));
+    }
+
+    fn fields(&self, button: &str, count: u32, hold: Duration, ok: bool) -> Value {
+        serde_json::json!({"button":button,"count":count,"hold_ms":hold.as_millis(),"ok":ok,
+            "duration_us":self.start.elapsed().as_micros(),"offsets_us":self.marks})
+    }
+
+    fn details(&self, error: Option<&str>) -> Value {
+        serde_json::json!({"points_px":self.points,"clip_rect_px":self.clip,"error":error})
+    }
+}
+
 #[cfg(windows)]
-pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value, recipient: WindowTarget) -> Result<String, ActionResult> {
+pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value, recipient: WindowTarget, live: Option<&str>) -> Result<String, ActionResult> {
     let position = |x, y| point(name, args, geometry, x, y).map_err(invalid);
     match name {
         "click" | "double_click" | "right_click" => {
             let (x, y) = position("x", "y")?;
             let button = if name == "right_click" { "right" } else { args["button"].as_str().unwrap_or("left") };
-            let window = platform::check_pointer(input, x, y, recipient)
-                .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
-            let mut mouse = platform::Mouse::begin().await.map_err(ActionResult::uncertain)?;
-            session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
-            mouse.click(input, window, (x, y), button, click_presses(name, args), click_hold(args)).await
+            let count = click_presses(name, args);
+            let hold = click_hold(args);
+            let mut timing = live.map(|_| ClickTiming::new());
+            let result = async {
+                if let Some(t) = &mut timing { t.point("target", x.round() as i32, y.round() as i32); }
+                let window = platform::check_pointer(input, x, y, recipient)
+                    .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
+                if let Some(t) = &mut timing { t.mark("window_checked"); }
+                let mut mouse = platform::Mouse::begin(timing.as_mut()).await.map_err(ActionResult::uncertain)?;
+                mouse.mark("overlay_request");
+                session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
+                mouse.mark("overlay_reply");
+                mouse.click(input, window, (x, y), button, count, hold).await.map_err(ActionResult::uncertain)
+            }.await;
+            if let Some(t) = timing {
+                crate::live::trace::Trace::run(live).record("click_timing", t.fields(button, count, hold, result.is_ok()),
+                    || t.details(result.as_ref().err().map(|e| e.message.as_str())));
+            }
+            result?;
+            Ok(())
         }
         "type_text" => {
             let text = args["text"].as_str().ok_or_else(|| invalid("text 必须是文本"))?;
@@ -602,6 +652,39 @@ pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn click_timing_keeps_repeated_presses_and_separates_pixel_details() {
+        let mut timing = ClickTiming::new();
+        timing.point("target", 2173, 106);
+        timing.clip = Some([0, 0, 3200, 2000]);
+        for _ in 0..2 {
+            timing.mark("down_sent");
+            timing.mark("up_sent");
+        }
+        let fields = timing.fields("left", 2, click_hold(&json!({})), true);
+        let marks = fields["offsets_us"].as_array().unwrap();
+        assert_eq!(marks.iter().map(|m| m[0].as_str().unwrap()).collect::<Vec<_>>(),
+            ["target", "down_sent", "up_sent", "down_sent", "up_sent"]);
+        assert!(marks.windows(2).all(|w| w[0][1].as_u64() <= w[1][1].as_u64()));
+        assert!(marks.last().unwrap()[1].as_u64() <= fields["duration_us"].as_u64());
+        assert!(fields.get("points_px").is_none() && fields.get("clip_rect_px").is_none());
+        assert_eq!(timing.details(None)["clip_rect_px"], json!([0, 0, 3200, 2000]));
+    }
+
+    #[test]
+    fn failed_click_records_actual_position_without_a_button_down() {
+        let mut timing = ClickTiming::new();
+        timing.point("target", 2173, 106);
+        timing.point("before_down", 1599, 1000);
+        timing.mark("restore_sent");
+        let fields = timing.fields("left", 1, click_hold(&json!({})), false);
+        assert_eq!(fields["ok"], false);
+        assert!(!fields.to_string().contains("down_sent"));
+        let details = timing.details(Some("未按下"));
+        assert_eq!(details["points_px"][1], json!(["before_down", [1599, 1000]]));
+        assert_eq!(details["error"], "未按下");
+    }
 
     #[test]
     fn clicks_use_the_requested_press_count() {
