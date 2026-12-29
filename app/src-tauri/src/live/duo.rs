@@ -235,7 +235,9 @@ fn operator_settings(scene: String, first: bool) -> Value {
     });
     realtime::visual_settings(
         format!(
-            "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。交流由聊天模型负责。你只通过工具行动，可以用 ask 向用户提问。{}\n{}",
+            "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
+             此前原始记录按时间排列，可能涉及不同任务和窗口。本轮所指的对象可能在当前画面里，也可能在早先的任务中。\
+             交流由聊天模型负责。你只通过工具行动，可以用 ask 向用户提问。{}\n{}",
             realtime::POINTER,
             scene
         ),
@@ -301,14 +303,19 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tools.push(tool("forward_user_answer_to_operator", &format!(
                 "将用户本句原话交给执行端，作为用户本人对「{q}」的答复。此工具不会发送助手说的话。")));
         }
-        "执行端正在工作，听不到对话。文字回复只给用户看，工具调用才会传到执行端。"
+        "执行端正在工作，听不到本句。只有工具调用能转交用户原话或调整任务。"
     } else {
-        "本句同时发送给操作模型，由它独立决定是否行动。你不提交任务，尚无本轮操作回执。"
+        "执行端也收到了用户原话，由它独立决定是否行动。你这边没有操作工具，尚无本轮操作回执。"
     };
-    let mut instructions = format!("你是 Fairy，负责和用户交谈、协调电脑任务。{mode}操作进展依据实际回执。\n{}", dialogue_text(context));
+    let mut instructions = format!("以下是对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context));
     if busy {
         instructions.push_str(&format!("\n当前任务编号　{}\n待办　{}", context["task_id"], context["queued"]));
     }
+    instructions.push_str(&format!(
+        "\n\n你是 Fairy，正在和用户交谈。{mode}你的文字只给用户看，执行端收不到。\
+         用户让你代办时简短回应用户原意，操作对象和做法由执行端判断，回复里不附操作指导或给执行端的指令。\
+         用户请教方法时正常解答。操作进展依据实际回执。"
+    ));
     json!({"session":{"instructions":instructions,"tools":tools}})
 }
 
@@ -432,7 +439,9 @@ async fn select_records(key: &VideoKey, facts: &[Value]) -> Result<Value, String
         "description":"选择保留的原始记录编号。","parameters":{"type":"object",
         "properties":{"ids":{"type":"array","items":{"type":"integer"}}},"required":["ids"]}}}]);
     let settings = realtime::visual_settings(
-        "你是 Fairy 的聊天模型，正在整理操作上下文。用 retain 选择保留的用户原话和实际操作记录。只返回编号，不改写，不推断。".into(),tools);
+        "你在精简操作端唯一的跨任务记忆。用户随时可能提起任何一项任务。精简的是重复的中间操作。\
+         用 retain 把各项任务的用户原话、补充、问答和相应的工具回执一起保留下来，让操作端仍能知道对象、所在应用或文件及实际结果。\
+         没选的记录以后就看不到了。只返回保留的原编号，不改写，不推断。".into(),tools);
     let mut socket = realtime::connect(key).await?;
     socket.manual_turn(&settings, None, Some(&json!(facts).to_string())).await?;
     let mut response = socket.visual_response().await?;
