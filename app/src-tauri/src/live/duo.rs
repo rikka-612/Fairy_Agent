@@ -21,8 +21,7 @@ pub(in crate::live::session) struct Pending {
 pub(in crate::live) struct Duo {
     next: u64,
     conversation: String,
-    cancelled_through: u64,
-    pub(in crate::live::session) receipts: tokio::sync::watch::Sender<()>,
+    cancelled_through: tokio::sync::watch::Sender<u64>,
     pub(in crate::live::session) waiting: Option<(u64, oneshot::Sender<String>)>,
     pub(in crate::live::session) pending: Option<Pending>,
     pub(in crate::live::session) queue: VecDeque<Utterance>,
@@ -37,14 +36,6 @@ impl Duo {
         self.revision += 1;
         fact["id"] = json!(self.revision);
         self.facts.push(fact);
-    }
-
-    pub(in crate::live::session) fn record_receipt(&mut self, receipt: Value) {
-        // Keep every operation, but an identical last receipt leaves the chat input unchanged.
-        if !receipt.is_object() || self.facts.last().and_then(|r| r.get("工具回执")) != Some(&receipt) {
-            let _ = self.receipts.send(());
-        }
-        self.record(json!({"工具回执":receipt}));
     }
 
     fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
@@ -101,8 +92,7 @@ impl Session {
 
     fn cancel_voice_through(&mut self, ticket: u64) {
         self.duo.pending = None;
-        self.duo.cancelled_through = ticket;
-        let _ = self.duo.receipts.send(());
+        self.duo.cancelled_through.send_replace(ticket);
     }
 
     pub(in crate::live) fn ask_user(&mut self, key: &str, question: &str) -> Option<oneshot::Receiver<String>> {
@@ -908,8 +898,8 @@ mod tests {
         assert!(s.control(later, "打开日历", "append"));
         assert!(s.control(stop, "先停一下", "stop"));
         assert!(s.dispatch_ready(&run.key).is_err());
-        assert_eq!(s.duo.cancelled_through, stop.ticket);
-        assert!(speaking.ticket > s.duo.cancelled_through);
+        assert_eq!(*s.duo.cancelled_through.borrow(), stop.ticket);
+        assert!(speaking.ticket > *s.duo.cancelled_through.borrow());
         s.finish(run, Err("已停止".into()));
         assert_eq!(s.poll().unwrap().goal, "打开日历");
         let prior = s.running.as_ref().unwrap().facts.as_ref().unwrap();
@@ -918,7 +908,7 @@ mod tests {
         assert_eq!(prior[1]["调度回执"], "已取消当前任务");
         assert!(s.duo.queue.is_empty());
         s.stop();
-        assert_eq!(s.duo.cancelled_through, speaking.ticket);
+        assert_eq!(*s.duo.cancelled_through.borrow(), speaking.ticket);
     }
 
     #[test]

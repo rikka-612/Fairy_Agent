@@ -316,7 +316,7 @@ impl Session {
             if !label.is_empty() { self.last_step = label.into(); }
             if let Some(ok) = result {
                 if self.running.as_ref().is_some_and(|r| r.facts.is_some()) {
-                    self.duo.record_receipt(self.checkpoint.receipt());
+                    self.duo.record(json!({"工具回执":self.checkpoint.receipt()}));
                 }
                 self.last_step.push_str(if ok { "（工具返回成功）" } else { "（未确认）" });
             }
@@ -325,7 +325,6 @@ impl Session {
 
     pub fn finish(&mut self, run: Run, outcome: Result<String, String>) {
         if !self.matches_run(&run.key) { return; }
-        if run.operator.is_some() { let _ = self.duo.receipts.send(()); }
         self.running = None;
         self.duo.waiting = None;
         let status = run.status(&outcome);
