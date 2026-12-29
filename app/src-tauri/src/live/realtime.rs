@@ -638,6 +638,15 @@ impl Report {
         Self { takeover: Some(reason), ..Default::default() }
     }
 
+    fn delegated(receipt: &Value) -> Self {
+        let result = if receipt["tool"] == "click" {
+            result_text(receipt)
+        } else {
+            receipt["result"].as_str().unwrap().to_owned()
+        };
+        Self { result, ..Default::default() }
+    }
+
     fn acknowledgement(&self) -> Value {
         let mut receipt = if self.result.is_empty() { json!({"ok":true}) } else { json!({"progress_recorded":true}) };
         if self.ask_executor.is_some() {
@@ -1205,7 +1214,7 @@ pub(crate) async fn local(
         if let Some(mut call) = delegated {
             call.read = read;
             return match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
-                Applied::Done(result) => Ok(Report { result, ..Default::default() }),
+                Applied::Done(receipt) => Ok(Report::delegated(&receipt)),
                 Applied::Failed(error) => Err(error),
                 Applied::Interrupted => Err("用户补充了要求，条件动作未发送".into()),
                 Applied::Takeover(reason) => Ok(Report::transfer(reason)),
@@ -1319,7 +1328,7 @@ fn observe_change(receipt: &mut Value, current: crate::computer::WindowTarget, s
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) enum Applied {
-    Done(String),
+    Done(Value),
     Failed(String),
     Takeover(String),
     Interrupted,
@@ -1465,7 +1474,7 @@ impl DirectCall {
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
         Ok(match takeover {
             Some(reason) => Applied::Takeover(reason),
-            None if ok => Applied::Done(text),
+            None if ok => Applied::Done(value),
             None => Applied::Failed(text),
         })
     }
@@ -2114,6 +2123,31 @@ mod tests {
         let done: Report = serde_json::from_value(json!({"finish":"文档已保存"})).unwrap();
         assert_eq!(done.finish.as_deref(), Some("文档已保存"));
         assert!(done.question.is_none());
+    }
+
+    #[test]
+    fn delegated_click_returns_match_and_hit_for_names_and_hit_for_pixels() {
+        let click = |args| {
+            let request = json!({"condition":"列表可见","action":{"click":args}});
+            delegation(&request).unwrap().1
+        };
+        let mut named = click(json!({"name":"第二行的编辑按钮"}));
+        named.control = Some(json!({"label":"编辑","role":"按钮"}));
+        named.hit = Some("按钮「已保存」".into());
+        let receipt = named.action_receipt(true, "click 前台 已发送");
+        assert_eq!(Report::delegated(&receipt).result, "输入已发送，匹配 编辑，实际落点 按钮「已保存」");
+
+        let mut pixel = click(json!({"x":320,"y":180}));
+        pixel.hit = Some("文本「标题」".into());
+        let receipt = pixel.action_receipt(true, "click 前台 已发送");
+        assert_eq!(Report::delegated(&receipt).result, "输入已发送，实际落点 文本「标题」");
+    }
+
+    #[test]
+    fn delegated_non_click_preserves_the_driver_result() {
+        let mut call = DirectCall::new("switch_app", json!({"app_name":"编辑器"}));
+        let receipt = call.action_receipt(true, "已提交启动请求，窗口尚未出现");
+        assert_eq!(Report::delegated(&receipt).result, "已提交启动请求，窗口尚未出现");
     }
 
     #[test]
