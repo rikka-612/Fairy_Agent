@@ -337,16 +337,17 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
         }
         "执行端正在工作，听不到本句。只有工具调用能转交用户原话或调整任务。"
     } else {
-        "执行端也收到了用户原话，由它独立决定是否行动。你这边没有操作工具，尚无本轮操作回执。"
+        "执行端也收到了用户原话，会自己看屏幕、决定如何操作。"
     };
+    tools.push(tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。"));
     let mut instructions = format!("以下是对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context));
     if busy {
         instructions.push_str(&format!("\n当前任务编号　{}\n待办　{}", context["task_id"], context["queued"]));
     }
     instructions.push_str(&format!(
-        "\n\n你是 Fairy，正在和用户交谈。{mode}你的文字只给用户看，执行端收不到。\
-         用户让你代办时简短回应用户原意，操作对象和做法由执行端判断，回复里不附操作指导或给执行端的指令。\
-         用户请教方法时正常解答。操作进展依据实际回执。"
+        "\n\n你是 Fairy 的聊天端，只负责和用户交谈。{mode}你的答复只给用户看。\n\
+         用户让你做事或补充要求时，简短回应用户的意图就够了。不要替执行端查看画面、规划步骤或检查结果。操作进展依据实际回执。\n\
+         用户提问时，只有回答这个问题确实需要知道屏幕上的可见信息，且已有对话和回执不足以回答，才调用 observe。其余情况直接回答。"
     ));
     json!({"session":{"instructions":instructions,"tools":tools}})
 }
@@ -363,7 +364,8 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
             s.control(turn, text, name)
         };
         dispatched |= handled;
-        receipts.push(realtime::output(&call["call_id"], &json!({"调度已受理":handled,"对应任务":turn.working})));
+        receipts.push(json!({"role":"tool","tool_call_id":call["call_id"],
+            "content":json!({"调度已受理":handled,"对应任务":turn.working}).to_string()}));
         Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"applied":handled}));
     }
     let reply = crate::llm::clean_reply(&realtime::message_text(output));
@@ -614,7 +616,7 @@ impl Voice {
         if let Some(end) = end_ms {
             pcm.truncate(pcm.len().saturating_sub(self.bytes.saturating_sub(end * 32) as usize));
         }
-        chat::start(app, session, key, turn, context, chat::Input::Voice(pcm, rx), None);
+        chat::start(app, session, key, turn, context, chat::Input::Voice(pcm, rx));
     }
 
     pub(super) fn is_pending(&self) -> bool {
@@ -662,31 +664,34 @@ pub(in crate::live) fn keyboard(
     tauri::async_runtime::spawn(async move {
         let mut frame = OmniTurn { target, stopped: Some(Instant::now()), ..Default::default() };
         #[cfg(any(windows, target_os = "macos"))]
-        if let Some(window) = target
-            && let Some(vision) = live::vision(&app)
-        {
+        let vision = live::vision(&app);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(window) = target && let Some(vision) = &vision {
             context["foreground"] =
                 json!(realtime::window_label(&crate::computer::live_vision::window_info(window)));
             vision.add_desktop_names(Some(window), &mut context);
-            if let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now()).await {
-                frame.read = Some(vision.prepare_click(&app, pixels, jpeg));
-            }
         }
-        #[cfg(any(windows, target_os = "macos"))]
-        let image = frame.read.as_ref().map(|read| read.jpeg.clone());
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let image: Option<String> = None;
+        chat::start(&app, session, &key, turn, context.clone(), chat::Input::Keyboard(text.clone()));
         let operator = async {
             if turn.working.is_some() {
                 return Ok(());
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(window) = target && let Some(vision) = vision
+                && let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now()).await
+            {
+                frame.read = Some(vision.prepare_click(&app, pixels, jpeg));
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            let image = frame.read.as_ref().map(|read| read.jpeg.clone());
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let image: Option<String> = None;
             let mut socket = realtime::connect(&key).await?;
             socket.isolate();
             socket.manual_turn(&first_settings(&context, &facts), image.as_deref(), Some(&text)).await?;
             let response = socket.visual_response().await?;
             apply_first(&app, session, turn, text.clone(), frame, socket, response)
         };
-        chat::start(&app, session, &key, turn, context.clone(), chat::Input::Keyboard(text.clone()), image.as_deref());
         if let Err(error) = operator.await {
             failed(&app, session, turn, error);
         }
@@ -823,8 +828,8 @@ mod tests {
         assert_eq!(stop.working, Some(first.ticket));
         let control = json!([{"type":"function_call","name":"stop","call_id":"stop1","arguments":"{}"}]);
         let (_, receipts) = chat_result(&mut s, stop, "不用了", &control);
-        assert_eq!(receipts[0]["item"]["call_id"], "stop1");
-        let receipt: Value = serde_json::from_str(receipts[0]["item"]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(receipts[0]["tool_call_id"], "stop1");
+        let receipt: Value = serde_json::from_str(receipts[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(receipt["调度已受理"], true);
         s.first_action(first, "打开画图".into(), None, calls(), None);
         assert!(s.poll().is_none());
@@ -1021,7 +1026,8 @@ mod tests {
             assert!(!idle.contains(&name.to_owned()));
             assert!(working.contains(&name.to_owned()));
         }
-        assert!(idle.is_empty());
+        assert_eq!(idle, ["observe"]);
+        assert!(working.contains(&"observe".into()));
         assert!(!working.contains(&"ignore".into()));
         assert!(!working.contains(&"click".into()));
         assert!(!working.contains(&"retain".into()));

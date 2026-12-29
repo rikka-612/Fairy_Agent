@@ -586,10 +586,6 @@ pub(crate) fn task_details(app: &AppHandle, key: &str) -> Option<String> {
 }
 
 pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
-    #[cfg(any(windows, target_os = "macos"))]
-    if ok.is_none() && let Some(v) = vision(app) {
-        v.mark_step();
-    }
     update_run(app, key, |s| s.step(key, label, ok));
 }
 

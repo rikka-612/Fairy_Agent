@@ -234,7 +234,6 @@ struct Timeline {
     #[cfg(windows)]
     changed: Arc<tokio::sync::Notify>,
     keys: VecDeque<Key>,
-    before_step: Option<Key>,
     input: Vec<Key>,
     anchor: Option<Instant>,
     active_until: Option<Instant>,
@@ -264,9 +263,6 @@ impl Timeline {
     }
 
     fn trim(&mut self, now: Instant) {
-        if self.before_step.as_ref().is_some_and(|k| now.saturating_duration_since(k.at) > HISTORY) {
-            self.before_step = None;
-        }
         while self
             .keys
             .front()
@@ -395,28 +391,6 @@ impl Vision {
             context["桌面项目"] = json!(items);
             context["任务栏应用按钮"] = json!(buttons);
         }
-    }
-
-    pub(crate) fn mark_step(&self) {
-        let mut data = self.data.lock().unwrap();
-        data.before_step = data.keys.back().cloned();
-    }
-
-    // Reuse the locally encoded previews. No capture or encoding on the input path.
-    pub(crate) fn chat_images(&self, current: Option<&str>) -> Vec<(&'static str, Arc<String>)> {
-        let data = self.data.lock().unwrap();
-        let mut images = Vec::new();
-        let now = current.map(|jpeg| Arc::new(format!("data:image/jpeg;base64,{jpeg}")))
-            .or_else(|| data.keys.back().filter(|k| k.at.elapsed() <= FRESH).map(|k| k.preview.clone()));
-        if let Some(before) = &data.before_step
-            && before.at.elapsed() <= HISTORY && now.as_ref() != Some(&before.preview)
-        {
-            images.push(("最近一步前的画面", before.preview.clone()));
-        }
-        if let Some(frame) = now {
-            images.push(("当前画面", frame));
-        }
-        images
     }
 
     pub(crate) fn speech_frame(&self, window: WindowTarget) -> Result<(String, ClickFrame), String> {
@@ -1184,26 +1158,6 @@ mod tests {
         assert!(state.latest(WindowTarget {id:3,..w},g,now).is_none());
         assert!(state.latest(w,WindowGeometry {scale:2.,..g},now).is_none());
     }
-    #[test]
-    fn chat_shares_only_distinct_recent_previews_in_time_order() {
-        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
-        let window = WindowTarget { pid: 8, id: 9 };
-        let preview = |s: &str| Key { window, at: Instant::now(), preview: Arc::new(s.to_owned()) };
-        assert!(v.chat_images(None).is_empty());
-        v.data.lock().unwrap().keys.push_back(preview("before"));
-        v.mark_step();
-        v.data.lock().unwrap().keys.push_back(preview("before"));
-        assert_eq!(v.chat_images(None).len(), 1);
-        v.data.lock().unwrap().keys.push_back(preview("after"));
-        let frames = v.chat_images(None);
-        assert_eq!(frames[0].1.as_str(), "before");
-        assert_eq!(frames[1].1.as_str(), "after");
-        v.data.lock().unwrap().before_step.as_mut().unwrap().at -= HISTORY;
-        assert_eq!(v.chat_images(None).len(), 1);
-        v.data.lock().unwrap().keys.back_mut().unwrap().at -= FRESH;
-        assert!(v.chat_images(None).is_empty());
-    }
-
     #[test]
     fn delayed_preview_cannot_replace_newer_readback() {
         let data = Mutex::new(Timeline::default());
