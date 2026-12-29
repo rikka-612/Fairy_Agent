@@ -928,7 +928,20 @@ diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/
 +//! - Z-ordering: repair the overlay slot only when it changes.
  //! - Idle-hide: fade out over 180ms once `idle_hide_ms` has elapsed with no activity.
  //!
-@@ -1487,6 +1487,6 @@
+@@ -665,4 +665,5 @@
+ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
+     use windows::core::PCWSTR;
++    use windows::Win32::Foundation::HANDLE;
+     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+     use windows::Win32::UI::WindowsAndMessaging::*;
+@@ -745,4 +746,6 @@
+     // Show without activation.
+     unsafe {
++        // The shell checks for fullscreen windows on show. Keep the taskbar above this overlay.
++        let _ = SetPropW(hwnd, windows::core::w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+     }
+@@ -1487,6 +1490,6 @@
              // Reassert immediately when the pin target changes. Otherwise
              // reassert (throttled to 80 ms) whenever the overlay is observably
 -            // not in its slot, including on the slow idle heartbeat, and keep
@@ -937,7 +950,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/
 +            // send WM_MOUSEMOVE at the physical cursor to the capture owner.
              if let Some(enforcer) = Z_ORDER.get() {
                  let pin_key = pinned_wid.unwrap_or(0);
-@@ -1495,7 +1495,9 @@
+@@ -1495,7 +1498,9 @@
                  let last = LAST_ZTICK.load(std::sync::atomic::Ordering::Relaxed);
                  let due = now_ms.wrapping_sub(last) >= 80;
 -                if pin_changed || (due && (upload.is_some() || !enforcer.is_settled(pinned_wid))) {
@@ -949,7 +962,14 @@ diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/
 +                    }
                  }
              }
-@@ -1586,10 +1588,6 @@
+@@ -1546,5 +1551,6 @@
+         }
+         WM_DESTROY => {
++            let _ = RemovePropW(hwnd, windows::core::w!("NonRudeHWND"));
+             PostQuitMessage(0);
+             LRESULT(0)
+         }
+@@ -1586,10 +1592,6 @@
 
  impl WinZOrderEnforcer {
 -    /// True when the overlay already satisfies the target-bound contract:
@@ -962,7 +982,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-windows/src/overlay.rs b/libs/
 +    /// for an unpinned cursor. A topmost target cannot be matched here.
      fn is_settled(&self, target: Option<u64>) -> bool {
          #[cfg(target_os = "windows")]
-@@ -1597,18 +1595,17 @@
+@@ -1597,18 +1599,17 @@
              use windows::Win32::Foundation::HWND;
              use windows::Win32::UI::WindowsAndMessaging::*;
 -            let Some(target) = target else { return true };
