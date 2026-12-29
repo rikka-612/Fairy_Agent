@@ -21,6 +21,8 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
+const CHAT_EDGE: u32 = 1280;
+const OPERATOR_EDGE: u32 = 1920;
 const HISTORY_EDGE: u32 = 1440;
 // Keep the working 1024×40 aspect ratio. Omni rejects 1600×40 but accepts 1600×63.
 const OMNI_MIN_EDGE: u32 = 40;
@@ -455,7 +457,8 @@ impl Vision {
         }
     }
 
-    pub(crate) fn speech_frame(&self, window: WindowTarget, operator: bool) -> Result<(String, ClickFrame), String> {
+    pub(crate) fn speech_frame(&self, window: WindowTarget, chat: bool) -> Result<(String, ClickFrame), String> {
+        let edge = if chat { CHAT_EDGE } else { FRAME_EDGE };
         let data = self.data.lock().unwrap();
         let (target, geometry, at, image) = data.current.clone().ok_or("没有当前采样画面")?;
         if target != window { return Err(format!("采样窗口与前台不同，采样窗口 {target:?}")); }
@@ -463,11 +466,11 @@ impl Vision {
         // use the exact same sample, without resizing or padding.
         let (w, h) = (image.width(), image.height());
         let cached = data.keys.back().filter(|k| k.window == target && k.at == at
-            && w.max(h) <= HISTORY_EDGE.min(FRAME_EDGE) && omni_canvas(w, h) == (w, h))
+            && w.max(h) <= HISTORY_EDGE.min(edge) && omni_canvas(w, h) == (w, h))
             .map(|k| k.preview.clone());
         drop(data);
         let jpeg = cached.and_then(|url| STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,")?).ok());
-        Self::preview(target, geometry, image, jpeg, operator)
+        Self::preview(target, geometry, image, jpeg, edge)
     }
 
     // A direct action may have opened or dismissed a dialog.
@@ -475,6 +478,12 @@ impl Vision {
         let target = live_window::front()
             .ok_or("没有可读取的前台窗口")?;
         self.next_frame(target, Instant::now(), false).await.map(|(image, _)| image)
+    }
+
+    pub(crate) async fn chat_image(&self, target: WindowTarget) -> Result<String, String> {
+        self.read_frame(target, None, move |_, image, _, geometry| {
+            Self::preview(target, geometry, image, None, CHAT_EDGE).map(|(jpeg, _)| jpeg)
+        }).await
     }
 
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame, jpeg: String) -> ClickRead {
@@ -617,20 +626,23 @@ impl Vision {
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            Self::preview(target, geometry, image, None, operator)
+            #[cfg(windows)]
+            let controls = (operator && !target.is_desktop()).then(|| {
+                use futures_util::FutureExt;
+                tokio::task::spawn_blocking(move || platform::tracked_controls(target))
+                    .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
+            });
+            let edge = if operator { OPERATOR_EDGE } else { FRAME_EDGE };
+            let result = Self::preview(target, geometry, image, None, edge);
+            #[cfg(windows)]
+            let result = result.map(|(jpeg, frame)| (jpeg, ClickFrame { controls, ..frame }));
+            result
         }).await
     }
 
-    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>, jpeg: Option<Vec<u8>>, operator: bool)
+    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>, jpeg: Option<Vec<u8>>, edge: u32)
         -> Result<(String, ClickFrame), String>
     {
-        let edge = if operator { 1920 } else { FRAME_EDGE };
-        #[cfg(windows)]
-        let controls = (operator && !target.is_desktop()).then(|| {
-            use futures_util::FutureExt;
-            tokio::task::spawn_blocking(move || platform::tracked_controls(target))
-                .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
-        });
         let (w, h) = (image.width(), image.height());
         let (cw, ch) = omni_canvas(w, h);
         let padded;
@@ -661,7 +673,7 @@ impl Vision {
         Ok((STANDARD.encode(jpeg), ClickFrame {
             target, geometry, image, compression, preview_px: scaled_size(cw, ch, edge),
             #[cfg(windows)]
-            controls,
+            controls: None,
         }))
     }
 
@@ -1136,7 +1148,7 @@ mod tests {
         });
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         let g = WindowGeometry { rect: (0.,0.,1920.,1080.), scale: 1. };
-        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone(), None, false).unwrap();
+        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone(), None, FRAME_EDGE).unwrap();
         let info = frame.compression.unwrap();
         assert!(info["original_jpeg_bytes"].as_u64().unwrap() > OMNI_JPEG_BYTES as u64);
         assert!(payload.len() <= 256 * 1024);
@@ -1166,7 +1178,7 @@ mod tests {
     fn operator_keeps_full_hd_pixels_and_normalized_coordinates() {
         let image = Arc::new(DynamicImage::new_rgba8(1920, 1080));
         let g = WindowGeometry { rect: (-960., 40., 960., 540.), scale: 2. };
-        let (payload, frame) = Vision::preview(WindowTarget::DESKTOP, g, image.clone(), None, true).unwrap();
+        let (payload, frame) = Vision::preview(WindowTarget::DESKTOP, g, image.clone(), None, OPERATOR_EDGE).unwrap();
         assert_eq!(frame.dimensions()["preview_px"], json!([1920, 1080]));
         let view = image::load_from_memory(&STANDARD.decode(payload).unwrap()).unwrap();
         assert_eq!((view.width(), view.height()), (1920, 1080));
@@ -1174,6 +1186,23 @@ mod tests {
         let mut args = json!({"x":250.,"y":500.});
         unpad_omni("click", &mut args, 1920, 1080);
         assert_eq!(actions::point("click", &args, g, "x", "y").unwrap(), (-720., 310.));
+    }
+
+    #[test]
+    fn chat_resizes_even_a_cached_history_preview_to_720p() {
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        let window = WindowTarget { pid: 8, id: 9 };
+        let geometry = WindowGeometry { rect: (0., 0., 1440., 810.), scale: 1. };
+        let at = Instant::now();
+        let image = Arc::new(DynamicImage::new_rgba8(1440, 810));
+        v.data.lock().unwrap().current = Some((window, geometry, at, image.clone()));
+        Preview { window, at, image }.publish(&v.data);
+        for (chat, size) in [(true, (1280, 720)), (false, (1440, 810))] {
+            let (payload, frame) = v.speech_frame(window, chat).unwrap();
+            let view = image::load_from_memory(&STANDARD.decode(payload).unwrap()).unwrap();
+            assert_eq!((view.width(), view.height()), size);
+            assert_eq!(frame.preview_px, size);
+        }
     }
 
     #[test]

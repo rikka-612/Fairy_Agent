@@ -90,7 +90,7 @@ impl Duo {
 
 // Sequence numbers match transport replies and cancellation only.
 #[derive(Clone, Copy)]
-struct Turn {
+pub(super) struct Turn {
     seq: u64,
     first: bool,
 }
@@ -124,16 +124,6 @@ impl Session {
         context
     }
 
-    fn refresh_chat(&self, context: &mut Value) {
-        let mut latest = self.desktop_context();
-        for field in ["早先对话", "foreground", "桌面项目", "任务栏应用按钮"] {
-            if let Some(value) = context.get_mut(field) {
-                latest[field] = value.take();
-            }
-        }
-        *context = latest;
-    }
-
     fn begin_duo(&mut self) -> Turn {
         self.duo.next += 1;
         let first = self.duo.opening.is_none() && self.inbox.is_none()
@@ -165,7 +155,7 @@ impl Session {
     }
 }
 
-fn transcript(s: &mut Session, turn: Turn, text: &str) {
+pub(super) fn transcript(s: &mut Session, turn: Turn, text: &str) {
     Trace::session(s.id).request(turn.seq).record(
         "input_received", json!({"bytes":text.len(),"first":turn.first}), || json!({"text":text}),
     );
@@ -365,17 +355,21 @@ fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -
     Ok((!calls.is_empty()).then_some(calls))
 }
 
-fn chat_settings(context: &Value) -> Value {
-    let instructions = format!(
+pub(super) fn chat_instructions(context: &Value) -> String {
+    format!(
         "你是 Fairy 的聊天端。实时操作端和执行 Agent 听不到用户本句。结合对话和当前情况，判断这句话是否说给它们。\
          用户对电脑操作的要求、纠正和对操作端提问的答复可以转交。闲聊和对旁人说的话不转交。\n\
          用 JSON 返回判断。forward 是布尔值，表示是否转交。系统直接传递用户原话，你不写转交内容。\
-         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\
-         仅在答题缺少必要画面时调用 observe。\n\n{}\n\n\
+         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\n\n{}\n\n\
          省去解释，不确认，不接话，不追问。", dialogue_text(context)
-    );
-    json!({"session":{"instructions":instructions,
-        "tools":[tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。")]}})
+    )
+}
+
+pub(super) fn chat_settings() -> Value {
+    let mut update = realtime::voice_settings(vec![]);
+    update["session"]["input_audio_format"] = json!("pcm");
+    update["session"]["turn_detection"]["interrupt_response"] = json!(false);
+    update
 }
 
 fn chat_result(s: &mut Session, text: &str) -> Option<String> {
@@ -507,66 +501,89 @@ pub(in crate::live) async fn organize(
 #[derive(Default)]
 pub(super) struct Voice {
     turn: Option<(Turn, Value)>,
-    // Retain the onset while the transcription service detects speech.
-    prefix: VecDeque<(u64, Vec<u8>)>,
-    bytes: u64,
-    pcm: Vec<u8>,
-    pending: std::collections::HashMap<String, (Turn, oneshot::Sender<String>)>,
+    pending: VecDeque<Pending>,
+}
+
+struct Pending {
+    turn: Turn,
+    item: String,
+    response_id: Option<String>,
+    text: Option<Result<String, String>>,
+    response: Option<Value>,
+    done: oneshot::Sender<Result<(String, Value), String>>,
 }
 
 impl Voice {
-    pub(super) fn audio(&mut self, pcm: &[u8], speaking: bool) {
-        self.bytes += pcm.len() as u64;
-        if speaking {
-            self.pcm.extend_from_slice(pcm);
-        } else {
-            self.prefix.push_back((self.bytes, pcm.to_vec()));
-            while self.prefix.front().is_some_and(|(end, _)| end + 32000 < self.bytes) {
-                self.prefix.pop_front();
-            }
-        }
-    }
-
-    pub(super) fn start(&mut self, app: &AppHandle, session: u64, scene: &Value, start_ms: u64) -> Result<(), String> {
+    pub(super) fn start(&mut self, app: &AppHandle, session: u64) -> Result<(), String> {
         live::transact(app, session, |s| {
-            let mut context = s.chat_context();
-            context["foreground"] = scene["foreground"].clone();
+            let context = s.chat_context();
             self.turn = Some((s.begin_duo(), context));
             Ok(())
         })?;
-        self.pcm.clear();
-        for (_, pcm) in self.prefix.drain(..).filter(|(end, _)| *end > start_ms * 32) {
-            self.pcm.extend_from_slice(&pcm);
-        }
         Ok(())
     }
 
-    pub(super) fn commit(&mut self, app: &AppHandle, session: u64, key: &VideoKey,
-        frame: &OmniTurn, end_ms: Option<u64>) {
-        let Some((turn, context)) = self.turn.take() else { return };
-        let (tx, rx) = oneshot::channel();
-        self.pending.insert(frame.item.clone(), (turn, tx));
-        let mut pcm = std::mem::take(&mut self.pcm);
-        if let Some(end) = end_ms {
-            pcm.truncate(pcm.len().saturating_sub(self.bytes.saturating_sub(end * 32) as usize));
+    pub(super) fn context(&self, s: &Session) -> Value {
+        // The opening marker belongs to this utterance. Show the desktop state
+        // from just before it was set, and live receipts during ongoing work.
+        match &self.turn {
+            Some((turn, context)) if turn.first => context.clone(),
+            _ => s.chat_context(),
         }
-        chat::start(app, session, key, turn, context, frame.target, chat::Input::Voice(pcm, rx));
+    }
+
+    fn enqueue(&mut self, turn: Turn, frame: &OmniTurn) -> chat::Input {
+        let (done, answer) = oneshot::channel();
+        self.pending.push_back(Pending {
+            turn, item: frame.item.clone(), response_id: None, text: None, response: None, done,
+        });
+        chat::Input::Voice(answer, frame.frames_sent)
+    }
+
+    pub(super) fn commit(&mut self, app: &AppHandle, session: u64, key: &VideoKey,
+        frame: &OmniTurn, context: Value) {
+        let Some((turn, _)) = self.turn.take() else { return };
+        let input = self.enqueue(turn, frame);
+        chat::start(app, session, key, turn, context, frame.target, input);
     }
 
     pub(super) fn is_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
-    pub(super) fn transcription(&mut self, app: &AppHandle, session: u64,
-        item: &str, text: &str, speaking: bool) -> Result<(), String> {
-        let Some((turn, tx)) = self.pending.remove(item) else { return Ok(()) };
-        live::transact(app, session, |s| {
-            s.speaking = speaking;
-            transcript(s, turn, text);
-            Ok(())
-        })?;
-        let _ = tx.send(text.to_owned());
-        Ok(())
+    // Server VAD creates one response per committed utterance in order.
+    // ASR and response.done can cross, even after the next speech_started.
+    pub(super) fn receive(&mut self, event: &Value,
+        record: impl FnOnce(Turn, Option<&str>) -> Result<(), String>) -> Result<Vec<String>, String> {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let Some(i) = self.pending.iter().position(|p| match kind {
+            "response.created" => p.response_id.is_none(),
+            "response.done" => p.response_id.as_deref() == event["response"]["id"].as_str(),
+            _ => event["item_id"] == p.item,
+        }) else { return Ok(vec![]) };
+        let pending = &mut self.pending[i];
+        match kind {
+            "response.created" => pending.response_id = event["response"]["id"].as_str().map(String::from),
+            "response.done" => pending.response = Some(event["response"].clone()),
+            "conversation.item.input_audio_transcription.completed" => {
+                let text = event["transcript"].as_str().unwrap_or_default();
+                record(pending.turn, Some(text))?;
+                pending.text = Some(Ok(text.to_owned()));
+            }
+            "conversation.item.input_audio_transcription.failed" => {
+                record(pending.turn, None)?;
+                pending.text = Some(Err(format!("实时语音转写失败：{}", event["error"]["message"])));
+            }
+            _ => {}
+        }
+        if pending.text.is_none() || pending.response.is_none() { return Ok(vec![]); }
+        let pending = self.pending.remove(i).unwrap();
+        let response = pending.response.unwrap();
+        let mut expired = vec![pending.item];
+        expired.extend(response["output"].as_array().into_iter().flatten()
+            .filter_map(|item| item["id"].as_str().map(String::from)));
+        let _ = pending.done.send(pending.text.unwrap().map(|text| (text, response)));
+        Ok(expired)
     }
 }
 
@@ -603,6 +620,59 @@ pub(in crate::live) fn keyboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_utterances_join_only_their_own_transcript_and_decision() {
+        let mut voice = Voice::default();
+        let mut s = Session::new(1, "桌面".into());
+        let mut enqueue = |item: &str| {
+            let turn = s.begin_duo();
+            let frame = OmniTurn { item: item.into(), frames_sent: 2, ..Default::default() };
+            let chat::Input::Voice(answer, 2) = voice.enqueue(turn, &frame) else { panic!() };
+            answer
+        };
+        let mut first = enqueue("a");
+        let mut second = enqueue("b");
+        let mut receive = |event: Value| voice.receive(&event, |turn, text| {
+            transcript(&mut s, turn, text.unwrap());
+            Ok(())
+        }).unwrap();
+        for id in ["one", "two"] {
+            assert!(receive(json!({"type":"response.created","response":{"id":id}})).is_empty());
+        }
+        let done = |id: &str| json!({"type":"response.done","response":{"id":id,"output":[{"id":id}]}});
+        let asr = |id: &str, text: &str| json!({"type":"conversation.item.input_audio_transcription.completed",
+            "item_id":id,"transcript":text});
+        assert!(receive(done("one")).is_empty());
+        assert!(receive(asr("b", "第二句")).is_empty());
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        assert_eq!(receive(done("two")), ["b", "two"]);
+        assert_eq!(receive(asr("a", " 第一句 ")), ["a", "one"]);
+        let (a, one) = first.try_recv().unwrap().unwrap();
+        let (b, two) = second.try_recv().unwrap().unwrap();
+        assert_eq!((a.as_str(), one["id"].as_str()), (" 第一句 ", Some("one")));
+        assert_eq!((b.as_str(), two["id"].as_str()), ("第二句", Some("two")));
+        assert!(!voice.is_pending());
+    }
+
+    #[test]
+    fn failed_transcription_cannot_forward_the_models_words() {
+        let mut voice = Voice::default();
+        let mut s = Session::new(1, "桌面".into());
+        let frame = OmniTurn { item: "user".into(), ..Default::default() };
+        let chat::Input::Voice(mut answer, _) = voice.enqueue(s.begin_duo(), &frame) else { panic!() };
+        for event in [
+            json!({"type":"conversation.item.input_audio_transcription.failed","item_id":"user","error":{"message":"转写中断"}}),
+            json!({"type":"response.created","response":{"id":"one"}}),
+            json!({"type":"response.done","response":{"id":"one","output":[{"type":"message","id":"reply",
+                "content":[{"text":r#"{"forward":true,"reply":"打开画图"}"#}]}]}}),
+        ] {
+            voice.receive(&event, |_, text| { assert!(text.is_none()); Ok(()) }).unwrap();
+        }
+        assert!(answer.try_recv().unwrap().unwrap_err().contains("转写中断"));
+        assert!(!voice.is_pending());
+    }
+
     #[tokio::test]
     #[ignore = "Calls the signed-in Fairy account with an explicit context replay fixture"]
     async fn compare_live_summaries() {
@@ -995,12 +1065,15 @@ ask "click 568 423""#;
     }
 
     #[test]
-    fn chat_decides_only_whether_to_forward_and_can_observe() {
-        let chat = chat_settings(&json!({}));
-        let tools = chat["session"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["function"]["name"], "observe");
-        assert!(chat["session"]["instructions"].as_str().unwrap().contains("forward"));
+    fn chat_streams_video_and_asr_without_desktop_tools() {
+        let chat = chat_settings();
+        let session = &chat["session"];
+        assert_eq!(session["tools"], json!([]));
+        assert_eq!(session["input_audio_transcription"]["model"], "qwen3-asr-flash-realtime");
+        assert_eq!(session["turn_detection"], json!({"type":"server_vad","interrupt_response":false}));
+        assert_eq!(session["video"]["input"]["representation_compact"], "normal");
+        let prompt = chat_instructions(&json!({"result":"文件已保存"}));
+        assert!(prompt.contains("forward") && prompt.contains("文件已保存") && !prompt.contains("observe"));
         let settings = first_settings(&json!({}), "刚刚切换到画图");
         assert!(settings["session"].get("tools").is_none());
         assert_eq!(settings["session"]["video"]["input"]["representation_compact"], "none");

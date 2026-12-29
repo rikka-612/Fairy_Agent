@@ -41,19 +41,7 @@ fn handshake(credential: &VideoKey) -> Result<tokio_tungstenite::tungstenite::ha
 }
 
 pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
-    connect_for(credential, false).await
-}
-
-pub(super) async fn microphone(credential: &VideoKey) -> Result<Socket, String> {
-    connect_for(credential, credential.model == Video::Qwen).await
-}
-
-async fn connect_for(credential: &VideoKey, transcribe: bool) -> Result<Socket, String> {
-    let mut request = handshake(credential)?;
-    if transcribe {
-        *request.uri_mut() = "wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime"
-            .parse().map_err(|_| "千问转写地址无效")?;
-    }
+    let request = handshake(credential)?;
     let (ws, _) = connect_async_with_config(request, None, true).await.map_err(|e| e.to_string())?;
     Ok(Socket { ws, isolated: false, items: Vec::new(), gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
@@ -226,10 +214,6 @@ impl Socket {
             self.write(&json!({"type":"conversation.item.delete","item_id":id})).await?;
         }
         Ok(())
-    }
-
-    pub(super) fn retires_calls_on_speech(&self) -> bool {
-        self.gemini.is_none()
     }
 
     async fn write(&mut self, value: &Value) -> Result<(), String> {
@@ -1954,7 +1938,6 @@ mod tests {
         use futures_util::SinkExt;
         for google in [false, true] {
             let (mut socket, mut api) = visual_pair(google).await;
-            assert_eq!(socket.retires_calls_on_speech(), !google);
             let mut state = visual_state("继续当前任务", &[], &Value::Null, None);
             let first = local_settings(&state);
             if google {
