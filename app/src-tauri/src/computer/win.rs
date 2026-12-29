@@ -1120,6 +1120,7 @@ pub(super) fn check_pointer(input: ForegroundInput<'_>, x: f64, y: f64, recipien
 #[path = "win_pointer.rs"]
 mod pointer;
 pub(super) use pointer::Mouse;
+pub(crate) use pointer::cursor_constraint;
 
 // Hover has no button or drag lifetime. Keep it local to the target window.
 pub(super) fn hover(input: ForegroundInput<'_>, x: f64, y: f64) -> Result<(), String> {
@@ -1907,16 +1908,7 @@ pub(super) fn send_hotkey_for(input: ForegroundInput<'_>, key: &str, modifiers: 
         return Err(format!("不支持的按键：{key}"));
     };
     input.check()?;
-    let mut mod_vks = Vec::new();
-    for m in modifiers {
-        match m.to_lowercase().as_str() {
-            "mod" | "ctrl" | "control" => mod_vks.push(0x11u16),
-            "shift" => mod_vks.push(0x10u16),
-            "alt" | "option" => mod_vks.push(0x12u16),
-            "cmd" | "command" | "meta" | "win" | "windows" | "super" => mod_vks.push(0x5Bu16),
-            _ => return Err(format!("未识别修饰键 {m}，未发送组合键。")),
-        }
-    }
+    let mod_vks = modifier_keys(modifiers)?;
     let mut seq = Vec::new();
     for &mv in &mod_vks {
         seq.push(key_event(mv, 0));
@@ -1928,6 +1920,16 @@ pub(super) fn send_hotkey_for(input: ForegroundInput<'_>, key: &str, modifiers: 
     }
     let (down, up) = seq.split_at(seq.len() / 2);
     send_press(input, down, up, hold)
+}
+
+fn modifier_keys(modifiers: &[String]) -> Result<Vec<u16>, String> {
+    modifiers.iter().map(|m| match m.trim().to_lowercase().as_str() {
+        "mod" | "ctrl" | "control" => Ok(0x11),
+        "shift" => Ok(0x10),
+        "alt" | "option" => Ok(0x12),
+        "cmd" | "command" | "meta" | "win" | "windows" | "super" => Ok(0x5B),
+        _ => Err(format!("未识别修饰键 {m}，未发送组合键。")),
+    }).collect()
 }
 
 /// Open the clipboard, retrying briefly while another app holds it.

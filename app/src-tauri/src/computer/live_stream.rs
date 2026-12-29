@@ -89,6 +89,8 @@ impl Timeline {
 
     fn decision_message(&self, state: &Value, image: &str) -> Value {
         let mut lines = realtime::scene_lines(state);
+        #[cfg(windows)]
+        lines.extend(super::cursor_constraint());
         let ms = self.started.elapsed().as_millis();
         let since = self.last_sent_ms.map(|t| format!("，距上次输入 {:.1} 秒", (ms - t) as f64 / 1000.0)).unwrap_or_default();
         lines.push(format!("执行记录　已用 {:.1} 秒{since}", ms as f64 / 1000.0));
@@ -202,6 +204,8 @@ impl Parallel {
             {origin}实时模型能看到公开建议。预写留在框架内，不改变操作权。\
             交接时框架会自动读取最新窗口画面和控件。\
             接手时能与回执衔接的预写步骤可直接执行，其余作为参考。");
+        #[cfg(windows)]
+        if let Some(limit) = super::cursor_constraint() { prompt.push_str(&format!("\n{limit}")); }
         if image.is_some() { prompt.push_str("\n附图为本轮操作前的窗口画面。"); }
         input.push(planning_message(prompt, image));
         plan.started = Instant::now();

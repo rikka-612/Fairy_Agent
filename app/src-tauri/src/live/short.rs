@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 
 // One positional order for both the wire description and the parser.
 const COMMANDS: &[&str] = &[
-    "click x y [count]",
-    "click_area x y",
-    "right_click [x y] [name]",
+    "click x y [count] [modifiers]",
+    "click_area x y [modifiers]",
+    "right_click [x y] [name] [modifiers]",
     "drag from_x from_y to_x to_y [hold_ms]",
     "scroll direction [amount]",
     "switch_app app_name",
@@ -29,8 +29,11 @@ pub(super) fn describe(tool: &Value) -> String {
     let f = &tool["function"];
     let name = f["name"].as_str().unwrap();
     let mut syntax = signature(name).unwrap();
-    if !cfg!(windows) && matches!(name, "click" | "press_key") {
-        syntax = syntax.trim_end_matches(" [count]").trim_end_matches(" [hold_ms]");
+    if !cfg!(windows) && matches!(name, "click" | "click_area" | "right_click") {
+        syntax = syntax.trim_end_matches(" [modifiers]").trim_end_matches(" [count]");
+    }
+    if !cfg!(windows) && name == "press_key" {
+        syntax = syntax.trim_end_matches(" [hold_ms]");
     }
     let description = if name == "click" {
         "按中心点点击当前画面中可见的控件、文字或图标。每次点击一个目标。"
@@ -126,8 +129,9 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
             break;
         }
         let token = word(input);
-        let next =
-            fields().find(|k| args.get(k).is_none() && !(args.get("name").is_some() && matches!(*k, "x" | "y")));
+        let next = fields().find(|k| args.get(k).is_none()
+            && !(args.get("name").is_some() && matches!(*k, "x" | "y"))
+            && !(*k == "name" && args.get("x").is_some()));
         if !parens
             && (input.is_empty()
                 || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
@@ -149,6 +153,8 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
             token
         } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
             "name"
+        } else if next == Some("count") && token.parse::<serde_json::Number>().is_err() {
+            "modifiers"
         } else {
             next.ok_or_else(|| format!("{name} 的参数过多"))?
         };

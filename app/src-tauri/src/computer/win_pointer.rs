@@ -1,6 +1,9 @@
 //! Windows foreground clicks and strokes borrow the system pointer for one gesture.
 //! The original cursor image is a click-through window, never a second input device.
-use super::{ForegroundInput, InputUnion, MouseInput, WinInput, WindowTarget, check_pointer, send_inputs};
+use super::{
+    ForegroundInput, InputUnion, MouseInput, WinInput, WindowTarget, check_pointer, key_event,
+    modifier_keys, send_inputs, KEYEVENTF_KEYUP, MIN_HOLD,
+};
 use crate::computer::actions::ClickTiming;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -209,14 +212,32 @@ fn inject(flags: u32, dx: i32, dy: i32) -> Result<(), String> {
     }])
 }
 
+fn clip_rect() -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetClipCursor(&mut rect) }.ok()?;
+    Some(rect)
+}
+
+fn desktop_rect() -> RECT {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RECT { left, top, right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+    }
+}
+
+pub(crate) fn cursor_constraint() -> Option<String> {
+    let r = clip_rect()?;
+    (r != desktop_rect()).then(|| format!(
+        "Windows 系统鼠标限制范围（屏幕像素）({}, {})–({}, {})", r.left, r.top, r.right, r.bottom
+    ))
+}
+
 fn move_to(point: POINT) -> Result<(), String> {
     active()?;
-    let (x, y) = unsafe {
-        (
-            axis(point.x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN))?,
-            axis(point.y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))?,
-        )
-    };
+    let r = desktop_rect();
+    let x = axis(point.x, r.left, r.right - r.left)?;
+    let y = axis(point.y, r.top, r.bottom - r.top)?;
     let sent = inject(MOVE | ABSOLUTE | VIRTUAL_DESK, x, y);
     active()?;
     sent
@@ -231,6 +252,7 @@ pub(in crate::computer) struct Mouse<'a> {
     overlay: Option<isize>,
     moved: bool,
     release: Option<u32>,
+    held_modifiers: Vec<u16>,
 }
 
 impl<'a> Mouse<'a> {
@@ -244,12 +266,9 @@ impl<'a> Mouse<'a> {
         let (tid, origin, overlay) = rx.recv().map_err(|e| e.to_string())??;
         if let Some(t) = &mut timing {
             t.point("origin", origin.x, origin.y);
-            let mut rect = RECT::default();
-            if unsafe { GetClipCursor(&mut rect) }.is_ok() {
-                t.clip = Some([rect.left, rect.top, rect.right, rect.bottom]);
-            }
+            t.clip = clip_rect().map(|r| [r.left, r.top, r.right, r.bottom]);
         }
-        Ok(Self { timing, _owner: owner, thread: Some(thread), tid, origin, overlay, moved: false, release: None })
+        Ok(Self { timing, _owner: owner, thread: Some(thread), tid, origin, overlay, moved: false, release: None, held_modifiers: Vec::new() })
     }
 
     pub(in crate::computer) fn mark(&mut self, stage: &'static str) {
@@ -261,6 +280,33 @@ impl<'a> Mouse<'a> {
             let mut pos = POINT::default();
             if unsafe { GetCursorPos(&mut pos) }.is_ok() { t.point(stage, pos.x, pos.y); }
         }
+    }
+
+    // Only release keys pressed by this gesture, including on cancellation.
+    pub(in crate::computer) async fn hold_modifiers(&mut self, input: ForegroundInput<'_>, keys: &[String]) -> Result<(), String> {
+        input.check()?;
+        active()?;
+        for vk in modifier_keys(keys)? {
+            if unsafe { GetAsyncKeyState(vk.into()) } < 0 || self.held_modifiers.contains(&vk) { continue; }
+            send_inputs(&[key_event(vk, 0)])?;
+            self.held_modifiers.push(vk);
+        }
+        if !self.held_modifiers.is_empty() {
+            self.mark("modifiers_down");
+            // Let the foreground app process the key before the first pointer move.
+            tokio::time::sleep(MIN_HOLD).await;
+        }
+        Ok(())
+    }
+
+    fn release_modifiers(&mut self) -> Result<(), String> {
+        if !self.held_modifiers.is_empty() {
+            let up: Vec<_> = self.held_modifiers.iter().rev().map(|&vk| key_event(vk, KEYEVENTF_KEYUP)).collect();
+            send_inputs(&up)?;
+            self.held_modifiers.clear();
+            self.mark("modifiers_up");
+        }
+        Ok(())
     }
 
     // During the glide the real cursor is still at the origin. Drawing a second
@@ -307,10 +353,12 @@ impl<'a> Mouse<'a> {
         if let Some(t) = &mut self.timing { t.point("before_down", actual.x, actual.y); }
         if actual != point {
             self.mark("position_mismatch");
-            return Err(format!(
+            let mut message = format!(
                 "系统鼠标未到达落点，未按下。屏幕像素目标 ({}, {})，实际 ({}, {})",
                 point.x, point.y, actual.x, actual.y,
-            ));
+            );
+            if let Some(limit) = cursor_constraint() { message.push_str(&format!("。{limit}")); }
+            return Err(message);
         }
         let (down, up) = match button {
             "middle" => (0x20, 0x40),
@@ -376,7 +424,8 @@ impl<'a> Mouse<'a> {
             // Applications can query the live cursor when consuming button-up.
             // Keep the hook active so user input during this wait cancels the return.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            self.restore()
+            self.restore()?;
+            self.release_modifiers()
         })
         .await
     }
@@ -397,6 +446,7 @@ impl Drop for Mouse<'_> {
     fn drop(&mut self) {
         self.mark("cleanup");
         let _ = self.up();
+        let _ = self.release_modifiers();
         unsafe {
             let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -447,6 +497,22 @@ mod tests {
         e.flags = LLMHF_INJECTED;
         e.dwExtraInfo ^= 1;
         assert!(!our_input(&e));
+    }
+
+    #[tokio::test]
+    #[ignore = "presses modifier keys on an idle interactive Windows desktop"]
+    async fn click_modifiers_are_pressed_once_and_released_on_drop() {
+        let input = ForegroundInput { target: WindowTarget::DESKTOP, stop: &AtomicBool::new(false) };
+        let down = |vk| unsafe { GetAsyncKeyState(vk) } < 0;
+        assert!(!down(0x12) && !down(0x10));
+        let mut mouse = Mouse::begin(None).await.unwrap();
+        mouse.hold_modifiers(input, &["Alt".into()]).await.unwrap();
+        assert!(down(0x12));
+        mouse.hold_modifiers(input, &["Alt".into(), "Shift".into()]).await.unwrap();
+        assert_eq!(mouse.held_modifiers, [0x12, 0x10]);
+        assert!(down(0x12) && down(0x10));
+        drop(mouse);
+        assert!(!down(0x12) && !down(0x10));
     }
 
     #[tokio::test]

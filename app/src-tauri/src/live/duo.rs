@@ -871,6 +871,23 @@ mod tests {
     }
 
     #[test]
+    fn click_modifiers_belong_to_the_click_and_preserve_the_next_command() {
+        for text in ["click 40 60 alt next", "click 40 60 modifiers=alt next", r#"click_area 40 60 ["alt"] next"#] {
+            let (name, args, tail) = short::next(text, true).unwrap().unwrap();
+            assert_eq!((name, tail), ("click_area", "next"));
+            assert_eq!(args, json!({"x":40,"y":60,"modifiers":["alt"]}));
+            #[cfg(windows)]
+            assert_eq!(realtime::action(name, &args).unwrap().unwrap().args, args);
+        }
+        let (_, args, _) = short::next(r#"click "按钮" 2 ["ctrl","shift"]"#, true).unwrap().unwrap();
+        assert_eq!(args, json!({"name":"按钮","count":2,"modifiers":["ctrl","shift"]}));
+        let (_, args, _) = short::next("right_click 40 60 shift", true).unwrap().unwrap();
+        assert_eq!(args, json!({"x":40,"y":60,"modifiers":["shift"]}));
+        assert!(realtime::action_text("right_click", &args).contains("按住 shift"));
+        assert_eq!(short::next("click 40 60 2", true).unwrap().unwrap().1, json!({"x":40,"y":60,"count":2}));
+    }
+
+    #[test]
     fn short_hotkeys_keep_their_modifiers_and_neighboring_actions() {
         for text in ["press_key alt + f4", "press_key alt+ f4", "press_key alt +f4", "press_key f4 alt"] {
             let calls = actions(&line(text), "ignore").unwrap().unwrap();

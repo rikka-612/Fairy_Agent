@@ -3350,7 +3350,8 @@ mod tests {
             {"drag":{"points":[[10,20],[30,40],[90,80]]}},
             {"drag":{"points":[[10,20],[30,40]],"button":"right","duration_ms":750,"steps":5}},
             {"drag":{"from_x":10,"from_y":20,"to_x":30,"to_y":40}},
-            {"double_click":{"x":500,"y":200}}, {"right_click":{"x":500,"y":300}}
+            {"double_click":{"x":500,"y":200}}, {"right_click":{"x":500,"y":300}},
+            {"click":{"x":500,"y":400,"modifiers":["ctrl","shift"]}}
         ]});
         let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
         assert_eq!(batch["steps"], args["steps"]);

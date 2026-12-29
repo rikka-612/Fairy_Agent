@@ -427,6 +427,10 @@ pub(super) const POINTER: &str = "点击和拖拽坐标按整幅画面归一化�
 pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观察画面、快速响应和操作桌面。
 执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
 
+pub(crate) fn click_modifiers_schema() -> Value {
+    json!({"type":"array","items":{"type":"string"},"description":"修饰键名称数组。前台点击时，在移动鼠标前按下，点击结束后松开。"})
+}
+
 fn click() -> Value {
     let mut tool = json!({"type":"function","function":{
         "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
@@ -437,6 +441,7 @@ fn click() -> Value {
     if cfg!(windows) {
         tool["function"]["parameters"]["properties"]["count"] =
             json!({"type":"integer","description":"点击次数，1 为单击，2 为双击。"});
+        tool["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
     }
     tool
 }
@@ -461,7 +466,7 @@ fn switch_app() -> Value {
 }
 
 pub(super) fn desktop_tools() -> Vec<Value> {
-    let area = json!({"type":"function","function":{
+    let mut area = json!({"type":"function","function":{
         "name":"click_area","description":"点击没有可识别名称的画面区域。",
         "parameters":{"type":"object","properties":{
             "x":{"type":"number"},"y":{"type":"number"}
@@ -491,15 +496,19 @@ pub(super) fn desktop_tools() -> Vec<Value> {
         },"required":["key"]}
     }});
     if cfg!(windows) {
+        area["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
         key["function"]["parameters"]["properties"]["hold_ms"] = crate::computer::hold_ms_schema();
     }
-    let right = json!({"type":"function","function":{
+    let mut right = json!({"type":"function","function":{
         "name":"right_click","description":"在当前窗口右键单击一次。用 name 指明可见目标，或提供画面坐标 x、y（左上角 0,0，右下角 1000,1000）。是否出现菜单取决于应用。",
         "parameters":{"type":"object","properties":{
             "name":{"type":"string","description":"可见的控件名、文字或图标含义"},
             "x":{"type":"number"},"y":{"type":"number"}
         },"required":[]}
     }});
+    if cfg!(windows) {
+        right["function"]["parameters"]["properties"]["modifiers"] = click_modifiers_schema();
+    }
     let next = json!({"type":"function","function":{
         "name":"next","description":"结束本轮（next turn），已提交的动作执行后，看新画面继续当前任务，不额外等待。",
         "parameters":{"type":"object","properties":{},"required":[]}
@@ -509,7 +518,10 @@ pub(super) fn desktop_tools() -> Vec<Value> {
 
 pub(crate) fn delegate_tool() -> Value {
     let mut click = json!({"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}});
-    if cfg!(windows) { click["hold_ms"] = crate::computer::hold_ms_schema(); }
+    if cfg!(windows) {
+        click["hold_ms"] = crate::computer::hold_ms_schema();
+        click["modifiers"] = click_modifiers_schema();
+    }
     json!({"type":"function","function":{
         "name":"delegate_live",
         "description":"实时模型观察当前窗口，画面条件满足时执行一次指定动作并返回回执。判断条件已失效时，不执行动作并返回原因。",
@@ -608,6 +620,7 @@ pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, Str
             if cfg!(windows) && let Some(count) = args["count"].as_u64() {
                 params["count"] = json!(count);
             }
+            if cfg!(windows) && let Some(keys) = args.get("modifiers") { params["modifiers"] = keys.clone(); }
             DirectCall::new("click", params)
         }
         "drag" => {
@@ -662,6 +675,7 @@ fn desktop_call(name: &str, args: &Value) -> Result<Option<DirectCall>, String> 
             } else {
                 return Err("点击需要目标名称或完整的坐标 x、y".into());
             };
+            if cfg!(windows) && let Some(keys) = args.get("modifiers") { params["modifiers"] = keys.clone(); }
             if name == "right_click" {
                 ("right_click", params)
             } else {
@@ -902,6 +916,9 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
         _ => name.to_owned(),
     };
     if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
+    if matches!(name, "click" | "right_click") && let Some(keys) = args["modifiers"].as_array() && !keys.is_empty() {
+        action.push_str(&format!("，按住 {}", keys.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+")));
+    }
     if let Some(ms) = args.get("hold_ms") { action.push_str(&format!("，按住 {ms} 毫秒")); }
     action
 }
@@ -960,6 +977,8 @@ pub(crate) fn user_lines(turns: &[Value], goal: &str) -> Vec<String> {
 }
 
 pub(super) fn desktop_lines(state: &Value, lines: &mut Vec<String>) {
+    #[cfg(windows)]
+    lines.extend(crate::computer::cursor_constraint());
     for field in ["桌面项目", "任务栏应用按钮"] {
         if let Some(names) = state[field].as_array() && !names.is_empty() {
             lines.push(format!("{field}　{}", names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")));
@@ -2514,6 +2533,7 @@ mod tests {
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
             for schema in [named, area, right] {
+                assert_eq!(schema["properties"]["modifiers"].is_object(), cfg!(windows));
                 assert!(schema["properties"].get("multi_step_task").is_none());
                 assert_eq!(schema["properties"]["goal"].is_object(), voice);
             }

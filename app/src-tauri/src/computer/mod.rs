@@ -93,7 +93,7 @@ pub(crate) use platform::window_geometry as live_geometry;
 #[cfg(any(windows,target_os="macos"))]
 pub(crate) use live_window::front as live_front;
 #[cfg(windows)]
-pub(crate) use win::restore_live_focus;
+pub(crate) use win::{cursor_constraint, restore_live_focus};
 
 use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};

@@ -610,6 +610,10 @@ pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<
                     .map_err(|e| ActionResult::refused(Reason::WindowUnavailable, e))?;
                 if let Some(t) = &mut timing { t.mark("window_checked"); }
                 let mut mouse = platform::Mouse::begin(timing.as_mut()).await.map_err(ActionResult::uncertain)?;
+                if let Some(keys) = args.get("modifiers") {
+                    let keys: Vec<String> = serde_json::from_value(keys.clone()).map_err(|_| invalid("modifiers 需要修饰键名称数组"))?;
+                    mouse.hold_modifiers(input, &keys).await.map_err(ActionResult::uncertain)?;
+                }
                 mouse.mark("overlay_request");
                 session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
                 mouse.mark("overlay_reply");
