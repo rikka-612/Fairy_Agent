@@ -359,19 +359,19 @@ fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -
 
 fn chat_settings(context: &Value) -> Value {
     let instructions = format!(
-        "你是 Fairy，默认静默。结合对话和当前情况判断用户本句是说给谁的。\
-         说给实时操作端或执行 Agent 的话调用 forward 转交原话，包括对它们提问的答复。闲聊不转交。\n\
-         只回答本句明确向你提出的问题，用 JSON 的 reply 字段极简作答，仅回答所问。\
-         进展以实际回执为准。仅在答题缺少必要画面时调用 observe。\n\n{}\n\n\
-         省去解释，不确认，不接话，不追问。无需转交或回答时只输出 {{}}。", dialogue_text(context)
+        "你是 Fairy 的聊天端。实时操作端和执行 Agent 听不到用户本句。结合对话和当前情况，判断这句话是否说给它们。\
+         用户对电脑操作的要求、纠正和对操作端提问的答复可以转交。闲聊和对旁人说的话不转交。\n\
+         用 JSON 返回判断。forward 是布尔值，表示是否转交。系统直接传递用户原话，你不写转交内容。\
+         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\
+         仅在答题缺少必要画面时调用 observe。\n\n{}\n\n\
+         省去解释，不确认，不接话，不追问。", dialogue_text(context)
     );
     json!({"session":{"instructions":instructions,
-        "tools":[tool("forward", "将本句用户原话送给实时操作端和执行 Agent。"),
-                 tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。")]}})
+        "tools":[tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。")]}})
 }
 
 fn chat_result(s: &mut Session, text: &str) -> Option<String> {
-    let reply = crate::llm::clean_reply(&super::parse(text)?.reply);
+    let reply = crate::llm::clean_reply(text);
     if reply.trim().is_empty() { return None; }
     s.duo.conversation.push_str(&format!("Fairy　{reply}\n"));
     s.dialogue.last_reply = Some(reply.clone());
@@ -684,7 +684,7 @@ mod tests {
         let mut host = service.0.lock().unwrap();
         let s = host.session.as_mut().unwrap();
         s.finish(run, Ok(String::new()));
-        assert!(chat_result(s, "{}").is_none());
+        assert!(chat_result(s, "").is_none());
         assert!(s.poll().is_none());
     }
 
@@ -935,14 +935,12 @@ ask "click 568 423""#;
     }
 
     #[test]
-    fn chat_can_observe_or_forward_without_generating_words_or_ids() {
+    fn chat_decides_only_whether_to_forward_and_can_observe() {
         let chat = chat_settings(&json!({}));
         let tools = chat["session"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
-        for name in ["forward", "observe"] {
-            let f = tools.iter().find(|t| t["function"]["name"] == name).unwrap();
-            assert_eq!(f["function"]["parameters"]["properties"], json!({}));
-        }
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "observe");
+        assert!(chat["session"]["instructions"].as_str().unwrap().contains("forward"));
         let settings = first_settings(&json!({}), "刚刚切换到画图");
         assert!(settings["session"].get("tools").is_none());
         assert_eq!(settings["session"]["video"]["input"]["representation_compact"], "none");

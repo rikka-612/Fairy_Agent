@@ -93,7 +93,7 @@ pub(in crate::live) fn dialogue_text(context: &Value) -> String {
     lines.join("\n")
 }
 
-fn parse(raw: &str) -> Option<Decision> {
+fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
     let raw = raw.trim().trim_start_matches("```json").trim_matches('`').trim();
     serde_json::from_str(raw).ok()
 }
@@ -194,7 +194,7 @@ impl Session {
         id: u64,
         raw: Result<&str, &str>,
     ) -> (Option<Input>, Option<String>) {
-        let decision = raw.and_then(|text| parse(text).ok_or("invalid_decision"));
+        let decision = raw.and_then(|text| parse::<Decision>(text).ok_or("invalid_decision"));
         self.resolve_turn(id, decision, raw.ok())
     }
 
@@ -438,7 +438,7 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     let reply = realtime::message_text(output);
     for item in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
         let error = if item["name"] == "desktop_request" {
-            match item["arguments"].as_str().and_then(parse) {
+            match item["arguments"].as_str().and_then(parse::<Decision>) {
                 Some(request) if request.action.is_some() || !request.goal.trim().is_empty() => {
                     decision.action = request.action;
                     if !request.goal.is_empty() { decision.goal = request.goal; }

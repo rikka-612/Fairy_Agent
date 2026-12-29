@@ -120,6 +120,13 @@ fn append_observation(
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ChatReply {
+    forward: bool,
+    reply: String,
+}
+
 enum Response {
     Observe(Value),
     Open(String),
@@ -128,16 +135,18 @@ enum Response {
 
 fn apply(s: &mut Session, turn: Turn, text: &str, message: &mut Value) -> Response {
     let items = output(message);
-    if items.iter().any(|item| item["name"] == "forward") {
+    if items.iter().any(|item| item["name"] == "observe") {
+        return Response::Observe(message.take());
+    }
+    let text_out = realtime::message_text(&Value::Array(items));
+    let Some(answer) = super::super::parse::<ChatReply>(&text_out) else { return Response::Reply(None) };
+    if answer.forward {
         return match forward(s, turn, text) {
             Some(note) => Response::Open(note),
             None => Response::Reply(None),
         };
     }
-    if items.iter().any(|item| item["name"] == "observe") {
-        return Response::Observe(message.take());
-    }
-    Response::Reply(chat_result(s, &realtime::message_text(&Value::Array(items))))
+    Response::Reply(chat_result(s, &answer.reply))
 }
 
 pub(super) fn start(
@@ -272,10 +281,12 @@ mod tests {
     #[test]
     fn chat_only_displays_explicit_replies_and_cannot_dispatch() {
         let mut s = Session::new(1, "桌面".into());
-        assert_eq!(chat_result(&mut s, r#"{"reply":"11 分。"}"#).as_deref(), Some("11 分。"));
+        let turn = s.begin_duo();
+        let mut msg = json!({"content":r#"{"forward":false,"reply":"11 分。"}"#});
+        assert!(matches!(apply(&mut s, turn, "几分？", &mut msg), Response::Reply(Some(text)) if text == "11 分。"));
         let prior = s.duo.conversation.clone();
         for text in ["{}", "正在尝试", "已经关了。", r#"{"reply":""}"#] {
-            assert!(chat_result(&mut s, text).is_none());
+            assert!(matches!(apply(&mut s, turn, "几分？", &mut json!({"content":text})), Response::Reply(None)));
             assert_eq!(s.dialogue.last_reply.as_deref(), Some("11 分。"));
             assert_eq!(s.feedback, "11 分。");
             assert_eq!(s.duo.conversation, prior);
@@ -289,7 +300,7 @@ mod tests {
         let first = s.begin_duo();
         let text = "打开画图";
         transcript(&mut s, first, text);
-        let mut request = json!({"tool_calls":[{"function":{"name":"forward","arguments":"{}"}}]});
+        let mut request = json!({"content":r#"{"forward":true}"#});
         assert!(matches!(apply(&mut s, first, text, &mut request), Response::Open(_)));
         let calls = actions(&json!([{"type":"message","content":[{"text":"switch_app \"画图\""}]}]), "ignore").unwrap().unwrap();
         s.first_action(first, text.into(), None, calls, None);
@@ -311,9 +322,8 @@ mod tests {
                 let next = s.begin_duo();
                 let original = " 对。 ";
                 transcript(&mut s, next, original);
-                // Neither a tool argument nor assistant text can replace the user's words.
-                let mut reply = json!({"content":"模型改写","tool_calls":[
-                    {"function":{"name":"forward","arguments":"{\"text\":\"改写\"}"}}]});
+                // Assistant text cannot replace the user's words.
+                let mut reply = json!({"content":r#"{"forward":true,"reply":"模型改写","text":"改写"}"#});
                 apply(&mut s, next, original, &mut reply);
                 assert_eq!(answer.try_recv().unwrap(), original);
             }
@@ -328,7 +338,7 @@ mod tests {
         let body = request(&json!({}), &audio);
         assert_eq!(body["modalities"], json!(["text"]));
         assert_eq!(body["reasoning_effort"], "minimal");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         assert!(body["tools"].as_array().unwrap().iter().any(|v| v["function"]["name"] == "observe"));
         let parts = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
