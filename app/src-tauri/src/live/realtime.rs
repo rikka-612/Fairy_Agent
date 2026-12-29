@@ -717,15 +717,23 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
     json!({(GOAL):goal, "输入记录（时间正序）":inputs})
 }
 
-fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
+pub(super) fn add_user_context(service: &crate::live::Service, key: &str, state: &mut Value) {
     let host = service.0.lock().unwrap();
     if let Some(s) = &host.session && let Some(run) = s.running.as_ref().filter(|r| r.key == key) {
-        if let Some(details) = s.details(key) {
-            state["用户补充"] = json!(details);
-        }
-        if let Some(facts) = &run.facts {
-            state["此前记录"] = json!(facts);
+        if let Some(id) = run.operator {
+            let mut context = s.duo.context();
+            // This turn's actions are rendered from desktop history with the
+            // screen changes observed after each input.
+            if let Some(&first) = run.receipts.first() {
+                context.retain(|v| v.get("工具回执").is_none() || v["id"].as_u64().unwrap() < first as u64);
+            }
+            state["此前记录"] = Value::Array(context);
+            state["本轮任务编号"] = json!(id);
+            state["已整理操作数"] = json!(run.receipts.partition_point(|n| *n <= s.duo.compacted));
         } else {
+            if let Some(details) = s.details(key) {
+                state["用户补充"] = json!(details);
+            }
             state["用户原话（时间正序）"] = json!(&s.dialogue.user_history[..run.user_turns]);
         }
     }
@@ -903,13 +911,17 @@ pub(crate) fn goal_line(goal: &str) -> String {
     format!("{GOAL}　{goal}")
 }
 
+pub(crate) fn summarized_steps(state: &Value) -> usize {
+    state["已整理操作数"].as_u64().unwrap_or(0) as usize
+}
+
 pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
     let goal = state[GOAL].as_str().unwrap_or_default();
     let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines = user_lines(turns, goal);
     if let Some(prior) = state.get("此前记录") {
-        lines.push(format!("此前原始记录　{prior}"));
-        lines.push(format!("本轮用户原话　{goal}"));
+        lines.push(format!("会话记录　{prior}"));
+        lines.push(format!("本轮任务 {} 的用户原话　{goal}", state["本轮任务编号"]));
     } else {
         lines.push(goal_line(goal));
     }
@@ -921,7 +933,7 @@ pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
         lines.push(format!("当前窗口　{}", window_label(window)));
         if let Some(tabs) = window["tabs"].as_str() { lines.push(tabs.to_owned()); }
     }
-    if state["当前操作记录数"] == 0 && state["上次操作回执"].is_object() {
+    if state["当前操作记录数"] == summarized_steps(state) && state["上次操作回执"].is_object() {
         lines.push(format!("此前操作　{}", action_line(&state["上次操作回执"])));
     }
     lines
@@ -1160,13 +1172,13 @@ pub(crate) async fn local(
                 *desktop.receipt.lock().unwrap() = last.clone();
             }
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at);
+            if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
+                return Ok(Report::transfer(reason));
+            }
             add_user_context(&service, key, &mut state);
             state["当前前台窗口"] = front;
             pending.review(&mut state);
             if let Some(plan) = &mut desktop.parallel {
-                if let Some(reason) = plan.collect(trace).await {
-                    return Ok(Report::transfer(reason));
-                }
                 if pending.calls.is_empty() {
                     plan.share(app, key, &mut state, &image, frame_index);
                 } else {
@@ -1220,6 +1232,7 @@ pub(crate) async fn local(
                     // The visual turn may already contain progress newer than this draft.
                     // Reuse its captured frame without waiting for another model response.
                     let jpeg = read.as_ref().map_or(&image, |r| &r.jpeg);
+                    if operator { add_user_context(&app.state::<live::Service>(), key, &mut state); }
                     plan.share(app, key, &mut state, jpeg, frame_index);
                     if socket.update_visual(&frame_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");

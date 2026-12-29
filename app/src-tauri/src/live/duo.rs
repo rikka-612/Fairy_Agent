@@ -11,8 +11,7 @@ use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-// Only the conversation sees a tentative transcript. It enters the operator's
-// history when the desktop accepts work, never for an ignored turn.
+// The first operator response may arrive after another utterance.
 pub(in crate::live::session) struct Pending {
     ticket: u64,
     pub(super) text: Option<String>,
@@ -27,10 +26,14 @@ pub(in crate::live) struct Duo {
     pub(in crate::live::session) waiting: Option<(u64, oneshot::Sender<String>)>,
     pub(in crate::live::session) pending: Option<Pending>,
     pub(in crate::live::session) queue: VecDeque<Utterance>,
+    // A new utterance can start before the previous one is routed.
+    routing: std::collections::BTreeMap<u64, String>,
+    // The log is append-only for the lifetime of this Live session.
     pub(in crate::live::session) facts: Vec<Value>,
-    revision: u64,
-    compacted: u64,
-    selecting: bool,
+    summary: String,
+    pub(in crate::live::session) compacted: usize,
+    requested: usize,
+    summarizing: bool,
 }
 
 impl Duo {
@@ -39,50 +42,40 @@ impl Duo {
     }
 
     pub(in crate::live::session) fn record(&mut self, mut fact: Value) {
-        self.revision += 1;
-        fact["id"] = json!(self.revision);
+        fact["id"] = json!(self.facts.len() + 1);
         self.facts.push(fact);
     }
 
-    fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
-        if self.selecting || self.compacted == self.revision || self.pending.is_some() {
-            return None;
+    fn memory(&self) -> Vec<Value> {
+        let mut records = Vec::new();
+        if self.compacted != 0 {
+            records.push(json!({"截至记录":self.compacted,"摘要":self.summary}));
         }
-        self.selecting = true;
-        Some((self.revision, self.facts.clone()))
+        records.extend_from_slice(&self.facts[self.compacted..]);
+        records
     }
 
-    // The chat model can select existing IDs only. Late results cannot replace
-    // newer records, change their order, or introduce generated text.
-    fn compact(&mut self, through: u64, output: &Value) {
-        self.selecting = false;
-        if through <= self.compacted {
-            return;
+    pub(in crate::live::session) fn context(&self) -> Vec<Value> {
+        let mut records = self.memory();
+        records.extend(self.routing.iter().map(|(ticket, text)| json!({"话次":ticket,"尚未调度的原话":text})));
+        records
+    }
+
+    fn begin_summary(&mut self) -> Option<(usize, Vec<Value>)> {
+        if self.summarizing || self.requested == self.facts.len() {
+            return None;
         }
-        self.compacted = through;
-        let Some(ids) = output
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|call| call["name"] == "retain")
-            .and_then(|call| call["arguments"].as_str())
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|args| serde_json::from_value::<Vec<u64>>(args["ids"].clone()).ok())
-        else {
-            return;
-        };
-        // The operation history can be shortened without deleting the request
-        // that a later utterance can amend, or its last actual receipt.
-        let latest: std::collections::HashMap<_, _> = self.facts.iter()
-            .filter(|f| f["工具回执"].is_object())
-            .filter_map(|f| Some((f["task_id"].as_u64()?, f["id"].as_u64()?))).collect();
-        self.facts.retain(|fact| {
-            let id = fact["id"].as_u64().unwrap();
-            id > through || ids.contains(&id)
-                || fact["task_id"].as_u64().is_some_and(|task| {
-                    fact["用户原话"].is_string() || fact["用户补充"].is_string() || latest.get(&task) == Some(&id)
-                })
-        });
+        self.summarizing = true;
+        self.requested = self.facts.len();
+        Some((self.requested, self.memory()))
+    }
+
+    fn compact(&mut self, through: usize, summary: Option<String>) {
+        self.summarizing = false;
+        if let Some(text) = summary.filter(|t| !t.trim().is_empty()) {
+            self.summary = text;
+            self.compacted = through;
+        }
     }
 }
 
@@ -96,8 +89,8 @@ struct Turn {
 }
 
 impl Session {
-    pub(in crate::live) fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
-        self.duo.selection()
+    pub(in crate::live) fn begin_summary(&mut self) -> Option<(usize, Vec<Value>)> {
+        self.duo.begin_summary()
     }
 
     pub(in crate::live) fn cancel_pending_voice(&mut self) {
@@ -106,6 +99,7 @@ impl Session {
 
     fn cancel_voice_through(&mut self, ticket: u64) {
         self.duo.pending = None;
+        self.duo.routing.retain(|n, _| *n > ticket);
         self.duo.cancelled_through.send_replace(ticket);
     }
 
@@ -196,11 +190,23 @@ impl Session {
             );
             return;
         }
+        let task_id = prior.unwrap_or(turn.ticket);
+        let kind = if prior.is_some() { "用户补充" } else { "用户原话" };
+        self.duo.record(json!({"task_id":task_id,"话次":turn.ticket,(kind):text}));
+        // Both models can explicitly amend the same task while this first
+        // response is pending. Carry its queued words into the same run.
+        let mut goal = text + &details;
+        if let Some(id) = prior
+            && let Some(index) = self.duo.queue.iter().position(|u| u.operator.as_ref().is_some_and(|op| op.task_id == id))
+        {
+            let queued = self.duo.queue.remove(index).unwrap();
+            goal = format!("{}\n用户补充　{goal}", queued.goal);
+        }
         self.submit(Utterance {
-            goal: text + &details,
+            goal,
             window: target,
             direct: calls,
-            operator: Some(Operator { ticket: turn.ticket, task_id: prior.unwrap_or(turn.ticket), socket, review }),
+            operator: Some(Operator { ticket: turn.ticket, task_id, socket, review }),
             ..Default::default()
         });
     }
@@ -219,8 +225,9 @@ impl Session {
             // The first response has no issued actions. Once the transcript is
             // known, the operator can reconsider without waiting for that response.
             if let Some(original) = p.text.take() {
-                let goal = original + &p.details;
+                let goal = format!("{original}{}", p.details);
                 self.duo.pending = None;
+                self.duo.record(json!({"task_id":id,"话次":id,"用户原话":original}));
                 self.submit(Utterance {
                     goal, operator: Some(Operator { ticket: id, task_id: id, socket: None, review: true }),
                     ..Default::default()
@@ -242,6 +249,7 @@ impl Session {
         } else {
             return false;
         }
+        self.duo.record(json!({"task_id":id,"话次":ticket,"用户补充":text}));
         true
     }
 
@@ -257,7 +265,7 @@ impl Session {
                 };
                 self.phase = Some(Phase::Running);
                 let question = std::mem::take(&mut self.question);
-                self.duo.record(json!({"task_id":working,"操作端提问":question,"用户原话":text}));
+                self.duo.record(json!({"task_id":working,"话次":turn.ticket,"操作端提问":question,"用户原话":text}));
                 return tx.send(text.to_owned()).is_ok();
             }
             "stop" if self.working().is_some() && !self.running.as_ref().is_some_and(|r| r.ticket > turn.ticket) => {
@@ -265,7 +273,7 @@ impl Session {
                 self.cancel_voice_through(turn.ticket);
                 self.duo.queue.retain(|u| u.operator.as_ref().is_some_and(|op| op.ticket > turn.ticket));
                 self.park_current(Phase::Cancelled);
-                self.duo.record(json!({"用户原话":text,"调度回执":"已取消当前任务"}));
+                self.duo.record(json!({"话次":turn.ticket,"用户原话":text,"调度回执":"已取消当前任务"}));
             }
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
@@ -281,6 +289,7 @@ impl Session {
                 } else {
                     self.duo.queue.push_back(input);
                 }
+                self.duo.record(json!({"task_id":turn.ticket,"话次":turn.ticket,"用户原话":text,"调度":name}));
             }
             _ => return false,
         }
@@ -309,7 +318,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
-             此前原始记录按时间排列，可能涉及不同任务和窗口。本轮所指的对象可能在当前画面里，也可能在早先的任务中。\
+             会话记录包含历史摘要和后续原始记录，话次是说话顺序。本轮所指的对象可能在当前画面里，也可能在早先的任务中。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。click 的 x、y 是目标中心坐标。\n\
              动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
@@ -319,8 +328,8 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
 }
 
 pub(super) fn first_settings(context: &Value, facts: &[Value]) -> Value {
-    let mut lines = vec![format!("此前原始记录　{}", json!(facts))];
-    if facts.iter().any(|f| f["task_id"].is_number()) {
+    let mut lines = vec![format!("会话记录　{}", json!(facts))];
+    if facts.iter().any(|f| f["task_id"].is_number() || f["摘要"].is_string()) {
         lines.push(short::describe(&tool("add_details", "将本句原话补充到此前记录中 task_id 对应的任务。可以和本轮操作一起返回。")));
     }
     if let Some(front) = context["foreground"].as_str() {
@@ -331,12 +340,17 @@ pub(super) fn first_settings(context: &Value, facts: &[Value]) -> Value {
 }
 
 pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
+    let n = realtime::summarized_steps(state);
+    let actions = state["输入记录（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines = vec![
-        format!("此前原始记录　{}", state["此前记录"]),
-        format!("本轮用户原话　{goal}"),
-        format!("本轮工具回执　{}", state["输入记录（时间正序）"]),
+        format!("会话记录　{}", state["此前记录"]),
+        format!("本轮任务 {} 的用户原话　{goal}", state["本轮任务编号"]),
+        format!("本轮第 {} 步起的工具回执　{}", n + 1, json!(&actions[n.min(actions.len())..])),
         format!("当前窗口　{}", state["当前前台窗口"]),
     ];
+    if n >= actions.len() && let Some(last) = state.get("上次操作回执") {
+        lines.push(format!("上次操作回执　{last}"));
+    }
     if let Some(details) = state.get("用户补充") {
         lines.push(format!("本轮用户补充　{details}"));
     }
@@ -408,24 +422,25 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tools.push(tool("forward_user_answer_to_operator", &format!(
                 "将用户本句原话交给执行端，作为用户本人对「{q}」的答复。此工具不会发送助手说的话。")));
         }
-        "执行端未收到本句。可静默调用工具转交原话或调整任务。"
+        "本句尚未交给执行端。你可调用工具转交原话或调整任务，调用后立即结束，不附文字。"
     } else {
-        "执行端也收到了本句，会自行决定如何操作。"
+        "执行端已收到本句。用户让电脑做事时你只输出 {}。"
     };
     tools.push(tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。"));
     let mut instructions = format!(
-        "你是 Fairy 的聊天端。只有用户在本句明确提问时才回答，用 JSON 的 reply 字段简短回答所问。{mode}\n\
-         不替执行端规划或验收。进展以实际回执为准。仅在回答问题需要画面且已有信息不足时调用 observe。\n\n\
-         对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context)
+        "你是 Fairy，默认静默。{mode}\n\
+         只回答本句明确向你提出的问题，用 JSON 的 reply 字段极简作答，仅回答所问。\
+         进展以实际回执为准。仅在答题缺少必要画面时调用 observe。\n\n{}", dialogue_text(context)
     );
     if busy {
         instructions.push_str(&format!("\n已有任务　{}\n当前任务编号　{}\n待办　{}", context["已有任务"], context["task_id"], context["queued"]));
     }
-    instructions.push_str("\n\n没有明确问题时保持沉默，返回 {}。不确认收到，不主动汇报，不追问。");
+    instructions.push_str("\n\n省去解释，不确认，不接话，不追问。调度只调工具。其余非提问只输出 {}。");
     json!({"session":{"instructions":instructions,"tools":tools}})
 }
 
 fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Option<String>, Vec<Value>) {
+    s.duo.routing.remove(&turn.ticket);
     let mut receipts = vec![];
     let mut dispatched = false;
     for call in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
@@ -445,6 +460,9 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
         receipts.push(json!({"role":"tool","tool_call_id":call["call_id"],
             "content":json!({"调度已受理":handled,"对应任务":target}).to_string()}));
         Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"task_id":target,"applied":handled}));
+    }
+    if !receipts.is_empty() {
+        return (None, receipts);
     }
     // Only the answer belongs in the bubble and subsequent conversation.
     let Some(answer) = super::parse(&realtime::message_text(output)) else {
@@ -467,6 +485,9 @@ fn transcript(s: &mut Session, turn: Turn, text: &str) {
         || json!({"text":text}),
     );
     s.duo.conversation.push_str(&format!("用户　{text}\n"));
+    if turn.working.is_some() && turn.ticket > *s.duo.cancelled_through.borrow() {
+        s.duo.routing.insert(turn.ticket, text.to_owned());
+    }
     if let Some(pending) = s.duo.pending.as_mut().filter(|p| p.ticket == turn.ticket) {
         pending.text = Some(text.to_owned());
     }
@@ -546,45 +567,48 @@ async fn listen(
     apply_first(app, session, turn, text, frame, socket, response?)
 }
 
-// A background chat request must not share VAD conversation items. A
-// response.create crossing speech_started can otherwise answer the background
-// request in place of the user's interruption.
-async fn select_records(key: &VideoKey, facts: &[Value]) -> Result<Value, String> {
-    let tools = json!([{"type":"function","function":{"name":"retain",
-        "description":"选择保留的原始记录编号。","parameters":{"type":"object",
-        "properties":{"ids":{"type":"array","items":{"type":"integer"}}},"required":["ids"]}}}]);
-    let settings = realtime::visual_settings(
-        "你在精简操作端唯一的跨任务记忆。用户随时可能提起任何一项任务。精简的是重复的中间操作。\
-         用 retain 把各项任务的用户原话、补充、问答和相应的工具回执一起保留下来，让操作端仍能知道对象、所在应用或文件及实际结果。\
-         记录编号是 id，task_id 标明同一任务。用户要求和每项任务最近的工具回执会保留。只返回保留的原编号，不改写，不推断。".into(),tools);
-    let mut socket = realtime::connect(key).await?;
-    socket.manual_turn(&settings, None, Some(&json!(facts).to_string())).await?;
-    let mut response = socket.visual_response().await?;
-    if response["status"] != "completed" {
-        return Err(response["status"].to_string());
-    }
-    Ok(response["output"].take())
+const CONTEXT_MODEL: &str = "gpt-6.1-terra";
+const CONTEXT_EFFORT: &str = "medium";
+
+fn summary_request(records: &[Value]) -> [Value; 2] {
+    [json!({"role":"system","content":"你为 Fairy 整理连续桌面操作的历史。把先前摘要和新增记录合成一份简短的中文摘要，输出 JSON，summary 字段为文本。\
+        话次表示说话顺序，task_id 表示所关联的任务。保留可供后续回指的任务编号、对象、用户要求和纠正、关键发现及实际进展。\
+        区分用户原话、模型的观察或推测、工具回执。建议和已发出的输入不代表操作成功。你只写历史，不制定计划。"}),
+     json!({"role":"user","content":json!(records).to_string()})]
 }
 
+// Publishing a prefix never polls the dispatcher, wakes a writer or changes
+// which task owns the desktop. New records coalesce while the request runs.
 pub(in crate::live) async fn organize(
     app: AppHandle,
     session: u64,
-    key: VideoKey,
-    (through, facts): (u64, Vec<Value>),
+    mut batch: (usize, Vec<Value>),
 ) {
-    let started = Instant::now();
-    let result = select_records(&key, &facts).await;
-    let _ = live::transact(&app, session, |s| {
-        let before = s.duo.facts.len();
-        s.duo.compact(through, result.as_ref().unwrap_or(&Value::Null));
-        Trace::session(session).record(
-            "duo_compact",
-            json!({"through":through,"before":before,
-            "after":s.duo.facts.len(),"duration_ms":started.elapsed().as_millis()}),
-            || json!({"output":result.as_ref().ok(),"error":result.as_ref().err()}),
-        );
-        Ok(())
-    });
+    use tauri::Manager;
+    let st = app.state::<crate::App>();
+    let service = app.state::<live::Service>();
+    loop {
+        let (through, records) = batch;
+        let started = Instant::now();
+        let cfg = st.turn_cfg.lock().unwrap().clone();
+        let request = summary_request(&records);
+        let response = st.llm.live_summary(&cfg, CONTEXT_MODEL, CONTEXT_EFFORT, &request).await;
+        let summary = response.as_ref().and_then(|v| v["summary"].as_str()).map(str::to_owned);
+        let next = {
+            let mut host = service.0.lock().unwrap();
+            let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
+            s.duo.compact(through, summary);
+            Trace::session(session).event("duo_compact", json!({
+                "model":CONTEXT_MODEL,"effort":CONTEXT_EFFORT,"through":through,
+                "applied":s.duo.compacted == through, "pending":s.duo.facts.len()-s.duo.compacted,
+                "input_bytes":request[1]["content"].as_str().unwrap().len(),
+                "summary_bytes":s.duo.summary.len(),"duration_ms":started.elapsed().as_millis()
+            }));
+            s.begin_summary()
+        };
+        let Some(next) = next else { return };
+        batch = next;
+    }
 }
 
 struct Transcription {
@@ -638,7 +662,7 @@ impl Voice {
             context["foreground"] = scene["foreground"].clone();
             let turn = s.begin_duo();
             if turn.working.is_none() {
-                first = Some((turn, first_settings(scene, &s.duo.facts)));
+                first = Some((turn, first_settings(scene, &s.duo.context())));
             }
             self.turn = Some((turn, context));
             Ok(())
@@ -721,7 +745,7 @@ pub(in crate::live) fn keyboard(
         s.interactive = false;
         let context = s.chat_context();
         let turn = s.begin_duo();
-        let facts = s.duo.facts.clone();
+        let facts = s.duo.context();
         transcript(s, turn, &text);
         prepared = Some((turn, context, facts));
         Ok(())
@@ -768,6 +792,32 @@ pub(in crate::live) fn keyboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "Calls the signed-in Fairy account with an explicit context replay fixture"]
+    async fn compare_live_summaries() {
+        let dir = std::path::PathBuf::from(std::env::var_os("FAIRY_CONTEXT_EVAL_DIR").unwrap());
+        let cfg = crate::config::Config::load(&dir);
+        let account = std::sync::Arc::new(crate::chatgpt::ChatGpt::load(&dir));
+        assert!(account.signed_in_with_plan());
+        crate::llm::init_chatgpt(account);
+        let client = crate::llm::Llm::new(&cfg);
+        let source = std::fs::read(std::env::var_os("FAIRY_CONTEXT_REPLAY").unwrap()).unwrap();
+        let chunks: Vec<Vec<Value>> = serde_json::from_slice(&source).unwrap();
+        for effort in ["low", "medium"] {
+            let mut prior = vec![];
+            for (i, records) in chunks.iter().enumerate() {
+                prior.extend_from_slice(records);
+                let request = summary_request(&prior);
+                let start = Instant::now();
+                let out = client.live_summary(&cfg, CONTEXT_MODEL, effort, &request).await.unwrap();
+                let summary = out["summary"].as_str().unwrap();
+                println!("context_eval {}", json!({"round":i,"effort":effort,"ms":start.elapsed().as_millis(),
+                    "input_chars":request[1]["content"].as_str().unwrap().chars().count(),"summary":summary}));
+                prior = vec![json!({"摘要":summary})];
+            }
+        }
+    }
+
     fn calls() -> Vec<DirectCall> {
         actions(&json!([{"type":"function_call","name":"switch_app","arguments":r#"{"app_name":"画图","goal":"模型猜测"}"#}]),"ignore").unwrap().unwrap()
     }
@@ -838,14 +888,15 @@ mod tests {
     }
 
     #[test]
-    fn operator_sees_current_advice_without_storing_it_as_history() {
+    fn both_models_see_public_analysis_separately_from_execution_reports() {
         let mut s = Session::new(1, "桌面".into());
         let (_, run) = start(&mut s);
         let update = s.begin_duo();
         assert!(s.control(update, "改成蓝色", "update"));
         s.finish(run, Err("已停止".into()));
         let mut next = s.poll().unwrap();
-        let state = json!({"此前记录":s.running.as_ref().unwrap().facts,
+        s.analysis(1, "看左侧工具栏");
+        let state = json!({"此前记录":s.duo.context(),
             "输入记录（时间正序）":[{"tool":"click","result":"点击未发送"}],
             "当前前台窗口":"画图","last_reply":"聊天内容",
             (realtime::ADVICE):{"发起分析时已有的操作记录数":1,"消息":"看左侧工具栏"}});
@@ -855,13 +906,13 @@ mod tests {
             assert!(prompt.contains(text), "{prompt}");
         }
         assert!(!prompt.contains("聊天内容"));
-        assert!(!json!(s.duo.facts).to_string().contains("看左侧工具栏"));
-        assert!(next.checkpoint.context.shared.contains("打开画图"));
+        assert_eq!(s.duo.facts.last().unwrap()["执行端分析"], "看左侧工具栏");
+        assert!(s.executor_context(&next.key).unwrap().contains("打开画图"));
         assert!(next.checkpoint.context.shared.contains("改成蓝色"));
         next.omni = false;
         s.finish(next, Ok("已完成绘制".into()));
         assert_eq!(s.result, "已完成绘制");
-        assert!(!json!(s.duo.facts).to_string().contains("已完成绘制"));
+        assert_eq!(s.duo.facts.last().unwrap()["执行报告"], "已完成绘制");
     }
 
     #[test]
@@ -883,22 +934,22 @@ mod tests {
     }
 
     #[test]
-    fn ignored_speech_is_chat_only_even_during_background_selection() {
+    fn ignored_speech_is_chat_only_even_during_background_summary() {
         let mut s = Session::new(1, "画图".into());
         let (_, run) = start(&mut s);
         s.finish(run, Ok(String::new()));
-        let (through, original) = s.selection().unwrap();
+        let (through, original) = s.begin_summary().unwrap();
         let turn = s.begin_duo();
         transcript(&mut s, turn, "周末天气怎样");
         let chat = line(r#"{"reply":"你在哪个城市？"}"#);
         chat_result(&mut s, turn, "周末天气怎样", &chat);
         assert_eq!(s.duo.facts, original);
         s.first_action(turn, "周末天气怎样".into(), None, None, vec![], None);
-        s.duo.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[1,2]}"#}]));
+        s.duo.compact(through, Some("任务 1 打开画图".into()));
         assert_eq!(s.duo.facts, original);
-        assert!(s.selection().is_none());
+        assert!(s.begin_summary().is_none());
         assert_eq!(s.dialogue.last_reply.as_deref(), Some("你在哪个城市？"));
-        let next = first_settings(&s.desktop_context(), &s.duo.facts).to_string();
+        let next = first_settings(&s.desktop_context(), &s.duo.context()).to_string();
         assert!(next.contains("打开画图"));
         assert!(!next.contains("周末") && !next.contains("城市"));
     }
@@ -955,10 +1006,11 @@ mod tests {
         assert!(speaking.ticket > *s.duo.cancelled_through.borrow());
         s.finish(run, Err("已停止".into()));
         assert_eq!(s.poll().unwrap().goal, "打开日历");
-        let prior = s.running.as_ref().unwrap().facts.as_ref().unwrap();
+        let prior = s.duo.context();
         assert_eq!(prior[0]["用户原话"], "打开画图");
-        assert_eq!(prior[1]["用户原话"], "先停一下");
-        assert_eq!(prior[1]["调度回执"], "已取消当前任务");
+        let cancelled = prior.last().unwrap();
+        assert_eq!(cancelled["用户原话"], "先停一下");
+        assert_eq!(cancelled["调度回执"], "已取消当前任务");
         assert!(s.duo.queue.is_empty());
         s.stop();
         assert_eq!(*s.duo.cancelled_through.borrow(), speaking.ticket);
@@ -998,28 +1050,121 @@ mod tests {
     }
 
     #[test]
-    fn compaction_selects_original_records_and_preserves_new_receipts() {
+    fn compaction_publishes_just_the_prefix_and_coalesces_later_records() {
         let mut d = Duo::default();
         d.record(json!({"用户原话":"我画的是圣诞树"}));
         d.record(json!({"工具回执":{"tool":"wait","ok":true}}));
-        let (through, _) = d.selection().unwrap();
-        assert!(d.selection().is_none());
+        let (through, _) = d.begin_summary().unwrap();
+        assert!(d.begin_summary().is_none());
         d.record(json!({"工具回执":{"tool":"click","ok":false,"result":"没有匹配目标"}}));
         let snapshot = d.facts.clone();
-        d.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[1,1,87],"summary":"已画好"}"#}]));
-        assert_eq!(d.facts, vec![snapshot[0].clone(), snapshot[2].clone()]);
-        d.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[]}"#}]));
-        assert_eq!(d.facts.len(), 2);
+        assert!(d.begin_summary().is_none());
+        d.compact(through, Some("用户画的是圣诞树".into()));
+        assert_eq!(d.facts, snapshot);
+        let (next, records) = d.begin_summary().unwrap();
+        assert_eq!(records, vec![json!({"截至记录":2,"摘要":"用户画的是圣诞树"}),snapshot[2].clone()]);
+        d.compact(next, None);
+        assert_eq!(d.context(), records);
+        assert!(d.begin_summary().is_none());
         let prompt = first_settings(
             &json!({"goal":"模型猜测","last_reply":"已成功","result":"已画好",
             "foreground":"画图"}),
-            &d.facts,
+            &d.context(),
         )
         .to_string();
         assert!(prompt.contains("圣诞树") && prompt.contains("没有匹配目标"));
         for excluded in ["模型猜测", "已成功", "已画好", "desktop_request", "reply"] {
             assert!(!prompt.contains(excluded));
         }
+    }
+
+    #[test]
+    fn delayed_chat_and_operator_amend_the_same_task_once_without_waiting_for_memory() {
+        let mut s = Session::new(1, "桌面".into());
+        let (original, run) = start(&mut s);
+        let (through, _) = s.begin_summary().unwrap();
+        let late = s.begin_duo();
+        s.finish(run, Ok(String::new()));
+        let detail = "给角色背上书包";
+        transcript(&mut s, late, detail);
+        let next = s.begin_duo();
+        let first = first_settings(&s.desktop_context(), &s.duo.context()).to_string();
+        assert!(first.contains(detail) && first.contains("尚未调度"));
+        let (_, controls) = chat_result(&mut s, late, detail, &json!([{"type":"function_call",
+            "name":"add_details","arguments":json!({"task_id":original.ticket}).to_string()}]));
+        assert!(controls[0]["content"].as_str().unwrap().contains("true"));
+        assert!(s.poll().is_none());
+        assert_eq!(json!(s.duo.context()).to_string().matches(detail).count(), 1);
+        let text = "点到他的装扮";
+        transcript(&mut s, next, text);
+        s.first_action(next, text.into(), None, Some(original.ticket), calls(), None);
+        let run = s.poll().unwrap();
+        assert_eq!(s.working(), Some(original.ticket));
+        assert_eq!(run.goal, format!("{detail}\n用户补充　{text}"));
+        assert_eq!(run.direct.len(), 1);
+        assert!(s.executor_context(&run.key).unwrap().contains(detail));
+        s.finish(run, Ok(String::new()));
+        assert!(s.poll().is_none());
+        s.duo.compact(through, Some("任务 1 打开画图".into()));
+        assert!(s.poll().is_none());
+        assert!(json!(s.duo.context()).to_string().contains(detail));
+    }
+
+    #[test]
+    fn separate_task_sees_accepted_words_while_their_writer_is_still_queued() {
+        let mut s = Session::new(1, "桌面".into());
+        let (original, run) = start(&mut s);
+        let late = s.begin_duo();
+        s.finish(run, Ok(String::new()));
+        let next = s.begin_duo();
+        let words = "把封面换成横版";
+        assert!(s.add_details(original.ticket, late.ticket, words));
+        s.first_action(next, "查一下尺寸".into(), None, None, calls(), None);
+        let now = s.poll().unwrap();
+        assert!(s.executor_context(&now.key).unwrap().contains(words));
+        assert_eq!(s.working(), Some(next.ticket));
+        s.finish(now, Ok(String::new()));
+        let later = s.poll().unwrap();
+        assert_eq!(s.working(), Some(original.ticket));
+        assert_eq!(later.goal, words);
+        s.finish(later, Ok(String::new()));
+        assert!(s.poll().is_none());
+    }
+
+    #[test]
+    fn active_models_refresh_a_shared_summary_without_repeating_covered_actions() {
+        let service = live::Service::default();
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        s.step(&run.key, "画线", Some(true));
+        let (through, _) = s.begin_summary().unwrap();
+        let correction = s.begin_duo();
+        assert!(s.add_details(first.ticket, correction.ticket, "改成浅蓝色"));
+        s.analysis(1, "目前选中的是铅笔");
+        s.step(&run.key, "检查", Some(false));
+        assert!(s.begin_summary().is_none());
+        let mut state = json!({"当前操作记录数":2, "输入记录（时间正序）":[
+            {"result":"旧操作已派发"}, {"result":"新操作没有发送"}]});
+        service.0.lock().unwrap().session = Some(s);
+        realtime::add_user_context(&service, &run.key, &mut state);
+        let pending = working_settings(&state, &run.goal).to_string();
+        assert!(pending.contains("旧操作已派发") && pending.contains("改成浅蓝色"));
+        let executor = {
+            let mut host = service.0.lock().unwrap();
+            let s = host.session.as_mut().unwrap();
+            s.duo.compact(through, Some("任务 1 已尝试画线".into()));
+            assert_eq!(s.working(), Some(first.ticket));
+            s.executor_context(&run.key).unwrap()
+        };
+        realtime::add_user_context(&service, &run.key, &mut state);
+        let operator = working_settings(&state, &run.goal).to_string();
+        for shared in ["已尝试画线", "改成浅蓝色", "目前选中的是铅笔"] {
+            assert!(operator.contains(shared) && executor.contains(shared));
+        }
+        assert!(!operator.contains("旧操作已派发"));
+        assert!(operator.contains("新操作没有发送"));
+        assert_eq!(realtime::summarized_steps(&state), 1);
+        assert_eq!(state["输入记录（时间正序）"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -1117,8 +1262,8 @@ mod tests {
         let mut context = s.chat_context();
         let old_key = run.key.clone();
         s.finish(run, Ok(String::new()));
-        let (through, _) = s.selection().unwrap();
-        s.duo.compact(through, &json!([{"name":"retain","arguments":"{\"ids\":[]}"}]));
+        let (through, _) = s.begin_summary().unwrap();
+        s.duo.compact(through, Some("任务 1 打开画图，画图已在前台".into()));
         s.refresh_chat(&mut context);
         assert!(context["task_id"].is_null());
         assert_eq!(context["已有任务"][0]["task_id"], first.ticket);
@@ -1133,8 +1278,9 @@ mod tests {
         assert_eq!(s.working(), Some(first.ticket));
         assert_eq!(next.goal, text);
         assert!(next.direct.is_empty());
-        assert!(next.checkpoint.context.shared.contains("画图已在前台"));
-        assert!(next.checkpoint.context.shared.contains("打开画图"));
+        let context = s.executor_context(&next.key).unwrap();
+        assert!(context.contains("画图已在前台"));
+        assert!(context.contains("打开画图"));
         assert_eq!(s.duo.facts.last().unwrap()["用户补充"], text);
         s.finish(next, Ok(String::new()));
         assert!(s.poll().is_none());

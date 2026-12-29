@@ -42,7 +42,7 @@ fn request(context: &Value, busy: bool, input: &Input) -> Value {
         }
         Input::Keyboard(text) => json!({"type":"text","text":text}),
     };
-    let mut body = json!({"model":MODEL,"modalities":["text"],"reasoning_effort":"low",
+    let mut body = json!({"model":MODEL,"modalities":["text"],"reasoning_effort":"minimal",
         "messages":[{"role":"system"},{"role":"user","content":[part]}]});
     set_context(&mut body, context, busy);
     body
@@ -93,26 +93,24 @@ fn output(message: &Value) -> Vec<Value> {
     items
 }
 
-// While waiting for the image, apply task controls but defer the chat bubble.
+// A task control ends the chat turn, even if Flash also requested a picture.
 fn split_observation(mut items: Vec<Value>) -> (bool, Value) {
     let observe = items.iter().any(|item| item["name"] == "observe");
     if observe {
         items.retain(|item| item["type"] == "function_call" && item["name"] != "observe");
     }
-    (observe, Value::Array(items))
+    (observe && items.is_empty(), Value::Array(items))
 }
 
 // Chat Completions takes the image in a user part after the tool receipts.
 fn append_observation(
     body: &mut Value,
     message: &Value,
-    controls: Vec<Value>,
     image: Result<String, String>,
 ) {
     let messages = body["messages"].as_array_mut().unwrap();
     let calls = &message["tool_calls"];
-    messages.push(json!({"role":"assistant","content":message["content"].as_str().unwrap_or(""),"tool_calls":calls}));
-    messages.extend(controls);
+    messages.push(json!({"role":"assistant","content":"","tool_calls":calls}));
     for call in calls.as_array().unwrap() {
         if call["function"]["name"] == "observe" {
             let content = match &image {
@@ -182,13 +180,14 @@ pub(super) fn start(
                             "frames_sent":frames,"usage":response["usage"],"status":response["choices"][0]["finish_reason"]}),
                             || json!({"output":items}));
                         let (observe, items) = split_observation(items);
-                        let (reply, controls) = chat_result(s, turn, &text, &items);
-                        notice = reply;
-                        if observe && turn.ticket > *s.duo.cancelled_through.borrow() {
-                            follow_up = Some((response["choices"][0]["message"].take(), controls));
+                        if observe {
+                            follow_up = Some(response["choices"][0]["message"].take());
+                        } else {
+                            notice = chat_result(s, turn, &text, &items).0;
                         }
                     }
                     Err(e) => {
+                        s.duo.routing.remove(&turn.ticket);
                         log.record(
                             "duo_chat_failed",
                             json!({"duration_ms":elapsed}),
@@ -199,7 +198,7 @@ pub(super) fn start(
                 }
                 Ok(())
             });
-            let Some((message, controls)) = follow_up else {
+            let Some(message) = follow_up else {
                 live::voice_reply(&app, session, notice);
                 return;
             };
@@ -223,7 +222,7 @@ pub(super) fn start(
                 s.refresh_chat(&mut context);
             }
             frames += usize::from(image.is_ok());
-            append_observation(&mut body, &message, controls, image);
+            append_observation(&mut body, &message, image);
             set_context(&mut body, &context, turn.working.is_some());
             result = complete(&key, &body).await;
         }
@@ -261,7 +260,7 @@ mod tests {
             tx.send(()).unwrap();
         });
         assert!(answered);
-        assert_eq!(s.duo.facts.len(), 3);
+        assert_eq!(s.duo.facts.len(), 5);
         assert!(!body["messages"][0]["content"].as_str().unwrap().contains("已导出文件"));
         s.refresh_chat(&mut context);
         set_context(&mut body, &context, true);
@@ -300,15 +299,15 @@ mod tests {
             let body = request(&context, busy, &Input::Keyboard("整理这些照片".into()));
             let prompt = body["messages"][0]["content"].as_str().unwrap();
             let (role, history) = prompt.split_once("刚才点了哪里？").unwrap();
-            assert!(role.contains("只有用户在本句明确提问时才回答"));
+            assert!(role.contains("只回答本句明确向你提出的问题"));
             assert_eq!(role.contains("转交原话或调整任务"), busy);
-            assert!(history.contains("没有明确问题时保持沉默，返回 {}"));
+            assert!(history.contains("其余非提问只输出 {}"));
         }
         let (_, items) = split_observation(output(&json!({"content":""})));
         let (reply, controls) = chat_result(&mut session, first, "整理这些照片", &items);
         assert!(reply.is_none() && controls.is_empty());
         let turn = session.begin_duo();
-        let message = json!({"content":"（已转交执行端处理）","tool_calls":[
+        let message = json!({"content":r#"{"reply":"已转交执行端处理。"}"#,"tool_calls":[
             {"id":"detail","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}}]});
         let (_, items) = split_observation(output(&message));
         let (reply, controls) = chat_result(&mut session, turn, "按日期分组", &items);
@@ -344,7 +343,7 @@ mod tests {
         let audio = Input::Voice(vec![1, 2, 3, 4], oneshot::channel().1);
         let body = request(&json!({}), false, &audio);
         assert_eq!(body["modalities"], json!(["text"]));
-        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["reasoning_effort"], "minimal");
         assert_eq!(body["tools"].as_array().unwrap().len(), 1);
         assert_eq!(body["tools"][0]["function"]["name"], "observe");
         let parts = body["messages"][1]["content"].as_array().unwrap();
@@ -364,26 +363,21 @@ mod tests {
     }
 
     #[test]
-    fn observation_and_task_control_both_return_receipts() {
+    fn task_control_ends_the_turn_even_with_an_observation_and_a_reply() {
         let mut session = Session::new(1, "桌面".into());
         let first = session.begin_duo();
         let turn = session.begin_duo();
         let text = "画上星星，现在树是什么颜色？";
-        let mut body = request(&session.chat_context(), true, &Input::Keyboard(text.into()));
-        let message = json!({"content":"我看看。","tool_calls":[
+        let message = json!({"content":r#"{"reply":"我看看。"}"#,"tool_calls":[
             {"id":"edit","type":"function","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}},
             {"id":"read","type":"function","function":{"name":"observe","arguments":"{}"}}]});
         let (observe, items) = split_observation(output(&message));
         let (reply, controls) = chat_result(&mut session, turn, text, &items);
-        assert!(observe && reply.is_none());
-        append_observation(&mut body, &message, controls, Ok("jpeg".into()));
+        assert!(!observe && reply.is_none());
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0]["tool_call_id"], "edit");
         assert!(session.duo.pending.as_ref().unwrap().details.contains(text));
-        assert_eq!(body["messages"][3]["tool_call_id"], "edit");
-        assert_eq!(body["messages"][4]["tool_call_id"], "read");
-        let exchanges = body["messages"].as_array().unwrap()[1..].to_vec();
-        set_context(&mut body, &json!({"phase":"done","receipt":{"app":"编辑器","result":"文件已保存"}}), true);
-        assert!(body["messages"][0]["content"].as_str().unwrap().contains("文件已保存"));
-        assert_eq!(body["messages"].as_array().unwrap()[1..], exchanges);
+        assert!(session.dialogue.last_reply.is_none() && session.duo.conversation.is_empty());
     }
 
     #[test]
@@ -397,7 +391,8 @@ mod tests {
         );
         let message = json!({"reasoning_content":"推理","tool_calls":[
             {"id":"read","type":"function","function":{"name":"observe","arguments":"{}"}}]});
-        append_observation(&mut body, &message, vec![], Ok("jpeg".into()));
+        assert!(split_observation(output(&message)).0);
+        append_observation(&mut body, &message, Ok("jpeg".into()));
         let messages = &body["messages"];
         assert_eq!(messages[2]["tool_calls"], message["tool_calls"]);
         assert!(messages[2].get("reasoning_content").is_none());
@@ -406,12 +401,15 @@ mod tests {
             messages[4]["content"][1]["image_url"]["url"],
             "data:image/jpeg;base64,jpeg"
         );
+        let exchanges = messages.as_array().unwrap()[1..].to_vec();
+        set_context(&mut body, &json!({"phase":"done","receipt":{"app":"编辑器","result":"文件已保存"}}), true);
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("文件已保存"));
+        assert_eq!(body["messages"].as_array().unwrap()[1..], exchanges);
         let mut fresh = request(&json!({"task_id":1}), true, &input);
         assert_eq!(fresh["messages"], original);
         append_observation(
             &mut fresh,
             &message,
-            vec![],
             Err("没有可读取的前台窗口".into()),
         );
         assert_eq!(fresh["messages"].as_array().unwrap().len(), 4);

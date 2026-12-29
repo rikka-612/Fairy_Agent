@@ -1758,8 +1758,8 @@ async fn execute_loop(
                 checkpoint.requested = true;
                 checkpoint.memory.project(&mut input, trace);
                 checkpoint.context.remind(&mut input, (!launch_preview).then_some(target_app), &resources);
-                if let Some(details) = crate::live::task_details(app, task_id) {
-                    input.push(json!({"role":"user","content":format!("用户补充原话\n{details}")}));
+                if let Some(context) = crate::live::executor_context(app, task_id) {
+                    input.push(json!({"role":"user","content":context}));
                 }
                 if let Some(plan) = &checkpoint.paused_plan {
                     plan.expose(&mut round_tools, &mut input);

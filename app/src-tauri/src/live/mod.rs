@@ -165,7 +165,7 @@ fn transact(
     update: impl FnOnce(&mut Session) -> Result<(), String>,
 ) -> Result<View, String> {
     let service = app.state::<Service>();
-    let (view, run, selection) = {
+    let (view, run, summary) = {
         let mut host = service.0.lock().unwrap();
         let s = host
             .session
@@ -182,16 +182,14 @@ fn transact(
                 && app.get_webview_window("live-bar").is_some(),
             std::sync::atomic::Ordering::Release,
         );
-        let selection = s.selection().and_then(|batch| {
-            Some((host.video.as_ref()?.as_ref().ok()?.clone(), batch))
-        });
-        (view, run, selection)
+        let summary = s.begin_summary();
+        (view, run, summary)
     };
     service.1.notify_waiters();
     let _ = app.emit("live:state", &view);
     dispatch(app, session, run);
-    if let Some((key, batch)) = selection {
-        tauri::async_runtime::spawn(session::speech::duo::organize(app.clone(), session, key, batch));
+    if let Some(batch) = summary {
+        tauri::async_runtime::spawn(session::speech::duo::organize(app.clone(), session, batch));
     }
     Ok(view)
 }
@@ -577,14 +575,18 @@ pub(crate) async fn ask(app: &AppHandle, key: &str, question: &str) -> Result<Op
     })
 }
 
-pub(crate) fn task_details(app: &AppHandle, key: &str) -> Option<String> {
+pub(crate) fn executor_context(app: &AppHandle, key: &str) -> Option<String> {
     let service = app.state::<Service>();
     let host = service.0.lock().unwrap();
-    Some(host.session.as_ref()?.details(key)?.join("\n"))
+    host.session.as_ref()?.executor_context(key)
 }
 
 pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
     update_run(app, key, |s| s.step(key, label, ok));
+}
+
+pub(crate) fn analysis(app: &AppHandle, key: &str, inputs: usize, message: &str) {
+    update_run(app, key, |s| s.analysis(inputs, message));
 }
 
 #[cfg(any(windows, target_os = "macos"))]

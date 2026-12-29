@@ -1088,7 +1088,7 @@ impl Llm {
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
             if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false)
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
                     .await
                 {
                     return Some(v);
@@ -1104,7 +1104,7 @@ impl Llm {
         }
         if route.wire_api.eq_ignore_ascii_case("responses") {
             return self
-                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false)
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false, &background_effort(cfg))
                 .await;
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
@@ -1152,7 +1152,7 @@ impl Llm {
     pub async fn chatgpt_search_json(&self, cfg: &Config, messages: Vec<Value>) -> Option<Value> {
         let (cg, model) = Self::chatgpt_target(cfg, false)?;
         let token = cg.access_token(&crate::chatgpt::http(cfg)).await.ok()?;
-        self.complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &model, &messages, true, true)
+        self.complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &model, &messages, true, true, &background_effort(cfg))
             .await
     }
 
@@ -1183,7 +1183,7 @@ impl Llm {
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
             if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false)
+                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
                     .await
                 {
                     return Some(v);
@@ -1198,7 +1198,7 @@ impl Llm {
         }
         if route.wire_api.eq_ignore_ascii_case("responses") {
             return self
-                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false)
+                .complete_json_responses(cfg, self.http(&route), &route.base_url, &route.api_key, &route.provider, model, &messages, !is_deep, false, &background_effort(cfg))
                 .await;
         }
         let url = format!("{}/chat/completions", route.base_url.trim_end_matches('/'));
@@ -1207,6 +1207,19 @@ impl Llm {
         let value = response.error_for_status().ok()?.json::<Value>().await.ok()?;
         self.record_usage(cfg, &route.provider, model, &value["usage"], true);
         Self::json_completion(&value)
+    }
+
+    // Live memory has its own model and effort. A background summary must
+    // never advance the generation counter of a foreground model stream.
+    pub(crate) async fn live_summary(
+        &self, cfg: &Config, model: &str, effort: &str, messages: &[Value],
+    ) -> Option<Value> {
+        let cg = CHATGPT.get().filter(|cg| cg.signed_in_with_plan())?;
+        let clients = self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg));
+        let token = cg.access_token(&clients.auth).await.ok()?;
+        self.complete_json_responses(
+            cfg, &clients.stream, crate::chatgpt::API_BASE, &token, "chatgpt-plan", model, messages, true, false, effort,
+        ).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1221,6 +1234,7 @@ impl Llm {
         messages: &[Value],
         is_bg_fast: bool,
         web_search: bool,
+        effort: &str,
     ) -> Option<Value> {
         let (instructions, input) = json_responses_input(messages);
         let mut body = json!({
@@ -1229,7 +1243,7 @@ impl Llm {
             "store": false,
             "input": input,
             "text": {"format": {"type": "json_object"}},
-            "reasoning": {"effort": background_effort(cfg)},
+            "reasoning": {"effort": effort},
         });
         if web_search {
             // OpenAI's hosted search; the JSON comes from the instructions, as JSON

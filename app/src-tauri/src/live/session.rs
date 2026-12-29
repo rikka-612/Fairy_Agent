@@ -118,7 +118,8 @@ pub(super) mod speech;
 pub(super) struct InFlight {
     operator: Option<u64>,
     ticket: u64,
-    facts: Option<Vec<serde_json::Value>>,
+    // Positions of this run's receipts in the session log, in action order.
+    receipts: Vec<usize>,
     details: Vec<String>,
     // Index of the first addition the desktop writer hasn't picked up yet.
     review: Option<usize>,
@@ -227,16 +228,6 @@ impl Session {
         if self.interactive || self.running.is_some() { return None; }
         if self.duo.pending.is_some() { return None; }
         let input = self.inbox.take().or_else(|| self.duo.queue.pop_front())?;
-        let facts = input.operator.as_ref().map(|op| {
-            let mut prior = self.duo.facts.clone();
-            if op.task_id == op.ticket {
-                self.duo.record(json!({"task_id":op.task_id,"用户原话":input.goal}));
-            } else {
-                prior.push(json!({"本轮补充的任务编号":op.task_id}));
-                self.duo.record(json!({"task_id":op.task_id,"用户补充":input.goal}));
-            }
-            prior
-        });
         self.serial += 1;
         if !input.resume {
             self.checkpoint = LiveCheckpoint::default();
@@ -254,8 +245,8 @@ impl Session {
         {
             checkpoint.edits = self.edits.clone();
             if !input.resume { checkpoint.use_resources(self.serial as usize); }
-            checkpoint.context.shared = match &facts {
-                Some(prior) => format!("此前原始记录　{}\n本轮用户原话　{}", json!(prior), self.goal),
+            checkpoint.context.shared = match &input.operator {
+                Some(op) => format!("本轮任务 {} 的用户原话　{}", op.task_id, self.goal),
                 None => speech::realtime::user_lines(
                     &self.dialogue.user_history[..input.user_turns], &self.goal,
                 ).join("\n"),
@@ -268,7 +259,7 @@ impl Session {
             details: Vec::new(), operator: input.operator.as_ref().map(|o| o.task_id),
             ticket: input.operator.as_ref().map_or(0, |o| o.ticket),
             review: input.operator.as_ref().is_some_and(|o| o.review).then_some(0),
-            facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone(),
+            receipts: Vec::new(), key: key.clone(), user_turns: input.user_turns, stop: stop.clone(),
         });
         super::Trace::run(Some(&key)).record("run_scheduled",
             json!({"direct":!input.direct.is_empty(),"target":super::trace::window(input.window)}),
@@ -316,14 +307,19 @@ impl Session {
         (!run.details.is_empty()).then_some(&run.details)
     }
 
+    pub(super) fn executor_context(&self, key: &str) -> Option<String> {
+        let run = self.running.as_ref().filter(|r| r.key == key)?;
+        if run.operator.is_some() {
+            Some(format!("会话记录　{}", json!(self.duo.context())))
+        } else {
+            self.details(key).map(|lines| format!("用户补充原话\n{}", lines.join("\n")))
+        }
+    }
+
     pub(super) fn review(&mut self, key: &str, take: bool) -> bool {
         let Some(run) = self.running.as_mut().filter(|r| r.key == key) else { return false };
         if !take { return run.review.is_some(); }
-        let Some(start) = run.review.take() else { return false };
-        for text in &run.details[start..] {
-            self.duo.record(json!({"task_id":run.operator,"用户补充":text}));
-        }
-        true
+        run.review.take().is_some()
     }
 
     pub fn matches_run(&self, key: &str) -> bool {
@@ -345,11 +341,18 @@ impl Session {
         if self.matches_run(key) {
             if !label.is_empty() { self.last_step = label.into(); }
             if let Some(ok) = result {
-                if let Some(id) = self.running.as_ref().and_then(|r| r.operator) {
+                if let Some(run) = self.running.as_mut() && let Some(id) = run.operator {
                     self.duo.record(json!({"task_id":id,"工具回执":self.checkpoint.receipt()}));
+                    run.receipts.push(self.duo.facts.len());
                 }
                 self.last_step.push_str(if ok { "（工具返回成功）" } else { "（未确认）" });
             }
+        }
+    }
+
+    pub(super) fn analysis(&mut self, inputs: usize, message: &str) {
+        if let Some(id) = self.running.as_ref().and_then(|r| r.operator) {
+            self.duo.record(json!({"task_id":id,"依据步骤":inputs,"执行端分析":message}));
         }
     }
 
@@ -369,6 +372,13 @@ impl Session {
             && start < active.details.len() {
             self.duo.queue.push_front(Utterance::supplement(
                 id, active.ticket, active.details[start..].join("\n用户补充　")));
+        }
+        if let Some(id) = active.operator {
+            match &outcome {
+                Ok(text) if !text.is_empty() => self.duo.record(json!({"task_id":id,"执行报告":text})),
+                Err(error) => self.duo.record(json!({"task_id":id,"执行错误":error})),
+                _ => {}
+            }
         }
         if run.operator.is_some() && run.omni && status == Phase::Done {
             self.phase = Some(status);
