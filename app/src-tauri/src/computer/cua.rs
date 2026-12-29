@@ -1809,6 +1809,10 @@ impl Driver {
                 cadence.interrupted = receipts.reported == 0;
                 return Ok(rejected("用户补充了要求"));
             }
+            if let Some((key, _)) = live && cadence.hold_input(key, false).await {
+                cadence.interrupted = receipts.reported == 0;
+                return Ok(rejected("执行 Agent 已请求重新判断或接手"));
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             cadence.sent = Some(tokio::time::Instant::now());

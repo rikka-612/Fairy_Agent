@@ -1010,9 +1010,11 @@ impl DirectPlan {
         while let Some(call) = self.calls.front_mut() {
             live::wait_dispatch(app, key).await?;
             if live::plan_changed(app, key) { break; }
-            if let Some(plan) = &mut desktop.parallel
-                && let Some(reason) = plan.collect(live::Trace::run(Some(key))).await {
-                return Ok(Some(reason));
+            if let Some(plan) = &mut desktop.parallel {
+                if let Some(reason) = plan.collect(live::Trace::run(Some(key))).await {
+                    return Ok(Some(reason));
+                }
+                if plan.review_plan { break; }
             }
             match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
                 Applied::Takeover(reason) => return Ok(Some(reason)),
@@ -1157,11 +1159,15 @@ pub(crate) async fn local(
             add_user_context(&service, key, &mut state);
             state["当前前台窗口"] = front;
             pending.review(&mut state);
-            if pending.calls.is_empty() && let Some(plan) = &mut desktop.parallel {
+            if let Some(plan) = &mut desktop.parallel {
                 if let Some(reason) = plan.collect(trace).await {
                     return Ok(Report::transfer(reason));
                 }
-                plan.share(app, key, &mut state, &image, frame_index);
+                if pending.calls.is_empty() {
+                    plan.share(app, key, &mut state, &image, frame_index);
+                } else {
+                    plan.update(&mut state);
+                }
             }
             vision.add_desktop_names(Some(target), &mut state);
             trace.record("omni_frame_context", json!({"index":frame_index,"inputs":desktop.history.len(),
@@ -1200,10 +1206,17 @@ pub(crate) async fn local(
                     if let Some(reason) = decision {
                         return Ok(Report::transfer(reason));
                     }
+                    let plan = desktop.parallel.as_mut().unwrap();
+                    if plan.review_plan {
+                        // The response in flight was started without the correction.
+                        session = None;
+                        connecting = preconnect(token);
+                        continue 'frames;
+                    }
                     // The visual turn may already contain progress newer than this draft.
                     // Reuse its captured frame without waiting for another model response.
                     let jpeg = read.as_ref().map_or(&image, |r| &r.jpeg);
-                    desktop.parallel.as_mut().unwrap().share(app, key, &mut state, jpeg, frame_index);
+                    plan.share(app, key, &mut state, jpeg, frame_index);
                     if socket.update_visual(&frame_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");
                     }
@@ -1303,10 +1316,11 @@ pub(crate) async fn local(
                 match direct_call(item) {
                     Ok(Some(mut call)) => {
                         call.read = read.take();
-                        if let Applied::Takeover(reason) = call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
-                            return Ok(Report::transfer(reason));
+                        match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
+                            Applied::Takeover(reason) => return Ok(Report::transfer(reason)),
+                            Applied::Interrupted => json!({"ok":false,"error":"操作未发送，等待重新判断"}),
+                            _ => public_receipt(&desktop.receipt.lock().unwrap()),
                         }
-                        public_receipt(&desktop.receipt.lock().unwrap())
                     }
                     Ok(None) => json!({"error":"未知工具"}),
                     Err(error) => json!({"error":error}),
@@ -1641,6 +1655,7 @@ mod tests {
             let mut state = json!({"用户补充":["用蜡笔画"]});
             if interrupted {
                 pending.calls.push_back(DirectCall::new("click", json!({"name":"三角形"})));
+                state[ADVICE] = json!({"发起分析时已有的操作记录数":0,"消息":"当前是形状工具栏"});
             }
             pending.review(&mut state);
             let settings = super::super::duo::working_settings(&state, "画小孩");
@@ -1649,6 +1664,7 @@ mod tests {
             let prompt = sent["session"]["instructions"].as_str().unwrap();
             assert_eq!(prompt.contains("\nresumeplan　"), interrupted);
             assert_eq!(prompt.contains("三角形"), interrupted);
+            assert_eq!(prompt.contains("当前是形状工具栏"), interrupted);
             assert!(prompt.contains("用蜡笔画"));
             pending.calls.clear();
         }

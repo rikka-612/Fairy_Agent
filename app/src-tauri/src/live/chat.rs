@@ -291,6 +291,33 @@ mod tests {
     }
 
     #[test]
+    fn silent_turns_route_details_without_adding_an_assistant_reply() {
+        let mut session = Session::new(1, "桌面".into());
+        let first = session.begin_duo();
+        for busy in [false, true] {
+            let body = request(&session.chat_context(), busy, &Input::Keyboard("整理这些照片".into()));
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            assert!(prompt.contains("只有用户在本句明确提问时才回答"));
+            assert!(prompt.contains("没有明确问题时保持沉默"));
+        }
+        let (_, items) = split_observation(output(&json!({"content":""})));
+        let (reply, controls) = chat_result(&mut session, first, "整理这些照片", &items);
+        assert!(reply.is_none() && controls.is_empty());
+        let turn = session.begin_duo();
+        let message = json!({"content":null,"tool_calls":[
+            {"id":"detail","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}}]});
+        let (_, items) = split_observation(output(&message));
+        let (reply, controls) = chat_result(&mut session, turn, "按日期分组", &items);
+        assert!(reply.is_none() && controls.len() == 1);
+        assert!(session.duo.pending.as_ref().unwrap().details.contains("按日期分组"));
+        assert!(session.dialogue.last_reply.is_none() && session.duo.conversation.is_empty());
+        let question = session.begin_duo();
+        let (_, items) = split_observation(output(&json!({"content":"按日期分组。"})));
+        let (reply, _) = chat_result(&mut session, question, "我刚才说按什么分组？", &items);
+        assert_eq!(reply.as_deref(), Some("按日期分组。"));
+    }
+
+    #[test]
     fn voice_starts_with_audio_only_and_can_observe() {
         let audio = Input::Voice(vec![1, 2, 3, 4], oneshot::channel().1);
         let body = request(&json!({}), false, &audio);

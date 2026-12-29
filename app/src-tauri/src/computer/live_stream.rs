@@ -14,6 +14,7 @@ use tokio::{sync::watch, task::JoinHandle};
 #[derive(Default)]
 pub(super) struct Cadence<'a> {
     pub interrupted: bool,
+    pub parallel: Option<&'a mut Parallel>,
     pub goal: &'a str,
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
@@ -21,6 +22,13 @@ pub(super) struct Cadence<'a> {
     pub direct_click_hit: Option<&'a mut Option<String>>,
     #[cfg(windows)]
     pub controls: Option<super::live_vision::ControlRead>,
+}
+
+impl Cadence<'_> {
+    pub(super) async fn hold_input(&mut self, key: &str, wait: bool) -> bool {
+        let Some(plan) = &mut self.parallel else { return false };
+        plan.hold_input(Trace::run(Some(key)), wait).await
+    }
 }
 
 const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在操作桌面。你负责分析画面、提供协助并判断谁能更高效、准确地完成剩余任务。
@@ -38,9 +46,10 @@ fn decide_execution() -> Value {
     json!({"type":"function","function":{
         "name":"decide_execution","description":"决定由谁执行剩余任务，分别说明选择理由和协作事项。",
         "parameters":{"type":"object","properties":{
-            "executor":{"type":"string","enum":["realtime","executor"],"description":"realtime 由实时模型继续操作。executor 由你在当前操作结束后接手。"},
+            "executor":{"type":"string","enum":["realtime","executor"],"description":"realtime 由实时模型继续操作。executor 由你接手，已发送的输入不会撤销。"},
             "reason":{"type":"string","description":"结合当前任务和实际进展，简要说明为什么选择该执行者。"},
             "message":{"type":"string","description":"发给实时模型的协作消息，可提供场景理解、目标定位、操作指导、策略或错误分析。接手时说明交接事项。"},
+            "review_plan":{"type":"boolean","description":"选择 realtime 时，让实时模型结合本条消息重新判断尚未发送的操作。已发送的输入不会撤销。"},
             "request_next_frame":{"type":"boolean","description":"实时模型继续操作时，即使没有新操作或进度，也再接收一次新画面和操作记录。"}
         },"required":["executor","reason","message"]}
     }})
@@ -127,6 +136,8 @@ fn preview(out: &Outcome) -> Value {
 // Planning owns only a model request. The desktop stays with the realtime model.
 pub(crate) struct Parallel {
     request: Option<Flight>,
+    pub(crate) review_plan: bool,
+    takeover: Option<String>,
     frame: usize,
     inputs: usize,
     pub(crate) timeline: Timeline,
@@ -147,6 +158,8 @@ pub(crate) struct Parallel {
 impl Parallel {
     pub(crate) fn interrupt(&mut self) {
         self.request = None;
+        self.review_plan = false;
+        self.takeover = None;
         self.draft = None;
         self.next_frame = true;
     }
@@ -156,7 +169,7 @@ impl Parallel {
         let mut plan = Self {
             frame: 0, inputs: 0, timeline: Timeline::new(run.started),
             last_report: None, pending_report: None,
-            request: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
+            request: None, review_plan: false, takeover: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
             generation: checkpoint.generation + 1, responsive: checkpoint.context.responsive,
             destination: None, started: Instant::now(), for_review: false,
         };
@@ -237,8 +250,10 @@ impl Parallel {
             Outcome::Failed => "",
         };
         let message = decision["message"].as_str().unwrap_or(public).to_owned();
+        self.review_plan = decision["executor"] == "realtime" && decision["review_plan"] == true;
         trace.record("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
             "frame":self.frame,"based_on_inputs":self.inputs,
+            "review_plan":self.review_plan,
             "executor":decision["executor"],"request_next_frame":self.next_frame,"failed":matches!(out, Outcome::Failed)}),
             || decision);
         self.draft = Some((self.started, self.inputs, out, message));
@@ -247,13 +262,20 @@ impl Parallel {
 
     // Also check at action boundaries, including between calls from one response.
     pub(crate) async fn collect(&mut self, trace: Trace<'_>) -> Option<String> {
-        if self.request.as_ref().is_some_and(|r| r.job.is_finished()) {
-            return self.receive(trace).await;
-        }
-        None
+        self.hold_input(trace, false).await;
+        self.takeover.take()
     }
 
-    fn update(&self, state: &mut Value) {
+    // A decision received inside the driver still belongs to the realtime dispatcher.
+    async fn hold_input(&mut self, trace: Trace<'_>, wait: bool) -> bool {
+        if self.request.as_ref().is_some_and(|r| wait || r.job.is_finished()) {
+            self.takeover = self.receive(trace).await;
+        }
+        self.review_plan || self.takeover.is_some()
+    }
+
+    pub(crate) fn update(&mut self, state: &mut Value) {
+        self.review_plan = false;
         if let Some((at, inputs, _, message)) = &self.draft && !message.is_empty() {
             state[ADVICE] = json!({
                 "发起分析时已有的操作记录数":inputs,
@@ -654,7 +676,8 @@ mod tests {
         Parallel {
             frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
             last_report: None, pending_report: None,
-            draft: None, generation: 1, responsive: true, next_frame: false, questions: vec![], sent: 0,
+            draft: None, generation: 1, responsive: true, review_plan: false, takeover: None,
+            next_frame: false, questions: vec![], sent: 0,
             request: Some(Flight {
                 rx: watch::channel(None).1,
                 job: tokio::spawn(async move { (out, Instant::now()) }),
@@ -704,6 +727,7 @@ mod tests {
         assert_eq!(params["properties"]["executor"]["enum"], json!(["realtime","executor"]));
         assert_eq!(params["properties"]["reason"]["type"], "string");
         assert_eq!(params["properties"]["message"]["type"], "string");
+        assert_eq!(params["properties"]["review_plan"]["type"], "boolean");
         assert_eq!(params["properties"]["request_next_frame"]["type"], "boolean");
     }
 
@@ -755,6 +779,48 @@ mod tests {
             calls: vec![ToolCall {name:"decide_execution".into(),args:args.to_string(),..Default::default()}],
             content: String::new(), reasoning: String::new(), response_items: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn review_during_matching_keeps_the_correction_with_the_unsent_steps() {
+        let trace = Trace::run(None);
+        let mut plan = pending_draft(None, coordination(json!({"executor":"realtime",
+            "reason":"内部理由","message":"当前是预览窗口","review_plan":true})));
+        // Matching starts immediately. A later correction can interrupt it without waiting for a hit.
+        assert!(!plan.hold_input(trace, false).await);
+        tokio::select! {
+            true = plan.hold_input(trace, true) => (),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("匹配未中断"),
+        }
+        assert!(plan.collect(trace).await.is_none());
+        assert!(plan.review_plan);
+        let mut state = json!({"未发送步骤":[{"tool":"click","args":{"name":"导出"}}]});
+        plan.update(&mut state);
+        assert_eq!(state[ADVICE]["消息"], "当前是预览窗口");
+        assert_eq!(state["未发送步骤"][0]["args"]["name"], "导出");
+        assert!(!state.to_string().contains("内部理由"));
+        assert!(!plan.hold_input(trace, false).await);
+    }
+
+    #[tokio::test]
+    async fn final_check_handles_review_and_takeover_without_guessing_from_advice() {
+        let trace = Trace::run(None);
+        let mut advice = pending_draft(None, coordination(json!({"executor":"realtime",
+            "reason":"提供信息","message":"不要点","request_next_frame":true})));
+        assert!(!advice.hold_input(trace, true).await);
+        assert!(!advice.hold_input(trace, false).await);
+        assert!(advice.next_frame);
+        let mut review = pending_draft(None, coordination(json!({"executor":"realtime",
+            "reason":"窗口变化","message":"预览窗口","review_plan":true})));
+        let mut transfer = pending_draft(None, coordination(json!({"executor":"executor",
+            "reason":"需要精确操作","message":"交接"})));
+        tokio::task::yield_now().await;
+        assert!(review.hold_input(trace, false).await);
+        review.interrupt();
+        assert!(!review.hold_input(trace, false).await);
+        assert!(transfer.hold_input(trace, false).await);
+        assert_eq!(transfer.collect(trace).await.as_deref(), Some("需要精确操作"));
+        assert!(transfer.collect(trace).await.is_none());
     }
 
     #[tokio::test]

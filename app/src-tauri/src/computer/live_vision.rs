@@ -551,14 +551,23 @@ impl Vision {
             }
             &current
         };
+        let mut cadence = super::live_stream::Cadence {
+            parallel: desktop.parallel.as_deref_mut(),
+            ..Default::default()
+        };
         if let Some(click) = named_click(&mut args["steps"][0]) {
             let read = call.read.take();
             let selected = tokio::select! {
-                result = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read) => result?,
+                biased;
                 _ = crate::live::until_plan_change(app, key) => {
                     call.interrupted = true;
                     return Ok(None);
                 }
+                true = cadence.hold_input(key, true) => {
+                    call.interrupted = true;
+                    return Ok(None);
+                }
+                result = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read) => result?,
             };
             let Some(selected) = selected else { return Ok(None) };
             // Name matching can suggest a double-click. A right_click is one press.
@@ -567,7 +576,7 @@ impl Vision {
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
                 crate::live::wait_dispatch(app, key).await?;
-                if crate::live::plan_changed(app, key) {
+                if crate::live::plan_changed(app, key) || cadence.hold_input(key, false).await {
                     call.interrupted = true;
                     return Ok(None);
                 }
@@ -588,10 +597,7 @@ impl Vision {
             #[cfg(not(windows))]
             let _ = selected;
         }
-        let mut cadence = super::live_stream::Cadence {
-            direct_click_hit: (tool == "click").then_some(&mut call.hit),
-            ..Default::default()
-        };
+        cadence.direct_click_hit = (tool == "click").then_some(&mut call.hit);
         let dispatch = Instant::now();
         let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some((&mut cadence, false))).await?;
         call.interrupted = cadence.interrupted;
