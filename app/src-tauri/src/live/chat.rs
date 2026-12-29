@@ -240,7 +240,7 @@ mod tests {
         let mut s = Session::new(1, "桌面".into());
         let first = s.begin_duo();
         transcript(&mut s, first, "打开编辑器");
-        s.add_details(first.ticket, "使用已有文档");
+        s.add_details(first.ticket, s.duo.next, "使用已有文档");
         let mut run = s.poll().unwrap();
         run.omni = false;
         let question = s.begin_duo();

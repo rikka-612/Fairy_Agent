@@ -34,9 +34,7 @@ impl Service {
     // Only the desktop writer consumes this signal, when starting a new decision.
     fn review(&self, key: &str, take: bool) -> bool {
         let mut host = self.0.lock().unwrap();
-        let Some(s) = host.session.as_mut().filter(|s| s.matches_run(key)) else { return false };
-        let run = s.running.as_mut().unwrap();
-        if take { std::mem::take(&mut run.review) } else { run.review }
+        host.session.as_mut().is_some_and(|s| s.review(key, take))
     }
 
     async fn wait_dispatch(&self, key: &str) -> Result<(), String> {

@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "press_key key [modifiers] [hold_ms]",
     "wait ms",
     "ask question",
+    "add_details task_id",
     "ignore",
     "finish",
     "resumeplan",
@@ -116,11 +117,16 @@ pub(super) fn parse(mut input: &str) -> Result<Vec<(&str, Value)>, String> {
                 break;
             }
             let named = input[token.len()..].trim_start().strip_prefix('=');
+            let flag = named.is_none() && name == "type_text" && args.get("text").is_some()
+                && matches!(token, "replace" | "press_enter");
             let field = if let Some(rest) = named {
                 input = rest.trim_start();
                 if !fields().any(|f| f == token) && !(name == "click" && token == "name") {
                     return Err(format!("{name} 没有参数 {token}"));
                 }
+                token
+            } else if flag {
+                input = &input[token.len()..];
                 token
             } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
                 "name"
@@ -130,7 +136,7 @@ pub(super) fn parse(mut input: &str) -> Result<Vec<(&str, Value)>, String> {
             if args.get(field).is_some() {
                 return Err(format!("{name} 的 {field} 参数重复"));
             }
-            let v = value(&mut input, field)?;
+            let v = if flag { Value::Bool(true) } else { value(&mut input, field)? };
             args[field] = v;
             input = input.trim_start();
             if let Some(rest) = input.strip_prefix(',') {

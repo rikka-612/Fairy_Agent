@@ -34,6 +34,10 @@ pub(in crate::live) struct Duo {
 }
 
 impl Duo {
+    fn has_task(&self, id: u64) -> bool {
+        self.facts.iter().any(|f| f["task_id"] == id && f["用户原话"].is_string())
+    }
+
     pub(in crate::live::session) fn record(&mut self, mut fact: Value) {
         self.revision += 1;
         fact["id"] = json!(self.revision);
@@ -67,9 +71,17 @@ impl Duo {
         else {
             return;
         };
+        // The operation history can be shortened without deleting the request
+        // that a later utterance can amend, or its last actual receipt.
+        let latest: std::collections::HashMap<_, _> = self.facts.iter()
+            .filter(|f| f["工具回执"].is_object())
+            .filter_map(|f| Some((f["task_id"].as_u64()?, f["id"].as_u64()?))).collect();
         self.facts.retain(|fact| {
             let id = fact["id"].as_u64().unwrap();
             id > through || ids.contains(&id)
+                || fact["task_id"].as_u64().is_some_and(|task| {
+                    fact["用户原话"].is_string() || fact["用户补充"].is_string() || latest.get(&task) == Some(&id)
+                })
         });
     }
 }
@@ -114,8 +126,13 @@ impl Session {
         context["早先对话"] = json!(self.duo.conversation);
         context["task_id"] = json!(self.working());
         context["queued"] = json!(self.duo.queue.iter().map(|u|
-            json!({"task_id":u.operator.as_ref().map(|op|op.ticket), "用户原话":u.goal})
+            json!({"task_id":u.operator.as_ref().map(|op|op.task_id), "用户原话":u.goal})
         ).collect::<Vec<_>>());
+        context["已有任务"] = json!(self.duo.facts.iter().filter_map(|f| {
+            let id = f["task_id"].as_u64()?;
+            let text = f.get("用户原话").or_else(|| f.get("用户补充"))?;
+            Some(json!({"task_id":id,"原话":text}))
+        }).collect::<Vec<_>>());
         context
     }
 
@@ -136,7 +153,7 @@ impl Session {
             .pending
             .as_ref()
             .map(|p| p.ticket)
-            .or_else(|| self.inbox.as_ref()?.operator.as_ref().map(|o| o.ticket))
+            .or_else(|| self.inbox.as_ref()?.operator.as_ref().map(|o| o.task_id))
             .or_else(|| self.running.as_ref().filter(|r| !r.stop.load(Ordering::SeqCst))?.operator)
     }
 
@@ -160,6 +177,7 @@ impl Session {
         turn: Turn,
         text: String,
         target: Option<crate::computer::WindowTarget>,
+        prior: Option<u64>,
         calls: Vec<DirectCall>,
         socket: Option<Socket>,
     ) {
@@ -168,23 +186,27 @@ impl Session {
         }
         let details = self.duo.pending.take().unwrap().details;
         let review = !details.is_empty();
-        if calls.is_empty() && !review {
+        if calls.is_empty() && !review && prior.is_none() {
+            return;
+        }
+        if let Some(id) = prior && !self.duo.has_task(id) {
+            self.feedback = format!("没有找到任务 {id} 的记录");
             return;
         }
         self.submit(Utterance {
             goal: text + &details,
             window: target,
             direct: calls,
-            operator: Some(Operator { ticket: turn.ticket, socket, review }),
+            operator: Some(Operator { ticket: turn.ticket, task_id: prior.unwrap_or(turn.ticket), socket, review }),
             ..Default::default()
         });
     }
 
-    fn add_details(&mut self, id: u64, text: &str) -> bool {
+    fn add_details(&mut self, id: u64, ticket: u64, text: &str) -> bool {
         if text.trim().is_empty() { return false; }
         let detail = format!("\n用户补充　{text}");
         if let Some(u) = self.inbox.iter_mut().chain(self.duo.queue.iter_mut())
-            .find(|u| u.operator.as_ref().is_some_and(|op| op.ticket == id)) {
+            .find(|u| u.operator.as_ref().is_some_and(|op| op.task_id == id)) {
             u.goal.push_str(&detail);
             if !u.direct.is_empty() {
                 u.operator.as_mut().unwrap().review = true;
@@ -197,20 +219,23 @@ impl Session {
                 let goal = original + &p.details;
                 self.duo.pending = None;
                 self.submit(Utterance {
-                    goal, operator: Some(Operator { ticket: id, socket: None, review: true }),
+                    goal, operator: Some(Operator { ticket: id, task_id: id, socket: None, review: true }),
                     ..Default::default()
                 });
             }
         } else if let Some(run) = self.running.as_mut()
             .filter(|r| r.operator == Some(id) && !r.stop.load(Ordering::SeqCst)) {
+            run.ticket = run.ticket.max(ticket);
+            run.review.get_or_insert(run.details.len());
             run.details.push(text.to_owned());
-            run.review = true;
             if self.duo.waiting.take().is_some() {
                 self.phase = Some(Phase::Running);
                 self.question.clear();
             }
             self.goal.push_str(&detail);
-            self.duo.record(json!({"用户补充":text}));
+        } else if self.duo.has_task(id) {
+            // The previous writer has left. Only the new words need a decision.
+            self.duo.queue.push_back(Utterance::supplement(id, ticket, text.to_owned()));
         } else {
             return false;
         }
@@ -229,10 +254,10 @@ impl Session {
                 };
                 self.phase = Some(Phase::Running);
                 let question = std::mem::take(&mut self.question);
-                self.duo.record(json!({"操作端提问":question,"用户原话":text}));
+                self.duo.record(json!({"task_id":working,"操作端提问":question,"用户原话":text}));
                 return tx.send(text.to_owned()).is_ok();
             }
-            "stop" if self.working().is_some() => {
+            "stop" if self.working().is_some() && !self.running.as_ref().is_some_and(|r| r.ticket > turn.ticket) => {
                 // A later utterance can already be in chat or queued when stop returns.
                 self.cancel_voice_through(turn.ticket);
                 self.duo.queue.retain(|u| u.operator.as_ref().is_some_and(|op| op.ticket > turn.ticket));
@@ -242,7 +267,7 @@ impl Session {
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
                     goal: text.to_owned(),
-                    operator: Some(Operator { ticket: turn.ticket, socket: None, review: false }),
+                    operator: Some(Operator { ticket: turn.ticket, task_id: turn.ticket, socket: None, review: false }),
                     ..Default::default()
                 };
                 if name == "update" {
@@ -292,6 +317,9 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
 
 pub(super) fn first_settings(context: &Value, facts: &[Value]) -> Value {
     let mut lines = vec![format!("此前原始记录　{}", json!(facts))];
+    if facts.iter().any(|f| f["task_id"].is_number()) {
+        lines.push(short::describe(&tool("add_details", "将本句原话补充到此前记录中 task_id 对应的任务。可以和本轮操作一起返回。")));
+    }
     if let Some(front) = context["foreground"].as_str() {
         lines.push(format!("当前窗口　{front}"));
     }
@@ -317,11 +345,16 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     operator_settings(lines.join("\n"), false, state.get("未发送步骤").is_some())
 }
 
+#[cfg(test)]
 fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
     plan_actions(output, end, &mut VecDeque::new())
 }
 
 pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -> Result<Option<Vec<DirectCall>>, String> {
+    read_actions(output, end, pending, &mut None)
+}
+
+fn read_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>, prior: &mut Option<u64>) -> Result<Option<Vec<DirectCall>>, String> {
     let mut calls = vec![];
     let mut ended = false;
     let mut commands = output.as_array().into_iter().flatten()
@@ -332,6 +365,10 @@ pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<Dir
     if commands.is_empty() {
         text = realtime::message_text(output);
         for (name, args) in short::parse(&text)? {
+            if name == "add_details" && end == "ignore" {
+                *prior = Some(args["task_id"].as_u64().ok_or("缺少补充的任务编号")?);
+                continue;
+            }
             commands.push((name, realtime::action(name, &args)));
         }
     }
@@ -344,7 +381,7 @@ pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<Dir
             calls.push(call?.ok_or("操作模型返回了未知指令")?);
         }
     }
-    if !calls.is_empty() {
+    if !calls.is_empty() || prior.is_some() {
         return Ok(Some(calls));
     }
     if ended {
@@ -361,7 +398,7 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tool("update", "用用户本句原话更新当前任务，停止旧操作。"),
             tool("append", "将用户本句原话排到队尾，作为一项独立任务。"),
             json!({"type":"function","function":{"name":"add_details",
-                "description":"将用户本句原话补充到指定任务，保留任务和已完成的进度。补充当前任务会打断操作计划，由执行端重新审视。补充待办不影响当前任务。",
+                "description":"将用户本句原话补充到指定任务。当前任务会重新审视未发步骤，待办保留原顺序。已结束的任务也可补充，执行端会结合原记录和新要求继续判断。",
                 "parameters":{"type":"object","properties":{"task_id":{"type":"integer","description":"接收补充的任务编号"}},"required":["task_id"]}}}),
         ]);
         if let Some(q) = context["waiting_for"].as_str().filter(|q| !q.is_empty()) {
@@ -375,7 +412,7 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
     tools.push(tool("observe", "获取当前前台窗口的截图，供回答依赖画面的问题。"));
     let mut instructions = format!("以下是对话背景，早先的答复不代表操作结果。\n{}", dialogue_text(context));
     if busy {
-        instructions.push_str(&format!("\n当前任务编号　{}\n待办　{}", context["task_id"], context["queued"]));
+        instructions.push_str(&format!("\n已有任务　{}\n当前任务编号　{}\n待办　{}", context["已有任务"], context["task_id"], context["queued"]));
     }
     instructions.push_str(&format!(
         "\n\n你是 Fairy 的聊天端，只负责和用户交谈。{mode}你的答复只给用户看。\n\
@@ -397,7 +434,7 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
             _ => turn.working,
         };
         let handled = !dispatched && if name == "add_details" {
-            turn.working.is_some() && target.is_some_and(|id| s.add_details(id, text))
+            turn.working.is_some() && target.is_some_and(|id| s.add_details(id, turn.ticket, text))
         } else {
             s.control(turn, text, name)
         };
@@ -447,11 +484,12 @@ fn apply_first(
     if response["status"] != "completed" {
         return Err(format!("操作模型响应失败：{}", response["status"]));
     }
-    let mut calls = actions(&response["output"], "ignore")?.unwrap_or_default();
+    let mut prior = None;
+    let mut calls = read_actions(&response["output"], "ignore", &mut VecDeque::new(), &mut prior)?.unwrap_or_default();
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(source) = frame.frame { source.bind(&mut calls); }
     live::transact(app, session, |s| {
-        s.first_action(turn, text, frame.target, calls, Some(socket));
+        s.first_action(turn, text, frame.target, prior, calls, Some(socket));
         Ok(())
     })?;
     Ok(())
@@ -511,7 +549,7 @@ async fn select_records(key: &VideoKey, facts: &[Value]) -> Result<Value, String
     let settings = realtime::visual_settings(
         "你在精简操作端唯一的跨任务记忆。用户随时可能提起任何一项任务。精简的是重复的中间操作。\
          用 retain 把各项任务的用户原话、补充、问答和相应的工具回执一起保留下来，让操作端仍能知道对象、所在应用或文件及实际结果。\
-         没选的记录以后就看不到了。只返回保留的原编号，不改写，不推断。".into(),tools);
+         记录编号是 id，task_id 标明同一任务。用户要求和每项任务最近的工具回执会保留。只返回保留的原编号，不改写，不推断。".into(),tools);
     let mut socket = realtime::connect(key).await?;
     socket.manual_turn(&settings, None, Some(&json!(facts).to_string())).await?;
     let mut response = socket.visual_response().await?;
@@ -730,7 +768,7 @@ mod tests {
         let turn = s.begin_duo();
         let text = "打开画图";
         transcript(s, turn, text);
-        s.first_action(turn, text.into(), None, calls(), None);
+        s.first_action(turn, text.into(), None, None, calls(), None);
         (turn, s.poll().unwrap())
     }
 
@@ -832,7 +870,7 @@ mod tests {
         let turn = s.begin_duo();
         let output = json!([{"type":"function_call","name":"ignore","arguments":"{}"}]);
         assert!(actions(&output, "ignore").unwrap().is_none());
-        s.first_action(turn, "你好".into(), None, vec![], None);
+        s.first_action(turn, "你好".into(), None, None, vec![], None);
         assert!(s.poll().is_none());
         assert_eq!(s.view().activity, Activity::Waiting);
     }
@@ -848,7 +886,7 @@ mod tests {
         let chat = json!([{"type":"message","content":[{"text":"你在哪个城市？"}]}]);
         chat_result(&mut s, turn, "周末天气怎样", &chat);
         assert_eq!(s.duo.facts, original);
-        s.first_action(turn, "周末天气怎样".into(), None, vec![], None);
+        s.first_action(turn, "周末天气怎样".into(), None, None, vec![], None);
         s.duo.compact(through, &json!([{"name":"retain","arguments":r#"{"ids":[1,2]}"#}]));
         assert_eq!(s.duo.facts, original);
         assert!(s.selection().is_none());
@@ -888,7 +926,7 @@ mod tests {
         assert_eq!(receipts[0]["tool_call_id"], "stop1");
         let receipt: Value = serde_json::from_str(receipts[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(receipt["调度已受理"], true);
-        s.first_action(first, "打开画图".into(), None, calls(), None);
+        s.first_action(first, "打开画图".into(), None, None, calls(), None);
         assert!(s.poll().is_none());
         assert_eq!(s.microphone.as_deref(), Some("mic"));
         assert_eq!(s.view().phase, Some(Phase::Cancelled));
@@ -1010,11 +1048,11 @@ mod tests {
         let mut s = Session::new(1, "桌面".into());
         let first = s.begin_duo();
         transcript(&mut s, first, "画一棵树");
-        assert!(s.add_details(first.ticket, "用蓝色"));
+        assert!(s.add_details(first.ticket, s.duo.next, "用蓝色"));
         let run = s.poll().unwrap();
         assert_eq!(run.goal, "画一棵树\n用户补充　用蓝色");
         assert!(run.direct.is_empty());
-        s.first_action(first, "画一棵树".into(), None, calls(), None);
+        s.first_action(first, "画一棵树".into(), None, None, calls(), None);
         assert!(s.inbox.is_none() && !run.stop.load(Ordering::SeqCst));
     }
 
@@ -1022,8 +1060,8 @@ mod tests {
     fn only_the_supplemented_plan_is_interrupted() {
         let mut s = Session::new(1, "桌面".into());
         let first = s.begin_duo();
-        assert!(s.add_details(first.ticket, "用蓝色"));
-        s.first_action(first, "画一棵树".into(), None, calls(), None);
+        assert!(s.add_details(first.ticket, s.duo.next, "用蓝色"));
+        s.first_action(first, "画一棵树".into(), None, None, calls(), None);
         let run = s.poll().unwrap();
         assert!(run.goal.contains("用蓝色"));
         let service = live::Service::default();
@@ -1036,10 +1074,10 @@ mod tests {
             let s = host.session.as_mut().unwrap();
             let queued = s.begin_duo();
             assert!(s.control(queued, "再画一棵", "append"));
-            assert!(s.add_details(queued.ticket, "在右侧"));
-            assert!(!s.running.as_ref().unwrap().review);
-            assert!(s.add_details(first.ticket, "用蜡笔画"));
-            assert!(s.add_details(first.ticket, "浅蓝色"));
+            assert!(s.add_details(queued.ticket, s.duo.next, "在右侧"));
+            assert!(s.running.as_ref().unwrap().review.is_none());
+            assert!(s.add_details(first.ticket, s.duo.next, "用蜡笔画"));
+            assert!(s.add_details(first.ticket, s.duo.next, "浅蓝色"));
             assert_eq!(s.details(&run.key).unwrap(), ["用蜡笔画", "浅蓝色"]);
             assert!(s.poll().is_none());
         }
@@ -1064,6 +1102,120 @@ mod tests {
     }
 
     #[test]
+    fn late_details_amend_the_completed_task_with_its_receipt_and_no_replayed_input() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        s.duo.record(json!({"task_id":first.ticket,"工具回执":{"tool":"switch_app","result":"画图已在前台"}}));
+        let late = s.begin_duo();
+        let mut context = s.chat_context();
+        let old_key = run.key.clone();
+        s.finish(run, Ok(String::new()));
+        let (through, _) = s.selection().unwrap();
+        s.duo.compact(through, &json!([{"name":"retain","arguments":"{\"ids\":[]}"}]));
+        s.refresh_chat(&mut context);
+        assert!(context["task_id"].is_null());
+        assert_eq!(context["已有任务"][0]["task_id"], first.ticket);
+        let text = "把线条调细一点";
+        let (reply, receipts) = chat_result(&mut s, late, text, &json!([{"type":"function_call",
+            "name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}]));
+        let receipt: Value = serde_json::from_str(receipts[0]["content"].as_str().unwrap()).unwrap();
+        assert!(reply.is_none());
+        assert_eq!(receipt, json!({"调度已受理":true,"对应任务":first.ticket}));
+        let next = s.poll().unwrap();
+        assert_ne!(old_key, next.key);
+        assert_eq!(s.working(), Some(first.ticket));
+        assert_eq!(next.goal, text);
+        assert!(next.direct.is_empty());
+        assert!(next.checkpoint.context.shared.contains("画图已在前台"));
+        assert!(next.checkpoint.context.shared.contains("打开画图"));
+        assert_eq!(s.duo.facts.last().unwrap()["用户补充"], text);
+        s.finish(next, Ok(String::new()));
+        assert!(s.poll().is_none());
+    }
+
+    #[test]
+    fn finish_only_carries_forward_the_details_the_writer_did_not_read() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        let one = s.begin_duo();
+        assert!(s.add_details(first.ticket, one.ticket, "背景用蓝色"));
+        assert!(s.review(&run.key, true));
+        let two = s.begin_duo();
+        assert!(s.add_details(first.ticket, two.ticket, "加一条白线"));
+        assert!(s.review(&run.key, false));
+        s.finish(run, Ok(String::new()));
+        let next = s.poll().unwrap();
+        assert_eq!(s.working(), Some(first.ticket));
+        assert_eq!(next.goal, "加一条白线");
+        assert!(next.direct.is_empty());
+        let notes = s.duo.facts.iter().filter_map(|f| f["用户补充"].as_str()).collect::<Vec<_>>();
+        assert_eq!(notes, ["背景用蓝色", "加一条白线"]);
+        s.finish(next, Ok(String::new()));
+        assert!(s.poll().is_none());
+    }
+
+    #[test]
+    fn editing_an_earlier_task_during_other_work_keeps_its_own_identity_and_order() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        let later = s.begin_duo();
+        assert!(s.control(later, "查列车时刻", "append"));
+        s.finish(run, Ok(String::new()));
+        let train = s.poll().unwrap();
+        let edit = s.begin_duo();
+        assert!(!s.add_details(999, edit.ticket, "无此记录"));
+        assert!(s.add_details(first.ticket, edit.ticket, "给画面加个边框"));
+        let more = s.begin_duo();
+        assert!(s.add_details(first.ticket, more.ticket, "用深绿色"));
+        assert!(s.dispatch_ready(&train.key).unwrap());
+        assert!(s.details(&train.key).is_none() && s.poll().is_none());
+        assert_eq!(s.duo.queue.len(), 1);
+        s.finish(train, Ok(String::new()));
+        let edit = s.poll().unwrap();
+        assert_eq!(s.working(), Some(first.ticket));
+        assert_eq!(edit.goal, "给画面加个边框\n用户补充　用深绿色");
+        assert!(!edit.goal.contains("列车"));
+        s.finish(edit, Ok(String::new()));
+        assert!(s.poll().is_none());
+    }
+
+    #[test]
+    fn idle_operator_can_continue_a_finished_task_without_a_second_chat_dispatch() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        s.finish(run, Ok(String::new()));
+        let settings = first_settings(&s.desktop_context(), &s.duo.facts);
+        assert!(settings["session"]["instructions"].as_str().unwrap().contains("add_details task_id"));
+        for (command, count) in [("add_details 1", 0), ("add_details 1\nclick 234 560", 1)] {
+            let turn = s.begin_duo();
+            assert!(turn.working.is_none());
+            let mut prior = None;
+            let calls = read_actions(&line(command), "ignore", &mut VecDeque::new(), &mut prior).unwrap().unwrap();
+            s.first_action(turn, "把标题居中".into(), None, prior, calls, None);
+            let resumed = s.poll().unwrap();
+            assert_eq!(resumed.direct.len(), count);
+            assert_eq!(s.working(), Some(first.ticket));
+            assert_eq!(s.duo.facts.last().unwrap()["task_id"], first.ticket);
+            assert!(!s.control(turn, "重复操作", "append"));
+            s.finish(resumed, Ok(String::new()));
+            assert!(s.poll().is_none());
+        }
+    }
+
+    #[test]
+    fn stop_does_not_cancel_a_later_edit_of_the_same_finished_task() {
+        let mut s = Session::new(1, "桌面".into());
+        let (first, run) = start(&mut s);
+        let stop = s.begin_duo();
+        let edit = s.begin_duo();
+        s.finish(run, Ok(String::new()));
+        assert!(s.add_details(first.ticket, edit.ticket, "把边框换成虚线"));
+        let next = s.poll().unwrap();
+        assert!(!s.control(stop, "停一下", "stop"));
+        assert!(s.dispatch_ready(&next.key).unwrap());
+    }
+
+    #[test]
     fn supplements_follow_the_target_id_without_creating_or_restarting_work() {
         let mut s = Session::new(1, "桌面".into());
         let (first, run) = start(&mut s);
@@ -1082,6 +1234,7 @@ mod tests {
         add(photo.ticket, "要横版的");
         add(first.ticket, "画一棵树");
         assert_eq!(s.details(&run.key).unwrap(), ["画一棵树"]);
+        assert!(s.review(&run.key, true));
         assert!(s.dispatch_ready(&run.key).unwrap());
         assert_eq!(s.chat_context()["queued"][1]["task_id"], ticket.ticket);
         s.finish(run, Ok(String::new()));
@@ -1120,6 +1273,21 @@ mod tests {
                      "click 100 100 count=0", "click 7 foo 13", "click(22, 4"] {
             assert!(actions(&line(text), "ignore").is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn text_flags_preserve_following_actions_and_task_reference() {
+        let edit = line("type_text \"新名字\" replace\nclick 519 886\nadd_details 8");
+        let mut prior = None;
+        let calls = read_actions(&edit, "ignore", &mut VecDeque::new(), &mut prior).unwrap().unwrap();
+        assert_eq!(prior, Some(8));
+        assert_eq!(calls[0].args, json!({"text":"新名字","replace":true}));
+        assert_eq!(calls[1].name, "click");
+        let flags = actions(&line("type_text replace press_enter wait 3000"), "finish").unwrap().unwrap();
+        assert_eq!(flags[0].args, json!({"text":"replace","press_enter":true}));
+        assert_eq!(flags[1].name, "wait");
+        let explicit = actions(&line("type_text example replace=false press_enter=true"), "finish").unwrap().unwrap();
+        assert_eq!(explicit[0].args, json!({"text":"example","replace":false,"press_enter":true}));
     }
 
     #[test]
