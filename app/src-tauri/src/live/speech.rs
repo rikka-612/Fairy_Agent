@@ -337,7 +337,7 @@ impl Input {
                 if let Some(vision) = live::vision(app) {
                     #[cfg(windows)]
                     vision.add_desktop_names(Some(target), &mut context);
-                    match vision.next_frame(target, Instant::now()).await {
+                    match vision.next_frame(target, Instant::now(), false).await {
                         Ok((jpeg, frame)) => read = Some(vision.prepare_click(app, frame, jpeg)),
                         Err(reason) => trace.event("omni_frame_skipped", json!({"target":trace::window(self.target),"reason":reason})),
                     }
@@ -610,7 +610,7 @@ pub(crate) async fn omni(
                     }
                     let attempt = (|| {
                         let w = front.ok_or("没有前台窗口")?;
-                        let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w)?;
+                        let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w, duo.is_some())?;
                         Ok::<_, String>((w, image, original))
                     })();
                     let (w, frame, original) = match attempt {
@@ -691,7 +691,9 @@ pub(crate) async fn omni(
                 #[cfg(any(windows, target_os = "macos"))]
                 if let Some(v) = live::vision(app) {
                     v.pulse(true);
-                    turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame, std::mem::take(&mut last_frame)));
+                    if duo.is_none() {
+                        turn.read = turn.frame.take().map(|frame| v.prepare_click(app, frame, std::mem::take(&mut last_frame)));
+                    }
                 }
                 if let Some(voice) = &mut duo {
                     voice.commit(app, session, &key, &mut turn, event["audio_end_ms"].as_u64());

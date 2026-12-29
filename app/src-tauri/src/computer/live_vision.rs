@@ -33,7 +33,15 @@ pub(crate) struct ClickControls {
     pub(super) taskbar: Vec<(WindowTarget, super::UiElement)>,
 }
 
+#[cfg(windows)]
+type TrackingControls = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Arc<Vec<platform::TrackedControl>>>
+>;
+
 pub(crate) struct ClickFrame {
+    preview_px: (u32, u32),
+    #[cfg(windows)]
+    controls: Option<TrackingControls>,
     target: WindowTarget,
     geometry: WindowGeometry,
     image: Arc<DynamicImage>,
@@ -43,12 +51,53 @@ pub(crate) struct ClickFrame {
 impl ClickFrame {
     pub(crate) fn dimensions(&self) -> Value {
         let (w, h) = (self.image.width(), self.image.height());
-        let (cw, ch) = omni_canvas(w, h);
-        let (pw, ph) = scaled_size(cw, ch, FRAME_EDGE);
-        let mut fields = json!({"source_px":[w,h],"preview_px":[pw,ph]});
+        let mut fields = json!({"source_px":[w,h],"preview_px":self.preview_px});
         if let Some(info) = &self.compression { fields["compression"] = info.clone(); }
         fields
     }
+
+    // A reply can contain multiple clicks. Resumed steps already own their original frame.
+    pub(crate) fn bind(self, calls: &mut [crate::live::realtime::DirectCall]) {
+        let frame = Arc::new(self);
+        for call in calls {
+            if call.has_coordinates() && call.source.is_none() {
+                call.source = Some(frame.clone());
+            }
+        }
+    }
+
+    async fn relocate(&self, args: &mut Value) -> Result<Value, String> {
+        let start = Instant::now();
+        let point = actions::point("click", args, self.geometry, "x", "y")?;
+        let (target, geometry, image) = (self.target, self.geometry, self.image.clone());
+        #[cfg(windows)]
+        let controls = match &self.controls {
+            Some(task) => Some(task.clone().await),
+            None => None,
+        };
+        let (tracking, x, y) = tokio::task::spawn_blocking(move || {
+            let (left, top, width, height) = geometry.rect;
+            #[cfg(windows)]
+            if let Some(controls) = controls
+                && let Some((x, y)) = platform::track_control(target, &controls, point)
+            {
+                return Ok(("control", (x - left) / width, (y - top) / height));
+            }
+            let current = capture(target, geometry)?;
+            let (w, h) = (image.width(), image.height());
+            if (current.width(), current.height()) != (w, h) {
+                return Err("截图尺寸已变化，点击未发送".to_string());
+            }
+            let px = ((point.0 - left) / width * w as f64).round() as u32;
+            let py = ((point.1 - top) / height * h as f64).round() as u32;
+            let (x, y) = icon_pixels::track_point(&image, &current, (px.min(w - 1), py.min(h - 1)));
+            Ok(("template", x as f64 / w as f64, y as f64 / h as f64))
+        }).await.map_err(|e| e.to_string())??;
+        args["x"] = json!(x * 1000.);
+        args["y"] = json!(y * 1000.);
+        Ok(json!({"tracking":tracking,"x":args["x"],"y":args["y"],"duration_ms":start.elapsed().as_millis()}))
+    }
+
 }
 
 pub(crate) fn window_info(window: WindowTarget) -> serde_json::Value {
@@ -393,7 +442,7 @@ impl Vision {
         }
     }
 
-    pub(crate) fn speech_frame(&self, window: WindowTarget) -> Result<(String, ClickFrame), String> {
+    pub(crate) fn speech_frame(&self, window: WindowTarget, operator: bool) -> Result<(String, ClickFrame), String> {
         let data = self.data.lock().unwrap();
         let (target, geometry, at, image) = data.current.clone().ok_or("没有当前采样画面")?;
         if target != window { return Err(format!("采样窗口与前台不同，采样窗口 {target:?}")); }
@@ -405,14 +454,14 @@ impl Vision {
             .map(|k| k.preview.clone());
         drop(data);
         let jpeg = cached.and_then(|url| STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,")?).ok());
-        Self::preview(target, geometry, image, jpeg)
+        Self::preview(target, geometry, image, jpeg, operator)
     }
 
     // A direct action may have opened or dismissed a dialog.
     pub(crate) async fn foreground_image(&self) -> Result<String, String> {
         let target = live_window::front()
             .ok_or("没有可读取的前台窗口")?;
-        self.next_frame(target, Instant::now()).await.map(|(image, _)| image)
+        self.next_frame(target, Instant::now(), false).await.map(|(image, _)| image)
     }
 
     pub(crate) fn prepare_click(&self, app: &tauri::AppHandle, frame: ClickFrame, jpeg: String) -> ClickRead {
@@ -469,9 +518,9 @@ impl Vision {
         if call.name == "right_click" {
             args["steps"][0]["click"]["button"] = json!("right");
         }
-        // Later actions in the response do not own the first action's frame.
+        // Named clicks still resolve through the original OCR and control matcher.
         if call.read.is_none() && named_click(&mut args["steps"][0]).is_some() {
-            match self.next_frame(target, Instant::now()).await {
+            match self.next_frame(target, Instant::now(), false).await {
                 Ok((jpeg, frame)) => call.read = Some(self.prepare_click(app, frame, jpeg)),
                 Err(error) => Trace::run(Some(key)).record("omni_ocr", json!({"captured":false}), || json!({"error":error})),
             }
@@ -484,13 +533,22 @@ impl Vision {
             frame
         } else {
             current = super::Observation::window(target)?;
-            if call.read.as_ref().is_some_and(|r| r.target != target || r.geometry != current.geometry) {
+            let source = call.source.as_ref();
+            if source.is_some_and(|r| r.target != target || r.geometry != current.geometry)
+                || call.read.as_ref().is_some_and(|r| r.target != target || r.geometry != current.geometry)
+            {
                 return Err("截图对应的窗口或布局已变化，操作未发送".into());
             }
-            current.capture.original = call.read.as_ref().map(|r| r.image.clone());
+            current.capture.original = source.map(|r| r.image.clone()).or_else(|| call.read.as_ref().map(|r| r.image.clone()));
             let (_, _, w, h) = current.geometry.rect;
-            let (w, h) = call.read.as_ref().map_or((w as u32, h as u32), |r| (r.image.width(), r.image.height()));
-            unpad_omni(tool, &mut args["steps"][0][tool], w, h);
+            let (w, h) = current.capture.original.as_ref().map_or((w as u32, h as u32), |r| (r.width(), r.height()));
+            let params = &mut args["steps"][0][tool];
+            unpad_omni(tool, params, w, h);
+            if tool == "click" && let Some(frame) = source {
+                let tracked = frame.relocate(params).await?;
+                Trace::run(Some(key)).event("omni_click_tracking", tracked.clone());
+                call.control = Some(tracked);
+            }
             &current
         };
         if let Some(click) = named_click(&mut args["steps"][0]) {
@@ -544,18 +602,25 @@ impl Vision {
         if outcome.ok { Ok(Some(outcome.text)) } else { Err(outcome.text) }
     }
 
-    pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant)
+    pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant, operator: bool)
         -> Result<(String, ClickFrame), String>
     {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            Self::preview(target, geometry, image, None)
+            Self::preview(target, geometry, image, None, operator)
         }).await
     }
 
-    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>, jpeg: Option<Vec<u8>>)
+    fn preview(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>, jpeg: Option<Vec<u8>>, operator: bool)
         -> Result<(String, ClickFrame), String>
     {
+        let edge = if operator { 1920 } else { FRAME_EDGE };
+        #[cfg(windows)]
+        let controls = (operator && !target.is_desktop()).then(|| {
+            use futures_util::FutureExt;
+            tokio::task::spawn_blocking(move || platform::tracked_controls(target))
+                .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
+        });
         let (w, h) = (image.width(), image.height());
         let (cw, ch) = omni_canvas(w, h);
         let padded;
@@ -567,7 +632,7 @@ impl Vision {
         } else {
             image.as_ref()
         };
-        let compress = |quality| encode_jpeg(source, FRAME_EDGE, quality)
+        let compress = |quality| encode_jpeg(source, edge, quality)
             .ok_or_else(|| format!("实时模型画面 JPEG 编码失败，原图 {w}×{h}"));
         let mut jpeg = match jpeg { Some(bytes) => bytes, None => compress(None)? };
         let original = jpeg.len();
@@ -583,7 +648,11 @@ impl Vision {
         let compression = (original > OMNI_JPEG_BYTES).then(|| json!({
             "original_jpeg_bytes":original,"jpeg_bytes":jpeg.len(),"quality":quality
         }));
-        Ok((STANDARD.encode(jpeg), ClickFrame { target, geometry, image, compression }))
+        Ok((STANDARD.encode(jpeg), ClickFrame {
+            target, geometry, image, compression, preview_px: scaled_size(cw, ch, edge),
+            #[cfg(windows)]
+            controls,
+        }))
     }
 
     // The driver may have pixels even if a local sample is unavailable.
@@ -685,10 +754,7 @@ impl Vision {
                 (at, image, "sample")
             } else {
                 let at = Instant::now();
-                #[cfg(windows)]
                 let image = capture(w, geometry)?;
-                #[cfg(target_os = "macos")]
-                let image = crate::context::macos::window_image_by_id(w.id as u32).ok_or("截不到这个窗口")?;
                 (at, Arc::new(image), "capture")
             };
             encode(at, image, source, geometry)
@@ -804,6 +870,11 @@ impl Preview {
             state.trim(Instant::now());
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn capture(w: WindowTarget, _: WindowGeometry) -> Result<DynamicImage, String> {
+    crate::context::macos::window_image_by_id(w.id as u32).ok_or_else(|| "截不到这个窗口".into())
 }
 
 #[cfg(windows)]
@@ -1035,8 +1106,8 @@ mod tests {
         let transition = live_window::transferred(original, original, &AtomicBool::new(false)).await;
         assert_eq!(transition, Some(("桌面".into(), desktop)));
         let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
-        assert!(v.next_frame(original, Instant::now()).await.is_err());
-        let (_, frame) = v.next_frame(desktop, Instant::now()).await.unwrap();
+        assert!(v.next_frame(original, Instant::now(), false).await.is_err());
+        let (_, frame) = v.next_frame(desktop, Instant::now(), false).await.unwrap();
         assert_eq!(frame.target, desktop);
         let (_, _, width, height) = platform::window_geometry(desktop).unwrap().rect;
         assert_eq!(frame.dimensions()["source_px"], json!([width as u32, height as u32]));
@@ -1055,7 +1126,7 @@ mod tests {
         });
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
         let g = WindowGeometry { rect: (0.,0.,1920.,1080.), scale: 1. };
-        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone(), None).unwrap();
+        let (payload, frame) = Vision::preview(WindowTarget { pid: 3, id: 4 }, g, source.clone(), None, false).unwrap();
         let info = frame.compression.unwrap();
         assert!(info["original_jpeg_bytes"].as_u64().unwrap() > OMNI_JPEG_BYTES as u64);
         assert!(payload.len() <= 256 * 1024);
@@ -1067,6 +1138,20 @@ mod tests {
     }
 
     #[test]
+    fn operator_keeps_full_hd_pixels_and_normalized_coordinates() {
+        let image = Arc::new(DynamicImage::new_rgba8(1920, 1080));
+        let g = WindowGeometry { rect: (-960., 40., 960., 540.), scale: 2. };
+        let (payload, frame) = Vision::preview(WindowTarget::DESKTOP, g, image.clone(), None, true).unwrap();
+        assert_eq!(frame.dimensions()["preview_px"], json!([1920, 1080]));
+        let view = image::load_from_memory(&STANDARD.decode(payload).unwrap()).unwrap();
+        assert_eq!((view.width(), view.height()), (1920, 1080));
+        assert!(Arc::ptr_eq(&frame.image, &image));
+        let mut args = json!({"x":250.,"y":500.});
+        unpad_omni("click", &mut args, 1920, 1080);
+        assert_eq!(actions::point("click", &args, g, "x", "y").unwrap(), (-720., 310.));
+    }
+
+    #[test]
     fn speech_history_reuse_is_exact_and_never_substitutes_an_older_sample() {
         let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
         let window = WindowTarget { pid: 8, id: 9 };
@@ -1074,12 +1159,12 @@ mod tests {
         let at = Instant::now();
         let image = Arc::new(DynamicImage::new_rgba8(320, 192));
         v.data.lock().unwrap().current = Some((window, geometry, at, image.clone()));
-        let first = v.speech_frame(window).unwrap().0;
+        let first = v.speech_frame(window, false).unwrap().0;
         Preview { window, at, image }.publish(&v.data);
-        assert_eq!(v.speech_frame(window).unwrap().0, first);
+        assert_eq!(v.speech_frame(window, false).unwrap().0, first);
         let next = Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(320, 192, image::Rgba([255; 4]))));
         v.data.lock().unwrap().current = Some((window, geometry, at + Duration::from_millis(1), next.clone()));
-        let (payload, frame) = v.speech_frame(window).unwrap();
+        let (payload, frame) = v.speech_frame(window, false).unwrap();
         assert_ne!(payload, first);
         assert!(Arc::ptr_eq(&frame.image, &next));
     }
@@ -1091,10 +1176,10 @@ mod tests {
         let g = WindowGeometry { rect: (0.,0.,3200.,96.), scale: 1. };
         let pixels = image::RgbaImage::from_pixel(3200, 96, image::Rgba([255; 4]));
         let source = Arc::new(DynamicImage::ImageRgba8(pixels));
-        assert_eq!(v.speech_frame(w).err().as_deref(), Some("没有当前采样画面"));
+        assert_eq!(v.speech_frame(w, false).err().as_deref(), Some("没有当前采样画面"));
         v.data.lock().unwrap().current = Some((w,g,Instant::now(),source.clone()));
-        assert!(v.speech_frame(WindowTarget { id: 10, ..w }).err().unwrap().contains("采样窗口与前台不同"));
-        let (frame, original) = v.speech_frame(w).unwrap();
+        assert!(v.speech_frame(WindowTarget { id: 10, ..w }, false).err().unwrap().contains("采样窗口与前台不同"));
+        let (frame, original) = v.speech_frame(w, false).unwrap();
         assert!(Arc::ptr_eq(&source, &original.image));
         assert_eq!(original.dimensions(), json!({"source_px":[3200,96],"preview_px":[1600,63]}));
         assert!(frame.len() <= 256 * 1024);

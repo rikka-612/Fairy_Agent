@@ -94,3 +94,6 @@ pub fn draw_id(sheet: &mut RgbaImage, font: &FontVec, id: usize, [x, y, w, h]: [
         left += scaled.h_advance(glyph);
     }
 }
+
+mod tracking;
+pub use tracking::track_point;

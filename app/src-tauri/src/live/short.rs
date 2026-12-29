@@ -1,0 +1,163 @@
+//! Text actions for the Qwen desktop operator. The chat and executor protocols stay separate.
+use serde_json::{Value, json};
+
+// One positional order for both the wire description and the parser.
+const COMMANDS: &[&str] = &[
+    "click x y [count]",
+    "click_area x y",
+    "right_click [x y] [name]",
+    "drag from_x from_y to_x to_y [hold_ms]",
+    "scroll direction [amount]",
+    "switch_app app_name",
+    "type_text text [replace] [press_enter]",
+    "press_key key [modifiers] [hold_ms]",
+    "wait ms",
+    "ask question",
+    "ignore",
+    "finish",
+    "resumeplan",
+];
+
+fn signature(name: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .copied()
+        .find(|s| s.split_whitespace().next() == Some(name))
+}
+
+pub(super) fn describe(tool: &Value) -> String {
+    let f = &tool["function"];
+    let name = f["name"].as_str().unwrap();
+    let mut syntax = signature(name).unwrap();
+    if !cfg!(windows) && matches!(name, "click" | "press_key") {
+        syntax = syntax.trim_end_matches(" [count]").trim_end_matches(" [hold_ms]");
+    }
+    let description = if name == "click" {
+        "按中心点点击当前画面中可见的控件、文字或图标。每次点击一个目标。"
+    } else {
+        f["description"].as_str().unwrap()
+    };
+    let mut line = format!("{syntax}　{description}");
+    for (key, field) in f["parameters"]["properties"].as_object().unwrap() {
+        if name == "click" && key == "name" {
+            continue;
+        }
+        if let Some(desc) = field["description"].as_str() {
+            line.push_str(&format!(" {key} {desc}"));
+        }
+    }
+    line
+}
+
+fn word(s: &str) -> &str {
+    s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '='))
+        .next()
+        .unwrap()
+}
+
+fn value(input: &mut &str, field: &str) -> Result<Value, String> {
+    if input.starts_with(['"', '[']) {
+        let mut stream = serde_json::Deserializer::from_str(input).into_iter::<Value>();
+        let v = stream.next().unwrap().map_err(|e| e.to_string())?;
+        *input = &input[stream.byte_offset()..];
+        return Ok(v);
+    }
+    if let Some(tail) = input.strip_prefix('\'') {
+        let (v, rest) = tail.split_once('\'').ok_or("指令缺少右引号")?;
+        *input = rest;
+        return Ok(json!(v));
+    }
+    let v = word(input);
+    if v.is_empty() {
+        return Err(format!("指令缺少 {field} 参数"));
+    }
+    *input = &input[v.len()..];
+    match field {
+        "name" | "question" | "text" | "key" | "direction" | "app_name" => Ok(json!(v)),
+        "replace" | "press_enter" => v
+            .parse::<bool>()
+            .map(Value::Bool)
+            .map_err(|_| format!("{field} 需要布尔值")),
+        _ => v
+            .parse::<serde_json::Number>()
+            .map(Value::Number)
+            .map_err(|_| format!("{field} 需要数字")),
+    }
+}
+
+// Consume complete actions in order. A quoted argument owns all of its contents,
+// including newlines, punctuation and words that are themselves commands.
+pub(super) fn parse(mut input: &str) -> Result<Vec<(&str, Value)>, String> {
+    let mut result = Vec::new();
+    input = input.trim();
+    while !input.is_empty() {
+        let name = word(input);
+        let syntax = signature(name).ok_or_else(|| format!("未知操作指令 {name}"))?;
+        let fields = || syntax.split_whitespace().skip(1).map(|f| f.trim_matches(['[', ']']));
+        input = input[name.len()..].trim_start();
+        let parens = input.starts_with('(');
+        if parens {
+            input = &input[1..];
+        }
+        let mut args = json!({});
+        loop {
+            input = input.trim_start();
+            if parens && let Some(rest) = input.strip_prefix(')') {
+                input = rest.trim_start();
+                break;
+            }
+            let token = word(input);
+            let next =
+                fields().find(|k| args.get(k).is_none() && !(args.get("name").is_some() && matches!(*k, "x" | "y")));
+            if !parens
+                && (input.is_empty()
+                    || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
+            {
+                break;
+            }
+            let named = input[token.len()..].trim_start().strip_prefix('=');
+            let field = if let Some(rest) = named {
+                input = rest.trim_start();
+                if !fields().any(|f| f == token) && !(name == "click" && token == "name") {
+                    return Err(format!("{name} 没有参数 {token}"));
+                }
+                token
+            } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
+                "name"
+            } else {
+                next.ok_or_else(|| format!("{name} 的参数过多"))?
+            };
+            if args.get(field).is_some() {
+                return Err(format!("{name} 的 {field} 参数重复"));
+            }
+            let v = value(&mut input, field)?;
+            args[field] = v;
+            input = input.trim_start();
+            if let Some(rest) = input.strip_prefix(',') {
+                input = rest;
+            }
+        }
+        for k in ["x", "y", "from_x", "from_y", "to_x", "to_y"] {
+            if let Some(v) = args.get(k)
+                && !v.as_f64().is_some_and(|n| (0.0..=1000.0).contains(&n))
+            {
+                return Err(format!("{k} 超出画面范围"));
+            }
+        }
+        if args.get("x").is_some() != args.get("y").is_some() {
+            return Err("点击需要完整的坐标 x、y".into());
+        }
+        if let Some(count) = args.get("count")
+            && !matches!(count.as_u64(), Some(1 | 2))
+        {
+            return Err("点击次数应为 1 或 2".into());
+        }
+        let name = if name == "click" && args["x"].is_number() {
+            "click_area"
+        } else {
+            name
+        };
+        result.push((name, args));
+    }
+    Ok(result)
+}

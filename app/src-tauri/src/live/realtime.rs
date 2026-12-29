@@ -495,6 +495,8 @@ pub(crate) struct DirectCall {
     pub interrupted: bool,
     #[cfg(any(windows, target_os = "macos"))]
     pub read: Option<crate::computer::live_vision::ClickRead>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub source: Option<std::sync::Arc<crate::computer::live_vision::ClickFrame>>,
     id: Value,
     reply: Option<oneshot::Sender<Value>>,
 }
@@ -503,22 +505,30 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
     if item["name"] == "report" { return Ok(None); }
     let args: Value =
         serde_json::from_str(item["arguments"].as_str().ok_or("缺少参数")?).map_err(|e| e.to_string())?;
-    let mut call = match item["name"].as_str().unwrap_or_default() {
+    let Some(mut call) = action(item["name"].as_str().unwrap_or_default(), &args)? else { return Ok(None) };
+    call.id = item["call_id"].clone();
+    call.goal = args["goal"].as_str().unwrap_or_default().trim().to_owned();
+    Ok(Some(call))
+}
+
+pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
+    let call = match name {
         "ask" => {
             let question = args["question"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少问题")?;
             DirectCall::new("ask", json!({"question":question}))
         }
-        "click" => {
-            let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
-            let mut params = json!({"name":label});
+        "click" | "click_area" => {
+            let mut params = if name == "click" {
+                let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
+                json!({"name":label})
+            } else {
+                if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
+                json!({"x":args["x"],"y":args["y"]})
+            };
             if cfg!(windows) && let Some(count) = args["count"].as_u64() {
                 params["count"] = json!(count);
             }
             DirectCall::new("click", params)
-        }
-        "click_area" => {
-            if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
-            DirectCall::new("click", json!({"x":args["x"],"y":args["y"]}))
         }
         "drag" => {
             let mut params = json!({});
@@ -561,13 +571,8 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
             }
             DirectCall::new("press_key", params)
         }
-        name => match desktop_call(name, &args)? {
-            Some(call) => call,
-            None => return Ok(None),
-        },
+        name => return desktop_call(name, args),
     };
-    call.id = item["call_id"].clone();
-    call.goal = args["goal"].as_str().unwrap_or_default().trim().to_owned();
     Ok(Some(call))
 }
 
@@ -675,11 +680,14 @@ pub(super) fn voice_settings(tools: Vec<Value>) -> Value {
 }
 
 pub(super) fn visual_settings(instructions: String, tools: Value) -> Value {
-    json!({"type":"session.update","session":{
+    let compact = if tools.is_null() { "none" } else { "normal" };
+    let mut settings = json!({"type":"session.update","session":{
         "modalities":["text"],"turn_detection":null,"input_audio_transcription":null,
-        "video":{"input":{"representation_compact":"normal"}},
-        "instructions":format!("当前操作系统为 {}。{instructions}", std::env::consts::OS),"tools":tools
-    }})
+        "video":{"input":{"representation_compact":compact}},
+        "instructions":format!("当前操作系统为 {}。{instructions}", std::env::consts::OS)
+    }});
+    if !tools.is_null() { settings["session"]["tools"] = tools; }
+    settings
 }
 
 // Image turns expire from the realtime conversation. Keep the ordered inputs
@@ -689,6 +697,9 @@ fn task_state(goal: &str, receipts: &[Value]) -> Value {
         let mut input = json!({"tool":r["tool"],"args":r["args"],"ok":r["ok"],"result":r["result"]});
         if let Some(hit) = r.get("落点控件") {
             input["落点控件"] = hit.clone();
+        }
+        if r["control"].get("tracking").is_some() {
+            input["追踪落点"] = r["control"].clone();
         }
         if let Some(label) = r["control"].get("label") {
             // A gallery number identifies a crop, not the control that received the input.
@@ -1099,7 +1110,7 @@ pub(crate) async fn local(
         let tabs = delegated.is_none().then(|| tokio::task::spawn_blocking(move || {
             crate::computer::live_vision::tab_summary(target)
         }));
-        let (image, frame) = match vision.next_frame(target, capture).await {
+        let (mut image, frame) = match vision.next_frame(target, capture, operator).await {
             Ok(frame) => frame,
             Err(error) => {
                 let front = crate::computer::live_front();
@@ -1112,9 +1123,14 @@ pub(crate) async fn local(
         };
         let capture_ms = capture.elapsed().as_millis();
         let dimensions = frame.dimensions();
-        let pixels = delegated.as_ref()
-            .is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string())
-            .then(|| vision.read_pixels(app, frame));
+        let (source, pixels) = if operator {
+            (Some(frame), None)
+        } else {
+            let pixels = delegated.as_ref()
+                .is_none_or(|call| matches!(call.name, "click" | "right_click") && call.args["name"].is_string())
+                .then(|| vision.read_pixels(app, frame));
+            (None, pixels)
+        };
         #[cfg(windows)]
         let mut tabs_wait_ms = 0;
         #[cfg(not(windows))]
@@ -1168,7 +1184,7 @@ pub(crate) async fn local(
                 "tabs_wait_ms":tabs_wait_ms,"write_ms":sent.duration_since(sending).as_millis(),
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
-        let mut read = pixels.map(|start_controls| start_controls(image));
+        let mut read = pixels.map(|start_controls| start_controls(std::mem::take(&mut image)));
         if !reuse { connecting = preconnect(token); }
         let response = loop {
             tokio::select! {
@@ -1186,9 +1202,8 @@ pub(crate) async fn local(
                     }
                     // The visual turn may already contain progress newer than this draft.
                     // Reuse its captured frame without waiting for another model response.
-                    if let Some(read) = &read {
-                        desktop.parallel.as_mut().unwrap().share(app, key, &mut state, &read.jpeg, frame_index);
-                    }
+                    let jpeg = read.as_ref().map_or(&image, |r| &r.jpeg);
+                    desktop.parallel.as_mut().unwrap().share(app, key, &mut state, jpeg, frame_index);
                     if socket.update_visual(&frame_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");
                     }
@@ -1223,7 +1238,7 @@ pub(crate) async fn local(
         if operator {
             if live::plan_changed(app, key) { continue; }
             let remaining = pending.calls.len();
-            let Some(calls) = super::duo::plan_actions(&response["output"], "finish", &mut pending.calls)? else {
+            let Some(mut calls) = super::duo::plan_actions(&response["output"], "finish", &mut pending.calls)? else {
                 return Ok(Report::default());
             };
             if remaining > 0 && pending.calls.is_empty() {
@@ -1231,10 +1246,8 @@ pub(crate) async fn local(
             } else {
                 pending.observed = Some(target);
             }
+            if let Some(frame) = source { frame.bind(&mut calls); }
             pending.calls = calls.into();
-            if let Some(call) = pending.calls.front_mut() {
-                call.read = read.take();
-            }
             if let Some(reason) = pending.apply(app, key, stop, goal, desktop, frame_index).await? {
                 return Ok(Report::transfer(reason));
             }
@@ -1352,10 +1365,12 @@ impl DirectCall {
             id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            source: None,
         }
     }
 
-    fn has_coordinates(&self) -> bool {
+    pub(crate) fn has_coordinates(&self) -> bool {
         self.args["x"].is_number() || self.args["from_x"].is_number()
     }
 
@@ -1631,10 +1646,8 @@ mod tests {
             let settings = super::super::duo::working_settings(&state, "画小孩");
             assert!(socket.update_visual(&settings).await.unwrap());
             let sent = read_event(&mut api).await;
-            let offered = sent["session"]["tools"].as_array().unwrap()
-                .iter().any(|t| t["function"]["name"] == "resumeplan");
-            assert_eq!(offered, interrupted);
             let prompt = sent["session"]["instructions"].as_str().unwrap();
+            assert_eq!(prompt.contains("\nresumeplan　"), interrupted);
             assert_eq!(prompt.contains("三角形"), interrupted);
             assert!(prompt.contains("用蜡笔画"));
             pending.calls.clear();
@@ -1644,7 +1657,8 @@ mod tests {
     #[tokio::test]
     async fn continuing_keyboard_task_replaces_ignore_with_finish_on_the_same_socket() {
         let (mut socket, mut api) = visual_pair(false).await;
-        let idle = visual_settings("空闲".into(), json!([{"name":"ignore"}]));
+        let idle = super::super::duo::first_settings(&json!({}), &[]);
+        assert!(idle["session"]["instructions"].as_str().unwrap().contains("\nignore　"));
         socket.manual_turn(&idle, None, Some("切回画图")).await.unwrap();
         assert_eq!(read_event(&mut api).await, idle);
         assert_eq!(read_event(&mut api).await["type"], "conversation.item.create");
@@ -1654,9 +1668,10 @@ mod tests {
         let mut socket = (&mut connection.task).await.unwrap().unwrap();
         let working = super::super::duo::working_settings(&json!({}), "切回画图");
         socket.update_visual(&working).await.unwrap();
-        let tools = read_event(&mut api).await["session"]["tools"].clone();
-        assert!(tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "finish"));
-        assert!(!tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == "ignore"));
+        let sent = read_event(&mut api).await;
+        let prompt = sent["session"]["instructions"].as_str().unwrap();
+        assert!(prompt.contains("\nfinish　"));
+        assert!(!prompt.contains("\nignore　"));
     }
 
     #[tokio::test]

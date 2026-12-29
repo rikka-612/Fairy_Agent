@@ -3,6 +3,8 @@
 use super::*;
 #[path = "chat.rs"]
 mod chat;
+#[path = "short.rs"]
+mod short;
 use crate::live::settings::VideoKey;
 use realtime::{DirectCall, Socket};
 use tauri::AppHandle;
@@ -263,7 +265,7 @@ fn tool(name: &str, description: &str) -> Value {
         "parameters":{"type":"object","properties":{}}}})
 }
 
-fn operator_settings(scene: String, first: bool) -> Value {
+fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     let mut tools = realtime::desktop_tools();
     tools.push(json!({"type":"function","function":{
         "name":"ask","description":"向用户提问，当前任务保持运行并等待用户的答复。返回用户原话。",
@@ -274,25 +276,27 @@ fn operator_settings(scene: String, first: bool) -> Value {
     } else {
         tool("finish", "结束本次桌面操作。")
     });
+    if resume { tools.push(live::resume_tool()); }
+    let commands = tools.iter().map(short::describe).collect::<Vec<_>>().join("\n");
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
              此前原始记录按时间排列，可能涉及不同任务和窗口。本轮所指的对象可能在当前画面里，也可能在早先的任务中。\
-             交流由聊天模型负责。你只通过工具行动，可以用 ask 向用户提问。{}\n{}",
-            realtime::POINTER,
-            scene
+             交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
+             点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。click 的 x、y 是目标中心坐标。\n\
+             动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
         ),
-        Value::Array(tools),
+        Value::Null,
     )
 }
 
-fn first_settings(context: &Value, facts: &[Value]) -> Value {
+pub(super) fn first_settings(context: &Value, facts: &[Value]) -> Value {
     let mut lines = vec![format!("此前原始记录　{}", json!(facts))];
     if let Some(front) = context["foreground"].as_str() {
         lines.push(format!("当前窗口　{front}"));
     }
     realtime::desktop_lines(context, &mut lines);
-    operator_settings(lines.join("\n"), true)
+    operator_settings(lines.join("\n"), true, false)
 }
 
 pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
@@ -310,11 +314,7 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     }
     realtime::desktop_lines(state, &mut lines);
     realtime::advice_lines(state, &mut lines);
-    let mut settings = operator_settings(lines.join("\n"), false);
-    if state.get("未发送步骤").is_some() {
-        settings["session"]["tools"].as_array_mut().unwrap().push(live::resume_tool());
-    }
-    settings
+    operator_settings(lines.join("\n"), false, state.get("未发送步骤").is_some())
 }
 
 fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
@@ -324,13 +324,24 @@ fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String>
 pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -> Result<Option<Vec<DirectCall>>, String> {
     let mut calls = vec![];
     let mut ended = false;
-    for item in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
-        if item["name"] == end {
+    let mut commands = output.as_array().into_iter().flatten()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| (item["name"].as_str().unwrap_or_default(), realtime::direct_call(item)))
+        .collect::<Vec<_>>();
+    let text;
+    if commands.is_empty() {
+        text = realtime::message_text(output);
+        for (name, args) in short::parse(&text)? {
+            commands.push((name, realtime::action(name, &args)));
+        }
+    }
+    for (name, call) in commands {
+        if name == end {
             ended = true;
-        } else if item["name"] == "resumeplan" && !pending.is_empty() {
+        } else if name == "resumeplan" && !pending.is_empty() {
             calls.extend(pending.drain(..));
         } else {
-            calls.push(realtime::direct_call(item)?.ok_or("操作模型返回了未知工具")?);
+            calls.push(call?.ok_or("操作模型返回了未知指令")?);
         }
     }
     if !calls.is_empty() {
@@ -339,7 +350,7 @@ pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<Dir
     if ended {
         return Ok(None);
     }
-    Err("操作模型没有返回工具调用。".into())
+    Err("操作模型没有返回操作指令。".into())
 }
 
 pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
@@ -438,9 +449,7 @@ fn apply_first(
     }
     let mut calls = actions(&response["output"], "ignore")?.unwrap_or_default();
     #[cfg(any(windows, target_os = "macos"))]
-    if let Some(first) = calls.first_mut() {
-        first.read = frame.read;
-    }
+    if let Some(source) = frame.frame { source.bind(&mut calls); }
     live::transact(app, session, |s| {
         s.first_action(turn, text, frame.target, calls, Some(socket));
         Ok(())
@@ -619,7 +628,7 @@ impl Voice {
                 stopped: frame.stopped,
                 target: frame.target,
                 #[cfg(any(windows, target_os = "macos"))]
-                read: frame.read.take(),
+                frame: frame.frame.take(),
                 ..Default::default()
             }));
         }
@@ -690,13 +699,12 @@ pub(in crate::live) fn keyboard(
                 return Ok(());
             }
             #[cfg(any(windows, target_os = "macos"))]
-            if let Some(window) = target && let Some(vision) = vision
-                && let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now()).await
+            let image = if let Some(window) = target && let Some(vision) = vision
+                && let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now(), true).await
             {
-                frame.read = Some(vision.prepare_click(&app, pixels, jpeg));
-            }
-            #[cfg(any(windows, target_os = "macos"))]
-            let image = frame.read.as_ref().map(|read| read.jpeg.clone());
+                frame.frame = Some(pixels);
+                Some(jpeg)
+            } else { None };
             #[cfg(not(any(windows, target_os = "macos")))]
             let image: Option<String> = None;
             let mut socket = realtime::connect(&key).await?;
@@ -1086,6 +1094,63 @@ mod tests {
         assert!(s.poll().is_none());
     }
 
+    fn line(text: &str) -> Value {
+        json!([{"type":"message","content":[{"text":text}]}])
+    }
+
+    #[test]
+    fn operator_accepts_coordinate_variants_and_preserves_following_steps() {
+        for text in [
+            "click 568 423 finish", "click(568, 423)", "click x=568 y=423", "click 568 423 count=1",
+            r#"click(568, 423, name="晨雾")"#, "click 568,423", "click_area(568,423)",
+        ] {
+            let calls = actions(&line(text), "finish").unwrap().unwrap();
+            assert_eq!(calls.len(), 1, "{text}");
+            assert_eq!(calls[0].name, "click");
+            assert_eq!(calls[0].args["x"], 568);
+            assert_eq!(calls[0].args["y"], 423);
+            assert!(calls[0].args.get("name").is_none());
+            assert!(!calls[0].executor_pixels);
+        }
+        let calls = actions(&line("click 568 423 wait 1000\nright_click(140,350)"), "ignore").unwrap().unwrap();
+        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(), ["click", "wait", "right_click"]);
+        assert_eq!(calls[1].args["ms"], 1000);
+        assert_eq!(calls[2].args, json!({"x":140,"y":350}));
+        for text in ["click 568", "click -1 423", "click 1001 1", "click x=5 x=10 y=7",
+                     "click 100 100 count=0", "click 7 foo 13", "click(22, 4"] {
+            assert!(actions(&line(text), "ignore").is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_actions_keep_quoted_content_and_plan_state() {
+        let text = r#"switch_app "Visual Studio Code"
+type_text "wait 1\nclick 10 20, \"finish\"" true false
+press_key Ctrl+v
+press_key "z" ["Ctrl","Shift"]
+drag 12 22 37 72
+scroll down 3
+click "工具 栏"
+ask "click 568 423""#;
+        let calls = actions(&line(text), "ignore").unwrap().unwrap();
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[0].args["app_name"], "Visual Studio Code");
+        assert_eq!(calls[1].args, json!({"text":"wait 1\nclick 10 20, \"finish\"","replace":true,"press_enter":false}));
+        assert_eq!(calls[2].args, json!({"key":"v","modifiers":["Ctrl"]}));
+        assert_eq!(calls[3].args, json!({"key":"z","modifiers":["Ctrl","Shift"]}));
+        assert_eq!(calls[4].args["to_y"], 72);
+        assert_eq!(calls[5].args["amount"], 3);
+        assert_eq!(calls[6].args["name"], "工具 栏");
+        assert_eq!(calls[7].args["question"], "click 568 423");
+        let mut pending = VecDeque::from(calls);
+        let resumed = plan_actions(&line("resumeplan"), "finish", &mut pending).unwrap().unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(resumed.len(), 8);
+        assert!(actions(&line("ignore"), "ignore").unwrap().is_none());
+        assert!(actions(&line("finish"), "finish").unwrap().is_none());
+        assert!(actions(&line("resumeplan"), "finish").is_err());
+    }
+
     #[test]
     fn only_busy_conversation_exposes_task_controls() {
         let names = |settings: Value| {
@@ -1110,7 +1175,9 @@ mod tests {
         assert!(!idle.contains(&"retain".into()));
         let settings = first_settings(&json!({}), &[]);
         assert!(!settings.to_string().contains("\"goal\""));
-        assert!(names(settings).contains(&"ignore".to_owned()));
+        assert!(settings["session"].get("tools").is_none());
+        assert_eq!(settings["session"]["video"]["input"]["representation_compact"], "none");
+        assert!(settings["session"]["instructions"].as_str().unwrap().contains("\nignore　"));
         assert!(actions(&json!([{"type":"message","content":[{"text":"好的"}]}]), "ignore").is_err());
     }
 }

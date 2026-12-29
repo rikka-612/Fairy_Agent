@@ -428,7 +428,7 @@ async fn run_segment(
         let image = run.direct.first().and_then(|call| call.read.as_ref())
             .filter(|read| Some(read.target) == front)
             .map(|read| read.jpeg.clone())
-            .or_else(|| crate::live::vision(app)?.speech_frame(front?).ok().map(|v| v.0));
+            .or_else(|| crate::live::vision(app)?.speech_frame(front?, false).ok().map(|v| v.0));
         *parallel = Some(live_stream::Parallel::start(app, run, current, image.as_deref()));
         let outcome = run_omni(app, &token, run, &mut switched, parallel.as_mut()).await;
         if let Some(draft) = parallel {

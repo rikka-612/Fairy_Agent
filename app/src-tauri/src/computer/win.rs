@@ -682,6 +682,56 @@ pub(super) fn tab_summary(target: WindowTarget) -> Option<String> {
     }).ok().flatten()
 }
 
+pub(super) struct TrackedControl {
+    id: Vec<i32>,
+    rect: windows::Win32::Foundation::RECT,
+}
+
+// Cache only identity and bounds in the frame's HWND. UIA interfaces stay on the COM thread.
+pub(super) fn tracked_controls(target: WindowTarget) -> Vec<TrackedControl> {
+    use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4};
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsInvokePatternAvailablePropertyId, UIA_RuntimeIdPropertyId,
+    };
+    with_uia(|uia| unsafe {
+        let root = uia.ElementFromHandle(HWND(target.id as *mut _))?;
+        let filter = uia.CreatePropertyCondition(UIA_IsInvokePatternAvailablePropertyId, &VARIANT::from(true))?;
+        let cache = uia.CreateCacheRequest()?;
+        cache.SetAutomationElementMode(AutomationElementMode_None)?;
+        for property in [UIA_RuntimeIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId] {
+            cache.AddProperty(property)?;
+        }
+        let items = root.FindAllBuildCache(TreeScope_Descendants, &filter, &cache)?;
+        Ok((0..items.Length()?).filter_map(|i| {
+            let el = items.GetElement(i).ok()?;
+            if el.CachedIsOffscreen().ok()?.as_bool() { return None; }
+            let rect = el.CachedBoundingRectangle().ok()?;
+            if rect.right <= rect.left || rect.bottom <= rect.top { return None; }
+            let value = el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId).ok()?;
+            let variant = &*value.Anonymous.Anonymous;
+            if variant.vt.0 != (VT_ARRAY.0 | VT_I4.0) { return None; }
+            let id = runtime_values(variant.Anonymous.parray)?;
+            Some(TrackedControl { id, rect })
+        }).collect())
+    }).unwrap_or_default()
+}
+
+pub(super) fn track_control(
+    target: WindowTarget, before: &[TrackedControl], (x, y): (f64, f64),
+) -> Option<(f64, f64)> {
+    let (x, y) = (x.round() as i32, y.round() as i32);
+    let original = before.iter().filter(|c| {
+        let b = c.rect;
+        (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
+    }).min_by_key(|c| {
+        let b = c.rect;
+        i64::from(b.right - b.left) * i64::from(b.bottom - b.top)
+    })?;
+    let current = tracked_controls(target).into_iter().find(|c| c.id == original.id)?.rect;
+    Some(((current.left + current.right) as f64 / 2., (current.top + current.bottom) as f64 / 2.))
+}
+
 // Live uses screen coordinates. Read the target HWND itself (including owned
 // popups) and cache the visible controls in one UIA query without driver tokens.
 pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observation, String> {
@@ -1446,17 +1496,24 @@ pub(super) fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
             return None;
         }
         let array = RuntimeArray(raw);
-        if SafeArrayGetDim(array.0) != 1 || (*array.0).cbElements as usize != std::mem::size_of::<i32>() {
+        runtime_values(array.0)
+    }
+}
+
+// Cached variants own the array, whereas GetRuntimeId returns it to the caller.
+unsafe fn runtime_values(raw: *mut SAFEARRAY) -> Option<Vec<i32>> {
+    unsafe {
+        if raw.is_null() || SafeArrayGetDim(raw) != 1 || (*raw).cbElements as usize != std::mem::size_of::<i32>() {
             return None;
         }
-        let low = SafeArrayGetLBound(array.0, 1).ok()?;
-        let high = SafeArrayGetUBound(array.0, 1).ok()?;
+        let low = SafeArrayGetLBound(raw, 1).ok()?;
+        let high = SafeArrayGetUBound(raw, 1).ok()?;
         if high < low {
             return None;
         }
         (low..=high).map(|index| {
             let mut value: i32 = 0;
-            SafeArrayGetElement(array.0, &index, (&mut value as *mut i32).cast()).ok()?;
+            SafeArrayGetElement(raw, &index, (&mut value as *mut i32).cast()).ok()?;
             Some(value)
         }).collect()
     }
