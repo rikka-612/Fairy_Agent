@@ -79,7 +79,7 @@ impl ClickFrame {
             let (left, top, width, height) = geometry.rect;
             #[cfg(windows)]
             if let Some(controls) = controls
-                && let Some((x, y)) = platform::track_control(target, &controls, point)
+                && let Some((x, y)) = platform::track_control(&controls, point, || platform::tracked_controls(target))
             {
                 return Ok(("control", (x - left) / width, (y - top) / height));
             }

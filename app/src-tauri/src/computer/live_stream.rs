@@ -847,6 +847,25 @@ mod tests {
         assert!(!draft.contains("decide_execution") && !draft.contains("内部理由"));
     }
 
+    #[test]
+    fn executor_sees_requested_and_tracked_coordinates_for_sent_clicks() {
+        let mut timeline = Timeline::new(Instant::now());
+        let mut inputs = Vec::new();
+        for (i, method) in ["control", "template", "control"].into_iter().enumerate() {
+            let sent = i != 2;
+            timeline.input(i, i + 1, sent);
+            inputs.push(json!({
+                "tool":"click","args":{"x":80,"y":190},"ok":sent,
+                "control":{"tracking":method,"x":108.3385,"y":257.772}
+            }));
+        }
+        let message = timeline.decision_message(&json!({"输入记录（时间正序）":inputs}), "YWJj");
+        let text = message["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.matches("点击 (80, 190)").count(), 3);
+        assert_eq!(text.matches("control 追踪落点 (108.34, 257.77)").count(), 1);
+        assert_eq!(text.matches("template 追踪落点 (108.34, 257.77)").count(), 1);
+    }
+
     #[tokio::test]
     async fn a_decision_sees_receipts_help_and_review_without_the_previous_choice_or_progress() {
         let mut plan = pending_draft(None, coordination(json!({

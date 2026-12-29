@@ -718,9 +718,9 @@ pub(super) fn tracked_controls(target: WindowTarget) -> Vec<TrackedControl> {
 }
 
 pub(super) fn track_control(
-    target: WindowTarget, before: &[TrackedControl], (x, y): (f64, f64),
+    before: &[TrackedControl], point: (f64, f64), refresh: impl FnOnce() -> Vec<TrackedControl>,
 ) -> Option<(f64, f64)> {
-    let (x, y) = (x.round() as i32, y.round() as i32);
+    let (x, y) = (point.0.round() as i32, point.1.round() as i32);
     let original = before.iter().filter(|c| {
         let b = c.rect;
         (b.left..b.right).contains(&x) && (b.top..b.bottom).contains(&y)
@@ -728,8 +728,29 @@ pub(super) fn track_control(
         let b = c.rect;
         i64::from(b.right - b.left) * i64::from(b.bottom - b.top)
     })?;
-    let current = tracked_controls(target).into_iter().find(|c| c.id == original.id)?.rect;
-    Some(((current.left + current.right) as f64 / 2., (current.top + current.bottom) as f64 / 2.))
+    let current = refresh().into_iter().find(|c| c.id == original.id)?.rect;
+    // One UIA element can cover several rows. Keep the selected point within it.
+    Some((
+        point.0 + f64::from(current.left - original.rect.left),
+        point.1 + f64::from(current.top - original.rect.top),
+    ))
+}
+
+#[test]
+fn control_tracking_preserves_points_and_follows_only_the_matched_element() {
+    let group = || TrackedControl {
+        id: vec![1], rect: RECT { left: 0, top: 120, right: 220, bottom: 396 },
+    };
+    for point in [(80., 193.), (79., 184.), (80., 184.), (100., 190.), (100., 193.), (80., 190.), (120., 190.)] {
+        assert_eq!(track_control(&[group()], point, || vec![group()]), Some(point));
+    }
+    let row = |left, top| TrackedControl {
+        id: vec![2], rect: RECT { left, top, right: left + 180, bottom: top + 30 },
+    };
+    let before = [group(), row(10, 180)];
+    let point = (80.25, 190.75);
+    assert_eq!(track_control(&before, point, || vec![group(), row(24, 149)]), Some((94.25, 159.75)));
+    assert_eq!(track_control(&before, point, || vec![group()]), None);
 }
 
 // Live uses screen coordinates. Read the target HWND itself (including owned

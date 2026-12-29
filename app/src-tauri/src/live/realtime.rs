@@ -841,6 +841,10 @@ pub(crate) fn result_text(r: &Value) -> String {
         None => text.to_owned(),
     };
     let control = &r["control"];
+    if r["ok"] == true && let Some(method) = control["tracking"].as_str()
+        && let (Some(x), Some(y)) = (control["x"].as_f64(), control["y"].as_f64()) {
+        result.push_str(&format!("，{method} 追踪落点 ({x:.2}, {y:.2})"));
+    }
     if control["role"] != "图册区域" && let Some(label) = control["label"].as_str()
         && Some(label) != r["args"]["name"].as_str() {
         result.push_str(&format!("，匹配 {label}"));
