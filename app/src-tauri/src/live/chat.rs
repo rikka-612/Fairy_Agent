@@ -3,6 +3,7 @@
 use super::*;
 use std::sync::OnceLock;
 use tauri::Manager;
+use tokio::sync::watch;
 
 const MODEL: &str = "qwen3.8-omni-flash";
 const ENDPOINT: &str =
@@ -28,18 +29,23 @@ fn wav(pcm: &[u8]) -> String {
     format!("data:audio/wav;base64,{}", STANDARD.encode(bytes))
 }
 
+fn set_context(body: &mut Value, context: &Value, busy: bool) {
+    let mut settings = chat_settings(context, busy);
+    body["messages"][0]["content"] = settings["session"]["instructions"].take();
+    body["tools"] = settings["session"]["tools"].take();
+}
+
 fn request(context: &Value, busy: bool, input: &Input) -> Value {
-    let settings = chat_settings(context, busy);
     let part = match input {
         Input::Voice(pcm, _) => {
             json!({"type":"input_audio","input_audio":{"format":"wav","data":wav(pcm)}})
         }
         Input::Keyboard(text) => json!({"type":"text","text":text}),
     };
-    json!({"model":MODEL,"modalities":["text"],"reasoning_effort":"low",
-        "messages":[{"role":"system","content":settings["session"]["instructions"]},
-                    {"role":"user","content":[part]}],
-        "tools":settings["session"]["tools"]})
+    let mut body = json!({"model":MODEL,"modalities":["text"],"reasoning_effort":"low",
+        "messages":[{"role":"system"},{"role":"user","content":[part]}]});
+    set_context(&mut body, context, busy);
+    body
 }
 
 async fn complete(key: &VideoKey, body: &Value) -> Result<Value, String> {
@@ -64,6 +70,16 @@ async fn complete(key: &VideoKey, body: &Value) -> Result<Value, String> {
         ));
     }
     Ok(result)
+}
+
+// A chat completion has a fixed input. Supersede it as soon as a new
+// receipt arrives, without restarting transcription or any desktop action.
+async fn current<T>(receipts: &mut watch::Receiver<()>, response: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = receipts.changed() => None,
+        answer = response => Some(answer),
+    }
 }
 
 fn output(message: &Value) -> Vec<Value> {
@@ -120,10 +136,19 @@ pub(super) fn start(
     session: u64,
     key: &VideoKey,
     turn: Turn,
-    context: Value,
+    mut context: Value,
     input: Input,
 ) {
     let started = Instant::now();
+    let mut receipts = {
+        let service = app.state::<live::Service>();
+        let host = service.0.lock().unwrap();
+        let Some(s) = host.session.as_ref().filter(|s| s.id == session) else { return };
+        if turn.working.is_some() {
+            s.refresh_chat(&mut context);
+        }
+        s.duo.receipts.subscribe()
+    };
     let app = app.clone();
     let key = key.clone();
     tauri::async_runtime::spawn(async move {
@@ -139,18 +164,26 @@ pub(super) fn start(
                 Input::Keyboard(text) => Some(text),
             }
         };
-        let (mut result, Some(text)) = tokio::join!(complete(&key, &body), original) else {
+        let (mut result, Some(text)) = tokio::join!(current(&mut receipts, complete(&key, &body)), original) else {
             return;
         };
         let mut frames = 0;
         loop {
             let mut notice = None;
             let mut follow_up = None;
+            let mut refresh = false;
             let elapsed = started.elapsed().as_millis();
             let _ = live::transact(&app, session, |s| {
                 if turn.ticket <= s.duo.cancelled_through {
                     return Ok(());
                 }
+                // A receipt may also have arrived while waiting for ASR or this lock.
+                let Some(result) = result.filter(|_| !receipts.has_changed().unwrap_or(false)) else {
+                    receipts.mark_unchanged();
+                    s.refresh_chat(&mut context);
+                    refresh = true;
+                    return Ok(());
+                };
                 match result {
                     Ok(mut response) => {
                         let items = output(&response["choices"][0]["message"]);
@@ -175,6 +208,12 @@ pub(super) fn start(
                 }
                 Ok(())
             });
+            if refresh {
+                set_context(&mut body, &context, turn.working.is_some());
+                log.event("duo_chat_refresh", json!({"task_id":context["task_id"],"frames_sent":frames}));
+                result = current(&mut receipts, complete(&key, &body)).await;
+                continue;
+            }
             let Some((message, controls)) = follow_up else {
                 live::voice_reply(&app, session, notice);
                 return;
@@ -205,7 +244,7 @@ pub(super) fn start(
             }
             frames += usize::from(image.is_ok());
             append_observation(&mut body, &message, controls, image);
-            result = complete(&key, &body).await;
+            result = current(&mut receipts, complete(&key, &body)).await;
         }
     });
 }
@@ -213,6 +252,46 @@ pub(super) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_receipts_keep_the_chat_request_and_all_operations() {
+        let mut duo = Duo::default();
+        let mut receipts = duo.receipts.subscribe();
+        let result = json!({"tool":"wait","ok":true,"result":"已等待 1000 毫秒"});
+        duo.record_receipt(result.clone());
+        assert_eq!(current(&mut receipts, async { 1 }).await, None);
+        duo.record_receipt(result);
+        assert_eq!(current(&mut receipts, async { 2 }).await, Some(2));
+        duo.record_receipt(json!({"tool":"wait","ok":false,"result":"等待结束"}));
+        assert!(receipts.has_changed().unwrap());
+        assert_eq!(duo.facts.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn executor_receipt_supersedes_an_in_flight_chat_decision() {
+        let mut s = Session::new(1, "桌面".into());
+        let first = s.begin_duo();
+        transcript(&mut s, first, "打开编辑器");
+        s.add_details(first.ticket, "使用已有文档");
+        let run = s.poll().unwrap();
+        let mut receipts = s.duo.receipts.subscribe();
+        let (reply, ()) = tokio::join!(
+            current(&mut receipts, async {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                "已保存"
+            }),
+            async {
+                tokio::task::yield_now().await;
+                s.step(&run.key, "保存", Some(false));
+            }
+        );
+        assert!(reply.is_none());
+        s.step(&run.key, "查看目录", None);
+        assert_eq!(current(&mut receipts, async { "保存未确认" }).await, Some("保存未确认"));
+        s.finish(run, Ok(String::new()));
+        assert_eq!(current(&mut receipts, async { "还在运行" }).await, None);
+    }
 
     #[test]
     fn voice_starts_with_audio_only_and_can_observe() {
@@ -255,6 +334,10 @@ mod tests {
         assert!(session.duo.pending.as_ref().unwrap().details.contains(text));
         assert_eq!(body["messages"][3]["tool_call_id"], "edit");
         assert_eq!(body["messages"][4]["tool_call_id"], "read");
+        let exchanges = body["messages"].as_array().unwrap()[1..].to_vec();
+        set_context(&mut body, &json!({"phase":"done","receipt":{"app":"编辑器","result":"文件已保存"}}), true);
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("文件已保存"));
+        assert_eq!(body["messages"].as_array().unwrap()[1..], exchanges);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(in crate::live) struct Duo {
     next: u64,
     conversation: String,
     cancelled_through: u64,
+    pub(in crate::live::session) receipts: tokio::sync::watch::Sender<()>,
     pub(in crate::live::session) waiting: Option<(u64, oneshot::Sender<String>)>,
     pub(in crate::live::session) pending: Option<Pending>,
     pub(in crate::live::session) queue: VecDeque<Utterance>,
@@ -36,6 +37,14 @@ impl Duo {
         self.revision += 1;
         fact["id"] = json!(self.revision);
         self.facts.push(fact);
+    }
+
+    pub(in crate::live::session) fn record_receipt(&mut self, receipt: Value) {
+        // Keep every operation, but an identical last receipt leaves the chat input unchanged.
+        if !receipt.is_object() || self.facts.last().and_then(|r| r.get("工具回执")) != Some(&receipt) {
+            let _ = self.receipts.send(());
+        }
+        self.record(json!({"工具回执":receipt}));
     }
 
     fn selection(&mut self) -> Option<(u64, Vec<Value>)> {
@@ -87,8 +96,13 @@ impl Session {
     }
 
     pub(in crate::live) fn cancel_pending_voice(&mut self) {
+        self.cancel_voice_through(self.duo.next);
+    }
+
+    fn cancel_voice_through(&mut self, ticket: u64) {
         self.duo.pending = None;
-        self.duo.cancelled_through = self.duo.next;
+        self.duo.cancelled_through = ticket;
+        let _ = self.duo.receipts.send(());
     }
 
     pub(in crate::live) fn ask_user(&mut self, key: &str, question: &str) -> Option<oneshot::Receiver<String>> {
@@ -111,6 +125,18 @@ impl Session {
             json!({"task_id":u.operator.as_ref().map(|op|op.ticket), "用户原话":u.goal})
         ).collect::<Vec<_>>());
         context
+    }
+
+    // The transcript may already be in conversation. Keep this turn's original
+    // history and screen context while replacing the executor's snapshot.
+    fn refresh_chat(&self, context: &mut Value) {
+        let mut latest = self.chat_context();
+        for field in ["早先对话", "foreground", "桌面项目", "任务栏应用按钮"] {
+            if let Some(value) = context.get_mut(field) {
+                latest[field] = value.take();
+            }
+        }
+        *context = latest;
     }
 
     pub(super) fn working(&self) -> Option<u64> {
@@ -214,7 +240,13 @@ impl Session {
                 self.duo.record(json!({"操作端提问":question,"用户原话":text}));
                 return tx.send(text.to_owned()).is_ok();
             }
-            "stop" if self.working().is_some() => self.park(Phase::Cancelled),
+            "stop" if self.working().is_some() => {
+                // A later utterance can already be in chat or queued when stop returns.
+                self.cancel_voice_through(turn.ticket);
+                self.duo.queue.retain(|u| u.operator.as_ref().is_some_and(|op| op.ticket > turn.ticket));
+                self.park_current(Phase::Cancelled);
+                self.duo.record(json!({"用户原话":text,"调度回执":"已取消当前任务"}));
+            }
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
                     goal: text.to_owned(),
@@ -335,7 +367,7 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tools.push(tool("forward_user_answer_to_operator", &format!(
                 "将用户本句原话交给执行端，作为用户本人对「{q}」的答复。此工具不会发送助手说的话。")));
         }
-        "执行端正在工作，听不到本句。只有工具调用能转交用户原话或调整任务。"
+        "执行端没有收到本句。只有工具调用能转交用户原话或调整任务。"
     } else {
         "执行端也收到了用户原话，会自己看屏幕、决定如何操作。"
     };
@@ -357,16 +389,21 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
     let mut dispatched = false;
     for call in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
         let name = call["name"].as_str().unwrap_or_default();
-        let handled = !dispatched && if name == "add_details" && turn.working.is_some() {
-            call["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|args| args["task_id"].as_u64()).is_some_and(|id| s.add_details(id, text))
+        let target = match name {
+            "add_details" => call["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|args| args["task_id"].as_u64()),
+            "append" | "update" => Some(turn.ticket),
+            _ => turn.working,
+        };
+        let handled = !dispatched && if name == "add_details" {
+            turn.working.is_some() && target.is_some_and(|id| s.add_details(id, text))
         } else {
             s.control(turn, text, name)
         };
         dispatched |= handled;
         receipts.push(json!({"role":"tool","tool_call_id":call["call_id"],
-            "content":json!({"调度已受理":handled,"对应任务":turn.working}).to_string()}));
-        Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"applied":handled}));
+            "content":json!({"调度已受理":handled,"对应任务":target}).to_string()}));
+        Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"task_id":target,"applied":handled}));
     }
     let reply = crate::llm::clean_reply(&realtime::message_text(output));
     if !reply.trim().is_empty() {
@@ -585,7 +622,7 @@ impl Voice {
 
     pub(super) fn commit(&mut self, app: &AppHandle, session: u64, key: &VideoKey,
         frame: &mut OmniTurn, end_ms: Option<u64>) {
-        let Some((turn, mut context)) = self.turn.take() else { return };
+        let Some((turn, context)) = self.turn.take() else { return };
         let operator = self.stream.take();
         if let Some(tx) = &operator {
             let _ = tx.send(Input::Commit(OmniTurn {
@@ -595,20 +632,6 @@ impl Voice {
                 read: frame.read.take(),
                 ..Default::default()
             }));
-        }
-        // A previous utterance may have added a queued task while this one
-        // was being spoken. Keep the task and question heard at voice onset.
-        if turn.working.is_some() {
-            use tauri::Manager;
-            let service = app.state::<live::Service>();
-            let host = service.0.lock().unwrap();
-            if let Some(s) = &host.session && s.id == session && s.working() == turn.working
-                && s.duo.waiting.as_ref().map(|(id, _)| *id) == turn.question
-            {
-                let mut latest = s.chat_context();
-                latest["foreground"] = context["foreground"].take();
-                context = latest;
-            }
         }
         let (chat, rx) = oneshot::channel();
         self.pending.insert(frame.item.clone(), Transcription { turn, operator, chat });
@@ -736,6 +759,42 @@ mod tests {
     }
 
     #[test]
+    fn job_finishing_mid_sentence_is_visible_before_routing() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, mut run) = start(&mut s);
+        let turn = s.begin_duo();
+        let mut context = s.chat_context();
+        run.omni = false;
+        s.finish(run, Ok("已导出到报告目录".into()));
+        s.refresh_chat(&mut context);
+        assert_eq!(context["result"], "已导出到报告目录");
+        assert!(context["task_id"].is_null());
+        let settings = chat_settings(&context, turn.working.is_some());
+        let prompt = settings["session"]["instructions"].as_str().unwrap();
+        assert!(!prompt.contains("执行端正在工作") && !prompt.contains("执行端也收到了用户原话"));
+        assert!(s.control(turn, "再做一份英文版", "append"));
+        assert_eq!(s.poll().unwrap().goal, "再做一份英文版");
+    }
+
+    #[test]
+    fn new_receipt_keeps_the_original_turn_and_scene() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let turn = s.begin_duo();
+        let mut context = s.chat_context();
+        context["foreground"] = json!("编辑器");
+        context["桌面项目"] = json!(["会议笔记"]);
+        let earlier = context["早先对话"].clone();
+        transcript(&mut s, turn, "导出成功了吗");
+        s.step(&run.key, "导出", Some(false));
+        s.refresh_chat(&mut context);
+        assert_eq!(context["last_step"], "导出（未确认）");
+        assert_eq!(context["早先对话"], earlier);
+        assert_eq!(context["foreground"], "编辑器");
+        assert_eq!(context["桌面项目"], json!(["会议笔记"]));
+    }
+
+    #[test]
     fn operator_sees_current_advice_without_storing_it_as_history() {
         let mut s = Session::new(1, "桌面".into());
         let (_, run) = start(&mut s);
@@ -835,6 +894,31 @@ mod tests {
         assert!(s.poll().is_none());
         assert_eq!(s.microphone.as_deref(), Some("mic"));
         assert_eq!(s.view().phase, Some(Phase::Cancelled));
+    }
+
+    #[test]
+    fn stop_reply_leaves_later_chat_and_queued_work_intact() {
+        let mut s = Session::new(1, "桌面".into());
+        let (_, run) = start(&mut s);
+        let old = s.begin_duo();
+        assert!(s.control(old, "导出草稿", "append"));
+        let stop = s.begin_duo();
+        let later = s.begin_duo();
+        let speaking = s.begin_duo();
+        assert!(s.control(later, "打开日历", "append"));
+        assert!(s.control(stop, "先停一下", "stop"));
+        assert!(s.dispatch_ready(&run.key).is_err());
+        assert_eq!(s.duo.cancelled_through, stop.ticket);
+        assert!(speaking.ticket > s.duo.cancelled_through);
+        s.finish(run, Err("已停止".into()));
+        assert_eq!(s.poll().unwrap().goal, "打开日历");
+        let prior = s.running.as_ref().unwrap().facts.as_ref().unwrap();
+        assert_eq!(prior[0]["用户原话"], "打开画图");
+        assert_eq!(prior[1]["用户原话"], "先停一下");
+        assert_eq!(prior[1]["调度回执"], "已取消当前任务");
+        assert!(s.duo.queue.is_empty());
+        s.stop();
+        assert_eq!(s.duo.cancelled_through, speaking.ticket);
     }
 
     #[test]
@@ -991,8 +1075,10 @@ mod tests {
         assert!(s.control(ticket, "最后查车票", "append"));
         let mut add = |id, text| {
             let turn = s.begin_duo();
-            chat_result(&mut s, turn, text, &json!([{"type":"function_call","name":"add_details",
+            let (_, receipts) = chat_result(&mut s, turn, text, &json!([{"type":"function_call","name":"add_details",
                 "arguments":json!({"task_id":id,"details":"模型的改写"}).to_string()}]));
+            let receipt: Value = serde_json::from_str(receipts[0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(receipt["对应任务"], id);
         };
         add(ticket.ticket, "周六的");
         add(photo.ticket, "要横版的");
