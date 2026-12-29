@@ -57,11 +57,10 @@ impl ClickFrame {
     }
 
     // A reply can contain multiple clicks. Resumed steps already own their original frame.
-    pub(crate) fn bind(self, calls: &mut [crate::live::realtime::DirectCall]) {
-        let frame = Arc::new(self);
+    pub(crate) fn bind(self: &Arc<Self>, calls: &mut [crate::live::realtime::DirectCall]) {
         for call in calls {
             if call.has_coordinates() && call.source.is_none() {
-                call.source = Some(frame.clone());
+                call.source = Some(self.clone());
             }
         }
     }

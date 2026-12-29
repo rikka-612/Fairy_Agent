@@ -4,7 +4,8 @@ use crate::computer::OmniDesktop;
 #[cfg(any(windows, target_os = "macos"))]
 use tauri::Manager;
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use super::duo::{Command, Lines, MAX_ACTIONS};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
@@ -306,9 +307,9 @@ impl Socket {
         self.write(&json!({"type":"response.create"})).await
     }
 
-    pub(super) async fn visual_response(&mut self) -> Result<Value, String> {
+    async fn visual_event(&mut self) -> Result<Value, String> {
         loop {
-            let mut event = self.next().await?;
+            let event = self.next().await?;
             match event["type"].as_str() {
                 Some("conversation.item.created") if self.isolated => {
                     if let Some(id) = event["item"]["id"].as_str() { self.items.push(id.to_owned()); }
@@ -317,12 +318,65 @@ impl Socket {
                     self.frame_id = event["item"]["id"].as_str().map(str::to_owned);
                 }
                 Some("error") => return Err(format!("千问实时接口：{}", event["error"]["message"])),
-                Some("response.done") => {
-                    self.frame_notices.clear();
-                    return Ok(event["response"].take());
-                }
+                Some("response.done" | "response.text.delta" | "response.text.done") => return Ok(event),
                 _ => {}
             }
+        }
+    }
+
+    pub(super) async fn visual_response(&mut self) -> Result<Value, String> {
+        loop {
+            let mut event = self.visual_event().await?;
+            if event["type"] == "response.done" {
+                self.frame_notices.clear();
+                return Ok(event["response"].take());
+            }
+        }
+    }
+
+    // Keep reading while the desktop is busy clicking or waiting. A cancelled
+    // response owns its socket until it is dropped; no late delta can escape.
+    pub(super) fn actions(mut self, end: &'static str, record: impl FnOnce(&Value) + Send + 'static) -> ActionStream {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (updates, mut settings) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut lines = Lines::default();
+            loop {
+                let event = tokio::select! {
+                    event = self.visual_event() => event?,
+                    Some(update) = settings.recv() => {
+                        self.update_visual(&update).await?;
+                        continue;
+                    }
+                };
+                if event["type"] == "response.done" {
+                    record(&event["response"]);
+                    if event["response"]["status"] != "completed" {
+                        return Err(format!("操作模型响应失败：{}", event["response"]["status"]));
+                    }
+                    for step in lines.feed(&event, end)? { let _ = tx.send(step); }
+                    self.frame_notices.clear();
+                    return Ok(Some(self));
+                }
+                let steps = match lines.feed(&event, end) {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        record(&json!({"status":"parse_error","output":[event]}));
+                        return Err(error);
+                    }
+                };
+                for step in steps { let _ = tx.send(step); }
+                if lines.full() {
+                    self.write(&json!({"type":"response.cancel"})).await?;
+                    record(&json!({"status":"action_limit","output":[{"type":"message","content":[{"text":lines.text()}]}]}));
+                    return Ok(None);
+                }
+            }
+        });
+        ActionStream {
+            rx, task: Some(task), updates, socket: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            source: None,
         }
     }
 
@@ -483,6 +537,32 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
     let mut call = desktop_call(name, params)?.ok_or("未知的桌面动作")?;
     call.executor_pixels = call.args["x"].is_number();
     Ok((condition, call))
+}
+
+pub(crate) struct ActionStream {
+    rx: mpsc::UnboundedReceiver<Command>,
+    task: Option<tokio::task::JoinHandle<Result<Option<Socket>, String>>>,
+    updates: mpsc::UnboundedSender<Value>,
+    pub(crate) socket: Option<Socket>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) source: Option<std::sync::Arc<crate::computer::live_vision::ClickFrame>>,
+}
+
+impl ActionStream {
+    pub(super) async fn next(&mut self) -> Result<Option<Command>, String> {
+        if let Some(command) = self.rx.recv().await { return Ok(Some(command)); }
+        if let Some(task) = &mut self.task {
+            self.socket = task.await.map_err(|e| e.to_string())??;
+            self.task = None;
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for ActionStream {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task { task.abort(); }
+    }
 }
 
 pub(crate) struct DirectCall {
@@ -1019,28 +1099,81 @@ pub(crate) struct DirectPlan {
 
 #[cfg(any(windows, target_os = "macos"))]
 impl DirectPlan {
-    pub(crate) async fn apply(&mut self, app: &tauri::AppHandle, key: &str,
+    // Frame zero is the initial utterance. Later frames can carry unsent
+    // steps from an interrupted plan; only resumeplan releases those steps.
+    pub(crate) async fn drive(&mut self, app: &tauri::AppHandle, key: &str,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, goal: &str,
-        desktop: &mut OmniDesktop<'_>, frame: usize) -> Result<Option<String>, String> {
-        use crate::live;
-        while let Some(call) = self.calls.front_mut() {
-            live::wait_dispatch(app, key).await?;
-            if live::plan_changed(app, key) { break; }
-            if let Some(plan) = &mut desktop.parallel {
-                if let Some(reason) = plan.collect(live::Trace::run(Some(key))).await {
-                    return Ok(Some(reason));
+        desktop: &mut OmniDesktop<'_>, frame: usize, mut stream: Option<&mut ActionStream>,
+        mut context: Option<(&mut Value, &str)>) -> Result<Option<Report>, String> {
+        use crate::{computer::until_stopped, live};
+        let trace = live::Trace::run(Some(key));
+        let mut sent = 0;
+        let mut execute = frame == 0;
+        let observed = if frame == 0 { self.observed } else { desktop.target };
+        'stream: loop {
+            while execute && let Some(call) = self.calls.front_mut() {
+                live::wait_dispatch(app, key).await?;
+                if live::plan_changed(app, key) { break 'stream; }
+                if let Some(plan) = &mut desktop.parallel {
+                    if let Some(reason) = plan.collect(trace).await { return Ok(Some(Report::transfer(reason))); }
+                    if plan.review_plan { break 'stream; }
                 }
-                if plan.review_plan { break; }
+                match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
+                    Applied::Takeover(reason) => return Ok(Some(Report::transfer(reason))),
+                    Applied::Failed(_) => {
+                        self.calls.pop_front();
+                        if live::plan_changed(app, key) { break 'stream; }
+                        self.calls.clear();
+                        return Ok(None);
+                    }
+                    Applied::Done(_) => { self.calls.pop_front(); sent += 1; }
+                    Applied::Interrupted => break 'stream,
+                }
             }
-            match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
-                Applied::Takeover(reason) => return Ok(Some(reason)),
-                Applied::Failed(_) => {
-                    self.calls.pop_front();
-                    if !live::plan_changed(app, key) { self.calls.clear(); }
-                    break;
+            let Some(reader) = stream.as_deref_mut() else { return Ok(None) };
+            let step = tokio::select! {
+                biased;
+                _ = until_stopped(stop) => return Err("已停止".into()),
+                _ = live::until_plan_change(app, key) => break,
+                decision = async { desktop.parallel.as_mut().unwrap().receive(trace).await }, if desktop.parallel.is_some() => {
+                    if let Some(reason) = decision { return Ok(Some(Report::transfer(reason))); }
+                    let plan = desktop.parallel.as_mut().unwrap();
+                    if plan.review_plan { break; }
+                    if let Some((state, jpeg)) = &mut context {
+                        add_user_context(&app.state::<live::Service>(), key, state);
+                        plan.share(app, key, state, jpeg, frame);
+                        if reader.updates.send(super::duo::working_settings(state, goal)).is_ok() {
+                            trace_plan(trace, state, "context_update");
+                        }
+                    }
+                    continue;
                 }
-                Applied::Done(_) => { self.calls.pop_front(); }
-                Applied::Interrupted => break,
+                step = reader.next() => step?,
+            };
+            match step {
+                None => return Ok(None),
+                Some(Command::End) if sent == 0 && frame != 0 => return Ok(Some(Report::default())),
+                Some(Command::End) => continue,
+                Some(Command::Prior(_)) => return Err("补充的任务编号不在首轮".into()),
+                Some(Command::Resume) => {
+                    if self.calls.is_empty() { return Err("没有待继续的操作".into()); }
+                    trace.event("plan_resumed", json!({"remaining":self.calls.len()}));
+                }
+                Some(Command::Step(mut call)) => {
+                    if sent == MAX_ACTIONS { return Ok(None); }
+                    self.observed = observed;
+                    if let Some(source) = &reader.source { source.bind(std::slice::from_mut(&mut call)); }
+                    self.calls = [call].into();
+                }
+            }
+            execute = true;
+        }
+        // While input was in flight the reader may already have decoded more
+        // steps. Include them in the interrupted plan, never dispatch them here.
+        if execute && let Some(reader) = stream {
+            while sent + self.calls.len() < MAX_ACTIONS && let Ok(Command::Step(mut call)) = reader.rx.try_recv() {
+                if let Some(source) = &reader.source { source.bind(std::slice::from_mut(&mut call)); }
+                self.calls.push_back(call);
             }
         }
         Ok(None)
@@ -1208,15 +1341,35 @@ pub(crate) async fn local(
         );
         let mut read = pixels.map(|start_controls| start_controls(std::mem::take(&mut image)));
         if !reuse { connecting = preconnect(token); }
+        let run = key.to_owned();
+        let model = token.model.id();
+        let record = move |response: &Value| {
+            live::Trace::run(Some(&run)).record(
+                "omni_frame_response",
+                json!({"model":model,"index":frame_index,"status":response["status"],"response":response["id"],
+                    "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],
+                    "response_ms":sent.elapsed().as_millis(),"duration_ms":start.elapsed().as_millis(),
+                    "usage":response["usage"]}),
+                || json!({"output":response["output"]}),
+            );
+        };
+        if operator {
+            let mut stream = session.take().unwrap().actions("finish", record);
+            stream.source = source.map(std::sync::Arc::new);
+            if let Some(report) = pending.drive(app, key, stop, goal, desktop, frame_index, Some(&mut stream),
+                Some((&mut state, &image))).await? {
+                return Ok(report);
+            }
+            session = stream.socket.take();
+            if session.is_none() { connecting = preconnect(token); }
+            continue;
+        }
         let response = loop {
             tokio::select! {
                 biased;
                 _ = until_stopped(stop) => return Err("已停止".into()),
-                _ = live::until_plan_change(app, key), if operator || delegated.is_some() => {
-                    if delegated.is_some() { return Err("用户补充了要求，条件动作未发送".into()); }
-                    session = None;
-                    connecting = preconnect(token);
-                    continue 'frames;
+                _ = live::until_plan_change(app, key), if delegated.is_some() => {
+                    return Err("用户补充了要求，条件动作未发送".into());
                 }
                 decision = async { desktop.parallel.as_mut().unwrap().receive(trace).await }, if desktop.parallel.is_some() => {
                     if let Some(reason) = decision {
@@ -1232,7 +1385,6 @@ pub(crate) async fn local(
                     // The visual turn may already contain progress newer than this draft.
                     // Reuse its captured frame without waiting for another model response.
                     let jpeg = read.as_ref().map_or(&image, |r| &r.jpeg);
-                    if operator { add_user_context(&app.state::<live::Service>(), key, &mut state); }
                     plan.share(app, key, &mut state, jpeg, frame_index);
                     if socket.update_visual(&frame_settings(&state)).await? {
                         trace_plan(trace, &state, "context_update");
@@ -1242,14 +1394,7 @@ pub(crate) async fn local(
             }
         };
         if !reuse { session = None; }
-        trace.record(
-            "omni_frame_response",
-            json!({"model":token.model.id(),"index":frame_index,"status":response["status"],"response":response["id"],
-                "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],
-                "response_ms":sent.elapsed().as_millis(),"duration_ms":start.elapsed().as_millis(),
-                "usage":response["usage"]}),
-            || json!({"output":response["output"]}),
-        );
+        record(&response);
         if response["status"] != "completed" {
             return Err(format!("实时画面响应未完成：{}", response["status_details"]));
         }
@@ -1264,24 +1409,6 @@ pub(crate) async fn local(
                 Applied::Interrupted => Err("用户补充了要求，条件动作未发送".into()),
                 Applied::Takeover(reason) => Ok(Report::transfer(reason)),
             };
-        }
-        if operator {
-            if live::plan_changed(app, key) { continue; }
-            let remaining = pending.calls.len();
-            let Some(mut calls) = super::duo::plan_actions(&response["output"], "finish", &mut pending.calls)? else {
-                return Ok(Report::default());
-            };
-            if remaining > 0 && pending.calls.is_empty() {
-                trace.event("plan_resumed", json!({"remaining":remaining}));
-            } else {
-                pending.observed = Some(target);
-            }
-            if let Some(frame) = source { frame.bind(&mut calls); }
-            pending.calls = calls.into();
-            if let Some(reason) = pending.apply(app, key, stop, goal, desktop, frame_index).await? {
-                return Ok(Report::transfer(reason));
-            }
-            continue;
         }
         let inputs = desktop.history.len();
         if let Some(result) = final_message(&response["output"]) {
@@ -1662,6 +1789,77 @@ mod tests {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn operator_stream_cancels_on_third_action_while_second_waits_in_queue() {
+        use futures_util::SinkExt;
+        let (socket, mut api) = visual_pair(false).await;
+        let mut stream = socket.actions("finish", |response| assert_eq!(response["status"], "action_limit"));
+        let delta = |s: &str| Message::Text(json!({"type":"response.text.delta","delta":s}).to_string());
+        api.send(delta("click 130 456\nwa")).await.unwrap();
+        let Some(Command::Step(first)) = stream.next().await.unwrap() else { panic!() };
+        assert_eq!(first.args, json!({"x":130,"y":456}));
+        api.send(delta("it 3000\nclick 467 678\nwait 99\nclick 111 333\nwait")).await.unwrap();
+        let cancel = tokio::time::timeout(std::time::Duration::from_secs(2), read_event(&mut api)).await.unwrap();
+        assert_eq!(cancel["type"], "response.cancel");
+        for expected in ["wait", "click"] {
+            let Some(Command::Step(step)) = stream.next().await.unwrap() else { panic!() };
+            assert_eq!(step.name, expected);
+        }
+        assert!(stream.next().await.unwrap().is_none());
+        assert!(stream.socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn operator_stream_keeps_the_valid_prefix_and_surfaces_a_broken_tail() {
+        use futures_util::SinkExt;
+        let (socket, mut api) = visual_pair(false).await;
+        let mut stream = socket.actions("finish", |response| assert_eq!(response["status"], "parse_error"));
+        for event in [
+            json!({"type":"response.text.delta","delta":"click 27 84\nwait"}),
+            json!({"type":"response.text.done","text":"click 27 84\nwait"}),
+        ] {
+            api.send(Message::Text(event.to_string())).await.unwrap();
+        }
+        assert!(matches!(stream.next().await, Ok(Some(Command::Step(_)))));
+        assert!(stream.next().await.is_err());
+        assert!(stream.socket.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_an_interrupted_operator_stops_the_reader() {
+        use futures_util::StreamExt;
+        let (socket, mut api) = visual_pair(false).await;
+        let reader = socket.actions("finish", |_| panic!("interrupted turn completed"));
+        tokio::task::yield_now().await;
+        drop(reader);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), api.next()).await.unwrap();
+        assert!(!matches!(closed, Some(Ok(Message::Text(_)))));
+    }
+
+    #[tokio::test]
+    async fn first_turn_reuses_socket_without_replaying_final_text() {
+        use futures_util::SinkExt;
+        let (mut socket, mut api) = visual_pair(false).await;
+        socket.isolate();
+        let mut stream = socket.actions("ignore", |_| {});
+        let text = "click 130 456\nwait 30";
+        for event in [
+            json!({"type":"conversation.item.created","item":{"id":"first"}}),
+            json!({"type":"response.text.delta","delta":text}),
+            json!({"type":"response.text.done","text":text}),
+            json!({"type":"response.done","response":{"status":"completed",
+                "output":[{"type":"message","content":[{"text":text}]}]}}),
+        ] {
+            api.send(Message::Text(event.to_string())).await.unwrap();
+        }
+        for expected in ["click", "wait"] {
+            let Some(Command::Step(step)) = stream.next().await.unwrap() else { panic!() };
+            assert_eq!(step.name, expected);
+        }
+        assert!(stream.next().await.unwrap().is_none());
+        assert_eq!(stream.socket.as_ref().unwrap().items, ["first"]);
     }
 
     #[tokio::test]

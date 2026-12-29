@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>栗子农场 · 打地鼠</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;background:#ffefce;color:#452618;display:grid;place-items:center;
+ font:700 clamp(14px,2.4vmin,22px)/1.4 "Microsoft YaHei",sans-serif;user-select:none;touch-action:manipulation}
+main{width:min(96vw,118dvh,1250px);padding:2vmin}
+header,.stat,footer{display:flex;align-items:center;gap:2vmin}
+header,footer{justify-content:space-between;padding:0 1vmin 2vmin}
+h1{font-size:5vmin;letter-spacing:.05em;margin:0;line-height:1.2}
+small{display:block;font-size:1.8vmin;color:#91512b;letter-spacing:.25em}
+.stat{background:#fffaf0;border:3px solid #642f1c;border-radius:3vmin;padding:1vmin 2vmin;
+ font-variant-numeric:tabular-nums;color:#784128}
+b{font-size:3.6vmin;line-height:1.1;color:#452618;min-width:1.3em;text-align:center}
+#score{color:#b93521}
+#meadow{position:relative;display:grid;grid-template-columns:repeat(3,1fr);padding:2vmin 3.5vmin 3.5vmin;
+ background:radial-gradient(ellipse at 30% 47%,#afd966 0 2px,transparent 3px) 0 0/38px 33px,
+ linear-gradient(#bedf75,#8ac656);border:solid .7vmin #612e20;border-radius:5vmin;
+ box-shadow:inset 0 1vmin #d7eb90,inset 0 -1.4vmin #73a749,0 .9vmin #b95f2e,0 1.4vmin #612e20}
+.hole{position:relative;height:min(21dvh,18vw,225px);display:grid;justify-items:center;align-items:end}
+.hole:before{content:"";position:absolute;bottom:2%;width:66%;height:34%;border-radius:50%;
+ background:#4d291f;box-shadow:inset 0 1.2vmin #371d18,0 0 0 .85vmin #ab6737,0 .9vmin 0 .8vmin #7e4725,0 1.5vmin 0 .75vmin #ccdf66}
+.hole:after{content:"";position:absolute;bottom:10%;left:8%;border-radius:100% 0;width:4%;height:12%;
+ transform:rotate(-35deg);background:#558b35;box-shadow:.9vmin .55vmin #71a538}
+.mole{position:relative;display:none;height:94%;aspect-ratio:1;bottom:4%;cursor:crosshair}
+.up .mole{display:block}
+.mole svg{position:absolute;width:100%;height:100%;pointer-events:none}
+footer{padding:3vmin 1vmin 0;font-size:2.2vmin;color:#784128}
+button,select{font:inherit;border:3px solid #612e20;border-radius:1.5vmin;padding:.5em 1em;background:#fffbec;color:inherit;cursor:pointer}
+button{background:#ffcc43;box-shadow:0 .45vmin #8a3b19}
+button:active{transform:translateY(.35vmin);box-shadow:none}
+#panel{position:absolute;inset:0;display:grid;place-content:center;text-align:center;
+ background:#314c2f61;border-radius:4vmin}
+#panel[hidden]{display:none}
+section{background:#fff4d8;border:4px solid #612e20;border-radius:3vmin;padding:3vmin 4vmin;box-shadow:0 .8vmin #612e20}
+h2{font-size:4vmin;margin:0 0 2vmin}
+#result:not(:empty){margin:0 0 2vmin;font-size:.9em;color:#784128}
+@media (orientation:portrait){.hole{height:26vw}.stat{font-size:3vmin;padding:1.5vmin;gap:1.1vmin}footer{font-size:3vmin}}
+</style>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="critter" viewBox="0 0 160 160">
+ <g stroke="#472114" stroke-width="5" stroke-linejoin="round">
+  <circle cx="32" cy="42" r="18" fill="#cd803d"/><circle cx="128" cy="42" r="18" fill="#cd803d"/>
+  <circle cx="32" cy="42" r="9" fill="#f79172"/><circle cx="128" cy="42" r="9" fill="#f79172"/>
+  <path fill="#b86430" d="M17 121Q10 35 61 21L55 10Q72 8 81 16L91 6L96 20Q149 31 143 121Q140 148 80 148T17 121Z"/>
+  <path fill="#e18b3e" stroke="none" d="M26 75Q26 23 79 23T135 75Q79 45 26 75Z"/>
+  <ellipse cx="80" cy="105" rx="48" ry="35" fill="#ffe0a6" stroke="none"/>
+  <path fill="white" d="M67 100H93V119Q80 126 67 119ZM80 105V119" stroke-width="3"/>
+  <path fill="#55241a" d="M64 84Q80 74 96 84Q97 98 80 100Q63 98 64 84Z"/>
+  <path d="M80 99Q71 110 59 100M80 99Q89 110 101 100" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+  <g stroke="none" fill="#291817">
+   <ellipse cx="50" cy="65" rx="10" ry="14"/><ellipse cx="110" cy="65" rx="10" ry="14"/>
+   <g fill="#fff"><circle cx="47" cy="60" r="4"/><circle cx="107" cy="60" r="4"/><ellipse cx="75" cy="86" rx="5" ry="2.5"/></g>
+   <g fill="#ff9370"><ellipse cx="33" cy="85" rx="10" ry="6"/><ellipse cx="127" cy="85" rx="10" ry="6"/></g>
+  </g>
+  <g fill="#ffb078" stroke-width="4">
+   <path d="M5 135Q19 107 47 123Q66 140 44 150L16 148Q4 148 5 135ZM21 148L25 136M34 149L37 137"/>
+   <path d="M155 135Q141 107 113 123Q94 140 116 150L144 148Q156 148 155 135ZM139 148L135 136M126 149L123 137"/>
+  </g>
+ </g>
+</symbol>
+</svg>
+<main>
+<header><h1><small>栗子农场</small>打地鼠</h1><div class="stat">命中 <b id="score">0</b> 进度 <b id="progress"></b></div></header>
+<div id="meadow">
+<div id="panel"><section><h2 id="title">地鼠出没！</h2>
+<div id="result"></div>
+<select id="speed" aria-label="每只地鼠停留时间"></select> <button id="play">开始游戏</button></section></div>
+</div>
+<footer><span>地鼠冒头时，点它！</span><span id="pace"></span></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const total = Number(params.get('n')) || 18;
+const ms = Number(params.get('ms')) || 1500;
+for (const n of new Set([3000,2500,2000,1500,1000,750,500,ms])) {
+  $('speed').add(new Option(n / 1000 + ' 秒', n, false, n === ms));
+}
+const holes = Array.from({length:9}, () => {
+  const hole = document.createElement('div');
+  hole.className = 'hole';
+  hole.innerHTML = '<div class="mole"><svg><use href="#critter"/></svg></div>';
+  $('meadow').insertBefore(hole, $('panel'));
+  return hole;
+});
+let hit, current, turn, delay, running = false;
+const events = [];
+const log = (kind, info={}) => events.push({kind, t:performance.timeOrigin+performance.now(), turn, current, ...info});
+function start() {
+  if (running) return;
+  events.length = 0;
+  running = true;
+  hit = turn = 0;
+  current = -1;
+  delay = Number($('speed').value);
+  $('score').textContent = 0;
+  $('panel').hidden = true;
+  $('pace').textContent = delay / 1000 + ' 秒 / 只';
+  let seed = Number(params.get('seed')) || Math.floor(Math.random()*4294967296);
+  log('start',{seed, delay, total});
+  function next() {
+    if (current >= 0) holes[current].classList.remove('up');
+    if (turn === total) {
+      running = false;
+      log('end',{hit});
+      $('title').textContent = '命中 ' + hit + ' / ' + total;
+      $('result').textContent = '这局没有命中';
+      if (hit) {
+        const spawns = events.filter(e => e.kind === 'spawn');
+        const times = events.filter(e => e.ok).map(e => e.t - spawns[e.turn-1].t).sort((a,b) => a-b);
+        const middle = Math.floor(hit/2);
+        const median = hit % 2 ? times[middle] : (times[middle-1]+times[middle])/2;
+        $('result').textContent = '出现到命中 · 中位数 ' + Math.round(median) + ' 毫秒';
+      }
+      $('play').textContent = '再来一局';
+      $('panel').hidden = false;
+      return;
+    }
+    seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+    const pick = Math.floor(seed / 4294967296 * (turn ? 8 : 9));
+    current = turn && pick >= current ? pick+1 : pick;
+    turn++;
+    $('progress').textContent = turn + ' / ' + total;
+    holes[current].classList.add('up');
+    const {x,y,width,height} = holes[current].firstChild.getBoundingClientRect();
+    log('spawn',{x,y,width,height,focused:document.hasFocus()});
+    const deadline = performance.now() + delay;
+    function tick(now) {
+      if (now < deadline) requestAnimationFrame(tick);
+      else next();
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(next);
+}
+document.addEventListener('pointerdown', e => {
+  if (!running || !turn || e.button !== 0) return;
+  const ok = e.target === holes[current].firstChild;
+  log('tap',{ok,x:e.clientX,y:e.clientY,trusted:e.isTrusted});
+  if (ok) {
+    holes[current].classList.remove('up');
+    $('score').textContent = ++hit;
+  }
+});
+$('progress').textContent = '0 / ' + total;
+$('play').onclick = start;
+window.game = {start,events};
+</script>
+</html>

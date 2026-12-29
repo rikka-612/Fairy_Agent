@@ -59,7 +59,7 @@ pub(crate) struct Operator {
     // ticket orders speech and cancellation. A later turn can edit an older task.
     pub ticket: u64,
     pub task_id: u64,
-    pub socket: Option<speech::realtime::Socket>,
+    pub stream: Option<speech::realtime::ActionStream>,
     pub review: bool,
 }
 
@@ -67,7 +67,7 @@ impl Utterance {
     fn supplement(task_id: u64, ticket: u64, goal: String) -> Self {
         Self {
             goal,
-            operator: Some(Operator { ticket, task_id, socket: None, review: false }),
+            operator: Some(Operator { ticket, task_id, stream: None, review: false }),
             ..Default::default()
         }
     }

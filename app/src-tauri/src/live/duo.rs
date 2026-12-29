@@ -82,6 +82,7 @@ impl Duo {
 #[derive(Clone, Copy)]
 struct Turn {
     ticket: u64,
+    can_reference: bool,
     // None means both models heard this turn, even if the first action
     // finished before the conversation responded.
     working: Option<u64>,
@@ -154,6 +155,7 @@ impl Session {
     fn begin_duo(&mut self) -> Turn {
         self.duo.next += 1;
         let turn = Turn { ticket: self.duo.next, working: self.working(),
+            can_reference: self.duo.compacted != 0 || has_history(&self.duo.facts),
             question: self.duo.waiting.as_ref().map(|(id, _)| *id) };
         if turn.working.is_none() {
             self.duo.pending = Some(Pending { ticket: turn.ticket, text: None, details: String::new() });
@@ -173,7 +175,7 @@ impl Session {
         target: Option<crate::computer::WindowTarget>,
         prior: Option<u64>,
         calls: Vec<DirectCall>,
-        socket: Option<Socket>,
+        stream: Option<realtime::ActionStream>,
     ) {
         if !self.duo.pending.as_ref().is_some_and(|p| p.ticket == turn.ticket) {
             return;
@@ -206,7 +208,7 @@ impl Session {
             goal,
             window: target,
             direct: calls,
-            operator: Some(Operator { ticket: turn.ticket, task_id, socket, review }),
+            operator: Some(Operator { ticket: turn.ticket, task_id, stream, review }),
             ..Default::default()
         });
     }
@@ -229,7 +231,7 @@ impl Session {
                 self.duo.pending = None;
                 self.duo.record(json!({"task_id":id,"话次":id,"用户原话":original}));
                 self.submit(Utterance {
-                    goal, operator: Some(Operator { ticket: id, task_id: id, socket: None, review: true }),
+                    goal, operator: Some(Operator { ticket: id, task_id: id, stream: None, review: true }),
                     ..Default::default()
                 });
             }
@@ -278,7 +280,7 @@ impl Session {
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
                     goal: text.to_owned(),
-                    operator: Some(Operator { ticket: turn.ticket, task_id: turn.ticket, socket: None, review: false }),
+                    operator: Some(Operator { ticket: turn.ticket, task_id: turn.ticket, stream: None, review: false }),
                     ..Default::default()
                 };
                 if name == "update" {
@@ -321,15 +323,20 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
              会话记录包含历史摘要和后续原始记录，话次是说话顺序。本轮所指的对象可能在当前画面里，也可能在早先的任务中。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。click 的 x、y 是目标中心坐标。\n\
+             每轮最多 {MAX_ACTIONS} 个动作。每行写完即执行，达到上限后看新画面继续。\n\
              动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
         ),
         Value::Null,
     )
 }
 
+fn has_history(facts: &[Value]) -> bool {
+    facts.iter().any(|f| f["task_id"].is_number() || f["摘要"].is_string())
+}
+
 pub(super) fn first_settings(context: &Value, facts: &[Value]) -> Value {
     let mut lines = vec![format!("会话记录　{}", json!(facts))];
-    if facts.iter().any(|f| f["task_id"].is_number() || f["摘要"].is_string()) {
+    if has_history(facts) {
         lines.push(short::describe(&tool("add_details", "将本句原话补充到此前记录中 task_id 对应的任务。可以和本轮操作一起返回。")));
     }
     if let Some(front) = context["foreground"].as_str() {
@@ -362,49 +369,108 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     operator_settings(lines.join("\n"), false, state.get("未发送步骤").is_some())
 }
 
+pub(super) const MAX_ACTIONS: usize = 3;
+
+pub(super) enum Command {
+    Step(DirectCall),
+    Resume,
+    Prior(u64),
+    End,
+}
+
+fn command(name: &str, call: Result<Option<DirectCall>, String>, end: &str) -> Result<Command, String> {
+    if name == end {
+        Ok(Command::End)
+    } else if name == "resumeplan" {
+        Ok(Command::Resume)
+    } else {
+        Ok(Command::Step(call?.ok_or("操作模型返回了未知指令")?))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Lines {
+    text: String,
+    consumed: usize,
+    count: usize,
+}
+
+impl Lines {
+    // A delta can end in the middle of a coordinate or a quoted string.
+    // Only a line boundary or the final text seals the last argument.
+    pub(super) fn feed(&mut self, event: &Value, end: &str) -> Result<Vec<Command>, String> {
+        let mut ready = Vec::new();
+        match event["type"].as_str() {
+            Some("response.text.delta") => self.text.push_str(event["delta"].as_str().unwrap_or_default()),
+            Some("response.text.done") => {
+                if let Some(text) = event["text"].as_str() { self.text = text.to_owned(); }
+            }
+            Some("response.done") => {
+                let output = &event["response"]["output"];
+                if self.count == 0 {
+                    for item in output.as_array().into_iter().flatten()
+                        .filter(|v| v["type"] == "function_call").take(MAX_ACTIONS) {
+                        ready.push(command(item["name"].as_str().unwrap_or_default(), realtime::direct_call(item), end)?);
+                    }
+                    if !ready.is_empty() { return Ok(ready); }
+                }
+                let text = realtime::message_text(output);
+                if !text.is_empty() { self.text = text; }
+            }
+            _ => return Ok(ready),
+        }
+        let final_text = event["type"] != "response.text.delta";
+        while self.count < MAX_ACTIONS {
+            let rest = self.text.get(self.consumed..).ok_or("操作模型的流式指令与最终文本不一致")?;
+            let (name, args, tail) = match short::next(rest, final_text) {
+                Ok(Some(step)) => step,
+                Ok(None) => break,
+                Err(_) if !final_text => break, // the next delta can complete this token
+                Err(error) => return Err(error),
+            };
+            let step = if name == "add_details" && end == "ignore" {
+                Command::Prior(args["task_id"].as_u64().ok_or("缺少补充的任务编号")?)
+            } else {
+                command(name, realtime::action(name, &args), end)?
+            };
+            self.consumed = self.text.len() - tail.len();
+            self.count += 1;
+            ready.push(step);
+        }
+        if self.count == 0 && event["type"] == "response.done" {
+            return Err("操作模型没有返回操作指令。".into());
+        }
+        Ok(ready)
+    }
+
+    pub(super) fn full(&self) -> bool { self.count == MAX_ACTIONS }
+    pub(super) fn text(&self) -> &str { &self.text[..self.consumed] }
+}
+
 #[cfg(test)]
 fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
     plan_actions(output, end, &mut VecDeque::new())
 }
 
-pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -> Result<Option<Vec<DirectCall>>, String> {
+#[cfg(test)]
+fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -> Result<Option<Vec<DirectCall>>, String> {
     read_actions(output, end, pending, &mut None)
 }
 
+#[cfg(test)]
 fn read_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>, prior: &mut Option<u64>) -> Result<Option<Vec<DirectCall>>, String> {
     let mut calls = vec![];
-    let mut ended = false;
-    let mut commands = output.as_array().into_iter().flatten()
-        .filter(|item| item["type"] == "function_call")
-        .map(|item| (item["name"].as_str().unwrap_or_default(), realtime::direct_call(item)))
-        .collect::<Vec<_>>();
-    let text;
-    if commands.is_empty() {
-        text = realtime::message_text(output);
-        for (name, args) in short::parse(&text)? {
-            if name == "add_details" && end == "ignore" {
-                *prior = Some(args["task_id"].as_u64().ok_or("缺少补充的任务编号")?);
-                continue;
-            }
-            commands.push((name, realtime::action(name, &args)));
+    let steps = Lines::default().feed(&json!({"type":"response.done","response":{"output":output}}), end)?;
+    for step in steps {
+        match step {
+            Command::Step(call) => calls.push(call),
+            Command::End => (),
+            Command::Prior(id) => *prior = Some(id),
+            Command::Resume if !pending.is_empty() => calls.extend(pending.drain(..)),
+            Command::Resume => return Err("没有待继续的操作".into()),
         }
     }
-    for (name, call) in commands {
-        if name == end {
-            ended = true;
-        } else if name == "resumeplan" && !pending.is_empty() {
-            calls.extend(pending.drain(..));
-        } else {
-            calls.push(call?.ok_or("操作模型返回了未知指令")?);
-        }
-    }
-    if !calls.is_empty() || prior.is_some() {
-        return Ok(Some(calls));
-    }
-    if ended {
-        return Ok(None);
-    }
-    Err("操作模型没有返回操作指令。".into())
+    Ok((!calls.is_empty() || prior.is_some()).then_some(calls))
 }
 
 pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
@@ -493,31 +559,45 @@ fn transcript(s: &mut Session, turn: Turn, text: &str) {
     }
 }
 
-fn apply_first(
+fn first_stream(socket: Socket, session: u64, turn: Turn, stopped: Option<Instant>) -> realtime::ActionStream {
+    socket.actions("ignore", move |response| {
+        Trace::session(session).request(turn.ticket).record(
+            "operator_response",
+            json!({"status":response["status"],
+                "after_speech_ms":stopped.map(|at| at.elapsed().as_millis()),"usage":response["usage"]}),
+            || json!({"output":response["output"]}),
+        );
+    })
+}
+
+async fn apply_first(
     app: &AppHandle,
     session: u64,
     turn: Turn,
     text: String,
     frame: OmniTurn,
-    socket: Socket,
-    response: Value,
+    mut stream: realtime::ActionStream,
 ) -> Result<(), String> {
-    let log = Trace::session(session).request(turn.ticket);
-    log.record(
-        "operator_response",
-        json!({"status":response["status"],
-        "after_speech_ms":frame.stopped.map(|at| at.elapsed().as_millis()),"usage":response["usage"]}),
-        || json!({"output":response["output"]}),
-    );
-    if response["status"] != "completed" {
-        return Err(format!("操作模型响应失败：{}", response["status"]));
-    }
     let mut prior = None;
-    let mut calls = read_actions(&response["output"], "ignore", &mut VecDeque::new(), &mut prior)?.unwrap_or_default();
+    let mut calls = Vec::new();
+    while let Some(step) = stream.next().await? {
+        match step {
+            Command::Step(call) => calls.push(call),
+            Command::Prior(id) => prior = Some(id),
+            Command::End => (),
+            Command::Resume => return Err("没有待继续的操作".into()),
+        }
+        // add_details can follow clicks. Resolve the task before submitting it.
+        if !turn.can_reference && !calls.is_empty() { break; }
+    }
     #[cfg(any(windows, target_os = "macos"))]
-    if let Some(source) = frame.frame { source.bind(&mut calls); }
+    if let Some(frame) = frame.frame {
+        let source = std::sync::Arc::new(frame);
+        source.bind(&mut calls);
+        stream.source = Some(source);
+    }
     live::transact(app, session, |s| {
-        s.first_action(turn, text, frame.target, prior, calls, Some(socket));
+        s.first_action(turn, text, frame.target, prior, calls, Some(stream));
         Ok(())
     })?;
     Ok(())
@@ -560,11 +640,12 @@ async fn listen(
     };
     socket.send_event(&json!({"type":"input_audio_buffer.commit"})).await?;
     socket.send_event(&json!({"type":"response.create"})).await?;
-    let (response, text) = tokio::join!(socket.visual_response(), rx.recv());
+    let stream = first_stream(socket, session, turn, frame.stopped);
+    let text = rx.recv().await;
     let Some(Input::Transcript(text)) = text else {
         return Err("没有收到语音转写".into());
     };
-    apply_first(app, session, turn, text, frame, socket, response?)
+    apply_first(app, session, turn, text, frame, stream).await
 }
 
 const CONTEXT_MODEL: &str = "gpt-6.1-terra";
@@ -779,8 +860,8 @@ pub(in crate::live) fn keyboard(
             let mut socket = realtime::connect(&key).await?;
             socket.isolate();
             socket.manual_turn(&first_settings(&context, &facts), image.as_deref(), Some(&text)).await?;
-            let response = socket.visual_response().await?;
-            apply_first(&app, session, turn, text.clone(), frame, socket, response)
+            let stream = first_stream(socket, session, turn, frame.stopped);
+            apply_first(&app, session, turn, text.clone(), frame, stream).await
         };
         if let Err(error) = operator.await {
             failed(&app, session, turn, error);
@@ -1461,10 +1542,11 @@ mod tests {
         }
         let edit = line("click 460 317\npress_key a ctrl\nclick 359 99\npress_key backspace\ntype_text \"轻音少女\"\nfinish");
         let calls = actions(&edit, "finish").unwrap().unwrap();
-        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(),
-                   ["click", "press_key", "click", "press_key", "type_text"]);
+        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(), ["click", "press_key", "click"]);
         assert_eq!(calls[1].args, json!({"key":"a","modifiers":["ctrl"]}));
-        assert_eq!(calls[3].args, json!({"key":"backspace"}));
+        let calls = actions(&line("press_key backspace\ntype_text \"轻音少女\"\nfinish"), "finish").unwrap().unwrap();
+        assert_eq!(calls[0].args, json!({"key":"backspace"}));
+        assert_eq!(calls[1].args["text"], "轻音少女");
         let text = line(r#"press_key Ctrl + Shift + z type_text "alt + f4""#);
         let calls = actions(&text, "ignore").unwrap().unwrap();
         assert_eq!(calls[0].args, json!({"key":"z","modifiers":["Ctrl","Shift"]}));
@@ -1482,7 +1564,10 @@ drag 12 22 37 72
 scroll down 3
 click "工具 栏"
 ask "click 568 423""#;
-        let calls = actions(&line(text), "ignore").unwrap().unwrap();
+        let mut calls = Vec::new();
+        for batch in text.lines().collect::<Vec<_>>().chunks(MAX_ACTIONS) {
+            calls.extend(actions(&line(&batch.join("\n")), "ignore").unwrap().unwrap());
+        }
         assert_eq!(calls.len(), 8);
         assert_eq!(calls[0].args["app_name"], "Visual Studio Code");
         assert_eq!(calls[1].args, json!({"text":"wait 1\nclick 10 20, \"finish\"","replace":true,"press_enter":false}));
@@ -1492,13 +1577,33 @@ ask "click 568 423""#;
         assert_eq!(calls[5].args["amount"], 3);
         assert_eq!(calls[6].args["name"], "工具 栏");
         assert_eq!(calls[7].args["question"], "click 568 423");
-        let mut pending = VecDeque::from(calls);
+        let mut pending = VecDeque::from(calls.split_off(6));
         let resumed = plan_actions(&line("resumeplan"), "finish", &mut pending).unwrap().unwrap();
         assert!(pending.is_empty());
-        assert_eq!(resumed.len(), 8);
+        assert_eq!(resumed.len(), 2);
         assert!(actions(&line("ignore"), "ignore").unwrap().is_none());
         assert!(actions(&line("finish"), "finish").unwrap().is_none());
         assert!(actions(&line("resumeplan"), "finish").is_err());
+    }
+
+    #[test]
+    fn operator_stream_splits_coordinates_and_quoted_text_only_at_command_boundaries() {
+        let mut lines = Lines::default();
+        let mut feed = |text: &str| lines.feed(&json!({"type":"response.text.delta","delta":text}), "finish").unwrap();
+        assert!(feed("click 67").is_empty());
+        assert!(feed("1 3").is_empty());
+        assert!(feed("55 wai").is_empty());
+        let first = feed("t 1");
+        let Command::Step(click) = &first[0] else { panic!() };
+        assert_eq!(click.args, json!({"x":671,"y":355}));
+        let second = feed("00\ntype_text '二行\n");
+        let Command::Step(wait) = &second[0] else { panic!() };
+        assert_eq!(wait.args, json!({"ms":100}));
+        let third = feed("click 1 2'\n坏掉的第四条");
+        let Command::Step(text) = &third[0] else { panic!() };
+        assert_eq!(text.args["text"], "二行\nclick 1 2");
+        assert!(lines.full());
+        assert!(!lines.text().contains("第四条"));
     }
 
     #[test]
@@ -1528,6 +1633,9 @@ ask "click 568 423""#;
         assert!(settings["session"].get("tools").is_none());
         assert_eq!(settings["session"]["video"]["input"]["representation_compact"], "none");
         assert!(settings["session"]["instructions"].as_str().unwrap().contains("\nignore　"));
+        for config in [settings, working_settings(&json!({}), "测试")] {
+            assert!(config["session"]["instructions"].as_str().unwrap().contains("每轮最多 3 个动作"));
+        }
         assert!(actions(&json!([{"type":"message","content":[{"text":"好的"}]}]), "ignore").is_err());
     }
 }

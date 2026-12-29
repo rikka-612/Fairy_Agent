@@ -102,82 +102,83 @@ fn value(input: &mut &str, field: &str) -> Result<Value, String> {
 
 // Consume complete actions in order. A quoted argument owns all of its contents,
 // including newlines, punctuation and words that are themselves commands.
-pub(super) fn parse(mut input: &str) -> Result<Vec<(&str, Value)>, String> {
-    let mut result = Vec::new();
-    input = input.trim();
-    while !input.is_empty() {
-        let name = word(input);
-        let syntax = signature(name).ok_or_else(|| format!("未知操作指令 {name}"))?;
-        let fields = || syntax.split_whitespace().skip(1).map(|f| f.trim_matches(['[', ']']));
-        input = input[name.len()..].trim_start();
-        let parens = input.starts_with('(');
-        if parens {
-            input = &input[1..];
-        }
-        let mut args = json!({});
-        loop {
-            input = input.trim_start();
-            if parens && let Some(rest) = input.strip_prefix(')') {
-                input = rest.trim_start();
-                break;
-            }
-            let token = word(input);
-            let next =
-                fields().find(|k| args.get(k).is_none() && !(args.get("name").is_some() && matches!(*k, "x" | "y")));
-            if !parens
-                && (input.is_empty()
-                    || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
-            {
-                break;
-            }
-            let named = input[token.len()..].trim_start().strip_prefix('=');
-            let flag = named.is_none() && name == "type_text" && args.get("text").is_some()
-                && matches!(token, "replace" | "press_enter");
-            let field = if let Some(rest) = named {
-                input = rest.trim_start();
-                if !fields().any(|f| f == token) && !(name == "click" && token == "name") {
-                    return Err(format!("{name} 没有参数 {token}"));
-                }
-                token
-            } else if flag {
-                input = &input[token.len()..];
-                token
-            } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
-                "name"
-            } else {
-                next.ok_or_else(|| format!("{name} 的参数过多"))?
-            };
-            if args.get(field).is_some() {
-                return Err(format!("{name} 的 {field} 参数重复"));
-            }
-            let v = if flag { Value::Bool(true) } else { value(&mut input, field)? };
-            args[field] = if field == "modifiers" && v.is_string() { json!([v]) } else { v };
-            input = input.trim_start();
-            if let Some(rest) = input.strip_prefix(',') {
-                input = rest;
-            }
-        }
-        for k in ["x", "y", "from_x", "from_y", "to_x", "to_y"] {
-            if let Some(v) = args.get(k)
-                && !v.as_f64().is_some_and(|n| (0.0..=1000.0).contains(&n))
-            {
-                return Err(format!("{k} 超出画面范围"));
-            }
-        }
-        if args.get("x").is_some() != args.get("y").is_some() {
-            return Err("点击需要完整的坐标 x、y".into());
-        }
-        if let Some(count) = args.get("count")
-            && !matches!(count.as_u64(), Some(1 | 2))
-        {
-            return Err("点击次数应为 1 或 2".into());
-        }
-        let name = if name == "click" && args["x"].is_number() {
-            "click_area"
-        } else {
-            name
-        };
-        result.push((name, args));
+pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Value, &str)>, String> {
+    input = input.trim_start();
+    if input.is_empty() { return Ok(None); }
+    let name = word(input);
+    let syntax = signature(name).ok_or_else(|| format!("未知操作指令 {name}"))?;
+    let fields = || syntax.split_whitespace().skip(1).map(|f| f.trim_matches(['[', ']']));
+    input = input[name.len()..].trim_start_matches([' ', '\t']);
+    let parens = input.starts_with('(');
+    if parens {
+        input = &input[1..];
     }
-    Ok(result)
+    let mut args = json!({});
+    loop {
+        let tail = input.trim_start();
+        let newline = input[..input.len() - tail.len()].contains('\n');
+        input = tail;
+        if !parens && newline { break; }
+        if parens && let Some(rest) = input.strip_prefix(')') {
+            input = rest.trim_start();
+            break;
+        }
+        let token = word(input);
+        let next =
+            fields().find(|k| args.get(k).is_none() && !(args.get("name").is_some() && matches!(*k, "x" | "y")));
+        if !parens
+            && (input.is_empty()
+                || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
+        {
+            if !finished && token.len() == input.len() { return Ok(None); }
+            break;
+        }
+        let named = input[token.len()..].trim_start().strip_prefix('=');
+        let flag = named.is_none() && name == "type_text" && args.get("text").is_some()
+            && matches!(token, "replace" | "press_enter");
+        let field = if let Some(rest) = named {
+            input = rest.trim_start();
+            if !fields().any(|f| f == token) && !(name == "click" && token == "name") {
+                return Err(format!("{name} 没有参数 {token}"));
+            }
+            token
+        } else if flag {
+            input = &input[token.len()..];
+            token
+        } else if matches!(name, "right_click" | "click") && next == Some("x") && input.starts_with(['"', '\'']) {
+            "name"
+        } else {
+            next.ok_or_else(|| format!("{name} 的参数过多"))?
+        };
+        if args.get(field).is_some() {
+            return Err(format!("{name} 的 {field} 参数重复"));
+        }
+        let v = if flag { Value::Bool(true) } else { value(&mut input, field)? };
+        args[field] = if field == "modifiers" && v.is_string() { json!([v]) } else { v };
+        input = input.trim_start_matches([' ', '\t']);
+        if let Some(rest) = input.strip_prefix(',') {
+            input = rest;
+        }
+    }
+    for k in ["x", "y", "from_x", "from_y", "to_x", "to_y"] {
+        if let Some(v) = args.get(k)
+            && !v.as_f64().is_some_and(|n| (0.0..=1000.0).contains(&n))
+        {
+            return Err(format!("{k} 超出画面范围"));
+        }
+    }
+    if args.get("x").is_some() != args.get("y").is_some() {
+        return Err("点击需要完整的坐标 x、y".into());
+    }
+    if let Some(count) = args.get("count")
+        && !matches!(count.as_u64(), Some(1 | 2))
+    {
+        return Err("点击次数应为 1 或 2".into());
+    }
+    let name = if name == "click" && args["x"].is_number() {
+        "click_area"
+    } else {
+        name
+    };
+    Ok(Some((name, args, input)))
 }

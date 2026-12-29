@@ -374,10 +374,8 @@ async fn run_omni(
     parallel: Option<&mut live_stream::Parallel>,
 ) -> Result<Option<String>, String> {
     use crate::live::realtime;
-    let connecting = match run.operator.as_mut().and_then(|op| op.socket.take()) {
-        Some(socket) => realtime::continuing(token, socket),
-        None => realtime::preconnect(token),
-    };
+    let mut stream = run.operator.as_mut().and_then(|op| op.stream.take());
+    let connecting = stream.is_none().then(|| realtime::preconnect(token));
     let mut desktop = OmniDesktop {
         parallel,
         target: live_front(),
@@ -393,11 +391,16 @@ async fn run_omni(
         calls: std::mem::take(&mut run.direct).into(),
         observed: run.checkpoint.turn.focus,
     };
-    if let Some(reason) = pending.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0).await? {
+    if let Some(report) = pending.drive(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, stream.as_mut(), None).await? {
         trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
-            || json!({"goal":run.goal,"takeover_reason":reason}));
+            || json!({"goal":run.goal,"takeover_reason":report.takeover}));
         return Ok(None);
     }
+    let connecting = connecting.unwrap_or_else(|| match stream.as_mut().and_then(|s| s.socket.take()) {
+        Some(socket) => realtime::continuing(token, socket),
+        None => realtime::preconnect(token),
+    });
+    drop(stream);
     trace.event("omni_after_direct", json!({
         "launch_submitted":desktop.launch_submitted,"next":"omni_frame",
         "target":crate::live::trace::window(desktop.target)}));
