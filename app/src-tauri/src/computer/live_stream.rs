@@ -17,6 +17,7 @@ pub(super) struct Cadence<'a> {
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
     pub previous_click: Option<Value>,
+    pub direct_click_hit: Option<&'a mut Option<String>>,
     #[cfg(windows)]
     pub controls: Option<super::live_vision::ControlRead>,
 }
@@ -168,8 +169,10 @@ impl Parallel {
         checkpoint.context.remind(&mut input, Some(current), "");
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(decide_execution());
-        let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n{origin}交接时框架会自动读取最新窗口画面和控件。\
-            实时模型能看到公开建议。预写留在框架内，不改变操作权。\
+        let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n\
+            这一轮要一并提交两部分工具调用：decide_execution 提交分工，实际桌面工具调用预写操作。请现在就预写能确定的一步或多步，和 decide_execution 放在同一条响应里，不用等交接。message 只用于文字沟通。\n\
+            {origin}实时模型能看到公开建议。预写留在框架内，不改变操作权。\
+            交接时框架会自动读取最新窗口画面和控件。\
             接手时能与回执衔接的预写步骤可直接执行，其余作为参考。");
         if image.is_some() { prompt.push_str("\n附图为本轮操作前的窗口画面。"); }
         input.push(planning_message(prompt, image));

@@ -1785,6 +1785,13 @@ impl Driver {
             if foreground && lease.is_none() {
                 lease = Some(ForegroundLease::enter(app, None, escape).map_err(|e| not_sent(&e.message))?);
             }
+            // Read the control after Fairy becomes click-through and before the click changes it.
+            if let Some(hit) = cadence.direct_click_hit.take()
+                && let Ok((x, y)) = point("click", &args["steps"][0]["click"], obs.geometry, "x", "y")
+            {
+                let control = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
+                *hit = Some(crate::computer::live_vision::click_description(control));
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }
             cadence.sent = Some(tokio::time::Instant::now());

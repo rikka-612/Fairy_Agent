@@ -154,7 +154,7 @@ fn named_click(step: &mut Value) -> Option<&mut serde_json::Map<String, Value>> 
     step.get_mut("click")?.as_object_mut().filter(|p| p.contains_key("name"))
 }
 
-fn click_description(hit: Option<(String, String)>) -> String {
+pub(super) fn click_description(hit: Option<(String, String)>) -> String {
     let (role, name) = hit.unwrap_or_default();
     if name.trim().is_empty() {
         format!("{role}（未读到控件名称）")
@@ -533,6 +533,7 @@ impl Vision {
                 let dispatch = Instant::now();
                 let geometry = platform::window_geometry(bar)?;
                 let input = super::ForegroundInput { target, stop };
+                let _overlay = crate::cu_overlay::ForegroundOverlay::enter(app, None, false)?;
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
                 let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar)
                     .await.map(|_| format!("已点击任务栏按钮「{}」", button.label))
@@ -545,16 +546,12 @@ impl Vision {
             #[cfg(not(windows))]
             let _ = selected;
         }
-        // Sample each resolved point before the click can change the UI, including
-        // later calls in the same response that no longer own a screenshot.
-        if tool == "click"
-            && let Ok((x, y)) = actions::point(tool, &args["steps"][0][tool], obs.geometry, "x", "y")
-        {
-            let hit = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
-            call.hit = Some(click_description(hit));
-        }
+        let mut cadence = super::live_stream::Cadence {
+            direct_click_hit: (tool == "click").then_some(&mut call.hit),
+            ..Default::default()
+        };
         let dispatch = Instant::now();
-        let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), None).await?;
+        let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some((&mut cadence, false))).await?;
         Trace::run(Some(key)).event("omni_dispatch", json!({
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
         }));

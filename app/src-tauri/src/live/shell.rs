@@ -81,7 +81,7 @@ fn window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
-    if !bar {
+    if !bar || crate::cu_overlay::sending_input() {
         w.set_ignore_cursor_events(true)
             .map_err(|e| e.to_string())?;
     }

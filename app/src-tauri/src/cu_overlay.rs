@@ -28,7 +28,7 @@ pub(crate) fn task_active() -> bool {
 }
 
 pub(crate) fn sending_input() -> bool {
-    cfg!(windows) && ACTIVE.lock().unwrap().as_ref().is_some_and(|a| a.foreground)
+    ACTIVE.lock().unwrap().as_ref().is_some_and(|a| a.foreground)
 }
 
 fn esc() -> Shortcut {
@@ -113,7 +113,7 @@ fn publish(app: &AppHandle, center: Option<(f64, f64)>, prewarm: bool) -> std::s
     let _ = app.run_on_main_thread(move || {
         let state = cu_overlay_state();
         let visible = state["visible"].as_bool() == Some(true);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             // Apply click-through before acknowledging the foreground lease.
             let sending = state["foreground"] == true;
