@@ -31,6 +31,14 @@ pub(crate) struct Service(
 );
 
 impl Service {
+    // Only the desktop writer consumes this signal, when starting a new decision.
+    fn review(&self, key: &str, take: bool) -> bool {
+        let mut host = self.0.lock().unwrap();
+        let Some(s) = host.session.as_mut().filter(|s| s.matches_run(key)) else { return false };
+        let run = s.running.as_mut().unwrap();
+        if take { std::mem::take(&mut run.review) } else { run.review }
+    }
+
     async fn wait_dispatch(&self, key: &str) -> Result<(), String> {
         loop {
             // Register before checking so a very quick decision cannot be lost.
@@ -53,6 +61,30 @@ impl Service {
 
 pub(crate) async fn wait_dispatch(app: &AppHandle, key: &str) -> Result<(), String> {
     app.state::<Service>().wait_dispatch(key).await
+}
+
+pub(crate) fn plan_changed(app: &AppHandle, key: &str) -> bool {
+    app.state::<Service>().review(key, false)
+}
+
+pub(crate) fn take_plan_change(app: &AppHandle, key: &str) -> bool {
+    app.state::<Service>().review(key, true)
+}
+
+pub(crate) async fn until_plan_change(app: &AppHandle, key: &str) {
+    let service = app.state::<Service>();
+    loop {
+        let changed = service.1.notified();
+        if service.review(key, false) { return; }
+        changed.await;
+    }
+}
+
+pub(crate) fn resume_tool() -> serde_json::Value {
+    json!({"type":"function","function":{
+        "name":"resumeplan","description":"按原顺序执行被打断的计划中列出的未发送步骤。提交新操作会替换该计划。",
+        "parameters":{"type":"object","properties":{}}
+    }})
 }
 
 #[derive(Default)]
@@ -542,7 +574,9 @@ pub(crate) async fn ask(app: &AppHandle, key: &str, question: &str) -> Result<Op
     }
     let Some(answer) = answer else { return Ok(None) };
     Trace::run(Some(key)).record("live_ask", json!({}), || json!({"question":question}));
-    answer.await.map(Some).map_err(|_| "任务已停止".into())
+    answer.await.map(Some).map_err(|_| {
+        if plan_changed(app, key) { "用户补充了要求，已结束等待答复".into() } else { "任务已停止".into() }
+    })
 }
 
 pub(crate) fn task_details(app: &AppHandle, key: &str) -> Option<String> {

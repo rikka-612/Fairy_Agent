@@ -1571,6 +1571,17 @@ async fn execute_loop(
             refresh.get_or_insert_with(|| LiveCheckpoint::observe(snapshot_id, target_app));
         }
         let dialog = surface != root;
+        if is_live && crate::live::take_plan_change(app, task_id) {
+            *parallel = None;
+            last_plan = None;
+            if let Some(batch) = checkpoint.pending_batch.take() {
+                checkpoint.paused_plan = Some(batch.pause());
+            }
+            trace.event("plan_interrupted", json!({"remaining":checkpoint.paused_plan.as_ref().map_or(0, |p| p.steps.len())}));
+            if surface.is_some() {
+                refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
+            }
+        }
         let mut round_tools = tools.clone();
         let mut realtime_token = None;
         if let Some(v)=&vision && surface.is_some_and(|w|!w.is_desktop()) {
@@ -1750,6 +1761,9 @@ async fn execute_loop(
                 if let Some(details) = crate::live::task_details(app, task_id) {
                     input.push(json!({"role":"user","content":format!("用户补充原话\n{details}")}));
                 }
+                if let Some(plan) = &checkpoint.paused_plan {
+                    plan.expose(&mut round_tools, &mut input);
+                }
             }
             let menu = if is_live {
                 live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
@@ -1790,6 +1804,7 @@ async fn execute_loop(
                 observer::step(&mut observer, &st, input, menu, &sink, trace))).await
         };
         let result = tokio::select! {
+            _ = crate::live::until_plan_change(app, task_id), if is_live && !automatic_read => continue,
             result = stream => result,
             _ = until_stopped(stop) => {
                 trace.event("executor_round_cancelled", json!({"duration_ms": started.elapsed().as_millis()}));
@@ -1855,6 +1870,7 @@ async fn execute_loop(
                 if answer.is_empty() { return Err("模型未返回结果".into()); }
                 if is_live {
                     crate::live::wait_dispatch(app,task_id).await?;
+                    if crate::live::plan_changed(app, task_id) { continue; }
                     trace.record("finish_reported", json!({"status":"done","direct":true}),
                         || json!({"summary":answer}));
                     return Ok(answer.to_owned());
@@ -1901,12 +1917,39 @@ async fn execute_loop(
                 #[cfg(windows)]
                 let mut batch_ui_snapshot: Option<u64> = None;
                 let mut cadence = live_stream::Cadence { goal, ..Default::default() };
+                let mut paused_plan = if !automatic_read && resume.is_none() {
+                    checkpoint.paused_plan.take()
+                } else { None };
                 let mut pending = if let Some(mut batch)=resume {
                     let tail=batch.resume();
                     outputs=batch.outputs;
                     tail
                 } else { live_batch::dispatch(&calls, is_live) }.into_iter();
-                while let Some(mut step) = pending.next() {
+                loop {
+                    if let Some(request) = pending.as_slice().first().filter(|s| s.call.name == "resumeplan")
+                        && let Some(plan) = paused_plan.take()
+                    {
+                        trace.event("plan_resumed", json!({"remaining":plan.steps.len()}));
+                        request.reply(msgs, format!("恢复以下未发送步骤\n{}", plan.describe()));
+                        let (tail, prior) = plan.resume(request);
+                        outputs = prior;
+                        pending = tail.into_iter().chain(pending.skip(1)).collect::<Vec<_>>().into_iter();
+                    }
+                    if is_live {
+                        if pending.len() > 0 { crate::live::wait_dispatch(app,task_id).await?; }
+                        if !automatic_read && crate::live::plan_changed(app, task_id) {
+                            if let Some(job) = flight.take()
+                                && let Some(out) = job.buffered(trace).await
+                                && let Some(mut ext) = live_stream::extend(out, &calls[0], outputs.len())
+                            {
+                                msgs[assistant_index] = ext.message;
+                                pending = ext.steps.split_off(outputs.len()).into_iter();
+                            }
+                            checkpoint.paused_plan = live_batch::PausedPlan::capture(pending.collect(), outputs, msgs);
+                            break;
+                        }
+                    }
+                    let Some(mut step) = pending.next() else { break };
                     // A read between inputs belongs to the original tool receipt.
                     if automatic_read {
                         step.parent = checkpoint.pending_batch.as_ref().map(|b| b.parent.clone());
@@ -1927,7 +1970,6 @@ async fn execute_loop(
                             || json!({"message": detail, "args": c.json()}));
                     };
                     if is_live && stop.load(Ordering::SeqCst) { return Err("已中断".into()); }
-                    if is_live { crate::live::wait_dispatch(app,task_id).await?; }
                     let tool = round_tools.as_array().into_iter().flatten().find(|t| t["function"]["name"] == c.name);
                     let mut args = match step.args(&outputs) {
                         Ok(args) => args,
@@ -2087,6 +2129,11 @@ async fn execute_loop(
                     }
                     if observer.supervised() { undo.prepare(&c.name, &args, last_obs.as_ref()); }
                     let frame_size = last_obs.as_ref().map(Observation::live_size);
+                    if is_live && !automatic_read && crate::live::plan_changed(app, task_id) {
+                        skipped("plan_interrupted", None);
+                        pending = std::iter::once(step).chain(pending).collect::<Vec<_>>().into_iter();
+                        continue;
+                    }
                     let dispatch_ready = started.elapsed();
                     trace.record("tool_started", json!({"id": c.id, "tool": c.name, "step": steps,
                         "prepare_ms":dispatch_ready.as_millis(),
@@ -2618,16 +2665,21 @@ async fn execute_loop(
                                 trace.record("tool_awaiting_user", json!({"id": c.id, "tool": c.name}),
                                     || json!({"question": question}));
                                 let asked = std::time::Instant::now();
-                                if let Some(answer) = crate::live::ask(app, task_id, question).await? {
-                                    paused += asked.elapsed();
-                                    last_obs = None;
-                                    (true, answer)
-                                } else {
-                                    checkpoint.question = Some(question.to_owned());
-                                    terminal(true, question);
-                                    step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
-                                    finish_step(true, 0);
-                                    return Ok(question.to_owned());
+                                match crate::live::ask(app, task_id, question).await {
+                                    Ok(Some(answer)) => {
+                                        paused += asked.elapsed();
+                                        last_obs = None;
+                                        (true, answer)
+                                    }
+                                    Ok(None) => {
+                                        checkpoint.question = Some(question.to_owned());
+                                        terminal(true, question);
+                                        step.reply(msgs, "等待用户回答，后面的操作尚未执行。");
+                                        finish_step(true, 0);
+                                        return Ok(question.to_owned());
+                                    }
+                                    Err(e) if crate::live::plan_changed(app, task_id) => (false, e),
+                                    Err(e) => return Err(e),
                                 }
                             } else {
                                 (false, "请明确需要用户回答的问题。".into())
@@ -2876,7 +2928,7 @@ async fn execute_loop(
                                     history: &mut Vec::new(),
                                 };
                                 let connecting = crate::live::realtime::preconnect(token);
-                                let result = crate::live::realtime::local(app, connecting, task_id, stop, condition, Some(action), &mut desktop).await;
+                                let result = crate::live::realtime::local(app, connecting, task_id, stop, condition, Some(action), Default::default(), &mut desktop).await;
                                 last_obs = None;
                                 listed_page = None;
                                 match result {
@@ -2923,13 +2975,15 @@ async fn execute_loop(
                         "wait" => {
                             let ms = args["ms"].as_u64().unwrap_or(500).clamp(100, 5000);
                             let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms));
-                            if let futures_util::future::Either::Right(_) =
-                                futures_util::future::select(Box::pin(sleep), Box::pin(until_stopped(stop))).await
-                            {
-                                terminal(false, "已停止");
-                                return Err("已停止".into());
+                            tokio::select! {
+                                _ = sleep => (true, format!("已等待 {ms} ms")),
+                                _ = crate::live::until_plan_change(app, task_id), if is_live =>
+                                    (false, "用户补充了要求，等待提前结束".into()),
+                                _ = until_stopped(stop) => {
+                                    terminal(false, "已停止");
+                                    return Err("已停止".into());
+                                }
                             }
-                            (true, format!("已等待 {ms} ms"))
                         }
                         n if crate::kit::is_shared(n) => match crate::kit::run(app, n, &args).await {
                             Ok(out) => {
@@ -2942,6 +2996,11 @@ async fn execute_loop(
                     };
 
                     let applied_at = started.elapsed();
+                    if cadence.interrupted {
+                        skipped("plan_interrupted", None);
+                        pending = std::iter::once(step).chain(pending).collect::<Vec<_>>().into_iter();
+                        continue;
+                    }
                     if is_live && ok && c.name=="scroll" && let Some(w)=surface {crate::live::scrolled(app,task_id,w);}
                     checkpoint.pid = scope.pid;
                     let view_changed = is_live && last_obs.as_ref().is_some_and(|o|o.target != surface.unwrap_or(WindowTarget::DESKTOP));
@@ -3101,6 +3160,7 @@ async fn execute_loop(
                     if let Some(job)=flight.as_mut() && (pending.len() == 0 || switched || !ok) {
                         let next=tokio::select! {
                             _=until_stopped(stop)=>return Err("已中断".into()),
+                            _=crate::live::until_plan_change(app,task_id)=>continue,
                             next=job.next( switched || !ok,trace)=>next,
                         };
                         let final_reply=job.done();

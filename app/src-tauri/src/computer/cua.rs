@@ -1747,7 +1747,14 @@ impl Driver {
                 let previous = cadence.previous_click.take();
                 if tool == "click" {
                     let mode = payload["delivery_mode"].clone();
-                    match self.resolve_click(app, key, obs, cadence, &mut payload["steps"][0], &mode, stop, previous).await {
+                    let resolved = tokio::select! {
+                        value = self.resolve_click(app, key, obs, cadence, &mut payload["steps"][0], &mode, stop, previous) => value,
+                        _ = crate::live::until_plan_change(app, key) => {
+                            cadence.interrupted = receipts.reported == 0;
+                            return Ok(rejected("用户补充了要求"));
+                        }
+                    };
+                    match resolved {
                         Err(e) => return Ok(rejected(&e)),
                         Ok(ClickTarget::AlreadyApplied) => {
                             crate::live::trace::Trace::run(Some(key)).event("omni_click_reused", json!({}));
@@ -1791,6 +1798,10 @@ impl Driver {
             {
                 let control = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
                 *hit = Some(crate::computer::live_vision::click_description(control));
+            }
+            if let (Some(app), Some((key, _))) = (app, live) && crate::live::plan_changed(app, key) {
+                cadence.interrupted = receipts.reported == 0;
+                return Ok(rejected("用户补充了要求"));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() { return Err(not_sent("批处理超时。")); }

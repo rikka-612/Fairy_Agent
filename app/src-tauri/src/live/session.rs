@@ -58,6 +58,7 @@ struct Utterance {
 pub(crate) struct Operator {
     pub ticket: u64,
     pub socket: Option<speech::realtime::Socket>,
+    pub review: bool,
 }
 
 pub(crate) struct Run {
@@ -106,6 +107,7 @@ pub(super) struct InFlight {
     operator: Option<u64>,
     facts: Option<Vec<serde_json::Value>>,
     details: Vec<String>,
+    pub(super) review: bool,
     key: String,
     user_turns: usize,
     stop: Arc<AtomicBool>,
@@ -243,7 +245,11 @@ impl Session {
         }
         let key = format!("live:{}:{}", self.id, self.serial);
         let stop = Arc::new(AtomicBool::new(false));
-        self.running = Some(InFlight { details: Vec::new(), operator: input.operator.as_ref().map(|o| o.ticket), facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone() });
+        self.running = Some(InFlight {
+            details: Vec::new(), operator: input.operator.as_ref().map(|o| o.ticket),
+            review: input.operator.as_ref().is_some_and(|o| o.review),
+            facts, key: key.clone(), user_turns: input.user_turns, stop: stop.clone(),
+        });
         super::Trace::run(Some(&key)).record("run_scheduled",
             json!({"direct":!input.direct.is_empty(),"target":super::trace::window(input.window)}),
             || json!({"input":self.goal}));

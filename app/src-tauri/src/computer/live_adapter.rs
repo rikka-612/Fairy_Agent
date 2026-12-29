@@ -36,6 +36,7 @@ pub(crate) struct LiveCheckpoint {
     pub(super) deliveries: super::live_input::Deliveries,
     pub question: Option<String>,
     pub(super) pending_batch: Option<super::live_batch::Continuation>,
+    pub(super) paused_plan: Option<super::live_batch::PausedPlan>,
     pub(super) next_window: Option<(String, WindowTarget)>,
     pub(super) launch_preview: bool,
     switching_to: Option<String>,
@@ -86,6 +87,7 @@ impl LiveCheckpoint {
     ) {
         // A queued suffix belongs only to the uninterrupted turn that planned it.
         self.pending_batch = None;
+        self.paused_plan = None;
         #[cfg(windows)]
         {
             self.preloaded = None;
@@ -387,27 +389,19 @@ async fn run_omni(
         history: &mut run.checkpoint.context.omni_receipts,
     };
     let trace = crate::live::trace::Trace::run(Some(&run.key));
-    for call in std::mem::take(&mut run.direct) {
-        crate::live::wait_dispatch(app, &run.key).await?;
-        let outcome = if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
-            realtime::Applied::Takeover(reason)
-        } else {
-            call.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, run.checkpoint.turn.focus).await?
-        };
-        match outcome {
-            realtime::Applied::Done(_) => {}
-            realtime::Applied::Failed(_) => break,
-            realtime::Applied::Takeover(reason) => {
-                trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
-                    || json!({"goal":run.goal,"takeover_reason":reason}));
-                return Ok(None);
-            }
-        }
+    let mut pending = realtime::DirectPlan {
+        calls: std::mem::take(&mut run.direct).into(),
+        observed: run.checkpoint.turn.focus,
+    };
+    if let Some(reason) = pending.apply(app, &run.key, &run.stop, &run.goal, &mut desktop, 0).await? {
+        trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
+            || json!({"goal":run.goal,"takeover_reason":reason}));
+        return Ok(None);
     }
     trace.event("omni_after_direct", json!({
         "launch_submitted":desktop.launch_submitted,"next":"omni_frame",
         "target":crate::live::trace::window(desktop.target)}));
-    let report = realtime::local(app, connecting, &run.key, &run.stop, &run.goal, None, &mut desktop).await?;
+    let report = realtime::local(app, connecting, &run.key, &run.stop, &run.goal, None, pending, &mut desktop).await?;
     trace.record("omni_decision",
         json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
         || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover,"question":report.question}));

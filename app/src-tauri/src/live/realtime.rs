@@ -17,7 +17,7 @@ pub(crate) struct Socket {
     items: Vec<String>,
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     gemini: Option<Gemini>,
-    visual_context: Option<String>,
+    visual_context: Option<(String, Value)>,
     frame_id: Option<String>,
     frame_notices: String,
 }
@@ -71,7 +71,7 @@ pub(crate) fn preconnect(token: &VideoKey) -> VisualConnection<'_> {
 
 pub(crate) fn continuing(token: &VideoKey, mut socket: Socket) -> VisualConnection<'_> {
     // The first keyboard turn cached the idle tools. Send the working tools
-    // with the first frame, then update just the instructions on later frames.
+    // with the first frame. A plan interruption can change them again.
     socket.visual_context = None;
     VisualConnection { token, task: tokio::spawn(async move { Ok(socket) }) }
 }
@@ -248,8 +248,9 @@ impl Socket {
     async fn update_visual(&mut self, settings: &Value) -> Result<bool, String> {
         let mut instructions = settings["session"]["instructions"].as_str().unwrap().to_owned();
         instructions.push_str(&self.frame_notices);
-        if self.visual_context.as_ref() == Some(&instructions) { return Ok(false); }
-        if self.visual_context.is_some() {
+        let tools = &settings["session"]["tools"];
+        if let Some((prior, previous_tools)) = &self.visual_context && previous_tools == tools {
+            if *prior == instructions { return Ok(false); }
             // Both protocols accept an instruction update without starting a turn.
             self.send_event(&json!({"type":"session.update","session":{"instructions":instructions}})).await?;
         } else if self.gemini.is_some() {
@@ -260,7 +261,7 @@ impl Socket {
         } else {
             self.write(settings).await?;
         }
-        self.visual_context = Some(instructions);
+        self.visual_context = Some((instructions, tools.clone()));
         Ok(true)
     }
 
@@ -486,6 +487,7 @@ pub(crate) struct DirectCall {
     pub(super) goal: String,
     pub control: Option<Value>,
     pub hit: Option<String>,
+    pub interrupted: bool,
     #[cfg(any(windows, target_os = "macos"))]
     pub read: Option<crate::computer::live_vision::ClickRead>,
     id: Value,
@@ -878,6 +880,9 @@ pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
     } else {
         lines.push(goal_line(goal));
     }
+    if let Some(details) = state.get("用户补充") {
+        lines.push(format!("本轮用户补充　{details}"));
+    }
     let window = &state["当前前台窗口"];
     if window.is_object() {
         lines.push(format!("当前窗口　{}", window_label(window)));
@@ -960,7 +965,49 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
     }
 }
 
-// One socket per visual task. A delegated condition checks each frame independently.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct DirectPlan {
+    pub calls: std::collections::VecDeque<DirectCall>,
+    pub observed: Option<crate::computer::WindowTarget>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl DirectPlan {
+    pub(crate) async fn apply(&mut self, app: &tauri::AppHandle, key: &str,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, goal: &str,
+        desktop: &mut OmniDesktop<'_>, frame: usize) -> Result<Option<String>, String> {
+        use crate::live;
+        while let Some(call) = self.calls.front_mut() {
+            live::wait_dispatch(app, key).await?;
+            if live::plan_changed(app, key) { break; }
+            if let Some(plan) = &mut desktop.parallel
+                && let Some(reason) = plan.collect(live::Trace::run(Some(key))).await {
+                return Ok(Some(reason));
+            }
+            match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
+                Applied::Takeover(reason) => return Ok(Some(reason)),
+                Applied::Failed(_) => {
+                    self.calls.pop_front();
+                    if !live::plan_changed(app, key) { self.calls.clear(); }
+                    break;
+                }
+                Applied::Done(_) => { self.calls.pop_front(); }
+                Applied::Interrupted => break,
+            }
+        }
+        Ok(None)
+    }
+
+    fn review(&self, state: &mut Value) {
+        if !self.calls.is_empty() {
+            state["未发送步骤"] = json!(self.calls.iter().map(|c|
+                json!({"tool":c.name,"args":c.recorded_args()})).collect::<Vec<_>>());
+        }
+    }
+}
+
+// A delegated condition checks each frame independently.
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn local(
     app: &tauri::AppHandle,
@@ -969,6 +1016,7 @@ pub(crate) async fn local(
     stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     goal: &str,
     delegated: Option<DirectCall>,
+    mut pending: DirectPlan,
     desktop: &mut OmniDesktop<'_>,
 ) -> Result<Report, String> {
     use crate::{computer::until_stopped, live};
@@ -985,8 +1033,15 @@ pub(crate) async fn local(
         if operator { super::duo::working_settings(state, goal) } else { local_settings(state) }
     };
     let mut session: Option<Socket> = None;
-    loop {
+    'frames: loop {
         live::wait_dispatch(app, key).await?;
+        if delegated.is_some() && live::plan_changed(app, key) {
+            return Err("用户补充了要求，条件动作未发送".into());
+        }
+        if operator && live::take_plan_change(app, key) {
+            if let Some(plan) = &mut desktop.parallel { plan.interrupt(); }
+            trace.event("plan_interrupted", json!({"remaining":pending.calls.len()}));
+        }
         if let Some((result, image, id)) = review.take() {
             if let Some(report) = review_completion(app, key, stop, goal, desktop.history, &result, image).await? {
                 return Ok(report);
@@ -1067,7 +1122,8 @@ pub(crate) async fn local(
             let mut state = visual_state(goal, desktop.history, &desktop.receipt.lock().unwrap(), incomplete_at);
             add_user_context(&service, key, &mut state);
             state["当前前台窗口"] = front;
-            if let Some(plan) = &mut desktop.parallel {
+            pending.review(&mut state);
+            if pending.calls.is_empty() && let Some(plan) = &mut desktop.parallel {
                 if let Some(reason) = plan.collect(trace).await {
                     return Ok(Report::transfer(reason));
                 }
@@ -1100,6 +1156,12 @@ pub(crate) async fn local(
             tokio::select! {
                 biased;
                 _ = until_stopped(stop) => return Err("已停止".into()),
+                _ = live::until_plan_change(app, key), if operator || delegated.is_some() => {
+                    if delegated.is_some() { return Err("用户补充了要求，条件动作未发送".into()); }
+                    session = None;
+                    connecting = preconnect(token);
+                    continue 'frames;
+                }
                 decision = async { desktop.parallel.as_mut().unwrap().receive(trace).await }, if desktop.parallel.is_some() => {
                     if let Some(reason) = decision {
                         return Ok(Report::transfer(reason));
@@ -1136,24 +1198,27 @@ pub(crate) async fn local(
             return match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
                 Applied::Done(result) => Ok(Report { result, ..Default::default() }),
                 Applied::Failed(error) => Err(error),
+                Applied::Interrupted => Err("用户补充了要求，条件动作未发送".into()),
                 Applied::Takeover(reason) => Ok(Report::transfer(reason)),
             };
         }
         if operator {
-            let Some(calls) = super::duo::actions(&response["output"], "finish")? else {
+            if live::plan_changed(app, key) { continue; }
+            let remaining = pending.calls.len();
+            let Some(calls) = super::duo::plan_actions(&response["output"], "finish", &mut pending.calls)? else {
                 return Ok(Report::default());
             };
-            for mut call in calls {
-                live::wait_dispatch(app, key).await?;
-                if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
-                    return Ok(Report::transfer(reason));
-                }
+            if remaining > 0 && pending.calls.is_empty() {
+                trace.event("plan_resumed", json!({"remaining":remaining}));
+            } else {
+                pending.observed = Some(target);
+            }
+            pending.calls = calls.into();
+            if let Some(call) = pending.calls.front_mut() {
                 call.read = read.take();
-                match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
-                    Applied::Takeover(reason) => return Ok(Report::transfer(reason)),
-                    Applied::Failed(_) => break,
-                    Applied::Done(_) => {}
-                }
+            }
+            if let Some(reason) = pending.apply(app, key, stop, goal, desktop, frame_index).await? {
+                return Ok(Report::transfer(reason));
             }
             continue;
         }
@@ -1248,6 +1313,7 @@ pub(crate) enum Applied {
     Done(String),
     Failed(String),
     Takeover(String),
+    Interrupted,
 }
 
 // An ordinary suggestion is kept for the next frame. Only a takeover ends the wait early.
@@ -1264,7 +1330,8 @@ async fn wait_for_frame(ms: u64, stop: &std::sync::atomic::AtomicBool,
 impl DirectCall {
     fn new(name: &'static str, args: Value) -> Self {
         Self {
-            name, args, executor_pixels: false, goal: String::new(), control: None, hit: None, id: Value::Null, reply: None,
+            name, args, executor_pixels: false, goal: String::new(), control: None, hit: None, interrupted: false,
+            id: Value::Null, reply: None,
             #[cfg(any(windows, target_os = "macos"))]
             read: None,
         }
@@ -1296,7 +1363,7 @@ impl DirectCall {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub(crate) async fn apply(
-        mut self,
+        &mut self,
         app: &tauri::AppHandle,
         key: &str,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1318,12 +1385,17 @@ impl DirectCall {
             live::ask(app, key, self.args["question"].as_str().unwrap()).await
         } else if self.name == "wait" {
             let ms = self.args["ms"].as_u64().unwrap();
-            match wait_for_frame(ms, stop, async {
+            let waiting = wait_for_frame(ms, stop, async {
                 match &mut desktop.parallel {
                     Some(plan) => plan.receive(trace).await,
                     None => None,
                 }
-            }).await {
+            });
+            let outcome = tokio::select! {
+                value = waiting => value,
+                _ = live::until_plan_change(app, key) => Err("用户补充了要求，等待提前结束".into()),
+            };
+            match outcome {
                 Ok(None) => Ok(Some(format!("已等待 {ms} 毫秒"))),
                 Ok(Some(reason)) => {
                     takeover = Some(reason);
@@ -1336,10 +1408,15 @@ impl DirectCall {
         } else if observed != desktop.target && self.has_coordinates() {
             Err("操作对应的窗口已切换，输入未发送".into())
         } else if let Some(v) = live::vision(app) {
-            v.input(app, key, stop, desktop, goal, &mut self).await
+            v.input(app, key, stop, desktop, goal, self).await
         } else {
             Err("当前 Live 会话已关闭".into())
         };
+        if std::mem::take(&mut self.interrupted) {
+            self.hit = None;
+            self.control = None;
+            return Ok(Applied::Interrupted);
+        }
         let (ok, mut text) = self.input_result(result);
         desktop.follow_foreground(app, key);
         if !ok && observed != desktop.target {
@@ -1373,7 +1450,7 @@ impl DirectCall {
             || value.clone(),
         );
         live::step(app, key, self.name, Some(ok));
-        if let Some(reply) = self.reply {
+        if let Some(reply) = self.reply.take() {
             let _ = reply.send(public_receipt(&value));
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
@@ -1521,6 +1598,29 @@ mod tests {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resumeplan_is_added_and_removed_on_the_same_operator_socket() {
+        let (mut socket, mut api) = visual_pair(false).await;
+        let mut pending = DirectPlan::default();
+        for interrupted in [false, true, false] {
+            let mut state = json!({"用户补充":["用蜡笔画"]});
+            if interrupted {
+                pending.calls.push_back(DirectCall::new("click", json!({"name":"三角形"})));
+            }
+            pending.review(&mut state);
+            let settings = super::super::duo::working_settings(&state, "画小孩");
+            assert!(socket.update_visual(&settings).await.unwrap());
+            let sent = read_event(&mut api).await;
+            let offered = sent["session"]["tools"].as_array().unwrap()
+                .iter().any(|t| t["function"]["name"] == "resumeplan");
+            assert_eq!(offered, interrupted);
+            let prompt = sent["session"]["instructions"].as_str().unwrap();
+            assert_eq!(prompt.contains("三角形"), interrupted);
+            assert!(prompt.contains("用蜡笔画"));
+            pending.calls.clear();
+        }
     }
 
     #[tokio::test]

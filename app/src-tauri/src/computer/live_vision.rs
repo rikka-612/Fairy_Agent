@@ -521,14 +521,24 @@ impl Vision {
         };
         if let Some(click) = named_click(&mut args["steps"][0]) {
             let read = call.read.take();
-            let Some(selected) = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read).await?
-                else { return Ok(None) };
+            let selected = tokio::select! {
+                result = self.driver.resolve_omni_click(app, key, obs, click, stop, goal, read) => result?,
+                _ = crate::live::until_plan_change(app, key) => {
+                    call.interrupted = true;
+                    return Ok(None);
+                }
+            };
+            let Some(selected) = selected else { return Ok(None) };
             // Name matching can suggest a double-click. A right_click is one press.
             if call.name == "right_click" { click.remove("count"); }
             if let actions::ClickTarget::Window(control) = &selected { call.control = control.clone(); }
             #[cfg(windows)]
             if let actions::ClickTarget::Taskbar(bar, button) = selected {
                 crate::live::wait_dispatch(app, key).await?;
+                if crate::live::plan_changed(app, key) {
+                    call.interrupted = true;
+                    return Ok(None);
+                }
                 live_window::check_target(target).map_err(|e| format!("{e}，点击未发送"))?;
                 let dispatch = Instant::now();
                 let geometry = platform::window_geometry(bar)?;
@@ -552,6 +562,7 @@ impl Vision {
         };
         let dispatch = Instant::now();
         let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some((&mut cadence, false))).await?;
+        call.interrupted = cadence.interrupted;
         Trace::run(Some(key)).event("omni_dispatch", json!({
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok
         }));

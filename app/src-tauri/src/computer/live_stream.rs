@@ -13,6 +13,7 @@ use tokio::{sync::watch, task::JoinHandle};
 /// The driver's timing spans all prefixes of one UI call.
 #[derive(Default)]
 pub(super) struct Cadence<'a> {
+    pub interrupted: bool,
     pub goal: &'a str,
     pub deadline: Option<tokio::time::Instant>,
     pub sent: Option<tokio::time::Instant>,
@@ -144,6 +145,12 @@ pub(crate) struct Parallel {
 }
 
 impl Parallel {
+    pub(crate) fn interrupt(&mut self) {
+        self.request = None;
+        self.draft = None;
+        self.next_frame = true;
+    }
+
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
@@ -451,6 +458,17 @@ impl Flight {
         self.done
     }
 
+    // Do not wait for any more tokens. The feed contains only complete steps.
+    pub async fn buffered(mut self, trace: Trace<'_>) -> Option<Outcome> {
+        if self.job.is_finished() {
+            return Some(self.next(true, trace).await);
+        }
+        let call = self.rx.borrow().as_ref()?.call.clone();
+        Some(Outcome::Tools {
+            calls: vec![call], content: String::new(), reasoning: String::new(), response_items: vec![],
+        })
+    }
+
     pub async fn next(&mut self, only_final: bool, trace: Trace<'_>) -> Outcome {
         loop {
             tokio::select! {
@@ -532,7 +550,7 @@ pub(super) fn extend(
         return None;
     }
     let steps = live_batch::dispatch(&calls, true);
-    if steps.get(done.checked_sub(1)?)?.number != done {
+    if done > 0 && steps.get(done - 1)?.number != done {
         return None;
     }
     let message = llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items);
@@ -648,6 +666,32 @@ mod tests {
             started: Instant::now(),
             for_review: false,
         }
+    }
+
+    #[tokio::test]
+    async fn supplemental_input_retires_the_prewrite_and_reaches_the_parallel_model() {
+        let mut plan = pending_draft(None, Outcome::Failed);
+        plan.draft = Some((Instant::now(), 0, Outcome::Failed, "旧建议".into()));
+        plan.interrupt();
+        assert!(plan.request.is_none() && plan.draft.is_none());
+        let mut state = json!({"用户补充":["用蜡笔画"]});
+        assert!(plan.follow_up(&mut state, 2));
+        assert!(plan.timeline.decision_message(&state, "frame").to_string().contains("用蜡笔画"));
+    }
+
+    #[tokio::test]
+    async fn interruption_keeps_buffered_steps_without_waiting_for_generation() {
+        let first = json!({"click":{"name":"红色"}});
+        let old = batch(json!({"steps":[first]}));
+        let buffered = batch(json!({"steps":[first,{"click":{"name":"三角形"}},{"drag":{"points":[[1,1],[2,2]]}}]}));
+        let mut flight = pending_draft(None, Outcome::Failed).request.take().unwrap();
+        flight.rx = watch::channel(Some(llm::live_steps::Prefix { call:buffered, has_next:true })).1;
+        let output = flight.buffered(Trace::run(None)).await.unwrap();
+        let mut ext = extend(output, &old, 1).unwrap();
+        let plan = live_batch::PausedPlan::capture(ext.steps.split_off(1), vec![json!({})], &mut vec![]).unwrap();
+        assert!(plan.describe().contains("三角形"));
+        assert!(!plan.describe().contains("红色"));
+        assert_eq!(plan.steps.len(), 2);
     }
 
     #[test]

@@ -149,14 +149,15 @@ impl Session {
             return;
         }
         let details = self.duo.pending.take().unwrap().details;
-        if calls.is_empty() {
+        let review = !details.is_empty();
+        if calls.is_empty() && !review {
             return;
         }
         self.submit(Utterance {
             goal: text + &details,
             window: target,
             direct: calls,
-            operator: Some(Operator { ticket: turn.ticket, socket }),
+            operator: Some(Operator { ticket: turn.ticket, socket, review }),
             ..Default::default()
         });
     }
@@ -167,11 +168,29 @@ impl Session {
         if let Some(u) = self.inbox.iter_mut().chain(self.duo.queue.iter_mut())
             .find(|u| u.operator.as_ref().is_some_and(|op| op.ticket == id)) {
             u.goal.push_str(&detail);
+            if !u.direct.is_empty() {
+                u.operator.as_mut().unwrap().review = true;
+            }
         } else if let Some(p) = self.duo.pending.as_mut().filter(|p| p.ticket == id) {
             p.details.push_str(&detail);
+            // The first response has no issued actions. Once the transcript is
+            // known, the operator can reconsider without waiting for that response.
+            if let Some(original) = p.text.take() {
+                let goal = original + &p.details;
+                self.duo.pending = None;
+                self.submit(Utterance {
+                    goal, operator: Some(Operator { ticket: id, socket: None, review: true }),
+                    ..Default::default()
+                });
+            }
         } else if let Some(run) = self.running.as_mut()
             .filter(|r| r.operator == Some(id) && !r.stop.load(Ordering::SeqCst)) {
             run.details.push(text.to_owned());
+            run.review = true;
+            if self.duo.waiting.take().is_some() {
+                self.phase = Some(Phase::Running);
+                self.question.clear();
+            }
             self.goal.push_str(&detail);
             self.duo.record(json!({"用户补充":text}));
         } else {
@@ -199,7 +218,7 @@ impl Session {
             "update" | "append" if !text.trim().is_empty() => {
                 let input = Utterance {
                     goal: text.to_owned(),
-                    operator: Some(Operator { ticket: turn.ticket, socket: None }),
+                    operator: Some(Operator { ticket: turn.ticket, socket: None, review: false }),
                     ..Default::default()
                 };
                 if name == "update" {
@@ -264,17 +283,30 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     if let Some(details) = state.get("用户补充") {
         lines.push(format!("本轮用户补充　{details}"));
     }
+    if let Some(plan) = state.get("未发送步骤") {
+        lines.push(format!("被打断的计划，以下步骤尚未发送　{plan}"));
+    }
     realtime::desktop_lines(state, &mut lines);
     realtime::advice_lines(state, &mut lines);
-    operator_settings(lines.join("\n"), false)
+    let mut settings = operator_settings(lines.join("\n"), false);
+    if state.get("未发送步骤").is_some() {
+        settings["session"]["tools"].as_array_mut().unwrap().push(live::resume_tool());
+    }
+    settings
 }
 
-pub(super) fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
+fn actions(output: &Value, end: &str) -> Result<Option<Vec<DirectCall>>, String> {
+    plan_actions(output, end, &mut VecDeque::new())
+}
+
+pub(super) fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -> Result<Option<Vec<DirectCall>>, String> {
     let mut calls = vec![];
     let mut ended = false;
     for item in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
         if item["name"] == end {
             ended = true;
+        } else if item["name"] == "resumeplan" && !pending.is_empty() {
+            calls.extend(pending.drain(..));
         } else {
             calls.push(realtime::direct_call(item)?.ok_or("操作模型返回了未知工具")?);
         }
@@ -296,7 +328,7 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
             tool("update", "用用户本句原话更新当前任务，停止旧操作。"),
             tool("append", "将用户本句原话排到队尾，作为一项独立任务。"),
             json!({"type":"function","function":{"name":"add_details",
-                "description":"将用户本句原话补充到指定的当前任务或待办。保留该任务原有内容和进度。",
+                "description":"将用户本句原话补充到指定任务，保留任务和已完成的进度。补充当前任务会打断操作计划，由执行端重新审视。补充待办不影响当前任务。",
                 "parameters":{"type":"object","properties":{"task_id":{"type":"integer","description":"接收补充的任务编号"}},"required":["task_id"]}}}),
         ]);
         if let Some(q) = context["waiting_for"].as_str().filter(|q| !q.is_empty()) {
@@ -884,6 +916,64 @@ mod tests {
         assert!(s.control(stop, "停一下", "stop"));
         assert_eq!(second.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(s.dispatch_ready(&run.key).is_err());
+    }
+
+    #[test]
+    fn supplement_during_initial_generation_retires_the_late_response() {
+        let mut s = Session::new(1, "桌面".into());
+        let first = s.begin_duo();
+        transcript(&mut s, first, "画一棵树");
+        assert!(s.add_details(first.ticket, "用蓝色"));
+        let run = s.poll().unwrap();
+        assert_eq!(run.goal, "画一棵树\n用户补充　用蓝色");
+        assert!(run.direct.is_empty());
+        s.first_action(first, "画一棵树".into(), None, calls(), None);
+        assert!(s.inbox.is_none() && !run.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_the_supplemented_plan_is_interrupted() {
+        let mut s = Session::new(1, "桌面".into());
+        let first = s.begin_duo();
+        assert!(s.add_details(first.ticket, "用蓝色"));
+        s.first_action(first, "画一棵树".into(), None, calls(), None);
+        let run = s.poll().unwrap();
+        assert!(run.goal.contains("用蓝色"));
+        let service = live::Service::default();
+        service.0.lock().unwrap().session = Some(s);
+        assert!(!service.review("过期任务", true));
+        assert!(service.review(&run.key, true));
+        assert!(!service.review(&run.key, false));
+        {
+            let mut host = service.0.lock().unwrap();
+            let s = host.session.as_mut().unwrap();
+            let queued = s.begin_duo();
+            assert!(s.control(queued, "再画一棵", "append"));
+            assert!(s.add_details(queued.ticket, "在右侧"));
+            assert!(!s.running.as_ref().unwrap().review);
+            assert!(s.add_details(first.ticket, "用蜡笔画"));
+            assert!(s.add_details(first.ticket, "浅蓝色"));
+            assert_eq!(s.details(&run.key).unwrap(), ["用蜡笔画", "浅蓝色"]);
+            assert!(s.poll().is_none());
+        }
+        assert!(service.review(&run.key, true));
+        assert!(!service.review(&run.key, true));
+        assert!(!run.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn resumeplan_consumes_only_interrupted_calls_and_accepts_replacement_actions() {
+        let resume = json!([{"type":"function_call","name":"resumeplan","arguments":"{}"}]);
+        assert!(actions(&resume, "ignore").is_err());
+        let mut plan = VecDeque::from(calls());
+        let resumed = plan_actions(&resume, "finish", &mut plan).unwrap().unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].args["app_name"], "画图");
+        assert!(plan_actions(&resume, "finish", &mut plan).is_err());
+        let replacement = json!([{"type":"function_call","name":"click","arguments":r#"{"name":"画笔"}"#}]);
+        let next = plan_actions(&replacement, "finish", &mut resumed.into()).unwrap().unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].args["name"], "画笔");
     }
 
     #[test]

@@ -175,7 +175,7 @@ impl Step {
         };
         let id = &parent.id;
         let line = match (self.number, self.total) {
-            _ if self.call.id == *id || (self.number, self.total) == (1, 1) => {
+            _ if self.call.id == *id || ((self.number, self.total) == (1, 1) && parent.name != "resumeplan") => {
                 messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
                 return;
             }
@@ -184,7 +184,7 @@ impl Step {
             (n, 0) => format!("#{n} {} — {text}", self.call.name),
             (n, total) => format!("{n}/{total} {} — {text}", self.call.name),
         };
-        if self.number != 1
+        if (self.number != 1 || parent.name == "resumeplan")
             && let Some(reply) = messages.iter_mut().rev().find(|m| m["tool_call_id"].as_str() == Some(id))
             && let Value::String(s) = &mut reply["content"]
         {
@@ -193,6 +193,49 @@ impl Step {
             return;
         }
         messages.push(json!({"role":"tool","tool_call_id":id,"content":line}));
+    }
+}
+
+// Keep the unissued calls in their original units and numbering. A later
+// $ref can address results from either side of the interruption.
+pub(super) struct PausedPlan {
+    pub steps: Vec<Step>,
+    pub outputs: Vec<Value>,
+}
+
+impl PausedPlan {
+    pub fn capture(steps: Vec<Step>, outputs: Vec<Value>, messages: &mut Vec<Value>) -> Option<Self> {
+        if steps.is_empty() { return None; }
+        let mut reported = None;
+        for step in &steps {
+            step.skipped(messages, &mut reported, "收到用户补充，原计划已打断。");
+        }
+        Some(Self { steps, outputs })
+    }
+
+    pub fn expose(&self, tools: &mut Value, input: &mut Vec<Value>) {
+        tools.as_array_mut().unwrap().push(crate::live::resume_tool());
+        input.push(json!({"role":"user","content":format!("被打断的计划，以下步骤尚未发送\n{}", self.describe())}));
+    }
+
+    pub fn describe(&self) -> String {
+        self.steps.iter().map(|step| {
+            let args = step.call.json();
+            if step.number > 0 && step.call.name == "run_steps" {
+                format!("#{} {}", step.number, args["steps"][0])
+            } else {
+                format!("{} {args}", step.call.name)
+            }
+        }).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn resume(mut self, request: &Step) -> (Vec<Step>, Vec<Value>) {
+        for (i, step) in self.steps.iter_mut().enumerate() {
+            step.index = request.index;
+            step.parent = request.parent.clone();
+            step.call.id = format!("{}-{}", request.call.id, i + 1);
+        }
+        (self.steps, self.outputs)
     }
 }
 
@@ -370,6 +413,10 @@ pub(super) struct Continuation {
 }
 
 impl Continuation {
+    pub fn pause(mut self) -> PausedPlan {
+        PausedPlan { steps: self.resume(), outputs: self.outputs }
+    }
+
     pub fn after(
         step: &Step,
         tail: impl Iterator<Item = Step>,
@@ -622,6 +669,38 @@ mod tests {
         batch[0].reply(&mut messages, "启动请求已发出。");
         batch[1].skipped(&mut messages, &mut None, "当前为只读预览。");
         assert_eq!(messages[0]["content"], "1/2 switch_app — 启动请求已发出。\n#2 click 未执行。当前为只读预览。");
+    }
+
+    #[test]
+    fn resumeplan_preserves_outputs_and_only_reissues_the_unsent_suffix() {
+        let call = ToolCall { id:"old".into(), name:"run_steps".into(), args:json!({"steps":[
+            {"get_image_from_web":{"index":1}}, {"insert_picture":{"source":{"$ref":"1.asset"}}},
+            {"click":{"name":"下一页"}}, {"drag":{"points":[[23,45],[67,89]]}}
+        ]}).to_string(), ..Default::default() };
+        let mut original = dispatch(&[call], true).into_iter();
+        let mut history = vec![];
+        original.next().unwrap().reply(&mut history, "已获得素材 img1");
+        let plan = PausedPlan::capture(original.collect(), vec![json!({"asset":"img1"})], &mut history).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0]["content"].as_str().unwrap().contains("未执行"));
+        let mut tools = json!([]);
+        let mut input = Vec::new();
+        plan.expose(&mut tools, &mut input);
+        assert_eq!(tools[0]["function"]["name"], "resumeplan");
+        assert!(input[0]["content"].as_str().unwrap().contains("下一页"));
+        assert!(!input[0]["content"].as_str().unwrap().contains("get_image_from_web"));
+        let request = dispatch(&[ToolCall { id:"new".into(), name:"resumeplan".into(),
+            args:"{}".into(), ..Default::default() }], true).pop().unwrap();
+        request.reply(&mut history, plan.describe());
+        let (tail, prior) = plan.resume(&request);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0].args(&prior).unwrap()["source"], "img1");
+        assert_eq!(tail[2].args(&prior).unwrap()["steps"][0]["drag"]["points"][0], json!([23,45]));
+        for step in &tail { step.reply(&mut history, "已发送"); }
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["tool_call_id"], "new");
+        assert_eq!(history[1]["content"].as_str().unwrap().matches("已发送").count(), 3);
+        assert!(PausedPlan::capture(vec![], vec![], &mut history).is_none());
     }
 
     #[test]
