@@ -437,6 +437,13 @@ fn omni_output(output: &Value) -> (Vec<Decision>, Vec<(&Value, Option<Value>)>) 
     let mut receipts = Vec::new();
     let reply = realtime::message_text(output);
     for item in output.as_array().into_iter().flatten().filter(|i| i["type"] == "function_call") {
+        if item["name"] == "next" {
+            if decision.goal.is_empty() && let Some(request) = item["arguments"].as_str().and_then(parse::<Decision>) {
+                decision.goal = request.goal;
+            }
+            receipts.push((&item["call_id"], None));
+            break;
+        }
         let error = if item["name"] == "desktop_request" {
             match item["arguments"].as_str().and_then(parse::<Decision>) {
                 Some(request) if request.action.is_some() || !request.goal.trim().is_empty() => {
@@ -897,6 +904,18 @@ mod tests {
         }
         turn.receive(&json!({"type":"input_audio_buffer.speech_started","item_id":"two"})).unwrap();
         assert_eq!(turn.response_log(&Value::Null)["frame_attempts"], 0);
+    }
+
+    #[test]
+    fn next_carries_the_voice_goal_to_a_new_frame_without_input() {
+        let output = json!([
+            {"type":"function_call","name":"next","arguments":"{\"goal\":\"查看结果\"}","call_id":"n"},
+            {"type":"function_call","name":"press_key","arguments":"{\"key\":\"a\"}"}
+        ]);
+        let (requests, receipts) = omni_output(&output);
+        assert_eq!(requests[0].goal, "查看结果");
+        assert!(requests[0].direct.is_empty());
+        assert_eq!(receipts.len(), 1);
     }
 
     #[test]

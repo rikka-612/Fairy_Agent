@@ -36,6 +36,8 @@ Context Agent 使用已登录的 Fairy 套餐调用 Terra Medium，把前一份�
 
 两种实时模型共用从 `click` 到 `switch_app` 的桌面工具。两种模型都与执行 Agent 并行工作。表中的 `desktop_request`、`report` 和首步目标转交用于 Gemini。
 
+千问实时操作端每轮最多发出三个动作。收到完整的 `next` 就提前截断本轮输出，丢弃同一批里跟在它后面的指令。先前收到的动作执行完后，模型看新画面，下一轮仍可发出三个动作。单独发出 `next` 也会进入下一轮。`finish` 则停下等用户输入。日志中的 `next_turn` 和 `action_limit` 分别表示主动换轮和达到动作上限。
+
 | 工具 | 能力 |
 | --- | --- |
 | `click` | 用 `name` 指定本步要点击的可见控件、文字或图标，忽略额外传入的坐标。Windows 可用 `count` 指定单击（1）或双击（2）。工具不会为寻找隐藏目标自动展开菜单或切换页面。 |
@@ -44,7 +46,7 @@ Context Agent 使用已登录的 Fairy 套餐调用 Terra Medium，把前一份�
 | `drag` | 从 `from_x, from_y` 拖至 `to_x, to_y`。实时模型的点击和拖拽使用整幅画面的 0 到 1000 归一化坐标。 |
 | `type_text` | 在当前焦点输入 `text`，可用 `replace` 在输入前全选，`press_enter` 在输入后按回车。 |
 | `press_key` | `key` 指定键名。组合键可用 `+` 连接修饰键和主键，也可用 `modifiers` 数组传入修饰键。两处同名的修饰键忽略大小写，合并后只按一次。 |
-| `wait` | 实时模型用 `ms` 指定等待的毫秒数。等待期间不发送桌面输入，语音和执行 Agent 的分析继续。时间到后重新获取画面。停止任务或执行 Agent 接手会提前结束等待。 |
+| `next` | 提前结束本轮，换新画面继续当前任务。不发送桌面输入，不额外计时。执行 Agent 仍可用 `wait` 指定等待时间。 |
 | `scroll` | `direction` 表示滚动方向，可用 `amount` 指定格数。作用于当前窗口。 |
 | `switch_app` | `app_name` 是应用名称。可打开应用或切换到已有窗口，与执行 Agent 共用窗口查找和应用启动逻辑。 |
 | `desktop_request` | 键盘或语音输入时传达完整目标，或用 `action` 暂停、继续或取消当前操作。 |

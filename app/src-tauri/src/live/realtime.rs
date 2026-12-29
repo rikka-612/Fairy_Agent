@@ -365,10 +365,12 @@ impl Socket {
                         return Err(error);
                     }
                 };
+                let next = matches!(steps.last(), Some(Command::Next));
                 for step in steps { let _ = tx.send(step); }
-                if lines.full() {
+                if next || lines.full() {
                     self.write(&json!({"type":"response.cancel"})).await?;
-                    record(&json!({"status":"action_limit","output":[{"type":"message","content":[{"text":lines.text()}]}]}));
+                    let status = if next { "next_turn" } else { "action_limit" };
+                    record(&json!({"status":status,"output":[{"type":"message","content":[{"text":lines.text()}]}]}));
                     return Ok(None);
                 }
             }
@@ -498,13 +500,11 @@ pub(super) fn desktop_tools() -> Vec<Value> {
             "x":{"type":"number"},"y":{"type":"number"}
         },"required":[]}
     }});
-    let wait = json!({"type":"function","function":{
-        "name":"wait","description":"等待指定时间，不发送鼠标或键盘输入。等待结束后获取最新画面，继续判断。",
-        "parameters":{"type":"object","properties":{
-            "ms":{"type":"integer","description":"等待的毫秒数"}
-        },"required":["ms"]}
+    let next = json!({"type":"function","function":{
+        "name":"next","description":"结束本轮（next turn），已提交的动作执行后，看新画面继续当前任务，不额外等待。",
+        "parameters":{"type":"object","properties":{},"required":[]}
     }});
-    vec![click(), area, right, drag, scroll(), switch_app(), text, key, wait]
+    vec![click(), area, right, drag, scroll(), switch_app(), text, key, next]
 }
 
 pub(crate) fn delegate_tool() -> Value {
@@ -628,10 +628,6 @@ pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, Str
                 }
             }
             DirectCall::new("type_text", params)
-        }
-        "wait" => {
-            let ms = args["ms"].as_u64().ok_or("ms 需要非负整数毫秒数")?;
-            DirectCall::new("wait", json!({"ms":ms}))
         }
         "press_key" => {
             let chord = args["key"].as_str().ok_or("缺少按键 key")?;
@@ -903,7 +899,6 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
             args.get("amount").map(|v| format!(" {v} 格")).unwrap_or_default()),
         "switch_app" => format!("切换到 {}", args["app_name"]),
         "ask" => format!("向用户提问 {}", args["question"]),
-        "wait" => format!("等待 {} 毫秒", args["ms"]),
         _ => name.to_owned(),
     };
     if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
@@ -915,7 +910,7 @@ pub(crate) fn result_text(r: &Value) -> String {
     let text = r["result"].as_str().unwrap_or_default();
     let mut result = match r["ok"].as_bool() {
         Some(false) => format!("操作失败，{text}"),
-        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "wait" || r["tool"] == "ask" => text.to_owned(),
+        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "ask" => text.to_owned(),
         Some(true) if r["tool"] == "switch_app" => "已绑定窗口，前台可见".into(),
         Some(true) => "输入已发送".into(),
         None => text.to_owned(),
@@ -940,7 +935,6 @@ fn public_receipt(r: &Value) -> Value {
 }
 
 pub(crate) fn action_line(r: &Value) -> String {
-    if r["tool"] == "wait" { return result_text(r); }
     if let Some(app) = r["app"].as_str() {
         return format!("{app}　{}", result_text(r));
     }
@@ -1108,7 +1102,6 @@ impl DirectPlan {
                     if plan.review_plan { break 'stream; }
                 }
                 match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
-                    Applied::Takeover(reason) => return Ok(Some(Report::transfer(reason))),
                     Applied::Failed(_) => {
                         self.calls.pop_front();
                         if live::plan_changed(app, key) { break 'stream; }
@@ -1142,7 +1135,7 @@ impl DirectPlan {
             match step {
                 None => return Ok(None),
                 Some(Command::End) if sent == 0 && frame != 0 => return Ok(Some(Report::default())),
-                Some(Command::End) => continue,
+                Some(Command::Next | Command::End) => continue,
                 Some(Command::Resume) => {
                     if self.calls.is_empty() { return Err("没有待继续的操作".into()); }
                     trace.event("plan_resumed", json!({"remaining":self.calls.len()}));
@@ -1396,7 +1389,6 @@ pub(crate) async fn local(
                 Applied::Done(receipt) => Ok(Report::delegated(&receipt)),
                 Applied::Failed(error) => Err(error),
                 Applied::Interrupted => Err("用户补充了要求，条件动作未发送".into()),
-                Applied::Takeover(reason) => Ok(Report::transfer(reason)),
             };
         }
         let inputs = desktop.history.len();
@@ -1418,7 +1410,9 @@ pub(crate) async fn local(
             if let Some(plan) = &mut desktop.parallel && let Some(reason) = plan.collect(trace).await {
                 return Ok(Report::transfer(reason));
             }
-            let result = if item["name"] == "report" {
+            let result = if item["name"] == "next" {
+                json!({"ok":true})
+            } else if item["name"] == "report" {
                 match serde_json::from_str::<Report>(item["arguments"].as_str().unwrap_or_default()) {
                     Ok(report) => {
                         if report.question.is_some() {
@@ -1450,7 +1444,6 @@ pub(crate) async fn local(
                     Ok(Some(mut call)) => {
                         call.read = read.take();
                         match call.apply(app, key, stop, goal, desktop, frame_index, Some(target)).await? {
-                            Applied::Takeover(reason) => return Ok(Report::transfer(reason)),
                             Applied::Interrupted => json!({"ok":false,"error":"操作未发送，等待重新判断"}),
                             _ => public_receipt(&desktop.receipt.lock().unwrap()),
                         }
@@ -1468,7 +1461,7 @@ pub(crate) async fn local(
                     "ok":result["ok"],"progress_recorded":result["progress_recorded"],
                     "error":result["error"],"scheduling":scheduling}));
             }
-            if result["ok"] == false { break; }
+            if result["ok"] == false || item["name"] == "next" { break; }
         }
     }
 }
@@ -1490,19 +1483,7 @@ fn observe_change(receipt: &mut Value, current: crate::computer::WindowTarget, s
 pub(crate) enum Applied {
     Done(Value),
     Failed(String),
-    Takeover(String),
     Interrupted,
-}
-
-// An ordinary suggestion is kept for the next frame. Only a takeover ends the wait early.
-#[cfg(any(windows, target_os = "macos"))]
-async fn wait_for_frame(ms: u64, stop: &std::sync::atomic::AtomicBool,
-    decision: impl Future<Output = Option<String>>) -> Result<Option<String>, String> {
-    tokio::select! {
-        _ = crate::computer::until_stopped(stop) => Err("已停止".into()),
-        Some(reason) = decision => Ok(Some(reason)),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => Ok(None),
-    }
 }
 
 impl DirectCall {
@@ -1560,29 +1541,8 @@ impl DirectCall {
         let origin = before.map(crate::computer::live_vision::window_info);
         trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
-        let mut takeover = None;
         let result = if self.name == "ask" {
             live::ask(app, key, self.args["question"].as_str().unwrap()).await
-        } else if self.name == "wait" {
-            let ms = self.args["ms"].as_u64().unwrap();
-            let waiting = wait_for_frame(ms, stop, async {
-                match &mut desktop.parallel {
-                    Some(plan) => plan.receive(trace).await,
-                    None => None,
-                }
-            });
-            let outcome = tokio::select! {
-                value = waiting => value,
-                _ = live::until_plan_change(app, key) => Err("用户补充了要求，等待提前结束".into()),
-            };
-            match outcome {
-                Ok(None) => Ok(Some(format!("已等待 {ms} 毫秒"))),
-                Ok(Some(reason)) => {
-                    takeover = Some(reason);
-                    Err("执行 Agent 已接手，等待提前结束".into())
-                }
-                Err(error) => Err(error),
-            }
         } else if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
         } else if observed != desktop.target && self.has_coordinates() {
@@ -1617,11 +1577,7 @@ impl DirectCall {
         *desktop.receipt.lock().unwrap() = value.clone();
         desktop.history.push(value.clone());
         if let Some(plan) = &mut desktop.parallel {
-            if self.name == "wait" {
-                plan.timeline.record(frame, desktop.history.len(), &text);
-            } else {
-                plan.timeline.input(frame, desktop.history.len(), ok);
-            }
+            plan.timeline.input(frame, desktop.history.len(), ok);
         }
         trace.record(
             "omni_action_result",
@@ -1634,11 +1590,7 @@ impl DirectCall {
             let _ = reply.send(public_receipt(&value));
         }
         if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("已停止".into()); }
-        Ok(match takeover {
-            Some(reason) => Applied::Takeover(reason),
-            None if ok => Applied::Done(value),
-            None => Applied::Failed(text),
-        })
+        Ok(if ok { Applied::Done(value) } else { Applied::Failed(text) })
     }
 
     fn action_receipt(&mut self, ok: bool, text: &str) -> Value {
@@ -1786,13 +1738,13 @@ mod tests {
         let (socket, mut api) = visual_pair(false).await;
         let mut stream = socket.actions("finish", |response| assert_eq!(response["status"], "action_limit"));
         let delta = |s: &str| Message::Text(json!({"type":"response.text.delta","delta":s}).to_string());
-        api.send(delta("click 130 456\nwa")).await.unwrap();
+        api.send(delta("click 130 456\npress_")).await.unwrap();
         let Some(Command::Step(first)) = stream.next().await.unwrap() else { panic!() };
         assert_eq!(first.args, json!({"x":130,"y":456}));
-        api.send(delta("it 3000\nclick 467 678\nwait 99\nclick 111 333\nwait")).await.unwrap();
+        api.send(delta("key a\nclick 467 678\npress_key b\nclick 111 333\npress_key")).await.unwrap();
         let cancel = tokio::time::timeout(std::time::Duration::from_secs(2), read_event(&mut api)).await.unwrap();
         assert_eq!(cancel["type"], "response.cancel");
-        for expected in ["wait", "click"] {
+        for expected in ["press_key", "click"] {
             let Some(Command::Step(step)) = stream.next().await.unwrap() else { panic!() };
             assert_eq!(step.name, expected);
         }
@@ -1801,13 +1753,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn next_cuts_the_stream_without_a_newline_and_discards_the_tail() {
+        use futures_util::SinkExt;
+        for (prefix, tail) in [("", ""), ("click 30 70 ", ""), ("click 30 70\n", "\nclick 40 80\nbad")] {
+            let (socket, mut api) = visual_pair(false).await;
+            let mut stream = socket.actions("finish", move |response| {
+                assert_eq!(response["status"], "next_turn");
+                assert_eq!(message_text(&response["output"]), format!("{prefix}next"));
+            });
+            for delta in [format!("{prefix}ne"), format!("xt{tail}")] {
+                api.send(Message::Text(json!({"type":"response.text.delta","delta":delta}).to_string())).await.unwrap();
+            }
+            let cancel = tokio::time::timeout(std::time::Duration::from_secs(2), read_event(&mut api)).await.unwrap();
+            assert_eq!(cancel["type"], "response.cancel");
+            if !prefix.is_empty() { assert!(matches!(stream.next().await, Ok(Some(Command::Step(_))))); }
+            assert!(matches!(stream.next().await, Ok(Some(Command::Next))));
+            assert!(stream.next().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn operator_stream_keeps_the_valid_prefix_and_surfaces_a_broken_tail() {
         use futures_util::SinkExt;
         let (socket, mut api) = visual_pair(false).await;
         let mut stream = socket.actions("finish", |response| assert_eq!(response["status"], "parse_error"));
         for event in [
-            json!({"type":"response.text.delta","delta":"click 27 84\nwait"}),
-            json!({"type":"response.text.done","text":"click 27 84\nwait"}),
+            json!({"type":"response.text.delta","delta":"click 27 84\npress_key"}),
+            json!({"type":"response.text.done","text":"click 27 84\npress_key"}),
         ] {
             api.send(Message::Text(event.to_string())).await.unwrap();
         }
@@ -1833,7 +1805,7 @@ mod tests {
         let (mut socket, mut api) = visual_pair(false).await;
         socket.isolate();
         let mut stream = socket.actions("ignore", |_| {});
-        let text = "click 130 456\nwait 30";
+        let text = "click 130 456\npress_key a";
         for event in [
             json!({"type":"conversation.item.created","item":{"id":"first"}}),
             json!({"type":"response.text.delta","delta":text}),
@@ -1843,7 +1815,7 @@ mod tests {
         ] {
             api.send(Message::Text(event.to_string())).await.unwrap();
         }
-        for expected in ["click", "wait"] {
+        for expected in ["click", "press_key"] {
             let Some(Command::Step(step)) = stream.next().await.unwrap() else { panic!() };
             assert_eq!(step.name, expected);
         }
@@ -2471,37 +2443,15 @@ mod tests {
     }
 
     #[test]
-    fn wait_is_shared_and_never_reported_as_desktop_input() {
-        for (settings, required) in [(super::super::omni_settings(), json!(["ms","goal"])),
-                                     (local_settings(&json!({})), json!(["ms"]))] {
-            let wait = settings["session"]["tools"].as_array().unwrap().iter()
-                .find(|t| t["function"]["name"] == "wait").unwrap();
-            assert_eq!(wait["function"]["parameters"]["required"], required);
+    fn next_is_a_turn_boundary_without_a_desktop_action() {
+        for settings in [super::super::omni_settings(), local_settings(&json!({}))] {
+            let tools = settings["session"]["tools"].as_array().unwrap();
+            assert!(tools.iter().all(|t| t["function"]["name"] != "wait"));
+            let next = tools.iter().find(|t| t["function"]["name"] == "next").unwrap();
+            assert!(next["function"]["parameters"]["properties"].get("ms").is_none());
         }
-        let parse = |args: Value| direct_call(&json!({"name":"wait","arguments":args.to_string()}));
-        let mut wait = parse(json!({"ms":750,"goal":"查看结果"})).unwrap().unwrap();
-        assert_eq!(wait.name, "wait");
-        assert_eq!(wait.args, json!({"ms":750}));
-        assert_eq!(wait.goal, "查看结果");
-        for bad in [json!({}),json!({"ms":-1}),json!({"ms":1.5})] { assert!(parse(bad).is_err()); }
-        let receipt = wait.action_receipt(true, "已等待 750 毫秒");
-        assert_eq!(public_receipt(&receipt)["result"], "已等待 750 毫秒");
-        assert_eq!(action_line(&receipt), "已等待 750 毫秒");
-    }
-
-    #[cfg(any(windows, target_os = "macos"))]
-    #[tokio::test]
-    async fn wait_keeps_its_deadline_on_advice_and_yields_to_takeover_or_stop() {
-        use std::{sync::atomic::AtomicBool, time::{Duration, Instant}};
-        let stop = AtomicBool::new(false);
-        let start = Instant::now();
-        assert_eq!(wait_for_frame(25, &stop, async { None }).await.unwrap(), None);
-        assert!(start.elapsed() >= Duration::from_millis(25));
-        let takeover = wait_for_frame(60_000, &stop, async { Some("接手".into()) });
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), takeover).await.unwrap().unwrap().as_deref(), Some("接手"));
-        let stopped = AtomicBool::new(true);
-        let cancelled = wait_for_frame(60_000, &stopped, std::future::pending());
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), cancelled).await.unwrap().unwrap_err(), "已停止");
+        assert!(action("wait", &json!({"ms":750})).unwrap().is_none());
+        assert!(action("next", &json!({})).unwrap().is_none());
     }
 
     #[test]

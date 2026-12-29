@@ -156,7 +156,7 @@ impl Session {
     ) {
         if self.duo.opening != Some(turn.seq) { return; }
         self.duo.opening = None;
-        if calls.is_empty() { return; }
+        if calls.is_empty() && stream.is_none() { return; }
         self.submit(Utterance {
             goal: text, window: target, direct: calls,
             operator: Some(Operator { stream }),
@@ -268,6 +268,7 @@ pub(super) const MAX_ACTIONS: usize = 3;
 
 pub(super) enum Command {
     Step(DirectCall),
+    Next,
     Resume,
     End,
 }
@@ -275,6 +276,8 @@ pub(super) enum Command {
 fn command(name: &str, call: Result<Option<DirectCall>, String>, end: &str) -> Result<Command, String> {
     if name == end {
         Ok(Command::End)
+    } else if name == "next" {
+        Ok(Command::Next)
     } else if name == "resumeplan" {
         Ok(Command::Resume)
     } else {
@@ -305,6 +308,7 @@ impl Lines {
                     for item in output.as_array().into_iter().flatten()
                         .filter(|v| v["type"] == "function_call").take(MAX_ACTIONS) {
                         ready.push(command(item["name"].as_str().unwrap_or_default(), realtime::direct_call(item), end)?);
+                        if matches!(ready.last(), Some(Command::Next)) { break; }
                     }
                     if !ready.is_empty() { return Ok(ready); }
                 }
@@ -324,10 +328,11 @@ impl Lines {
             };
             let step = command(name, realtime::action(name, &args), end)?;
             self.consumed = self.text.len() - tail.len();
-            self.count += 1;
             ready.push(step);
+            if name == "next" { break; }
+            self.count += 1;
         }
-        if self.count == 0 && event["type"] == "response.done" {
+        if self.count == 0 && ready.is_empty() && event["type"] == "response.done" {
             return Err("操作模型没有返回操作指令。".into());
         }
         Ok(ready)
@@ -349,6 +354,7 @@ fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -
     for step in steps {
         match step {
             Command::Step(call) => calls.push(call),
+            Command::Next => return Ok(Some(calls)),
             Command::End => (),
             Command::Resume if !pending.is_empty() => calls.extend(pending.drain(..)),
             Command::Resume => return Err("没有待继续的操作".into()),
@@ -399,13 +405,15 @@ async fn apply_first(
     mut stream: realtime::ActionStream,
 ) -> Result<(), String> {
     let mut calls = Vec::new();
-    while let Some(step) = stream.next().await? {
-        match step {
-            Command::Step(call) => { calls.push(call); break; }
-            Command::End => (),
-            Command::Resume => return Err("没有待继续的操作".into()),
+    let start = loop {
+        match stream.next().await? {
+            Some(Command::Step(call)) => { calls.push(call); break true; }
+            Some(Command::Next) => break true,
+            Some(Command::End) => (),
+            Some(Command::Resume) => return Err("没有待继续的操作".into()),
+            None => break false,
         }
-    }
+    };
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(frame) = frame.frame {
         let source = std::sync::Arc::new(frame);
@@ -413,7 +421,7 @@ async fn apply_first(
         stream.source = Some(source);
     }
     live::transact(app, session, |s| {
-        s.first_action(turn, text, frame.target, calls, Some(stream));
+        s.first_action(turn, text, frame.target, calls, start.then_some(stream));
         Ok(())
     })?;
     Ok(())
@@ -839,9 +847,9 @@ mod tests {
             assert!(calls[0].args.get("name").is_none());
             assert!(!calls[0].executor_pixels);
         }
-        let calls = actions(&line("click 568 423 wait 1000\nright_click(140,350)"), "ignore").unwrap().unwrap();
-        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(), ["click", "wait", "right_click"]);
-        assert_eq!(calls[1].args["ms"], 1000);
+        let calls = actions(&line("click 568 423 scroll down 1000\nright_click(140,350)"), "ignore").unwrap().unwrap();
+        assert_eq!(calls.iter().map(|c| c.name).collect::<Vec<_>>(), ["click", "scroll", "right_click"]);
+        assert_eq!(calls[1].args["amount"], 1000);
         assert_eq!(calls[2].args, json!({"x":140,"y":350}));
         for text in ["click 568", "click -1 423", "click 1001 1", "click x=5 x=10 y=7",
                      "click 100 100 count=0", "click 7 foo 13", "click(22, 4"] {
@@ -855,9 +863,9 @@ mod tests {
         let calls = actions(&edit, "ignore").unwrap().unwrap();
         assert_eq!(calls[0].args, json!({"text":"新名字","replace":true}));
         assert_eq!(calls[1].name, "click");
-        let flags = actions(&line("type_text replace press_enter wait 3000"), "finish").unwrap().unwrap();
+        let flags = actions(&line("type_text replace press_enter press_key a"), "finish").unwrap().unwrap();
         assert_eq!(flags[0].args, json!({"text":"replace","press_enter":true}));
-        assert_eq!(flags[1].name, "wait");
+        assert_eq!(flags[1].name, "press_key");
         let explicit = actions(&line("type_text example replace=false press_enter=true"), "finish").unwrap().unwrap();
         assert_eq!(explicit[0].args, json!({"text":"example","replace":false,"press_enter":true}));
     }
@@ -920,18 +928,35 @@ ask "click 568 423""#;
         let mut feed = |text: &str| lines.feed(&json!({"type":"response.text.delta","delta":text}), "finish").unwrap();
         assert!(feed("click 67").is_empty());
         assert!(feed("1 3").is_empty());
-        assert!(feed("55 wai").is_empty());
-        let first = feed("t 1");
+        assert!(feed("55 scr").is_empty());
+        let first = feed("oll down 1");
         let Command::Step(click) = &first[0] else { panic!() };
         assert_eq!(click.args, json!({"x":671,"y":355}));
         let second = feed("00\ntype_text '二行\n");
-        let Command::Step(wait) = &second[0] else { panic!() };
-        assert_eq!(wait.args, json!({"ms":100}));
+        let Command::Step(scroll) = &second[0] else { panic!() };
+        assert_eq!(scroll.args, json!({"direction":"down","amount":100}));
         let third = feed("click 1 2'\n坏掉的第四条");
         let Command::Step(text) = &third[0] else { panic!() };
         assert_eq!(text.args["text"], "二行\nclick 1 2");
         assert!(lines.full());
         assert!(!lines.text().contains("第四条"));
+    }
+
+    #[test]
+    fn next_ends_only_this_turn_and_preserves_preceding_actions() {
+        for text in ["next", "next turn", "next round\nclick 10 20"] {
+            assert!(actions(&line(text), "ignore").unwrap().unwrap().is_empty());
+        }
+        assert!(actions(&line("finish"), "finish").unwrap().is_none());
+        assert!(actions(&line("wait 500"), "finish").is_err());
+        let calls = actions(&line("type_text \"next\"\nnext\nclick 10 20"), "finish").unwrap().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args["text"], "next");
+        let native = json!([
+            {"type":"function_call","name":"next","arguments":"{}"},
+            {"type":"function_call","name":"click","arguments":"{}"}
+        ]);
+        assert!(actions(&native, "finish").unwrap().unwrap().is_empty());
     }
 
     #[test]

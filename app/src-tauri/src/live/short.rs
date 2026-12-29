@@ -11,7 +11,7 @@ const COMMANDS: &[&str] = &[
     "switch_app app_name",
     "type_text text [replace] [press_enter]",
     "press_key key [modifiers] [hold_ms]",
-    "wait ms",
+    "next",
     "ask question",
     "ignore",
     "finish",
@@ -105,6 +105,9 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
     input = input.trim_start();
     if input.is_empty() { return Ok(None); }
     let name = word(input);
+    if name == "next" {
+        return Ok(Some((name, json!({}), &input[name.len()..])));
+    }
     let syntax = signature(name).ok_or_else(|| format!("未知操作指令 {name}"))?;
     let fields = || syntax.split_whitespace().skip(1).map(|f| f.trim_matches(['[', ']']));
     input = input[name.len()..].trim_start_matches([' ', '\t']);
@@ -129,7 +132,7 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
             && (input.is_empty()
                 || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
         {
-            if !finished && token.len() == input.len() { return Ok(None); }
+            if !finished && token.len() == input.len() && token != "next" { return Ok(None); }
             break;
         }
         let named = input[token.len()..].trim_start().strip_prefix('=');
