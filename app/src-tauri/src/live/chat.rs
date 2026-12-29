@@ -304,7 +304,7 @@ mod tests {
         let (reply, controls) = chat_result(&mut session, first, "整理这些照片", &items);
         assert!(reply.is_none() && controls.is_empty());
         let turn = session.begin_duo();
-        let message = json!({"content":null,"tool_calls":[
+        let message = json!({"content":"（已转交执行端处理）","tool_calls":[
             {"id":"detail","function":{"name":"add_details","arguments":json!({"task_id":first.ticket}).to_string()}}]});
         let (_, items) = split_observation(output(&message));
         let (reply, controls) = chat_result(&mut session, turn, "按日期分组", &items);
@@ -312,9 +312,27 @@ mod tests {
         assert!(session.duo.pending.as_ref().unwrap().details.contains("按日期分组"));
         assert!(session.dialogue.last_reply.is_none() && session.duo.conversation.is_empty());
         let question = session.begin_duo();
-        let (_, items) = split_observation(output(&json!({"content":"按日期分组。"})));
+        let (_, items) = split_observation(output(&json!({"content":r#"{"reply":"按日期分组。"}"#})));
         let (reply, _) = chat_result(&mut session, question, "我刚才说按什么分组？", &items);
         assert_eq!(reply.as_deref(), Some("按日期分组。"));
+    }
+
+    #[test]
+    fn unsolicited_prose_never_becomes_a_reply_or_history_even_after_observation() {
+        let mut s = Session::new(1, "桌面".into());
+        let turn = s.begin_duo();
+        let (_, items) = split_observation(output(&json!({"content":r#"{"reply":"11 分。"}"#})));
+        assert_eq!(chat_result(&mut s, turn, "刚才多少分？", &items).0.as_deref(), Some("11 分。"));
+        let prior = s.duo.conversation.clone();
+        let next = s.begin_duo();
+        for text in ["{}", "（已转交执行端处理）", "已经在尝试了，稍等一下就好。", "已经关了。", r#"{"reply":""}"#] {
+            let (_, items) = split_observation(output(&json!({"content":text})));
+            let (reply, controls) = chat_result(&mut s, next, "再试一次。", &items);
+            assert!(reply.is_none() && controls.is_empty());
+            assert_eq!(s.dialogue.last_reply.as_deref(), Some("11 分。"));
+            assert_eq!(s.feedback, "11 分。");
+            assert_eq!(s.duo.conversation, prior);
+        }
     }
 
     #[test]

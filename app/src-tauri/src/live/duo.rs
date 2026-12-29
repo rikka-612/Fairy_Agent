@@ -415,8 +415,8 @@ pub(super) fn chat_settings(context: &Value, busy: bool) -> Value {
         instructions.push_str(&format!("\n已有任务　{}\n当前任务编号　{}\n待办　{}", context["已有任务"], context["task_id"], context["queued"]));
     }
     instructions.push_str(&format!(
-        "\n\n你是 Fairy 的聊天端，只负责和用户交谈。{mode}你的答复只给用户看。\n\
-         只有用户在本句明确提问时才回答，且只回答所问的问题。没有明确问题时保持沉默，不输出答复文字。静默时仍可调用工具调度任务、转交用户原话。\n\
+        "\n\n你是 Fairy 的聊天端。{mode}\n\
+         只有用户在本句明确提问时才回答，且只回答所问的问题。用 JSON 表达答复，reply 字段是向用户展示的答案。没有明确问题时保持沉默，返回空对象 {{}}。静默时仍可调用工具调度任务、转交用户原话。\n\
          不要替执行端规划步骤或检查结果。操作进展依据实际回执。只有回答用户的问题确实需要知道屏幕上的可见信息，且已有对话和回执不足以回答，才调用 observe。"
     ));
     json!({"session":{"instructions":instructions,"tools":tools}})
@@ -443,7 +443,11 @@ fn chat_result(s: &mut Session, turn: Turn, text: &str, output: &Value) -> (Opti
             "content":json!({"调度已受理":handled,"对应任务":target}).to_string()}));
         Trace::session(s.id).event("duo_control", json!({"ticket":turn.ticket,"name":name,"task_id":target,"applied":handled}));
     }
-    let reply = crate::llm::clean_reply(&realtime::message_text(output));
+    // Only the answer belongs in the bubble and subsequent conversation.
+    let Some(answer) = super::parse(&realtime::message_text(output)) else {
+        return (None, receipts);
+    };
+    let reply = crate::llm::clean_reply(&answer.reply);
     if !reply.trim().is_empty() {
         s.duo.conversation.push_str(&format!("Fairy　{reply}\n"));
         s.dialogue.last_reply = Some(reply.clone());
@@ -773,17 +777,17 @@ mod tests {
     }
 
     #[test]
-    fn chat_displays_prose_and_dispatches_only_structured_calls() {
+    fn chat_displays_only_the_answer_and_dispatches_only_structured_calls() {
         let mut s = Session::new(1, "桌面".into());
         let (_, run) = start(&mut s);
         let turn = s.begin_duo();
         for leaked in ["<tool_call>\n<function=computer_use>\n</function>\n</tool_call>",
                        "<tool_call>\n<function=computer_use>\n<parameter=coordinate"] {
-            let output = json!([{"type":"message","content":[{"text":format!("好的。 {leaked}")}]}]);
-            let (reply, receipts) = chat_result(&mut s, turn, "你好", &output);
-            assert_eq!(reply.as_deref(), Some("好的。"));
-            assert_eq!(s.dialogue.last_reply.as_deref(), Some("好的。"));
-            assert_eq!(s.feedback, "好的。");
+            let output = line(&json!({"reply":format!("画图。 {leaked}")}).to_string());
+            let (reply, receipts) = chat_result(&mut s, turn, "刚才我让你打开什么？", &output);
+            assert_eq!(reply.as_deref(), Some("画图。"));
+            assert_eq!(s.dialogue.last_reply.as_deref(), Some("画图。"));
+            assert_eq!(s.feedback, "画图。");
             assert!(receipts.is_empty() && s.dispatch_ready(&run.key).unwrap());
         }
         let output = json!([{"type":"message","content":[{"text":"<tool_call>"}]},
@@ -883,7 +887,7 @@ mod tests {
         let (through, original) = s.selection().unwrap();
         let turn = s.begin_duo();
         transcript(&mut s, turn, "周末天气怎样");
-        let chat = json!([{"type":"message","content":[{"text":"你在哪个城市？"}]}]);
+        let chat = line(r#"{"reply":"你在哪个城市？"}"#);
         chat_result(&mut s, turn, "周末天气怎样", &chat);
         assert_eq!(s.duo.facts, original);
         s.first_action(turn, "周末天气怎样".into(), None, None, vec![], None);
@@ -1026,7 +1030,7 @@ mod tests {
         assert!(chat_settings(&s.chat_context(), true).to_string().contains(forward));
         assert!(!s.control(before, "前一句", forward));
         let clarify = s.begin_duo();
-        chat_result(&mut s, clarify, "你觉得呢？", &json!([{"type":"message","content":[{"text":"右边。"}]}]));
+        chat_result(&mut s, clarify, "你觉得呢？", &line(r#"{"reply":"右边。"}"#));
         assert_eq!(s.view().question, "画在哪一边？");
         let reply = s.begin_duo();
         chat_result(&mut s, reply, "就左边吧", &json!([{"type":"function_call","name":forward,
