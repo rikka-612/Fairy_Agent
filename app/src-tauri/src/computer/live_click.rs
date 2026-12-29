@@ -1,4 +1,4 @@
-//! Independent, read-only SystemOne requests for a Live named click.
+//! Read-only local and SystemOne matching for a Live named click.
 //! Only the winning original proposal is returned to the input dispatcher.
 use super::*;
 use crate::computer::live_vision;
@@ -48,8 +48,18 @@ impl Region {
         if x >= image.width() || y >= image.height() || w == 0 || h == 0 {
             return None;
         }
-        let tile = image.crop_imm(x, y, w.min(image.width() - x), h.min(image.height() - y));
-        live_vision::encode(&tile, 320).map(|v| live_vision::url(&v))
+        // SystemOne rejects a JPEG with either dimension below 14 px.
+        // Pad the crop without adding pixels from adjacent controls.
+        const EDGE: u32 = 320;
+        let mut tile = image.crop_imm(x, y, w.min(image.width() - x), h.min(image.height() - y));
+        let (w, h) = (tile.width(), tile.height());
+        let min = 14.max((w.max(h) * 14).div_ceil(EDGE));
+        if w.min(h) < min {
+            let mut canvas = image::DynamicImage::new_rgba8(w.max(min), h.max(min));
+            image::imageops::replace(&mut canvas, &tile, 0, 0);
+            tile = canvas;
+        }
+        live_vision::encode(&tile, EDGE).map(|v| live_vision::url(&v))
     }
 }
 
@@ -81,10 +91,41 @@ impl Pick {
     }
 }
 
-// Use a single small overview for all requests. The arbitrator also sees
-// candidate crops from the original pixels.
-pub(super) fn overview(image: &image::DynamicImage) -> Option<String> {
-    live_vision::encode(image, 640).map(|bytes| live_vision::url(&bytes))
+#[cfg(any(windows, test))]
+fn unique_control<'a>(controls: &'a ClickControls, name: &str) -> Option<&'a UiElement> {
+    let mut same = controls.window.as_ref().ok()?.elements.iter().filter(|e| e.label == name);
+    let item = same.next()?;
+    if same.next().is_some() || controls.taskbar.iter().any(|(_, b)| b.label == name) {
+        return None;
+    }
+    Some(item)
+}
+
+#[cfg(any(windows, test))]
+async fn local_pick(
+    obs: &Observation,
+    params: &Params,
+    item: &UiElement,
+    hits: &[live_ocr::Hit<'_>],
+    matches: impl FnOnce(&str, (f64, f64), Option<(f64, f64)>) -> bool + Send + 'static,
+) -> Result<Option<Pick>, String> {
+    let Some(region) = item.frame.map(Region::control) else {
+        return Ok(None);
+    };
+    // A substring (e.g. 保存 in 不保存) is not a second full label.
+    let mut exact = hits.iter().filter(|h| h.matched && h.label == item.label);
+    let text = exact.next().map(|h| Region::visual([h.x, h.y, h.width, h.height]).point(obs.geometry));
+    if exact.next().is_some() {
+        return Ok(None);
+    }
+    let point = region.point(obs.geometry);
+    let name = item.label.clone();
+    if !tokio::task::spawn_blocking(move || matches(&name, point, text)).await.map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let mut params = params.clone();
+    let control = control_click(obs, &mut params, item, None, true)?;
+    Ok(Some(Pick { source: "control", region: Some(region), params, target: ClickTarget::Window(Some(control)) }))
 }
 
 pub(super) struct Query<'a> {
@@ -125,28 +166,30 @@ impl Query<'_> {
         let start = Instant::now();
         let answer = live_choice(self.app, self.route, self.trace, state, groups, Some(source)).await?;
         let id = click_answer(&answer)?;
+        let count = self.params.get("count").unwrap_or(&answer["count"]);
         self.trace.event(
             "omni_match",
             json!({"source":source,"candidates":size,
-            "duration_ms":start.elapsed().as_millis(),"choice":id,"count":answer["count"]}),
+            "duration_ms":start.elapsed().as_millis(),"choice":id,"count":count}),
         );
         if id == "none" {
             return Ok(None);
         }
-        let count = match answer["count"].as_str() {
-            Some("单击") => 1,
-            Some("双击") => 2,
+        let count = match (count.as_u64(), count.as_str()) {
+            (Some(n), _) => n as usize,
+            (_, Some("单击")) => 1,
+            (_, Some("双击")) => 2,
             _ => return Err("SystemOne 未返回点击次数".into()),
         };
         Ok(Some((id.into(), count)))
     }
 
-    async fn controls(
+    async fn read_controls(
         &self,
         driver: &Driver,
         stop: &AtomicBool,
         pending: Option<tokio::task::JoinHandle<Result<ClickControls, String>>>,
-    ) -> Result<Option<Pick>, String> {
+    ) -> Result<ClickControls, String> {
         let wait = Instant::now();
         let prefetched = pending.is_some();
         let controls = match pending {
@@ -156,9 +199,15 @@ impl Query<'_> {
         self.trace.record("omni_controls",json!({"prefetched":prefetched,"wait_ms":wait.elapsed().as_millis(),
             "window_ms":controls.window_ms,"window_ok":controls.window.is_ok(),"taskbar_count":controls.taskbar.len()}),
             || json!({"error":controls.window.as_ref().err()}));
+        if controls.window.as_ref().is_ok_and(|fresh| !self.obs.same_window(fresh)) {
+            return Err("前台窗口或布局已变化，操作未发送".into());
+        }
+        Ok(controls)
+    }
+
+    async fn controls(&self, controls: ClickControls) -> Result<Option<Pick>, String> {
         let mut state = self.state();
         let elements = match &controls.window {
-            Ok(fresh) if !self.obs.same_window(fresh) => return Err("前台窗口或布局已变化，操作未发送".into()),
             Ok(fresh) => fresh.elements.as_slice(),
             Err(e) => {
                 state["窗口控件读取错误"] = json!(e);
@@ -182,10 +231,10 @@ impl Query<'_> {
         Ok(control.map(|c| Pick { source: "control", region, params, target: ClickTarget::Window(Some(c)) }))
     }
 
-    async fn ocr(
+    async fn read_text(
         &self,
-        job: tokio::task::JoinHandle<Result<(Vec<crate::kit::ocr::Line>, u128), String>>,
-    ) -> Result<Option<Pick>, String> {
+        job: &mut tokio::task::JoinHandle<Result<(Vec<crate::kit::ocr::Line>, u128), String>>,
+    ) -> Result<Option<Vec<crate::kit::ocr::Line>>, String> {
         let wait = Instant::now();
         let (lines, ms) = match job.await.map_err(|e| e.to_string())? {
             Ok(v) => v,
@@ -196,9 +245,17 @@ impl Query<'_> {
         };
         self.trace
             .event("omni_ocr", json!({"duration_ms":ms,"lines":lines.len(),"wait_ms":wait.elapsed().as_millis()}));
-        let hits = live_ocr::candidates(&lines, self.name);
+        Ok(Some(lines))
+    }
+
+    fn hits<'a>(&self, lines: &'a [crate::kit::ocr::Line]) -> Vec<live_ocr::Hit<'a>> {
+        let hits = live_ocr::candidates(lines, self.name);
         self.trace.event("omni_text_match", json!({"matches":hits.iter().filter(|h|h.matched).count()}));
-        let groups = click_choices(&[], &hits, self.obs.geometry, None);
+        hits
+    }
+
+    async fn ocr(&self, hits: &[live_ocr::Hit<'_>]) -> Result<Option<Pick>, String> {
+        let groups = click_choices(&[], hits, self.obs.geometry, None);
         let Some((id, count)) = self.choose("ocr", self.state(), groups).await? else {
             return Ok(None);
         };
@@ -298,18 +355,67 @@ impl Query<'_> {
     }
 
     pub(super) async fn resolve(
-        &self,
+        mut self,
         driver: &Driver,
         stop: &AtomicBool,
         read: Option<ClickRead>,
     ) -> Result<Option<Pick>, String> {
         let Some(read) = read else {
-            return self.controls(driver, stop, None).await;
+            let controls = self.read_controls(driver, stop, None).await?;
+            return self.controls(controls).await;
         };
         let start = Instant::now();
+        let mut text = read.text;
+        #[cfg(windows)]
+        let controls = self.read_controls(driver, stop, read.controls).await?;
+        #[cfg(windows)]
+        let lines;
+        #[cfg(windows)]
+        let cached = if let Some(item) = unique_control(&controls, self.name) {
+            lines = self.read_text(&mut text).await?;
+            let hits = lines.as_deref().map(|l| self.hits(l));
+            if let Some(hits) = &hits {
+                let check = Instant::now();
+                let pick = local_pick(self.obs, self.params, item, hits, platform::named_click_matches).await?;
+                self.trace.event(
+                    "omni_local_match",
+                    json!({"matched":pick.is_some(),
+                    "duration_us":check.elapsed().as_micros(),"elapsed_ms":start.elapsed().as_millis()}),
+                );
+                if pick.is_some() {
+                    return Ok(pick);
+                }
+            }
+            Some(hits.unwrap_or_default())
+        } else {
+            None
+        };
+
+        // A miss reuses both reads. With no unique control, OCR can finish
+        // while the other model requests are running.
+        self.overview = live_vision::encode(&read.image, 640).map(|bytes| live_vision::url(&bytes));
         let pending = FuturesUnordered::new();
-        pending.push(self.controls(driver, stop, read.controls).boxed());
-        pending.push(self.ocr(read.text).boxed());
+        pending.push(
+            async {
+                #[cfg(not(windows))]
+                let controls = self.read_controls(driver, stop, read.controls).await?;
+                self.controls(controls).await
+            }
+            .boxed(),
+        );
+        pending.push(
+            async {
+                #[cfg(windows)]
+                if let Some(hits) = cached {
+                    return self.ocr(&hits).await;
+                }
+                let Some(lines) = self.read_text(&mut text).await? else {
+                    return Ok(None);
+                };
+                self.ocr(&self.hits(&lines)).await
+            }
+            .boxed(),
+        );
         #[cfg(windows)]
         if let Some(gallery) = read.gallery {
             pending.push(self.gallery(gallery).boxed());
@@ -388,6 +494,75 @@ mod tests {
 
     const VIEW: WindowGeometry = WindowGeometry { rect: (25., 65., 1000., 800.), scale: 1. };
 
+    fn window() -> Observation {
+        let mut obs = super::super::tests::sample_observation(WindowTarget { id: 17, pid: 2 });
+        obs.elements[0].label = "保存".into();
+        obs.elements[0].frame = Some((100, 200, 101, 51));
+        obs.geometry = VIEW;
+        obs
+    }
+
+    #[test]
+    fn local_needs_one_full_window_name_including_taskbar_conflicts() {
+        let mut controls = ClickControls { window: Ok(window()), window_ms: 0, taskbar: vec![] };
+        assert!(unique_control(&controls, "存").is_none());
+        let button = unique_control(&controls, "保存").unwrap().clone();
+        controls.taskbar.push((WindowTarget { id: 18, pid: 3 }, button.clone()));
+        assert!(unique_control(&controls, "保存").is_none());
+        controls.taskbar.clear();
+        controls.window.as_mut().unwrap().elements.push(button);
+        assert!(unique_control(&controls, "保存").is_none());
+        controls.window.as_mut().unwrap().elements.clear();
+        assert!(unique_control(&controls, "保存").is_none());
+        controls.window = Err("unavailable".into());
+        assert!(unique_control(&controls, "保存").is_none());
+    }
+
+    fn line(text: &str) -> crate::kit::ocr::Line {
+        crate::kit::ocr::Line { text: text.into(), x: 0., y: 0., w: 0.25, h: 0.5, spans: vec![] }
+    }
+
+    #[tokio::test]
+    async fn local_control_alone_checks_the_owner_and_keeps_the_original_click() {
+        let obs = window();
+        let args = json!({"name":"保存","count":2,"hold_ms":150});
+        let lines = [line("不保存")];
+        let hits = live_ocr::candidates(&lines, "保存");
+        let pick = local_pick(&obs, args.as_object().unwrap(), &obs.elements[0], &hits, |name, point, text| {
+            assert_eq!(name, "保存");
+            assert_eq!(point, (175.5, 245.4));
+            assert!(text.is_none());
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(json!(pick.params), json!({"count":2,"hold_ms":150,"x":150.5,"y":225.5}));
+        let ClickTarget::Window(Some(c)) = pick.target else { panic!() };
+        assert_eq!(c["label"], "保存");
+        assert_eq!(c["frame"], json!([100, 200, 101, 51]));
+    }
+
+    #[tokio::test]
+    async fn local_requires_a_verified_owner_and_unambiguous_ocr() {
+        let mut obs = window();
+        let args = json!({"name":"保存","button":"right"});
+        let params = args.as_object().unwrap();
+        let lines = [line("保存"), line("保存")];
+        let single = live_ocr::candidates(&lines[..1], "保存");
+        let both = live_ocr::candidates(&lines, "保存");
+        let item = &obs.elements[0];
+        let pick =
+            local_pick(&obs, params, item, &single, |_, _, text| text == Some((150., 265.))).await.unwrap().unwrap();
+        assert_eq!(json!(pick.params), json!({"button":"right","x":150.5,"y":225.5}));
+        for hits in [&single[..], &[]] {
+            assert!(local_pick(&obs, params, item, hits, |_, _, _| false).await.unwrap().is_none());
+        }
+        assert!(local_pick(&obs, params, item, &both, |_, _, _| panic!()).await.unwrap().is_none());
+        obs.elements[0].frame = None;
+        assert!(local_pick(&obs, params, &obs.elements[0], &[], |_, _, _| panic!()).await.unwrap().is_none());
+    }
+
     fn pick(source: &'static str, count: i32) -> Pick {
         Pick {
             source,
@@ -425,6 +600,18 @@ mod tests {
         let mut rest = Vec::new();
         assert!(consensus(pending, &mut rest, VIEW, Trace::default(), Instant::now()).await.unwrap().is_none());
         assert_eq!(rest.len(), 2);
+    }
+
+    #[test]
+    fn arbitration_crops_keep_the_minimum_jpeg_size_after_scaling() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let image = image::DynamicImage::new_rgba8(1000, 1000);
+        for (w, h, size) in [(13, 25, (14, 25)), (640, 10, (320, 14)), (28, 31, (28, 31))] {
+            let url = Region::control((0, 0, w, h)).crop(&image).unwrap();
+            let jpeg = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+            let tile = image::load_from_memory(&jpeg).unwrap();
+            assert_eq!((tile.width(), tile.height()), size);
+        }
     }
 
     #[test]

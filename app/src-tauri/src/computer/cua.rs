@@ -108,6 +108,12 @@ fn selected_click(
     }
     let Some(control) = choice.parse::<usize>().ok().and_then(|id| elements.iter().find(|e| e.id == id))
         else { return Ok(None) };
+    control_click(obs, params, control, count, local).map(Some)
+}
+
+fn control_click(
+    obs: &Observation, params: &mut serde_json::Map<String, Value>, control: &UiElement, count: Option<usize>, local: bool,
+) -> Result<Value, String> {
     if local {
         control_point(params, control)?;
     } else {
@@ -116,8 +122,8 @@ fn selected_click(
         params.insert("element_token".into(), json!(control.identity.token()));
     }
     if let Some(count) = count { params.insert("count".into(), json!(count)); }
-    Ok(Some(json!({"window":obs.target.id,"pid":obs.target.pid,"role":control.role,
-        "label":control.label,"frame":control.frame})))
+    Ok(json!({"window":obs.target.id,"pid":obs.target.pid,"role":control.role,
+        "label":control.label,"frame":control.frame}))
 }
 
 #[cfg(any(windows, test))]
@@ -145,8 +151,8 @@ fn click_questions<'a>(
     };
     let mut questions: Vec<_> = ids.iter().zip(targets)
         .map(|(id, choices)| (id.as_str(), question, choices)).collect();
+    let context = if state.is_array() { &mut state[0]["text"] } else { state };
     if ids.len() > 1 {
-        let context = if state.is_array() { &mut state[0]["text"] } else { state };
         // Share the labels across questions so SystemOne can select both the
         // group and the target in one request, without repeating the labels.
         let mut groups = json!({"none":"没有匹配的目标"});
@@ -158,7 +164,7 @@ fn click_questions<'a>(
         }
         questions.push(("group", "本次点击目标在哪个候选组？", groups));
     }
-    if source.is_some() {
+    if source.is_some() && !context["本次点击目标"]["count"].is_u64() {
         questions.push(("count", "本次点击目标对应的操作是什么？", json!({"单击":null,"双击":null})));
     }
     questions
@@ -1499,7 +1505,7 @@ impl Driver {
         let trace = crate::live::trace::Trace::run(Some(task));
         let query = live_click::Query {
             app: &st, route: &route, trace, obs, goal, name, params,
-            overview: read.as_ref().and_then(|r| live_click::overview(&r.image)),
+            overview: None,
         };
         let selected = tokio::select! {
             _ = until_stopped(stop) => return Err("已停止".into()),
@@ -2739,6 +2745,10 @@ mod tests {
         assert_eq!(questions[1].0, "count");
         assert_eq!(questions[1].2, json!({"单击":null,"双击":null}));
         assert_eq!(state["本次点击目标"]["name"], "目录");
+        state["本次点击目标"]["count"] = json!(2);
+        let mut parts = json!([{"type":"text","text":state}]);
+        let questions = click_questions(&ids, vec![json!({"1":"目录"})], &mut parts, Some("control"));
+        assert_eq!(questions.len(), 1);
     }
 
     #[test]
@@ -2892,7 +2902,7 @@ mod tests {
         assert!(local_pointer(&step, &json!("background")).is_none());
     }
 
-    fn sample_observation(target: WindowTarget) -> Observation {
+    pub(super) fn sample_observation(target: WindowTarget) -> Observation {
         Observation {
             target,
             geometry: WindowGeometry { rect: (0.0, 0.0, 800.0, 600.0), scale: 1.0 },

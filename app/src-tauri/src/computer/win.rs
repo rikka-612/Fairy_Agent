@@ -818,6 +818,20 @@ pub(super) fn same_click(a: (f64, f64), b: (f64, f64)) -> bool {
     }).unwrap_or(false)
 }
 
+// Check both points in one UIA session. The cached window tree can include
+// covered or disabled controls, so read the actual owner's full name here.
+pub(super) fn named_click_matches(name: &str, point: (f64, f64), text: Option<(f64, f64)>) -> bool {
+    with_uia(|uia| unsafe {
+        let Some(owner) = click_owner(uia, point) else { return Ok(false) };
+        if !owner.CurrentIsEnabled()?.as_bool() || owner.CurrentName()?.to_string() != name {
+            return Ok(false);
+        }
+        let Some(other) = text.filter(|&p| p != point) else { return Ok(true) };
+        let Some(other) = click_owner(uia, other) else { return Ok(false) };
+        Ok(uia.CompareElements(&owner, &other)?.as_bool())
+    }).unwrap_or(false)
+}
+
 pub(super) fn keyboard_focus(target: WindowTarget) -> Option<String> {
     let (role, label) = uia_info(|uia| unsafe {
         let el = uia.GetFocusedElement().ok()?;

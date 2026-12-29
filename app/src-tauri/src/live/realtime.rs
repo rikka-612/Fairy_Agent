@@ -372,12 +372,17 @@ pub(super) const COLLABORATION: &str = "你是 Fairy 的实时模型，负责观
 执行 Agent 在后台分析，能帮助你理解场景、定位目标、规划操作和排查错误。它的建议可能基于较早的画面，位置和状态可能变化，方法和策略仍可能适用。结合最新画面和操作结果判断。";
 
 fn click() -> Value {
-    json!({"type":"function","function":{
+    let mut tool = json!({"type":"function","function":{
         "name":"click","description":"按名称匹配并点击当前画面中可见的控件、文字或图标。每次调用只点击一个目标，不会为寻找隐藏目标自动展开菜单或切换页面。",
         "parameters":{"type":"object","properties":{
             "name":{"type":"string","description":"用控件的真实名称、画面原文或图标含义指明这一步要点击的可见对象。若最终目标尚未显示，结合当前画面判断下一步点什么。"}
         },"required":["name"]}
-    }})
+    }});
+    if cfg!(windows) {
+        tool["function"]["parameters"]["properties"]["count"] =
+            json!({"type":"integer","description":"点击次数，1 为单击，2 为双击。"});
+    }
+    tool
 }
 
 pub(crate) fn scroll() -> Value {
@@ -505,7 +510,11 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
         }
         "click" => {
             let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
-            DirectCall::new("click", json!({"name":label}))
+            let mut params = json!({"name":label});
+            if cfg!(windows) && let Some(count) = args["count"].as_u64() {
+                params["count"] = json!(count);
+            }
+            DirectCall::new("click", params)
         }
         "click_area" => {
             if !args["x"].is_number() || !args["y"].is_number() { return Err("区域点击需要坐标 x、y".into()); }
@@ -2281,6 +2290,7 @@ mod tests {
             assert!(right["properties"].get("hold_ms").is_none());
             assert_eq!(right["required"], if voice { json!(["goal"]) } else { json!([]) });
             assert_eq!(named["required"], if voice { json!(["name","goal"]) } else { json!(["name"]) });
+            assert_eq!(named["properties"]["count"].is_object(), cfg!(windows));
             assert_eq!(area["required"], if voice { json!(["x","y","goal"]) } else { json!(["x","y"]) });
             for axis in ["x", "y"] { assert!(named["properties"].get(axis).is_none()); }
             assert!(area["properties"].get("name").is_none());
@@ -2290,6 +2300,8 @@ mod tests {
             }
         }
         assert_eq!(call("click", both).unwrap().args, json!({"name":"返回"}));
+        #[cfg(windows)]
+        assert_eq!(call("click", json!({"name":"目录","count":2})).unwrap().args, json!({"name":"目录","count":2}));
         assert!(call("click", point.clone()).is_err());
         assert!(call("click_area", json!({"name":"返回"})).is_err());
         let area = call("click_area", json!({"x":0,"y":680})).unwrap();
