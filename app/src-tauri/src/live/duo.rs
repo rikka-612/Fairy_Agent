@@ -249,6 +249,9 @@ pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     if let Some(last) = state.get("上次操作回执") {
         lines.push(format!("上次操作回执　{}", realtime::action_line(last)));
     }
+    if state["重复操作已截断"] == true {
+        lines.push("上轮与上次操作相同的指令及后续指令已截断，未发送。".into());
+    }
     if let Some(plan) = state.get("未发送步骤") {
         lines.push(format!("被打断的计划，以下步骤尚未发送　{plan}"));
     }

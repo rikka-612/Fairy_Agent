@@ -1138,10 +1138,22 @@ fn trace_plan(trace: crate::live::Trace<'_>, state: &Value, route: &str) {
 pub(crate) struct DirectPlan {
     pub calls: std::collections::VecDeque<DirectCall>,
     pub observed: Option<crate::computer::WindowTarget>,
+    pub previous: Option<(&'static str, Value)>,
+    pub truncated: bool,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 impl DirectPlan {
+    fn next_call(&mut self, operator: bool) -> Option<DirectCall> {
+        let call = self.calls.pop_front()?;
+        if operator && self.previous.as_ref().is_some_and(|(name, args)| *name == call.name && *args == call.args) {
+            self.calls.clear();
+            self.truncated = true;
+            return None;
+        }
+        Some(call)
+    }
+
     // Frame zero is the initial utterance. Later frames can carry unsent
     // steps from an interrupted plan; only resumeplan releases those steps.
     pub(crate) async fn drive(&mut self, app: &tauri::AppHandle, key: &str,
@@ -1156,25 +1168,31 @@ impl DirectPlan {
         let mut execute = frame == 0;
         let observed = if frame == 0 { self.observed } else { desktop.target };
         'stream: loop {
-            while execute && let Some(call) = self.calls.front_mut() {
+            while execute && !self.calls.is_empty() {
                 live::wait_dispatch(app, key).await?;
                 if live::plan_changed(app, key) { break 'stream; }
                 if let Some(plan) = &mut desktop.parallel {
                     if let Some(reason) = plan.collect(trace).await { return Ok(Some(Report::transfer(reason))); }
                     if plan.review_plan { break 'stream; }
                 }
+                let Some(mut call) = self.next_call(stream.is_some()) else {
+                    trace.event("omni_repeat_truncated", json!({"index":frame,"inputs":desktop.history.len()}));
+                    return Ok(None);
+                };
                 #[cfg(windows)]
                 { desktop.post_click = None; }
-                match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
-                    Applied::Failed(_) => {
-                        self.calls.pop_front();
-                        if live::plan_changed(app, key) { break 'stream; }
-                        self.calls.clear();
-                        return Ok(None);
-                    }
-                    Applied::Done(_) => { self.calls.pop_front(); sent += 1; }
-                    Applied::Interrupted => break 'stream,
+                let result = call.apply(app, key, stop, goal, desktop, frame, self.observed).await?;
+                if matches!(result, Applied::Interrupted) {
+                    self.calls.push_front(call);
+                    break 'stream;
                 }
+                self.previous = Some((call.name, call.args));
+                if matches!(result, Applied::Failed(_)) {
+                    if live::plan_changed(app, key) { break 'stream; }
+                    self.calls.clear();
+                    return Ok(None);
+                }
+                sent += 1;
             }
             let Some(reader) = stream.as_deref_mut() else { return Ok(None) };
             let step = tokio::select! {
@@ -1227,7 +1245,10 @@ impl DirectPlan {
         Ok(None)
     }
 
-    fn review(&self, state: &mut Value) {
+    fn review(&mut self, state: &mut Value) {
+        if std::mem::take(&mut self.truncated) {
+            state["重复操作已截断"] = json!(true);
+        }
         if !self.calls.is_empty() {
             state["未发送步骤"] = json!(self.calls.iter().map(|c|
                 json!({"tool":c.name,"args":c.recorded_args()})).collect::<Vec<_>>());
@@ -1270,6 +1291,8 @@ pub(crate) async fn local(
         }
         let new_input = operator && live::take_plan_change(app, key);
         if new_input {
+            pending.previous = None;
+            pending.truncated = false;
             replacement = None;
             if let Some(plan) = &mut desktop.parallel { plan.interrupt(); }
             trace.event("plan_interrupted", json!({"remaining":pending.calls.len()}));
@@ -2074,6 +2097,52 @@ mod tests {
         }
         assert!(stream.next().await.unwrap().is_none());
         assert_eq!(stream.socket.as_ref().unwrap().items, ["first"]);
+    }
+
+    #[test]
+    fn qwen_repeat_cuts_the_queued_tail_without_leaving_a_resumable_plan() {
+        let mut plan = DirectPlan::default();
+        let steps = Lines::default().feed(&json!({
+            "type":"response.text.delta","delta":"click 967 40\nclick 967 40\npress_key F5\n"
+        }), "finish").unwrap();
+        for command in steps {
+            let Command::Step(call) = command else { panic!() };
+            plan.calls.push_back(call);
+        }
+        assert_eq!(plan.calls.len(), 3);
+        let first = plan.next_call(true).unwrap();
+        assert_eq!(first.name, "click");
+        plan.previous = Some((first.name, first.args));
+        assert!(plan.next_call(true).is_none());
+        assert!(plan.calls.is_empty());
+        let mut state = json!({});
+        plan.review(&mut state);
+        assert!(state.get("未发送步骤").is_none());
+        assert!(super::super::duo::working_settings(&state, "查看活动").to_string().contains("已截断"));
+        let mut next = json!({});
+        plan.review(&mut next);
+        assert!(next.get("重复操作已截断").is_none());
+    }
+
+    #[test]
+    fn qwen_checks_exact_actions_across_frames_and_leaves_other_inputs_alone() {
+        let mut plan = DirectPlan::default();
+        for (name, args) in [
+            ("press_key", json!({"key":"F5"})),
+            ("press_key", json!({"key":"F1"})),
+            ("click", json!({"x":967,"y":40})),
+            ("click", json!({"x":967,"y":41})),
+            ("double_click", json!({"x":967,"y":41})),
+        ] {
+            plan.calls.push_back(DirectCall::new(name, args.clone()));
+            let first = plan.next_call(true).unwrap();
+            plan.previous = Some((first.name, first.args));
+            plan.calls.push_back(DirectCall::new(name, args.clone()));
+            assert!(plan.next_call(true).is_none());
+            plan.review(&mut json!({}));
+            plan.calls.push_back(DirectCall::new(name, args));
+            assert!(plan.next_call(false).is_some());
+        }
     }
 
     #[tokio::test]

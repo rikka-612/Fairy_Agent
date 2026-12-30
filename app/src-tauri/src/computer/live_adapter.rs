@@ -383,6 +383,7 @@ async fn run_omni(
     let mut pending = realtime::DirectPlan {
         calls: std::mem::take(&mut run.direct).into(),
         observed: run.checkpoint.turn.focus,
+        ..Default::default()
     };
     if let Some(report) = pending.drive(app, &run.key, &run.stop, &run.goal, &mut desktop, 0,
         stream.as_mut(), None, std::future::pending()).await? {

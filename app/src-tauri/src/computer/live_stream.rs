@@ -99,7 +99,7 @@ impl Timeline {
         if sent { self.last_sent_ms = Some(ms); }
     }
 
-    fn decision_message(&self, state: &Value, image: &str) -> Value {
+    fn decision_message(&self, state: &Value, image: &str, reviewed: usize) -> Value {
         let mut lines = realtime::scene_lines(state);
         #[cfg(windows)]
         lines.extend(super::cursor_constraint());
@@ -107,9 +107,10 @@ impl Timeline {
         let since = self.last_sent_ms.map(|t| format!("，距上次输入 {:.1} 秒", (ms - t) as f64 / 1000.0)).unwrap_or_default();
         lines.push(format!("执行记录　已用 {:.1} 秒{since}", ms as f64 / 1000.0));
         let inputs = &state["输入记录（时间正序）"];
-        // Keep the last three actions visible even after the notebook compacts them.
+        // A streak can span two reviews. Keep the previous review's last three
+        // actions and everything since, even if the notebook has caught up.
         let summarized = state["已整理操作数"].as_u64().unwrap_or(0) as usize;
-        let omit = summarized.min(inputs.as_array().map_or(0, Vec::len).saturating_sub(3));
+        let omit = summarized.min(reviewed.saturating_sub(3));
         for group in self.events.chunk_by(|a,b| a["事件"] == "报告进度" && b["事件"] == "报告进度") {
             let first = &group[0];
             let seconds = |event: &Value| event["毫秒"].as_u64().unwrap() as f64 / 1000.0;
@@ -335,9 +336,10 @@ impl Parallel {
 
     pub(crate) fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str, frame: usize) {
         if self.follow_up(state, frame) {
+            let reviewed = self.draft.as_ref().map_or(0, |(_, inputs, ..)| *inputs);
             let input = vec![
                 json!({"role":"system","content":format!("{}\n本轮只分析和分工。{AUTO_PROGRESS}私密内容不外传。输入已发送不代表界面已改变。", self.collaboration)}),
-                self.timeline.decision_message(state, image),
+                self.timeline.decision_message(state, image, reviewed),
             ];
             self.started = Instant::now();
             Trace::run(Some(key)).record("executor_parallel_followup", json!({"questions":self.sent,
@@ -727,7 +729,7 @@ mod tests {
         assert!(plan.request.is_none() && plan.draft.is_none());
         let mut state = json!({"此前记录":[],"当前用户原话":"用蜡笔画"});
         assert!(plan.follow_up(&mut state, 2));
-        assert!(plan.timeline.decision_message(&state, "frame").to_string().contains("用蜡笔画"));
+        assert!(plan.timeline.decision_message(&state, "frame", 0).to_string().contains("用蜡笔画"));
     }
 
     #[tokio::test]
@@ -888,7 +890,7 @@ mod tests {
                 "control":{"tracking":method,"x":108.3385,"y":257.772}
             }));
         }
-        let message = timeline.decision_message(&json!({"输入记录（时间正序）":inputs}), "YWJj");
+        let message = timeline.decision_message(&json!({"输入记录（时间正序）":inputs}), "YWJj", 0);
         let text = message["content"][0]["text"].as_str().unwrap();
         assert_eq!(text.matches("单击 (80, 190)").count(), 2);
         assert_eq!(text.matches("双击 (80, 190)").count(), 1);
@@ -897,25 +899,27 @@ mod tests {
     }
 
     #[test]
-    fn qwen_handoff_keeps_three_recent_actions_visible_after_compaction() {
+    fn qwen_handoff_keeps_consecutive_mistakes_across_reviews_and_compaction() {
         assert!(collaboration(true).contains("千问连续做错了三个操作"));
         assert_eq!(collaboration(false), COLLABORATION);
         let mut timeline = Timeline::new(Instant::now());
         let mut inputs = vec![];
-        for n in 1..=5 {
-            timeline.input(n, n, true);
-            inputs.push(json!({"tool":"click","args":{"x": n,"y": 30},"ok":true}));
+        for n in 1..=7 {
+            let sent = !(2..=5).contains(&n);
+            timeline.input(n, n, sent);
+            inputs.push(json!({"tool":"click","args":{"x": n,"y": 30},"ok":sent}));
         }
         let mut state = json!({
             "此前记录":[{"摘要":"用户曾要求换装。"}], "当前用户原话":"查看商店",
-            "输入记录（时间正序）":inputs, "当前操作记录数":5, "上次操作回执":inputs[4],
+            "输入记录（时间正序）":inputs, "当前操作记录数":7, "上次操作回执":inputs[6],
         });
-        for (summarized, first) in [(0, 1), (1, 2), (5, 3)] {
+        for (summarized, reviewed, first) in [(0, 7, 1), (1, 7, 2), (7, 7, 5), (3, 3, 1), (7, 3, 1), (7, 0, 1)] {
             state["已整理操作数"] = json!(summarized);
-            let message = timeline.decision_message(&state, "YWJj");
+            let message = timeline.decision_message(&state, "YWJj", reviewed);
             let text = message["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("不代表用户当前的要求") && text.contains("当前用户原话　查看商店"));
-            for n in 1..=5 {
+            if reviewed == 3 { assert_eq!(text.matches("操作失败").count(), 4); }
+            for n in 1..=7 {
                 assert_eq!(text.matches(&format!("单击 ({n}, 30)")).count(), usize::from(n >= first));
             }
         }
@@ -943,7 +947,7 @@ mod tests {
         plan.ask("该怎么选？".into());
         assert!(plan.follow_up(&mut state, 8));
         plan.update(&mut state);
-        let message = plan.timeline.decision_message(&state, "YWJj");
+        let message = plan.timeline.decision_message(&state, "YWJj", 0);
         assert_eq!(message["content"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj");
         let text = message["content"][0]["text"].as_str().unwrap();
         for expected in ["更改选项","请改第二项","该怎么选？","参数缺失","复核未完成"] {
@@ -978,7 +982,7 @@ mod tests {
             plan.incomplete(frame, 2, report.into());
             assert!(plan.follow_up(&mut state, frame + 1));
         }
-        let message = plan.timeline.decision_message(&state, "YWJj");
+        let message = plan.timeline.decision_message(&state, "YWJj", 0);
         let text = message["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("距上次输入") && text.contains("空响应"));
         assert_eq!(text.matches("复核未完成").count(), 2);
