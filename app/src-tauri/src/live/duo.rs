@@ -514,7 +514,7 @@ struct Pending {
     response_id: Option<String>,
     text: Option<Result<String, String>>,
     response: Option<Value>,
-    done: oneshot::Sender<chat::VoiceAnswer>,
+    done: oneshot::Sender<Result<(String, Value), String>>,
 }
 
 impl Voice {
@@ -586,15 +586,9 @@ impl Voice {
         let mut items = vec![pending.item];
         items.extend(response["output"].as_array().into_iter().flatten()
             .filter_map(|item| item["id"].as_str().map(String::from)));
-        let reply = chat::decision(&response);
-        let expired = if reply.as_ref().is_some_and(|r| r.forward) {
-            self.recent.insert(pending.turn.seq, items);
-            if self.recent.len() > 5 { self.recent.pop_first().unwrap().1 } else { vec![] }
-        } else {
-            items
-        };
-        let _ = pending.done.send(pending.text.unwrap().map(|text| (text, response, reply)));
-        Ok(expired)
+        self.recent.insert(pending.turn.seq, items);
+        let _ = pending.done.send(pending.text.unwrap().map(|text| (text, response)));
+        Ok(if self.recent.len() > 5 { self.recent.pop_first().unwrap().1 } else { vec![] })
     }
 }
 
@@ -661,8 +655,8 @@ mod tests {
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
         assert!(receive(done("two")).is_empty());
         assert!(receive(asr("a", " 第一句 ")).is_empty());
-        let (a, one, _) = first.try_recv().unwrap().unwrap();
-        let (b, two, _) = second.try_recv().unwrap().unwrap();
+        let (a, one) = first.try_recv().unwrap().unwrap();
+        let (b, two) = second.try_recv().unwrap().unwrap();
         assert_eq!((a.as_str(), one["id"].as_str()), (" 第一句 ", Some("one")));
         assert_eq!((b.as_str(), two["id"].as_str()), ("第二句", Some("two")));
         assert!(!voice.is_pending());
@@ -670,10 +664,10 @@ mod tests {
     }
 
     #[test]
-    fn voice_keeps_five_forward_decisions_and_expires_all_items_together() {
+    fn voice_keeps_five_turns_including_non_forwarded_speech() {
         let mut voice = Voice::default();
         let mut s = Session::new(1, "桌面".into());
-        for i in 1..=8 {
+        for i in 1..=11 {
             let item = format!("user{i}");
             let frame = OmniTurn { item: item.clone(), ..Default::default() };
             let _input = voice.enqueue(s.begin_duo(), &frame);
@@ -688,7 +682,7 @@ mod tests {
             if i <= 5 {
                 assert!(expired.is_empty());
             } else {
-                let old = if i == 6 { 6 } else { i - 6 };
+                let old = i - 5;
                 assert_eq!(expired, [format!("user{old}"),format!("a{old}"),format!("b{old}")]);
             }
         }

@@ -4,10 +4,8 @@ use super::*;
 use tauri::Manager;
 use tokio::sync::watch;
 
-pub(super) type VoiceAnswer = Result<(String, Value, Option<ChatReply>), String>;
-
 pub(super) enum Input {
-    Voice(oneshot::Receiver<VoiceAnswer>, usize),
+    Voice(oneshot::Receiver<Result<(String, Value), String>>, usize),
     Keyboard(String),
 }
 
@@ -46,15 +44,11 @@ async fn while_active(mut cancelled: watch::Receiver<u64>, seq: u64, chat: impl 
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ChatReply {
-    pub(super) forward: bool,
+struct ChatReply {
+    forward: bool,
     reply: String,
-}
-
-pub(super) fn decision(response: &Value) -> Option<ChatReply> {
-    super::super::parse(&realtime::message_text(&response["output"]))
 }
 
 enum Response {
@@ -62,8 +56,8 @@ enum Response {
     Reply(Option<String>),
 }
 
-fn apply(s: &mut Session, turn: Turn, text: &str, answer: Option<&ChatReply>) -> Response {
-    let Some(answer) = answer else { return Response::Reply(None) };
+fn apply(s: &mut Session, turn: Turn, text: &str, text_out: &str) -> Response {
+    let Some(answer) = super::super::parse::<ChatReply>(text_out) else { return Response::Reply(None) };
     if answer.forward {
         return match forward(s, turn, text) {
             Some(note) => Response::Open(note),
@@ -98,15 +92,12 @@ pub(super) fn start(
         let (source, result) = match input {
             Input::Voice(answer, frames) => ("voice", answer.await
                 .unwrap_or_else(|_| Err("实时聊天连接已结束".into()))
-                .map(|(text, response, reply)| (text, response, reply, frames))),
+                .map(|(text, response)| (text, response, frames))),
             Input::Keyboard(text) => ("keyboard", keyboard(&app, &key, &context, target, &text, log)
-                .await.map(|(response, frames)| {
-                    let reply = decision(&response);
-                    (text, response, reply, frames)
-                })),
+                .await.map(|(response, frames)| (text, response, frames))),
         };
         let elapsed = started.elapsed().as_millis();
-        let result = result.and_then(|(text, response, reply, frames)| {
+        let result = result.and_then(|(text, response, frames)| {
             log.record("omni_response", json!({"model":key.model.id(),"source":source,"after_speech_ms":elapsed,
                 "response":response["id"],"frames_sent":frames,"usage":response["usage"],
                 "video_tokens":response["usage"]["input_tokens_details"]["video_tokens"],"status":response["status"]}),
@@ -114,14 +105,14 @@ pub(super) fn start(
             if response["status"] != "completed" {
                 return Err(format!("实时聊天响应失败：{} {}", response["status"], response["status_details"]));
             }
-            Ok((text, reply))
+            Ok((text, realtime::message_text(&response["output"])))
         });
         if let Some(previous) = previous { let _ = previous.await; }
         let mut outcome = Response::Reply(None);
         let _ = live::transact(&app, session, |s| {
             if turn.seq <= *s.duo.cancelled_through.borrow() { return Ok(()); }
             outcome = match &result {
-                Ok((text, reply)) => apply(s, turn, text, reply.as_ref()),
+                Ok((text, reply)) => apply(s, turn, text, reply),
                 Err(e) => {
                     log.record("duo_chat_failed", json!({"duration_ms":elapsed}), || json!({"error":e}));
                     Response::Reply(Some(e.clone()))
@@ -149,11 +140,6 @@ pub(super) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn apply(s: &mut Session, turn: Turn, text: &str, raw: &str) -> Response {
-        let reply = decision(&json!({"output":[{"type":"message","content":[{"text":raw}]}]}));
-        super::apply(s, turn, text, reply.as_ref())
-    }
 
     #[tokio::test]
     async fn user_stop_interrupts_only_the_covered_requests() {
