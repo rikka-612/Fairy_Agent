@@ -1,12 +1,12 @@
-//! Live keeps the model's tool calls and receipts one-to-one. Only desktop
-//! input is translated to the shared driver's single-action payload.
+//! Expand a Live run_steps tool sequence into the normal dispatcher.
+//! Each window segment has a single reply in execution order.
 use crate::llm::ToolCall;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) struct Step {
     pub index: usize,
-    pub call: Arc<ToolCall>,
+    pub call: Box<ToolCall>,
     pub parent: Option<Arc<ToolCall>>,
     pub number: usize,
     pub total: usize,
@@ -69,11 +69,17 @@ pub(super) fn scale_coordinates(tool: &str, args: &mut Value, scale: [f64; 2]) {
 }
 
 impl Step {
-    // Compare a proposed action with the actual receipt. A resolved
+    // Compare a single expanded action with the actual receipt. A resolved
     // control can differ from the description Qwen originally requested.
     pub(super) fn matches_receipt(&self, receipt: &Value) -> bool {
-        let Ok(args) = self.args(&[]) else { return false };
-        let Some(params) = args.as_object() else { return false };
+        let Ok(mut args) = self.args(&[]) else { return false };
+        let mut action = if self.call.name == "run_steps" {
+            let Some([step]) = args["steps"].as_array_mut().map(Vec::as_mut_slice) else { return false };
+            step.take()
+        } else {
+            json!({(self.call.name.as_str()):args})
+        };
+        let Ok(Some((tool, params))) = super::actions::step_tool_and_params(&mut action) else { return false };
         let Some(mut actual) = receipt["args"].as_object().cloned() else { return false };
         if let Some(control) = receipt.get("control") {
             // Coordinates supplied alongside a name describe the request, not the resolved control.
@@ -85,22 +91,23 @@ impl Step {
                 actual.insert("role".into(), control["role"].clone());
             }
         }
-        self.call.name == receipt["tool"] && *params == actual
+        tool == receipt["tool"] && *params == actual
     }
 
-    pub fn ui(&self) -> bool {
-        self.number > 0 && ui_action(&self.call.name)
-    }
-
-    // A wait supplies no new image. The following input still uses this turn's pixels.
+    // A wait supplies no new image. The following input still uses this batch's pixels.
     pub fn more_ui(&self, rest: &[Self]) -> bool {
-        rest.iter().find(|s| s.call.name != "wait").is_some_and(Step::ui)
+        rest.iter().find(|s| s.call.name != "wait")
+            .is_some_and(|s| s.index == self.index && s.call.name == "run_steps")
     }
 
-    // Read once after the last input or wait, on the resulting window.
+    // Read once, after the last input or wait, on the resulting window.
     pub fn readback(&self, args: &mut Value) -> Option<Value> {
-        if !self.ui() && self.call.name != "wait" { return None; }
-        match args.as_object_mut()?.insert("observe".into(), json!(false)) {
+        let requested = match self.call.name.as_str() {
+            "wait" => self.parent.as_ref()?.json().get("observe").cloned(),
+            "run_steps" if self.number > 0 => args.as_object_mut()?.insert("observe".into(), json!(false)),
+            _ => return None,
+        };
+        match requested {
             Some(Value::Bool(false) | Value::Null) => None,
             Some(options @ Value::Object(_)) => Some(options),
             _ => Some(json!({})),
@@ -111,9 +118,7 @@ impl Step {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let mut args = if self.number == 0 { self.call.json() } else {
-            serde_json::from_str(&self.call.args).map_err(|e| format!("{} 参数 JSON 无效：{e}", self.call.name))?
-        };
+        let mut args = self.call.json();
         // Some providers fill every unused variant of an optional union.
         if let Some(fields) = args.as_object_mut() {
             fields.retain(|k, v| match (self.call.name.as_str(), k.as_str()) {
@@ -127,9 +132,6 @@ impl Step {
         }
         if self.number != 0 {
             resolve(&mut args, outputs)?;
-            if !args.is_object() {
-                return Err(format!("{} 参数不是 JSON 对象。", self.call.name));
-            }
         }
         if self.call.name == "get_image_from_computer" {
             super::image_asset::normalize(&mut args);
@@ -137,8 +139,17 @@ impl Step {
         Ok(args)
     }
 
-    pub fn skipped(&self, messages: &mut Vec<Value>, reason: &str) {
-        self.reply(messages, format!("未执行。{reason}"));
+    pub fn skipped(&self, messages: &mut Vec<Value>, reported: &mut Option<usize>, reason: &str) {
+        if self.number == 0 || reported.replace(self.index) != Some(self.index) {
+            let scope = if self.number == 0 {
+                String::new()
+            } else if self.number != self.total {
+                "本步及后续步骤".into()
+            } else {
+                action(&self.call.json()["steps"][0]).map(|name| format!("{name} ")).unwrap_or_default()
+            };
+            self.reply(messages, format!("{scope}未执行。{reason}"));
+        }
     }
 
     pub fn reply(&self, messages: &mut Vec<Value>, content: impl AsRef<str>) {
@@ -147,18 +158,26 @@ impl Step {
             messages.push(json!({"role":"user","content":format!("窗口状态（数据）\n{text}")}));
             return;
         };
-        // Implicit window reads and resumed steps share an existing receipt.
-        if parent.id != self.call.id
-            && let Some(reply) = messages.iter_mut().rev().find(|m| m["tool_call_id"] == parent.id)
+        let id = &parent.id;
+        let line = match (self.number, self.total) {
+            _ if self.call.id == *id || ((self.number, self.total) == (1, 1) && parent.name != "resumeplan") => {
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":text}));
+                return;
+            }
+            (0, _) => format!("{} — {text}", self.call.name),
+            (n, _) if self.call.name == "run_steps" => format!("#{n} {text}"),
+            (n, 0) => format!("#{n} {} — {text}", self.call.name),
+            (n, total) => format!("{n}/{total} {} — {text}", self.call.name),
+        };
+        if (self.number != 1 || parent.name == "resumeplan")
+            && let Some(reply) = messages.iter_mut().rev().find(|m| m["tool_call_id"].as_str() == Some(id))
             && let Value::String(s) = &mut reply["content"]
         {
-            s.push_str(&format!("\n{} — {text}", self.call.name));
+            s.push('\n');
+            s.push_str(&line);
             return;
         }
-        // The window change and its frame can already be in the history.
-        // Keep all tool results together before those user messages.
-        let end = messages.iter().rposition(|m| m["role"] != "user").map_or(messages.len(), |i| i + 1);
-        messages.insert(end, json!({"role":"tool","tool_call_id":parent.id,"content":text}));
+        messages.push(json!({"role":"tool","tool_call_id":id,"content":line}));
     }
 }
 
@@ -172,8 +191,9 @@ pub(super) struct PausedPlan {
 impl PausedPlan {
     pub fn capture(steps: Vec<Step>, outputs: Vec<Value>, messages: &mut Vec<Value>) -> Option<Self> {
         if steps.is_empty() { return None; }
+        let mut reported = None;
         for step in &steps {
-            step.skipped(messages, "收到用户补充，原计划已打断。");
+            step.skipped(messages, &mut reported, "收到用户补充，原计划已打断。");
         }
         Some(Self { steps, outputs })
     }
@@ -185,7 +205,12 @@ impl PausedPlan {
 
     pub fn describe(&self) -> String {
         self.steps.iter().map(|step| {
-            format!("#{} {} {}", step.number, step.call.name, step.call.json())
+            let args = step.call.json();
+            if step.number > 0 && step.call.name == "run_steps" {
+                format!("#{} {}", step.number, args["steps"][0])
+            } else {
+                format!("{} {args}", step.call.name)
+            }
         }).collect::<Vec<_>>().join("\n")
     }
 
@@ -193,13 +218,13 @@ impl PausedPlan {
         for (i, step) in self.steps.iter_mut().enumerate() {
             step.index = request.index;
             step.parent = request.parent.clone();
-            Arc::make_mut(&mut step.call).id = format!("{}-{}", request.call.id, i + 1);
+            step.call.id = format!("{}-{}", request.call.id, i + 1);
         }
         (self.steps, self.outputs)
     }
 }
 
-// References are entire JSON values, scoped to this turn. Never interpolate
+// References are entire JSON values, scoped to this call. Never interpolate
 // output into code or use free-form model/tool prose as a field source.
 fn resolve(v: &mut Value, outputs: &[Value]) -> Result<(), String> {
     match v {
@@ -231,27 +256,126 @@ fn resolve(v: &mut Value, outputs: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-fn ui_action(name: &str) -> bool {
-    matches!(name, "click" | "double_click" | "right_click" | "set_value" | "type_text"
-        | "press_key" | "hotkey" | "scroll" | "drag" | "move_cursor")
+// UI-only batches keep the driver's selectors, waits, assertions and diff.
+// Explicit tool calls can also use the same ordered list as ordinary actions.
+pub(super) fn ui_action(name: &str) -> bool {
+    matches!(
+        name,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "set_value"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+            | "scroll"
+            | "drag"
+            | "move_cursor"
+            | "ax_press"
+            | "ax_set_value"
+            | "send_hotkey"
+    )
 }
 
-pub(super) fn driver_args(name: &str, mut params: Value) -> Value {
-    let mut args = json!({});
-    let fields = params.as_object_mut().unwrap();
-    for key in ["delivery_mode", "foreground_fallback", "interval_ms", "observe", "snapshot_id"] {
-        if let Some(value) = fields.remove(key) {
-            args[key] = value;
+// Hold the last input until the stream supplies its observation options.
+pub(super) fn ui_prefix(call: &ToolCall) -> bool {
+    call.name == "run_steps"
+        && call.json()["steps"].as_array().is_some_and(|steps| {
+            !steps.is_empty()
+                && steps.iter().all(|s| {
+                    if let Some(name) = s["tool"].as_str() {
+                        return ui_action(name) && s.get("args").is_none_or(Value::is_object);
+                    }
+                    s.as_object()
+                        .is_some_and(|m| m.iter().any(|(k, v)| ui_action(k) && v.is_object()))
+                })
+        })
+}
+
+pub(super) fn stream_prefix(mut call: ToolCall, has_next: bool) -> Option<ToolCall> {
+    if ui_prefix(&call) {
+        let mut args = call.json();
+        let steps = args["steps"].as_array_mut()?;
+        if !has_next {
+            steps.pop();
         }
+        if !(1..64).contains(&steps.len()) {
+            return None;
+        }
+        call.args = args.to_string();
+        return Some(call);
     }
-    // Named clicks, point tracking and control IDs all use the click resolver.
-    let (tool, params) = if name == "click" {
-        (name, params)
-    } else {
-        super::live_vision::input_step(name, params)
+    matches!(parts(&call), Ok(Some(steps)) if !steps.is_empty() && steps.iter().all(|s|
+        !matches!(s.name.as_str(),"run_steps"|"finish"|"ask_user")))
+    .then_some(call)
+}
+
+fn action(step: &Value) -> Option<&str> {
+    step["tool"].as_str().or_else(|| {
+        let fields = step.as_object()?;
+        let (name, params) = fields.iter().next()?;
+        (fields.len() == 1 && name != "tool" && params.is_object()).then_some(name.as_str())
+    })
+}
+
+fn parts(call: &ToolCall) -> Result<Option<Vec<ToolCall>>, String> {
+    if call.name != "run_steps" {
+        return Ok(None);
+    }
+    let mut args: Value = serde_json::from_str(&call.args).map_err(|e| format!("run_steps 参数 JSON 无效：{e}"))?;
+    let Some(Value::Array(mut steps)) = args.as_object_mut().and_then(|m| m.remove("steps")) else {
+        return Err("run_steps 缺少 steps 数组".into());
     };
-    args["steps"] = json!([{(tool):params}]);
-    args
+    if steps.is_empty() {
+        return Err("steps 不能为空".into());
+    }
+    if steps.len() > 64 {
+        return Err("单批最多 64 步。".into());
+    }
+    let mut calls = Vec::with_capacity(steps.len());
+    for i in 0..steps.len() {
+        let mut step = steps[i].take();
+        // A switch may defer application tool lookup, never script execution.
+        if action(&step).is_some_and(super::live_context::script_tool)
+            || step.as_object().is_some_and(|m| m.keys().any(|k| super::live_context::script_tool(k)))
+        {
+            return Err("Live 没有脚本或命令执行工具。".into());
+        }
+        // Flat Live steps use the same shorthand as the driver and native tools.
+        if let Some(fields) = step.as_object_mut()
+            && !fields.contains_key("args")
+            && let Some(Value::String(name)) = fields.remove("tool")
+        {
+            let params = std::mem::take(fields);
+            fields.insert(name, Value::Object(params));
+        }
+        let (tool, params) = if let Some(n) = action(&step).filter(|n| !ui_action(n)) {
+            let params = if step["tool"].is_string() {
+                let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() || step.as_object().unwrap().keys().any(|k| k != "tool" && k != "args") {
+                    return Err(format!("第 {} 步 {n} 参数格式错误，整批尚未执行。", i + 1));
+                }
+                args
+            } else {
+                step[n].clone()
+            };
+            (n, params)
+        } else {
+            let mut ui = args.clone();
+            ui["steps"] = json!([step]);
+            if steps.get(i + 1).and_then(action) == Some("wait") {
+                ui["observe"] = json!(false);
+            }
+            ("run_steps", ui)
+        };
+        calls.push(ToolCall {
+            id: format!("{}-{}", call.id, i + 1),
+            name: tool.into(),
+            args: params.to_string(),
+            ..Default::default()
+        });
+    }
+    Ok(Some(calls))
 }
 
 // Names and keystrokes can be resolved on the destination. Points and IDs belong to the old view.
@@ -274,8 +398,8 @@ pub(super) struct Continuation {
 }
 
 impl Continuation {
-    pub fn pause(mut self, messages: &mut Vec<Value>) -> Option<PausedPlan> {
-        PausedPlan::capture(self.resume(), self.outputs, messages)
+    pub fn pause(mut self) -> PausedPlan {
+        PausedPlan { steps: self.resume(), outputs: self.outputs }
     }
 
     pub fn after(
@@ -295,10 +419,11 @@ impl Continuation {
 
     pub fn resume(&mut self) -> Vec<Step> {
         for step in &mut self.tail {
+            step.index = 0;
             let call = &step.call;
             let args = call.json();
             let stale = args.get("snapshot_id").is_some()
-                || (step.ui() || call.name == "hover") && uses_view(&args)
+                || call.name == "run_steps" && uses_view(&args)
                 || call.name == "get_image_from_web" && args.get("index").is_some();
             step.error = stale.then(|| "换窗后需要用目标窗口的新画面和编号重新定位。".to_owned());
         }
@@ -306,26 +431,42 @@ impl Continuation {
     }
 }
 
-pub(super) fn dispatch(calls: &[ToolCall], live: bool) -> Vec<Step> {
-    calls.iter().enumerate().map(|(index, call)| {
-        let call = Arc::new(call.clone());
-        Step {
-            index,
-            parent: Some(call.clone()),
-            call,
-            number: if live { index + 1 } else { 0 },
-            total: calls.len(),
-            error: None,
+pub(super) fn dispatch(calls: &[ToolCall], direct: bool) -> Vec<Step> {
+    let mut out = Vec::with_capacity(calls.len());
+    for (index, parent) in calls.iter().enumerate() {
+        let batch = if direct {
+            parts(parent)
+        } else {
+            Ok(None)
+        };
+        match batch {
+            Ok(Some(children)) => {
+                let parent = Arc::new(parent.clone());
+                let total = children.len();
+                for (i, child) in children.into_iter().enumerate() {
+                    out.push(Step {
+                        index,
+                        parent: Some(parent.clone()),
+                        call: Box::new(child),
+                        number: i + 1,
+                        total,
+                        error: None,
+                    });
+                }
+            }
+            other => {
+                out.push(Step {
+                    index,
+                    parent: Some(Arc::new(parent.clone())),
+                    call: Box::new(parent.clone()),
+                    number: 0,
+                    total: 1,
+                    error: other.err(),
+                });
+            }
         }
-    }).collect()
-}
-
-#[cfg(test)]
-pub(super) fn test_calls(items: Value) -> Vec<ToolCall> {
-    items.as_array().unwrap().iter().enumerate().map(|(i, item)| {
-        let (name, args) = item.as_object().unwrap().iter().next().unwrap();
-        ToolCall { id:format!("call_{i}"), name:name.clone(), args:args.to_string(), ..Default::default() }
-    }).collect()
+    }
+    out
 }
 
 #[cfg(test)]
@@ -352,46 +493,42 @@ mod tests {
     }
 
     #[test]
-    fn separate_actions_reach_the_driver_without_leaking_options() {
+    fn flat_steps_share_driver_and_native_dispatch() {
         let points = json!([[602,386],[586,440],[572,517]]);
-        let calls = test_calls(json!([
-            {"drag":{"points":points,"interval_ms":70,"delivery_mode":"foreground","hold_ms":450,"responsive":true}},
-            {"click":{"name":"确定"}},{"get_image_from_computer":{"source":{"$ref":"1.asset"}}},
-            {"scroll":{"direction":"up","amount":2}},{"clipboard_write":{"text":"官网"}}
-        ]));
-        let batch = dispatch(&calls, true);
-        let payload = |i: usize| driver_args(&batch[i].call.name, batch[i].args(&[]).unwrap());
-        assert_eq!(payload(0), json!({"delivery_mode":"foreground","interval_ms":70,"steps":[{"drag":{"points":points,"hold_ms":450}}]}));
-        assert_eq!(payload(1), json!({"steps":[{"click":{"name":"确定"}}]}));
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"tool":"drag","points":points},
+                {"tool":"click","name":"确定"},
+                {"tool":"get_image_from_computer","source":{"$ref":"1.asset"}},
+                {"tool":"scroll","direction":"up","amount":2},
+                {"tool":"scroll","direction":"down","amount":6}
+            ]}).to_string(),
+            ..Default::default()
+        };
+        let batch = dispatch(&[call], true);
+        assert_eq!(batch[0].args(&[]).unwrap(), json!({"steps":[{"drag":{"points":points}}]}));
+        assert_eq!(batch[1].args(&[]).unwrap(), json!({"steps":[{"click":{"name":"确定"}}]}));
+        assert_eq!(batch[2].call.name, "get_image_from_computer");
         assert_eq!(batch[2].args(&[json!({"asset":"img2"})]).unwrap(), json!({"source":"img2"}));
-        assert_eq!(payload(3)["steps"][0]["scroll"], json!({"direction":"up","amount":2}));
-        assert_eq!(batch[4].args(&[]).unwrap(), json!({"text":"官网"}));
-        assert!(!batch[2].ui() && !batch[4].ui());
-        assert!(!dispatch(&calls, false)[0].ui());
+        assert_eq!(batch[3].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"up","amount":2}));
+        assert_eq!(batch[4].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"down","amount":6}));
     }
 
     #[test]
-    fn right_and_double_click_keep_target_button_count_and_hold() {
-        for target in [json!({"name":"图片"}), json!({"ref_id":5}), json!({"x":1200,"y":180})] {
-            for (name, count, button) in [("right_click",1,"right"), ("double_click",2,"left")] {
-                let mut params = target.clone();
-                params["hold_ms"] = json!(250);
-                params["modifiers"] = json!(["shift"]);
-                let mut args = driver_args(name, params);
-                from_pixels("run_steps", &mut args, (1600,900));
-                let click = &args["steps"][0]["click"];
-                assert_eq!(click["button"].as_str().unwrap_or("left"), button);
-                assert_eq!(click["count"], count);
-                assert_eq!(click["hold_ms"],250);
-                assert_eq!(click["modifiers"],json!(["shift"]));
-                assert_eq!(click["name"],target["name"]);
-                assert_eq!(click["ref_id"],target["ref_id"]);
-                if target["x"].is_number() {
-                    assert_eq!(click["x"],750.0);
-                    assert_eq!(click["y"],200.0);
-                }
-            }
-        }
+    fn native_shorthand_never_inherits_driver_options() {
+        let drag = json!({"drag":{"points":[[10,20],[15,35],[20,10]]}});
+        let update = json!({"text":"官网"});
+        let args = json!({"snapshot_id":7,"steps":[drag,{"clipboard_write":update}]});
+        let calls = [ToolCall {
+            name: "run_steps".into(),
+            args: args.to_string(),
+            ..Default::default()
+        }];
+        let batch = dispatch(&calls, true);
+        assert_eq!(batch[0].args(&[]).unwrap(), json!({"snapshot_id":7,"steps":[drag]}));
+        assert_eq!(batch[1].call.name, "clipboard_write");
+        assert_eq!(batch[1].args(&[]).unwrap(), update);
     }
 
     #[test]
@@ -413,64 +550,102 @@ mod tests {
 
     #[test]
     fn waits_keep_the_same_view_until_the_last_input() {
-        let calls = test_calls(json!([
-            {"drag":{"points":[[800,480],[820,500],[800,480]]}},
-            {"wait":{"ms":1000}}, {"click":{"x":1161,"y":111}}, {"wait":{"ms":1000}}
-        ]));
-        let steps = dispatch(&calls, true);
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"drag":{"points":[[800,480],[820,500],[800,480]]}},
+                {"wait":{"ms":1000}}, {"click":{"x":1161,"y":111}}, {"wait":{"ms":1000}}
+            ]}).to_string(),
+            ..Default::default()
+        };
+        let steps = dispatch(&[call.clone(),call], true);
         assert!(steps[0].more_ui(&steps[1..]));
         assert!(!steps[2].more_ui(&steps[3..]));
-        assert!(!steps[3].more_ui(&[]));
-        let mut click = driver_args("click", steps[2].args(&[]).unwrap());
+        let mut click = steps[2].args(&[]).unwrap();
         from_pixels("run_steps", &mut click, (1600,1000));
         assert_eq!(click["steps"][0]["click"]["x"], 725.625);
     }
 
     #[test]
     fn read_once_after_input_or_final_wait() {
-        for observe in [json!({"query":"标题","include_screenshot":false}),
-            json!({"include_accessibility_tree":true,"since":"latest"}), json!(false)] {
-            for call in [json!({"click":{"name":"确定","observe":observe,"responsive":true}}),
-                         json!({"wait":{"ms":700,"observe":observe,"responsive":false}})] {
-                let last = dispatch(&test_calls(json!([call])), true).pop().unwrap();
+        for observe in [
+            json!({"query":"标题","include_screenshot":false}),
+            json!({"include_accessibility_tree":true,"since":"latest"}),
+            json!(false),
+        ] {
+            for steps in [
+                json!([{"click":{}}]),
+                json!([{"click":{}},{"wait":{"ms":700}}]),
+                json!([{"tool":"click","name":"确定"},{"tool":"wait","ms":700}]),
+                json!([{"tool":"click","args":{}},{"tool":"wait","args":{"ms":700}}]),
+                json!([{"click":{}},{"wait":{"ms":700}},{"click":{"name":"确定"}}]),
+            ] {
+                let call = ToolCall {
+                    name: "run_steps".into(),
+                    args: json!({"steps":steps,"observe":observe,"responsive":true}).to_string(),
+                    ..Default::default()
+                };
+                let batch = dispatch(&[call], true);
+                if batch.len() > 1 {
+                    assert_eq!(batch[1].call.name, "wait");
+                    assert_eq!(batch[1].args(&[]).unwrap(), json!({"ms":700}));
+                }
+                let last = batch.last().unwrap();
                 let mut args = last.args(&[]).unwrap();
                 assert_eq!(last.readback(&mut args), observe.is_object().then_some(observe.clone()));
-                assert_eq!(args["observe"], false);
-                assert!(args.get("responsive").is_none());
+                let input = if batch.len() == 1 { args } else { batch[0].args(&[]).unwrap() };
+                assert_eq!(input["observe"], false);
+                assert!(input.get("responsive").is_none());
             }
         }
     }
 
     #[test]
+    fn one_step_uses_the_batch_selector_and_original_receipt() {
+        let target = json!({"name":"确定","role":"button"});
+        let args = json!({"steps":[{"tool":"click","args":target}]});
+        let batch = ToolCall { name:"run_steps".into(), id:"request".into(), args:args.to_string(), ..Default::default() };
+        let step = dispatch(&[batch], true).pop().unwrap();
+        let mut input = step.args(&[]).unwrap();
+        assert_eq!(input, args);
+        assert_eq!(step.readback(&mut input), Some(json!({})));
+        assert_eq!(input["observe"], false);
+        let mut messages = vec![];
+        step.reply(&mut messages, "ok");
+        assert_eq!(messages[0]["tool_call_id"], "request");
+    }
+
+    #[test]
     fn malformed_action_keeps_the_parse_error() {
-        let call = ToolCall { name:"click".into(), args:r#"{"x":395,135}"#.into(), ..Default::default() };
+        let call = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"tool":"click","x":395,135}]}"#.into(), ..Default::default() };
         let error = dispatch(&[call], true)[0].args(&[]).unwrap_err();
         assert!(error.contains("JSON") && error.contains("column"));
     }
 
     #[test]
     fn preview_receipt_distinguishes_launch_from_skipped_click() {
-        let calls = test_calls(json!([{"switch_app":{"app_name":"Editor"}},{"click":{"name":"搜索"}}]));
-        let batch = dispatch(&calls, true);
+        let call = ToolCall { name:"run_steps".into(), id:"open".into(),
+            args:json!({"steps":[{"tool":"switch_app","app_name":"Editor"},{"tool":"click","name":"搜索"}]}).to_string(),
+            ..Default::default() };
+        let batch = dispatch(&[call], true);
         let mut messages = vec![];
         batch[0].reply(&mut messages, "启动请求已发出。");
-        batch[1].skipped(&mut messages, "当前为只读预览。");
-        assert_eq!(messages[0]["content"], "启动请求已发出。");
-        assert_eq!(messages[1]["content"], "未执行。当前为只读预览。");
+        batch[1].skipped(&mut messages, &mut None, "当前为只读预览。");
+        assert_eq!(messages[0]["content"], "1/2 switch_app — 启动请求已发出。\n#2 click 未执行。当前为只读预览。");
     }
 
     #[test]
     fn resumeplan_preserves_outputs_and_only_reissues_the_unsent_suffix() {
-        let calls = test_calls(json!([
+        let call = ToolCall { id:"old".into(), name:"run_steps".into(), args:json!({"steps":[
             {"get_image_from_web":{"index":1}}, {"get_image_from_computer":{"source":{"$ref":"1.asset"}}},
             {"click":{"name":"下一页"}}, {"drag":{"points":[[23,45],[67,89]]}}
-        ]));
-        let mut original = dispatch(&calls, true).into_iter();
+        ]}).to_string(), ..Default::default() };
+        let mut original = dispatch(&[call], true).into_iter();
         let mut history = vec![];
         original.next().unwrap().reply(&mut history, "已获得素材 img1");
         let plan = PausedPlan::capture(original.collect(), vec![json!({"asset":"img1"})], &mut history).unwrap();
-        assert_eq!(history.len(), 4);
-        assert!(history[1]["content"].as_str().unwrap().contains("未执行"));
+        assert_eq!(history.len(), 1);
+        assert!(history[0]["content"].as_str().unwrap().contains("未执行"));
         let mut tools = json!([]);
         let mut input = Vec::new();
         plan.expose(&mut tools, &mut input);
@@ -483,29 +658,28 @@ mod tests {
         let (tail, prior) = plan.resume(&request);
         assert_eq!(tail.len(), 3);
         assert_eq!(tail[0].args(&prior).unwrap()["source"], "img1");
-        assert_eq!(tail[2].args(&prior).unwrap()["points"][0], json!([23,45]));
+        assert_eq!(tail[2].args(&prior).unwrap()["steps"][0]["drag"]["points"][0], json!([23,45]));
         for step in &tail { step.reply(&mut history, "已发送"); }
-        assert_eq!(history.len(), 5);
-        assert_eq!(history[4]["tool_call_id"], "new");
-        assert_eq!(history[4]["content"].as_str().unwrap().matches("已发送").count(), 3);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["tool_call_id"], "new");
+        assert_eq!(history[1]["content"].as_str().unwrap().matches("已发送").count(), 3);
         assert!(PausedPlan::capture(vec![], vec![], &mut history).is_none());
     }
 
     #[test]
-    fn streamed_actions_each_have_their_own_receipt_even_after_a_failure() {
-        let calls = test_calls(json!([{"click":{"ref_id":1}},{"drag":{"points":[[1,2],[3,4]]}},{"click":{}},{"click":{}}]));
-        let mut batch = dispatch(&calls, true);
+    fn streamed_ui_receipts_keep_one_number_and_the_failure() {
+        let call = ToolCall { name:"run_steps".into(), id:"request".into(),
+            args:json!({"steps":[{"click":{"ref_id":1}},{"drag":{"points":[[1,2],[3,4]]}},{"click":{}},{"click":{}}]}).to_string(),
+            ..Default::default() };
+        let mut batch = dispatch(&[call], true);
         let mut messages = vec![];
         batch[0].total = 0;
         batch[0].reply(&mut messages, "click 前台 已发送");
         batch[1].reply(&mut messages, "drag 未发送 坐标超出截图范围");
-        for step in &batch[2..] { step.skipped(&mut messages, "前一步失败。"); }
-        assert_eq!(messages.len(), 4);
-        for (message, call) in messages.iter().zip(&calls) {
-            assert_eq!(message["tool_call_id"], call.id);
-        }
-        assert_eq!(messages[1]["content"], "drag 未发送 坐标超出截图范围");
-        assert_eq!(messages[3]["content"], "未执行。前一步失败。");
+        let mut reported = None;
+        for step in &batch[2..] { step.skipped(&mut messages, &mut reported, "前一步失败。"); }
+        assert_eq!(messages, [json!({"role":"tool","tool_call_id":"request",
+            "content":"#1 click 前台 已发送\n#2 drag 未发送 坐标超出截图范围\n#3 本步及后续步骤未执行。前一步失败。"})]);
     }
 
     #[test]
@@ -522,10 +696,16 @@ mod tests {
 
     #[test]
     fn cross_window_batch_keeps_chronological_receipts_and_original_refs() {
-        let calls = test_calls(json!([
-            {"get_image_from_web":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
-            {"get_image_from_computer":{"source":{"$ref":"1.asset"},"copy":true}},{"clipboard_read":{}}
-        ]));
+        let calls = [ToolCall {
+            id: "real".into(),
+            name: "run_steps".into(),
+            args: json!({
+              "steps":[{"get_image_from_web":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
+              {"get_image_from_computer":{"source":{"$ref":"1.asset"},"copy":true}},{"tool":"clipboard_read"}]
+            })
+            .to_string(),
+            ..Default::default()
+        }];
         let mut steps = dispatch(&calls, true).into_iter();
         let mut messages = vec![];
         let first = steps.next().unwrap();
@@ -540,8 +720,7 @@ mod tests {
             vec![json!({"asset":"img3"}), json!({})],
         )
         .unwrap();
-        assert_eq!(batch.parent.id, calls[1].id);
-        messages.push(json!({"role":"user","content":"已切换窗口"}));
+        assert_eq!(batch.parent.id, calls[0].id);
         let mut read = dispatch(&[ToolCall {
             name: "observe".into(), id: "observation".into(), ..Default::default()
         }], true).pop().unwrap();
@@ -556,29 +735,34 @@ mod tests {
         for step in tail {
             step.reply(&mut messages, "ok");
         }
-        assert_eq!(messages.len(), 5);
-        for (message, call) in messages.iter().zip(&calls) {
-            assert_eq!(message["tool_call_id"], call.id);
-        }
-        assert_eq!(messages[1]["content"], "已换窗\nobserve — 新画面");
-        assert_eq!(messages[4]["role"], "user");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["tool_call_id"], calls[0].id);
+        let receipt = messages[0]["content"].as_str().unwrap();
+        assert!(receipt.contains("已换窗\nobserve — 新画面\n3/4 get_image_from_computer"));
+        assert!(receipt.ends_with("4/4 clipboard_read — ok"));
     }
 
     #[test]
     fn handoff_only_invalidates_old_view_references() {
         for (action, stale) in [
             (json!({"click":{"x":1,"y":2}}), true),
-            (json!({"drag":{"points":[[10,20],[30,40],[50,60]]}}), true),
-            (json!({"click":{"ref_id":7}}), true),
+            (json!({"tool":"drag","args":{"points":[[10,20],[30,40],[50,60]]}}), true),
+            (json!({"tool":"click","args":{"ref_id":7}}), true),
             (json!({"get_image_from_web":{"index":4}}), true),
             (json!({"clipboard_read":{"snapshot_id":123}}), true),
             (json!({"press_key":{"key":"tab","snapshot_id":7}}), true),
-            (json!({"hotkey":{"key":"v","modifiers":["ctrl"]}}), false),
+            (json!({"tool":"send_hotkey","args":{"key":"v","modifiers":["ctrl"]}}), false),
             (json!({"hotkey":{"keys":["ctrl","a"]}}), false),
             (json!({"type_text":{"text":"hello"}}), false),
             (json!({"click":{"role":"button","name":"确认"}}), false),
         ] {
-            let calls = test_calls(json!([{"switch_app":{"app_name":"Edge"}},action]));
+            let calls = [ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[
+                {"switch_app":{"app_name":"Edge"}},action]})
+                .to_string(),
+                ..Default::default()
+            }];
             let mut steps = dispatch(&calls, true).into_iter();
             let switch = steps.next().unwrap();
             let mut batch =
@@ -650,25 +834,87 @@ mod tests {
     }
 
     #[test]
-    fn asset_reference_survives_independent_calls() {
-        let calls = test_calls(json!([
-            {"get_image_from_computer":{"source":"file","show_in_later_steps_as":" 草图 "}},
-            {"get_image_from_computer":{"source":{"$ref":"1.asset"}}}
-        ]));
+    fn scripts_are_unavailable_even_after_a_handoff() {
+        for step in [json!({"tool":"run_command","args":{}}), json!({"run_script":{}}), json!({"x_custom":{}})] {
+            let call = ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"switch_app":{"app_name":"Editor"}},step]}).to_string(),
+                ..Default::default()
+            };
+            assert!(super::parts(&call).is_err());
+        }
+    }
+
+    #[test]
+    fn asset_reference_survives_batch_expansion() {
+        let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"steps":[
+            {"tool":"get_image_from_computer","args":{"source":"file","show_in_later_steps_as":" 草图 "}},{"tool":"get_image_from_computer","args":{"source":{"$ref":"1.asset"}}}
+        ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, true);
+        assert_eq!(batch.len(), 2);
         assert_eq!(super::super::image_asset::reference(&batch[0].args(&[]).unwrap()), Some("草图"));
         assert_eq!(batch[1].args(&[json!({"asset":"img2"})]).unwrap()["source"], "img2");
     }
 
     #[test]
     fn numeric_batch_reference_preserves_type() {
-        let calls = test_calls(json!([
-            {"inspect_files":{"paths":["image.png"]}},
-            {"get_image_from_computer":{"source":"window","region":{"x":0,"y":0,"w":{"$ref":"1.width"},"h":100}}}
-        ]));
-        let batch = dispatch(&calls, true);
+        let call = ToolCall {
+            name: "run_steps".into(),
+            args: json!({"steps":[
+                {"inspect_files":{"paths":["image.png"]}},
+                {"get_image_from_computer":{"source":"window","region":{"x":0,"y":0,"w":{"$ref":"1.width"},"h":100}}}
+            ]})
+            .to_string(),
+            ..Default::default()
+        };
+        let batch = dispatch(&[call], true);
         assert!(batch[0].args(&[]).unwrap().get("width").is_none());
         assert_eq!(batch[1].args(&[json!({"width":17})]).unwrap()["region"]["w"], 17);
         assert!(batch[1].args(&[json!({})]).is_err());
+    }
+
+    #[test]
+    fn live_desktop_shorthand_reaches_native_tools_with_original_arguments() {
+        let calls = [
+            ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[{"get_image_from_web":{"index":1,"action":"stage","preview":true}}]})
+                    .to_string(),
+                ..Default::default()
+            },
+            ToolCall {
+                name: "run_steps".into(),
+                args: json!({"steps":[
+                {"clipboard_write":{"text":"示例"}},
+                {"get_image_from_computer":{"source":"img1","copy":true}},
+                {"clipboard_read":{}}]})
+                .to_string(),
+                ..Default::default()
+            },
+        ];
+        let result = dispatch(&calls, true);
+        assert_eq!(
+            result
+                .iter()
+                .map(|s| s.call.name.as_str())
+                .collect::<Vec<_>>(),
+            ["get_image_from_web", "clipboard_write", "get_image_from_computer", "clipboard_read"]
+        );
+        assert_eq!(result[0].args(&[]).unwrap()["index"], 1);
+        assert_eq!(result[1].args(&[]).unwrap()["text"], "示例");
+        assert_eq!(result[3].number, 3);
+        assert_eq!(dispatch(&calls, false).len(), 2);
+    }
+
+    #[test]
+    fn work_and_a_switch_can_share_a_batch() {
+        let calls = [ToolCall {id:"plan".into(),name:"run_steps".into(),args:json!({"steps":[
+            {"tool":"get_image_from_web","args":{"action":"stage","index":1}},
+            {"tool":"switch_app","args":{"app_name":"PowerPoint"}}
+        ]}).to_string(),..Default::default()}];
+        let batch = dispatch(&calls, true);
+        let names: Vec<_> = batch.iter().map(|s| s.call.name.as_str()).collect();
+        assert_eq!(names, ["get_image_from_web", "switch_app"]);
+        assert_eq!(batch[1].args(&[]).unwrap()["app_name"], "PowerPoint");
     }
 }

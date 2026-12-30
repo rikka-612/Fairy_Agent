@@ -252,7 +252,7 @@ fn named_click(step: &mut Value) -> Option<&mut serde_json::Map<String, Value>> 
 }
 
 // Keep each gesture as one driver step, with one tracked target.
-pub(super) fn input_step(name: &str, mut params: Value) -> (&str, Value) {
+fn input_step(name: &'static str, mut params: Value) -> (&'static str, Value) {
     let tool = match name {
         "press_key" if params["modifiers"].is_array() => "hotkey",
         "click" | "double_click" | "right_click" => {
@@ -674,7 +674,7 @@ impl Vision {
             }));
         }
         let dispatch = Instant::now();
-        let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some(&mut cadence)).await?;
+        let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some((&mut cadence, false))).await?;
         call.interrupted = cadence.interrupted;
         Trace::run(Some(key)).event("omni_dispatch", json!({
             "tool":call.name,"duration_ms":dispatch.elapsed().as_millis(),"ok":outcome.ok

@@ -14,7 +14,7 @@ pub(crate) struct LiveInput {
 
 impl LiveInput {
     pub(super) fn pace(&mut self, calls: &[crate::llm::ToolCall]) {
-        if let Some(fast) = calls.iter().rev()
+        if let Some(fast) = calls.iter().rev().filter(|c| c.name == "run_steps")
             .find_map(|c| c.json()["responsive"].as_bool()) {
             self.responsive = fast;
         }

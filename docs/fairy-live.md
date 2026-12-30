@@ -207,11 +207,9 @@ Chrome 右键复制的图片可能还带着网页片段。工具回执会说明�
 
 `inspect_files(paths)` 批量读取本地文件的大小、修改时间、文件头和可识别的图像尺寸。可选 `sha256` 比较内容，`pixels` 采样透明度和最常见的不透明色。采样可能漏掉少量像素。
 
-## 工具调用和顺序执行
+## 选择工具和批量执行
 
-Live 执行 Agent 直接看到当前可用的通用工具及参数定义。文件对话框打开时可用 `dialog_file`。Live 不提供脚本或命令执行工具。
-
-`click`、`double_click`、`right_click` 分别支持普通点击、左键双击和右键单击。三者均可传名称、当前快照的控件编号或完整截图的像素坐标。`click` 也保留 `button` 和 `count` 参数。输入、设置控件值、按键、滚动、拖拽、悬停、移动光标和等待各有独立工具。
+Live 提供通用桌面工具，文件对话框打开时可用 `dialog_file`。部分工具以名称和参数简表列出，可用 `more_tools` 展开。Live 不提供脚本或命令执行工具。
 
 同一会话中，Fairy 的桌面操作和 Cua Driver 共用一个虚拟光标。移动时从上次停下的位置滑到目标，拖拽时沿给定轨迹移动。前台模式仍会切换窗口焦点。
 
@@ -225,13 +223,13 @@ Windows 前台控件点击、坐标点击和按键 `hotkey` 可用 `hold_ms` 指
 
 拖拽的 `hold_ms` 是鼠标按下到松开的总时长。前台拖拽和内置浏览器拖拽按整条轨迹分配时间，省略时沿用 Windows 两点拖拽的 168 毫秒。交给 Cua Driver 的拖拽将该参数传为 `duration_ms`，省略时沿用驱动默认值。Windows 前台拖拽检查窗口归属和前台状态，Windows 按实际指针位置和鼠标捕获状态分发事件。
 
-每轮模型可以输出一个或多个独立工具调用。框架按顺序执行，模型在下一轮看到回执。后续调用的参数可以用 `{"$ref":"1.path"}` 引用同轮第一个调用返回的结构化路径。引用按整项 JSON 值替换，不解析回执文字，也不插入命令字符串。例如，下载文件后可以把返回路径放入 `{"files":[{"$ref":"1.path"}]}` 复制文件。可引用字段取决于具体工具，单个文件的检查和下载均可返回 `path`。
+纯界面操作沿用桌面驱动的步骤、等待和断言。跨工具序列使用 `{"tool":"工具名","args":{...}}`。在本次调用的后续参数中，`{"$ref":"1.path"}` 代表第一个步骤返回的结构化路径。引用按整项 JSON 值替换，不解析回执文字，也不插入命令字符串。例如，下载文件后可以把返回路径放入 `{"files":[{"$ref":"1.path"}]}` 复制文件。可引用字段取决于具体工具，单个文件的检查和下载均可返回 `path`。
 
-每个调用保留自己的 ID 和执行结果。`switch_app` 成功后，剩余调用可在新窗口继续执行。遇到弹窗、失败、缺失引用、旧控件或尚未看到的网页图片编号时，模型接手后续判断。用户中途改口时保留在途结果，按新要求继续。
+跨工具批次复用普通工具的执行与中断逻辑。当 `run_steps` 是本轮最后一个调用时，`switch_app` 成功后可自动续跑。遇到弹窗、失败、缺失引用、旧控件或尚未看到的网页图片编号时，模型接手后续判断。用户中途改口时保留在途结果，按新要求继续。
 
 `finish(summary)` 汇报整个任务的结果。普通操作只返回执行结果。
 
-日志里的 `batch_queued`、`batch_resumed`、`batch_discarded` 记录跨窗衔接。每步的 `tool_started`、`tool_result` 和 `tool_skipped` 记录工具名和调用 ID。结束状态见 `finish_reported` 和 `run_finished`。
+日志里的 `batch_queued`、`batch_resumed`、`batch_discarded` 记录跨窗衔接。每步的 `tool_started`、`tool_result` 和 `tool_skipped` 保留原批次编号，所有执行回执汇入原调用。结束状态见 `finish_reported` 和 `run_finished`。
 
 ## 窗口画面和流式执行
 
@@ -255,7 +253,7 @@ Office 窗口同时通过 COM 读取文档。只有文档时不绑定界面快�
 
 Windows 上，用户明确提到一个已配对浏览器时，Live 可在读取当前窗口的同时，利用扩展预读该浏览器最近活动页的图片清单。等待窗口读取结束时还没拿到清单就继续常规流程。预读阶段不切换窗口，不下载图片。首轮模型能看到的预读数据包括页标题、图片的替代文字、文件名和尺寸。预读编号 `image_ref` 与窗口、页面和图片来源绑定。在文稿内即可用 get_image_from_web(image_ref=引用,action=stage) 直接获取配对浏览器的原图。若用户指定切换，仍可先切窗。读取前后都会核对页面和来源，保留当前操作窗口。日志记录 `browser_preloaded`、`browser_preload_hit`、`browser_preload_miss`。
 
-Live 支持 Chat Completions 和 Responses 的工具参数流。模型仍在输出时，已按序收齐名称、调用 ID 和 JSON 参数的调用可以开始执行。交错到达的参数按调用顺序处理。结束响应与已执行的调用不一致或连接中断时，保留已有回执，取消未执行部分。本轮最后一次输入或等待可通过 `observe` 指定回读内容。
+Live 支持 Chat Completions 和 Responses 的工具参数流。模型仍在输出时，已完整收到的步骤可以开始执行。动作、引用、快照、停止和回执与整批调用共用相同的处理逻辑。若 `run_steps` 的最后一步已执行，收齐参数后按最终的 `observe` 选项回读，不重复执行已完成的步骤。
 
 `vision_state` 和 `vision_closed` 只记录帧数、时长等元数据。`executor_prefix_ready` 与 `executor_prefix_extended` 标记已收到的完整步骤。`tool_started.streaming` 表示执行器尚未合并最终响应，未知批次长度暂记 0。`stream_joined.head_start_ms` 衡量首个可执行片段到模型流结束的时间，不能直接当作节省的时长。`stream_tail_discarded` 记录取消。模型请求与工具耗时可能重叠，比较总时长使用 `run_finished.duration_ms`。
 

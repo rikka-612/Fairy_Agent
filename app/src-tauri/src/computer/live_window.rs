@@ -548,7 +548,7 @@ pub(super) fn preview_tools(tools: &mut Value) {
         tools.retain_mut(|tool| {
             let f = &mut tool["function"];
             if f["name"] == "switch_app" {
-                f["description"] = json!("按应用名查找或启动，按 window_id 或应用名加标题选择已有窗口。绑定后可操作该窗口。");
+                f["description"] = json!("按应用名查找或启动，按 window_id 或应用名加标题选择已有窗口。绑定后恢复 run_steps。");
                 return true;
             }
             progress::read_only(f["name"].as_str().unwrap_or_default())
@@ -847,7 +847,7 @@ mod tests {
         preview_tools(&mut tools);
         let has = |name: &str| tools.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
         assert!(has("switch_app") && has("list_windows") && has("finish"));
-        for name in ["run_steps", "click", "right_click", "double_click", "hotkey", "type_text", "open_url", "window_control", "delegate_live"] {
+        for name in ["run_steps", "click", "send_hotkey", "type_text", "open_url", "window_control", "delegate_live"] {
             assert!(!has(name), "{name}");
         }
     }

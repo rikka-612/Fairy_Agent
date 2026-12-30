@@ -1547,7 +1547,7 @@ async fn execute_loop(
             *parallel = None;
             last_plan = None;
             if let Some(batch) = checkpoint.pending_batch.take() {
-                checkpoint.paused_plan = batch.pause(msgs);
+                checkpoint.paused_plan = Some(batch.pause());
             }
             trace.event("plan_interrupted", json!({"remaining":checkpoint.paused_plan.as_ref().map_or(0, |p| p.steps.len())}));
             if surface.is_some() {
@@ -1624,7 +1624,7 @@ async fn execute_loop(
             let snapshot = last_obs.as_ref().filter(|o| Some(o.target) == surface && o.snapshot_id != 0)
                 .map(|o| o.snapshot_id);
             if is_live {
-                if let Some(mut batch)=checkpoint.pending_batch.take() {
+                if let Some(batch)=checkpoint.pending_batch.take() {
                     if snapshot.is_some() {
                         trace.event("batch_resumed",json!({"id":batch.parent.id,"completed":batch.outputs.len(),"snapshot":snapshot_id}));
                         let call=(*batch.parent).clone();
@@ -1632,9 +1632,7 @@ async fn execute_loop(
                         return Ok(Outcome::Tools {calls:vec![call],content:String::new(),reasoning:String::new(),response_items:vec![]});
                     }
                     trace.event("batch_discarded",json!({"id":batch.parent.id,"reason":"new_input_or_no_snapshot"}));
-                    for step in batch.resume() {
-                        step.skipped(msgs, "换窗后未取得新的窗口快照。");
-                    }
+                    msgs.push(json!({"role":"user","content":"（系统）换窗后未继续排队的步骤。对照回执和当前窗口继续。"}));
                 }
             }
             if let Some(mut early) = parallel.take_if(|p| p.ready(trace)) {
@@ -1715,7 +1713,9 @@ async fn execute_loop(
                     plan.expose(&mut round_tools, &mut input);
                 }
             }
-            let menu = round_tools.clone();
+            let menu = if is_live {
+                live_context::menu(&mut round_tools, &checkpoint.loaded_tools)
+            } else { round_tools.clone() };
             let responsive = is_live && checkpoint.context.responsive;
             if is_live {
                 let cfg = st.turn_cfg.lock().unwrap().clone();
@@ -1853,6 +1853,7 @@ async fn execute_loop(
                 let mut nudge: Option<&'static str> = None;
                 let mut images = Vec::new();
                 let mut interrupted = false;
+                let mut reported_skip = None;
                 let mut outputs = Vec::new();
                 let mut cadence = live_stream::Cadence { goal, ..Default::default() };
                 let mut paused_plan = if !automatic_read && resume.is_none() {
@@ -1862,7 +1863,7 @@ async fn execute_loop(
                     let tail=batch.resume();
                     outputs=batch.outputs;
                     tail
-                } else { live_batch::dispatch(&calls, is_live && !automatic_read) }.into_iter();
+                } else { live_batch::dispatch(&calls, is_live) }.into_iter();
                 loop {
                     if let Some(request) = pending.as_slice().first().filter(|s| s.call.name == "resumeplan")
                         && let Some(plan) = paused_plan.take()
@@ -1878,7 +1879,7 @@ async fn execute_loop(
                         if !automatic_read && crate::live::plan_changed(app, task_id) {
                             if let Some(job) = flight.take()
                                 && let Some(out) = job.buffered(trace).await
-                                && let Some(mut ext) = live_stream::extend(out, &calls, outputs.len())
+                                && let Some(mut ext) = live_stream::extend(out, &calls[0], outputs.len())
                             {
                                 msgs[assistant_index] = ext.message;
                                 pending = ext.steps.split_off(outputs.len()).into_iter();
@@ -1896,8 +1897,7 @@ async fn execute_loop(
                     if flight.is_some() {step.total=0;}
                     let idx = step.index;
                     let c = step.call.as_ref();
-                    let ui_part = step.ui();
-                    let op = if ui_part { "run_steps" } else { c.name.as_str() };
+                    let ui_part = step.number > 0 && c.name == "run_steps";
                     if ui_part && step.number == 1 { cadence.previous_click = previous_click.take(); }
                     let more_ui = ui_part && (flight.is_some() || step.more_ui(pending.as_slice()));
                     if step.number <= 1 { outputs.clear(); }
@@ -1913,7 +1913,7 @@ async fn execute_loop(
                         Err(error) => {
                             interrupted = true;
                             skipped("batch_arguments", Some(&error));
-                            step.skipped(msgs, &error);
+                            step.skipped(msgs, &mut reported_skip, &error);
                             continue;
                         }
                     };
@@ -1926,7 +1926,7 @@ async fn execute_loop(
                         && (requested.is_empty() || live_window::key(requested) == live_window::key(target_app));
                     let needs_view = snapshot_arg || same_browser
                         || (c.name == "get_image_from_web" && transfer::uses_page(&args))
-                        || matches!(op, "run_steps" | "live_marks" | "delegate_live");
+                        || matches!(c.name.as_str(), "run_steps" | "live_marks" | "delegate_live");
                     let window_bound = is_live && surface.is_some() && tool.is_some() && (needs_view
                         || matches!(c.name.as_str(), "observe" | "menu_select" | "file_dialog" | "wait_for"));
                     if observer.hold(&c.name,idx) {
@@ -1944,14 +1944,10 @@ async fn execute_loop(
                     if steps > MAX_STEPS {
                         return Err(format!("已执行 {MAX_STEPS} 步仍未完成，已自动停止"));
                     }
-                    let label = format_step(&c.name, &args);
-                    if ui_part { args = live_batch::driver_args(&c.name, args); }
-                    if dialog || (is_live && (cfg!(windows) || op == "hover")) {
-                        live_window::set_input_mode(op, &mut args, dialog);
+                    if dialog || (cfg!(windows) && is_live) {
+                        live_window::set_input_mode(&c.name, &mut args, dialog);
                     }
-                    if more_ui || ui_part && pending.as_slice().first().is_some_and(|s| s.call.name == "wait") {
-                        args["observe"] = json!(false);
-                    }
+                    if more_ui { args["observe"] = json!(false); }
                     let mut tail_read = if is_live && pending.len() == 0 && flight.is_none() {
                         step.readback(&mut args)
                     } else { None };
@@ -1959,7 +1955,7 @@ async fn execute_loop(
                     let started = std::time::Instant::now();
                     let step_id = (!automatic_read).then(|| {
                         let id = execution_step("cu", round, &c.id);
-                        push_step(app, task_id, &id, &label);
+                        push_step(app, task_id, &id, &format_step(&c.name, &args));
                         id
                     });
                     let finish_step = |ok, ms| {
@@ -1980,11 +1976,11 @@ async fn execute_loop(
                         finish_step(false, 0);
                         if tool.is_none() {
                             skipped("tool_unavailable", None);
-                            step.skipped(msgs, "该工具当前不可用。");
+                            step.skipped(msgs, &mut reported_skip, "该工具当前不可用。");
                         } else {
                             skipped("batch_interrupted", None);
                             let reason = if checkpoint.launch_preview { "当前为只读预览。" } else { "前一步失败或窗口已切换。" };
-                            step.skipped(msgs, reason);
+                            step.skipped(msgs, &mut reported_skip, reason);
                         }
                         continue;
                     }
@@ -2034,7 +2030,7 @@ async fn execute_loop(
                         // Names and keys only need a window binding. Named clicks read pixels
                         // and controls independently at dispatch, even if CUA has no snapshot.
                         if last_obs.is_none()
-                            && let Ok(mut fresh) = (if op == "run_steps" && (!live_batch::uses_view(&args) || decision_frame.is_some()) {
+                            && let Ok(mut fresh) = (if c.name == "run_steps" && (!live_batch::uses_view(&args) || decision_frame.is_some()) {
                                 Observation::window(w).map(|mut obs| {
                                     obs.app_name = target_app.to_owned();
                                     #[cfg(windows)]
@@ -2073,13 +2069,13 @@ async fn execute_loop(
                         "batch_index": step.number, "batch_size": step.total,"streaming":flight.is_some(),
                         "snapshot": prior_snapshot, "target": trace_window(surface)}), || json!({"args": args}));
                     if is_live && let Some(size) = frame_size {
-                        live_batch::from_pixels(op, &mut args, size);
+                        live_batch::from_pixels(&c.name, &mut args, size);
                     }
                     // Select the image before formatting control bounds in its pixels.
                     let select_frame = async |obs: &mut Observation, since| {
                         let Some(v) = &vision else { return };
                         let captured = obs.image_data_url.is_some();
-                        let wanted = match op {
+                        let wanted = match c.name.as_str() {
                             "observe" => args["include_screenshot"] != false,
                             "run_steps" => !more_ui && (captured || args["observe"]["include_screenshot"] == true),
                             _ => captured,
@@ -2102,7 +2098,7 @@ async fn execute_loop(
                             "duration_ms":started.elapsed().as_millis(), "snapshot":prior_snapshot,
                             "result_bytes":text.len(),"terminal":true}), || json!({"result":text}));
                     };
-                    let (ok, mut tool_out) = match op {
+                    let (ok, mut tool_out) = match c.name.as_str() {
                         #[cfg(windows)]
                         "list_windows" if is_live => {
                             let name = args["app_name"].as_str().unwrap_or_default().to_string();
@@ -2442,7 +2438,7 @@ async fn execute_loop(
                         "run_steps" => match last_obs.as_ref() {
                             None => (false, "窗口快照不可用，操作未发送。".into()),
                             Some(obs) => match desktop.run_guarded_steps(obs, &args, app, stop, root.map(|w|(task_id,w)),
-                                ui_part.then_some(&mut cadence)).await {
+                                ui_part.then_some((&mut cadence,more_ui))).await {
                                 Ok(batch) if more_ui && batch.ok => (true,batch.text),
                                 Ok(batch) => {
                                     progress_recorded = true;
@@ -2740,6 +2736,14 @@ async fn execute_loop(
                             let text = args["text"].as_str().unwrap_or("").trim().to_string();
                             if text.is_empty() { (false, "note 是空的".into()) } else { (true, format!("已记下：{text}")) }
                         }
+                        crate::kit::MORE if is_live => {
+                            let names: Vec<_> = args["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                                .filter(|n| round_tools.as_array().is_some_and(|list| list.iter().any(|t| t["function"]["name"] == *n)))
+                                .collect();
+                            checkpoint.loaded_tools.extend(names.iter().map(|n| (*n).to_owned()));
+                            if names.is_empty() { (false, "当前窗口没有这些工具。".into()) }
+                            else { (true, format!("已加载 {}", names.join("、"))) }
+                        }
                         "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args), realtime_token.as_ref()) {
                             (Some(w), Ok((condition, action)), Some(token)) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
@@ -2827,7 +2831,7 @@ async fn execute_loop(
                     if observer.supervised() && !ok { undo.clear(); }
                     #[cfg(windows)]
                     if is_live && !dialog {
-                        dialog_trail.action(last_obs.as_ref().filter(|_|ok),op,&args);
+                        dialog_trail.action(last_obs.as_ref().filter(|_|ok),&c.name,&args);
                     }
                     // Track the actual foreground, including switches made by
                     // the user or by a delayed application launch.
@@ -2847,7 +2851,7 @@ async fn execute_loop(
                         observer.readback(&desktop, &mut last_obs, &mut snapshot_id, stop).await
                     } else { String::new() };
                     if personal && !dialog && !switched && ok && !stop.load(Ordering::SeqCst)
-                        && (matches!(op, "run_steps"|"open_url") || c.name == "observe" && args["query"].is_null())
+                        && (matches!(c.name.as_str(), "run_steps"|"open_url") || c.name == "observe" && args["query"].is_null())
                         && let Some(obs) = last_obs.as_ref().filter(|obs| obs.snapshot_id != prior_snapshot)
                     {
                         let page = browser_route::read_extension_page(&st.workflows, obs, true, &mut listed_page, trace).await;
@@ -2958,10 +2962,9 @@ async fn execute_loop(
                             next=job.next( switched || !ok,trace)=>next,
                         };
                         let final_reply=job.done();
-                        let Some(mut ext)=live_stream::extend(next,&calls,step.number) else {
+                        let Some(mut ext)=live_stream::extend(next,&calls[0],step.number) else {
                             trace.event("stream_tail_discarded",json!({"completed":step.number,"id":c.id,"ok":ok}));
                             flight.take();
-                            for rest in pending { rest.skipped(msgs, "流中断或最终参数不一致。"); }
                             if ui_part && ok { refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app)); }
                             msgs.push(json!({"role":"user","content":"（系统）流中断或最终参数与已执行步骤不符。后续步骤已取消，依据以上回执继续，勿重复执行。"}));
                             break;
@@ -2982,21 +2985,12 @@ async fn execute_loop(
                         updated=ext.steps.pop();
                     }
                     let step=updated.as_ref().unwrap_or(&step);
-                    // An open stream does not imply another input. Apply the existing
-                    // system shortcut boundary only when a following input is known.
-                    #[cfg(windows)]
-                    if std::mem::take(&mut cadence.system_chord_sent) && step.more_ui(pending.as_slice()) {
-                        for rest in pending {
-                            rest.skipped(msgs, "系统操作后的剩余步骤未发送，请核对新焦点再继续。");
-                        }
-                        refresh = Some(LiveCheckpoint::observe(snapshot_id, target_app));
-                        break;
-                    }
                     if ok && surface.is_some() && let Some(options) = tail_read {
                         refresh = Some(LiveCheckpoint::read_window(
                             format!("call_live_readback_{}_{steps}", checkpoint.generation), target_app, options));
                     }
-                    if is_live && ok && handoff && step.number > 0 && step.number < step.total {
+                    if is_live && ok && handoff && step.number>0
+                        && step.number<step.total && idx+1==calls.len() {
                         if let Some(batch)=live_batch::Continuation::after(step,pending,outputs) {
                             trace.event("batch_queued",json!({"id":batch.parent.id,"completed":step.number,"total":step.total}));
                             checkpoint.pending_batch=Some(batch);
@@ -3004,13 +2998,13 @@ async fn execute_loop(
                         break;
                     }
                     let window_image = snapshot_id != prior_snapshot
-                        && matches!(op, "observe" | "run_steps" | "read_text" | "open_url");
+                        && matches!(c.name.as_str(), "observe" | "run_steps" | "read_text" | "open_url");
                     if is_live && ok && !switched && window_image
                         && !stop.load(Ordering::SeqCst)
                         && let (Some(v),Some(obs)) = (&vision,&mut last_obs)
                         && Some(obs.target) == surface && !obs.target.is_desktop()
                     {
-                        if matches!(op, "run_steps" | "open_url") {
+                        if matches!(c.name.as_str(), "run_steps" | "open_url") {
                             let since = obs.capture.received.unwrap_or(started + applied_at);
                             select_frame(obs, since).await;
                         }
@@ -4007,28 +4001,20 @@ fn format_step(name: &str, args: &Value) -> String {
             };
             format!("{action} #{}", args["ref_id"].as_u64().unwrap_or(0))
         }
-        "ax_set_value" | "set_value" => match args["name"].as_str() {
-            Some(_) => format!("向「{}」输入文本", short("name")),
-            None => format!("向 #{} 输入文本", args["ref_id"].as_u64().unwrap_or(0)),
-        },
-        "click" | "double_click" | "right_click" => {
+        "ax_set_value" => format!("向 #{} 输入文本", args["ref_id"].as_u64().unwrap_or(0)),
+        "click" => {
             let x = args["x"].as_f64().unwrap_or(0.0);
             let y = args["y"].as_f64().unwrap_or(0.0);
             let btn = args["button"].as_str().unwrap_or("left");
             let cnt = args["count"].as_u64().unwrap_or(1);
             let kind = match (btn, cnt) {
-                _ if name == "right_click" => "右键",
-                _ if name == "double_click" => "双击",
                 ("right", _) => "右键",
                 (_, 2) => "双击",
                 (_, 3) => "三击",
                 _ => "点击",
             };
-            if args["name"].is_string() { format!("{kind}「{}」", short("name")) }
-            else if let Some(id) = args["ref_id"].as_u64() { format!("{kind}控件 #{id}") }
-            else { format!("{kind} ({x:.0}, {y:.0})") }
+            format!("{kind} ({x:.0}, {y:.0})")
         }
-        "drag" if args["points"].is_array() => "沿轨迹拖拽".into(),
         "drag" => format!(
             "拖拽 ({:.0},{:.0}) → ({:.0},{:.0})",
             args["from_x"].as_f64().unwrap_or(0.0),
@@ -4036,7 +4022,6 @@ fn format_step(name: &str, args: &Value) -> String {
             args["to_x"].as_f64().unwrap_or(0.0),
             args["to_y"].as_f64().unwrap_or(0.0)
         ),
-        "scroll" if args["direction"].is_string() => format!("滚动 {}", short("direction")),
         "scroll" => {
             let dy = args["delta_y"].as_i64().unwrap_or(0);
             if dy >= 0 { format!("向下滚动 {dy}") } else { format!("向上滚动 {}", -dy) }
@@ -4046,9 +4031,7 @@ fn format_step(name: &str, args: &Value) -> String {
             let preview: String = t.chars().take(24).collect();
             if t.chars().count() > 24 { format!("输入「{preview}…」") } else { format!("输入「{preview}」") }
         }
-        "send_hotkey" | "hotkey" => format!("快捷键 {}", short("key")),
-        "press_key" => format!("按键 {}", short("key")),
-        "move_cursor" => "移动光标".into(),
+        "send_hotkey" => format!("快捷键 {}", args["key"].as_str().unwrap_or("")),
         "clipboard_read" => "读取剪贴板".into(),
         "run_command" => {
             let c = args["command"].as_str().unwrap_or("").trim();
@@ -4467,14 +4450,9 @@ mod tests {
             if live {
                 assert!(!names.contains("open_app") && !names.contains("focus_window"));
                 assert!(!names.iter().any(|name| super::live_context::script_tool(name)));
-                assert!(!names.contains("run_steps") && !names.contains("more_tools"));
-                for name in ["switch_app", "open_url", "click", "double_click", "right_click", "hotkey",
-                             "window_control", "find_files", "list_folder", "read_file"] {
+                for name in ["switch_app", "open_url", "run_steps", "window_control", "find_files", "list_folder", "read_file"] {
                     assert!(names.contains(name), "{route} missing {name}");
                 }
-            }
-            if matches!(route, "desktop" | "personal") {
-                assert!(names.contains("run_steps"));
             }
             assert!(names.contains("ask_user"), "{route}");
         }
