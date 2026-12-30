@@ -96,4 +96,4 @@ pub fn draw_id(sheet: &mut RgbaImage, font: &FontVec, id: usize, [x, y, w, h]: [
 }
 
 mod tracking;
-pub use tracking::{track_point, tracking_region};
+pub use tracking::{TrackingPatch, track_point};

@@ -753,6 +753,23 @@ fn control_tracking_preserves_points_and_follows_only_the_matched_element() {
     assert_eq!(track_control(&before, point, || vec![group()]), None);
 }
 
+#[test]
+fn bind_the_rendered_point_before_following_the_control() {
+    let frame = |cy: u32| image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(256, 300, |x, y| {
+        image::Luma([if x.abs_diff(108) < 27 && y.abs_diff(cy) < 10 { 38 } else { 220 }])
+    }));
+    let rows = |top| [1, 2].map(|id| {
+        let top = top + (id - 1) * 44;
+        TrackedControl { id: vec![id], rect: RECT { left: 20, top, right: 200, bottom: top + 44 } }
+    });
+    let patch = icon_pixels::TrackingPatch::new((256, 300), (113, 126), 256);
+    let (dx, dy) = patch.displacement(&frame(123), &frame(167)).unwrap();
+    // By the time UIA responds, row 1 occupies the old position of row 2.
+    // Both rows then move another 9 px before the pointer is sent.
+    let point = (113.25 + dx, 126.25 + dy);
+    assert_eq!(track_control(&rows(101), point, || rows(110).into()), Some((113.25, 179.25)));
+}
+
 // Live uses screen coordinates. Read the target HWND itself (including owned
 // popups) and cache the visible controls in one UIA query without driver tokens.
 pub(super) fn click_window(target: WindowTarget, limit: usize) -> Result<Observation, String> {

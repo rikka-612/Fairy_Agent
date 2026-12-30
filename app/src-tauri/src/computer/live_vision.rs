@@ -35,24 +35,8 @@ pub(crate) struct ClickControls {
     pub(super) taskbar: Vec<(WindowTarget, super::UiElement)>,
 }
 
-#[cfg(windows)]
-type TrackingControls = futures_util::future::Shared<
-    futures_util::future::BoxFuture<'static, Arc<Vec<platform::TrackedControl>>>
->;
-
-#[cfg(windows)]
-fn tracking_controls(target: WindowTarget) -> Option<TrackingControls> {
-    use futures_util::FutureExt;
-    (!target.is_desktop()).then(|| {
-        tokio::task::spawn_blocking(move || platform::tracked_controls(target))
-            .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
-    })
-}
-
 pub(crate) struct ClickFrame {
     pub(super) preview_px: (u32, u32),
-    #[cfg(windows)]
-    controls: Option<TrackingControls>,
     target: WindowTarget,
     geometry: WindowGeometry,
     image: Arc<DynamicImage>,
@@ -81,8 +65,6 @@ impl ClickFrame {
     pub(super) fn executor(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>) -> Self {
         Self {
             preview_px: frame_size(&image), target, geometry, image, compression: None,
-            #[cfg(windows)]
-            controls: None,
         }
     }
 
@@ -115,40 +97,50 @@ impl ClickFrame {
         let start = Instant::now();
         let point = actions::point("click", args, self.geometry, "x", "y")?;
         let (target, geometry, image) = (self.target, self.geometry, self.image.clone());
+        let (left, top, width, height) = geometry.rect;
+        // The tree read while encoding a frame can already describe a different
+        // animation pose. Bind the point only after following its original pixels.
         #[cfg(windows)]
-        let controls = match &self.controls {
-            Some(task) => Some(task.clone().await),
-            None => None,
-        };
-        let (tracking, x, y) = tokio::task::spawn_blocking(move || {
-            let (left, top, width, height) = geometry.rect;
-            #[cfg(windows)]
-            if let Some(controls) = controls
-                && let Some((x, y)) = platform::track_control(&controls, point, || platform::tracked_controls(target))
-            {
-                return Ok(("control", (x - left) / width, (y - top) / height));
-            }
+        let controls = (!target.is_desktop()).then(||
+            tokio::task::spawn_blocking(move || platform::tracked_controls(target)));
+        #[cfg(windows)]
+        let edge = self.preview_px.0.max(self.preview_px.1);
+        let registered = tokio::task::spawn_blocking(move || {
             let (w, h) = (image.width(), image.height());
             let px = (((point.0 - left) / width * w as f64).round() as u32).min(w - 1);
             let py = (((point.1 - top) / height * h as f64).round() as u32).min(h - 1);
-            // The Windows foreground capture and pointer both use physical pixels.
             #[cfg(windows)]
-            let (sx, sy, cw, ch) = icon_pixels::tracking_region((w, h), (px, py));
-            #[cfg(windows)]
-            let geometry = WindowGeometry {
-                rect: (left + f64::from(sx), top + f64::from(sy), f64::from(cw), f64::from(ch)), ..geometry
-            };
-            #[cfg(windows)]
-            let image = image.crop_imm(sx, sy, cw, ch);
-            #[cfg(target_os = "macos")]
-            let (sx, sy) = (0, 0);
-            let current = read(target, geometry)?;
-            if (current.width(), current.height()) != (image.width(), image.height()) {
-                return Err("截图尺寸已变化，点击未发送".to_string());
+            {
+                let patch = icon_pixels::TrackingPatch::new((w, h), (px, py), edge);
+                let (sx, sy, cw, ch) = patch.rect;
+                let crop = WindowGeometry {
+                    rect: (left + f64::from(sx), top + f64::from(sy), f64::from(cw), f64::from(ch)), ..geometry
+                };
+                let (dx, dy) = patch.displacement(&image, &read(target, crop)?)?;
+                Ok::<_, String>((point.0 + dx, point.1 + dy))
             }
-            let (x, y) = icon_pixels::track_point(&image, &current, (px - sx, py - sy));
-            Ok(("template", f64::from(x + sx) / f64::from(w), f64::from(y + sy) / f64::from(h)))
+            #[cfg(target_os = "macos")]
+            {
+                let current = read(target, geometry)?;
+                if (current.width(), current.height()) != (w, h) {
+                    return Err("截图尺寸已变化，点击未发送".to_string());
+                }
+                let (x, y) = icon_pixels::track_point(&image, &current, (px, py));
+                Ok((left + f64::from(x) / f64::from(w) * width, top + f64::from(y) / f64::from(h) * height))
+            }
         }).await.map_err(|e| e.to_string())??;
+        #[cfg(windows)]
+        let tracked = if let Some(task) = controls {
+            let before = task.await.unwrap_or_default();
+            tokio::task::spawn_blocking(move || {
+                platform::track_control(&before, registered, || platform::tracked_controls(target))
+            }).await.map_err(|e| e.to_string())?
+        } else { None };
+        #[cfg(target_os = "macos")]
+        let tracked: Option<(f64, f64)> = None;
+        let tracking = if tracked.is_some() { "template+control" } else { "template" };
+        let (u, v) = tracked.unwrap_or(registered);
+        let (x, y) = ((u - left) / width, (v - top) / height);
         args["x"] = json!(x * 1000.);
         args["y"] = json!(y * 1000.);
         Ok(json!({"tracking":tracking,"x":args["x"],"y":args["y"],"duration_ms":start.elapsed().as_millis()}))
@@ -727,13 +719,8 @@ impl Vision {
         #[cfg(target_os = "macos")]
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
-            #[cfg(windows)]
-            let controls = if operator { tracking_controls(target) } else { None };
             let edge = if operator { OPERATOR_EDGE } else { FRAME_EDGE };
-            let result = Self::preview(target, geometry, image, None, edge);
-            #[cfg(windows)]
-            let result = result.map(|(jpeg, frame)| (jpeg, ClickFrame { controls, ..frame }));
-            result
+            Self::preview(target, geometry, image, None, edge)
         }).await
     }
 
@@ -769,8 +756,6 @@ impl Vision {
         }));
         Ok((STANDARD.encode(jpeg), ClickFrame {
             target, geometry, image, compression, preview_px: scaled_size(cw, ch, edge),
-            #[cfg(windows)]
-            controls: None,
         }))
     }
 
@@ -850,9 +835,6 @@ impl Vision {
     {
         self.read_frame(w, not_before, move |at, image, source, geometry| {
             let frame = ClickFrame::executor(w, geometry, image);
-            // Unbound previews are display-only. Start UIA alongside JPEG for decision frames.
-            #[cfg(windows)]
-            let frame = ClickFrame { controls: not_before.and_then(|_| tracking_controls(w)), ..frame };
             let bytes = encode(&frame.image, FRAME_EDGE).ok_or("截图编码失败")?;
             Ok((url(&bytes), at, source, Arc::new(frame)))
         }).await
