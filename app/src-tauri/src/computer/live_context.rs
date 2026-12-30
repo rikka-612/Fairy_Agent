@@ -1,9 +1,9 @@
 //! Live planning starts with stable, currently authorized capabilities. All
 //! observations, arguments and user values remain per invocation.
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
-pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧快照失效，素材编号仍有效。run_steps 的 click 支持名称、控件编号和截图像素坐标。按名称或坐标点击无需预读控件列表。";
+pub(super) const AGENT: &str = "私密内容不外传。投递成功不代表界面已改变。换窗后旧快照失效，素材编号仍有效。点击支持名称、控件编号和完整截图像素坐标。按名称或坐标点击无需预读控件列表。\
+同轮可以调用一个或多个工具。完整调用按输出顺序执行，失败后停止，回执在下一轮可见。参数中的 {\"$ref\":\"1.path\"} 引用同轮第一个调用返回的 path。";
 
 pub(super) fn handoff(
     edits: &super::SharedEdits,
@@ -26,77 +26,93 @@ pub(super) fn script_tool(name: &str) -> bool {
         || crate::kit::usertools::is_user_tool(name)
 }
 
-// Keep the dispatcher complete: only the model's copy folds optional schemas.
-pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
-    let Some(all) = tools.as_array_mut() else { return tools.clone() };
-    let mut shown = Vec::new();
-    let mut catalog = Vec::new();
-    for tool in all.iter() {
-        let f = &tool["function"];
-        let name = f["name"].as_str().unwrap_or_default();
-        if super::live_batch::ui_action(name) || matches!(name, "hover" | "wait") {
-            continue;
-        }
-        if loaded.contains(name) || (name != "live_marks" && !crate::kit::SHARED.contains(&name)) {
-            shown.push(tool.clone());
-            continue;
-        }
-        let params = &f["parameters"];
-        let args = params["properties"].as_object().into_iter().flat_map(|p| p.keys()).map(|key| {
-            if params["required"].as_array().is_some_and(|r| r.iter().any(|k| k == key)) {
-                key.clone()
-            } else { format!("{key}?") }
-        }).collect::<Vec<_>>();
-        catalog.push(format!("{name}({})", args.join(",")));
-    }
-    if !catalog.is_empty() {
-        let more = json!({"type":"function","function":{
-            "name":crate::kit::MORE,
-            "description":format!("按名称展开工具定义（? 为可选参数）：{}。", catalog.join("、")),
-            "parameters":{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"}}},"required":["names"]}
+// The executor sees screenshot pixels and window-bound actions. The shared
+// desktop driver still accepts a steps array in its own coordinate space.
+fn input_tools() -> Vec<Value> {
+    let point = json!({"x":{"type":"number"},"y":{"type":"number"}});
+    let mut target = json!({
+        "name":{"type":"string","description":"控件名称或截图中的 OCR 文字"},
+        "role":{"type":"string","description":"控件角色"},
+        "ref_id":{"type":"integer","description":"当前快照的控件编号"}
+    });
+    let mut tools = Vec::new();
+    let mut action = |name: &str, description: &str, mut props: Value, required: &[&str]| {
+        props["delivery_mode"] = json!({"type":"string","enum":["foreground","background"],
+            "description":if cfg!(windows) { "默认 foreground。" } else { "默认 background。" }});
+        props["foreground_fallback"] = json!({"type":"boolean","description":"后台不支持时可回退前台。"});
+        props["interval_ms"] = json!({"type":"integer","minimum":0,"description":"与上一次同窗输入的间隔毫秒，含动作耗时。同窗连续输入限时 65 秒。"});
+        props["observe"] = json!({"type":"object","description":"本轮最后一个动作后的窗口观察，参数同 observe。","properties":{
+            "include_screenshot":{"type":"boolean"},"include_accessibility_tree":{"type":"boolean"},
+            "query":{"type":"string"},"since":{"type":"string"}
         }});
-        all.push(more.clone());
-        shown.push(more);
+        props["responsive"] = super::live_input::responsive_schema();
+        tools.push(json!({"type":"function","function":{"name":name,"description":description,
+            "parameters":{"type":"object","properties":props,"required":required}}}));
+    };
+
+    let mut click = target.clone();
+    click["x"] = point["x"].clone();
+    click["y"] = point["y"].clone();
+    click["hold_ms"] = super::hold_ms_schema();
+    if cfg!(windows) {
+        click["modifiers"] = crate::live::realtime::click_modifiers_schema();
     }
-    Value::Array(shown)
+    for (name, label) in [("click","点击"), ("double_click","左键双击"), ("right_click","右键单击")] {
+        let mut params = click.clone();
+        if name == "click" {
+            params["button"] = json!({"type":"string","enum":["left","right","middle"],"description":"默认 left"});
+            params["count"] = json!({"type":"integer","description":"点击次数，默认 1"});
+        }
+        action(name, &format!("{label}。按 name、ref_id 或完整截图像素坐标 x、y 定位。"), params, &[]);
+    }
+    target["name"] = json!({"type":"string","description":"控件名称"});
+    target["value"] = json!({"type":"string"});
+    action("set_value", "按 name 或 ref_id 设置控件的值。", target, &["value"]);
+    action("type_text", "向当前焦点输入文本。", json!({
+        "text":{"type":"string"},"replace":{"type":"boolean","description":"输入前全选"},
+        "press_enter":{"type":"boolean","description":"输入后按回车"}
+    }), &["text"]);
+    let key = json!({
+        "key":{"type":"string"},"modifiers":{"type":"array","items":{"type":"string"},"description":"mod 对应 Ctrl/Cmd。"},
+        "hold_ms":super::hold_ms_schema()
+    });
+    action("press_key", "按下并松开按键。", key.clone(), &["key"]);
+    let mut hotkey = key;
+    hotkey["repeat"] = json!({"type":"integer","minimum":1,"description":"连按次数"});
+    action("hotkey", "发送快捷键或连续按键。", hotkey, &["key"]);
+    let mut scroll = crate::live::realtime::scroll()["function"]["parameters"]["properties"].take();
+    scroll["delta_y"] = json!({"type":"integer","description":"正数向下，负数向上。"});
+    scroll["delta_x"] = json!({"type":"integer"});
+    scroll["x"] = point["x"].clone();
+    scroll["y"] = point["y"].clone();
+    action("scroll", "按 direction 和 amount 或 delta_y、delta_x 滚动。x、y 是完整截图像素坐标。", scroll, &[]);
+    action("drag", "沿完整截图像素坐标轨迹拖拽。首点按下，末点松开，多点需要前台。", json!({
+        "points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"按顺序排列的 [x,y] 坐标对。"},
+        "hold_ms":super::hold_ms_schema()
+    }), &["points"]);
+    action("move_cursor", "将光标移动到完整截图像素坐标 x、y。", point, &["x","y"]);
+    tools
 }
 
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     tools.retain(|tool| !matches!(
         tool["function"]["name"].as_str(),
-        Some("note" | "paper_search" | "recent_files" | "send_to_phone" | "annotate_image" | "file_ops"
+        Some("run_steps" | "click" | "ax_press" | "ax_set_value" | "send_hotkey" | "type_text" | "scroll" | "drag"
+            | "note" | "paper_search" | "recent_files" | "send_to_phone" | "annotate_image" | "file_ops"
             | "list_apps" | "browser_tab" | "quit_app" | "report_missing_tool" | "verify_state")
     ));
+    tools.extend(input_tools());
     tools.push(crate::live::ink::tool());
     for tool in tools {
         let f = &mut tool["function"];
         match f["name"].as_str() {
-            Some("run_steps") => {
-                f["description"] = json!("按序执行 1–64 个界面动作或工具，失败即停。可跨窗口和对话框。");
-                let p = &mut f["parameters"]["properties"];
-                p.as_object_mut().unwrap().remove("delay_ms");
-                #[cfg(windows)]
-                { p["delivery_mode"]["description"] = json!("默认 foreground，background 不抢焦点。"); }
-                p["steps"]["description"] = json!("每步的参数与 tool 同级。流式执行使用 steps 前的参数。");
-                let scroll = &crate::live::realtime::scroll()["function"]["parameters"]["properties"];
-                p["steps"]["items"]["properties"] = json!({
-                    "direction":scroll["direction"], "amount":scroll["amount"],
-                    "tool":{"type":"string","description":concat!(
-                        "click(name 或 ref_id 或 x,y, button?, count?)、set_value(name 或 ref_id, value)、",
-                        "type_text(text, replace?, press_enter?)、hotkey(key, modifiers? 数组, repeat?)、",
-                        "hover(x,y)、scroll(delta_y, delta_x?, x?, y?) 或 scroll(direction, amount?)、drag(points)、wait(ms) 或当前工具名。",
-                        "click(name) 匹配控件或截图中的 OCR 文字，可带 role。click(ref_id) 使用当前快照的控件编号。click(x,y) 直接使用完整截图的像素坐标，无需匹配名称。",
-                        "drag 的 points 为 [[x,y],…]，首点按下，末点松开，多点需前台。画笔沿轨迹绘制。按外接框绘制的形状以首尾两点为对角，重合时大小为零。拖选框或手柄可移动或缩放已有对象。",
-                        "button 取 left/right/middle，mod 对应 Ctrl/Cmd，delta_y 正数向下，wait 为 100–5000 毫秒。",
-                        r#"{"$ref":"1.path"} 引用第一步返回的 path。"#
-                    )}
-                });
-                p["steps"]["items"]["properties"]["hold_ms"] = super::hold_ms_schema();
-                #[cfg(windows)]
-                { p["steps"]["items"]["properties"]["modifiers"] = crate::live::realtime::click_modifiers_schema(); }
-                p["observe"]["description"] = json!("批次结束后的窗口观察，参数同 observe。");
-                p["interval_ms"] = json!({"type":"integer","minimum":0,"description":"同窗动作间隔毫秒，含动作耗时。整批限时 65 秒。"});
-                p["responsive"] = super::live_input::responsive_schema();
+            Some("hover") => {
+                f["description"] = json!("在完整截图像素坐标 x、y 悬停，使用前台输入。");
+                f["parameters"]["required"] = json!(["x", "y"]);
+            }
+            Some("wait") => {
+                f["parameters"]["properties"]["responsive"] = super::live_input::responsive_schema();
+                f["parameters"]["properties"]["observe"] = json!({"type":"object","description":"本轮最后一次等待后的窗口观察，参数同 observe。"});
             }
             Some("find_text") => f["description"] = json!("识别当前截图中的文字，返回每行文字、中心和边界框，单位为截图像素。"),
             Some("zoom") => {
@@ -142,59 +158,35 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn folded_tools_still_dispatch_and_expand_for_the_current_task() {
-        use super::super::{DesktopMode, LiveCheckpoint, desktop_request, live_batch};
-        use crate::llm::ToolCall;
+    fn live_actions_and_shared_tools_are_available_by_name() {
+        use super::super::{DesktopMode, desktop_request};
         let (messages, tools) = desktop_request("Chrome", "", DesktopMode::Live {shared:crate::kit::shared_builtins()});
         let prompt = messages[0]["content"].as_str().unwrap();
         assert!(prompt.contains("截图像素坐标") && prompt.contains("无需预读控件列表"));
-        let mut cp = LiveCheckpoint::default();
-        let mut all = tools.clone();
-        let menu = super::menu(&mut all, &cp.loaded_tools);
-        let has = |list: &serde_json::Value, name: &str| list.as_array().unwrap().iter().any(|t| t["function"]["name"] == name);
-        assert!(has(&menu, "observe") && has(&menu, "get_image_from_web") && has(&menu, crate::kit::MORE));
-        assert!(!has(&all, "update_plan"));
-        assert!(!has(&menu, "qr_make"));
-        let tool = |name: &str| menu.as_array().unwrap().iter().find(|t| t["function"]["name"] == name).unwrap();
+        assert!(!prompt.contains("run_steps"));
+        let menu = tools.as_array().unwrap();
+        let tool = |name: &str| &menu.iter().find(|t| t["function"]["name"] == name).unwrap()["function"];
         for name in ["get_image_from_web", "get_image_from_computer"] {
-            let schema = &tool(name)["function"];
+            let schema = tool(name);
             let props = &schema["parameters"]["properties"];
             assert_eq!(props["show_in_later_steps_as"]["type"], "string");
             assert!(props.get("reference").is_none());
             assert!(schema["description"].as_str().unwrap().contains("show_in_later_steps_as"));
         }
-        assert!(tool("find_text")["function"]["description"].as_str().unwrap().contains("截图像素"));
-        let batch = &tool("run_steps")["function"];
-        let props = &batch["parameters"]["properties"];
-        assert!(props.get("delay_ms").is_none() && props.get("interval_ms").is_some());
-        assert!(!batch.to_string().contains("wait_for"));
-        for name in ["click", "ax_press", "ax_set_value", "send_hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
-            assert!(has(&all, name) && !has(&menu, name), "{name}");
+        assert!(tool("find_text")["description"].as_str().unwrap().contains("截图像素"));
+        for name in ["click", "right_click", "double_click"] {
+            let f = tool(name);
+            let props = &f["parameters"]["properties"];
+            assert_eq!(f["parameters"]["required"], serde_json::json!([]));
+            for key in ["x","y","name","role","ref_id","hold_ms","delivery_mode","interval_ms","responsive","observe"] {
+                assert!(props[key].is_object(), "{name} {key}");
+            }
+            assert!(f["description"].as_str().unwrap().contains("像素"));
         }
-        let actions = props["steps"]["items"]["properties"]["tool"]["description"].as_str().unwrap();
-        assert!(props["steps"]["items"]["properties"].get("args").is_none());
-        assert_eq!(props["steps"]["items"]["properties"]["amount"]["type"], "integer");
-        assert!(actions.contains("scroll(direction, amount?)"));
-        assert!(actions.contains("drag(points)"));
-        for term in ["click(name)", "OCR", "click(ref_id)", "click(x,y)", "完整截图的像素坐标"] {
-            assert!(actions.contains(term), "{term}");
-        }
-        for name in ["click", "set_value", "hotkey", "type_text", "hover", "scroll", "drag", "wait"] {
-            assert!(!has(&menu, name) && actions.contains(&format!("{name}(")), "{name}");
-        }
-        let catalog = tool(crate::kit::MORE)["function"]["description"].as_str().unwrap();
-        for name in crate::kit::SHARED {
-            assert_eq!(catalog.contains(&format!("{name}(")), has(&all, name), "{name}");
-        }
-        let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
-        assert_eq!(live_batch::dispatch(&[batch], true)[0].call.name, "qr_make");
-        assert!(has(&menu, "finish"));
-        assert!(catalog.contains("live_marks("));
-        cp.loaded_tools.insert("qr_make".into());
-        assert!(has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
-        cp = LiveCheckpoint::default();
-        assert!(!has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
-        assert!(cp.loaded_tools.is_empty());
+        assert!(tool("right_click")["description"].as_str().unwrap().contains("右键"));
+        assert_eq!(tool("scroll")["parameters"]["properties"]["amount"]["type"], "integer");
+        assert_eq!(tool("drag")["parameters"]["properties"]["points"]["items"]["type"], "array");
+        assert!(tool("qr_make")["parameters"].is_object() && tool("read_file")["parameters"].is_object());
     }
 
     #[test]
@@ -217,10 +209,8 @@ mod tests {
             for name in [
                 "observe",
                 "click",
-                "ax_press",
-                "type_text",
-                "send_hotkey",
-                "run_steps",
+                "double_click", "right_click", "type_text", "hotkey", "press_key", "set_value",
+                "scroll", "drag", "hover", "move_cursor", "wait",
                 "ask_user",
                 "switch_app",
                 "list_windows",
@@ -230,15 +220,17 @@ mod tests {
                 assert!(names.contains(&name), "{name}");
             }
             for name in [
+                "run_steps", crate::kit::MORE, "ax_press", "ax_set_value", "send_hotkey", "run_script", "run_command",
                 "list_apps", "browser_tab", "app_command", "quit_app", "new_presentation",
                 "new_workbook", "dialog_button", "report_missing_tool", "request_advice", "verify_state",
             ] {
                 assert!(!names.contains(&name), "{name}");
             }
-            let menu = super::menu(&mut tools.clone(), &Default::default()).to_string();
+            assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len());
+            let menu = tools.to_string();
             for name in ["insert_picture", "slide_draw", "office_save", "canvas_update", "sheet_update",
                          "word_patch", "folder_organize", "form_fill", "editor_patch", "request_advice",
-                         "report_missing_tool", "verify_state", "browser_tab"] {
+                         "report_missing_tool", "verify_state", "browser_tab", "run_steps", "more_tools"] {
                 assert!(!menu.contains(name), "{name}");
             }
             let image = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "get_image_from_web").unwrap();

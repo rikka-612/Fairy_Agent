@@ -1,7 +1,7 @@
 //! Overlap the chosen model's token stream with the existing single-writer
 //! dispatcher. Only that dispatcher owns the desktop and the receipt ledger.
 use super::{App, AppHandle, DesktopMode, Manager, ModelErrors, Value, computer_step,
-    desktop_request, live_batch, live_context, live_window};
+    desktop_request, live_batch, live_window};
 use crate::{
     live::{realtime::{self, ADVICE}, trace::Trace},
     llm::{self, Outcome, ToolCall},
@@ -10,10 +10,12 @@ use serde_json::json;
 use std::time::Instant;
 use tokio::{sync::watch, task::JoinHandle};
 
-/// The driver's timing spans all prefixes of one UI call.
+/// The driver's timing spans all input calls in one turn.
 #[derive(Default)]
 pub(super) struct Cadence<'a> {
     pub interrupted: bool,
+    #[cfg(windows)]
+    pub system_chord_sent: bool,
     pub parallel: Option<&'a mut Parallel>,
     pub goal: &'a str,
     pub deadline: Option<tokio::time::Instant>,
@@ -36,7 +38,7 @@ impl Cadence<'_> {
 const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在操作桌面。你负责分析画面、提供协助并判断谁能更高效、准确地完成剩余任务。
 
 实时模型能连续看图，响应快，能按名称或坐标点击、直线拖动、按键、输入、滚动和切换应用。它只能做简单操作，自行看图定位的精度极低，复杂轨迹和长流程很难稳定完成。
-你擅长理解、规划和纠错。接手后可按名称、控件编号或截图像素坐标点击，也可读取控件、放大局部、多点拖动、批量操作，使用网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
+你擅长理解、规划和纠错。接手后可按名称、控件编号或截图像素坐标点击，也可读取控件、放大局部、多点拖动、连续调用工具，使用网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
 
 每轮根据用户要求和更正、画面、操作结果、复核与求助独立判断。考虑实际进展、反复出现的困难、精度、时机、工具、预计耗时和成功可能性。画面变化后，任务性质与能力需求可能仍然有效。
 用 decide_execution 选择执行者，reason 简述理由。选择 realtime 时，message 是给实时模型的建议，可说明场景、目标特征、操作方法、策略、预期变化、错误原因和调整办法。
@@ -183,7 +185,7 @@ impl Parallel {
         let pending = run.direct.iter().map(|c| realtime::action_text(c.name, &c.args)).collect::<Vec<_>>().join(" → ");
         let destination = run.direct.first().and_then(|c| c.args["app_name"].as_str());
         let target = destination.unwrap_or(current);
-        let (mut input, mut tools) = desktop_request(target, &run.goal,
+        let (mut input, mut menu) = desktop_request(target, &run.goal,
             DesktopMode::Live { shared: crate::kit::shared_builtins() });
         if run.operator.is_none() {
             input.push(json!({"role":"user","content":realtime::goal_line(&run.goal)}));
@@ -199,7 +201,6 @@ impl Parallel {
         if let Some(context) = crate::live::executor_context(app, &run.key) {
             input.push(json!({"role":"user","content":context}));
         }
-        let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(decide_execution());
         let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n\
             这一轮要一并提交两部分工具调用：decide_execution 提交分工，实际桌面工具调用预写操作。请现在就预写能确定的一步或多步，和 decide_execution 放在同一条响应里，不用等交接。message 只用于文字沟通。\n\
@@ -404,36 +405,30 @@ fn remaining(calls: &mut Vec<ToolCall>, destination: Option<&str>, target: &str,
     } else { history };
     if let Some(app) = history.iter().rev().find_map(|r| r["args"]["app_name"].as_str())
         && live_window::key(app) != live_window::key(target) { return None; }
+    if calls.len() <= done.len() { return None; }
     if !done.is_empty() {
         let steps = live_batch::dispatch(calls, true);
-        let next = steps.get(done.len())?;
         if !steps.iter().zip(done).all(|(step, r)| step.matches_receipt(r)) { return None; }
-        calls.drain(..next.index);
-        if next.number > 1 {
-            // A cut changes the numbering of batch-local $ref outputs.
-            for step in steps[done.len()..].iter().take_while(|s| s.index == next.index) {
-                step.args(&[]).ok()?;
-            }
-            let mut args = calls[0].json();
-            args["steps"].as_array_mut()?.drain(..next.number - 1);
-            calls[0].args = args.to_string();
-        }
+        // Removing completed calls would change the numbering of turn-local references.
+        for step in &steps[done.len()..] { step.args(&[]).ok()?; }
     }
-    independent(calls, target).then_some(done.len())
+    if !independent(&calls[done.len()..], target) { return None; }
+    calls.drain(..done.len());
+    Some(done.len())
 }
 
 // Inspect the whole proposed batch before releasing even its first action.
 fn independent(calls: &[ToolCall], target: &str) -> bool {
-    live_batch::dispatch(calls, true).iter().all(|step| {
-        let args = step.call.json();
-        !live_batch::uses_view(&args) && step.call.name != "finish"
-            && !(step.call.name == "switch_app" && args["app_name"].as_str()
+    calls.iter().all(|call| {
+        let args = call.json();
+        !live_batch::uses_view(&args) && call.name != "finish"
+            && !(call.name == "switch_app" && args["app_name"].as_str()
                 .is_some_and(|app| live_window::key(app) == live_window::key(target)))
     })
 }
 
 pub(super) struct Flight {
-    rx: watch::Receiver<Option<llm::live_steps::Prefix>>,
+    rx: watch::Receiver<Vec<ToolCall>>,
     released: usize,
     job: JoinHandle<(Outcome, Instant)>,
     first: Option<Instant>,
@@ -499,9 +494,9 @@ impl Flight {
         if self.job.is_finished() {
             return Some(self.next(true, trace).await);
         }
-        let call = self.rx.borrow().as_ref()?.call.clone();
-        Some(Outcome::Tools {
-            calls: vec![call], content: String::new(), reasoning: String::new(), response_items: vec![],
+        let calls = self.rx.borrow().clone();
+        (!calls.is_empty()).then_some(Outcome::Tools {
+            calls, content: String::new(), reasoning: String::new(), response_items: vec![],
         })
     }
 
@@ -522,35 +517,19 @@ impl Flight {
                         self.done=true;
                         return (&mut self.job).await.map_or(Outcome::Failed,|(out,_)|out)
                     }
-                    let slot = self.rx.borrow_and_update();
-                    let Some(prefix) = slot.as_ref() else {continue};
-                    let Some(call) = live_batch::stream_prefix(prefix.call.clone(), prefix.has_next) else {continue};
-                    // A closing bracket after a comma may describe exactly the
-                    // same released UI prefix. Never finalize it twice.
-                    let count = call.json()["steps"].as_array().map_or(0, Vec::len);
+                    let calls = self.rx.borrow_and_update();
+                    // Terminal and plan-resumption calls can leave this dispatch loop.
+                    // Preserve the complete provider message before processing them.
+                    let count = calls.iter().take_while(|c|
+                        !matches!(c.name.as_str(), "finish" | "ask_user" | "resumeplan")).count();
                     if count <= self.released {continue;}
                     self.released = count;
                     self.first.get_or_insert_with(Instant::now);
-                    return Outcome::Tools{calls:vec![call],content:String::new(),reasoning:String::new(),response_items:vec![]}
+                    return Outcome::Tools{calls:calls[..count].to_vec(),content:String::new(),reasoning:String::new(),response_items:vec![]}
                 }
             }
         }
     }
-}
-
-/// Check the actual completed children, including any $ref, before accepting
-/// an extended prefix or a provider's final replacement arguments.
-fn extends(old: &ToolCall, new: &ToolCall) -> bool {
-    if old.id != new.id || old.name != new.name {
-        return false;
-    }
-    let (a, b) = (old.json(), new.json());
-    let (Some(prev), Some(next)) = (a["steps"].as_array(), b["steps"].as_array()) else {
-        return false;
-    };
-    next.starts_with(prev)
-        && a.as_object()
-            .is_some_and(|m| m.iter().all(|(k, v)| k == "steps" || b.get(k) == Some(v)))
 }
 
 pub(super) struct Extension {
@@ -560,7 +539,7 @@ pub(super) struct Extension {
 }
 
 impl Extension {
-    // A streamed wait may already have run when its parent's observe options arrive.
+    // The last input can finish before the model ends its response.
     pub fn readback(&self, completed: usize) -> Option<Value> {
         let last = self.steps.last().filter(|_| self.steps.len() == completed)?;
         last.readback(&mut last.call.json())
@@ -569,7 +548,7 @@ impl Extension {
 
 pub(super) fn extend(
     out: Outcome,
-    prior: &ToolCall,
+    prior: &[ToolCall],
     done: usize,
 ) -> Option<Extension> {
     let Outcome::Tools {
@@ -581,14 +560,12 @@ pub(super) fn extend(
     else {
         return None;
     };
-    let first = calls.first()?;
-    if !extends(prior, first) {
+    // A final replacement must agree with every released tool and its arguments.
+    if done > prior.len() || calls.len() < prior.len()
+        || !prior.iter().zip(&calls).all(|(a, b)| a.id == b.id && a.name == b.name && a.json() == b.json()) {
         return None;
     }
     let steps = live_batch::dispatch(&calls, true);
-    if done > 0 && steps.get(done - 1)?.number != done {
-        return None;
-    }
     let message = llm::tool_call_message_with_items(&calls, &content, &reasoning, &response_items);
     Some(Extension {
         calls,
@@ -600,17 +577,16 @@ pub(super) fn extend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn batch(args: Value) -> ToolCall {
-        ToolCall {
-            id: "req".into(),
-            name: "run_steps".into(),
-            args: args.to_string(),
-            ..Default::default()
+    use live_batch::test_calls;
+
+    fn tools(calls: &[ToolCall]) -> Outcome {
+        Outcome::Tools {
+            calls: calls.to_vec(), content:String::new(), reasoning:String::new(), response_items:vec![],
         }
     }
 
     #[test]
-    fn handoff_removes_only_the_completed_occurrences_and_preserves_batch_options() {
+    fn handoff_removes_only_the_completed_occurrences_and_preserves_call_options() {
         let switch = json!({"tool":"switch_app","args":{"app_name":"Chrome"},"ok":true});
         let click = json!({"tool":"click","args":{"name":"Button 下一页"},"ok":true,
             "control":{"label":"下一页","role":"Button"}});
@@ -618,36 +594,38 @@ mod tests {
         positioned["args"] = json!({"name":"Button 下一页","x":810,"y":750,"coordinate_space":"画面归一化 0..1000"});
         let history = [switch, positioned, click];
         let steps = [
-            json!({"tool":"click","name":"下一页"}),
+            json!({"click":{"name":"下一页"}}),
             json!({"click":{"name":"下一页","role":"Button"}}),
-            json!({"tool":"press_key","key":"Home"}),
+            json!({"press_key":{"key":"Home","observe":false,"interval_ms":80}}),
         ];
         for n in 0..=2 {
-            let mut calls = vec![batch(json!({"steps":steps,"observe":false,"interval_ms":80}))];
+            let mut calls = test_calls(json!(steps));
             assert_eq!(remaining(&mut calls, Some("chrome"), "Google Chrome", &history[..=n]), Some(n));
-            assert_eq!(calls[0].json(), json!({"steps":&steps[n..],"observe":false,"interval_ms":80}));
+            assert_eq!(calls.len(), 3 - n);
+            assert_eq!(calls[0].id, format!("call_{n}"));
+            assert_eq!(calls.last().unwrap().json()["interval_ms"],80);
         }
     }
 
     #[test]
     fn handoff_requires_the_actual_ordered_actions_and_a_remaining_step() {
         let done = json!({"tool":"click","args":{"name":"详情"},"ok":true,"control":{"label":"详情"}});
-        let first = json!({"tool":"click","args":{"name":"详情"}});
-        let second = json!({"tool":"click","name":"下载"});
-        let mut plan = vec![batch(json!({"steps":[first,second]}))];
+        let first = json!({"click":{"name":"详情"}});
+        let second = json!({"click":{"name":"下载"}});
+        let mut plan = test_calls(json!([first,second]));
         assert_eq!(remaining(&mut plan, None, "窗口", std::slice::from_ref(&done)), Some(1));
-        assert_eq!(plan[0].json()["steps"], json!([second]));
+        assert_eq!(plan[0].json(), second["click"]);
         for history in [
             vec![json!({"tool":"click","args":{"name":"详情"},"ok":false})],
             vec![json!({"tool":"click","args":{"name":"详情"},"ok":true,"control":{"label":"返回"}})],
             vec![done.clone(),done.clone()],
             vec![done.clone(),json!({"tool":"click","args":{"name":"下载"},"ok":true})],
         ] {
-            let mut plan = vec![batch(json!({"steps":[first,second]}))];
+            let mut plan = test_calls(json!([first,second]));
             assert_eq!(remaining(&mut plan, None, "窗口", &history), None);
         }
-        for next in [json!({"click":{"ref_id":7}}), json!({"tool":"type_text","text":{"$ref":"1.text"}})] {
-            let mut plan = vec![batch(json!({"steps":[first,next]}))];
+        for next in [json!({"click":{"ref_id":7}}), json!({"type_text":{"text":{"$ref":"1.text"}}})] {
+            let mut plan = test_calls(json!([first,next]));
             assert_eq!(remaining(&mut plan, None, "窗口", std::slice::from_ref(&done)), None);
         }
     }
@@ -655,7 +633,7 @@ mod tests {
     #[test]
     fn equal_numbers_in_a_pixel_draft_and_a_normalized_click_are_different_positions() {
         let history = [json!({"tool":"click","args":{"x":500,"y":500,"coordinate_space":"画面归一化 0..1000"},"ok":true})];
-        let mut calls = vec![batch(json!({"steps":[{"click":{"x":500,"y":500}},{"click":{"name":"详情"}}]}))];
+        let mut calls = test_calls(json!([{"click":{"x":500,"y":500}},{"click":{"name":"详情"}}]));
         assert_eq!(remaining(&mut calls, None, "窗口", &history), None);
     }
 
@@ -663,12 +641,12 @@ mod tests {
     fn progress_can_span_calls_but_cannot_move_to_an_unplanned_window() {
         let history = [json!({"tool":"switch_app","args":{"app_name":"Word"},"ok":true}),
             json!({"tool":"scroll","args":{"direction":"down","amount":2},"ok":true})];
-        let mut plan = vec![ToolCall { name:"switch_app".into(), args:history[0]["args"].to_string(),
-            ..Default::default() }, batch(json!({"steps":[{"scroll":history[1]["args"]},{"click":{"name":"详情"}}]}))];
+        let mut plan = test_calls(json!([{"switch_app":history[0]["args"]},
+            {"scroll":history[1]["args"]},{"click":{"name":"详情"}}]));
         assert_eq!(remaining(&mut plan, None, "Excel", &history), None);
         assert_eq!(remaining(&mut plan, None, "Word", &history), Some(2));
         assert_eq!(plan.len(),1);
-        assert_eq!(plan[0].json()["steps"], json!([{"click":{"name":"详情"}}]));
+        assert_eq!(plan[0].json(), json!({"name":"详情"}));
     }
 
     #[test]
@@ -679,10 +657,11 @@ mod tests {
         ];
         let click = json!({"click":{"name":"查找","role":"Button"}});
         let steps = [click.clone(), json!({"press_key":{"key":"Escape"}}), click];
-        let mut calls = vec![batch(json!({"steps":steps}))];
+        let mut calls = test_calls(json!(steps));
         assert_eq!(remaining(&mut calls, Some("excel"), "Word", &history), None);
         assert_eq!(remaining(&mut calls, Some("word"), "Word", &history), Some(1));
-        assert_eq!(calls[0].json()["steps"], json!(&steps[1..]));
+        assert_eq!(calls[0].json(), steps[1]["press_key"]);
+        assert_eq!(calls[1].json(), steps[2]["click"]);
     }
 
     // On the current-thread runtime this job cannot finish before the test yields.
@@ -693,7 +672,7 @@ mod tests {
             draft: None, generation: 1, responsive: true, review_plan: false, takeover: None,
             next_frame: false, questions: vec![], sent: 0,
             request: Some(Flight {
-                rx: watch::channel(None).1,
+                rx: watch::channel(vec![]).1,
                 job: tokio::spawn(async move { (out, Instant::now()) }),
                 released: 0,
                 first: None,
@@ -718,13 +697,11 @@ mod tests {
 
     #[tokio::test]
     async fn interruption_keeps_buffered_steps_without_waiting_for_generation() {
-        let first = json!({"click":{"name":"红色"}});
-        let old = batch(json!({"steps":[first]}));
-        let buffered = batch(json!({"steps":[first,{"click":{"name":"三角形"}},{"drag":{"points":[[1,1],[2,2]]}}]}));
+        let buffered = test_calls(json!([{"click":{"name":"红色"}},{"click":{"name":"三角形"}},{"drag":{"points":[[1,1],[2,2]]}}]));
         let mut flight = pending_draft(None, Outcome::Failed).request.take().unwrap();
-        flight.rx = watch::channel(Some(llm::live_steps::Prefix { call:buffered, has_next:true })).1;
+        flight.rx = watch::channel(buffered.clone()).1;
         let output = flight.buffered(Trace::run(None)).await.unwrap();
-        let mut ext = extend(output, &old, 1).unwrap();
+        let mut ext = extend(output, &buffered[..1], 1).unwrap();
         let plan = live_batch::PausedPlan::capture(ext.steps.split_off(1), vec![json!({})], &mut vec![]).unwrap();
         assert!(plan.describe().contains("三角形"));
         assert!(!plan.describe().contains("红色"));
@@ -840,9 +817,9 @@ mod tests {
     #[tokio::test]
     async fn realtime_gets_only_the_public_advice_while_the_executor_retains_the_draft() {
         let mut out = coordination(json!({"executor":"realtime","reason":"内部理由","message":"检查下一页"}));
-        let args = json!({"steps":[{"click":{"name":"下一页"}}],"observe":true});
+        let args = json!({"name":"下一页"});
         if let Outcome::Tools { calls, content, .. } = &mut out {
-            calls.push(batch(args.clone()));
+            calls.extend(test_calls(json!([{"click":args}])));
             *content = "草稿说明".into();
         }
         let mut plan = pending_draft(None, out);
@@ -851,7 +828,7 @@ mod tests {
         let mut state = json!({});
         plan.update(&mut state);
         assert_eq!(state[ADVICE]["消息"], "检查下一页");
-        for hidden in ["内部理由","草稿说明","decide_execution","run_steps","steps"] {
+        for hidden in ["内部理由","草稿说明","decide_execution","click","name"] {
             assert!(!state.to_string().contains(hidden));
         }
         let mut messages = vec![];
@@ -1105,9 +1082,9 @@ mod tests {
         assert!(plan.collect(trace).await.is_none());
         plan.update(&mut state);
         assert!(state.to_string().contains("第一次建议"));
-        let args = json!({"steps":[{"tool":"click","x":35,"y":52}]});
+        let args = json!({"x":35,"y":52});
         plan.request = pending_draft(None, Outcome::Tools {
-            calls:vec![batch(args.clone())], content:String::new(), reasoning:String::new(), response_items:vec![],
+            calls:test_calls(json!([{"click":args}])), content:String::new(), reasoning:String::new(), response_items:vec![],
         }).request;
         tokio::task::yield_now().await;
         assert!(plan.collect(trace).await.is_none());
@@ -1142,9 +1119,9 @@ mod tests {
             json!({"tool":"click","args":{"name":"打开"},"ok":false,"result":"没有匹配的控件"}),
         ];
         cp.prepare(vec![json!({"role":"system","content":"rules"})]);
-        let args = json!({"steps":[{"click":{"name":"查找"}},{"click":{"name":"打开"}}],"observe":true});
+        let args = json!([{"click":{"name":"查找"}},{"click":{"name":"打开"}}]);
         let mut early = pending_draft(None, Outcome::Tools {
-            calls: vec![batch(args.clone())],
+            calls: test_calls(args.clone()),
             content: "操作草稿".into(),
             reasoning: String::new(),
             response_items: vec![],
@@ -1161,135 +1138,78 @@ mod tests {
         assert_eq!(input[6]["role"], "user");
         let draft = input[6]["content"].as_str().unwrap();
         assert!(draft.contains("未发送"));
-        assert!(draft.contains("操作草稿") && draft.contains(&format!("run_steps {args}")));
+        assert!(draft.contains("操作草稿") && draft.contains(&format!("click {}",args[0]["click"])) && draft.contains(&args[1]["click"].to_string()));
         assert!(!draft.contains("\"calls\"") && !draft.contains("\"args\""));
     }
 
     #[test]
     fn parallel_turn_never_releases_a_repeat_or_a_view_from_before_the_switch() {
         let app = "Chrome";
-        let open = json!({"tool":"open_url","url":"https://www.rust-lang.org/"});
-        let replay = json!({"tool":"switch_app","app_name":"Google Chrome"});
-        assert!(independent(&[batch(json!({"steps":[open]}))], app));
-        for bad in [replay, json!({"tool":"click","ref_id":2}), json!({"click":{"x":35,"y":14}}),
-                    json!({"tool":"finish","result":"完成"})] {
-            assert!(!independent(&[batch(json!({"steps":[open,bad]}))],app));
+        let open = json!({"open_url":{"url":"https://www.rust-lang.org/"}});
+        let replay = json!({"switch_app":{"app_name":"Google Chrome"}});
+        assert!(independent(&test_calls(json!([open])), app));
+        for bad in [replay, json!({"click":{"ref_id":2}}), json!({"click":{"x":35,"y":14}}),
+                    json!({"finish":{"summary":"完成"}})] {
+            assert!(!independent(&test_calls(json!([open,bad])),app));
         }
-        let switch = ToolCall { name:"switch_app".into(), args:json!({"app_name":"chrome"}).to_string(),
-            ..Default::default() };
-        assert!(!independent(&[switch],app));
     }
 
-    #[test]
-    fn pure_ui_releases_at_comma_and_keeps_final_readback() {
-        let drag = json!({"tool":"drag","points":[[10,20],[20,30],[40,50]]});
-        let click = json!({"tool":"click","args":{"x":123,"y":80}});
-        let first = batch(json!({"interval_ms":80,"steps":[drag]}));
-        assert!(live_batch::stream_prefix(first.clone(), false).is_none());
-        let head = live_batch::stream_prefix(first, true).unwrap();
-        let full = batch(json!({"interval_ms":80,"steps":[drag,click],
-            "observe":{"include_screenshot":true}}));
-        let held = live_batch::stream_prefix(
-            batch(json!({"interval_ms":80,"steps":[drag,click]})),
-            false,
-        )
-        .unwrap();
-        assert_eq!(held.json(), head.json());
-        let complete = live_batch::dispatch(std::slice::from_ref(&full), true);
-        let ext = extend(
-            Outcome::Tools {
-                calls: vec![full],
-                content: String::new(),
-                reasoning: String::new(),
-                response_items: vec![],
-            },
-            &head,
-            1,
-        )
-        .unwrap();
-        assert_eq!(complete.len(), 2);
-        assert_eq!(complete.len(), ext.steps.len());
-        assert_eq!(ext.readback(1), None);
-        for (a, b) in complete.iter().zip(&ext.steps) {
-            assert_eq!(a.args(&[]).unwrap(), b.args(&[]).unwrap());
-            assert_eq!((a.number, a.total), (b.number, b.total));
-        }
-        let mut tail = ext.steps.into_iter().skip(1);
-        let last = tail.next().unwrap();
-        let args = last.args(&[]).unwrap();
-        assert_eq!(args["steps"], json!([click]));
-        assert_eq!(args["interval_ms"], 80);
-        assert_eq!(args["observe"]["include_screenshot"], true);
-        assert_eq!(last.number, 2);
-        assert!(tail.next().is_none());
-        assert!(!extends(
-            &head,
-            &batch(json!({"interval_ms":80,"steps":[click,drag]}))
-        ));
+    #[tokio::test]
+    async fn independent_calls_release_in_order_before_the_response_ends() {
+        let calls = test_calls(json!([
+            {"right_click":{"name":"图片"}}, {"wait":{"ms":500}},
+            {"clipboard_read":{}}, {"press_key":{"key":"Escape","observe":{"include_screenshot":true}}}
+        ]));
+        let trace = Trace::run(None);
+        let (tx, rx) = watch::channel(Vec::new());
+        let (finish, end) = tokio::sync::oneshot::channel();
+        let final_calls = calls.clone();
+        let mut job = Flight {
+            rx, released:0, first:None, done:false,
+            job:tokio::spawn(async move {
+                end.await.unwrap();
+                (tools(&final_calls), Instant::now())
+            }),
+        };
+        tx.send_replace(calls[..1].to_vec());
+        let Outcome::Tools {calls:head,..} = job.next(false,trace).await else {panic!()};
+        assert!(!job.done());
+        assert_eq!(head.len(),1);
+        assert_eq!(head[0].name,"right_click");
+        tx.send_replace(calls[..2].to_vec());
+        tx.send_replace(calls.clone());
+        let mut ext = extend(job.next(false,trace).await,&head,1).unwrap();
+        let suffix = ext.steps.split_off(1);
+        assert_eq!(suffix.iter().map(|s| s.call.name.as_str()).collect::<Vec<_>>(), ["wait","clipboard_read","press_key"]);
+        assert_eq!(suffix[2].number,4);
+        assert_eq!(ext.message["tool_calls"][0]["function"]["name"],"right_click");
+        finish.send(()).unwrap();
+        let final_ext = extend(job.next(false,trace).await,&ext.calls,4).unwrap();
+        assert!(job.done());
+        assert_eq!(final_ext.readback(4), Some(json!({"include_screenshot":true})));
+        assert_eq!(final_ext.steps.into_iter().skip(4).count(),0);
     }
 
     #[test]
     fn completed_wait_uses_the_final_observation_options_without_replay() {
-        let wait = json!({"tool":"wait","ms":5000});
-        let head = live_batch::stream_prefix(batch(json!({"steps":[wait]})), false).unwrap();
         for observe in [json!({}), json!({"include_controls":true}), json!(false)] {
-            let full = batch(json!({"steps":[wait],"observe":observe}));
-            let ext = extend(
-                Outcome::Tools {
-                    calls: vec![full],
-                    content: String::new(),
-                    reasoning: String::new(),
-                    response_items: vec![],
-                },
-                &head,
-                1,
-            ).unwrap();
+            let calls = test_calls(json!([{"wait":{"ms":5000,"observe":observe}}]));
+            let ext = extend(tools(&calls), &calls, 1).unwrap();
             assert_eq!(ext.readback(1), observe.is_object().then_some(observe));
             assert_eq!(ext.steps.into_iter().skip(1).count(), 0);
         }
     }
 
     #[test]
-    fn late_metadata_and_suffix_are_accepted_without_replaying_the_prefix() {
-        let step = json!({"tool":"clipboard_write","args":{"text":"a"}});
-        let old = batch(json!({"steps":[step]}));
-        let new = batch(
-            json!({"steps":[step,{"tool":"clipboard_read","args":{}}],"interval_ms":80}),
-        );
-        let complete = live_batch::dispatch(std::slice::from_ref(&new), true);
-        let ext = extend(
-            Outcome::Tools {
-                calls: vec![new],
-                content: "".into(),
-                reasoning: "".into(),
-                response_items: vec![],
-            },
-            &old,
-            1,
-        )
-        .unwrap();
-        assert_eq!(complete.len(), 2);
-        assert_eq!(complete.len(), ext.steps.len());
-        for (a, b) in complete.iter().zip(&ext.steps) {
-            assert_eq!(a.args(&[]).unwrap(), b.args(&[]).unwrap());
-            assert_eq!((a.number, a.total), (b.number, b.total));
-        }
-        let mut tail = ext.steps.into_iter().skip(1);
-        assert_eq!(tail.next().unwrap().call.name, "clipboard_read");
-        assert!(tail.next().is_none());
-    }
-    #[test]
     fn provider_replacement_and_missing_final_cannot_reissue_edits() {
-        let old = batch(json!({"steps":[{"tool":"a","args":{"value":1}}]}));
-        let different = batch(json!({"steps":[{"tool":"a","args":{"value":2}}]}));
-        assert!(!extends(&old, &different));
-        assert!(!extends(
-            &old,
-            &ToolCall {
-                id: "other".into(),
-                ..old.clone()
-            }
-        ));
-        assert!(extend(Outcome::Failed, &old, 1).is_none());
+        let calls = test_calls(json!([{"click":{"name":"主页"}},{"clipboard_write":{"text":"a"}}]));
+        let mut changed = calls.clone();
+        changed[1].args = json!({"text":"b"}).to_string();
+        assert!(extend(tools(&changed), &calls, 2).is_none());
+        changed[1] = calls[1].clone();
+        changed[1].id = "other".into();
+        assert!(extend(tools(&changed), &calls, 2).is_none());
+        assert!(extend(tools(&calls[..1]), &calls, 2).is_none());
+        assert!(extend(Outcome::Failed, &calls, 2).is_none());
     }
 }

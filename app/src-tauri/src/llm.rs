@@ -725,9 +725,10 @@ impl ResponsesStreamAcc {
         mut emit: impl FnMut(StreamEvent),
     ) -> Result<(), String> {
         let kind = v["type"].as_str().or(event_name).unwrap_or_default();
-        if matches!(kind, "response.function_call_arguments.delta" | "response.function_call_arguments.done")
+        let function_event = matches!(kind, "response.function_call_arguments.delta" | "response.function_call_arguments.done")
             || (matches!(kind, "response.output_item.added" | "response.output_item.done")
-                && v["item"]["type"]=="function_call") {
+                && v["item"]["type"]=="function_call");
+        if function_event {
             self.first_tool_ms.get_or_insert(elapsed_ms);
         }
         match kind {
@@ -781,7 +782,6 @@ impl ResponsesStreamAcc {
                     let oi = v["output_index"].as_u64().map(|n| n as usize);
                     let idx = self.ensure_call(item_id, oi);
                     self.calls[idx].args.push_str(d);
-                    live_steps::accept(idx,&self.calls[idx]);
                 }
             }
             "response.function_call_arguments.done" => {
@@ -891,6 +891,9 @@ impl ResponsesStreamAcc {
                 self.failed_message = Some(combined);
             }
             _ => {}
+        }
+        if function_event {
+            live_steps::accept(&self.calls);
         }
         Ok(())
     }
@@ -1675,12 +1678,12 @@ impl Llm {
                         }
                         if let Some(a) = c["function"]["arguments"].as_str() {
                             call.args.push_str(a);
-                            live_steps::accept(target_idx,call);
                         }
                         if !c["extra_content"].is_null() {
                             call.extra_content = Some(c["extra_content"].clone());
                         }
                     }
+                    live_steps::accept(&calls);
                 }
                 if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                     ttft.get_or_insert(started.elapsed().as_millis() as u64);
@@ -2414,6 +2417,30 @@ mod json_mode_tests {
         assert_eq!(flat[0]["strict"], false);
         assert_eq!(flat[1]["strict"], false);
         assert_eq!(flat[2], nested[2]);
+    }
+
+    #[tokio::test]
+    async fn responses_live_calls_publish_complete_deltas_and_done_only_arguments_once() {
+        let (feed, mut rx) = live_steps::channel();
+        live_steps::FEED.scope(feed, async {
+            let mut acc = ResponsesStreamAcc::default();
+            let mut push = |v: Value| acc.feed_event(None, &v, 42, true, |_| {}).unwrap();
+            for (i, name) in [(1,"right_click"),(2,"clipboard_read")] {
+                push(json!({"type":"response.output_item.added","output_index":i,"item":{
+                    "type":"function_call","id":format!("fc_{i}"),"call_id":format!("call_{i}"),"name":name,"arguments":""}}));
+            }
+            push(json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"name\":"}));
+            assert!(rx.borrow().is_empty());
+            push(json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"图片\"}"}));
+            assert_eq!(rx.borrow_and_update()[0].id,"call_1");
+            push(json!({"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"name\":\"图片\"}"}));
+            assert!(!rx.has_changed().unwrap());
+            push(json!({"type":"response.function_call_arguments.done","item_id":"fc_2","arguments":"{}"}));
+            assert_eq!(rx.borrow_and_update()[1].name,"clipboard_read");
+            push(json!({"type":"response.output_item.done","output_index":3,"item":{
+                "type":"function_call","id":"fc_3","call_id":"call_3","name":"observe","arguments":"{}"}}));
+            assert_eq!(rx.borrow()[2].name,"observe");
+        }).await;
     }
 
     #[test]

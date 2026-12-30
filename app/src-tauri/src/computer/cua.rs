@@ -1664,13 +1664,13 @@ impl Driver {
     pub(in crate::computer) async fn run_guarded_steps(
         &self, obs: &Observation, args: &Value, app: &AppHandle, stop: &AtomicBool,
         live: Option<(&str, WindowTarget)>,
-        stream: Option<(&mut Cadence<'_>, bool)>,
+        stream: Option<&mut Cadence<'_>>,
     ) -> Result<BatchOutcome, String> {
         if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
         let prepared = match self.driver_steps(obs, args, stop, true).await {
             Ok(p) => p,
             Err(e) if platform::window_geometry(obs.target).ok() == Some(obs.geometry) =>
-                return Ok(BatchOutcome::unsent(format!("未发送。{e}"), stream.is_some_and(|(c, _)| c.sent.is_some()))),
+                return Ok(BatchOutcome::unsent(format!("未发送。{e}"), stream.is_some_and(|c| c.sent.is_some()))),
             Err(e) => return Err(e),
         };
         self.checked_steps(obs, args, Some(app), stop, live, stream, prepared).await
@@ -1679,7 +1679,7 @@ impl Driver {
     async fn checked_steps(
         &self, obs: &Observation, args: &Value, app: Option<&AppHandle>, stop: &AtomicBool,
         live: Option<(&str, WindowTarget)>,
-        stream: Option<(&mut Cadence<'_>, bool)>, (mut payload, foreground, repeats): (Value, bool, Vec<usize>),
+        stream: Option<&mut Cadence<'_>>, (mut payload, foreground, repeats): (Value, bool, Vec<usize>),
     ) -> Result<BatchOutcome, String> {
         let steps = payload["steps"].take();
         let steps = steps.as_array().ok_or("缺少步骤")?;
@@ -1691,7 +1691,7 @@ impl Driver {
         }
         let delay = fields.remove("delay_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut local = Cadence::default();
-        let (cadence, more) = stream.unwrap_or((&mut local, false));
+        let cadence = stream.unwrap_or(&mut local);
         // A previous streamed step may already have changed the frame.
         let sent_prefix = cadence.sent.is_some();
         let total = repeats.iter().copied().fold(0, usize::saturating_add);
@@ -1873,7 +1873,8 @@ impl Driver {
                 }
                 drop(lease);
                 receipts.record(tool, "系统组合键", "已发送");
-                if !last || more {
+                cadence.system_chord_sent = true;
+                if !last {
                     return Err(format!("{}\n系统操作后的剩余步骤未发送，请核对新焦点再继续。",receipts.into_text()));
                 }
                 return Ok(BatchOutcome {ok:true,text:receipts.into_text(),
@@ -2867,6 +2868,32 @@ mod tests {
         assert_eq!(p, json!({"x":150.5,"y":225.5,"count":2,"button":"right","hold_ms":120}));
         assert_eq!(receipt, json!({"window":17,"pid":2,"role":"button","label":"OK","frame":[100,200,101,51]}));
         assert!(control_point(p.as_object_mut().unwrap(), &obs.elements[0]).is_err());
+    }
+
+    #[test]
+    fn live_right_click_reaches_the_driver_as_one_right_press() {
+        use crate::computer::live_batch::{dispatch, driver_args, test_calls};
+        let obs = sample_observation(WindowTarget { id: 17, pid: 2 });
+        let calls = test_calls(json!([
+            {"right_click":{"ref_id":1, "delivery_mode":"foreground"}},
+            {"right_click":{"name":"OK", "delivery_mode":"foreground"}}
+        ]));
+        let steps = dispatch(&calls, true);
+        for step in &steps {
+            assert!(step.ui());
+            let args = driver_args(&step.call.name, step.args(&[]).unwrap());
+            let (mut payload, foreground) = prepare_run_steps(&obs, &args).unwrap();
+            assert!(foreground);
+            let [action] = payload["steps"].as_array_mut().unwrap().as_mut_slice() else { panic!() };
+            let (name, params) = step_tool_and_params(action).unwrap().unwrap();
+            assert_eq!(name,"click");
+            if params.contains_key("name") {
+                selected_click(&obs, params, &obs.elements, &[], "1", None, false).unwrap().unwrap();
+            }
+            assert_eq!(params["element_token"], "token-1");
+            assert_eq!(params["button"], "right");
+            assert_eq!(click_presses(&name, &Value::Object(params.clone())), 1);
+        }
     }
 
     #[cfg(windows)]

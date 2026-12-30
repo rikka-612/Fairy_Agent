@@ -25,7 +25,6 @@ pub(crate) struct LiveCheckpoint {
 
     #[cfg(windows)]
     pub(super) preloaded: Option<super::live_preload::Catalog>,
-    pub(super) loaded_tools: std::collections::HashSet<String>,
     pub(crate) context: super::live_input::LiveInput,
     pub(super) requested: bool,
     pub(super) receipt: std::sync::Arc<std::sync::Mutex<Value>>,
@@ -100,7 +99,7 @@ impl LiveCheckpoint {
 
     pub(super) fn prepare(&mut self, initial: Vec<Value>) {
         self.generation += 1;
-        self.close_open_calls();
+        if self.pending_batch.is_none() { self.close_open_calls(); }
         if self.messages.is_empty() {
             self.messages.push(initial[0].clone());
         } else {
@@ -633,6 +632,31 @@ mod tests {
         assert_eq!(cp.messages[3]["content"], "0");
         cp = LiveCheckpoint::default();
         assert!(cp.messages.is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn switching_windows_does_not_close_the_pending_calls() {
+        use crate::computer::live_batch;
+        let calls = live_batch::test_calls(json!([
+            {"switch_app":{"app_name":"Editor"}}, {"right_click":{"name":"图片"}}
+        ]));
+        let mut cp = LiveCheckpoint::default();
+        let initial = vec![json!({"role":"system","content":"rules"})];
+        cp.prepare(initial.clone());
+        cp.messages.push(llm::tool_call_message(&calls, "", ""));
+        let mut steps = live_batch::dispatch(&calls,true).into_iter();
+        let switched = steps.next().unwrap();
+        switched.reply(&mut cp.messages, "已换窗");
+        cp.pending_batch = live_batch::Continuation::after(&switched,steps,vec![json!({})]);
+        cp.switching_to = Some("Editor".into());
+        cp.prepare(initial);
+        assert_eq!(cp.messages.len(),4);
+        let tail = cp.pending_batch.take().unwrap().resume();
+        tail[0].reply(&mut cp.messages, "已右键单击");
+        assert_eq!(cp.messages[3]["tool_call_id"], calls[1].id);
+        assert_eq!(cp.messages[3]["content"], "已右键单击");
+        assert_eq!(cp.messages[4]["role"], "user");
     }
 
     #[test]

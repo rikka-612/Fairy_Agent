@@ -1,7 +1,6 @@
 //! A single producer per selected Live model stream. The consumer can
 //! always catch up from the latest complete prefix without buffering deltas.
 use super::ToolCall;
-use serde_json::Value;
 use std::cell::RefCell;
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
@@ -11,21 +10,14 @@ tokio::task_local! {
 }
 
 pub(crate) struct Feed {
-    parser: Parser,
-    tx: watch::Sender<Option<Prefix>>,
+    tx: watch::Sender<Vec<ToolCall>>,
     last_event: Option<Instant>,
 }
 
-pub(crate) struct Prefix {
-    pub call: ToolCall,
-    pub has_next: bool,
-}
-
-pub(crate) fn channel() -> (RefCell<Feed>, watch::Receiver<Option<Prefix>>) {
-    let (tx, rx) = watch::channel(None);
+pub(crate) fn channel() -> (RefCell<Feed>, watch::Receiver<Vec<ToolCall>>) {
+    let (tx, rx) = watch::channel(Vec::new());
     (
         RefCell::new(Feed {
-            parser: Parser::default(),
             tx,
             last_event: None,
         }),
@@ -68,97 +60,25 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn published() -> bool {
-    FEED.try_with(|feed| feed.borrow().tx.borrow().is_some())
+    FEED.try_with(|feed| !feed.borrow().tx.borrow().is_empty())
         .unwrap_or(false)
 }
 
-pub(super) fn accept(index: usize, call: &ToolCall) {
-    if index != 0 || call.name != "run_steps" || call.id.is_empty() {
-        return;
-    }
+// Both APIs can interleave argument fragments. Only a contiguous prefix of
+// complete calls can be executed in the model's order.
+pub(super) fn accept(calls: &[ToolCall]) {
     let _ = FEED.try_with(|feed| {
-        let mut feed = feed.borrow_mut();
-        if let Some(prefix) = feed.parser.push(&call.args) {
-            feed.tx.send_replace(Some(Prefix {
-                call: ToolCall { args: prefix, ..call.clone() },
-                has_next: !feed.parser.done,
-            }));
+        let feed = feed.borrow();
+        let sent = feed.tx.borrow().len();
+        let Some(rest) = calls.get(sent..) else { return };
+        let ready = rest.iter().take_while(|c| {
+            !c.id.is_empty() && !c.name.is_empty()
+                && c.args.trim_end().ends_with('}') && c.json().is_object()
+        }).count();
+        if ready > 0 {
+            feed.tx.send_replace(calls[..sent + ready].to_vec());
         }
     });
-}
-
-#[derive(Default)]
-struct Parser {
-    read: usize,
-    depth: usize,
-    string: bool,
-    escape: bool,
-    in_steps: bool,
-    done: bool,
-}
-
-// Track only structure between SSE events. serde validates each complete
-// child and the enclosing header. Never synthesize a missing child delimiter.
-impl Parser {
-    fn push(&mut self, args: &str) -> Option<String> {
-        if self.done || args.len() < self.read || args.len() > 512 * 1024 {
-            self.done = true;
-            return None;
-        }
-        let mut result = None;
-        for &byte in &args.as_bytes()[self.read..] {
-            let pos = self.read;
-            self.read += 1;
-            if self.string {
-                if self.escape {
-                    self.escape = false
-                } else if byte == b'\\' {
-                    self.escape = true
-                } else if byte == b'"' {
-                    self.string = false
-                }
-                continue;
-            }
-            if self.depth == 2 && self.in_steps && matches!(byte, b',' | b']') {
-                let mut prefix = args[..pos].to_owned();
-                prefix.push_str("]}");
-                let Ok(value) = serde_json::from_str::<Value>(&prefix) else {
-                    self.done = true;
-                    break;
-                };
-                if !value["steps"].as_array().is_some_and(|list| {
-                    !list.is_empty()
-                        && list.len() <= 64
-                        && list.last().is_some_and(Value::is_object)
-                }) {
-                    self.done = true;
-                    break;
-                }
-                result = Some(prefix);
-                if byte == b']' {
-                    self.done = true;
-                    break;
-                }
-            }
-            match byte {
-                b'"' => self.string = true,
-                b'[' | b'{' => {
-                    if self.depth == 1 && byte == b'[' {
-                        let header = format!("{}null]}}", &args[..=pos]);
-                        self.in_steps = serde_json::from_str::<Value>(&header).is_ok_and(|v| {
-                            v["steps"]
-                                .as_array()
-                                .is_some_and(|a| a.len() == 1 && a[0].is_null())
-                        });
-                    }
-                    self.depth += 1;
-                }
-                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        result
-    }
 }
 
 #[cfg(test)]
@@ -194,31 +114,38 @@ mod tests {
         assert_eq!(FEED.scope(feed, timed).await, Some(()));
     }
 
-    #[test]
-    fn parses_only_whole_children_across_arbitrary_deltas() {
-        let args=serde_json::json!({"plan":{"steps":[{}]},"steps":[{"tool":"write","args":{"a":"中文 \"} ],\\","b":[{"c":[1,2]}]}},{"tool":"save","args":{"path":{"$ref":"1.path"}}}],"on_success":{"summary":"ok"}}).to_string();
-        let mut parser = Parser::default();
-        let mut seen = Vec::new();
-        for (i, c) in args.char_indices() {
-            if let Some(prefix) = parser.push(&args[..i + c.len_utf8()]) {
-                seen.push(
-                    serde_json::from_str::<Value>(&prefix).unwrap()["steps"]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                );
+    #[tokio::test]
+    async fn waits_for_complete_calls_in_order_across_interleaved_fragments() {
+        let (feed, mut rx) = channel();
+        FEED.scope(feed, async {
+            let mut calls = [
+                ToolCall { id:"a".into(), name:"type_text".into(), ..Default::default() },
+                ToolCall { id:"b".into(), name:"right_click".into(), args:r#"{"name":"图片"}"#.into(), ..Default::default() },
+                ToolCall { id:"c".into(), name:"observe".into(), ..Default::default() },
+            ];
+            let text = serde_json::json!({"text":"中文 \"} ],\\","other":[{"n":42}]}).to_string();
+            for ch in text.chars() {
+                assert!(!published());
+                calls[0].args.push(ch);
+                accept(&calls);
             }
-        }
-        assert_eq!(seen, [1, 2]);
+            assert_eq!(rx.borrow_and_update().len(), 2);
+            accept(&calls);
+            assert!(!rx.has_changed().unwrap());
+            calls[2].args = "{}".into();
+            accept(&calls);
+            assert_eq!(rx.borrow().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a","b","c"]);
+        }).await;
     }
-    #[test]
-    fn partial_strings_and_unrelated_arrays_do_not_publish() {
-        for args in [
-            r#"{"steps":[{"tool":"open","args":{"path":"abc"#,
-            r#"{"plan":{"steps":[{},{}]},"other":[{}]}"#,
-            r#"{"steps":[{"tool":"open","args":{foo}}, "#,
-        ] {
-            assert!(Parser::default().push(args).is_none());
-        }
+
+    #[tokio::test]
+    async fn incomplete_identity_and_invalid_json_do_not_publish() {
+        let (feed, _rx) = channel();
+        FEED.scope(feed, async {
+            for (id, name, args) in [("", "click", "{}"), ("a", "", "{}"), ("a", "click", "{x}"), ("a", "click", "[]")] {
+                accept(&[ToolCall {id:id.into(), name:name.into(), args:args.into(), ..Default::default()}]);
+                assert!(!published());
+            }
+        }).await;
     }
 }
