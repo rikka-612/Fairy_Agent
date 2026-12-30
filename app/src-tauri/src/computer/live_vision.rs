@@ -40,8 +40,17 @@ type TrackingControls = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Arc<Vec<platform::TrackedControl>>>
 >;
 
+#[cfg(windows)]
+fn tracking_controls(target: WindowTarget) -> Option<TrackingControls> {
+    use futures_util::FutureExt;
+    (!target.is_desktop()).then(|| {
+        tokio::task::spawn_blocking(move || platform::tracked_controls(target))
+            .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
+    })
+}
+
 pub(crate) struct ClickFrame {
-    preview_px: (u32, u32),
+    pub(super) preview_px: (u32, u32),
     #[cfg(windows)]
     controls: Option<TrackingControls>,
     target: WindowTarget,
@@ -69,6 +78,14 @@ impl PostClick {
 }
 
 impl ClickFrame {
+    pub(super) fn executor(target: WindowTarget, geometry: WindowGeometry, image: Arc<DynamicImage>) -> Self {
+        Self {
+            preview_px: frame_size(&image), target, geometry, image, compression: None,
+            #[cfg(windows)]
+            controls: None,
+        }
+    }
+
     pub(crate) fn dimensions(&self) -> Value {
         let (w, h) = (self.image.width(), self.image.height());
         let mut fields = json!({"source_px":[w,h],"preview_px":self.preview_px});
@@ -85,7 +102,16 @@ impl ClickFrame {
         }
     }
 
-    async fn relocate(&self, args: &mut Value) -> Result<Value, String> {
+    pub(super) async fn relocate(&self, obs: &Observation, args: &mut Value) -> Result<Value, String> {
+        self.relocate_with(obs, args, capture).await
+    }
+
+    async fn relocate_with(&self, obs: &Observation, args: &mut Value,
+        read: impl FnOnce(WindowTarget, WindowGeometry) -> Result<DynamicImage, String> + Send + 'static,
+    ) -> Result<Value, String> {
+        if self.target != obs.target || self.geometry != obs.geometry {
+            return Err("截图对应的窗口或布局已变化，操作未发送".into());
+        }
         let start = Instant::now();
         let point = actions::point("click", args, self.geometry, "x", "y")?;
         let (target, geometry, image) = (self.target, self.geometry, self.image.clone());
@@ -116,7 +142,7 @@ impl ClickFrame {
             let image = image.crop_imm(sx, sy, cw, ch);
             #[cfg(target_os = "macos")]
             let (sx, sy) = (0, 0);
-            let current = capture(target, geometry)?;
+            let current = read(target, geometry)?;
             if (current.width(), current.height()) != (image.width(), image.height()) {
                 return Err("截图尺寸已变化，点击未发送".to_string());
             }
@@ -273,10 +299,11 @@ impl Observation {
         }
     }
 
-    pub(super) fn set_live_frame(&mut self, url: String, at: Instant, original: Arc<DynamicImage>) {
+    pub(super) fn set_live_frame(&mut self, url: String, at: Instant, frame: Arc<ClickFrame>) {
         self.image_data_url = Some(url);
         self.capture.received = Some(at);
-        self.capture.original = Some(original);
+        self.capture.original = Some(frame.image.clone());
+        self.capture.click_frame = Some(frame);
     }
 
     // The foreground preview can differ from both the driver capture and the OS window.
@@ -304,6 +331,7 @@ pub(super) async fn observe_window(
             }
             obs.image_data_url = frame.image_data_url;
             obs.capture.original = frame.capture.original;
+            obs.capture.click_frame = frame.capture.click_frame;
             obs.capture.received = frame.capture.received;
             (Ok(obs), None)
         }
@@ -593,7 +621,7 @@ impl Vision {
             let params = &mut args["steps"][0][tool];
             unpad_omni(tool, params, w, h);
             if tool == "click" && let Some(frame) = source {
-                let tracked = frame.relocate(params).await?;
+                let tracked = frame.relocate(&current, params).await?;
                 Trace::run(Some(key)).event("omni_click_tracking", tracked.clone());
                 call.control = Some(tracked);
             }
@@ -700,11 +728,7 @@ impl Vision {
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
             #[cfg(windows)]
-            let controls = (operator && !target.is_desktop()).then(|| {
-                use futures_util::FutureExt;
-                tokio::task::spawn_blocking(move || platform::tracked_controls(target))
-                    .map(|result| Arc::new(result.unwrap_or_default())).boxed().shared()
-            });
+            let controls = if operator { tracking_controls(target) } else { None };
             let edge = if operator { OPERATOR_EDGE } else { FRAME_EDGE };
             let result = Self::preview(target, geometry, image, None, edge);
             #[cfg(windows)]
@@ -810,12 +834,9 @@ impl Vision {
         -> Result<Observation, String>
     {
         let start = Instant::now();
-        let (mut obs, source) = self.read_frame(target, Some(since), move |at, image, source, geometry| {
-            let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
-            let mut obs = Observation::at(target, geometry);
-            obs.set_live_frame(url(&bytes), at, image);
-            Ok((obs, source))
-        }).await?;
+        let (url, at, source, frame) = self.frame(target, Some(since)).await?;
+        let mut obs = Observation::at(target, frame.geometry);
+        obs.set_live_frame(url, at, frame);
         obs.app_name = name.to_owned();
         obs.window_title = platform::browser_caption(target).unwrap_or_default();
         trace.event("foreground_frame", json!({"tool":"observe","source":source,
@@ -825,11 +846,15 @@ impl Vision {
 
     // Keep the original pixels with the preview selected for this observation.
     pub(super) async fn frame(&self, w: WindowTarget, not_before: Option<Instant>)
-        -> Result<(String, Instant, &'static str, Arc<DynamicImage>), String>
+        -> Result<(String, Instant, &'static str, Arc<ClickFrame>), String>
     {
-        self.read_frame(w, not_before, |at, image, source, _| {
-            let bytes = encode(&image, FRAME_EDGE).ok_or("截图编码失败")?;
-            Ok((url(&bytes), at, source, image))
+        self.read_frame(w, not_before, move |at, image, source, geometry| {
+            let frame = ClickFrame::executor(w, geometry, image);
+            // Unbound previews are display-only. Start UIA alongside JPEG for decision frames.
+            #[cfg(windows)]
+            let frame = ClickFrame { controls: not_before.and_then(|_| tracking_controls(w)), ..frame };
+            let bytes = encode(&frame.image, FRAME_EDGE).ok_or("截图编码失败")?;
+            Ok((url(&bytes), at, source, Arc::new(frame)))
         }).await
     }
 
@@ -1136,8 +1161,62 @@ mod tests {
 
     async fn screenshot() -> Result<Observation, String> {
         let mut frame = window();
-        frame.set_live_frame("preview".into(), Instant::now(), Arc::new(DynamicImage::new_rgba8(920, 640)));
+        let source = ClickFrame::executor(frame.target, frame.geometry, Arc::new(DynamicImage::new_rgba8(920, 640)));
+        frame.set_live_frame("preview".into(), Instant::now(), Arc::new(source));
         Ok(frame)
+    }
+
+    #[tokio::test]
+    async fn executor_tracks_each_click_from_the_displayed_preview_in_native_pixels() {
+        let mut obs = window();
+        obs.geometry.rect = (-13., -13., 3226., 1930.);
+        // A moving glyph with a stationary, visually identical neighbour.
+        let menu = |cy: u32| {
+            let mut image = image::GrayImage::new(3226, 1930);
+            for y in [cy, 536] {
+                for dy in 0..24 {
+                    for dx in 0..38 {
+                        image.put_pixel(800 + dx, y - 12 + dy, image::Luma([(120 + dx + dy) as u8]));
+                    }
+                }
+            }
+            DynamicImage::ImageLuma8(image)
+        };
+        let source = ClickFrame::executor(obs.target, obs.geometry, Arc::new(menu(594)));
+        obs.set_live_frame("frame".into(), Instant::now(), Arc::new(source));
+        assert_eq!(obs.live_size(), (1600, 957));
+        let frame = obs.capture.click_frame.as_ref().unwrap();
+        let mut args = json!({"x":409,"y":295,"count":2,"hold_ms":40});
+        crate::computer::live_batch::from_pixels("click", &mut args, obs.live_size());
+        let original = actions::point("click", &args, obs.geometry, "x", "y").unwrap();
+        for dy in [0, 92, 36] {
+            let mut step = args.clone();
+            let tracked = frame.relocate_with(&obs, &mut step, move |_, geometry| {
+                let (left, top, w, h) = geometry.rect;
+                Ok(menu(594 + dy).crop_imm((left + 13.) as u32, (top + 13.) as u32, w as u32, h as u32))
+            }).await.unwrap();
+            assert_eq!(tracked["tracking"], "template");
+            let actual = actions::point("click", &step, obs.geometry, "x", "y").unwrap();
+            assert_eq!((actual.0.round(), actual.1.round()), (original.0.round(), original.1.round() + f64::from(dy)));
+            assert_eq!((step["count"].as_u64(), step["hold_ms"].as_u64()), (Some(2), Some(40)));
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_cannot_track_another_window_or_resized_capture() {
+        let mut obs = screenshot().await.unwrap();
+        let frame = obs.capture.click_frame.clone().unwrap();
+        let mut args = json!({"x":250,"y":500});
+        let wrong_size = frame.relocate_with(&obs, &mut args, |_, _| Ok(DynamicImage::new_rgb8(10, 10))).await;
+        assert!(wrong_size.unwrap_err().contains("尺寸"));
+        obs.geometry.scale += 1.;
+        assert!(frame.relocate_with(&obs, &mut args, |_, _| panic!()).await.is_err());
+        obs.geometry = frame.geometry;
+        obs.target.id += 1;
+        assert!(frame.relocate_with(&obs, &mut args, |_, _| panic!()).await.is_err());
+        assert_eq!(args, json!({"x":250,"y":500}));
+        obs.invalidate_snapshot();
+        assert!(obs.capture.click_frame.is_none());
     }
 
     #[tokio::test]
@@ -1150,6 +1229,7 @@ mod tests {
         assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
         assert_eq!(obs.live_size(), (920, 640));
         assert!(obs.capture.original.is_some() && obs.capture.pixel_size().is_none());
+        assert!(obs.capture.click_frame.is_some());
         assert!(obs.driver_snapshot_id.is_none() && obs.elements.is_empty());
         assert!(warning.unwrap().contains("no window"));
     }
@@ -1165,6 +1245,7 @@ mod tests {
         assert_eq!(obs.driver_snapshot_id.as_deref(), Some("s42"));
         assert_eq!(obs.visible_text, "text");
         assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
+        assert!(Arc::ptr_eq(obs.capture.original.as_ref().unwrap(), &obs.capture.click_frame.as_ref().unwrap().image));
 
         let mut moved = window();
         moved.geometry.rect.0 += 1.;

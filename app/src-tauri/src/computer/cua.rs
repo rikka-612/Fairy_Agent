@@ -2,7 +2,7 @@
 use super::super::{is_desktop_name, screen_rect_to_norm, until_stopped};
 use super::*;
 use crate::computer::live_stream::Cadence;
-use crate::computer::{live_ocr, live_vision::{ClickControls, ClickRead}};
+use crate::computer::{live_ocr, live_vision::{ClickControls, ClickFrame, ClickRead}};
 use serde_json::json;
 use std::{
     io,
@@ -459,6 +459,7 @@ fn unsupported(message: &str) -> ActionResult {
 pub(crate) struct Capture {
     pub(crate) received: Option<std::time::Instant>,
     pub(crate) original: Option<Arc<image::DynamicImage>>,
+    pub(in crate::computer) click_frame: Option<Arc<ClickFrame>>,
     full_tree: bool,
     // A silent driver refresh replaces the capture ID, not the model's pixel space.
     pub(in crate::computer) bound_pixels: Option<(u32, u32)>,
@@ -585,6 +586,18 @@ fn bound_click(step: &Value) -> bool {
 fn local_coordinates(step: &Value, p: &Value, mode: &Value) -> bool {
     p.get("delivery_mode").unwrap_or(mode) == "foreground"
         && step.get("wait_for").is_none() && step.get("expect").is_none() && p.get("modifier").is_none()
+}
+
+// Only a point from the executor's own foreground preview has a tracking origin.
+fn executor_click<'a, 's>(obs: &'a Observation, step: &'s Value, mode: &Value) -> Option<(&'a ClickFrame, &'s str)> {
+    let frame = obs.capture.click_frame.as_deref()?;
+    let tool = step_tool(step.as_object()?)?;
+    if !matches!(tool, "click" | "double_click" | "right_click") { return None; }
+    let key = if step.get(tool).is_some() { tool } else { "args" };
+    let p = step.get(key)?;
+    (local_coordinates(step, p, mode) && p.get("x").is_some() && p.get("y").is_some()
+        && !["name", "ref_id", "element_token", "selector"].iter().any(|k| p.get(*k).is_some()))
+        .then_some((frame, key))
 }
 
 fn local_pointer<'a>(step: &'a Value, mode: &Value) -> Option<(&'a str, &'a Value)> {
@@ -1585,7 +1598,7 @@ impl Driver {
 
     // Keep local input relative to the observed image throughout the batch.
     async fn driver_steps(
-        &self, obs: &Observation, args: &Value, stop: &AtomicBool,
+        &self, obs: &Observation, args: &Value, stop: &AtomicBool, live: bool,
     ) -> Result<(Value, bool, Vec<usize>), String> {
         let (mut payload, foreground) = prepare_run_steps(obs, args)?;
         let mut fresh = None;
@@ -1593,7 +1606,8 @@ impl Driver {
         let steps = payload["steps"].as_array_mut().unwrap();
         let mut repeats = vec![1; steps.len()];
         for (i, step) in steps.iter_mut().enumerate() {
-            if local_pointer(step, &mode).is_some() { continue; }
+            // A tracked point stays in window coordinates until its turn to dispatch.
+            if local_pointer(step, &mode).is_some() || live && executor_click(obs, step, &mode).is_some() { continue; }
             let Some((tool, params)) = step_tool_and_params(step)? else { continue };
             if obs.target.is_desktop() {
                 params.insert("scope".into(), json!("desktop"));
@@ -1653,7 +1667,7 @@ impl Driver {
         stream: Option<(&mut Cadence<'_>, bool)>,
     ) -> Result<BatchOutcome, String> {
         if live.is_none() { return self.run_steps(obs, args, Some(app), stop).await; }
-        let prepared = match self.driver_steps(obs, args, stop).await {
+        let prepared = match self.driver_steps(obs, args, stop, true).await {
             Ok(p) => p,
             Err(e) if platform::window_geometry(obs.target).ok() == Some(obs.geometry) =>
                 return Ok(BatchOutcome::unsent(format!("未发送。{e}"), stream.is_some_and(|(c, _)| c.sent.is_some()))),
@@ -1732,6 +1746,7 @@ impl Driver {
                 dest[k]["capture_id"] = json!(fresh.capture.id);
             }
             let mut clicked = None;
+            let mut tracked_point = None;
             if let (Some(app), Some((key, _))) = (app, live) {
                 let previous = cadence.previous_click.take();
                 if tool == "click" {
@@ -1759,6 +1774,36 @@ impl Driver {
                     }
                 }
                 crate::live::wait_dispatch(app, key).await.map_err(|e| not_sent(&e))?;
+                if let Some((frame, field)) = executor_click(obs, step, &payload["delivery_mode"]) {
+                    let params = &mut payload["steps"][0][field];
+                    let tracked = match frame.relocate(obs, params).await {
+                        Ok(tracked) => tracked,
+                        Err(e) => return Ok(rejected(&e)),
+                    };
+                    tracked_point = Some(point(tool, params, obs.geometry, "x", "y").map_err(|e| not_sent(&e))?);
+                    crate::live::trace::Trace::run(Some(key)).record("executor_click_tracking", json!({
+                        "tool":tool,"snapshot":obs.snapshot_id,"tracking":tracked["tracking"],
+                        "duration_ms":tracked["duration_ms"],"preview_px":frame.preview_px,
+                    }), || json!({
+                        "from_1000":[step[field]["x"],step[field]["y"]],
+                        "to_1000":[params["x"],params["y"]],"screen":tracked_point,
+                    }));
+                    // macOS sends the relocated point through the driver's cropped pixel space.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let fresh;
+                        let capture = if cadence.sent.is_some() || obs.capture.pixel_size().is_none() {
+                            fresh = self.capture_frame(obs.target, stop).await.map_err(|e| not_sent(&e))?;
+                            if fresh.geometry != obs.geometry { return Err(not_sent("窗口或缩放已变化。")); }
+                            &fresh.capture
+                        } else { &obs.capture };
+                        let (x, y) = pixels(obs, capture, params.as_object().unwrap(), tool, "").map_err(|e| not_sent(&e.message))?;
+                        params["x"] = json!(x);
+                        params["y"] = json!(y);
+                        if tool == "click" { params["capture_id"] = json!(capture.id); }
+                        if obs.target.is_desktop() { params["scope"] = json!("desktop"); }
+                    }
+                }
             }
             if stop.load(Ordering::SeqCst) {
                 return Err(not_sent("任务已停止。"));
@@ -1782,17 +1827,24 @@ impl Driver {
                 lease = Some(ForegroundLease::enter(app, None, escape).map_err(|e| not_sent(&e.message))?);
             }
             // Read the control after Fairy becomes click-through and before the click changes it.
-            if let Some(hit) = cadence.direct_click_hit.take()
-                && let Ok((x, y)) = point("click", &args["steps"][0]["click"], obs.geometry, "x", "y")
-            {
+            let hit = cadence.direct_click_hit.take();
+            if let Some((x, y)) = tracked_point.or_else(|| {
+                hit.as_ref()?;
+                point("click", &args["steps"][0]["click"], obs.geometry, "x", "y").ok()
+            }) {
                 let started = std::time::Instant::now();
                 let control = tokio::task::spawn_blocking(move || platform::control_at(x, y)).await.ok().flatten();
                 if let Some((key, _)) = live {
-                    crate::live::trace::Trace::run(Some(key)).event("omni_click_hit_test", json!({
+                    let event = if tracked_point.is_some() { "executor_click_hit_test" } else { "omni_click_hit_test" };
+                    crate::live::trace::Trace::run(Some(key)).event(event, json!({
                         "duration_us":started.elapsed().as_micros(),"found":control.is_some()
                     }));
                 }
-                *hit = Some(crate::computer::live_vision::click_description(control));
+                if let Some(hit) = hit {
+                    *hit = Some(crate::computer::live_vision::click_description(control));
+                } else if let Some((role, label)) = control {
+                    clicked = Some(json!({"role":role,"label":label}));
+                }
             }
             if let (Some(app), Some((key, _))) = (app, live) && crate::live::plan_changed(app, key) {
                 cadence.interrupted = receipts.reported == 0;
@@ -1921,7 +1973,7 @@ impl Driver {
         if let Some(err) = cancellation(stop) {
             return Err(err.message);
         }
-        let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop).await?;
+        let (payload, needs_foreground, repeats) = self.driver_steps(obs, args, stop, false).await?;
         if repeats.iter().any(|&n| n > 1) || payload["steps"].as_array().unwrap().iter().enumerate()
             .any(|(i, s)| {
                 #[cfg(windows)]
@@ -3097,7 +3149,7 @@ mod tests {
     async fn desktop_batch_uses_the_foreground_without_a_window_id() {
         let obs = sample_observation(WindowTarget::DESKTOP);
         let args = json!({"steps":[{"type_text":{"text":"abc","replace":true}}]});
-        let (payload, foreground, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (payload, foreground, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert!(foreground && payload.get("pid").is_none() && payload.get("window_id").is_none());
         assert_eq!(payload["steps"][0]["hotkey"]["scope"], "desktop");
         assert_eq!(payload["steps"][1]["type_text"]["scope"], "desktop");
@@ -3202,6 +3254,38 @@ mod tests {
         assert_eq!(obs.screenshot_point(path[1]), (1200,375));
     }
 
+    #[tokio::test]
+    async fn only_foreground_executor_points_stay_normalized_until_dispatch() {
+        let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
+        let mode = json!("foreground");
+        let click = json!({"click":{"x":240,"y":310,"button":"right","count":2}});
+        // A watcher image or an inherited size must not cause a second relocation.
+        let image = Arc::new(image::DynamicImage::new_rgb8(800, 600));
+        obs.capture.original = Some(image.clone());
+        obs.capture.bound_pixels = Some((800, 600));
+        assert!(executor_click(&obs, &click, &mode).is_none());
+        let source = ClickFrame::executor(obs.target, obs.geometry, image);
+        obs.set_live_frame("preview".into(), std::time::Instant::now(), Arc::new(source));
+        let args = json!({"delivery_mode":mode,"steps":[click,
+            {"tool":"double_click","args":{"x":22,"y":810}},{"right_click":{"x":60,"y":20}}
+        ]});
+        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), true).await.unwrap();
+        assert_eq!(batch["steps"], args["steps"]);
+        for (step, key) in batch["steps"].as_array().unwrap().iter().zip(["click","args","right_click"]) {
+            assert_eq!(executor_click(&obs, step, &mode).unwrap().1, key);
+            assert!(executor_click(&obs, step, &json!("background")).is_none());
+        }
+        for step in [
+            json!({"click":{"name":"Item","x":10,"y":30}}),
+            json!({"click":{"element_token":"ref-1","x":10,"y":30}}),
+            json!({"click":{"x":2,"y":4,"delivery_mode":"background"}}),
+            json!({"click":{"x":3,"y":8},"wait_for":{"name":"Item"}}),
+            json!({"drag":{"x":3,"y":8,"to_x":4,"to_y":5}}),
+        ] {
+            assert!(executor_click(&obs, &step, &mode).is_none());
+        }
+    }
+
     #[test]
     fn live_preview_maps_the_same_point_to_driver_and_screen() {
         let mut obs = sample_observation(WindowTarget { pid: 7, id: 42 });
@@ -3212,7 +3296,8 @@ mod tests {
             ..Default::default()
         };
         obs.image_data_url = Some("driver".into());
-        obs.set_live_frame("preview".into(), std::time::Instant::now(), Arc::new(image::DynamicImage::new_rgb8(2400, 1350)));
+        let source = ClickFrame::executor(obs.target, obs.geometry, Arc::new(image::DynamicImage::new_rgb8(2400, 1350)));
+        obs.set_live_frame("preview".into(), std::time::Instant::now(), Arc::new(source));
         assert_eq!(obs.image_data_url.as_deref(), Some("preview"));
         assert_eq!(obs.live_size(), (1600, 900));
         let mut args = json!({"x":1200,"y":600});
@@ -3222,6 +3307,7 @@ mod tests {
         assert_eq!(steps[0].1["y"], 450);
         let size = obs.capture.window_pixels();
         obs.capture.original = None;
+        obs.capture.click_frame = None;
         obs.capture.bound_pixels = size;
         assert_eq!(obs.live_size(), (1600, 900));
         let rebound = plan(&obs, "click", &args, true).ok().unwrap();
@@ -3244,7 +3330,7 @@ mod tests {
         obs.capture = Capture::default();
         let points = json!([[0,0],[125,500],[1000,1000],[0,0]]);
         let args = json!({"steps":[{"tool":"drag","args":{"points":points,"hold_ms":500}}],"delivery_mode":"foreground"});
-        let (batch, fg, counts) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, fg, counts) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert!(fg);
         assert_eq!(counts, [1]);
         let (_, params) = local_pointer(&batch["steps"][0], &batch["delivery_mode"]).unwrap();
@@ -3319,7 +3405,7 @@ mod tests {
             {"double_click":{"x":500,"y":200}}, {"right_click":{"x":500,"y":300}},
             {"click":{"x":500,"y":400,"modifiers":["ctrl","shift"]}}
         ]});
-        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert_eq!(batch["steps"], args["steps"]);
         for (i, step) in batch["steps"].as_array().unwrap().iter().enumerate() {
             assert_eq!(local_pointer(step, &batch["delivery_mode"]).is_some(), i != 0);
@@ -3348,7 +3434,7 @@ mod tests {
         ]});
         for (id, width, height) in [("first", 1440, 862), ("second", 1568, 938), ("small", 720, 431)] {
             obs.capture = Capture { id: id.into(), width, height, ..Default::default() };
-            let (batch, _, _) = driver.driver_steps(&obs, &args, &stop).await.unwrap();
+            let (batch, _, _) = driver.driver_steps(&obs, &args, &stop, false).await.unwrap();
             let single = plan(&obs, "click", &point, true).ok().unwrap();
             let steps = &batch["steps"];
             for p in [&steps[0]["click"], &steps[1]["args"], &steps[5]["scroll"], &steps[6]["move_cursor"]] {
@@ -3367,7 +3453,7 @@ mod tests {
             assert_eq!(steps[5]["scroll"]["amount"], 2);
         }
         for bad in [json!({"click":{"x":12}}), json!({"drag":{"from_x":0,"from_y":1,"to_x":1001,"to_y":0}})] {
-            assert!(driver.driver_steps(&obs, &json!({"steps":[{"press_key":{"key":"a"}}, bad]}), &stop).await.is_err());
+            assert!(driver.driver_steps(&obs, &json!({"steps":[{"press_key":{"key":"a"}}, bad]}), &stop, false).await.is_err());
         }
     }
 
@@ -3376,7 +3462,7 @@ mod tests {
         let obs = sample_observation(WindowTarget { pid: 7, id: 42 });
         let args = json!({"steps":[{"ax_press":{"ref_id":1}},{"click":{"role":"button","name":"Ready"}},
             {"scroll":{"direction":"down"}}]});
-        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, _, _) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert_eq!(batch["steps"][0], json!({"click":{"element_token":"token-1"}}));
         assert_eq!(batch["steps"][1], args["steps"][1]);
         assert_eq!(batch["steps"][2], args["steps"][2]);
@@ -3439,7 +3525,7 @@ mod tests {
             repeated, {"hotkey":{"keys":["shift","tab"],"repeat":2}},
             {"press_key":{"key":"left","repeat":42}}, {"press_key":{"key":"enter"}}
         ]});
-        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert_eq!(batch["steps"].as_array().unwrap().len(), 4);
         assert_eq!(batch["steps"][0], json!({"tool":"hotkey","args":{"keys":["right"]}}));
         assert_eq!(batch["steps"][1], json!({"hotkey":{"keys":["shift","tab"]}}));
@@ -3456,7 +3542,7 @@ mod tests {
             {"press_key":{"key":"tab","modifiers":["alt"],"hold_ms":-2}},
             {"hotkey":{"key":"a","hold_ms":0}}
         ]});
-        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false)).await.unwrap();
+        let (batch, _, repeats) = Driver::default().driver_steps(&obs, &args, &AtomicBool::new(false), false).await.unwrap();
         assert_eq!(repeats, [3, 1, 1]);
         let mode = &batch["delivery_mode"];
         assert_eq!(local_key(&batch["steps"][0], mode).unwrap().2, Duration::from_millis(180));

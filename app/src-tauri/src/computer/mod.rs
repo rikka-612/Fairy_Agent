@@ -1702,7 +1702,7 @@ async fn execute_loop(
                 {
                     #[cfg(windows)]
                     if !w.is_desktop() { pending_controls = Some(live_vision::ControlRead::start(&desktop,w,snapshot_id,stop)); }
-                    let size = live_vision::frame_size(&original);
+                    let size = original.preview_px;
                     trace.event("foreground_frame",json!({"tool":"initial","source":source,"age_ms":at.elapsed().as_millis(),
                         "duration_ms":started.elapsed().as_millis(),"frame_px":size}));
                     window_pixels = Some(size);
