@@ -26,11 +26,6 @@ pub(super) fn script_tool(name: &str) -> bool {
         || crate::kit::usertools::is_user_tool(name)
 }
 
-fn preset(name: &str) -> bool {
-    !crate::kit::SHARED.contains(&name)
-        && !matches!(name, "live_marks" | "request_advice" | "report_missing_tool" | "verify_state")
-}
-
 // Keep the dispatcher complete: only the model's copy folds optional schemas.
 pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
     let Some(all) = tools.as_array_mut() else { return tools.clone() };
@@ -42,7 +37,7 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
         if super::live_batch::ui_action(name) || matches!(name, "hover" | "wait") {
             continue;
         }
-        if preset(name) || loaded.contains(name) {
+        if loaded.contains(name) || (name != "live_marks" && !crate::kit::SHARED.contains(&name)) {
             shown.push(tool.clone());
             continue;
         }
@@ -69,24 +64,9 @@ pub(super) fn menu(tools: &mut Value, loaded: &HashSet<String>) -> Value {
 pub(super) fn agent_tools(tools: &mut Vec<Value>) {
     tools.retain(|tool| !matches!(
         tool["function"]["name"].as_str(),
-        Some("note" | "paper_search" | "recent_files" | "send_to_phone" | "annotate_image" | "file_ops")
+        Some("note" | "paper_search" | "recent_files" | "send_to_phone" | "annotate_image" | "file_ops"
+            | "list_apps" | "browser_tab" | "quit_app" | "report_missing_tool" | "verify_state")
     ));
-    #[cfg(windows)]
-    tools.push(json!({"type":"function","function":{
-        "name":"new_presentation",
-        "description":"从任何窗口直接新建 PowerPoint 演示文稿（PPT），自动启动、核对一页空白幻灯片并切换到草稿。",
-        "parameters":{"type":"object","properties":{}}
-    }}));
-    #[cfg(windows)]
-    tools.push(json!({"type":"function","function":{
-        "name":"new_workbook",
-        "description":"新建 Excel 工作簿，保留原窗口。",
-        "parameters":{"type":"object","properties":{}}
-    }}));
-    tools.push(json!({"type":"function","function":{
-        "name":"request_advice","description":"向另一个模型咨询替代路径，返回建议。不会替你操作。",
-        "parameters":{"type":"object","properties":{"obstacle":{"type":"string"}},"required":["obstacle"]}
-    }}));
     tools.push(crate::live::ink::tool());
     for tool in tools {
         let f = &mut tool["function"];
@@ -140,15 +120,12 @@ pub(super) fn agent_tools(tools: &mut Vec<Value>) {
             Some("clipboard_write") => {
                 f["description"] = json!("复制文字、图片或文件。选 text、image_path、files、html、rtf 之一，富文本可附纯文本。");
             }
-            Some("verify_state") => f["description"] = json!("按条件检查窗口或控件，返回 satisfied、unsatisfied 或 unknown。"),
             Some("wait_for") => f["description"] = json!("等待文字 text 或窗口标题 window_title 出现或消失。"),
-            Some("browser_tab") => f["description"] = json!("操作当前浏览器标签页和导航。select 选第 1 至 8 页，last 选末页。"),
             Some("file_undo") => f["description"] = json!("撤销 Fairy 记录的最近一批文件操作，包括压缩或解压。"),
             Some("file_dialog") => {
                 f["description"] = json!("填写已弹出的文件选择、打开或保存对话框。path 传完整路径，保存时包含文件名。");
             }
             Some("ask_user") => f["description"] = json!("向用户提问，保留当前进度并等待答复。"),
-            Some("report_missing_tool") => f["description"] = json!("记录缺少的能力。"),
             Some("finish") => f["description"] = json!("结束当前任务，汇报实际结果。"),
             Some("open_url") => {
                 f["parameters"]["properties"]["app_name"]["description"] =
@@ -211,7 +188,8 @@ mod tests {
         }
         let batch = ToolCall { name:"run_steps".into(), args:r#"{"steps":[{"qr_make":{"text":"abc"}}]}"#.into(), ..Default::default() };
         assert_eq!(live_batch::dispatch(&[batch], true)[0].call.name, "qr_make");
-        assert!(has(&menu, "browser_tab"));
+        assert!(has(&menu, "finish"));
+        assert!(catalog.contains("live_marks("));
         cp.loaded_tools.insert("qr_make".into());
         assert!(has(&super::menu(&mut tools.clone(), &cp.loaded_tools), "qr_make"));
         cp = LiveCheckpoint::default();
@@ -220,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn live_agent_has_the_full_ui_toolbox() {
+    fn live_agent_keeps_ui_actions_and_omits_removed_tools() {
         for browser in [false, true] {
             let tools = super::super::desktop_request(if browser {"Chrome"} else {"Editor"}, "read",
                 super::super::DesktopMode::Live {shared:crate::kit::shared_builtins()}).1;
@@ -246,12 +224,23 @@ mod tests {
                 "ask_user",
                 "switch_app",
                 "list_windows",
-                "list_apps",
+                "finish",
                 "live_marks",
             ] {
                 assert!(names.contains(&name), "{name}");
             }
-            assert_eq!(names.contains(&"browser_tab"), browser);
+            for name in [
+                "list_apps", "browser_tab", "app_command", "quit_app", "new_presentation",
+                "new_workbook", "dialog_button", "report_missing_tool", "request_advice", "verify_state",
+            ] {
+                assert!(!names.contains(&name), "{name}");
+            }
+            let menu = super::menu(&mut tools.clone(), &Default::default()).to_string();
+            for name in ["insert_picture", "slide_draw", "office_save", "canvas_update", "sheet_update",
+                         "word_patch", "folder_organize", "form_fill", "editor_patch", "request_advice",
+                         "report_missing_tool", "verify_state", "browser_tab"] {
+                assert!(!menu.contains(name), "{name}");
+            }
             let image = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "get_image_from_web").unwrap();
             let props = &image["function"]["parameters"]["properties"];
             assert!(props["url"].is_object());

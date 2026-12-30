@@ -8,10 +8,6 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct LiveEdits {
     pub(super) images: image_asset::Images,
-    #[cfg(windows)]
-    pub(super) blank_slide: Option<(String, i32, i32)>,
-    #[cfg(windows)]
-    pub(super) undo: Vec<(String, Value)>,
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) type SharedEdits = std::sync::Arc<std::sync::Mutex<LiveEdits>>;
@@ -47,12 +43,6 @@ pub(crate) struct LiveCheckpoint {
     pub(super) elapsed: Duration,
     pub(super) pid: Option<i64>,
     pub(super) window: Option<WindowTarget>,
-    #[cfg(windows)]
-    pub(super) document: Option<std::path::PathBuf>,
-    #[cfg(windows)]
-    pub(super) document_tools: std::collections::BTreeMap<String, String>,
-    #[cfg(windows)]
-    pub(super) published: window_ops::Published,
     #[cfg(windows)]
     pub(super) dialog_result: Option<window_ops::dialog::Submission>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -151,7 +141,6 @@ impl LiveCheckpoint {
     fn clear_surface(&mut self) {
         #[cfg(windows)]
         {
-            self.document = None;
             self.dialog_result = None;
         }
     }
@@ -488,27 +477,6 @@ async fn run_segment(
         run.checkpoint.visited.insert(live_window::key(current), window);
         let active = live_window::active(window);
         trace.event("window_bound", json!({"root": trace_window(Some(window)), "active": trace_window(Some(active)), "dialog": active != window}));
-        #[cfg(windows)]
-        if active == window && live_window::browser_name(current).is_none() {
-            // The starting window provides context. Input tools handle focus.
-            // COM has no general cancellation support. The worker only reads identity.
-            let expected_app = current.to_owned();
-            let fresh = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::task::spawn_blocking(move || window_ops::live_object(window, &expected_app)),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten();
-            run.checkpoint.document = fresh;
-            trace.record(
-                "document_bound",
-                json!({"identified": run.checkpoint.document.is_some()}),
-                || json!({"path": run.checkpoint.document}),
-            );
-            crate::live::wait_dispatch(app, &run.key).await?;
-        }
     }
     execute_loop(
         app,

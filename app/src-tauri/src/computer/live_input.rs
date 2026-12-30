@@ -124,7 +124,7 @@ mod tests {
         );
         d.page("Microsoft Edge", &page);
         d.record(
-            "office_save",
+            "inspect_files",
             &json!({}),
             &json!({"path":"咖啡品牌分享.pptx"}),
         );

@@ -139,21 +139,6 @@ impl Step {
         Ok(args)
     }
 
-    // Optional shorthand for a document step inside run_steps only. Keep
-    // explicit IDs, including stale ones, for the normal document checks.
-    #[cfg(any(windows, test))]
-    pub fn inherit_snapshot(&self, args: &mut Value, original: Option<u64>) -> bool {
-        if self.number != 0
-            && let Some(id) = original.filter(|&id| id != 0)
-            && args.is_object()
-            && args.get("snapshot_id").is_none()
-        {
-            args["snapshot_id"] = json!(id);
-            return true;
-        }
-        false
-    }
-
     pub fn skipped(&self, messages: &mut Vec<Value>, reported: &mut Option<usize>, reason: &str) {
         if self.number == 0 || reported.replace(self.index) != Some(self.index) {
             let scope = if self.number == 0 {
@@ -508,28 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn inherits_only_a_missing_id_inside_the_original_batch() {
-        let calls = [
-            ToolCall {
-                name: "run_steps".into(),
-                args: json!({"steps":[{"tool":"sheet_format","args":{"range":"B2"}}]}).to_string(),
-                ..Default::default()
-            },
-            ToolCall {
-                name: "sheet_format".into(),
-                ..Default::default()
-            },
-        ];
-        let batch = dispatch(&calls, true);
-        let mut args = batch[0].args(&[]).unwrap();
-        assert!(!batch[1].inherit_snapshot(&mut args, Some(9)));
-        assert!(!batch[0].inherit_snapshot(&mut args, None));
-        assert!(batch[0].inherit_snapshot(&mut args, Some(9)));
-        assert!(!batch[0].inherit_snapshot(&mut args, Some(10)));
-        assert_eq!(args, json!({"range":"B2","snapshot_id":9}));
-    }
-
-    #[test]
     fn flat_steps_share_driver_and_native_dispatch() {
         let points = json!([[602,386],[586,440],[572,517]]);
         let call = ToolCall {
@@ -537,7 +500,7 @@ mod tests {
             args: json!({"steps":[
                 {"tool":"drag","points":points},
                 {"tool":"click","name":"确定"},
-                {"tool":"insert_picture","source":{"$ref":"1.asset"}},
+                {"tool":"get_image_from_computer","source":{"$ref":"1.asset"}},
                 {"tool":"scroll","direction":"up","amount":2},
                 {"tool":"scroll","direction":"down","amount":6}
             ]}).to_string(),
@@ -546,7 +509,7 @@ mod tests {
         let batch = dispatch(&[call], true);
         assert_eq!(batch[0].args(&[]).unwrap(), json!({"steps":[{"drag":{"points":points}}]}));
         assert_eq!(batch[1].args(&[]).unwrap(), json!({"steps":[{"click":{"name":"确定"}}]}));
-        assert_eq!(batch[2].call.name, "insert_picture");
+        assert_eq!(batch[2].call.name, "get_image_from_computer");
         assert_eq!(batch[2].args(&[json!({"asset":"img2"})]).unwrap(), json!({"source":"img2"}));
         assert_eq!(batch[3].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"up","amount":2}));
         assert_eq!(batch[4].args(&[]).unwrap()["steps"][0]["scroll"], json!({"direction":"down","amount":6}));
@@ -555,8 +518,8 @@ mod tests {
     #[test]
     fn native_shorthand_never_inherits_driver_options() {
         let drag = json!({"drag":{"points":[[10,20],[15,35],[20,10]]}});
-        let update = json!({"values":{"C1":"官网"}});
-        let args = json!({"snapshot_id":7,"steps":[drag,{"sheet_update":update}]});
+        let update = json!({"text":"官网"});
+        let args = json!({"snapshot_id":7,"steps":[drag,{"clipboard_write":update}]});
         let calls = [ToolCall {
             name: "run_steps".into(),
             args: args.to_string(),
@@ -564,7 +527,7 @@ mod tests {
         }];
         let batch = dispatch(&calls, true);
         assert_eq!(batch[0].args(&[]).unwrap(), json!({"snapshot_id":7,"steps":[drag]}));
-        assert_eq!(batch[1].call.name, "sheet_update");
+        assert_eq!(batch[1].call.name, "clipboard_write");
         assert_eq!(batch[1].args(&[]).unwrap(), update);
     }
 
@@ -674,7 +637,7 @@ mod tests {
     #[test]
     fn resumeplan_preserves_outputs_and_only_reissues_the_unsent_suffix() {
         let call = ToolCall { id:"old".into(), name:"run_steps".into(), args:json!({"steps":[
-            {"get_image_from_web":{"index":1}}, {"insert_picture":{"source":{"$ref":"1.asset"}}},
+            {"get_image_from_web":{"index":1}}, {"get_image_from_computer":{"source":{"$ref":"1.asset"}}},
             {"click":{"name":"下一页"}}, {"drag":{"points":[[23,45],[67,89]]}}
         ]}).to_string(), ..Default::default() };
         let mut original = dispatch(&[call], true).into_iter();
@@ -738,7 +701,7 @@ mod tests {
             name: "run_steps".into(),
             args: json!({
               "steps":[{"get_image_from_web":{"action":"stage","image_ref":"","index":1}},{"switch_app":{"app_name":"PowerPoint","window_id":0}},
-              {"insert_picture":{"source":{"$ref":"1.asset"},"index":1}},{"tool":"office_save"}]
+              {"get_image_from_computer":{"source":{"$ref":"1.asset"},"copy":true}},{"tool":"clipboard_read"}]
             })
             .to_string(),
             ..Default::default()
@@ -767,17 +730,16 @@ mod tests {
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].number, 3);
         assert!(tail[0].args(&[]).is_err());
-        let mut args = tail[0].args(&batch.outputs).unwrap();
+        let args = tail[0].args(&batch.outputs).unwrap();
         assert_eq!(args["source"], "img3");
-        assert!(tail[0].inherit_snapshot(&mut args, Some(2000001)));
         for step in tail {
             step.reply(&mut messages, "ok");
         }
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["tool_call_id"], calls[0].id);
         let receipt = messages[0]["content"].as_str().unwrap();
-        assert!(receipt.contains("已换窗\nobserve — 新画面\n3/4 insert_picture"));
-        assert!(receipt.ends_with("4/4 office_save — ok"));
+        assert!(receipt.contains("已换窗\nobserve — 新画面\n3/4 get_image_from_computer"));
+        assert!(receipt.ends_with("4/4 clipboard_read — ok"));
     }
 
     #[test]
@@ -787,7 +749,7 @@ mod tests {
             (json!({"tool":"drag","args":{"points":[[10,20],[30,40],[50,60]]}}), true),
             (json!({"tool":"click","args":{"ref_id":7}}), true),
             (json!({"get_image_from_web":{"index":4}}), true),
-            (json!({"office_save":{"snapshot_id":123}}), true),
+            (json!({"clipboard_read":{"snapshot_id":123}}), true),
             (json!({"press_key":{"key":"tab","snapshot_id":7}}), true),
             (json!({"tool":"send_hotkey","args":{"key":"v","modifiers":["ctrl"]}}), false),
             (json!({"hotkey":{"keys":["ctrl","a"]}}), false),
@@ -886,7 +848,7 @@ mod tests {
     #[test]
     fn asset_reference_survives_batch_expansion() {
         let calls=[ToolCall{id:"p".into(),name:"run_steps".into(),args:json!({"steps":[
-            {"tool":"get_image_from_computer","args":{"source":"file","show_in_later_steps_as":" 草图 "}},{"tool":"insert_picture","args":{"source":{"$ref":"1.asset"}}}
+            {"tool":"get_image_from_computer","args":{"source":"file","show_in_later_steps_as":" 草图 "}},{"tool":"get_image_from_computer","args":{"source":{"$ref":"1.asset"}}}
         ]}).to_string(),..Default::default()}];
         let batch = dispatch(&calls, true);
         assert_eq!(batch.len(), 2);
@@ -895,19 +857,19 @@ mod tests {
     }
 
     #[test]
-    fn appended_slide_number_is_a_numeric_batch_reference() {
+    fn numeric_batch_reference_preserves_type() {
         let call = ToolCall {
             name: "run_steps".into(),
             args: json!({"steps":[
-                {"slide_action":{"action":"blank"}},
-                {"slide_draw":{"slide":{"$ref":"1.slide"},"objects":[]}}
+                {"inspect_files":{"paths":["image.png"]}},
+                {"get_image_from_computer":{"source":"window","region":{"x":0,"y":0,"w":{"$ref":"1.width"},"h":100}}}
             ]})
             .to_string(),
             ..Default::default()
         };
         let batch = dispatch(&[call], true);
-        assert!(batch[0].args(&[]).unwrap().get("slide").is_none());
-        assert_eq!(batch[1].args(&[json!({"slide":17})]).unwrap()["slide"], 17);
+        assert!(batch[0].args(&[]).unwrap().get("width").is_none());
+        assert_eq!(batch[1].args(&[json!({"width":17})]).unwrap()["region"]["w"], 17);
         assert!(batch[1].args(&[json!({})]).is_err());
     }
 
@@ -923,9 +885,9 @@ mod tests {
             ToolCall {
                 name: "run_steps".into(),
                 args: json!({"steps":[
-                {"slide_action":{"slide":1,"action":"background","color":"#163C83"}},
-                {"insert_picture":{"source":"img1","width":480}},
-                {"office_save":{}}]})
+                {"clipboard_write":{"text":"示例"}},
+                {"get_image_from_computer":{"source":"img1","copy":true}},
+                {"clipboard_read":{}}]})
                 .to_string(),
                 ..Default::default()
             },
@@ -936,10 +898,10 @@ mod tests {
                 .iter()
                 .map(|s| s.call.name.as_str())
                 .collect::<Vec<_>>(),
-            ["get_image_from_web", "slide_action", "insert_picture", "office_save"]
+            ["get_image_from_web", "clipboard_write", "get_image_from_computer", "clipboard_read"]
         );
         assert_eq!(result[0].args(&[]).unwrap()["index"], 1);
-        assert_eq!(result[1].args(&[]).unwrap()["color"], "#163C83");
+        assert_eq!(result[1].args(&[]).unwrap()["text"], "示例");
         assert_eq!(result[3].number, 3);
         assert_eq!(dispatch(&calls, false).len(), 2);
     }

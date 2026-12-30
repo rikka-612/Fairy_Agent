@@ -11,12 +11,8 @@ use std::{
 #[path = "adobe_schema.rs"]
 mod schema;
 pub(super) fn params(ai: bool) -> Value {
-    schema::params(ai, false)
+    schema::params(ai)
 }
-pub(super) fn live_steps(ai: bool) -> Value {
-    schema::params(ai, true)["properties"]["steps"].take()
-}
-
 // A private per-job receipt, never a model-supplied file selector. Sharing
 // with a checkpoint lets a resumed job export its last confirmed version.
 #[derive(Clone, Default)]
@@ -147,83 +143,17 @@ fn script(ai: bool, param: &Value) -> String {
 pub(super) fn live_canvas(
     w: super::super::WindowTarget,
     ai: bool,
-    state: Option<(&str, &Value, bool)>,
     stop: &AtomicBool,
 ) -> Res<Value> {
     let _lease = acquire(ai)?;
-    let mut param = json!({"ai":ai, "live":true});
-    if let Some((key, args, allow_save)) = state {
-        let save = args["save"] == true;
-        require(
-            args.as_object().is_some_and(|obj| {
-                obj.keys().all(|k| {
-                    matches!(k.as_str(), "steps" | "create" | "snapshot_id")
-                        || (k == "save" && allow_save && key != "empty" && args[k].is_boolean())
-                })
-            }),
-            "未知绘图参数",
-        )?;
-        let steps = &args["steps"];
-        if key == "empty" {
-            let size = &args["create"];
-            require(
-                size.as_object().is_some_and(|p| p.len() == 2)
-                    && ["w", "h"]
-                        .iter()
-                        .all(|k| size[*k].as_u64().is_some_and(|v| (1..=12000).contains(&v))),
-                "新建文档需要宽高，范围 1 至 12000",
-            )?;
-            param["create"] = size.clone();
-        } else {
-            require(args.get("create").is_none(), "已有文档，请直接编辑")?;
-        }
-        if key != "empty" && !save || !steps.as_array().is_some_and(Vec::is_empty) {
-            schema::validate_steps(ai, true, &json!({"steps":steps}))?;
-        }
-        param["save"] = json!(save);
-        param["key"] = json!(key);
-        param["steps"] = steps.clone();
-    }
     available(HWND(w.id as *mut _), w.pid, ai)?;
     require(
         !stop.load(Ordering::SeqCst) && super::super::live_window::visible(w),
         "画板已离开前台或任务已停止",
     )?;
-    invoke(ai, param)
+    invoke(ai, json!({"ai":ai, "live":true}))
 }
 
-pub(super) fn live_output(
-    w: super::super::WindowTarget,
-    ai: bool,
-    param: Value,
-    path: &Path,
-    stop: &AtomicBool,
-) -> Res<String> {
-    let _lease = acquire(ai)?;
-    available(HWND(w.id as *mut _), w.pid, ai)?;
-    require(
-        !stop.load(Ordering::SeqCst) && super::super::live_window::visible(w),
-        "任务已停止或画板不在前台",
-    )?;
-    let png = param["mode"] == "png";
-    let result = invoke(ai, param)?;
-    require(result["published"] == true, "Adobe 未确认输出")?;
-    if png {
-        let (width, height) = validate_png(&bytes(path)?)?;
-        Ok(format!("{width}×{height} px"))
-    } else {
-        let mut header = [0u8; 16];
-        require(
-            local(path, false)
-                && fs::File::open(path)
-                    .and_then(|mut f| f.read_exact(&mut header))
-                    .is_ok()
-                && signature(ai, &header),
-            "文件签名不符",
-        )?;
-        Ok("已切换至新文件".into())
-    }
-}
 fn invoke(ai: bool, param: Value) -> Res<Value> {
     let app = office::Dispatch::adobe(ai)?;
     let answer = app.adobe_script(&script(ai, &param))?;
@@ -231,11 +161,7 @@ fn invoke(ai: bool, param: Value) -> Res<Value> {
         serde_json::from_str(&answer).map_err(|_| "Adobe 未返回完整结构，请使用更小的本地文档")?;
     if let Some(msg) = result["error"].as_str() {
         if param["live"] == true {
-            return Err(format!(
-                "画板第 {} 步未完成：{}。先观察实际内容再补缺项，勿重放。",
-                result["at"],
-                msg.chars().take(140).collect::<String>()
-            ));
+            return Err(format!("画板读取失败：{}", msg.chars().take(140).collect::<String>()));
         }
         return Err(format!(
             "Adobe 拒绝第 {} 步，未发布副本。{}",

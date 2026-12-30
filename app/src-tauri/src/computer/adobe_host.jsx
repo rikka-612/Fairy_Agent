@@ -1,5 +1,5 @@
 // ES3, fixed source only. Neither scripts nor method names come from the task.
-// Batch jobs use a private copy. Live edits the active canvas and saves only on explicit request.
+// Batch jobs use a private copy. Live reads the active canvas.
 function (p, adapter) {
     var copy=null, original, oldLevel, changedLevel=false, index=0, appAI=p.ai;
     var start=new Date().getTime();
@@ -55,90 +55,17 @@ function (p, adapter) {
         check(app.activeDocument,p.work);
         return adapter(copy,helpers);
     }
-    // Live uses the foreground document in place. A logical
-    // fingerprint is round-tripped by the host, never by the planner.
+    // Live only reads the current canvas.
     function canvas(){
-        var i,doc,a,key,view,empty=!app.documents.length,names=[];
-        if(empty){
-            if(!p.steps)return pack({v:String(app.version),key:"empty",view:{empty:true}});
-            need(p.key==="empty"&&p.create,"no active document");
-            var size=p.create;
-            doc=appAI?app.documents.add(DocumentColorSpace.RGB,size.w,size.h):
-                app.documents.add(UnitValue(size.w,"px"),UnitValue(size.h,"px"),72);
-        }else{
-            need(!p.create,"document already open");
-            doc=app.activeDocument;
-        }
-        function checkCanvas(){
-            need(app.activeDocument===doc,"active document changed");
-            for(var j=0;j<app.documents.length;j++)
-                need(app.documents[j]===doc||app.documents[j].name!==doc.name,"ambiguous document name");
-        }
-        checkCanvas();
+        if(!app.documents.length)return pack({v:String(app.version),view:{empty:true}});
+        var doc=app.activeDocument,view;
         helpers.live=true;
-        a=adapter(doc,helpers);
-        // Saving a complex document does not require editable object addresses.
-        // Never use a reduced fingerprint to authorize an object edit or PNG.
-        var fileOnly=false,structure;
-        try{a.limit();view=a.snapshot();structure=a.verify();}
-        catch(unreadable){
-            if(empty || (p.steps && (p.steps.length || !(p.save || p.mode==="save_as"))))throw unreadable;
-            fileOnly=true;
-            view={fileOnly:true,name:doc.name};
-            structure=appAI?[doc.pageItems.length,doc.artboards.length,doc.layers.length]:
-                [String(doc.width),String(doc.height),doc.layers.length];
-        }
-        function canSave(){
-            return attempt(function(){
-                var file=doc.fullName;
-                return (appAI?/\.ai$/i:/\.ps[db]$/i).test(file.name)&&file.exists&&!file.alias&&!!doc.path.fsName;
-            },false);
-        }
-        view.canSave=canSave();view.saved=doc.saved;
-        key=pack([doc.name,attempt(function(){return doc.fullName.fsName;},""),attempt(function(){return doc.id;},null),app.documents.length,view,structure]);
-        if(!p.steps)return pack({v:String(app.version),key:key,view:view,caps:a.caps});
-        need(empty||p.key===key,"document changed, observe again");
-        if(p.save)need(view.canSave,"use Save As for a new document");
-        if(appAI){
-            oldLevel=app.userInteractionLevel;
-            app.userInteractionLevel=UserInteractionLevel.DONTDISPLAYALERTS;
-        }else{
-            oldLevel=app.displayDialogs;
-            app.displayDialogs=DialogModes.NO;
-        }
-        changedLevel=true;
-        for(i=0;i<p.steps.length;i++){
-            budget();index=i+1;checkCanvas();
-            a.apply(p.steps[i]);
-            names.push(p.steps[i].op);
-        }
-        checkCanvas();if(!fileOnly)a.limit();
-        if(!fileOnly&&appAI&&method(app,"redraw"))app.redraw();
-        else if(!fileOnly&&!appAI&&method(app,"refresh"))app.refresh();
-        checkCanvas();
-        if(p.output){
-            budget();
-            var dest=new File(p.output);
-            need(eq(dest.fsName,p.output)&&!dest.exists&&!dest.alias,"invalid output or file already exists");
-            if(p.mode==="png"){
-                var current=appAI?doc.artboards.getActiveArtboardIndex():0;
-                try{a.png(p.output,p.board,p.scale);}
-                finally{if(appAI)doc.artboards.setActiveArtboardIndex(current);}
-            }else{
-                need(p.mode==="save_as","unsupported output");
-                if(appAI)doc.saveAs(dest,new IllustratorSaveOptions());
-                else doc.saveAs(dest,new PhotoshopSaveOptions(),false,Extension.LOWERCASE);
-                check(doc,p.output);need(doc.saved,"save as not confirmed");
-            }
-            checkCanvas();need(new File(p.output).exists,"missing output");
-            return pack({v:String(app.version),view:fileOnly?{fileOnly:true,saved:doc.saved}:a.snapshot(),published:true});
-        }
-        if(p.save){
-            budget();need(canSave(),"original file unavailable");
-            doc.save();checkCanvas();
-            need(doc.saved&&canSave(),"save not confirmed");
-        }
-        return pack({v:String(app.version),steps:names,view:fileOnly?{fileOnly:true,saved:doc.saved}:a.snapshot(),saved:!!p.save});
+        var a=adapter(doc,helpers);
+        try{a.limit();view=a.snapshot();}
+        catch(unreadable){view={fileOnly:true,name:doc.name};}
+        need(app.activeDocument===doc,"active document changed");
+        view.saved=doc.saved;
+        return pack({v:String(app.version),view:view});
     }
     try {
         if(p.live)return canvas();

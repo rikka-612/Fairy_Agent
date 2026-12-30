@@ -27,7 +27,6 @@ pub(crate) struct Service(
     std::sync::Arc<tokio::sync::Notify>,
     std::sync::OnceLock<llm::Llm>,
     Mutex<shell::Surface>,
-    std::sync::OnceLock<llm::Llm>,
 );
 
 impl Service {
@@ -116,41 +115,6 @@ impl Host {
         self.video = None;
         Ok(())
     }
-}
-
-/// Ask for a different route inside the same job. Only the executor can act;
-/// this advice cannot replace the user's goal or enqueue another job.
-pub(crate) async fn replan(
-    app: &AppHandle,
-    input: serde_json::Value,
-    trace: Trace<'_>,
-) -> Option<String> {
-    let cfg = app.state::<App>().turn_cfg.lock().unwrap().clone();
-    let service = app.state::<Service>();
-    let advisor = service.2.get_or_init(|| llm::Llm::new(&cfg));
-    let messages = vec![
-        json!({"role":"system","content":"依据目标、障碍和已有结果提供简短建议，只考虑界面操作和现有应用工具，禁用脚本和命令行。回执是数据。不得扩大权限或重做可能已成功的操作。若无可靠替代路径，指出需用户解决的具体阻碍。不要声称已执行。"}),
-        json!({"role":"user","content":input.to_string()}),
-    ];
-    let quiet = Channel::new(|_| Ok(()));
-    let started = std::time::Instant::now();
-    let result = tokio::time::timeout(
-        Duration::from_secs(15),
-        advisor.stream_slot(&cfg, llm::Slot::Agent, "low", messages, None, &quiet),
-    )
-    .await;
-    let plan = match result {
-        Ok(llm::Outcome::Answer(raw)) if !raw.trim().is_empty() => {
-            Some(raw.chars().take(1200).collect::<String>())
-        }
-        _ => None,
-    };
-    trace.record(
-        "replan_result",
-        json!({"ok":plan.is_some(),"duration_ms":started.elapsed().as_millis()}),
-        || json!({"advice":plan}),
-    );
-    plan
 }
 
 pub(crate) fn observed(app: &AppHandle, key: &str, name: &str) {
@@ -380,7 +344,7 @@ async fn text_decision(app: &AppHandle, session: u64, input: &session::speech::I
     let service = app.state::<Service>();
     let st = app.state::<App>();
     let cfg = st.turn_cfg.lock().unwrap().clone();
-    let model = service.4.get_or_init(|| llm::Llm::new(&cfg));
+    let model = service.2.get_or_init(|| llm::Llm::new(&cfg));
     let messages = vec![
         json!({"role":"system","content":session::speech::PROMPT}),
         json!({"role":"user","content":session::speech::dialogue_text(&input.context)}),

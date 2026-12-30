@@ -62,7 +62,7 @@ impl Images {
         self.list
             .iter()
             .rev()
-            .find(|e| e.id == source || (matches!(source, "web" | "chart") && e.origin == source))
+            .find(|e| e.id == source || (source == "web" && e.origin == source))
             .map(|e| e.png.clone())
             .ok_or_else(|| format!("会话里没有图片 {source}，请查阅当前素材清单。"))
     }
@@ -90,7 +90,7 @@ pub(super) fn schema() -> Value {
         "name":"get_image_from_computer",
         "description":"从电脑上的文件、Office 文档、剪贴板、窗口截图或已暂存的图片中取图。返回图片尺寸和可跨应用复用的素材编号 asset。可同时预览、裁剪、复制或另存为 PNG。",
         "parameters":{"type":"object","properties":{
-            "source":{"type":"string","description":"file 读取本地文件，clipboard 读取剪贴板，window 截取当前窗口。也可填素材编号、历史画面编号、web（最近获取的网页图片）或 chart（最近获取的图表）。"},
+            "source":{"type":"string","description":"file 读取本地文件，clipboard 读取剪贴板，window 截取当前窗口。也可填素材编号、历史画面编号或 web（最近获取的网页图片）。"},
             "path":{"type":"string","description":"本地文件绝对路径，传入时 source 默认 file"},
             "slide":{"type":"integer","minimum":1,"description":"PowerPoint 页码，从 1 开始。多图时返回可选 part。"},
             "part":{"type":"string","description":"文档有多张图时从 inspect_files 的 media_sample 选择 part，如 ppt/media/image1.png"},
@@ -482,10 +482,8 @@ mod tests {
         let mut a = Images::default();
         let old = a.store("web", "a".into(), vec![1]);
         let new = a.store("web", "b".into(), vec![2]);
-        a.store("chart", "c".into(), vec![3]);
         assert_eq!(a.get(&old).unwrap()[0], 1);
         assert_eq!(a.get("web").unwrap(), a.get(&new).unwrap());
-        assert_eq!(a.get("chart").unwrap()[0], 3);
         for _ in 0..16 {
             a.store("file", "x".into(), vec![4]);
         }

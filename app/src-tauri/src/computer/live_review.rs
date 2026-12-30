@@ -121,7 +121,7 @@ impl Review {
         let observation = self.observation.take();
         // A button dispatch is not a result. Only the new surface and its
         // readback are citable, including when a second modal follows.
-        if !ok || matches!(name, "dialog_file" | "dialog_button") {
+        if !ok || name == "dialog_file" {
             return String::new();
         }
         if name == "verify_state" {

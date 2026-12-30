@@ -198,21 +198,16 @@ impl Trail {
 pub(in crate::computer) enum Submission {
     Save {
         path: PathBuf,
-        declined: bool,
         default_name: bool,
         opening: Option<String>,
     },
-    Declined(i64),
     Selection(PathBuf, String),
-    Button(String),
 }
 impl Submission {
     pub(in crate::computer) fn receipt(&self) -> Option<String> {
         match self {
-            Self::Declined(_) => Some("已拒绝覆盖原文件。".into()),
             Self::Save {
                 path,
-                declined,
                 default_name,
                 opening,
             } => {
@@ -220,11 +215,6 @@ impl Submission {
                     return None;
                 }
                 let size = path.metadata().ok()?.len();
-                let history = if *declined {
-                    "在覆盖确认框选择了否，已返回原另存为窗口，使用新路径，未覆盖原文件。"
-                } else {
-                    ""
-                };
                 let original = if *default_name {
                     format!("保留默认文件名 {}。", path.file_name()?.to_string_lossy())
                 } else {
@@ -233,7 +223,7 @@ impl Submission {
                 let prior = opening.as_deref().unwrap_or_default();
                 (size > 0).then(|| {
                     format!(
-                        "{prior}{history}{original}已核对保存文件 {}，大小 {size} 字节。",
+                        "{prior}{original}已核对保存文件 {}，大小 {size} 字节。",
                         path.display()
                     )
                 })
@@ -242,7 +232,6 @@ impl Submission {
                 "已核对所选路径 {}。已点击“{button}”确认，文件选择框已关闭。",
                 path.display()
             )),
-            Self::Button(name) => Some(format!("对话框已关闭，已点击按钮 {name}。")),
         }
     }
 }
@@ -366,17 +355,11 @@ impl Dialog {
             }
             list.push(json!({"type":"function","function":{"name":"dialog_file","description":"在已绑定系统对话框填入完整路径，回读后确认。适用于保存、打开或选择文件夹。保存时默认名重复会自动编号，指定重名会报错。","parameters":{"type":"object","properties":props,"required":["snapshot_id","location"],"additionalProperties":false}}}));
         }
-        let choices = self.buttons.iter().map(|(_, _, s)| s).collect::<Vec<_>>();
-        if !choices.is_empty() {
-            list.push(json!({"type":"function","function":{"name":"dialog_button","description":"按当前弹窗中显示的指定按钮。","parameters":{"type":"object","properties":{"snapshot_id":snapshot,"button":{"type":"string","enum":choices}},"required":["snapshot_id","button"],"additionalProperties":false}}}));
-        }
     }
     pub(in crate::computer) async fn apply(
         self,
         root: WindowTarget,
-        op: String,
         args: Value,
-        declined: bool,
         opening: Option<String>,
         stop: Arc<AtomicBool>,
     ) -> Res<(String, Option<Submission>)> {
@@ -392,71 +375,44 @@ impl Dialog {
                     && Self::read(self.target, self.snapshot).as_ref() == Some(&self),
                 "弹窗或文件名已变化，请重新观察",
             )?;
-            let outcome;
-            let button = if op == "dialog_button" {
-                let name = args["button"].as_str().ok_or("缺少按钮")?;
-                let mut matches = self.buttons.iter().filter(|(_, _, s)| s == name);
-                outcome = if overwrite(&self.title) && matches!(label(name).as_str(), "否" | "no")
-                {
-                    let owner = unsafe { GetWindow(HWND(self.target.id as *mut _), GW_OWNER) }
-                        .map_err(err)?;
-                    Submission::Declined(owner.0 as i64)
-                } else {
-                    Submission::Button(name.to_owned())
-                };
-                let id = matches.next().ok_or("没有可用按钮")?.0;
-                require(matches.next().is_none(), "按钮不唯一")?;
-                id
+            let kind = self.picker.ok_or("不是文件对话框")?;
+            let mut dir = folder_path(args["location"].as_str().ok_or("缺少位置")?)?;
+            if let Some(sub) = args["subfolder"].as_str() {
+                for part in sub.split(['/', '\\']) {
+                    require(folder::simple(part), "无效的子目录名称")?;
+                    dir.push(part);
+                }
+                require(local(&dir, true), "子目录不存在或不可用")?;
+            }
+            let (id, suggested) = self.edit.as_ref().ok_or("缺少文件名输入框")?;
+            let leaf = Path::new(suggested)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(suggested);
+            let path = destination(&dir, kind, args["filename"].as_str(), leaf)?;
+            let name = path.to_str().ok_or("路径无效")?;
+            let wide = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+            let edit = HWND(*id as *mut _);
+            require(
+                valid() && text(edit)? == *suggested && wide.len() <= 260,
+                "路径过长或文件名已改变",
+            )?;
+            require(
+                send(edit, WM_SETTEXT, 0, wide.as_ptr() as isize)? != 0 && text(edit)? == name,
+                "路径回读不一致，未确认",
+            )?;
+            let button = self.buttons.iter().find(|(_, id, _)| *id == 1).ok_or("没有确认按钮")?;
+            let outcome = if kind == Picker::Save {
+                require(!path.try_exists().unwrap_or(true), "目标已存在，不覆盖")?;
+                Submission::Save {
+                    default_name: path.file_name().is_some_and(|n| n == leaf),
+                    path,
+                    opening,
+                }
             } else {
-                let kind = self.picker.ok_or("不是文件对话框")?;
-                let mut dir = folder_path(args["location"].as_str().ok_or("缺少位置")?)?;
-                if let Some(sub) = args["subfolder"].as_str() {
-                    for part in sub.split(['/', '\\']) {
-                        require(folder::simple(part), "无效的子目录名称")?;
-                        dir.push(part);
-                    }
-                    require(local(&dir, true), "子目录不存在或不可用")?;
-                }
-                let (id, suggested) = self.edit.as_ref().ok_or("缺少文件名输入框")?;
-                let leaf = Path::new(suggested)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(suggested);
-                let path = destination(&dir, kind, args["filename"].as_str(), leaf)?;
-                let name = path.to_str().ok_or("路径无效")?;
-                let wide = name.encode_utf16().chain([0]).collect::<Vec<_>>();
-                let edit = HWND(*id as *mut _);
-                require(
-                    valid() && text(edit)? == *suggested && wide.len() <= 260,
-                    "路径过长或文件名已改变",
-                )?;
-                require(
-                    send(edit, WM_SETTEXT, 0, wide.as_ptr() as isize)? != 0 && text(edit)? == name,
-                    "路径回读不一致，未确认",
-                )?;
-                if kind == Picker::Save {
-                    require(!path.try_exists().unwrap_or(true), "目标已存在，不覆盖")?;
-                    outcome = Submission::Save {
-                        default_name: path.file_name().is_some_and(|n| n == leaf),
-                        path,
-                        declined,
-                        opening,
-                    };
-                } else {
-                    let caption = self
-                        .buttons
-                        .iter()
-                        .find(|(_, id, _)| *id == 1)
-                        .ok_or("没有确认按钮")?;
-                    outcome = Submission::Selection(path, label(&caption.2));
-                }
-                self.buttons
-                    .iter()
-                    .find(|(_, id, _)| *id == 1)
-                    .ok_or("没有确认按钮")?
-                    .0
+                Submission::Selection(path, label(&button.2))
             };
-            let b = HWND(button as *mut _);
+            let b = HWND(button.0 as *mut _);
             require(
                 valid()
                     && unsafe { IsChild(HWND(self.target.id as *mut _), b) }.as_bool()
@@ -526,7 +482,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn overwrite_dialog_keeps_generic_tools_and_all_buttons() {
+    fn overwrite_dialog_keeps_only_generic_tools() {
         let d = Dialog {
             target: WindowTarget { pid: 10, id: 15 },
             snapshot: 5,
@@ -535,12 +491,14 @@ mod tests {
             edit: None,
             picker: None,
         };
-        let mut tools = json!([{"function":{"name":"click"}},{"function":{"name":"send_hotkey"}}]);
+        let generic = json!([{"function":{"name":"run_steps"}}]);
+        let mut tools = generic.clone();
         d.expose(&mut tools);
-        assert_eq!(tools.as_array().unwrap().len(), 3);
-        assert_eq!(
-            tools[2]["function"]["parameters"]["properties"]["button"]["enum"],
-            json!(["是(&Y)", "否(&N)"])
-        );
+        assert_eq!(tools, generic);
+        let mut picker = d;
+        picker.picker = Some(Picker::Save);
+        picker.expose(&mut tools);
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        assert_eq!(tools[1]["function"]["name"], "dialog_file");
     }
 }

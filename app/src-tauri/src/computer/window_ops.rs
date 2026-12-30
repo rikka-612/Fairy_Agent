@@ -103,6 +103,7 @@ enum Kind {
 }
 /// Resolve only the host's approved foreground HWND. No Recent list, paths
 /// from titles or model-supplied filenames. Adapters recheck the binding.
+#[cfg(test)]
 pub(super) fn live_object(w: super::WindowTarget, expected_app: &str) -> Option<PathBuf> {
     use office::{Dispatch, child};
     if !super::live_window::visible(w) {
@@ -163,28 +164,6 @@ impl Scope {
             plan["save"] == true
         }
     }
-    fn params(&self) -> Value {
-        let mut schema = self.kind.params();
-        if self.memory {
-            if let Some(p) = schema["properties"].as_object_mut() {
-                p.remove("save");
-                p.remove("export_pdf");
-            }
-            if let Some(r) = schema["required"].as_array_mut() {
-                r.retain(|k| k != "save" && k != "export_pdf");
-            }
-        }
-        schema
-    }
-    fn help(&self) -> &'static str {
-        if !self.memory { return self.kind.adapter().help; }
-        match self.kind {
-            Kind::Word => "编辑前台 Word，不保存。paragraphs 按从 1 开始的段号写入正文，可从末段的下一号连续追加多段，cells 用表.行.列，equations 按段号插入 UnicodeMath 公式，inline_math 用 find 和 formula，styles 设置段落样式。",
-            Kind::Sheet => "编辑前台 Excel，不保存。只写空白单元格，A1:Z128 内用 values 和 formulas，区间公式只填首行，支持同批设置格式和图表。",
-            Kind::Deck => "编辑前台 PowerPoint，不保存。replace 按页号.图形号替换指定文本框，append 追加含 title 和 body 的页面，format 设置文字属性。",
-            _ => unreachable!("in-memory scopes are only issued for Office"),
-        }
-    }
     fn window(&self) -> HWND {
         HWND(self.id as *mut _)
     }
@@ -213,8 +192,6 @@ impl Scope {
 }
 #[derive(Default)]
 pub(super) struct Channel {
-    pub(super) live: bool,
-
     pub(super) published: Published,
     pub(super) adaptive: bool,
     pub(super) inspection: bool,
@@ -233,9 +210,6 @@ pub(super) struct Channel {
     goal: String,
 }
 impl Channel {
-    fn use_foreground(&self, kind: Kind) -> bool {
-        self.live && !self.inspection && matches!(kind, Kind::Illustrator | Kind::Photoshop | Kind::Word | Kind::Sheet | Kind::Deck)
-    }
     pub(super) fn routed(&mut self, goal: &str) {
         self.routing = true;
         self.goal = goal.to_owned();
@@ -274,13 +248,8 @@ impl Channel {
             return;
         }
         list.push(json!({"type":"function","function":{"name":kind.tool(),
-            "description":if v.memory { v.help().to_owned() } else { format!("{} 仅按用户授权在最近观察窗口执行。示例参数 {}", v.help(),kind.example()) },
-            "parameters":v.params()}}));
-    }
-    // Successful in-memory Office mutations include an independent read
-    // of the requested values. This certifies the edit, never a file save.
-    pub(super) fn verifies_edit(&self, name: &str) -> bool {
-        self.direct(name) && self.view.as_ref().is_some_and(|v| v.memory && !v.kind.adapter().read_only)
+            "description":format!("{} 仅按用户授权在最近观察窗口执行。示例参数 {}", kind.adapter().help,kind.example()),
+            "parameters":kind.params()}}));
     }
     pub(super) fn direct(&self, name: &str) -> bool {
         self.routing
@@ -362,7 +331,6 @@ impl Channel {
         let Some(kind) = registry::find(name, path, pid.is_some()) else {
             return;
         };
-        if self.use_foreground(kind) { return; }
         let mut proc = *p;
         if proc == 0 {
             let mut live = 0;
@@ -557,13 +525,7 @@ impl Channel {
             .view
             .as_ref()
             .is_some_and(|s| s.kind.adapter().read_only);
-        // A Live Office scope was read directly from the foreground document.
-        // It has an epoch even when no UI tree has been requested.
-        let binding = obs.as_ref().map(|o| (o.target, o.snapshot_id)).or_else(|| {
-            let v = self.view.as_ref().filter(|v| self.live && v.memory)?;
-            let target = super::WindowTarget {pid:v.pid, id:v.id};
-            super::live_window::visible(target).then_some((target,v.epoch))
-        });
+        let binding = obs.as_ref().map(|o| (o.target, o.snapshot_id));
         let r = binding.ok_or_else(|| "请重新观察目标窗口".to_owned())
             .and_then(|(target, epoch)| self.apply(target, epoch, args, stop));
         if read_only {
@@ -633,10 +595,6 @@ impl Channel {
             self.bound.push((pid, id, path));
         }
     }
-    pub(super) fn window_changed(&mut self) {
-        self.clear();
-        self.probe = None;
-    }
     pub(super) fn clear(&mut self) {
         self.view = None;
         self.read_evidence.clear();
@@ -666,7 +624,6 @@ impl Channel {
             return None;
         }
         let kind = registry::find(&obs.app_name, &path, false)?;
-        if self.use_foreground(kind) { return None; }
         if !self.routing && !matches!(kind, Kind::Document | Kind::Sheet | Kind::Folder) {
             return None;
         }

@@ -36,7 +36,7 @@ impl Cadence<'_> {
 const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在操作桌面。你负责分析画面、提供协助并判断谁能更高效、准确地完成剩余任务。
 
 实时模型能连续看图，响应快，能按名称或坐标点击、直线拖动、按键、输入、滚动和切换应用。它只能做简单操作，自行看图定位的精度极低，复杂轨迹和长流程很难稳定完成。
-你擅长理解、规划和纠错。接手后可按名称、控件编号或截图像素坐标点击，也可读取控件、放大局部、多点拖动、批量操作，使用文档、网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
+你擅长理解、规划和纠错。接手后可按名称、控件编号或截图像素坐标点击，也可读取控件、放大局部、多点拖动、批量操作，使用网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
 
 每轮根据用户要求和更正、画面、操作结果、复核与求助独立判断。考虑实际进展、反复出现的困难、精度、时机、工具、预计耗时和成功可能性。画面变化后，任务性质与能力需求可能仍然有效。
 用 decide_execution 选择执行者，reason 简述理由。选择 realtime 时，message 是给实时模型的建议，可说明场景、目标特征、操作方法、策略、预期变化、错误原因和调整办法。
@@ -1251,10 +1251,10 @@ mod tests {
 
     #[test]
     fn late_metadata_and_suffix_are_accepted_without_replaying_the_prefix() {
-        let step = json!({"tool":"sheet_update","args":{"rows":[["a"]] }});
+        let step = json!({"tool":"clipboard_write","args":{"text":"a"}});
         let old = batch(json!({"steps":[step]}));
         let new = batch(
-            json!({"steps":[step,{"tool":"office_save","args":{}}],"interval_ms":80}),
+            json!({"steps":[step,{"tool":"clipboard_read","args":{}}],"interval_ms":80}),
         );
         let complete = live_batch::dispatch(std::slice::from_ref(&new), true);
         let ext = extend(
@@ -1275,8 +1275,7 @@ mod tests {
             assert_eq!((a.number, a.total), (b.number, b.total));
         }
         let mut tail = ext.steps.into_iter().skip(1);
-        let save = tail.next().unwrap();
-        assert_eq!(save.call.name, "office_save");
+        assert_eq!(tail.next().unwrap().call.name, "clipboard_read");
         assert!(tail.next().is_none());
     }
     #[test]
