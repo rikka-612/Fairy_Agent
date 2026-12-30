@@ -64,7 +64,6 @@ function Demo() {
   const [tool,setTool]=useState<Tool|null>(null);
   const [side,move]=useState<Side>("center");
   const [state,set]=useState(init);
-  const [focus,edit]=useState(0);
   const [closed,close]=useState(false);
   const [present,play]=useState(false);
   const slide=useRef<HTMLDivElement>(null);
@@ -124,7 +123,7 @@ function Demo() {
       case "move":move(cmd.side);break;
       case "exit":case "stop":
         clearTimeout(timer.current);setTool(null);
-        if(cmd.op==="exit"){close(true);set(init);edit(0);}else push("已停止，等你继续。");break;
+        if(cmd.op==="exit"){close(true);set(init);}else push("已停止，等你继续。");break;
       case "tool":setTool(cmd.tool);break;
       case "input":run(cmd.message);break;
       case "edit":{
@@ -156,7 +155,7 @@ function Demo() {
       <button title="恢复预览" aria-label="恢复预览" onClick={()=>{update(slides);switchPage(0);move("center");setTool(null);}}><Icon name="undo" size={16}/></button></>}
     </footer>
     {!closed&&<><Canvas tool={tool} marks={marks} add={shape=>void send({op:"edit",edit:{op:"add",shape}})}/>
-      <Bar demo view={state} side={side} tool={tool} send={send} focus={focus} escape={0}/></>}
+      <Bar demo view={state} side={side} tool={tool} send={send} escape={0}/></>}
   </main>;
 }
 createRoot(document.getElementById("root")!).render(<Demo/>);

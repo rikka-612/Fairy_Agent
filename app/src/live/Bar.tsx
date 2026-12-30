@@ -12,10 +12,10 @@ function Button({icon, label, on, press, disabled}: {
     onClick={press}><Icon name={icon}/></button>;
 }
 
-export default function Bar({view, tool, send, side, resize, focus, escape, notice, voice, demo=false}: {
+export default function Bar({view, tool, send, side, resize, wake, escape, notice, voice, demo=false}: {
   view: View; tool: Tool | null; send: (cmd: Command) => Promise<void>; side: Side;
   resize?: (width: number, height: number) => void;
-  focus: number; escape: number; notice?: string; demo?: boolean;
+  wake?: number; escape: number; notice?: string; demo?: boolean;
   voice?: ReturnType<typeof useSpeech>;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
@@ -116,17 +116,19 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
   useEffect(()=>{
     if (!message) { show(false); showMore(false); }
   },[message]);
-  const lastFocus=useRef(0);
   useEffect(()=>{
-    if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }
-  },[focus,compose]);
+    if (editing || menu) collapse();
+    if (tool) void act({op:"tool",tool:null});
+    setError("");
+    void voice?.start();
+  },[view.session,wake]);
   const lastEsc = useRef(0);
   const seen = useRef(0);
   useEffect(()=>{
-    function esc() {
+    function esc(count=1) {
       const t=performance.now();
-      if (working && lastEsc.current && t-lastEsc.current<550) {
-        lastEsc.current=0;stop();return;
+      if (count>1 || (lastEsc.current && t-lastEsc.current<550)) {
+        lastEsc.current=0;void act({op:"exit"});return;
       }
       lastEsc.current=t;
       if (listening) cancelSpeech?.();
@@ -136,13 +138,12 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
     }
     const handler = (e: KeyboardEvent) => {
       if (e.isComposing || e.repeat || e.defaultPrevented) return;
-      if (e.key==="Escape") {e.preventDefault(); esc();}
+      if (e.key==="Escape" && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {e.preventDefault(); esc();}
       if (tool && (e.ctrlKey || e.metaKey) && e.key.toLowerCase()==="z" && !(e.target instanceof HTMLInputElement)) {
         e.preventDefault();void act({op:"edit",edit:{op:"undo"}});
       }
-      if (demo && e.altKey && e.shiftKey && e.code==="KeyL") { e.preventDefault();compose(); }
     };
-    if (escape !== seen.current) {seen.current=escape;esc();}
+    if (escape !== seen.current) {esc(escape-seen.current);seen.current=escape;}
     const blur=()=>{if(!demo && editing && !sending && !tool) collapse();};
     window.addEventListener("keydown",handler);window.addEventListener("blur",blur);
     return ()=>{window.removeEventListener("keydown",handler);window.removeEventListener("blur",blur);};
@@ -173,7 +174,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
           }}/>
         <Button icon="send" label="发送" disabled={!value.trim() || sending} press={()=>void submit()}/>
         <Button icon="hide" label="收起输入框" press={collapse}/>
-      </> : <button className="fl-status" title="输入指令 · Alt + Shift + L" onClick={compose}>
+      </> : <button className="fl-status" title="输入指令" onClick={compose}>
         {status}</button>}
       {voice && !editing && !tool && <button className="fl-mic" aria-label={micLabel}
         title={micLabel} aria-pressed={!!listening} disabled={voice.phase==="transcribing"}
@@ -182,7 +183,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
         {listening ? <span aria-hidden="true" className="fl-meter">{[.32,.76,1,.55,.82].map((v,i)=>
           <i key={i} style={{height:4+v*(5+voice.level*13)}}/>)}</span> : <Icon name="mic"/>}
       </button>}
-      {working && <Button icon="stop" label="停止任务 · 连按两次 Esc" press={stop}/>}
+      {working && <Button icon="stop" label="停止任务" press={stop}/>}
       <span className="fl-divider"/>
       <Button icon="pen" label={tool?"完成标注":"屏幕标注"} on={!!tool} press={()=>{
         if(tool) void act({op:"tool",tool:null}); else arm("pen");
@@ -213,7 +214,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
           onChange={e=>arm("text",tool.color,e.target.value)}/>}
     </div>}
     {menu && <div className="fl-menu fl-panel">
-      <button onClick={compose}><Icon name="message"/>输入指令 <small>Alt ⇧ L</small></button>
+      <button onClick={compose}><Icon name="message"/>输入指令</button>
       {reply && <button onClick={()=>{setMenu(false);show(true);showMore(true);}}><Icon name="undo"/>查看上条回复</button>}
       {!!marks.length && <div className="fl-marks">{marks.map(m=><div key={m.id} className="fl-row">
         <span style={{color:colors[m.color || "blue"]}}>●</span>
@@ -222,7 +223,7 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
         <Button label="移除标注" icon="close" press={()=>void act({op:"edit",edit:{op:"remove",id:m.id}})}/>
       </div>)}</div>}
       {marks.length>0 && <button onClick={()=>void act({op:"edit",edit:{op:"clear"}})}><Icon name="bin"/>清空标注</button>}
-      <button className="fl-exit" aria-label="退出 Live" onClick={()=>void act({op:"exit"})}><Icon name="exit"/>退出 Live</button>
+      <button className="fl-exit" aria-label="退出 Live" onClick={()=>void act({op:"exit"})}><Icon name="exit"/>退出 Live <small>Esc Esc</small></button>
     </div>}
     {!menu && (!tool || error || notice) && (visible || question || expanded) && message &&
       <div key={message} className="fl-bubble fl-panel" role="status">

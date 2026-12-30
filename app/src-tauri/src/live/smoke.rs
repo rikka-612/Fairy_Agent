@@ -187,7 +187,7 @@ fn run(app: AppHandle) -> Result<(), String> {
         &bar,
         r#"
         const mic=async on=>find('.fl-mic[aria-pressed="'+on+'"]');
-        (await mic(false)).click();await mic(true);
+        await mic(true);
         for(let n=0;n<50 && document.querySelector('.fl-status')?.textContent!=="临时文字";n++)await sleep(30);
         if((await find(".fl-status")).textContent!=="临时文字")throw Error("first partial missing");
         if(document.querySelector('[aria-label^="停止任务"]'))throw Error("partial dispatched");
@@ -237,12 +237,10 @@ fn run(app: AppHandle) -> Result<(), String> {
     if style as u32 & WS_EX_TRANSPARENT.0 == 0 {
         return Err("ink still accepts input".into());
     }
-    shell::escape(&app);
-    std::thread::sleep(Duration::from_millis(100));
-    shell::escape(&app);
     script(
         &bar,
         r#"
+        await button("停止任务");
         for(let n=0;n<40 && document.querySelector('[aria-label^="停止任务"]');n++)await sleep(40);
         if((await find(".fl-status")).textContent!=="Fairy Live")throw Error("did not return to idle");
         await mark("idle");"#,
@@ -251,7 +249,9 @@ fn run(app: AppHandle) -> Result<(), String> {
     if live_state(app.clone()).map(|v| v.session) != Some(view.session) {
         return Err("session lost".into());
     }
-    script(&bar, r#"await button("更多");await button("退出 Live");"#);
+    shell::escape(&app);
+    std::thread::sleep(Duration::from_millis(100));
+    shell::escape(&app);
     for _ in 0..50 {
         if live_state(app.clone()).is_none()
             && app.get_webview_window("live-bar").is_none()

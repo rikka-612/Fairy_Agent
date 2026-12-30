@@ -1,5 +1,5 @@
-//! Match only the two configured chords. RegisterHotKey stays installed as a
-//! fallback if Windows refuses or removes the hook. No input history is kept.
+//! Match the configured chords and Live shortcuts. RegisterHotKey stays installed as a
+//! fallback if Windows refuses or removes the hook.
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
 #[derive(Clone, Copy)]
@@ -100,6 +100,26 @@ fn route(bindings: &mut [Binding], vk: u32, up: bool, mods: Modifiers) -> Action
     Action::Pass
 }
 
+#[derive(Default)]
+struct LiveEscape {
+    #[cfg(windows)]
+    down: Option<bool>,
+    first: Option<(u64, u32)>,
+}
+
+impl LiveEscape {
+    fn press(&mut self, session: u64, time: u32) -> bool {
+        if let Some((id, at)) = self.first.take()
+            && id == session
+            && time.wrapping_sub(at) < 550
+        {
+            return true;
+        }
+        self.first = Some((session, time));
+        false
+    }
+}
+
 #[cfg(windows)]
 pub use native::install;
 #[cfg(windows)]
@@ -115,11 +135,18 @@ mod native {
         fn GetAsyncKeyState(vk: i32) -> i16;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
     }
-    enum Trigger { Panel(bool), LiveEscape }
+    enum Trigger {
+        Panel(bool),
+        AltSpace,
+        AltUp,
+        LiveEscape,
+        ExitLive(u64),
+    }
     struct Handler {
         keys: Vec<Binding>,
         tx: SyncSender<Trigger>,
-        escape_down:bool,
+        escape: LiveEscape,
+        alt_space: bool,
     }
     thread_local! { static HANDLER:RefCell<Option<Handler>>=const {RefCell::new(None)}; }
 
@@ -146,14 +173,30 @@ mod native {
         let result = HANDLER.with(|state| {
             let mut state = state.try_borrow_mut().ok()?;
             let h = state.as_mut()?;
-            // During Director-only work no foreground execution lease has
-            // registered Escape yet. Forward physical presses, never repeats.
-            if ev.vkCode==27 {
-                if h.escape_down {h.escape_down=!up;return Some(false)}
-                if !up && crate::live::shell::BUSY.load(std::sync::atomic::Ordering::Acquire)
-                    && modifiers().is_empty() && h.tx.try_send(Trigger::LiveEscape).is_ok() {
-                    h.escape_down=true;
-                    return Some(false)
+            if up && matches!(ev.vkCode, 0x12 | 0xa4 | 0xa5) && h.alt_space {
+                h.alt_space = false;
+                let _ = h.tx.try_send(Trigger::AltUp);
+            }
+            if ev.vkCode == 27 {
+                use crate::live::shell::{ACTIVE_SESSION, BUSY};
+                use std::sync::atomic::Ordering;
+                let esc = &mut h.escape;
+                if let Some(consumed) = esc.down {
+                    if up {
+                        esc.down = None;
+                    }
+                    return consumed.then_some(false);
+                }
+                let session = ACTIVE_SESSION.load(Ordering::Acquire);
+                if !up && session != 0 && modifiers().is_empty() {
+                    // Leave the first Esc with the foreground app when Live is idle.
+                    let consumed = if esc.press(session, ev.time) {
+                        h.tx.try_send(Trigger::ExitLive(session)).is_ok()
+                    } else {
+                        BUSY.load(Ordering::Acquire) && h.tx.try_send(Trigger::LiveEscape).is_ok()
+                    };
+                    esc.down = Some(consumed);
+                    return consumed.then_some(false);
                 }
             }
             if !h.keys.iter().any(|b| b.vk == ev.vkCode) {
@@ -164,7 +207,13 @@ mod native {
                 Action::Pass => None,
                 Action::Eat => Some(false),
                 Action::Trigger(main) => {
-                    if h.tx.try_send(Trigger::Panel(main)).is_err() {
+                    let trigger = if ev.vkCode == 0x20 && mods == Modifiers::ALT {
+                        h.alt_space = true;
+                        Trigger::AltSpace
+                    } else {
+                        Trigger::Panel(main)
+                    };
+                    if h.tx.try_send(trigger).is_err() {
                         for b in &mut h.keys {
                             if b.vk == ev.vkCode {
                                 b.down = false
@@ -198,16 +247,26 @@ mod native {
             .and_then(|h| Binding::new(h, false));
         let main = main.and_then(|h| Binding::new(h, true));
         let supported = (short.is_some(), main.is_some());
-        let keys: Vec<_> = short.into_iter().chain(main).collect();
-        if keys.is_empty() {
-            return (false, false);
+        let mut keys: Vec<_> = short.into_iter().chain(main).collect();
+        if !keys
+            .iter()
+            .any(|b| b.vk == 0x20 && b.mods == Modifiers::ALT)
+        {
+            keys.push(Binding::new(crate::live::shell::shortcut(), false).unwrap());
         }
         let (tx, rx) = sync_channel(4);
         let (ready, wait) = sync_channel(1);
         if std::thread::Builder::new()
             .name("fairy-shortcuts".into())
             .spawn(move || unsafe {
-                HANDLER.with(|s| *s.borrow_mut() = Some(Handler { keys, tx, escape_down:false }));
+                HANDLER.with(|s| {
+                    *s.borrow_mut() = Some(Handler {
+                        keys,
+                        tx,
+                        escape: LiveEscape::default(),
+                        alt_space: false,
+                    })
+                });
                 let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), None, 0) {
                     Ok(h) => h,
                     Err(e) => {
@@ -235,12 +294,18 @@ mod native {
                 let handle = app.clone();
                 if app
                     .run_on_main_thread(move || {
-                        let Trigger::Panel(main)=trigger else {crate::live::shell::escape(&handle);return;};
-                        crate::log!("hotkey: exclusive {}", if main { "main" } else { "quick" });
-                        if main {
-                            crate::on_main_hotkey(&handle)
-                        } else {
-                            crate::on_hotkey(&handle)
+                        use crate::live::shell;
+                        match trigger {
+                            Trigger::AltSpace => shell::alt_space(&handle),
+                            Trigger::AltUp => shell::single_space(&handle, None),
+                            Trigger::LiveEscape => {
+                                shell::escape(&handle);
+                            }
+                            Trigger::ExitLive(session) => {
+                                let _ = crate::live::live_close(handle, session);
+                            }
+                            Trigger::Panel(true) => crate::on_main_hotkey(&handle),
+                            Trigger::Panel(false) => crate::on_hotkey(&handle),
                         }
                     })
                     .is_err()
@@ -261,6 +326,26 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn double_escape_needs_two_presses_in_the_same_live_session() {
+        let mut esc = LiveEscape::default();
+        assert!(!esc.press(1, 100));
+        assert!(!esc.press(1, 800));
+        assert!(!esc.press(2, 900));
+        assert!(esc.press(2, 1010));
+        assert!(!esc.press(2, 1100));
+    }
+
+    #[test]
+    fn holding_alt_space_does_not_count_as_a_second_press() {
+        let mut keys = [Binding::new(crate::live::shell::shortcut(), false).unwrap()];
+        let alt = Modifiers::ALT;
+        assert_eq!(route(&mut keys, 32, false, alt), Action::Trigger(false));
+        assert_eq!(route(&mut keys, 32, false, alt), Action::Eat);
+        assert_eq!(route(&mut keys, 32, true, alt), Action::Eat);
+        assert_eq!(route(&mut keys, 32, false, alt), Action::Trigger(false));
+    }
+
     #[test]
     fn exact_shortcuts_only() {
         let mut keys = [

@@ -7,15 +7,15 @@ import Canvas from "./Canvas";
 import type {Board,Command,Side,Tool,View} from "./types";
 
 type State = Omit<View,"board"> & {board_version:number};
-type Frame = {board:Board;epoch:number;tool:Tool|null;focus:boolean};
-const empty:Frame={board:{version:0,marks:[]},epoch:0,tool:null,focus:false};
+type Frame = {board:Board;epoch:number;tool:Tool|null};
+const empty:Frame={board:{version:0,marks:[]},epoch:0,tool:null};
 
 export default function LiveWindow({ink}:{ink:boolean}) {
   const [state,update]=useState<State>();
   const session=useRef<number>(0);
   const [surface,render]=useState(empty);
   const [side,move]=useState<Side>("center");
-  const [focus,compose]=useState(0);
+  const [wake,listenAgain]=useState(0);
   const [escape,esc]=useState(0);
   const [notice,warn]=useState("");
   const epoch=useRef(0);
@@ -28,8 +28,7 @@ export default function LiveWindow({ink}:{ink:boolean}) {
     if (!f || f.epoch < epoch.current) return;
     epoch.current=f.epoch;
     render(prev=>prev.epoch===f.epoch && prev.board.version>f.board.version ? prev : f);
-    if (!ink && f.focus) compose(n=>n+1);
-  },[ink]);
+  },[]);
   const sync=useCallback(async(cmd:object)=>{
     const f=await invoke<Frame|null>("live_surface",{session:session.current,cmd});
     display(f);
@@ -48,7 +47,7 @@ export default function LiveWindow({ink}:{ink:boolean}) {
       listen<Frame>("live:canvas",e=>display(e.payload)),
     ] : [
       listen<State>("live:state",e=>current(e.payload)),
-      listen("live:compose",()=>compose(n=>n+1)),
+      listen("live:listen",()=>listenAgain(n=>n+1)),
       listen("live:escape",()=>esc(n=>n+1)),
       listen("live:collapse",()=>esc(n=>n+1)),
       listen<string>("live:notice",e=>warn(e.payload)),
@@ -99,5 +98,5 @@ export default function LiveWindow({ink}:{ink:boolean}) {
       void invoke("live_surface",{session:session.current,cmd:{op:"notice",text:String(e)}});
     })}/>;
   return <Bar voice={voice} view={{...state,board:surface.board}} tool={surface.tool} send={send}
-    notice={notice} side={side} resize={resize} focus={focus} escape={escape}/>;
+    notice={notice} side={side} resize={resize} wake={wake} escape={escape}/>;
 }

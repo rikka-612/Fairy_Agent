@@ -4,13 +4,19 @@
 use super::{Service, View, ink, transact};
 use crate::computer::WindowTarget;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 const BAR: &str = "live-bar";
 const INK: &str = "live-ink";
-static HOTKEY: AtomicBool = AtomicBool::new(false);
+static SINGLE: OnceLock<fn(&AppHandle)> = OnceLock::new();
+static FIRST_SPACE: Mutex<Option<Instant>> = Mutex::new(None);
+#[cfg(windows)]
+pub(crate) static ACTIVE_SESSION: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 pub(crate) static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -22,32 +28,59 @@ pub(super) struct Surface {
     last: Option<(u64, u64, usize, Option<(i32, i32, i32, i32)>)>,
     side: i8,
     dims: (i32, i32),
-    focus: bool,
     #[cfg(windows)]
     scroll: Option<(i32, i32)>,
 }
 
-fn shortcut() -> Shortcut {
-    "Alt+Shift+L".parse().expect("Live shortcut")
+pub(crate) fn shortcut() -> Shortcut {
+    "Alt+Space".parse().expect("Live shortcut")
 }
-pub(crate) fn register(app: &AppHandle) {
-    if app.global_shortcut().register(shortcut()).is_ok() {
-        HOTKEY.store(true, Ordering::Relaxed);
-    } else {
-        crate::log!("Live: shortcut unavailable; click the launcher eye");
+
+pub(crate) fn register(app: &AppHandle, quick: &str, main: &str) {
+    let key = shortcut();
+    if main.parse::<Shortcut>().ok() == Some(key) {
+        let _ = SINGLE.set(crate::on_main_hotkey);
+    } else if quick.parse::<Shortcut>().ok() == Some(key) {
+        let _ = SINGLE.set(crate::on_hotkey);
+    } else if let Err(e) = app.global_shortcut().register(key) {
+        crate::log!("Live: shortcut unavailable: {e}");
     }
 }
-pub(crate) fn hotkey(app: &AppHandle, key: &Shortcut) -> bool {
-    if !HOTKEY.load(Ordering::Relaxed) || key.id() != shortcut().id() {
-        return false;
+
+pub(crate) fn single_space(app: &AppHandle, expected: Option<Instant>) {
+    let fired = FIRST_SPACE
+        .lock()
+        .unwrap()
+        .take_if(|t| expected.is_none_or(|e| e == *t));
+    if fired.is_some()
+        && let Some(single) = SINGLE.get()
+    {
+        single(app);
     }
+}
+
+// Releasing Alt on Windows or reaching the timeout commits a single press.
+// A second press consumes the pending one before either can open the panel.
+fn first_space(pending: &mut Option<Instant>) -> Option<Instant> {
+    if pending.take().is_some() {
+        return None;
+    }
+    *pending = Some(Instant::now());
+    *pending
+}
+
+pub(crate) fn alt_space(app: &AppHandle) {
+    let first = first_space(&mut FIRST_SPACE.lock().unwrap());
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = open(handle, true).await {
+        if let Some(at) = first {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || single_space(&app, Some(at)));
+        } else if let Err(e) = live_show(handle).await {
             crate::log!("Live: {e}");
         }
     });
-    true
 }
 
 pub(crate) fn escape(app: &AppHandle) -> bool {
@@ -55,6 +88,41 @@ pub(crate) fn escape(app: &AppHandle) -> bool {
         return false;
     };
     w.emit("live:escape", ()).is_ok()
+}
+
+// The bar normally leaves focus in the user's app. Observe Esc without
+// reserving it as a system shortcut, so that app still gets its own Esc.
+#[cfg(target_os = "macos")]
+fn monitor_escape(app: &AppHandle, enabled: bool) {
+    use objc2::{rc::Retained, runtime::AnyObject};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
+    use std::{cell::Cell, ptr::NonNull};
+    thread_local! {
+        static MONITOR: Cell<Option<Retained<AnyObject>>> = const { Cell::new(None) };
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(token) = MONITOR.take() {
+            unsafe { NSEvent::removeMonitor(&token) };
+        }
+        if enabled {
+            let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+                let event = unsafe { event.as_ref() };
+                if event.keyCode() == 53
+                    && !event.isARepeat()
+                    && !event
+                        .modifierFlags()
+                        .intersects(Flags::Command | Flags::Control | Flags::Option | Flags::Shift)
+                {
+                    escape(&handle);
+                }
+            });
+            MONITOR.set(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::KeyDown,
+                &handler,
+            ));
+        }
+    });
 }
 
 fn window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
@@ -96,7 +164,8 @@ fn window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
 }
 
 static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-async fn open(app: AppHandle, focus: bool) -> Result<View, String> {
+#[tauri::command]
+pub(crate) async fn live_show(app: AppHandle) -> Result<View, String> {
     let _guard = OPENING.lock().await;
     let existing = app.get_webview_window(BAR).is_some();
     if let Some(st) = app.try_state::<crate::App>() {
@@ -120,7 +189,6 @@ async fn open(app: AppHandle, focus: bool) -> Result<View, String> {
         if front.is_some() {
             ui.track(front);
         }
-        ui.focus = focus && !existing;
     }
     if let Err(e) = window(&app, INK).and_then(|_| window(&app, BAR)) {
         if !existing {
@@ -128,25 +196,27 @@ async fn open(app: AppHandle, focus: bool) -> Result<View, String> {
         }
         return Err(e);
     }
-    if existing {
-        if let Some(w) = app.get_webview_window(BAR) {
-            let _ = w.show();
-            if focus {
-                let _ = w.emit("live:compose", ());
-            }
-        }
+    #[cfg(windows)]
+    ACTIVE_SESSION.store(view.session, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    if !existing {
+        monitor_escape(&app, true);
+    }
+    if existing && let Some(w) = app.get_webview_window(BAR) {
+        let _ = w.show();
+        let _ = w.emit("live:listen", ());
     }
     Ok(view)
 }
 
-#[tauri::command]
-pub(crate) async fn live_show(app: AppHandle) -> Result<View, String> {
-    open(app, false).await
-}
-
 pub(super) fn destroy(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    monitor_escape(app, false);
     #[cfg(windows)]
-    BUSY.store(false, Ordering::Release);
+    {
+        ACTIVE_SESSION.store(0, Ordering::Release);
+        BUSY.store(false, Ordering::Release);
+    }
     for label in [INK, BAR] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_ignore_cursor_events(true);
@@ -321,7 +391,7 @@ impl Surface {
         let overlay = app.get_webview_window(INK).ok_or("标注窗口未就绪")?;
         let active = self.tool.is_some();
         let payload = json!({"epoch":self.epoch,"board":board.snapshot(self.front),
-            "tool":self.tool,"focus":std::mem::take(&mut self.focus)});
+            "tool":self.tool});
         if let Some((x, y, w, h)) = area {
             overlay
                 .set_ignore_cursor_events(!active)
@@ -479,12 +549,7 @@ pub(crate) fn live_surface(
         }
         s.board.clone()
     };
-    let first_focus = ui.focus;
-    let rendered = ui.render(&app, &bar, &board, op != "tick");
-    if window.label() == INK {
-        ui.focus = first_focus;
-    }
-    rendered
+    ui.render(&app, &bar, &board, op != "tick")
 }
 
 // Native scroll bars expose offsets without reading pixels or text. Custom
@@ -510,6 +575,11 @@ fn scroll_offset(w: WindowTarget) -> Option<(i32, i32)> {
 
 #[cfg(test)]
 #[test]
-fn live_shortcut_is_valid_and_distinct_from_escape() {
-    assert!(!crate::cu_overlay::is_esc(&shortcut()));
+fn double_space_consumes_the_pending_panel_shortcut() {
+    assert_eq!(shortcut(), "Alt+Space".parse().unwrap());
+    let mut pending = None;
+    assert!(first_space(&mut pending).is_some());
+    assert!(first_space(&mut pending).is_none());
+    assert!(pending.is_none());
+    assert!(first_space(&mut pending).is_some());
 }

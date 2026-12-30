@@ -2913,7 +2913,10 @@ pub fn run() {
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
                         if event.state() == ShortcutState::Pressed {
-                            if live::shell::hotkey(app,shortcut) {return;}
+                            if *shortcut == live::shell::shortcut() {
+                                live::shell::alt_space(app);
+                                return;
+                            }
                             if cu_overlay::is_esc(shortcut) && cu_overlay::on_esc(app) {
                                 return;
                             }
@@ -2976,7 +2979,7 @@ pub fn run() {
                 }
             }
             onboard::set_active_hotkeys(&active, &main_active);
-            live::shell::register(app.handle());
+            live::shell::register(app.handle(), &active, &main_active);
 
             // Dev builds only: keys written to $TMPDIR/rikka-debug-keys are replayed in the
             // panel ("hotkey" toggles it, "reflect" runs the memory reflection now), so UI

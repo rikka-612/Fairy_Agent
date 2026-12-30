@@ -21,7 +21,7 @@ function render(view = {}, notice = "") {
   return renderToStaticMarkup(createElement(Bar, {
     view: {session:1, activity:"waiting",objective:"",phase:null,result:"",question:"",feedback:"",
       board:{version:0,marks:[]},...view},
-    tool:null, send:async()=>{}, side:"center",focus:0,escape:0,notice,
+    tool:null, send:async()=>{}, side:"center",escape:0,notice,
   }));
 }
 it("Live can wait after an answer and escapes screen text",()=>{
@@ -61,10 +61,10 @@ it("stroke decimation preserves endpoints and positions snap to the three anchor
   assert.deepEqual([0,.5,1].map(sideFor),["left","center","right"]);
 });
 
-it("Live does not listen by default and makes continuous dictation explicit",()=>{
+it("Live shows the microphone state and partial transcript",()=>{
   const renderSpeech=(voice)=>renderToStaticMarkup(createElement(Bar,{
     view:{session:1,activity:"waiting",objective:"",phase:null,result:"",feedback:"",question:"",board:{version:0,marks:[]}},
-    tool:null,send:async()=>{},side:"center",focus:0,escape:0,voice,
+    tool:null,send:async()=>{},side:"center",escape:0,voice,
   }));
   assert.match(renderSpeech({phase:"idle"}),/开启麦克风，连续接收语音指令和对话/);
   const speaking=renderSpeech({phase:"recording",level:.65,partial:"请调整字号"});
