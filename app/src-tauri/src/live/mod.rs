@@ -583,10 +583,6 @@ pub(crate) fn step(app: &AppHandle, key: &str, label: &str, ok: Option<bool>) {
     update_run(app, key, |s| s.step(key, label, ok));
 }
 
-pub(crate) fn analysis(app: &AppHandle, key: &str, inputs: usize, message: &str) {
-    update_run(app, key, |s| s.analysis(inputs, message));
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn marks(
     app: &AppHandle,

@@ -142,7 +142,6 @@ fn preview(out: &Outcome) -> Value {
 
 // Planning owns only a model request. The desktop stays with the realtime model.
 pub(crate) struct Parallel {
-    session: Option<(AppHandle, String)>,
     request: Option<Flight>,
     pub(crate) review_plan: bool,
     takeover: Option<String>,
@@ -175,7 +174,6 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
-            session: run.operator.as_ref().map(|_| (app.clone(), run.key.clone())),
             frame: 0, inputs: 0, timeline: Timeline::new(run.started),
             last_report: None, pending_report: None,
             request: None, review_plan: false, takeover: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
@@ -266,9 +264,6 @@ impl Parallel {
             Outcome::Failed => "",
         };
         let message = decision["message"].as_str().unwrap_or(public).to_owned();
-        if let Some((app, key)) = &self.session && !message.is_empty() {
-            crate::live::analysis(app, key, self.inputs, &message);
-        }
         self.review_plan = decision["executor"] == "realtime" && decision["review_plan"] == true;
         trace.record("executor_parallel_received", json!({"age_ms":self.started.elapsed().as_millis(),
             "frame":self.frame,"based_on_inputs":self.inputs,
@@ -693,7 +688,6 @@ mod tests {
     // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
-            session: None,
             frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
             last_report: None, pending_report: None,
             draft: None, generation: 1, responsive: true, review_plan: false, takeover: None,

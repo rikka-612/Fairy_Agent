@@ -326,12 +326,6 @@ impl Session {
         }
     }
 
-    pub(super) fn analysis(&mut self, inputs: usize, message: &str) {
-        if self.running.as_ref().is_some_and(|r| r.operator) {
-            self.duo.record(json!({"依据步骤":inputs,"执行端分析":message}));
-        }
-    }
-
     pub fn finish(&mut self, run: Run, outcome: Result<String, String>) {
         if !self.matches_run(&run.key) { return; }
         self.running = None;
@@ -343,12 +337,9 @@ impl Session {
             if self.phase == Some(Phase::Paused) { self.checkpoint = checkpoint; }
             return;
         }
-        if run.operator.is_some() {
-            match &outcome {
-                Ok(text) if !text.is_empty() => self.duo.record(json!({"执行报告":text})),
-                Err(error) => self.duo.record(json!({"执行错误":error})),
-                _ => {}
-            }
+        // Model reports remain available to the caller, never as notebook evidence.
+        if run.operator.is_some() && let Err(error) = &outcome {
+            self.duo.record(json!({"执行错误":error}));
         }
         if run.operator.is_some() && run.omni && status == Phase::Done {
             self.phase = Some(status);
