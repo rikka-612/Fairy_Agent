@@ -162,12 +162,13 @@ mod tests {
         let turn = s.begin_duo();
         let msg = r#"{"forward":false,"reply":"11 分。"}"#;
         assert!(matches!(apply(&mut s, turn, "几分？", msg), Response::Reply(Some(text)) if text == "11 分。"));
-        let prior = s.duo.conversation.clone();
+        let prior = s.chat_context();
+        assert!(chat_instructions(&prior).contains("11 分。"));
         for text in ["{}", "正在尝试", "已经关了。", r#"{"reply":""}"#] {
             assert!(matches!(apply(&mut s, turn, "几分？", text), Response::Reply(None)));
             assert_eq!(s.dialogue.last_reply.as_deref(), Some("11 分。"));
             assert_eq!(s.feedback, "11 分。");
-            assert_eq!(s.duo.conversation, prior);
+            assert_eq!(s.chat_context(), prior);
             assert!(s.poll().is_none());
         }
     }
@@ -177,7 +178,7 @@ mod tests {
         let mut s = Session::new(1, "桌面".into());
         let first = s.begin_duo();
         let text = "打开画图";
-        transcript(&mut s, first, text);
+        transcript(&s, first, text);
         let request = r#"{"forward":true}"#;
         assert!(matches!(apply(&mut s, first, text, request), Response::Open(_)));
         let calls = actions(&json!([{"type":"message","content":[{"text":"switch_app \"画图\""}]}]), "ignore").unwrap().unwrap();
@@ -188,10 +189,10 @@ mod tests {
             let before = s.duo.memory();
             let turn = s.begin_duo();
             let chat = "小王，晚上吃什么？";
-            transcript(&mut s, turn, chat);
+            transcript(&s, turn, chat);
             assert!(matches!(apply(&mut s, turn, chat, "{}"), Response::Reply(None)));
             assert_eq!(s.duo.memory(), before);
-            assert!(s.duo.conversation.contains(chat));
+            assert!(!chat_instructions(&s.chat_context()).contains(chat));
             assert!(!s.duo.realtime_note().contains(chat));
             assert!(!s.executor_context(&run.key).unwrap().contains(chat));
             assert!(!s.review(&run.key, false));
@@ -199,7 +200,7 @@ mod tests {
                 assert!(matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
                 let next = s.begin_duo();
                 let original = " 对。 ";
-                transcript(&mut s, next, original);
+                transcript(&s, next, original);
                 // Assistant text cannot replace the user's words.
                 let reply = r#"{"forward":true,"reply":"模型改写","text":"改写"}"#;
                 apply(&mut s, next, original, reply);

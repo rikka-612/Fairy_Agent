@@ -7,56 +7,50 @@ mod chat;
 mod short;
 use crate::live::settings::VideoKey;
 use realtime::{DirectCall, Socket};
-use std::collections::{BTreeMap, BTreeSet};
 use tauri::AppHandle;
 use tokio::sync::oneshot;
-
-// Indices into the append-only session log. No model-authored text is a note.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    summary: BTreeSet<usize>,
-    realtime: BTreeSet<usize>,
-}
-
-type Records = BTreeMap<usize, Value>;
 
 #[derive(Default)]
 pub(in crate::live) struct Duo {
     next: u64,
-    conversation: String,
     previous_chat: Option<oneshot::Receiver<()>>,
     cancelled_through: tokio::sync::watch::Sender<u64>,
     pub(in crate::live::session) waiting: Option<oneshot::Sender<String>>,
     pub(in crate::live::session) opening: Option<u64>,
-    pub(in crate::live::session) facts: Vec<Value>,
+    summary: String,
+    pending: Vec<Value>,
+    // Positions stay absolute when a summarized prefix is dropped.
     spoken_at: usize,
-    kept: Selection,
     pub(in crate::live::session) compacted: usize,
     requested: usize,
     summarizing: bool,
 }
 
 impl Duo {
-    pub(in crate::live::session) fn record(&mut self, fact: Value) {
-        self.facts.push(fact);
+    fn through(&self) -> usize {
+        self.compacted + self.pending.len()
+    }
+
+    pub(in crate::live::session) fn record(&mut self, fact: Value) -> usize {
+        self.pending.push(fact);
+        self.through()
     }
 
     pub(in crate::live::session) fn memory(&self) -> Vec<Value> {
         self.notes(None)
     }
 
-    fn entries(&self) -> impl Iterator<Item = (usize, &Value)> {
-        self.kept.summary.iter().copied().chain(self.compacted..self.facts.len())
-            .map(|i| (i, &self.facts[i]))
-    }
-
     // Parallel analysis already has the current actions in its own timeline.
     pub(super) fn notes(&self, first_receipt: Option<usize>) -> Vec<Value> {
-        self.entries().filter(|(i, fact)| {
-            *i < self.compacted || first_receipt.is_none_or(|first| *i + 1 < first)
-                || fact.get("工具回执").is_none()
-        }).map(|(_, fact)| fact.clone()).collect()
+        let mut notes = Vec::new();
+        if !self.summary.is_empty() { notes.push(json!({"摘要":self.summary})); }
+        for (i, fact) in self.pending.iter().enumerate() {
+            if fact.get("工具回执").is_some() && first_receipt.is_some_and(|n| self.compacted + i + 1 >= n) {
+                continue;
+            }
+            notes.push(fact.clone());
+        }
+        notes
     }
 
     // The operator receives the current words separately.
@@ -65,34 +59,28 @@ impl Duo {
     }
 
     fn brief(&self, words_before: usize) -> String {
-        self.kept.realtime.iter().copied()
-            .chain((self.compacted..self.facts.len()).filter(|&i| self.facts[i].get("工具回执").is_none()))
-            .filter(|&i| i < words_before || self.facts[i].get("转交原文").is_none())
-            .map(|i| self.facts[i].to_string()).collect::<Vec<_>>().join("\n")
+        let mut note = self.summary.clone();
+        for (i, fact) in self.pending.iter().enumerate() {
+            if fact.get("工具回执").is_some() { continue; }
+            if self.compacted + i >= words_before && fact.get("转交原文").is_some() { continue; }
+            if !note.is_empty() { note.push('\n'); }
+            note.push_str(&fact.to_string());
+        }
+        note
     }
 
-    fn begin_summary(&mut self) -> Option<Records> {
-        if self.summarizing || self.requested == self.facts.len() {
-            return None;
-        }
+    fn begin_summary(&mut self) -> Option<Vec<Value>> {
+        if self.summarizing || self.requested == self.through() { return None; }
         self.summarizing = true;
-        self.requested = self.facts.len();
-        Some(self.entries().map(|(i, fact)| (i, fact.clone())).collect())
+        self.requested = self.through();
+        Some(self.memory())
     }
 
-    fn compact(&mut self, records: &Records, response: Value) -> bool {
+    fn compact(&mut self, response: Value) -> bool {
         self.summarizing = false;
-        let Ok(mut kept) = serde_json::from_value::<Selection>(response) else { return false };
-        kept.summary.extend(&kept.realtime);
-        if !kept.summary.iter().all(|i| records.contains_key(i)) { return false; }
-        // Corrections, negations and conditional wording survive even an empty selection.
-        for (&i, fact) in records {
-            if fact.get("转交原文").is_some() {
-                kept.summary.insert(i);
-                kept.realtime.insert(i);
-            }
-        }
-        self.kept = kept;
+        let Some(summary) = response["summary"].as_str() else { return false };
+        self.summary = summary.trim().to_owned();
+        self.pending.drain(..self.requested - self.compacted);
         self.compacted = self.requested;
         true
     }
@@ -106,7 +94,7 @@ pub(super) struct Turn {
 }
 
 impl Session {
-    pub(in crate::live) fn begin_summary(&mut self) -> Option<Records> {
+    pub(in crate::live) fn begin_summary(&mut self) -> Option<Vec<Value>> {
         self.duo.begin_summary()
     }
 
@@ -133,8 +121,8 @@ impl Session {
         // The last forwarded phrase may just be a correction or an answer.
         // Show it in sequence instead of labelling it as the entire goal.
         context["goal"] = Value::Null;
-        context["早先对话"] = json!(self.duo.conversation);
-        context["操作记录"] = json!(self.duo.brief(self.duo.facts.len()));
+        context["last_reply"] = json!(self.dialogue.last_reply);
+        context["操作记录"] = json!(self.duo.brief(self.duo.through()));
         context
     }
 
@@ -145,7 +133,7 @@ impl Session {
         let turn = Turn { seq: self.duo.next, first };
         if first { self.duo.opening = Some(turn.seq); }
         Trace::session(self.id).request(turn.seq).event(
-            "duo_input", json!({"first":first,"facts":self.duo.facts.len()}),
+            "duo_input", json!({"first":first,"facts":self.duo.through()}),
         );
         turn
     }
@@ -169,13 +157,10 @@ impl Session {
     }
 }
 
-pub(super) fn transcript(s: &mut Session, turn: Turn, text: &str) {
+pub(super) fn transcript(s: &Session, turn: Turn, text: &str) {
     Trace::session(s.id).request(turn.seq).record(
         "input_received", json!({"bytes":text.len(),"first":turn.first}), || json!({"text":text}),
     );
-    if turn.seq > *s.duo.cancelled_through.borrow() {
-        s.duo.conversation.push_str(&format!("输入　{text}\n"));
-    }
 }
 
 // Only Flash's decision crosses the chat boundary. The text comes from the
@@ -183,7 +168,7 @@ pub(super) fn transcript(s: &mut Session, turn: Turn, text: &str) {
 fn forward(s: &mut Session, turn: Turn, text: &str) -> Option<String> {
     if turn.seq <= *s.duo.cancelled_through.borrow() || text.trim().is_empty() { return None; }
     Trace::session(s.id).request(turn.seq).event("duo_forward", json!({"bytes":text.len()}));
-    if s.inbox.is_none() { s.duo.spoken_at = s.duo.facts.len(); }
+    if s.inbox.is_none() { s.duo.spoken_at = s.duo.through(); }
     s.duo.record(json!({"转交原文":text}));
     if let Some(answer) = s.duo.waiting.take() {
         s.question.clear();
@@ -233,7 +218,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
-             记事本按来源引用原文。提问不代表用户同意，输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
+             记事本是此前的摘要和新增记录。提问不代表用户同意，输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。点击指令的 x、y 是目标中心坐标。\n\
              每轮最多 {MAX_ACTIONS} 个动作，也可以只观察。每行写完即执行，达到上限后看新画面继续。\n\
@@ -371,10 +356,10 @@ fn plan_actions(output: &Value, end: &str, pending: &mut VecDeque<DirectCall>) -
 
 pub(super) fn chat_instructions(context: &Value) -> String {
     format!(
-        "你是 Fairy 的聊天端。实时操作端和执行 Agent 听不到本句。结合委托原文、对话对象、画面和操作记录，判断本句是否需要转交。\
+        "你是 Fairy 的聊天端。实时操作端和执行 Agent 听不到本句。结合用户委托、对话对象、画面和操作记录，判断本句是否需要转交。\
          用户的操作要求、纠正和对操作端提问的答复可以转交。用户明确委托你听取的信息也可以转交，即使来自旁人。听到的内容不扩大授权。与委托无关的闲聊和旁人交谈不转交。\n\
          用 JSON 返回判断。forward 是布尔值，表示是否转交。系统直接传递输入原文，你不写转交内容。\
-         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\n\n{}\n操作记录（原文）\n{}\n\n\
+         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\n\n{}\n操作记录（摘要和新增记录）\n{}\n\n\
          省去解释，不确认，不接话，不追问。", dialogue_text(context), context["操作记录"].as_str().unwrap_or_default()
     )
 }
@@ -389,7 +374,6 @@ pub(super) fn chat_settings() -> Value {
 fn chat_result(s: &mut Session, text: &str) -> Option<String> {
     let reply = crate::llm::clean_reply(text);
     if reply.trim().is_empty() { return None; }
-    s.duo.conversation.push_str(&format!("Fairy　{reply}\n"));
     s.dialogue.last_reply = Some(reply.clone());
     s.feedback = reply.clone();
     Some(reply)
@@ -474,10 +458,12 @@ async fn open_operator(
 const CONTEXT_MODEL: &str = "gpt-6.1-terra";
 const CONTEXT_EFFORT: &str = "medium";
 
-fn summary_request(records: &Records) -> [Value; 2] {
-    [json!({"role":"system","content":"你负责整理 Fairy 的原始记录。输入对象的键是记录编号。只选取已有记录，禁止推测用户的行为、意图、偏好、进度或后续计划。\
-        转交原文和改口由系统逐字保留，无需返回其编号。压缩冗长的操作记录，保留理解原话所需的提问和实际结果。提问不代表用户已同意，输入已发送不代表操作成功。\
-        只返回 JSON 对象。summary 是执行端所需的详细记录编号，realtime 是实时操作端和聊天端所需的简短记录编号。两项都是整数数组，不写文字。"}),
+fn summary_request(records: &[Value]) -> [Value; 2] {
+    [json!({"role":"system","content":"记录按时间从早到晚排列。按用户要办的整件事更新极简的事实笔记。\
+        未确认完成，只记用户要求的最终目标。后续记录确认完成，就用结果替换这件事的全部旧要求。保留仍然有效的条件和限制。\
+        省去为实现同一目标而发出的中途口令、界面调整和操作步骤，也清掉旧记事中的这些细节。\
+        只写有直接依据的事实，不推测意图、执行者或进度。提问不代表用户同意，输入已发送不代表操作成功。\
+        只返回 JSON 对象，summary 是更新后的完整记事字符串。"}),
      json!({"role":"user","content":serde_json::to_string(records).unwrap()})]
 }
 
@@ -485,7 +471,7 @@ fn summary_request(records: &Records) -> [Value; 2] {
 pub(in crate::live) async fn organize(
     app: AppHandle,
     session: u64,
-    mut records: Records,
+    mut records: Vec<Value>,
 ) {
     use tauri::Manager;
     let st = app.state::<crate::App>();
@@ -498,12 +484,12 @@ pub(in crate::live) async fn organize(
         let next = {
             let mut host = service.0.lock().unwrap();
             let Some(s) = host.session.as_mut().filter(|s| s.id == session) else { return };
-            let applied = s.duo.compact(&records, response.unwrap_or_default());
+            let applied = s.duo.compact(response.unwrap_or_default());
             Trace::session(session).event("duo_compact", json!({
                 "model":CONTEXT_MODEL,"effort":CONTEXT_EFFORT,"through":s.duo.requested,
-                "applied":applied, "unsummarized":s.duo.facts.len()-s.duo.compacted,
+                "applied":applied, "unsummarized":s.duo.pending.len(),
                 "input_bytes":request[1]["content"].as_str().unwrap().len(),
-                "summary_records":s.duo.kept.summary.len(),"realtime_records":s.duo.kept.realtime.len(),"duration_ms":started.elapsed().as_millis()
+                "summary_chars":s.duo.summary.chars().count(),"duration_ms":started.elapsed().as_millis()
             }));
             s.begin_summary()
         };
@@ -651,7 +637,7 @@ mod tests {
         let mut first = enqueue("a");
         let mut second = enqueue("b");
         let mut receive = |event: Value| voice.receive(&event, |turn, text| {
-            transcript(&mut s, turn, text.unwrap());
+            transcript(&s, turn, text.unwrap());
             Ok(())
         }).unwrap();
         for id in ["one", "two"] {
@@ -735,7 +721,6 @@ mod tests {
                 // Replay the historical fixture through today's notebook inputs.
                 for row in records {
                     if let Some(words) = row.get("用户原话") {
-                        d.spoken_at = d.facts.len();
                         d.record(json!({"转交原文":words}));
                     } else if let Some(receipt) = row.get("工具回执") {
                         d.record(json!({"工具回执":receipt}));
@@ -745,10 +730,10 @@ mod tests {
                 let request = summary_request(&batch);
                 let start = Instant::now();
                 let out = client.live_summary(&cfg, CONTEXT_MODEL, effort, &request).await.unwrap();
-                assert!(d.compact(&batch, out));
+                assert!(d.compact(out));
                 println!("context_eval {}", json!({"round":i,"effort":effort,"ms":start.elapsed().as_millis(),
                     "input_chars":request[1]["content"].as_str().unwrap().chars().count(),
-                    "summary":d.kept.summary,"realtime":d.kept.realtime}));
+                    "summary":d.summary}));
             }
         }
     }
@@ -885,106 +870,107 @@ mod tests {
         forward(&mut s, first, "看看画图");
         s.first_action(first, "看看画图".into(), None, Vec::new(), None);
         let original = s.begin_summary().unwrap();
-        assert_eq!(original[&0], json!({"转交原文":"看看画图"}));
+        assert_eq!(original, [json!({"转交原文":"看看画图"})]);
         assert!(s.poll().is_none());
-        assert!(s.duo.compact(&original, json!({"summary":[],"realtime":[]})));
-        assert_eq!(s.duo.memory(), vec![original[&0].clone()]);
+        assert!(s.duo.compact(json!({"summary":""})));
+        assert!(s.duo.memory().is_empty());
         assert!(s.poll().is_none());
         assert!(s.begin_summary().is_none());
         assert!(s.begin_duo().first);
     }
 
     #[test]
-    fn delayed_selection_preserves_original_words_and_the_newer_tail() {
+    fn delayed_summary_leaves_later_receipts_and_corrections_intact() {
         let mut s = Session::new(1, "桌面".into());
         let run = start(&mut s);
-        s.duo.record(json!({"工具回执":{"result":"画布 800×600"}}));
-        s.duo.record(json!({"工具回执":{"result":"点击已发送"}}));
-        let batch = s.begin_summary().unwrap();
-        s.duo.record(json!({"工具回执":{"result":"后到的回执"}}));
+        s.step(&run.key, "点击", Some(true));
+        let first = s.begin_summary().unwrap();
+        assert_eq!(first.len(), 2);
+        s.step(&run.key, "新操作", Some(true));
         let next = s.begin_duo();
-        forward(&mut s, next, "换成蓝色");
+        forward(&mut s, next, "  换成蓝色。");
         assert!(s.review(&run.key, true));
         assert!(s.begin_summary().is_none());
-        assert!(s.duo.compact(&batch, json!({"summary":[2,1,2],"realtime":[1]})));
-        assert_eq!(s.duo.compacted, 3);
-        let chat = chat_instructions(&s.chat_context());
-        assert!(chat.contains("打开画图") && chat.contains("换成蓝色") && chat.contains("画布 800×600"));
+        assert!(s.duo.compact(json!({"summary":"用户要求打开画图。"})));
+        assert_eq!(s.duo.compacted, 2);
+        assert_eq!(s.duo.pending.len(), 2);
         let service = live::Service::default();
         service.0.lock().unwrap().session = Some(s);
-        let mut state = json!({"当前操作记录数":2,"输入记录（时间正序）":[
-            {"result":"旧画面中的动作"}, {"result":"新操作"}],
-            "上次操作回执":{"tool":"click","result":"没有按下"}});
+        let mut state = json!({"当前操作记录数":2,"上次操作回执":{"tool":"click","result":"没有按下"}});
         realtime::add_user_context(&service, &run.key, &mut state);
-        let realtime = working_settings(&state, &run.goal).to_string();
-        assert!(realtime.contains("画布 800×600") && realtime.contains("换成蓝色") && realtime.contains("没有按下"));
-        for old in ["点击已发送", "后到的回执", "旧画面中的动作"] {
-            assert!(!realtime.contains(old));
-        }
-        let parallel = realtime::scene_lines(&state).join("\n");
-        assert!(parallel.contains("点击已发送") && parallel.contains("换成蓝色"));
+        assert_eq!(state["已整理操作数"], 1);
+        assert_eq!(state["当前用户原话"], "  换成蓝色。");
+        let settings = working_settings(&state, &run.goal);
+        let prompt = settings["session"]["instructions"].as_str().unwrap();
+        assert!(prompt.contains("用户要求打开画图。") && prompt.contains("没有按下"));
+        assert_eq!(prompt.matches("换成蓝色").count(), 1);
+        assert!(!state["此前记录"].to_string().contains("工具回执"));
         let mut host = service.0.lock().unwrap();
         let s = host.session.as_mut().unwrap();
-        let executor = s.executor_context(&run.key).unwrap();
-        assert!(executor.contains("点击已发送") && executor.contains("后到的回执"));
         let records = s.begin_summary().unwrap();
-        assert_eq!(records.values().collect::<Vec<_>>(), s.duo.facts.iter().collect::<Vec<_>>());
-        assert!(s.duo.compact(&records, json!({"summary":[],"realtime":[3]})));
-        assert_eq!(s.duo.realtime_note(), format!("{}\n{}", records[&0], records[&3]));
-        assert_eq!(s.duo.memory(), vec![records[&0].clone(), records[&3].clone(), records[&4].clone()]);
-        assert!(s.executor_context(&run.key).unwrap().ends_with("换成蓝色"));
+        assert_eq!(records[0]["摘要"], "用户要求打开画图。");
+        assert_eq!(records[1..], s.duo.pending);
+        assert_eq!(records[2], json!({"转交原文":"  换成蓝色。"}));
+        s.step(&run.key, "再操作", Some(true));
+        assert_eq!(s.running.as_ref().unwrap().receipts, [2, 3, 5]);
+        assert!(s.duo.compact(json!({"summary":"用户要求打开画图，换成蓝色。"})));
+        assert_eq!(s.duo.pending.len(), 1);
+        assert!(s.executor_context(&run.key).unwrap().ends_with("  换成蓝色。"));
         s.finish(run, Ok(String::new()));
         assert!(s.poll().is_none());
     }
 
     #[test]
-    fn invalid_notes_cannot_introduce_claims_or_reference_unseen_records() {
-        for response in [
-            Value::Null,
-            json!({"summary":"用户要接管鼠标","realtime":"正在等待交还"}),
-            json!({"summary":[1],"realtime":["用户已确认"]}),
-            json!({"summary":[],"realtime":[],"plan":"稍后导出"}),
-            json!({"summary":[0],"realtime":[]}),
-            json!({"summary":[],"realtime":[3]}),
-        ] {
-            let mut d = Duo::default();
-            d.record(json!({"工具回执":{"result":"早先已省略"}}));
-            d.record(json!({"工具回执":{"result":"输入已发送"}}));
-            let first = d.begin_summary().unwrap();
-            assert!(d.compact(&first, json!({"summary":[1],"realtime":[1]})));
-            d.record(json!({"工具回执":{"result":"新回执"}}));
-            let batch = d.begin_summary().unwrap();
-            assert!(d.begin_summary().is_none());
-            d.record(json!({"执行错误":"新错误"}));
-            let before = d.memory();
-            assert!(!d.compact(&batch, response));
-            assert_eq!(d.compacted, 2);
-            assert_eq!(d.memory(), before);
-            assert_eq!(d.realtime_note(), format!("{}\n{}", first[&1], d.facts[3]));
-            assert_eq!(d.begin_summary().unwrap().into_values().collect::<Vec<_>>(), before);
-        }
+    fn invalid_summary_leaves_the_note_and_unprocessed_input_intact() {
+        let mut d = Duo::default();
+        d.record(json!({"转交原文":"如果我接手就先别动。"}));
+        d.begin_summary().unwrap();
+        assert!(d.compact(json!({"summary":"用户要求在其接手时暂停。"})));
+        d.record(json!({"转交原文":"我还没接手。"}));
+        let batch = d.begin_summary().unwrap();
+        d.record(json!({"执行错误":"新错误"}));
+        assert!(!d.compact(Value::Null));
+        assert_eq!(d.compacted, 1);
+        let next = d.begin_summary().unwrap();
+        assert_eq!(next[..2], batch);
+        assert_eq!(next[2], json!({"执行错误":"新错误"}));
     }
 
     #[test]
-    fn successive_compactions_preserve_conditional_words_without_inventing_events() {
+    fn key_result_replaces_the_request_and_intermediate_details_across_tasks() {
         let mut s = Session::new(1, "桌面".into());
         let run = start(&mut s);
-        let words = ["  如果我接手，就先别动。\n", "我还没接手，改成蓝色。", "不，保留原来的颜色。"];
-        for text in words {
+        for text in ["把画图最大化", "画一棵圣诞树"] {
             let turn = s.begin_duo();
+            transcript(&s, turn, text);
             forward(&mut s, turn, text);
             assert!(s.review(&run.key, true));
-            let batch = s.begin_summary().unwrap();
-            assert!(s.duo.compact(&batch, json!({"summary":[],"realtime":[]})));
         }
-        let original = s.duo.memory();
-        assert_eq!(original.len(), 4);
-        for (record, text) in original[1..].iter().zip(words) {
-            assert_eq!(record, &json!({"转交原文":text}));
+        s.duo.record(json!({"工具回执":{"result":"输入已发送"}}));
+        s.begin_summary().unwrap();
+        let request = "用户要求在画图中画一棵圣诞树。";
+        assert!(s.duo.compact(json!({"summary":request})));
+        assert_eq!(s.duo.realtime_note(), request);
+        assert!(s.duo.pending.is_empty());
+        let evidence = json!({"工具回执":{"result":"画布上已显示完整的圣诞树。"}});
+        s.duo.record(evidence.clone());
+        assert_eq!(s.begin_summary().unwrap(), [json!({"摘要":request}), evidence]);
+        let result = "打开了画图，画了一棵圣诞树。";
+        assert!(s.duo.compact(json!({"summary":result})));
+        s.finish(run, Ok(String::new()));
+        let next = s.begin_duo();
+        let text = "打开计算器";
+        let note = forward(&mut s, next, text).unwrap();
+        assert_eq!(note, result);
+        s.first_action(next, text.into(), None, calls(), None);
+        let run = s.poll().unwrap();
+        for view in [chat_instructions(&s.chat_context()), s.duo.realtime_note(),
+            s.executor_context(&run.key).unwrap(), json!(s.begin_summary().unwrap()).to_string()] {
+            assert!(view.contains(result));
+            for obsolete in [request, "最大化", "输入已发送", "画布上已显示"] {
+                assert!(!view.contains(obsolete), "{view}");
+            }
         }
-        assert_eq!(s.duo.realtime_note(), original[..3].iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
-        assert_eq!(s.goal, words[2]);
-        assert!(s.begin_summary().is_none());
     }
 
     #[test]

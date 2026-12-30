@@ -318,8 +318,8 @@ impl Session {
             if !label.is_empty() { self.last_step = label.into(); }
             if let Some(ok) = result {
                 if let Some(run) = self.running.as_mut().filter(|r| r.operator) {
-                    self.duo.record(json!({"工具回执":self.checkpoint.receipt()}));
-                    run.receipts.push(self.duo.facts.len());
+                    let position = self.duo.record(json!({"工具回执":self.checkpoint.receipt()}));
+                    run.receipts.push(position);
                 }
                 self.last_step.push_str(if ok { "（工具返回成功）" } else { "（未确认）" });
             }
