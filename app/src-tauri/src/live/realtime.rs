@@ -1147,6 +1147,7 @@ impl DirectPlan {
     fn next_call(&mut self, operator: bool) -> Option<DirectCall> {
         let call = self.calls.pop_front()?;
         if operator && self.previous.as_ref().is_some_and(|(name, args)| *name == call.name && *args == call.args) {
+            self.previous = None;
             self.calls.clear();
             self.truncated = true;
             return None;
@@ -2125,6 +2126,20 @@ mod tests {
     }
 
     #[test]
+    fn qwen_allows_the_same_action_after_one_truncated_turn() {
+        let mut plan = DirectPlan::default();
+        for allowed in [true, false, true, false] {
+            plan.calls.push_back(DirectCall::new("press_key", json!({"key":"F5"})));
+            let call = plan.next_call(true);
+            assert_eq!(call.is_some(), allowed);
+            if let Some(call) = call { plan.previous = Some((call.name, call.args)); }
+            let mut state = json!({});
+            plan.review(&mut state);
+            assert_eq!(state["重复操作已截断"] == true, !allowed);
+        }
+    }
+
+    #[test]
     fn qwen_checks_exact_actions_across_frames_and_leaves_other_inputs_alone() {
         let mut plan = DirectPlan::default();
         for (name, args) in [
@@ -2137,9 +2152,6 @@ mod tests {
             plan.calls.push_back(DirectCall::new(name, args.clone()));
             let first = plan.next_call(true).unwrap();
             plan.previous = Some((first.name, first.args));
-            plan.calls.push_back(DirectCall::new(name, args.clone()));
-            assert!(plan.next_call(true).is_none());
-            plan.review(&mut json!({}));
             plan.calls.push_back(DirectCall::new(name, args));
             assert!(plan.next_call(false).is_some());
         }
