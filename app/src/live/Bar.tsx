@@ -106,12 +106,16 @@ export default function Bar({view, tool, send, side, resize, focus, escape, noti
     observer.observe(wrap.current!);
     return ()=>observer.disconnect();
   },[resize,place]);
+  // Listening temporarily hides feedback. Returning to idle isn't a new reply.
   useEffect(()=>{
     show(true); showMore(false);
-    if (!message || question || error || notice || message === view.result) return;
+    if (!reply || view.question || error || notice || reply === view.result) return;
     const timer = window.setTimeout(()=>show(false), 7000);
     return ()=>clearTimeout(timer);
-  },[message, question, error, notice, view.result]);
+  },[reply, view.question, error, notice, view.result]);
+  useEffect(()=>{
+    if (!message) { show(false); showMore(false); }
+  },[message]);
   const lastFocus=useRef(0);
   useEffect(()=>{
     if (focus !== lastFocus.current) { lastFocus.current=focus; compose(); }

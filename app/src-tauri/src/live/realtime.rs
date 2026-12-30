@@ -241,6 +241,35 @@ impl Socket {
         }
     }
 
+    pub(super) async fn send_audio_frame(&mut self, audio: &Value, frame: &str) -> Result<(), String> {
+        use futures_util::SinkExt;
+        let image = json!({"type":"input_image_buffer.append","image":frame});
+        if self.gemini.is_some() {
+            self.send_event(audio).await?;
+            return self.send_event(&image).await;
+        }
+        // Flush the two Qwen messages together so capture and encoding cannot
+        // straddle a server-side audio commit.
+        let image = Message::Text(image.to_string());
+        self.ws.feed(Message::Text(audio.to_string())).await.map_err(|e| e.to_string())?;
+        self.ws.send(image).await.map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn microphone_event(&mut self, log: crate::live::Trace<'_>, recording: &str) -> Result<Value, String> {
+        loop {
+            let event = self.next().await?;
+            // A frame already in flight can still cross a VAD commit. Qwen
+            // rejects just that frame and continues the same audio stream.
+            if self.gemini.is_none() && event["type"] == "error"
+                && event["error"]["message"] == "Error append image before append audio."
+            {
+                log.event("omni_frame_rejected", json!({"recording":recording,"error":event["error"]}));
+                continue;
+            }
+            return Ok(event);
+        }
+    }
+
     async fn update_visual(&mut self, settings: &Value) -> Result<bool, String> {
         let mut instructions = settings["session"]["instructions"].as_str().unwrap().to_owned();
         instructions.push_str(&self.frame_notices);
@@ -1818,6 +1847,34 @@ mod tests {
         use futures_util::StreamExt;
         let msg = api.next().await.unwrap().unwrap();
         serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn microphone_frames_follow_fresh_audio_without_a_manual_commit() {
+        let (mut socket, mut api) = visual_pair(false).await;
+        for (audio, frame) in [("first", "before"), ("second", "after")] {
+            let packet = json!({"type":"input_audio_buffer.append","audio":audio});
+            socket.send_audio_frame(&packet, frame).await.unwrap();
+            assert_eq!(read_event(&mut api).await, packet);
+            assert_eq!(read_event(&mut api).await, json!({"type":"input_image_buffer.append","image":frame}));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_vad_frame_keeps_the_mic_open_and_other_errors_visible() {
+        use futures_util::SinkExt;
+        let (mut socket, mut api) = visual_pair(false).await;
+        let rejected = json!({"type":"error","error":{"type":"invalid_request_error",
+            "message":"Error append image before append audio."}});
+        let next = json!({"type":"input_audio_buffer.speech_started","item_id":"next"});
+        let other = json!({"type":"error","error":{"type":"invalid_request_error","message":"Invalid session"}});
+        for event in [&rejected, &next, &other, &rejected] {
+            api.send(Message::Text(event.to_string())).await.unwrap();
+        }
+        let log = crate::live::Trace::default();
+        assert_eq!(socket.microphone_event(log, "mic").await.unwrap(), next);
+        assert_eq!(socket.microphone_event(log, "mic").await.unwrap(), other);
+        assert_eq!(socket.next().await.unwrap(), rejected);
     }
 
     #[tokio::test]

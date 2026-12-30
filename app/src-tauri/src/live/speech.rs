@@ -581,7 +581,7 @@ pub(crate) async fn omni(
                 socket.send_event(&receipt).await?;
                 continue;
             }
-            msg = socket.next() => msg?,
+            msg = socket.microphone_event(log, id) => msg?,
             packet = audio.recv(), if ready && !closing => {
                 let pcm = match packet {
                     Some(pcm) => pcm,
@@ -594,9 +594,10 @@ pub(crate) async fn omni(
                     }
                 };
                 let audio_event = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(&pcm)});
-                socket.send_event(&audio_event).await?;
                 #[cfg(any(windows, target_os = "macos"))]
-                let stream_frames = if duo.is_some() { !closing } else { turn.speaking };
+                // Server VAD commits audio and images together. Keep the mic running
+                // between turns, but defer the next idle frame until the reply ends.
+                let stream_frames = if duo.is_some() { !closing && can_update } else { turn.speaking };
                 #[cfg(any(windows, target_os = "macos"))]
                 if stream_frames && Instant::now() >= next_frame {
                     let started = Instant::now();
@@ -609,8 +610,25 @@ pub(crate) async fn omni(
                         let (image, original) = vision.as_ref().ok_or("画面采集未启动")?.speech_frame(w, duo.is_some())?;
                         Ok::<_, String>((w, image, original))
                     })();
-                    let (w, frame, original) = match attempt {
-                        Ok(frame) => frame,
+                    if duo.is_none() && attempt.is_ok() { next_frame = Instant::now() + std::time::Duration::from_secs(1); }
+                    match attempt {
+                        Ok((w, frame, original)) if duo.is_some() || frame != last_frame || turn.target != Some(w) => {
+                            let capture_ms = started.elapsed().as_millis();
+                            socket.send_audio_frame(&audio_event, &frame).await?;
+                            turn.frames_sent += 1;
+                            log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),"speaking":turn.speaking,
+                                "target":trace::window(Some(w)),"dimensions":original.dimensions(),
+                                "capture_ms":capture_ms,"send_ms":started.elapsed().as_millis()-capture_ms}));
+                            if duo.is_none() {
+                                last_frame = frame;
+                                turn.frame = Some(original);
+                                turn.target = Some(w);
+                            }
+                            continue;
+                        }
+                        Ok(_) => {
+                            *turn.frame_skips.entry("画面未变化".into()).or_default() += 1;
+                        }
                         Err(reason) => {
                             let count = turn.frame_skips.entry(reason.clone()).or_default();
                             *count += 1;
@@ -619,27 +637,10 @@ pub(crate) async fn omni(
                                     "reason":reason,"capture_ms":started.elapsed().as_millis(),
                                     "vision":vision.as_ref().map(|v|v.status(front))}));
                             }
-                            continue;
                         }
-                    };
-                    if duo.is_none() { next_frame = Instant::now() + std::time::Duration::from_secs(1); }
-                    if duo.is_some() || frame != last_frame || turn.target != Some(w) {
-                        let capture_ms = started.elapsed().as_millis();
-                        let image_event = json!({"type":"input_image_buffer.append","image":frame});
-                        socket.send_event(&image_event).await?;
-                        turn.frames_sent += 1;
-                        log.event("omni_frame",json!({"item":turn.item,"index":turn.frames_sent,"bytes":frame.len(),"speaking":turn.speaking,
-                            "target":trace::window(Some(w)),"dimensions":original.dimensions(),
-                            "capture_ms":capture_ms,"send_ms":started.elapsed().as_millis()-capture_ms}));
-                        if duo.is_none() {
-                            last_frame = frame;
-                            turn.frame = Some(original);
-                            turn.target = Some(w);
-                        }
-                    } else {
-                        *turn.frame_skips.entry("画面未变化".into()).or_default() += 1;
                     }
                 }
+                socket.send_event(&audio_event).await?;
                 continue;
             }
         };
