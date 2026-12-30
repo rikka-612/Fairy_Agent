@@ -5,7 +5,7 @@ use crate::computer::OmniDesktop;
 use tauri::Manager;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
-use super::duo::{Command, Lines, MAX_ACTIONS};
+use super::duo::{Command, Lines, MAX_ACTIONS, NOTEBOOK};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
@@ -1041,16 +1041,12 @@ pub(crate) fn goal_line(goal: &str) -> String {
     format!("{GOAL}　{goal}")
 }
 
-pub(crate) fn summarized_steps(state: &Value) -> usize {
-    state["已整理操作数"].as_u64().unwrap_or(0) as usize
-}
-
 pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
     let goal = state[GOAL].as_str().unwrap_or_default();
     let turns = state["用户原话（时间正序）"].as_array().map_or(&[][..], Vec::as_slice);
     let mut lines = user_lines(turns, goal);
     if let Some(prior) = state.get("此前记录") {
-        lines.push(format!("记事本　{prior}"));
+        lines.push(format!("{NOTEBOOK}　{prior}"));
         lines.push(format!("当前用户原话　{}", state["当前用户原话"].as_str().unwrap_or(goal)));
     } else {
         lines.push(goal_line(goal));
@@ -1060,7 +1056,7 @@ pub(crate) fn scene_lines(state: &Value) -> Vec<String> {
         lines.push(format!("当前窗口　{}", window_label(window)));
         if let Some(tabs) = window["tabs"].as_str() { lines.push(tabs.to_owned()); }
     }
-    if state["当前操作记录数"] == summarized_steps(state) && state["上次操作回执"].is_object() {
+    if state["当前操作记录数"] == 0 && state["上次操作回执"].is_object() {
         lines.push(format!("此前操作　{}", action_line(&state["上次操作回执"])));
     }
     lines

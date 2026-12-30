@@ -283,7 +283,7 @@ impl Session {
 
     pub(super) fn executor_context(&self, key: &str) -> Option<String> {
         self.running.as_ref().filter(|r| r.key == key && r.operator)?;
-        Some(format!("记事本　{}\n当前用户原话　{}", json!(self.duo.memory()), self.goal))
+        Some(format!("{}　{}\n当前用户原话　{}", speech::duo::NOTEBOOK, json!(self.duo.memory()), self.goal))
     }
 
     // A new utterance is consumed either here by the current writer or by
@@ -337,13 +337,15 @@ impl Session {
             if self.phase == Some(Phase::Paused) { self.checkpoint = checkpoint; }
             return;
         }
-        // Model reports remain available to the caller, never as notebook evidence.
         if run.operator.is_some() && let Err(error) = &outcome {
             self.duo.record(json!({"执行错误":error}));
         }
-        if run.operator.is_some() && run.omni && status == Phase::Done {
-            self.phase = Some(status);
-            return;
+        if run.operator.is_some() && status == Phase::Done {
+            self.duo.record(json!({"完成通知":{"本轮最后一句原话":self.goal}}));
+            if run.omni {
+                self.phase = Some(status);
+                return;
+            }
         }
         let text = checkpoint.question.take().unwrap_or_else(|| outcome.unwrap_or_else(|error| error));
         self.phase = Some(status);

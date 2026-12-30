@@ -10,6 +10,8 @@ use realtime::{DirectCall, Socket};
 use tauri::AppHandle;
 use tokio::sync::oneshot;
 
+pub(in crate::live::session) const NOTEBOOK: &str = "记事本（记录过去发生的事，不代表用户当前的要求）";
+
 #[derive(Default)]
 pub(in crate::live) struct Duo {
     next: u64,
@@ -218,7 +220,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
-             记事本是此前的摘要和新增记录。提问不代表用户同意，输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
+             提问不代表用户同意，输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。点击指令的 x、y 是目标中心坐标。\n\
              每轮最多 {MAX_ACTIONS} 个动作，也可以只观察。每行写完即执行，达到上限后看新画面继续。\n\
@@ -229,7 +231,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
 }
 
 pub(super) fn first_settings(context: &Value, note: &str) -> Value {
-    let mut lines = vec![format!("记事本　{note}")];
+    let mut lines = vec![format!("{NOTEBOOK}　{note}")];
     if let Some(front) = context["foreground"].as_str() {
         lines.push(format!("当前窗口　{front}"));
     }
@@ -240,7 +242,7 @@ pub(super) fn first_settings(context: &Value, note: &str) -> Value {
 pub(super) fn working_settings(state: &Value, goal: &str) -> Value {
     let words = state["当前用户原话"].as_str().unwrap_or(goal);
     let mut lines = vec![
-        format!("记事本　{}", state["现场摘要"].as_str().unwrap_or_default()),
+        format!("{NOTEBOOK}　{}", state["现场摘要"].as_str().unwrap_or_default()),
         format!("当前用户原话　{words}"),
         format!("当前窗口　{}", state["当前前台窗口"]),
     ];
@@ -359,7 +361,7 @@ pub(super) fn chat_instructions(context: &Value) -> String {
         "你是 Fairy 的聊天端。实时操作端和执行 Agent 听不到本句。结合用户委托、对话对象、画面和操作记录，判断本句是否需要转交。\
          用户的操作要求、纠正和对操作端提问的答复可以转交。用户明确委托你听取的信息也可以转交，即使来自旁人。听到的内容不扩大授权。与委托无关的闲聊和旁人交谈不转交。\n\
          用 JSON 返回判断。forward 是布尔值，表示是否转交。系统直接传递输入原文，你不写转交内容。\
-         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\n\n{}\n操作记录（摘要和新增记录）\n{}\n\n\
+         reply 只用于极简回答本句明确向你提出的问题，其他时候留空。进展以实际回执为准。\n\n{}\n{NOTEBOOK}\n{}\n\n\
          省去解释，不确认，不接话，不追问。", dialogue_text(context), context["操作记录"].as_str().unwrap_or_default()
     )
 }
@@ -459,8 +461,10 @@ const CONTEXT_MODEL: &str = "gpt-6.1-terra";
 const CONTEXT_EFFORT: &str = "medium";
 
 fn summary_request(records: &[Value]) -> [Value; 2] {
-    [json!({"role":"system","content":"记录按时间从早到晚排列。按用户要办的整件事更新极简的事实笔记。\
-        未确认完成，只记用户要求的最终目标。后续记录确认完成，就用结果替换这件事的全部旧要求。保留仍然有效的条件和限制。\
+    [json!({"role":"system","content":"记录按时间从早到晚排列。记事本记录过去发生的事，不代表用户当前的要求。\
+        每件事分别用“用户曾要求……”简记最终目标，不写“未完成”“尚未确认”等状态。\
+        完成通知表示其中原话对应的整件事已完成。收到通知或确认结果后，只把这件事改记为“已完成……”，保留其他要求。\
+        保留仍然有效的条件和限制。\
         省去为实现同一目标而发出的中途口令、界面调整和操作步骤，也清掉旧记事中的这些细节。\
         只写有直接依据的事实，不推测意图、执行者或进度。提问不代表用户同意，输入已发送不代表操作成功。\
         只返回 JSON 对象，summary 是更新后的完整记事字符串。"}),
@@ -724,6 +728,8 @@ mod tests {
                         d.record(json!({"转交原文":words}));
                     } else if let Some(receipt) = row.get("工具回执") {
                         d.record(json!({"工具回执":receipt}));
+                    } else if let Some(done) = row.get("完成通知") {
+                        d.record(json!({"完成通知":done}));
                     }
                 }
                 let batch = d.begin_summary().unwrap();
@@ -861,6 +867,45 @@ mod tests {
         s.finish(run, Err("已停止".into()));
         assert!(s.poll().is_none());
         assert_eq!(s.view().phase, Some(Phase::Cancelled));
+        assert!(!s.duo.memory().iter().any(|r| r.get("完成通知").is_some()));
+    }
+
+    #[test]
+    fn both_writers_notify_the_notebook_after_a_correction_even_during_compaction() {
+        for omni in [true, false] {
+            let mut s = Session::new(1, "桌面".into());
+            let mut run = start(&mut s);
+            run.omni = omni;
+            let correction = s.begin_duo();
+            forward(&mut s, correction, "改成打开计算器");
+            assert!(s.review(&run.key, true));
+            s.begin_summary().unwrap();
+            let next = s.begin_duo();
+            forward(&mut s, next, "打开相册");
+            s.finish(run, Ok(if omni { String::new() } else { "执行端的回复".into() }));
+            let done = json!({"完成通知":{"本轮最后一句原话":"改成打开计算器"}});
+            assert_eq!(s.duo.pending.last(), Some(&done));
+            assert!(s.duo.compact(json!({"summary":"用户曾要求打开计算器。"})));
+            assert_eq!(s.begin_summary().unwrap(), [
+                json!({"摘要":"用户曾要求打开计算器。"}), json!({"转交原文":"打开相册"}), done,
+            ]);
+            let run = s.poll().unwrap();
+            assert_eq!(run.goal, "打开相册");
+            assert!(s.executor_context(&run.key).unwrap().ends_with("当前用户原话　打开相册"));
+        }
+    }
+
+    #[test]
+    fn a_question_or_error_does_not_complete_a_request() {
+        let mut s = Session::new(1, "桌面".into());
+        let mut run = start(&mut s);
+        run.checkpoint.question = Some("使用哪个文件？".into());
+        s.finish(run, Ok("使用哪个文件？".into()));
+        let run = start(&mut s);
+        s.finish(run, Err("窗口已关闭".into()));
+        let notes = s.duo.memory();
+        assert!(!notes.iter().any(|r| r.get("完成通知").is_some()));
+        assert_eq!(notes.last().unwrap()["执行错误"], "窗口已关闭");
     }
 
     #[test]
@@ -946,31 +991,34 @@ mod tests {
             forward(&mut s, turn, text);
             assert!(s.review(&run.key, true));
         }
-        s.duo.record(json!({"工具回执":{"result":"输入已发送"}}));
+        s.duo.record(json!({"工具回执":{"result":"画笔输入已发送"}}));
         s.begin_summary().unwrap();
-        let request = "用户要求在画图中画一棵圣诞树。";
+        let request = "用户曾要求在画图中画一棵圣诞树。";
         assert!(s.duo.compact(json!({"summary":request})));
         assert_eq!(s.duo.realtime_note(), request);
         assert!(s.duo.pending.is_empty());
-        let evidence = json!({"工具回执":{"result":"画布上已显示完整的圣诞树。"}});
-        s.duo.record(evidence.clone());
-        assert_eq!(s.begin_summary().unwrap(), [json!({"摘要":request}), evidence]);
-        let result = "打开了画图，画了一棵圣诞树。";
-        assert!(s.duo.compact(json!({"summary":result})));
         s.finish(run, Ok(String::new()));
+        assert_eq!(s.begin_summary().unwrap(), [
+            json!({"摘要":request}), json!({"完成通知":{"本轮最后一句原话":"画一棵圣诞树"}}),
+        ]);
+        let result = "已完成在画图中绘制圣诞树。";
+        assert!(s.duo.compact(json!({"summary":result})));
         let next = s.begin_duo();
         let text = "打开计算器";
         let note = forward(&mut s, next, text).unwrap();
         assert_eq!(note, result);
         s.first_action(next, text.into(), None, calls(), None);
         let run = s.poll().unwrap();
-        for view in [chat_instructions(&s.chat_context()), s.duo.realtime_note(),
-            s.executor_context(&run.key).unwrap(), json!(s.begin_summary().unwrap()).to_string()] {
+        for view in [chat_instructions(&s.chat_context()), first_settings(&json!({}), &note).to_string(),
+            working_settings(&json!({"现场摘要":s.duo.realtime_note()}), text).to_string(),
+            s.executor_context(&run.key).unwrap()] {
+            assert!(view.contains(NOTEBOOK));
             assert!(view.contains(result));
-            for obsolete in [request, "最大化", "输入已发送", "画布上已显示"] {
+            for obsolete in [request, "把画图最大化", "画笔输入已发送", "完成通知"] {
                 assert!(!view.contains(obsolete), "{view}");
             }
         }
+        assert_eq!(s.begin_summary().unwrap()[0], json!({"摘要": result}));
     }
 
     #[test]

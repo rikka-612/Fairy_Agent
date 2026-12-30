@@ -46,6 +46,14 @@ const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在�
 
 const AUTO_PROGRESS: &str = "新操作或进度变化会触发后续分析。";
 
+fn collaboration(qwen: bool) -> String {
+    let mut prompt = COLLABORATION.to_owned();
+    if qwen {
+        prompt.push_str("\n实时模型是千问。除非任务特别依赖实时反应，一旦你判断千问连续做错了三个操作，立即用 decide_execution 选择 executor 接手。");
+    }
+    prompt
+}
+
 fn decide_execution() -> Value {
     json!({"type":"function","function":{
         "name":"decide_execution","description":"决定由谁执行剩余任务，分别说明选择理由和协作事项。",
@@ -99,6 +107,9 @@ impl Timeline {
         let since = self.last_sent_ms.map(|t| format!("，距上次输入 {:.1} 秒", (ms - t) as f64 / 1000.0)).unwrap_or_default();
         lines.push(format!("执行记录　已用 {:.1} 秒{since}", ms as f64 / 1000.0));
         let inputs = &state["输入记录（时间正序）"];
+        // Keep the last three actions visible even after the notebook compacts them.
+        let summarized = state["已整理操作数"].as_u64().unwrap_or(0) as usize;
+        let omit = summarized.min(inputs.as_array().map_or(0, Vec::len).saturating_sub(3));
         for group in self.events.chunk_by(|a,b| a["事件"] == "报告进度" && b["事件"] == "报告进度") {
             let first = &group[0];
             let seconds = |event: &Value| event["毫秒"].as_u64().unwrap() as f64 / 1000.0;
@@ -107,7 +118,7 @@ impl Timeline {
             match event {
                 "输入已发送" | "输入未发送" => {
                     let n = first["操作记录数"].as_u64().unwrap() as usize;
-                    if n <= realtime::summarized_steps(state) { continue; }
+                    if n <= omit { continue; }
                     lines.push(format!("{start:.1} 秒　第 {n} 步　{}", realtime::action_line(&inputs[n-1])));
                 }
                 "报告进度" if group.len() > 1 => {
@@ -142,6 +153,7 @@ fn preview(out: &Outcome) -> Value {
 
 // Planning owns only a model request. The desktop stays with the realtime model.
 pub(crate) struct Parallel {
+    collaboration: String,
     request: Option<Flight>,
     pub(crate) review_plan: bool,
     takeover: Option<String>,
@@ -174,6 +186,7 @@ impl Parallel {
     pub fn start(app: &AppHandle, run: &crate::live::Run, current: &str, image: Option<&str>) -> Self {
         let checkpoint = &run.checkpoint;
         let mut plan = Self {
+            collaboration: collaboration(run.operator.is_some()),
             frame: 0, inputs: 0, timeline: Timeline::new(run.started),
             last_report: None, pending_report: None,
             request: None, review_plan: false, takeover: None, next_frame: false, questions: Vec::new(), sent: 0, draft: None,
@@ -201,11 +214,11 @@ impl Parallel {
         }
         let mut menu = live_context::menu(&mut tools, &checkpoint.loaded_tools);
         menu.as_array_mut().unwrap().push(decide_execution());
-        let mut prompt = format!("{COLLABORATION}\n{AUTO_PROGRESS}\n\
+        let mut prompt = format!("{}\n{AUTO_PROGRESS}\n\
             这一轮要一并提交两部分工具调用：decide_execution 提交分工，实际桌面工具调用预写操作。请现在就预写能确定的一步或多步，和 decide_execution 放在同一条响应里，不用等交接。message 只用于文字沟通。\n\
             {origin}实时模型能看到公开建议。预写留在框架内，不改变操作权。\
             交接时框架会自动读取最新窗口画面和控件。\
-            接手时能与回执衔接的预写步骤可直接执行，其余作为参考。");
+            接手时能与回执衔接的预写步骤可直接执行，其余作为参考。", plan.collaboration);
         #[cfg(windows)]
         if let Some(limit) = super::cursor_constraint() { prompt.push_str(&format!("\n{limit}")); }
         if image.is_some() { prompt.push_str("\n附图为本轮操作前的窗口画面。"); }
@@ -323,7 +336,7 @@ impl Parallel {
     pub(crate) fn share(&mut self, app: &AppHandle, key: &str, state: &mut Value, image: &str, frame: usize) {
         if self.follow_up(state, frame) {
             let input = vec![
-                json!({"role":"system","content":format!("{COLLABORATION}\n本轮只分析和分工。{AUTO_PROGRESS}私密内容不外传。输入已发送不代表界面已改变。")}),
+                json!({"role":"system","content":format!("{}\n本轮只分析和分工。{AUTO_PROGRESS}私密内容不外传。输入已发送不代表界面已改变。", self.collaboration)}),
                 self.timeline.decision_message(state, image),
             ];
             self.started = Instant::now();
@@ -688,6 +701,7 @@ mod tests {
     // On the current-thread runtime this job cannot finish before the test yields.
     fn pending_draft(destination: Option<&str>, out: Outcome) -> Parallel {
         Parallel {
+            collaboration: collaboration(true),
             frame: 0, inputs: 0, timeline: Timeline::new(Instant::now()),
             last_report: None, pending_report: None,
             draft: None, generation: 1, responsive: true, review_plan: false, takeover: None,
@@ -880,6 +894,31 @@ mod tests {
         assert_eq!(text.matches("双击 (80, 190)").count(), 1);
         assert_eq!(text.matches("control 追踪落点 (108.34, 257.77)").count(), 1);
         assert_eq!(text.matches("template 追踪落点 (108.34, 257.77)").count(), 1);
+    }
+
+    #[test]
+    fn qwen_handoff_keeps_three_recent_actions_visible_after_compaction() {
+        assert!(collaboration(true).contains("千问连续做错了三个操作"));
+        assert_eq!(collaboration(false), COLLABORATION);
+        let mut timeline = Timeline::new(Instant::now());
+        let mut inputs = vec![];
+        for n in 1..=5 {
+            timeline.input(n, n, true);
+            inputs.push(json!({"tool":"click","args":{"x": n,"y": 30},"ok":true}));
+        }
+        let mut state = json!({
+            "此前记录":[{"摘要":"用户曾要求换装。"}], "当前用户原话":"查看商店",
+            "输入记录（时间正序）":inputs, "当前操作记录数":5, "上次操作回执":inputs[4],
+        });
+        for (summarized, first) in [(0, 1), (1, 2), (5, 3)] {
+            state["已整理操作数"] = json!(summarized);
+            let message = timeline.decision_message(&state, "YWJj");
+            let text = message["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("不代表用户当前的要求") && text.contains("当前用户原话　查看商店"));
+            for n in 1..=5 {
+                assert_eq!(text.matches(&format!("单击 ({n}, 30)")).count(), usize::from(n >= first));
+            }
+        }
     }
 
     #[tokio::test]
