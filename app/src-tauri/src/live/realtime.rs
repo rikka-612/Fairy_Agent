@@ -46,8 +46,8 @@ pub(super) async fn connect(credential: &VideoKey) -> Result<Socket, String> {
     Ok(Socket { ws, isolated: false, items: Vec::new(), gemini: (credential.model == Video::Gemini).then(Gemini::default), visual_context: None, frame_id: None, frame_notices: String::new() })
 }
 
-// Only the handshake overlaps desktop input. Instructions and pixels still
-// belong to the foreground window observed after the action has finished.
+// A connection being opened or draining a previous response. Dropping the
+// Live task also stops the handshake or reader.
 pub(crate) struct VisualConnection<'a> {
     token: &'a VideoKey,
     task: tokio::task::JoinHandle<Result<Socket, String>>,
@@ -63,6 +63,17 @@ pub(crate) fn continuing(token: &VideoKey, mut socket: Socket) -> VisualConnecti
     // with the first frame. A plan interruption can change them again.
     socket.visual_context = None;
     VisualConnection { token, task: tokio::spawn(async move { Ok(socket) }) }
+}
+
+impl VisualConnection<'_> {
+    async fn ready(&mut self) -> Result<Socket, String> {
+        (&mut self.task).await.map_err(|e| e.to_string())?
+    }
+
+    fn try_ready(&mut self) -> Option<Result<Socket, String>> {
+        use futures_util::FutureExt;
+        self.ready().now_or_never()
+    }
 }
 
 impl Drop for VisualConnection<'_> {
@@ -244,7 +255,9 @@ impl Socket {
                 return Err("Gemini Live 初始化未完成".into());
             }
         } else {
-            self.write(settings).await?;
+            let mut update = settings.clone();
+            update["session"]["instructions"] = json!(instructions);
+            self.write(&update).await?;
         }
         self.visual_context = Some((instructions, tools.clone()));
         Ok(true)
@@ -318,8 +331,7 @@ impl Socket {
         }
     }
 
-    // Keep reading while the desktop is busy clicking or waiting. A cancelled
-    // response owns its socket until it is dropped; no late delta can escape.
+    // Keep reading while the desktop executes the streamed actions.
     pub(super) fn actions(mut self, end: &'static str, record: impl FnOnce(&Value) + Send + 'static) -> ActionStream {
         let (tx, rx) = mpsc::unbounded_channel();
         let (updates, mut settings) = mpsc::unbounded_channel();
@@ -333,29 +345,37 @@ impl Socket {
                         continue;
                     }
                 };
-                if event["type"] == "response.done" {
+                let done = event["type"] == "response.done";
+                if done && event["response"]["status"] != "completed" {
                     record(&event["response"]);
-                    if event["response"]["status"] != "completed" {
-                        return Err(format!("操作模型响应失败：{}", event["response"]["status"]));
-                    }
-                    for step in lines.feed(&event, end)? { let _ = tx.send(step); }
-                    self.frame_notices.clear();
-                    return Ok(Some(self));
+                    return Err(format!("操作模型响应失败：{}", event["response"]["status"]));
                 }
                 let steps = match lines.feed(&event, end) {
                     Ok(steps) => steps,
                     Err(error) => {
                         record(&json!({"status":"parse_error","output":[event]}));
-                        return Err(error);
+                        // Only an active task has a next frame for the error receipt.
+                        if end == "ignore" { return Err(error); }
+                        if !done { self.visual_response().await?; }
+                        self.frame_notices = format!("\n上轮指令解析错误　{error}");
+                        return Ok(self);
                     }
                 };
                 let next = matches!(steps.last(), Some(Command::Next));
                 for step in steps { let _ = tx.send(step); }
+                if done {
+                    record(&event["response"]);
+                    self.frame_notices.clear();
+                    return Ok(self);
+                }
                 if next || lines.full() {
                     self.write(&json!({"type":"response.cancel"})).await?;
                     let status = if next { "next_turn" } else { "action_limit" };
                     record(&json!({"status":status,"output":[{"type":"message","content":[{"text":lines.text()}]}]}));
-                    return Ok(None);
+                    // Discard late text through response.done, keeping the item IDs
+                    // so manual_turn can clear this turn before reusing the socket.
+                    self.visual_response().await?;
+                    return Ok(self);
                 }
             }
         });
@@ -540,7 +560,7 @@ pub(crate) fn delegation(args: &Value) -> Result<(&str, DirectCall), String> {
 
 pub(crate) struct ActionStream {
     rx: mpsc::UnboundedReceiver<Command>,
-    task: Option<tokio::task::JoinHandle<Result<Option<Socket>, String>>>,
+    task: Option<tokio::task::JoinHandle<Result<Socket, String>>>,
     updates: mpsc::UnboundedSender<Value>,
     pub(crate) socket: Option<Socket>,
     #[cfg(any(windows, target_os = "macos"))]
@@ -548,10 +568,16 @@ pub(crate) struct ActionStream {
 }
 
 impl ActionStream {
+    // Drop the old command receiver immediately. The reader still owns its socket
+    // through response.done and can clear this turn's item IDs on subsequent use.
+    fn drain(mut self, token: &VideoKey) -> VisualConnection<'_> {
+        VisualConnection { token, task: self.task.take().unwrap() }
+    }
+
     pub(super) async fn next(&mut self) -> Result<Option<Command>, String> {
         if let Some(command) = self.rx.recv().await { return Ok(Some(command)); }
         if let Some(task) = &mut self.task {
-            self.socket = task.await.map_err(|e| e.to_string())??;
+            self.socket = Some(task.await.map_err(|e| e.to_string())??);
             self.task = None;
         }
         Ok(None)
@@ -1096,8 +1122,10 @@ impl DirectPlan {
     pub(crate) async fn drive(&mut self, app: &tauri::AppHandle, key: &str,
         stop: &std::sync::Arc<std::sync::atomic::AtomicBool>, goal: &str,
         desktop: &mut OmniDesktop<'_>, frame: usize, mut stream: Option<&mut ActionStream>,
-        mut context: Option<(&mut Value, &str)>) -> Result<Option<Report>, String> {
+        mut context: Option<(&mut Value, &str)>, refresh: impl Future<Output = ()>) -> Result<Option<Report>, String> {
         use crate::{computer::until_stopped, live};
+        tokio::pin!(refresh);
+        let mut deciding = true;
         let trace = live::Trace::run(Some(key));
         let mut sent = 0;
         let mut execute = frame == 0;
@@ -1110,6 +1138,8 @@ impl DirectPlan {
                     if let Some(reason) = plan.collect(trace).await { return Ok(Some(Report::transfer(reason))); }
                     if plan.review_plan { break 'stream; }
                 }
+                #[cfg(windows)]
+                { desktop.post_click = None; }
                 match call.apply(app, key, stop, goal, desktop, frame, self.observed).await? {
                     Applied::Failed(_) => {
                         self.calls.pop_front();
@@ -1140,7 +1170,10 @@ impl DirectPlan {
                     continue;
                 }
                 step = reader.next() => step?,
+                // A complete command owns its stream, including the rest of its batch.
+                _ = &mut refresh, if deciding => return Ok(None),
             };
+            deciding = false;
             match step {
                 None => return Ok(None),
                 Some(Command::End) if sent == 0 && frame != 0 => return Ok(Some(Report::default())),
@@ -1199,6 +1232,8 @@ pub(crate) async fn local(
     let token = connecting.token;
     let reuse = delegated.is_none();
     let operator = delegated.is_none() && token.model == Video::Qwen;
+    let mut spare = operator.then(|| preconnect(token));
+    let mut replacement = None;
     let frame_settings = |state: &Value| {
         if operator { super::duo::working_settings(state, goal) } else { local_settings(state) }
     };
@@ -1210,6 +1245,7 @@ pub(crate) async fn local(
         }
         let new_input = operator && live::take_plan_change(app, key);
         if new_input {
+            replacement = None;
             if let Some(plan) = &mut desktop.parallel { plan.interrupt(); }
             trace.event("plan_interrupted", json!({"remaining":pending.calls.len()}));
         }
@@ -1236,7 +1272,7 @@ pub(crate) async fn local(
             let prewarmed = connecting.task.is_finished();
             let mut socket = tokio::select! {
                 _ = until_stopped(stop) => return Err("已停止".into()),
-                value = &mut connecting.task => value.map_err(|e| e.to_string())??,
+                value = connecting.ready() => value?,
             };
             trace.event("omni_connected", json!({"model":token.model.id(),"index":frame_index,
                 "prewarmed":prewarmed,"duration_ms":start.elapsed().as_millis()}));
@@ -1248,11 +1284,24 @@ pub(crate) async fn local(
         if delegated.is_none() { desktop.follow_foreground(app, key); }
         let target = desktop.target.ok_or("没有实时任务对应的窗口")?;
         let capture = std::time::Instant::now();
+        let changed = replacement.take();
         #[cfg(windows)]
         let tabs = delegated.is_none().then(|| tokio::task::spawn_blocking(move || {
             crate::computer::live_vision::tab_summary(target)
         }));
-        let (mut image, frame) = match vision.next_frame(target, capture, operator).await {
+        #[cfg(windows)]
+        let post_click = match desktop.post_click.take() {
+            Some(shot) if operator && !new_input && changed.is_none() => shot.ready(target).await,
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let post_click = None;
+        let prefetched = post_click.is_some();
+        let observation = match post_click {
+            Some(frame) => Ok(frame),
+            None => vision.next_frame(target, changed.unwrap_or(capture), operator).await,
+        };
+        let (mut image, frame) = match observation {
             Ok(frame) => frame,
             Err(error) => {
                 let front = crate::computer::live_front();
@@ -1327,6 +1376,7 @@ pub(crate) async fn local(
             "omni_frame_sent",
             json!({"index":frame_index,"target":live::trace::window(Some(target)),
                 "session_reused":resumed,"dimensions":dimensions,"bytes":image.len(),"names":names,"capture_ms":capture_ms,
+                "after_release":prefetched,
                 "tabs_wait_ms":tabs_wait_ms,"write_ms":sent.duration_since(sending).as_millis(),
                 "send_ms":sent.duration_since(capture).as_millis()-capture_ms}),
         );
@@ -1344,12 +1394,41 @@ pub(crate) async fn local(
                 || json!({"output":response["output"]}),
             );
         };
-        if operator {
+        if let Some(source) = source {
+            let source = std::sync::Arc::new(source);
+            let notices = socket.frame_notices.clone();
             let mut stream = session.take().unwrap().actions("finish", record);
-            stream.source = source.map(std::sync::Arc::new);
+            stream.source = Some(source.clone());
+            // At the first change for this frame, take an idle socket immediately.
+            // Waiting for a busy socket here would let an animation queue more work.
+            let refresh = async {
+                if let Some(connection) = &mut spare {
+                    let at = vision.changed_since(&source, sent).await;
+                    match connection.try_ready() {
+                        Some(Ok(mut socket)) => {
+                            socket.isolate();
+                            socket.frame_notices = notices;
+                            session = Some(socket);
+                            replacement = Some(at);
+                            return;
+                        }
+                        Some(Err(error)) => {
+                            trace.record("omni_spare_failed", json!({"index":frame_index}), || json!({"error":error}));
+                            spare = None;
+                        }
+                        None => trace.event("omni_spare_busy", json!({"index":frame_index})),
+                    }
+                }
+                std::future::pending().await
+            };
             if let Some(report) = pending.drive(app, key, stop, goal, desktop, frame_index, Some(&mut stream),
-                Some((&mut state, &image))).await? {
+                Some((&mut state, &image)), refresh).await? {
                 return Ok(report);
+            }
+            if replacement.is_some() {
+                spare = Some(stream.drain(token));
+                trace.event("omni_frame_superseded", json!({"index":frame_index,"next":frame_index+1}));
+                continue;
             }
             session = stream.socket.take();
             if session.is_none() { connecting = preconnect(token); }
@@ -1757,15 +1836,18 @@ mod tests {
             let Some(Command::Step(step)) = stream.next().await.unwrap() else { panic!() };
             assert_eq!(step.name, expected);
         }
+        api.send(delta("\nclick 12 34\n")).await.unwrap();
+        api.send(Message::Text(json!({"type":"response.done","response":{"status":"cancelled"}}).to_string())).await.unwrap();
         assert!(stream.next().await.unwrap().is_none());
-        assert!(stream.socket.is_none());
+        assert!(stream.socket.is_some());
     }
 
     #[tokio::test]
     async fn next_cuts_the_stream_without_a_newline_and_discards_the_tail() {
         use futures_util::SinkExt;
         for (prefix, tail) in [("", ""), ("click 30 70 ", ""), ("click 30 70\n", "\nclick 40 80\nbad")] {
-            let (socket, mut api) = visual_pair(false).await;
+            let (mut socket, mut api) = visual_pair(false).await;
+            socket.isolate();
             let mut stream = socket.actions("finish", move |response| {
                 assert_eq!(response["status"], "next_turn");
                 assert_eq!(message_text(&response["output"]), format!("{prefix}next"));
@@ -1777,24 +1859,133 @@ mod tests {
             assert_eq!(cancel["type"], "response.cancel");
             if !prefix.is_empty() { assert!(matches!(stream.next().await, Ok(Some(Command::Step(_))))); }
             assert!(matches!(stream.next().await, Ok(Some(Command::Next))));
+            for event in [
+                json!({"type":"conversation.item.created","item":{"id":"old"}}),
+                json!({"type":"response.text.delta","delta":"\nclick 40 80\n"}),
+                json!({"type":"response.done","response":{"status":"completed"}}),
+            ] {
+                api.send(Message::Text(event.to_string())).await.unwrap();
+            }
             assert!(stream.next().await.unwrap().is_none());
+            let mut socket = stream.socket.take().unwrap();
+            socket.manual_turn(&visual_settings("新画面".into(), Value::Null), Some("new"), None).await.unwrap();
+            assert_eq!(read_event(&mut api).await, json!({"type":"conversation.item.delete","item_id":"old"}));
+            assert_eq!(read_event(&mut api).await["type"], "session.update");
         }
     }
 
     #[tokio::test]
-    async fn operator_stream_keeps_the_valid_prefix_and_surfaces_a_broken_tail() {
+    async fn operator_keeps_the_valid_prefix_and_reports_a_broken_tail_on_the_next_frame() {
         use futures_util::SinkExt;
         let (socket, mut api) = visual_pair(false).await;
         let mut stream = socket.actions("finish", |response| assert_eq!(response["status"], "parse_error"));
         for event in [
             json!({"type":"response.text.delta","delta":"click 27 84\npress_key"}),
             json!({"type":"response.text.done","text":"click 27 84\npress_key"}),
+            json!({"type":"response.done","response":{"status":"completed"}}),
         ] {
             api.send(Message::Text(event.to_string())).await.unwrap();
         }
         assert!(matches!(stream.next().await, Ok(Some(Command::Step(_)))));
-        assert!(stream.next().await.is_err());
-        assert!(stream.socket.is_none());
+        assert!(stream.next().await.unwrap().is_none());
+        let mut socket = stream.socket.take().unwrap();
+        let settings = visual_settings("最新画面".into(), Value::Null);
+        socket.update_visual(&settings).await.unwrap();
+        let prompt = read_event(&mut api).await;
+        let text = prompt["session"]["instructions"].as_str().unwrap();
+        assert!(text.contains("上轮指令解析错误") && !text.contains("click 27 84"));
+        let mut stream = socket.actions("finish", |_| {});
+        let event = json!({"type":"response.done","response":{"status":"completed",
+            "output":[{"type":"message","content":[{"text":"next"}]}]}});
+        api.send(Message::Text(event.to_string())).await.unwrap();
+        assert!(matches!(stream.next().await, Ok(Some(Command::Next))));
+        assert!(stream.next().await.unwrap().is_none());
+        assert!(stream.socket.as_ref().unwrap().frame_notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn prose_is_not_an_action_or_a_decision_to_start_or_finish() {
+        use futures_util::SinkExt;
+        for end in ["ignore", "finish"] {
+            let (socket, mut api) = visual_pair(false).await;
+            let mut stream = socket.actions(end, |response| assert_eq!(response["status"], "parse_error"));
+            let event = json!({"type":"response.done","response":{"status":"completed",
+                "output":[{"type":"message","content":[{"text":"正在加载。"}]}]}});
+            api.send(Message::Text(event.to_string())).await.unwrap();
+            if end == "ignore" {
+                assert!(stream.next().await.is_err());
+            } else {
+                assert!(stream.next().await.unwrap().is_none());
+                assert!(stream.socket.as_ref().unwrap().frame_notices.contains("未知操作指令"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_clicks_cannot_enter_the_active_stream_or_the_next_turn() {
+        use futures_util::SinkExt;
+        let token = VideoKey { model: Video::Qwen, secret: String::new() };
+        let (mut old, mut old_api) = visual_pair(false).await;
+        old.isolate();
+        let (current, mut api) = visual_pair(false).await;
+        let mut spare = old.actions("finish", |_| {}).drain(&token);
+        let mut active = current.actions("finish", |_| {});
+        let send = |v: Value| Message::Text(v.to_string());
+        let click = |x| send(json!({"type":"response.text.delta","delta":format!("click {x} 300\n")}));
+        let done = || send(json!({"type":"response.done","response":{"status":"completed"}}));
+
+        // The replacement can act before the first socket has answered.
+        api.send(click(200)).await.unwrap();
+        let Some(Command::Step(step)) = active.next().await.unwrap() else { panic!() };
+        assert_eq!(step.args["x"], 200);
+        old_api.send(send(json!({"type":"conversation.item.created","item":{"id":"obsolete"}}))).await.unwrap();
+        old_api.send(click(100)).await.unwrap();
+        old_api.send(done()).await.unwrap();
+        api.send(done()).await.unwrap();
+        assert!(active.next().await.unwrap().is_none());
+
+        let mut reused = spare.ready().await.unwrap();
+        reused.visual(&visual_settings("当前画面".into(), Value::Null), "new").await.unwrap();
+        assert_eq!(read_event(&mut old_api).await, json!({"type":"conversation.item.delete","item_id":"obsolete"}));
+        let mut next = reused.actions("finish", |_| {});
+        old_api.send(click(400)).await.unwrap();
+        old_api.send(done()).await.unwrap();
+        let Some(Command::Step(step)) = next.next().await.unwrap() else { panic!() };
+        assert_eq!(step.args["x"], 400);
+        assert!(next.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_handoff_can_pass_a_slow_replacement_without_replaying_it() {
+        use futures_util::SinkExt;
+        let token = VideoKey { model: Video::Qwen, secret: String::new() };
+        let (first, mut api) = visual_pair(false).await;
+        let (second, mut slow_api) = visual_pair(false).await;
+        let mut spare = first.actions("finish", |_| {}).drain(&token);
+        let slow = second.actions("finish", |_| {});
+        let done = || Message::Text(json!({"type":"response.done","response":{"status":"completed"}}).to_string());
+        let click = |x| Message::Text(json!({"type":"response.text.delta","delta":format!("click {x} 300\n")}).to_string());
+
+        // Both sockets are in flight. Checking availability must not consume either.
+        assert!(spare.try_ready().is_none());
+        api.send(click(100)).await.unwrap();
+        api.send(done()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !spare.task.is_finished() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+
+        // The first socket can take a new view while the second is still thinking.
+        let mut current = spare.try_ready().unwrap().unwrap().actions("finish", |_| {});
+        let mut draining = slow.drain(&token);
+        assert!(draining.try_ready().is_none());
+        slow_api.send(click(200)).await.unwrap();
+        slow_api.send(done()).await.unwrap();
+        api.send(click(300)).await.unwrap();
+        api.send(done()).await.unwrap();
+        let Some(Command::Step(step)) = current.next().await.unwrap() else { panic!() };
+        assert_eq!(step.args["x"], 300);
+        assert!(current.next().await.unwrap().is_none());
+        draining.ready().await.unwrap();
     }
 
     #[tokio::test]

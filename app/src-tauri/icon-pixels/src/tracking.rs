@@ -60,23 +60,24 @@ fn candidates(
     })
 }
 
+const RADIUS: u32 = 160;
+const HALF: (u32, u32) = (48, 24);
+
+/// The exact source and search rectangle, in native pixels.
+pub fn tracking_region((width, height): (u32, u32), (x, y): (u32, u32)) -> (u32, u32, u32, u32) {
+    let (dx, dy) = (HALF.0 + RADIUS, HALF.1 + RADIUS);
+    let (sx, sy) = (x.saturating_sub(dx), y.saturating_sub(dy));
+    (sx, sy, (x + dx).min(width) - sx, (y + dy).min(height) - sy)
+}
+
 /// Preserve the point's offset within the patch, including at clipped window edges.
 pub fn track_point(before: &DynamicImage, after: &DynamicImage, (x, y): (u32, u32)) -> (u32, u32) {
-    const RADIUS: u32 = 160;
     const SCALE: u32 = 4;
-    let (left, top) = (x.saturating_sub(48), y.saturating_sub(24));
-    let (right, bottom) = ((x + 48).min(before.width()), (y + 24).min(before.height()));
+    let (left, top) = (x.saturating_sub(HALF.0), y.saturating_sub(HALF.1));
+    let (right, bottom) = ((x + HALF.0).min(before.width()), (y + HALF.1).min(before.height()));
     let (w, h) = (right - left, bottom - top);
-    let (sx, sy) = (left.saturating_sub(RADIUS), top.saturating_sub(RADIUS));
-    let crop = |im: &DynamicImage| {
-        gray(
-            im,
-            sx,
-            sy,
-            (right + RADIUS).min(before.width()) - sx,
-            (bottom + RADIUS).min(before.height()) - sy,
-        )
-    };
+    let (sx, sy, width, height) = tracking_region((before.width(), before.height()), (x, y));
+    let crop = |im: &DynamicImage| gray(im, sx, sy, width, height);
     let (old, new) = (crop(before), crop(after));
     let origin = (left - sx, top - sy);
     let patch = |im: &GrayImage| imageops::crop_imm(im, origin.0, origin.1, w, h).to_image();
@@ -144,6 +145,20 @@ mod tests {
                 .any(|&cx| x.abs_diff(cx) < 30 && y.abs_diff(82) < 14);
             Luma([if tile { 44 } else { 220 }])
         }))
+    }
+
+    #[test]
+    fn local_capture_preserves_full_frame_tracking_at_the_center_and_edges() {
+        for (p, q) in [(287, 424), (5, 57), (550, 471), (419, 419)] {
+            let before = tiles(&[p]);
+            let after = tiles(&[q]);
+            let (x, y, w, h) = tracking_region((560, 164), (p, 78));
+            let cropped = |im: &DynamicImage| im.crop_imm(x, y, w, h);
+            let (u, v) = track_point(&cropped(&before), &cropped(&after), (p - x, 78 - y));
+            assert_eq!((x + u, y + v), track_point(&before, &after, (p, 78)));
+        }
+        assert_eq!(tracking_region((3226, 1930), (810, 1530)), (602, 1346, 416, 368));
+        assert_eq!(tracking_region((3226, 1930), (3225, 1929)), (3017, 1745, 209, 185));
     }
 
     #[test]

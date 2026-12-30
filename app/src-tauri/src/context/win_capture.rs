@@ -123,6 +123,44 @@ impl Drop for Stream {
     }
 }
 
+/// A window-only change signal. The operator and pointer still use the
+/// composed desktop, which includes menus outside the window's own surface.
+pub(crate) struct WindowChanges {
+    stream: Stream,
+    token: i64,
+}
+
+impl WindowChanges {
+    pub(crate) fn open(id: i64, pid: i64, changed: impl Fn() + Send + 'static) -> Shot<Self> {
+        use windows::Foundation::TypedEventHandler;
+        let hwnd = HWND(id as *mut _);
+        if i64::from(super::win::window_pid(hwnd)) != pid || !super::win::capture_allowed(hwnd) {
+            return Err("window unavailable".into());
+        }
+        let stream = Stream::open(hwnd)?;
+        let (device, context) = (stream.device.clone(), stream.context.clone());
+        let mut previous = None;
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(move |pool, _| {
+            let Ok(frame) = pool.ok()?.TryGetNextFrame() else { return Ok(()) };
+            let pixels = read_bgra(&frame, &device, &context);
+            let _ = frame.Close();
+            if let Ok(pixels) = pixels {
+                if previous.as_ref().is_some_and(|old| old != &pixels) { changed(); }
+                previous = Some(pixels);
+            }
+            Ok(())
+        });
+        let token = at("FrameArrived", stream.pool.FrameArrived(&handler))?;
+        Ok(Self { stream, token })
+    }
+}
+
+impl Drop for WindowChanges {
+    fn drop(&mut self) {
+        let _ = self.stream.pool.RemoveFrameArrived(self.token);
+    }
+}
+
 fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Shot<DynamicImage> {
     // Cold starts and a focus transition can cost several frames. An empty
     // frame pool is normal while waiting for the first frame.
@@ -135,7 +173,10 @@ fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context:
         match pool.TryGetNextFrame() {
             Ok(frame) => {
                 frames += 1;
-                let image = read_frame(&frame, device, context);
+                let image = read_bgra(&frame, device, context).map(|mut pixels| {
+                    super::screen::bgra_to_opaque_rgba(&mut pixels);
+                    DynamicImage::ImageRgba8(pixels)
+                });
                 let _ = frame.Close();
                 match image {
                     Ok(img) if !blank_viewport(&img) => return Ok(img),
@@ -154,11 +195,11 @@ fn next_image(pool: &Direct3D11CaptureFramePool, device: &ID3D11Device, context:
     Err(format!("timeout: frames={frames} blank={black} last_read={}", last_read.as_deref().unwrap_or("ok")))
 }
 
-fn read_frame(
+fn read_bgra(
     frame: &Direct3D11CaptureFrame,
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-) -> Shot<DynamicImage> {
+) -> Shot<RgbaImage> {
     let size = at("ContentSize", frame.ContentSize())?;
     let surface = at("Surface", frame.Surface())?;
     let access: IDirect3DDxgiInterfaceAccess = at("DXGI surface", surface.cast())?;
@@ -189,9 +230,8 @@ fn read_frame(
             for (y, row) in rgba.chunks_exact_mut(w as usize * 4).enumerate() {
                 let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 row.copy_from_slice(std::slice::from_raw_parts(ptr, row.len()));
-                super::screen::bgra_to_opaque_rgba(row);
             }
-            Ok(DynamicImage::ImageRgba8(rgba))
+            Ok(rgba)
         } else {
             Err(format!("invalid texture mapping, width={w} pitch={}", mapped.RowPitch))
         };

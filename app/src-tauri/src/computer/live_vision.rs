@@ -22,7 +22,7 @@ const HISTORY: Duration = Duration::from_secs(5);
 const FRESH: Duration = Duration::from_millis(300);
 const FRAME_EDGE: u32 = 1600;
 const CHAT_EDGE: u32 = 1280;
-const OPERATOR_EDGE: u32 = 1920;
+const OPERATOR_EDGE: u32 = 1280;
 const HISTORY_EDGE: u32 = 1440;
 // Keep the working 1024×40 aspect ratio. Omni rejects 1600×40 but accepts 1600×63.
 const OMNI_MIN_EDGE: u32 = 40;
@@ -48,6 +48,24 @@ pub(crate) struct ClickFrame {
     geometry: WindowGeometry,
     image: Arc<DynamicImage>,
     compression: Option<Value>,
+}
+
+// Scoped to one operator run. Button-up can start the same observation the
+// operator would otherwise request after the pointer has been restored.
+#[cfg(windows)]
+pub(crate) struct PostClick {
+    started: Instant,
+    frame: tokio::task::JoinHandle<Result<(String, ClickFrame), String>>,
+}
+
+#[cfg(windows)]
+impl PostClick {
+    pub(crate) async fn ready(self, target: WindowTarget) -> Option<(String, ClickFrame)> {
+        let (jpeg, frame) = self.frame.await.ok()?.ok()?;
+        (frame.target == target && self.started.elapsed() <= FRESH
+            && platform::window_geometry(target).ok() == Some(frame.geometry)
+            && live_window::check_target(target).is_ok()).then_some((jpeg, frame))
+    }
 }
 
 impl ClickFrame {
@@ -84,15 +102,26 @@ impl ClickFrame {
             {
                 return Ok(("control", (x - left) / width, (y - top) / height));
             }
-            let current = capture(target, geometry)?;
             let (w, h) = (image.width(), image.height());
-            if (current.width(), current.height()) != (w, h) {
+            let px = (((point.0 - left) / width * w as f64).round() as u32).min(w - 1);
+            let py = (((point.1 - top) / height * h as f64).round() as u32).min(h - 1);
+            // The Windows foreground capture and pointer both use physical pixels.
+            #[cfg(windows)]
+            let (sx, sy, cw, ch) = icon_pixels::tracking_region((w, h), (px, py));
+            #[cfg(windows)]
+            let geometry = WindowGeometry {
+                rect: (left + f64::from(sx), top + f64::from(sy), f64::from(cw), f64::from(ch)), ..geometry
+            };
+            #[cfg(windows)]
+            let image = image.crop_imm(sx, sy, cw, ch);
+            #[cfg(target_os = "macos")]
+            let (sx, sy) = (0, 0);
+            let current = capture(target, geometry)?;
+            if (current.width(), current.height()) != (image.width(), image.height()) {
                 return Err("截图尺寸已变化，点击未发送".to_string());
             }
-            let px = ((point.0 - left) / width * w as f64).round() as u32;
-            let py = ((point.1 - top) / height * h as f64).round() as u32;
-            let (x, y) = icon_pixels::track_point(&image, &current, (px.min(w - 1), py.min(h - 1)));
-            Ok(("template", x as f64 / w as f64, y as f64 / h as f64))
+            let (x, y) = icon_pixels::track_point(&image, &current, (px - sx, py - sy));
+            Ok(("template", f64::from(x + sx) / f64::from(w), f64::from(y + sy) / f64::from(h)))
         }).await.map_err(|e| e.to_string())??;
         args["x"] = json!(x * 1000.);
         args["y"] = json!(y * 1000.);
@@ -294,6 +323,10 @@ struct Key {
 #[derive(Default)]
 struct Timeline {
     current: Option<(WindowTarget, WindowGeometry, Instant, Arc<DynamicImage>)>,
+    sampled: Arc<tokio::sync::Notify>,
+    #[cfg(windows)]
+    operator_window: Option<WindowTarget>,
+    window_changed: Option<tokio::sync::watch::Receiver<Instant>>,
     desktop: Option<(WindowTarget, Vec<String>, Vec<String>)>,
     #[cfg(windows)]
     changed: Arc<tokio::sync::Notify>,
@@ -599,7 +632,7 @@ impl Vision {
                 let input = super::ForegroundInput { target, stop };
                 let _overlay = crate::cu_overlay::ForegroundOverlay::enter(app, None, false)?;
                 call.hit = Some(format!("任务栏按钮「{}」", button.label));
-                let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar, Some(key))
+                let result = actions::foreground_action(&self.driver, input, geometry, tool, &args["steps"][0][tool], bar, Some(key), None)
                     .await.map(|_| format!("已点击任务栏按钮「{}」", button.label))
                     .map_err(|err| err.tool_output().1);
                 Trace::run(Some(key)).event("omni_dispatch", json!({
@@ -611,6 +644,15 @@ impl Vision {
             let _ = selected;
         }
         cadence.direct_click_hit = (tool == "click").then_some(&mut call.hit);
+        #[cfg(windows)]
+        if call.source.is_some() && let Some(vision) = crate::live::vision(app) {
+            let post_click = &mut desktop.post_click;
+            cadence.after_release = Some(Box::new(move || {
+                let started = Instant::now();
+                let frame = tokio::spawn(async move { vision.next_frame(target, started, true).await });
+                *post_click = Some(PostClick { started, frame });
+            }));
+        }
         let dispatch = Instant::now();
         let outcome = self.driver.run_guarded_steps(obs, &args, app, stop, Some((key, target)), Some((&mut cadence, false))).await?;
         call.interrupted = cadence.interrupted;
@@ -621,9 +663,40 @@ impl Vision {
         if outcome.ok { Ok(Some(outcome.text)) } else { Err(outcome.text) }
     }
 
+    // A native window event can arrive while a desktop readback is still in flight.
+    // Without a window stream, compare the latest sample outside the lock.
+    pub(crate) async fn changed_since(&self, frame: &ClickFrame, after: Instant) -> Instant {
+        let sampled = self.data.lock().unwrap().sampled.clone();
+        loop {
+            let next = sampled.notified();
+            let latest = {
+                let state = self.data.lock().unwrap();
+                let latest = state.latest(frame.target, frame.geometry, Instant::now());
+                if let Some(content) = &state.window_changed {
+                    let at = *content.borrow();
+                    if latest.is_some() && at > after { return at; }
+                    None
+                } else {
+                    latest
+                }
+            };
+            if let Some((at, image)) = latest && at > after && image != frame.image {
+                return at;
+            }
+            next.await;
+        }
+    }
+
     pub(crate) async fn next_frame(&self, target: WindowTarget, after: Instant, operator: bool)
         -> Result<(String, ClickFrame), String>
     {
+        #[cfg(windows)]
+        {
+            let mut data = self.data.lock().unwrap();
+            data.operator_window = (operator && !target.is_desktop()).then_some(target);
+            data.active_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+        #[cfg(target_os = "macos")]
         self.pulse(false);
         self.read_frame(target, Some(after), move |_, image, _, geometry| {
             #[cfg(windows)]
@@ -764,9 +837,6 @@ impl Vision {
         encode: impl FnOnce(Instant, Arc<DynamicImage>, &'static str, WindowGeometry) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String>
     {
-        // A background sample taken during the click animation is still too early.
-        #[cfg(windows)]
-        let not_before = not_before.max(self.driver.wait_for_click_frame().await);
         live_window::check_target(w)?;
         let geometry = platform::window_geometry(w)?;
         let cached = self.data.lock().unwrap().latest(w, geometry, Instant::now())
@@ -916,6 +986,13 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
     let mut active = Instant::now() + Duration::from_secs(2);
     let mut work = Duration::ZERO;
     let started = Instant::now();
+    #[cfg(windows)]
+    let apartment = unsafe {
+        use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+        RoInitialize(RO_INIT_MULTITHREADED)
+    };
+    #[cfg(windows)]
+    let mut watch = None;
     while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let target = live_window::front();
@@ -931,6 +1008,9 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
             bound = target;
             let mut state = data.lock().unwrap();
             state.current = None;
+            state.window_changed = None;
+            #[cfg(windows)]
+            { watch = None; }
             state.sample_error = None;
             #[cfg(windows)]
             state.set_desktop(None);
@@ -940,6 +1020,29 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
         if let Some(w) = target {
             #[cfg(windows)]
             let _ = names.try_send(w);
+            #[cfg(windows)]
+            {
+                let active = {
+                    let state = data.lock().unwrap();
+                    state.operator_window == Some(w) && state.active_until.is_some_and(|until| until > now)
+                };
+                if active && apartment.is_ok() {
+                    watch.get_or_insert_with(|| {
+                        let (signal, receiver) = tokio::sync::watch::channel(started);
+                        let sampled = data.lock().unwrap().sampled.clone();
+                        let stream = crate::context::WindowChanges::open(w.id, w.pid, move || {
+                            signal.send_replace(Instant::now());
+                            sampled.notify_waiters();
+                        });
+                        trace.event("vision_window_watch", json!({"ok":stream.is_ok(),"error":stream.as_ref().err()}));
+                        if stream.is_ok() { data.lock().unwrap().window_changed = Some(receiver); }
+                        stream.ok()
+                    });
+                } else if watch.is_some() {
+                    watch = None;
+                    data.lock().unwrap().window_changed = None;
+                }
+            }
             let frame = platform::window_geometry(w).and_then(|g| {
                 #[cfg(windows)]
                 let img = capture(w, g)?;
@@ -960,6 +1063,7 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                     state.samples += 1;
                     state.sample_error = None;
                     state.current = Some((w, g, now, img.clone()));
+                    state.sampled.notify_waiters();
                     let frame = Preview { window: w, at: now, image: img };
                     if previews.try_send(frame).is_err() {
                         state.preview_skips += 1;
@@ -1005,6 +1109,11 @@ fn sample(session: u64, data: &Mutex<Timeline>, stop: &AtomicBool,
                 .saturating_sub(now.elapsed())
                 .max(Duration::from_millis(10)),
         );
+    }
+    #[cfg(windows)]
+    {
+        drop(watch);
+        if apartment.is_ok() { unsafe { windows::Win32::System::WinRT::RoUninitialize() }; }
     }
     let state = data.lock().unwrap();
     trace.event(
@@ -1175,17 +1284,73 @@ mod tests {
     }
 
     #[test]
-    fn operator_keeps_full_hd_pixels_and_normalized_coordinates() {
+    fn operator_resizes_only_the_preview_and_keeps_native_tracking_pixels() {
         let image = Arc::new(DynamicImage::new_rgba8(1920, 1080));
         let g = WindowGeometry { rect: (-960., 40., 960., 540.), scale: 2. };
         let (payload, frame) = Vision::preview(WindowTarget::DESKTOP, g, image.clone(), None, OPERATOR_EDGE).unwrap();
-        assert_eq!(frame.dimensions()["preview_px"], json!([1920, 1080]));
+        assert_eq!(frame.dimensions(), json!({"source_px":[1920,1080],"preview_px":[1280,720]}));
         let view = image::load_from_memory(&STANDARD.decode(payload).unwrap()).unwrap();
-        assert_eq!((view.width(), view.height()), (1920, 1080));
+        assert_eq!((view.width(), view.height()), (1280, 720));
         assert!(Arc::ptr_eq(&frame.image, &image));
         let mut args = json!({"x":250.,"y":500.});
         unpad_omni("click", &mut args, 1920, 1080);
         assert_eq!(actions::point("click", &args, g, "x", "y").unwrap(), (-720., 310.));
+    }
+
+    #[test]
+    fn preview_edge_does_not_change_the_click_on_wide_tall_or_padded_windows() {
+        for (w, h) in [(1936, 1056), (1440, 2560), (3200, 100), (100, 3200), (900, 611)] {
+            let g = WindowGeometry { rect: (-1200., 40., w as f64 / 2., h as f64 / 2.), scale: 2. };
+            let (cw, ch) = omni_canvas(w, h);
+            let (pw, ph) = scaled_size(cw, ch, OPERATOR_EDGE);
+            assert!(pw.max(ph) <= 1280);
+            for (nx, ny) in [(0., 0.), (0.213, 0.457), (0.81, 0.92), (1., 1.)] {
+                let x = nx * w as f64 * pw as f64 / cw as f64;
+                let y = ny * h as f64 * ph as f64 / ch as f64;
+                let mut args = json!({"x":x * 1000. / pw as f64, "y":y * 1000. / ph as f64});
+                unpad_omni("click", &mut args, w, h);
+                let (x, y) = actions::point("click", &args, g, "x", "y").unwrap();
+                let (l, t, width, height) = g.rect;
+                assert!((x - l - (nx * width).min(width - 1.)).abs() < 1e-6);
+                assert!((y - t - (ny * height).min(height - 1.)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_new_pixels_from_the_same_view_can_replace_a_pending_frame() {
+        use futures_util::FutureExt;
+        let v = Vision { data: Default::default(), stop: Default::default(), worker: None, driver: Default::default() };
+        let w = WindowTarget { pid: 3, id: 7 };
+        let g = WindowGeometry { rect: (0., 0., 80., 60.), scale: 1. };
+        let original = Arc::new(DynamicImage::new_rgba8(80, 60));
+        let (_, frame) = Vision::preview(w, g, original, None, OPERATOR_EDGE).unwrap();
+        let different = Arc::new(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(80, 60, image::Rgba([1; 4]))));
+        let sent = Instant::now();
+        let mut changed = std::pin::pin!(v.changed_since(&frame, sent));
+        let publish = |sample| {
+            let mut state = v.data.lock().unwrap();
+            state.current = Some(sample);
+            state.sampled.notify_waiters();
+        };
+        for sample in [
+            (w, g, sent, different.clone()),
+            (WindowTarget::DESKTOP, g, Instant::now(), different.clone()),
+            (w, WindowGeometry { scale: 2., ..g }, Instant::now(), different.clone()),
+            (w, g, Instant::now(), Arc::new(DynamicImage::new_rgba8(80, 60))),
+        ] {
+            publish(sample);
+            assert!(changed.as_mut().now_or_never().is_none());
+        }
+        // The composed screen can change solely because our overlay animated.
+        let (tx, rx) = tokio::sync::watch::channel(sent);
+        v.data.lock().unwrap().window_changed = Some(rx);
+        publish((w, g, Instant::now(), different.clone()));
+        assert!(changed.as_mut().now_or_never().is_none());
+        let at = Instant::now();
+        tx.send_replace(at);
+        v.data.lock().unwrap().sampled.notify_waiters();
+        assert_eq!(changed.now_or_never(), Some(at));
     }
 
     #[test]

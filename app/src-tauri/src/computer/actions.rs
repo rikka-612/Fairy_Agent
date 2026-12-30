@@ -595,7 +595,10 @@ impl ClickTiming {
 }
 
 #[cfg(windows)]
-pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry, name: &str, args: &Value, recipient: WindowTarget, live: Option<&str>) -> Result<String, ActionResult> {
+pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<'_>, geometry: WindowGeometry,
+    name: &str, args: &Value, recipient: WindowTarget, live: Option<&str>,
+    after_release: Option<Box<dyn FnOnce() + Send + Sync + '_>>,
+) -> Result<String, ActionResult> {
     let position = |x, y| point(name, args, geometry, x, y).map_err(invalid);
     match name {
         "click" | "double_click" | "right_click" => {
@@ -617,7 +620,7 @@ pub(super) async fn foreground_action(session: &Session, input: ForegroundInput<
                 mouse.mark("overlay_request");
                 session.cursor((x, y), None, true, input.stop).await.map_err(ActionResult::uncertain)?;
                 mouse.mark("overlay_reply");
-                mouse.click(input, window, (x, y), button, count, hold).await.map_err(ActionResult::uncertain)
+                mouse.click(input, window, (x, y), button, count, hold, after_release).await.map_err(ActionResult::uncertain)
             }.await;
             if let Some(t) = timing {
                 crate::live::trace::Trace::run(live).record("click_timing", t.fields(button, count, hold, result.is_ok()),

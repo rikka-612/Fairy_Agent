@@ -2918,6 +2918,8 @@ async fn execute_loop(
                         "delegate_live" if is_live => match (surface, crate::live::realtime::delegation(&args), realtime_token.as_ref()) {
                             (Some(w), Ok((condition, action)), Some(token)) if !w.is_desktop() => {
                                 let mut desktop = OmniDesktop {
+                                    #[cfg(windows)]
+                                    post_click: None,
                                     parallel: None,
                                     target: Some(w),
                                     frame: last_obs.as_ref(),

@@ -14,6 +14,8 @@ pub(crate) use win::{desktop_bgra, foreground_bgra};
 #[cfg(windows)]
 mod win_capture;
 #[cfg(windows)]
+pub(crate) use win_capture::WindowChanges;
+#[cfg(windows)]
 mod win_client;
 #[cfg(any(windows, test))]
 mod win_visible;

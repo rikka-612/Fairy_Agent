@@ -21,6 +21,8 @@ pub(super) struct Cadence<'a> {
     pub previous_click: Option<Value>,
     pub direct_click_hit: Option<&'a mut Option<String>>,
     #[cfg(windows)]
+    pub after_release: Option<Box<dyn FnOnce() + Send + Sync + 'a>>,
+    #[cfg(windows)]
     pub controls: Option<super::live_vision::ControlRead>,
 }
 
@@ -37,7 +39,9 @@ const COLLABORATION: &str = "你是 Fairy 的执行 Agent。实时模型正在�
 你擅长理解、规划和纠错。接手后可读取控件、放大局部、精确点击、多点拖动、批量操作，使用文档、网页、文件和图片工具。你每轮思考通常需要数秒，连续反馈和操作时机可能受限。
 
 每轮根据用户要求和更正、画面、操作结果、复核与求助独立判断。考虑实际进展、反复出现的困难、精度、时机、工具、预计耗时和成功可能性。画面变化后，任务性质与能力需求可能仍然有效。
-用 decide_execution 选择执行者，reason 简述理由。选择 realtime 时，message 是给实时模型的建议，可说明场景、目标特征和相对位置、操作方法、策略、预期变化、错误原因和调整办法。实时模型坐标按整幅画面从左上 (0,0) 到右下 (1000,1000) 归一化，你的桌面工具用截图像素。
+用 decide_execution 选择执行者，reason 简述理由。选择 realtime 时，message 是给实时模型的建议，可说明场景、目标特征、操作方法、策略、预期变化、错误原因和调整办法。
+根据建议的时效性决定说多具体。目标稳定时可指出相对位置或坐标。若目标变化快，具体指引容易在送达前失效，就说明如何识别目标和操作，不要指定当前帧该点哪个对象、哪个位置或坐标，让实时模型根据最新画面判断。
+实时模型坐标按整幅画面从左上 (0,0) 到右下 (1000,1000) 归一化，你的桌面工具用截图像素。
 选择 executor 时，message 说明交接事项。你可以从一开始就接手，也可以随进展重新判断。交接前实时模型仍可操作，求助不改变操作权。";
 
 const AUTO_PROGRESS: &str = "新操作或进度变化会触发后续分析。";

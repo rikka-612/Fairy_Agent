@@ -210,7 +210,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     tools.push(if first {
         tool("ignore", "本句无需操作电脑。")
     } else {
-        tool("finish", "当前无需继续操作，停下来等待用户输入。")
+        tool("finish", "单独发出即结束整个任务，停止观察和操作，等待用户再次输入。")
     });
     if resume { tools.push(live::resume_tool()); }
     // The short click command already takes coordinates.
@@ -222,7 +222,7 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
              记事本是已经发生的事。结合用户原话和当前画面判断是否需要操作。\
              交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。点击指令的 x、y 是目标中心坐标。\n\
-             每轮最多 {MAX_ACTIONS} 个动作。每行写完即执行，达到上限后看新画面继续。\n\
+             每轮最多 {MAX_ACTIONS} 个动作，也可以只观察。每行写完即执行，达到上限后看新画面继续。\n\
              动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
         ),
         Value::Null,
@@ -439,16 +439,18 @@ async fn open_operator(
     target: Option<crate::computer::WindowTarget>, note: &str, text: String, started: Instant,
 ) -> Result<(), String> {
     let mut frame = OmniTurn { target, stopped: Some(started), ..Default::default() };
-    #[cfg(any(windows, target_os = "macos"))]
-    let image = if let Some(window) = target && let Some(vision) = live::vision(app)
-        && let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now(), true).await
-    {
-        frame.frame = Some(pixels);
-        Some(jpeg)
-    } else { None };
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let image: Option<String> = None;
-    let mut socket = realtime::connect(key).await?;
+    let prepare = async {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(window) = target && let Some(vision) = live::vision(app)
+            && let Ok((jpeg, pixels)) = vision.next_frame(window, Instant::now(), true).await
+        {
+            frame.frame = Some(pixels);
+            return Some(jpeg);
+        }
+        None::<String>
+    };
+    let (socket, image) = tokio::join!(realtime::connect(key), prepare);
+    let mut socket = socket?;
     socket.isolate();
     socket.manual_turn(&first_settings(context, note), image.as_deref(), Some(&text)).await?;
     let stream = first_stream(socket, session, turn, frame.stopped);

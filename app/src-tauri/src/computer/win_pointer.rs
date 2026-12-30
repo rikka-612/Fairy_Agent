@@ -411,6 +411,7 @@ impl<'a> Mouse<'a> {
         button: &str,
         count: u32,
         hold: Duration,
+        after_release: Option<Box<dyn FnOnce() + Send + Sync + '_>>,
     ) -> Result<(), String> {
         Self::interruptible(input, async {
             for i in 0..count {
@@ -421,6 +422,7 @@ impl<'a> Mouse<'a> {
                 tokio::time::sleep(hold).await;
                 self.release()?;
             }
+            if let Some(released) = after_release { released(); }
             // Applications can query the live cursor when consuming button-up.
             // Keep the hook active so user input during this wait cancels the return.
             tokio::time::sleep(Duration::from_millis(50)).await;

@@ -309,6 +309,8 @@ pub(crate) async fn run_live(
 // root, which can differ from the visible window when a dialog is open.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) struct OmniDesktop<'a> {
+    #[cfg(windows)]
+    pub(crate) post_click: Option<live_vision::PostClick>,
     pub(crate) parallel: Option<&'a mut live_stream::Parallel>,
     pub target: Option<WindowTarget>,
     pub(super) frame: Option<&'a Observation>,
@@ -377,6 +379,8 @@ async fn run_omni(
     let mut stream = run.operator.as_mut().and_then(|op| op.stream.take());
     let connecting = stream.is_none().then(|| realtime::preconnect(token));
     let mut desktop = OmniDesktop {
+        #[cfg(windows)]
+        post_click: None,
         parallel,
         target: live_front(),
         frame: None,
@@ -391,7 +395,8 @@ async fn run_omni(
         calls: std::mem::take(&mut run.direct).into(),
         observed: run.checkpoint.turn.focus,
     };
-    if let Some(report) = pending.drive(app, &run.key, &run.stop, &run.goal, &mut desktop, 0, stream.as_mut(), None).await? {
+    if let Some(report) = pending.drive(app, &run.key, &run.stop, &run.goal, &mut desktop, 0,
+        stream.as_mut(), None, std::future::pending()).await? {
         trace.record("omni_decision", json!({"handoff":true,"inputs":desktop.history.len()}),
             || json!({"goal":run.goal,"takeover_reason":report.takeover}));
         return Ok(None);
@@ -547,6 +552,8 @@ mod tests {
         let dialog = WindowTarget { pid: 12, id: 56 };
         let other = WindowTarget { pid: 78, id: 90 };
         let mut desktop = OmniDesktop {
+            #[cfg(windows)]
+            post_click: None,
             parallel: None,
             target: Some(other), frame: None, visited: &mut cp.visited, switched: &mut cp.next_window,
             launch_submitted: false, receipt: &cp.receipt, history: &mut cp.context.omni_receipts,

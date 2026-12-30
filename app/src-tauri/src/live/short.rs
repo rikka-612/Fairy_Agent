@@ -39,6 +39,7 @@ pub(super) fn describe(tool: &Value) -> String {
     let description = match name {
         "click" => "在目标中心左键单击。",
         "double_click" => "在目标中心左键双击。",
+        "next" => "结束本轮，继续当前任务，直接看新画面。可以单独发出，此时不操作界面。",
         _ => f["description"].as_str().unwrap(),
     };
     let mut line = format!("{syntax}　{description}");

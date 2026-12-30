@@ -358,8 +358,6 @@ fn executable() -> Option<PathBuf> {
 #[derive(Clone, Default)]
 pub(crate) struct Driver {
     client: Arc<Mutex<Option<Client>>>,
-    #[cfg(any(windows, test))]
-    last_live_click: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 struct Client {
@@ -1212,17 +1210,6 @@ fn parse_observation(
 enum Tree { Skip, Controls, FullText }
 
 impl Driver {
-    // Both Live agents share the driver. Delay the next screenshot, never the input stream.
-    #[cfg(any(windows, test))]
-    pub(in crate::computer) async fn wait_for_click_frame(&self) -> Option<std::time::Instant> {
-        let clicked = (*self.last_live_click.lock().unwrap())?;
-        let ready = clicked + Duration::from_millis(250);
-        if ready > std::time::Instant::now() {
-            tokio::time::sleep_until(ready.into()).await;
-        }
-        Some(ready)
-    }
-
     // Start the transport while Live is opening. No observation, focus change
     // or user action is sent. An interrupted or failed launch can retry lazily.
     pub(crate) async fn warm(&self) {
@@ -1405,10 +1392,6 @@ impl Driver {
         prev: Option<&Observation>,
         stop: &AtomicBool,
     ) -> Result<(Observation, String), String> {
-        #[cfg(windows)]
-        if include_screenshot {
-            self.wait_for_click_frame().await;
-        }
         let full = tree == Tree::FullText;
         let full_tree = tree == Tree::Controls && query.is_none() && since.is_none();
         let geometry = platform::window_geometry(target)?;
@@ -1856,7 +1839,7 @@ impl Driver {
                 #[cfg(windows)]
                 Some((name, params)) if params.get("element_token").is_some() => {
                     Some(match referenced_click(obs, params) {
-                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, input.target, live.map(|v| v.0)).await,
+                        Ok(point) => foreground_action(self, input, obs.geometry, name, &point, input.target, live.map(|v| v.0), cadence.after_release.take()).await,
                         Err(e) => Err(e),
                     })
                 }
@@ -1865,7 +1848,7 @@ impl Driver {
                     let geometry = if clicked.is_some() { obs.geometry } else { pointer_geometry(obs, obs.geometry) };
                     let composed = live.is_some() && obs.capture.window_pixels().is_some();
                     let recipient = if composed { WindowTarget::DESKTOP } else { input.target };
-                    Some(foreground_action(self, input, geometry, name, params, recipient, live.map(|v| v.0)).await)
+                    Some(foreground_action(self, input, geometry, name, params, recipient, live.map(|v| v.0), cadence.after_release.take()).await)
                 }
                 #[cfg(windows)]
                 None if foreground => local_key(step, &payload["delivery_mode"])
@@ -1879,10 +1862,6 @@ impl Driver {
                     Err(e) if matches!(e.delivery, Delivery::Refused) => return Ok(rejected(&e.message)),
                     Err(e) => return Err(receipts.stop_message(tool, "发送未确认", &e.message)),
                 };
-                #[cfg(windows)]
-                if live.is_some() && matches!(tool, "click" | "double_click" | "right_click") {
-                    *self.last_live_click.lock().unwrap() = Some(std::time::Instant::now());
-                }
                 if k < n {
                     receipts.reported += 1;
                     continue;
@@ -2436,9 +2415,9 @@ async fn execute(
         let current = current_geometry(target, geometry)?;
         let input = ForegroundInput { target, stop };
         let detail = if name == "ax_press" {
-            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, input.target, None).await?
+            foreground_action(session, input, current, "click", &referenced_click(obs, args)?, input.target, None, None).await?
         } else {
-            foreground_action(session, input, pointer_geometry(obs, current), name, args, input.target, None).await?
+            foreground_action(session, input, pointer_geometry(obs, current), name, args, input.target, None, None).await?
         };
         return Ok(ActionResult::delivered(Effect::Unverifiable, detail));
     }
@@ -2540,19 +2519,6 @@ mod tests {
         driver.cursor((284., 152.), Some(false), false, &stop).await.unwrap();
         unsafe { DestroyWindow(window) }.unwrap();
         assert_eq!(unexpected, 0, "extra WM_MOUSEMOVE during the virtual stroke");
-    }
-
-    #[tokio::test]
-    async fn live_click_frame_deadline_is_shared_and_does_not_restart() {
-        let driver = Driver::default();
-        let reader = driver.clone();
-        assert_eq!(reader.wait_for_click_frame().await, None);
-        let clicked = std::time::Instant::now();
-        *driver.last_live_click.lock().unwrap() = Some(clicked);
-        let ready = reader.wait_for_click_frame().await.unwrap();
-        assert_eq!(ready, clicked + Duration::from_millis(250));
-        assert!(std::time::Instant::now() >= ready);
-        assert_eq!(futures_util::FutureExt::now_or_never(driver.wait_for_click_frame()), Some(Some(ready)));
     }
 
     #[test]
@@ -3053,7 +3019,7 @@ mod tests {
         #[cfg(windows)]
         {
             let input = ForegroundInput { target: obs.target, stop: &AtomicBool::new(true) };
-            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, input.target, None).await.unwrap_err();
+            let err = foreground_action(&Driver::default(), input, obs.geometry, "click", click, input.target, None, None).await.unwrap_err();
             assert!(matches!(err.delivery, Delivery::Refused));
         }
     }
