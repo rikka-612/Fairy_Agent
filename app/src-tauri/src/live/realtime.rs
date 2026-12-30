@@ -566,7 +566,7 @@ pub(crate) fn delegate_tool() -> Value {
             "action":{"type":"object","description":"已确定的一个动作及参数",
                 "minProperties":1,"maxProperties":1,"additionalProperties":false,
                 "properties":{
-                    "click":{"type":"object","description":"可识别的控件优先按 name 点击。提供完整的 x、y 时直接点击执行 Agent 当前完整窗口截图的像素坐标，即使同时提供 name。",
+                    "click":{"type":"object","description":"name 按名称匹配目标，x、y 按执行 Agent 当前完整窗口截图的像素坐标点击。同时提供名称和完整坐标时使用坐标。",
                         "properties":click,
                         "anyOf":[{"required":["name"]},{"required":["x","y"]}]},
                     "scroll":scroll()["function"]["parameters"],
@@ -2661,6 +2661,12 @@ mod tests {
 
     #[test]
     fn direct_points_are_normalized_and_only_executor_points_are_pixels() {
+        let tool = delegate_tool();
+        let click = &tool["function"]["parameters"]["properties"]["action"]["properties"]["click"];
+        let description = click["description"].as_str().unwrap();
+        assert!(description.contains("name") && description.contains("像素坐标"));
+        assert!(!description.contains("优先"));
+        assert_eq!(click["anyOf"], json!([{"required":["name"]},{"required":["x","y"]}]));
         let mut point = json!({"x":320,"y":120});
         if cfg!(windows) { point["hold_ms"] = json!(525); }
         let args = json!({"condition":"预览可见","action":{"click":point}});
