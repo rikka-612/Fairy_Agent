@@ -504,6 +504,8 @@ pub(in crate::live) async fn organize(
 pub(super) struct Voice {
     turn: Option<(Turn, Value)>,
     pending: VecDeque<Pending>,
+    // Native conversation items in speech order, even when ASR finishes out of order.
+    recent: std::collections::BTreeMap<u64, Vec<String>>,
 }
 
 struct Pending {
@@ -512,7 +514,7 @@ struct Pending {
     response_id: Option<String>,
     text: Option<Result<String, String>>,
     response: Option<Value>,
-    done: oneshot::Sender<Result<(String, Value), String>>,
+    done: oneshot::Sender<chat::VoiceAnswer>,
 }
 
 impl Voice {
@@ -581,10 +583,17 @@ impl Voice {
         if pending.text.is_none() || pending.response.is_none() { return Ok(vec![]); }
         let pending = self.pending.remove(i).unwrap();
         let response = pending.response.unwrap();
-        let mut expired = vec![pending.item];
-        expired.extend(response["output"].as_array().into_iter().flatten()
+        let mut items = vec![pending.item];
+        items.extend(response["output"].as_array().into_iter().flatten()
             .filter_map(|item| item["id"].as_str().map(String::from)));
-        let _ = pending.done.send(pending.text.unwrap().map(|text| (text, response)));
+        let reply = chat::decision(&response);
+        let expired = if reply.as_ref().is_some_and(|r| r.forward) {
+            self.recent.insert(pending.turn.seq, items);
+            if self.recent.len() > 5 { self.recent.pop_first().unwrap().1 } else { vec![] }
+        } else {
+            items
+        };
+        let _ = pending.done.send(pending.text.unwrap().map(|text| (text, response, reply)));
         Ok(expired)
     }
 }
@@ -642,19 +651,47 @@ mod tests {
         for id in ["one", "two"] {
             assert!(receive(json!({"type":"response.created","response":{"id":id}})).is_empty());
         }
-        let done = |id: &str| json!({"type":"response.done","response":{"id":id,"output":[{"id":id}]}});
+        let done = |id: &str| json!({"type":"response.done","response":{"id":id,"output":[
+            {"id":id,"type":"message","content":[{"text":r#"{"forward":true}"#}]}
+        ]}});
         let asr = |id: &str, text: &str| json!({"type":"conversation.item.input_audio_transcription.completed",
             "item_id":id,"transcript":text});
         assert!(receive(done("one")).is_empty());
         assert!(receive(asr("b", "第二句")).is_empty());
         assert!(first.try_recv().is_err() && second.try_recv().is_err());
-        assert_eq!(receive(done("two")), ["b", "two"]);
-        assert_eq!(receive(asr("a", " 第一句 ")), ["a", "one"]);
-        let (a, one) = first.try_recv().unwrap().unwrap();
-        let (b, two) = second.try_recv().unwrap().unwrap();
+        assert!(receive(done("two")).is_empty());
+        assert!(receive(asr("a", " 第一句 ")).is_empty());
+        let (a, one, _) = first.try_recv().unwrap().unwrap();
+        let (b, two, _) = second.try_recv().unwrap().unwrap();
         assert_eq!((a.as_str(), one["id"].as_str()), (" 第一句 ", Some("one")));
         assert_eq!((b.as_str(), two["id"].as_str()), ("第二句", Some("two")));
         assert!(!voice.is_pending());
+        assert_eq!(voice.recent.first_key_value().unwrap().1, &["a", "one"]);
+    }
+
+    #[test]
+    fn voice_keeps_five_forward_decisions_and_expires_all_items_together() {
+        let mut voice = Voice::default();
+        let mut s = Session::new(1, "桌面".into());
+        for i in 1..=8 {
+            let item = format!("user{i}");
+            let frame = OmniTurn { item: item.clone(), ..Default::default() };
+            let _input = voice.enqueue(s.begin_duo(), &frame);
+            let mut receive = |event: Value| voice.receive(&event, |_, _| Ok(())).unwrap();
+            assert!(receive(json!({"type":"response.created","response":{"id":item}})).is_empty());
+            assert!(receive(json!({"type":"response.done","response":{"id":item,"output":[
+                {"id":format!("a{i}"),"type":"message","content":[{"text":json!({"forward":i != 6}).to_string()}]},
+                {"id":format!("b{i}")}
+            ]}})).is_empty());
+            let expired = receive(json!({"type":"conversation.item.input_audio_transcription.completed",
+                "item_id":item,"transcript":"测试"}));
+            if i <= 5 {
+                assert!(expired.is_empty());
+            } else {
+                let old = if i == 6 { 6 } else { i - 6 };
+                assert_eq!(expired, [format!("user{old}"),format!("a{old}"),format!("b{old}")]);
+            }
+        }
     }
 
     #[test]
