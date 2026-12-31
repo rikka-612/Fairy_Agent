@@ -668,8 +668,7 @@ fn summon_inner(app: &AppHandle, focus: Option<String>, main: bool, backup: Opti
         generation
     };
     let cfg = state.turn_cfg.lock().unwrap().clone();
-    let model = if main { cfg.deep_model() } else { &cfg.agent_model };
-    state.llm.prewarm(&cfg, model);
+    state.llm.prewarm(&cfg, if main { "deep" } else { "agent" });
     // Start on the original window before focus changes can minimize it.
     capture_screen(app, prev, backup);
     show_fresh(app, &win, generation);
@@ -2431,7 +2430,8 @@ pub(crate) async fn ask_short(
             }
             msgs.extend(extra.iter().cloned());
             let tools = llm::quick_tools(can_delegate, !attach && screen.is_some() && pasted_images.is_empty(), rounds < MAX_MEMORY_ROUNDS);
-            match state.llm.stream_slot(&cfg, slot, &effort, msgs, tools, &on_event).await {
+            let reply = state.llm.stream_slot(&cfg, slot, &effort, msgs, tools, &on_event);
+            match llm::CHAT_ID.scope(conv_id.clone(), reply).await {
                 Outcome::Answer(a) => break Quick::Answer(a),
                 Outcome::Failed => break Quick::Failed,
                 Outcome::Tools { calls, content, reasoning, response_items } => {
@@ -2839,7 +2839,8 @@ pub fn run() {
             }
             let tasks = Arc::new(Tasks::load(doc("tasks"), Some(&data.join("tasks.json"))));
             let timeline = Arc::new(Timeline::load(doc("timeline"), Some(&data.join("timeline.json")), &history, &memory));
-            let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), &cfg);
+            let llm = Llm::new(&cfg);
+            let fairy = fairy::Fairy::load(db.clone(), &data, &data.join("memory"), llm.independent_stream());
             let reflector = reflect::Reflector::load(doc("reflect"), &data.join("memory"));
             let schedule = schedule::Schedule::load(doc("schedule"), Some(&data.join("schedule.json")));
             let trackers = Arc::new(trackers::Trackers::load(doc("trackers"), cfg.use_proxy));
@@ -2853,7 +2854,7 @@ pub fn run() {
             let chatgpt = Arc::new(chatgpt::ChatGpt::load(&data));
             chatgpt.set_prefer_api_key(cfg.prefer_api_key);
             llm::init_chatgpt(chatgpt.clone());
-            let llm = Llm::new(&cfg);
+            llm.warm_plan_transport(&cfg);
             let mut turn_cfg = cfg.clone();
             if let Err(error) = live::settings::load_decision(&mut turn_cfg) {
                 log!("SystemOne: {error}");
@@ -2879,7 +2880,7 @@ pub fn run() {
                 fairy,
                 llm,
                 dsh: dsh::Dsh::new(app.path().app_data_dir()?.join("dsh-home"), context::fallback_workspace()),
-                computer: computer::ComputerUse::new(&cfg),
+                computer: computer::ComputerUse::default(),
                 turn_cfg: Mutex::new(turn_cfg),
                 model_catalogs: Mutex::default(),
                 model_catalog_fetch: tokio::sync::Mutex::default(),

@@ -1613,57 +1613,54 @@ pub fn resolve_codex_proxy(cfg: &Config) -> Option<String> {
             }
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if let Ok(out) = Command::new("reg")
-            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])
-            .creation_flags(0x08000000)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let enabled = text.lines().any(|l| l.contains("ProxyEnable") && (l.contains("0x1") || l.trim_end().ends_with(" 1")));
-            if enabled {
-                if let Some(server) = text.lines().find_map(|l| {
-                    if !l.contains("ProxyServer") {
-                        return None;
-                    }
-                    l.split("REG_SZ").nth(1).map(str::trim)
-                }) {
-                    if let Some(p) = normalize_proxy_url(server) {
-                        return Some(p);
-                    }
-                }
-            }
-        }
+    #[cfg(any(windows, target_os = "macos"))]
+    { system_proxy() }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { None }
+}
+
+// Read the current route without launching a process for every model request.
+#[cfg(windows)]
+fn system_proxy() -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
+
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut enabled = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyEnable"), RRF_RT_REG_DWORD,
+            None, Some((&raw mut enabled).cast()), Some(&mut bytes)).ok().ok()?;
+        if enabled != 1 { return None; }
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyServer"), RRF_RT_REG_SZ,
+            None, None, Some(&mut bytes)).ok().ok()?;
+        let mut server = vec![0u16; (bytes as usize).div_ceil(2)];
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("ProxyServer"), RRF_RT_REG_SZ,
+            None, Some(server.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
+        normalize_proxy_url(String::from_utf16_lossy(&server).trim_end_matches('\0'))
     }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("/usr/sbin/scutil").arg("--proxy").output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let get = |key: &str| -> Option<String> {
-                text.lines().find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    (k.trim() == key).then(|| v.trim().to_string())
-                })
-            };
-            if get("HTTPSEnable").as_deref() == Some("1") {
-                if let (Some(host), Some(port)) = (get("HTTPSProxy"), get("HTTPSPort")) {
-                    if !host.is_empty() && !port.is_empty() {
-                        return Some(format!("http://{host}:{port}"));
-                    }
-                }
-            }
-            if get("HTTPEnable").as_deref() == Some("1") {
-                if let (Some(host), Some(port)) = (get("HTTPProxy"), get("HTTPPort")) {
-                    if !host.is_empty() && !port.is_empty() {
-                        return Some(format!("http://{host}:{port}"));
-                    }
-                }
-            }
-        }
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy() -> Option<String> {
+    use core_foundation::{base::{CFType, TCFType}, dictionary::{CFDictionary, CFDictionaryRef}, number::CFNumber, string::CFString};
+
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        fn SCDynamicStoreCopyProxies(store: *const std::ffi::c_void) -> CFDictionaryRef;
     }
-    None
+    let raw = unsafe { SCDynamicStoreCopyProxies(std::ptr::null()) };
+    if raw.is_null() { return None; }
+    let settings = unsafe { CFDictionary::<CFString, CFType>::wrap_under_create_rule(raw) };
+    let get = |key| settings.find(CFString::from_static_string(key));
+    let number = |key| get(key)?.downcast::<CFNumber>()?.to_i32();
+    [("HTTPSEnable", "HTTPSProxy", "HTTPSPort"), ("HTTPEnable", "HTTPProxy", "HTTPPort")]
+        .into_iter().find_map(|(enabled, host, port)| {
+            if number(enabled)? != 1 { return None; }
+            let host = get(host)?.downcast::<CFString>()?.to_string();
+            let port = number(port)?;
+            (!host.is_empty()).then(|| format!("http://{host}:{port}"))
+        })
 }
 
 #[cfg(test)]

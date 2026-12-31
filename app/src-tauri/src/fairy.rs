@@ -613,7 +613,7 @@ impl Fairy {
         wait_for_chat(data.messages.iter().rev().find(|m| m.chat_message()), tasks::now_ms(), false)
     }
 
-    pub fn load(db: Arc<crate::db::Db>, data_dir: &std::path::Path, memory_dir: &std::path::Path, cfg: &Config) -> Self {
+    pub fn load(db: Arc<crate::db::Db>, data_dir: &std::path::Path, memory_dir: &std::path::Path, llm: Llm) -> Self {
         let meta_store = crate::db::DocStore::new(db.clone(), "main_meta");
         let mut messages: Vec<MainMsg> = db.main_messages().iter().filter_map(|j| serde_json::from_str(j).ok()).collect();
         let mut meta: Meta = meta_store.load(None).unwrap_or_default();
@@ -659,7 +659,7 @@ impl Fairy {
             }
         }
         let data = Data { messages, summary: meta.summary, summarized: meta.summarized, unread: meta.unread };
-        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), summarizing: Default::default(), action_approval: Mutex::default(), llm: Llm::new(cfg), next_voice: Default::default(), next_images: Default::default(), running: std::sync::atomic::AtomicBool::new(false) }
+        Self { db, meta: meta_store, soul_path, data: Mutex::new(data), turn: tokio::sync::Mutex::new(()), summarizing: Default::default(), action_approval: Mutex::default(), llm, next_voice: Default::default(), next_images: Default::default(), running: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// Save the summary and unread count (not the messages).
@@ -2143,7 +2143,8 @@ async fn turn_with_source(app: AppHandle, input: Input, channel: Option<Channel<
                     turn_cfg.main_effort.clone()
                 };
                 if input.is_user() {
-                    let (result, note) = st.fairy.llm.stream_main(&turn_cfg, &effort, msgs, tools, &channel).await;
+                    let reply = st.fairy.llm.stream_main(&turn_cfg, &effort, msgs, tools, &channel);
+                    let (result, note) = llm::CHAT_ID.scope(format!("main:{}", std::process::id()), reply).await;
                     failure_note = note;
                     result
                 } else {

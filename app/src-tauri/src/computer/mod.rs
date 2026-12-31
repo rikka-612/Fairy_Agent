@@ -91,7 +91,6 @@ pub(crate) use live_window::front as live_front;
 #[cfg(windows)]
 pub(crate) use win::{cursor_constraint, restore_live_focus};
 
-use crate::config::Config;
 use crate::llm::{self, Llm, Outcome};
 use crate::session::{self, Conversation, Turn};
 use crate::tasks::{self, Step, Task, TaskState};
@@ -139,7 +138,7 @@ fn computer_step<'a>(
         } else {
             &cfg.agent_effort
         };
-        st.computer.llm.independent_stream()
+        st.llm.independent_stream()
             .stream_slot(&cfg, llm::Slot::Agent, effort, msgs, Some(tools), sink).await
     })
 }
@@ -389,6 +388,7 @@ pub fn screen_rect_to_norm(win_rect: (f64, f64, f64, f64), el_rect: (f64, f64, f
     Some((nx.clamp(0, 1000), ny.clamp(0, 1000), nw.clamp(1, 1000), nh.clamp(1, 1000)))
 }
 
+#[derive(Default)]
 pub struct ComputerUse {
     /// Only one Computer Use task may drive desktop UI at a time.
     run_lock: tokio::sync::Mutex<()>,
@@ -400,36 +400,9 @@ pub struct ComputerUse {
     cdp_handoff: Mutex<Option<(String, oneshot::Sender<()>)>>,
     /// Tasks waiting on the user's answer to `ask_user` (answered through `tell_task`).
     asks: Mutex<HashMap<String, oneshot::Sender<String>>>,
-    llm: Llm,
 }
 
 impl ComputerUse {
-    pub fn new(cfg: &Config) -> Self {
-        let llm = Llm::new(cfg);
-        llm.warm_desktop_transport(cfg);
-        Self {
-            run_lock: tokio::sync::Mutex::new(()),
-            stops: Mutex::default(),
-            active_cdp: Mutex::default(),
-            cdp_handoff: Mutex::default(),
-            asks: Mutex::default(),
-            llm,
-        }
-    }
-
-    // The executor streams through ComputerUse's own pool, which may have
-    // been idle since app startup or may now use a different account.
-    pub(crate) fn warm_live(&self, cfg: &Config) {
-        if Llm::chatgpt_ready() {
-            self.llm.warm_desktop_transport(cfg);
-        } else {
-            let route = cfg.route_for_slot("agent");
-            if !route.api_key.trim().is_empty() {
-                self.llm.warm_transport(&route, "models");
-            }
-        }
-    }
-
     pub fn stop(&self, task_id: &str) {
         if let Some(flag) = self.stops.lock().unwrap().get(task_id) {
             flag.store(true, Ordering::SeqCst);

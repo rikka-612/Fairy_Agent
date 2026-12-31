@@ -89,6 +89,9 @@ pub(super) fn start(
     let key = key.clone();
     let chat = async move {
         let log = Trace::session(session).request(turn.seq);
+        // Only an idle turn can open an operator. Overlap the handshake with
+        // chat and ASR, leaving the socket empty until chat forwards the input.
+        let operator = turn.first.then(|| realtime::preconnect(&key));
         let (source, result) = match input {
             Input::Voice(answer, frames) => ("voice", answer.await
                 .unwrap_or_else(|_| Err("实时聊天连接已结束".into()))
@@ -127,7 +130,7 @@ pub(super) fn start(
         match outcome {
             Response::Open(note) => {
                 let (text, _) = result.unwrap();
-                if let Err(error) = open_operator(&app, session, &key, turn, &context, target, &note, text, started).await {
+                if let Err(error) = open_operator(&app, session, operator.unwrap(), turn, &context, target, &note, text, started).await {
                     failed(&app, session, turn, error);
                 }
             }

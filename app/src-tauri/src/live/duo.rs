@@ -401,12 +401,15 @@ async fn apply_first(
 ) -> Result<(), String> {
     let mut calls = Vec::new();
     let start = loop {
-        match stream.next().await? {
+        match stream.next().await {
             Some(Command::Step(call)) => { calls.push(call); break true; }
             Some(Command::Next) => break true,
             Some(Command::End) => (),
             Some(Command::Resume) => return Err("没有待继续的操作".into()),
-            None => break false,
+            None => {
+                stream.finish().await?;
+                break false;
+            }
         }
     };
     #[cfg(any(windows, target_os = "macos"))]
@@ -434,7 +437,7 @@ fn failed(app: &AppHandle, session: u64, turn: Turn, error: String) {
 }
 
 async fn open_operator(
-    app: &AppHandle, session: u64, key: &VideoKey, turn: Turn, context: &Value,
+    app: &AppHandle, session: u64, mut connection: realtime::VisualConnection<'_>, turn: Turn, context: &Value,
     target: Option<crate::computer::WindowTarget>, note: &str, text: String, started: Instant,
 ) -> Result<(), String> {
     let mut frame = OmniTurn { target, stopped: Some(started), ..Default::default() };
@@ -448,7 +451,13 @@ async fn open_operator(
         }
         None::<String>
     };
-    let (socket, image) = tokio::join!(realtime::connect(key), prepare);
+    let forwarded = Instant::now();
+    let (socket, image) = tokio::join!(async {
+        let socket = connection.ready().await?;
+        Trace::session(session).request(turn.seq).event("operator_connected",
+            json!({"wait_ms":forwarded.elapsed().as_millis()}));
+        Ok::<_, String>(socket)
+    }, prepare);
     let mut socket = socket?;
     socket.isolate();
     socket.manual_turn(&first_settings(context, note), image.as_deref(), Some(&text)).await?;

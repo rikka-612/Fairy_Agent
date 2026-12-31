@@ -391,11 +391,7 @@ async fn run_omni(
             || json!({"goal":run.goal,"takeover_reason":report.takeover}));
         return Ok(None);
     }
-    let connecting = connecting.unwrap_or_else(|| match stream.as_mut().and_then(|s| s.socket.take()) {
-        Some(socket) => realtime::continuing(token, socket),
-        None => realtime::preconnect(token),
-    });
-    drop(stream);
+    let connecting = connecting.unwrap_or_else(|| stream.unwrap().after_actions(token));
     trace.event("omni_after_direct", json!({
         "launch_submitted":desktop.launch_submitted,"next":"omni_frame",
         "target":crate::live::trace::window(desktop.target)}));

@@ -19,6 +19,10 @@ tokio::task_local! {
     static SPEECH_TURN: (u64, u64);
 }
 
+pub(crate) fn model_session() -> Option<u64> {
+    MODEL_ROUND.try_with(|(run, ..)| Trace::run(Some(run)).session).ok().flatten()
+}
+
 /// Attach provider retries and time-to-first-token to this exact model round.
 /// Other chats can use the same provider concurrently.
 pub(crate) fn transport(event: &str, data: impl FnOnce() -> Value) {

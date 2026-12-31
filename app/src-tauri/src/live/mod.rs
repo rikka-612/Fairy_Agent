@@ -203,7 +203,7 @@ pub(crate) fn live_open(app: AppHandle) -> View {
     if host.vision.is_none() {
         let st = app.state::<crate::App>();
         let cfg = st.turn_cfg.lock().unwrap();
-        st.computer.warm_live(&cfg);
+        st.llm.prewarm(&cfg, "agent");
         if let Some(route) = cfg.system_one() {
             st.llm.warm_transport(route, "systemone");
             #[cfg(windows)]
@@ -347,7 +347,7 @@ async fn text_decision(app: &AppHandle, session: u64, input: &session::speech::I
     let service = app.state::<Service>();
     let st = app.state::<App>();
     let cfg = st.turn_cfg.lock().unwrap().clone();
-    let model = service.2.get_or_init(|| llm::Llm::new(&cfg));
+    let model = service.2.get_or_init(|| st.llm.independent_stream());
     let messages = vec![
         json!({"role":"system","content":session::speech::PROMPT}),
         json!({"role":"user","content":session::speech::dialogue_text(&input.context)}),

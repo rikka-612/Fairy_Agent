@@ -528,11 +528,6 @@ fn auth_client(proxy: Option<&str>) -> reqwest::Client {
     b.build().unwrap_or_default()
 }
 
-/// Long-lived streaming HTTP client for `POST https://api.openai.com/v1/responses`.
-pub fn http_stream(cfg: &crate::config::Config) -> reqwest::Client {
-    stream_client(crate::dsh::resolve_codex_proxy(cfg).as_deref())
-}
-
 fn stream_client(proxy: Option<&str>) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -544,7 +539,7 @@ fn stream_client(proxy: Option<&str>) -> reqwest::Client {
     b.build().unwrap_or_default()
 }
 
-/// Per-LLM connection pools. Resolve the route once per turn. Tokens, headers
+/// Shared connection pools. Resolve the route once per turn. Tokens, headers
 /// and account selection still belong to the individual request.
 #[derive(Default)]
 pub(crate) struct PlanTransport(std::sync::Mutex<Option<std::sync::Arc<Clients>>>);
@@ -587,27 +582,31 @@ mod transport_tests {
     }
 
     #[tokio::test]
-    async fn consecutive_responses_use_one_http_connection() {
+    async fn warmup_and_consecutive_responses_use_one_http_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let serve = async {
             // Accept exactly once. Opening another connection cannot pass.
             let (mut connection, _) = listener.accept().await.unwrap();
-            for _ in 0..2 {
+            for method in ["HEAD", "POST", "POST"] {
                 let mut header = Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {
                     assert!(header.len() < 8192);
                     header.push(connection.read_u8().await.unwrap());
                 }
-                connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                assert!(header.starts_with(method.as_bytes()));
+                let body = if method == "HEAD" { "" } else { "ok" };
+                connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{body}").as_bytes()).await.unwrap();
             }
         };
         let ask = async {
             let pool = PlanTransport::default();
+            let clients = pool.for_route(Some(address.clone()));
+            clients.stream.head(format!("{address}/models")).send().await.unwrap();
             for _ in 0..2 {
                 let clients = pool.for_route(Some(address.clone()));
-                let response = clients.stream.get(&address).send().await.unwrap();
+                let response = clients.stream.post(format!("{address}/responses")).send().await.unwrap();
                 assert_eq!(response.text().await.unwrap(), "ok");
             }
         };

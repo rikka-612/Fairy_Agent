@@ -16,6 +16,7 @@ use tauri::ipc::Channel;
 tokio::task_local! {
     pub(crate) static COMPUTER_MODEL_RETRIES: ();
     pub(crate) static LIVE_RESPONSIVE: bool;
+    pub(crate) static CHAT_ID: String;
 }
 
 fn request_retry_delay(attempt: u8) -> std::time::Duration {
@@ -291,15 +292,19 @@ fn trace_model_headers(response: &reqwest::Response, started: std::time::Instant
     });
 }
 
-/// A `prompt_cache_key` for OpenAI. With `first` (the conversation's first input
-/// item) each conversation or task gets its own; without it, requests with the same
-/// instructions (one kind of background job) share one.
+/// Route chats by conversation even when their clocks or attachments change.
+/// Live prewrites and handoffs share a tool prefix, but their first input may
+/// contain a fresh screenshot and timeline on every review.
 fn cache_key(instructions: &str, model: &str, first: Option<&Value>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    instructions.hash(&mut h);
+    let chat = CHAT_ID.try_with(Clone::clone).ok();
+    chat.as_deref().unwrap_or(instructions).hash(&mut h);
     model.hash(&mut h);
-    if let Some(f) = first {
+    if let Some(session) = crate::live::trace::model_session() {
+        std::process::id().hash(&mut h);
+        session.hash(&mut h);
+    } else if chat.is_none() && let Some(f) = first {
         f.to_string().hash(&mut h);
     }
     format!("fairy-{:016x}", h.finish())
@@ -1014,6 +1019,10 @@ impl Llm {
         if route.use_proxy { &self.http_proxy } else { &self.http_direct }
     }
 
+    fn plan_clients(&self, cfg: &Config) -> Arc<crate::chatgpt::Clients> {
+        self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg))
+    }
+
     /// Open the same connection pool as the upcoming decision, without inference or credentials.
     pub(crate) fn warm_transport(&self, route: &ProviderAccount, path: &str) {
         let request = self.http(route).head(format!("{}/{path}", route.base_url.trim_end_matches('/')));
@@ -1060,24 +1069,16 @@ impl Llm {
         result.map(|_| choices).map_err(|e| e.to_string())
     }
 
-    /// Open (or refresh) a pooled TLS connection while the user is still typing.
-    pub fn prewarm(&self, cfg: &Config, model: &str) {
-        if CHATGPT.get().is_some_and(|cg| cg.ready()) {
-            let http = crate::chatgpt::http_stream(cfg);
-            tauri::async_runtime::spawn(async move {
-                let _ = http.head(format!("{}/models", crate::chatgpt::API_BASE)).send().await;
-            });
-            return;
+    /// Warm the same pool and slot that will stream the request.
+    pub fn prewarm(&self, cfg: &Config, slot: &str) {
+        if Self::chatgpt_ready() {
+            self.warm_plan_transport(cfg);
+        } else {
+            let route = cfg.route_for_slot(slot);
+            if !route.api_key.trim().is_empty() {
+                self.warm_transport(&route, "models");
+            }
         }
-        let route = cfg.route_for_model(model);
-        if route.api_key.trim().is_empty() {
-            return;
-        }
-        let http = self.http(&route).clone();
-        let url = format!("{}/models", route.base_url.trim_end_matches('/'));
-        tauri::async_runtime::spawn(async move {
-            let _ = http.get(url).bearer_auth(route.api_key).send().await;
-        });
     }
 
     /// One non-streamed completion answered as a JSON object (background jobs such
@@ -1086,9 +1087,10 @@ impl Llm {
         let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
-            if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
+            let clients = self.plan_clients(cfg);
+            if let Ok(token) = cg.access_token(&clients.auth).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
+                    .complete_json_responses(cfg, &clients.stream, crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
                     .await
                 {
                     return Some(v);
@@ -1151,8 +1153,9 @@ impl Llm {
     /// search on; None when not signed in or the call fails.
     pub async fn chatgpt_search_json(&self, cfg: &Config, messages: Vec<Value>) -> Option<Value> {
         let (cg, model) = Self::chatgpt_target(cfg, false)?;
-        let token = cg.access_token(&crate::chatgpt::http(cfg)).await.ok()?;
-        self.complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &model, &messages, true, true, &background_effort(cfg))
+        let clients = self.plan_clients(cfg);
+        let token = cg.access_token(&clients.auth).await.ok()?;
+        self.complete_json_responses(cfg, &clients.stream, crate::chatgpt::API_BASE, &token, "chatgpt-plan", &model, &messages, true, true, &background_effort(cfg))
             .await
     }
 
@@ -1161,9 +1164,9 @@ impl Llm {
         CHATGPT.get().is_some_and(|cg| cg.ready())
     }
 
-    /// Open the same proxy/TLS route used by the first desktop turn. No account
+    /// Open the same proxy/TLS route used by the first turn. No account
     /// headers, user input or inference. A failed warmup never delays a turn.
-    pub(crate) fn warm_desktop_transport(&self, cfg: &Config) {
+    pub(crate) fn warm_plan_transport(&self, cfg: &Config) {
         if !Self::chatgpt_ready() { return; }
         let transport = self.plan_transport.clone();
         let cfg = cfg.clone();
@@ -1173,7 +1176,7 @@ impl Llm {
             let started = std::time::Instant::now();
             let response = clients.stream.head(format!("{}/models", crate::chatgpt::API_BASE))
                 .timeout(std::time::Duration::from_secs(5)).send().await;
-            crate::log!("desktop plan transport: headers={} elapsed_ms={}", response.is_ok(), started.elapsed().as_millis());
+            crate::log!("plan transport: headers={} elapsed_ms={}", response.is_ok(), started.elapsed().as_millis());
         });
     }
 
@@ -1181,9 +1184,10 @@ impl Llm {
         let is_deep = background_is_deep(cfg, model);
         let route = cfg.route_for_model(model);
         if let Some((cg, cg_model)) = Self::chatgpt_target(cfg, is_deep) {
-            if let Ok(token) = cg.access_token(&crate::chatgpt::http(cfg)).await {
+            let clients = self.plan_clients(cfg);
+            if let Ok(token) = cg.access_token(&clients.auth).await {
                 if let Some(v) = self
-                    .complete_json_responses(cfg, &crate::chatgpt::http_stream(cfg), crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
+                    .complete_json_responses(cfg, &clients.stream, crate::chatgpt::API_BASE, &token, "chatgpt-plan", &cg_model, &messages, !is_deep, false, &background_effort(cfg))
                     .await
                 {
                     return Some(v);
@@ -1215,7 +1219,7 @@ impl Llm {
         &self, cfg: &Config, model: &str, effort: &str, messages: &[Value],
     ) -> Option<Value> {
         let cg = CHATGPT.get().filter(|cg| cg.signed_in_with_plan())?;
-        let clients = self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg));
+        let clients = self.plan_clients(cfg);
         let token = cg.access_token(&clients.auth).await.ok()?;
         self.complete_json_responses(
             cfg, &clients.stream, crate::chatgpt::API_BASE, &token, "chatgpt-plan", model, messages, true, false, effort,
@@ -1418,7 +1422,7 @@ impl Llm {
             // Computer Use steps, which keep their own effort.)
             let plan_effort = (slot == Slot::Agent).then(|| cg.active_codex_effort(cfg)).flatten();
             let effort = live_effort(plan_effort.as_deref().unwrap_or(effort), responsive);
-            let clients = self.plan_transport.for_route(crate::dsh::resolve_codex_proxy(cfg));
+            let clients = self.plan_clients(cfg);
             let attempt = match cg.access_token(&clients.auth).await {
                 Ok(token) => {
                     self.stream_responses_raw(
@@ -2131,6 +2135,32 @@ mod json_mode_tests {
         assert_eq!(live_effort("high", true), "low");
         assert_eq!(live_effort("none", true), "none");
         assert_eq!(live_effort("high", false), "high");
+    }
+
+    #[test]
+    fn chat_cache_distinguishes_conversations_and_models_but_ignores_clock_changes() {
+        let key = |id: &str, time: &str, model: &str| CHAT_ID.sync_scope(id.into(), || {
+            cache_key(time, model, Some(&json!({"status":time})))
+        });
+        assert_eq!(key("a", "now", "x"), key("a", "later", "x"));
+        assert_ne!(key("a", "now", "x"), key("b", "now", "x"));
+        assert_ne!(key("a", "now", "x"), key("a", "now", "y"));
+    }
+
+    #[tokio::test]
+    async fn live_cache_follows_the_session_across_frames_and_handoff() {
+        use crate::live::trace::Trace;
+        let key = |run, round, first: Value| async move {
+            Trace::run(Some(run)).round(1, round).model(async {
+                cache_key("desktop", "model", Some(&first))
+            }).await
+        };
+        let draft = key("live:7:1", 0, json!({"image":"first"})).await;
+        assert_eq!(draft, key("live:7:1", 1, json!({"image":"next"})).await);
+        assert_eq!(draft, key("live:7:2", 0, json!("another task")).await);
+        assert_ne!(draft, key("live:8:1", 0, json!({"image":"first"})).await);
+        assert_ne!(cache_key("desktop", "model", Some(&json!("a"))),
+                   cache_key("desktop", "model", Some(&json!("b"))));
     }
 
     #[tokio::test]
