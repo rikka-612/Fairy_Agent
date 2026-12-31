@@ -204,14 +204,10 @@ fn tool(name: &str, description: &str) -> Value {
 
 fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     let mut tools = realtime::desktop_tools();
-    tools.push(json!({"type":"function","function":{
-        "name":"ask","description":"向用户提问，等待并返回用户原话。",
-        "parameters":{"type":"object","properties":{"question":{"type":"string","description":"给用户的问题"}},"required":["question"]}
-    }}));
     tools.push(if first {
         tool("ignore", "本句无需操作电脑。")
     } else {
-        tool("finish", "单独发出即结束整个任务，停止观察和操作，等待用户再次输入。")
+        tool("finish", "结束你的操作，立即交给执行 Agent Terra 接手，由它判断任务是否完成。")
     });
     if resume { tools.push(live::resume_tool()); }
     // The short click command already takes coordinates.
@@ -220,8 +216,8 @@ fn operator_settings(scene: String, first: bool, resume: bool) -> Value {
     realtime::visual_settings(
         format!(
             "你是 Fairy 的操作模型，负责判断用户的操作请求和操作电脑。\
-             提问不代表用户同意，输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
-             交流由聊天模型负责。你只通过指令行动，可以用 ask 向用户提问。\
+             输入已发送不代表操作成功。结合用户原话和当前画面判断是否需要操作。\
+             你只通过指令操作电脑，不能向用户回复或提问。\
              点击和拖拽坐标按整幅画面归一化，左上角 (0,0)，右下角 (1000,1000)，x 向右，y 向下。点击指令的 x、y 是目标中心坐标。\n\
              每轮最多 {MAX_ACTIONS} 个动作，也可以只观察。每行写完即执行，达到上限后看新画面继续。\n\
              动作格式为纯文本指令，每行一个动作，空格分隔，方括号内为可选参数，文本参数用双引号。\n{commands}\n{scene}"
@@ -1142,7 +1138,7 @@ press_key "z" ["Ctrl","Shift"]
 drag 12 22 37 72
 scroll down 3
 click "工具 栏"
-ask "click 568 423""#;
+type_text "click 568 423""#;
         let mut calls = Vec::new();
         for batch in text.lines().collect::<Vec<_>>().chunks(MAX_ACTIONS) {
             calls.extend(actions(&line(&batch.join("\n")), "ignore").unwrap().unwrap());
@@ -1155,7 +1151,7 @@ ask "click 568 423""#;
         assert_eq!(calls[4].args["to_y"], 72);
         assert_eq!(calls[5].args["amount"], 3);
         assert_eq!(calls[6].args["name"], "工具 栏");
-        assert_eq!(calls[7].args["question"], "click 568 423");
+        assert_eq!(calls[7].args["text"], "click 568 423");
         let mut pending = VecDeque::from(calls.split_off(6));
         let resumed = plan_actions(&line("resumeplan"), "finish", &mut pending).unwrap().unwrap();
         assert!(pending.is_empty());
@@ -1163,6 +1159,18 @@ ask "click 568 423""#;
         assert!(actions(&line("ignore"), "ignore").unwrap().is_none());
         assert!(actions(&line("finish"), "finish").unwrap().is_none());
         assert!(actions(&line("resumeplan"), "finish").is_err());
+    }
+
+    #[test]
+    fn operator_cannot_ask_or_reply_in_text_or_native_calls() {
+        for end in ["ignore", "finish"] {
+            for name in ["ask", "reply"] {
+                assert!(actions(&line(&format!(r#"{name} "内容""#)), end).is_err());
+                let call = json!([{"type":"function_call","name":name,
+                    "arguments":r#"{"question":"内容","text":"内容"}"#}]);
+                assert!(actions(&call, end).is_err());
+            }
+        }
     }
 
     #[test]
@@ -1219,6 +1227,7 @@ ask "click 568 423""#;
         for config in [settings, working_settings(&json!({}), "测试")] {
             let prompt = config["session"]["instructions"].as_str().unwrap();
             assert!(prompt.contains("每轮最多 3 个动作"));
+            assert!(!prompt.contains("\nask ") && !prompt.contains("\nreply "));
             for command in ["click x y", "double_click x y", "right_click [x y]"] {
                 assert!(prompt.contains(&format!("\n{command}")));
             }

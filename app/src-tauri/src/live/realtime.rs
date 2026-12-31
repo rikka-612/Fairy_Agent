@@ -647,10 +647,6 @@ pub(super) fn direct_call(item: &Value) -> Result<Option<DirectCall>, String> {
 
 pub(super) fn action(name: &str, args: &Value) -> Result<Option<DirectCall>, String> {
     let call = match name {
-        "ask" => {
-            let question = args["question"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("缺少问题")?;
-            DirectCall::new("ask", json!({"question":question}))
-        }
         "click" | "click_area" => {
             let mut params = if name == "click" {
                 let label = args["name"].as_str().filter(|s| !s.trim().is_empty()).ok_or("点击需要目标名称 name")?;
@@ -957,7 +953,6 @@ pub(crate) fn action_text(name: &str, args: &Value) -> String {
         "scroll" => format!("滚动 {}{}", args["direction"].as_str().unwrap_or_default(),
             args.get("amount").map(|v| format!(" {v} 格")).unwrap_or_default()),
         "switch_app" => format!("切换到 {}", args["app_name"]),
-        "ask" => format!("向用户提问 {}", args["question"]),
         _ => name.to_owned(),
     };
     if let Some(space) = args["coordinate_space"].as_str() { action.push_str(&format!("（{space}）")); }
@@ -972,7 +967,7 @@ pub(crate) fn result_text(r: &Value) -> String {
     let text = r["result"].as_str().unwrap_or_default();
     let mut result = match r["ok"].as_bool() {
         Some(false) => format!("操作失败，{text}"),
-        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true || r["tool"] == "ask" => text.to_owned(),
+        Some(true) if !r["args"].is_object() || r["launch_submitted"] == true => text.to_owned(),
         Some(true) if r["tool"] == "switch_app" => "已绑定窗口，前台可见".into(),
         Some(true) => "输入已发送".into(),
         None => text.to_owned(),
@@ -1220,7 +1215,12 @@ impl DirectPlan {
             deciding = false;
             match step {
                 None => return Ok(None),
-                Some(Command::End) if sent == 0 && frame != 0 => return Ok(Some(Report::default())),
+                // Frame zero uses ignore. On working frames finish hands off
+                // even when it follows an action in the same response.
+                Some(Command::End) if frame != 0 => return Ok(Some(Report {
+                    result: "千问已发出 finish，操作权已交给你（Terra）。".into(),
+                    ..Report::transfer("千问发出 finish".into())
+                })),
                 Some(Command::Next | Command::End) => continue,
                 Some(Command::Resume) => {
                     if self.calls.is_empty() { return Err("没有待继续的操作".into()); }
@@ -1678,9 +1678,7 @@ impl DirectCall {
         let origin = before.map(crate::computer::live_vision::window_info);
         trace.record("omni_action", json!({"tool":self.name,"call_id":self.id,
             "target":live::trace::window(desktop.target)}), || json!({"args":self.args}));
-        let result = if self.name == "ask" {
-            live::ask(app, key, self.args["question"].as_str().unwrap()).await
-        } else if self.name == "switch_app" {
+        let result = if self.name == "switch_app" {
             desktop.switch_app(app, key, &self.args, stop).await.map(Some)
         } else if observed != desktop.target && self.has_coordinates() {
             Err("操作对应的窗口已切换，输入未发送".into())
@@ -2196,7 +2194,7 @@ mod tests {
         socket.update_visual(&working).await.unwrap();
         let sent = read_event(&mut api).await;
         let prompt = sent["session"]["instructions"].as_str().unwrap();
-        assert!(prompt.contains("\nfinish　"));
+        assert!(prompt.contains("\nfinish　") && prompt.contains("Terra 接手"));
         assert!(!prompt.contains("\nignore　"));
     }
 

@@ -13,7 +13,6 @@ const COMMANDS: &[&str] = &[
     "type_text text [replace] [press_enter]",
     "press_key key [modifiers] [hold_ms]",
     "next",
-    "ask question",
     "ignore",
     "finish",
     "resumeplan",
@@ -78,7 +77,7 @@ fn value(input: &mut &str, field: &str) -> Result<Value, String> {
     }
     *input = &input[v.len()..];
     match field {
-        "name" | "question" | "text" | "modifiers" | "direction" | "app_name" => Ok(json!(v)),
+        "name" | "text" | "modifiers" | "direction" | "app_name" => Ok(json!(v)),
         "key" => {
             // Pass spaced chords through the same '+' parser as Ctrl+A.
             let mut key = v.to_owned();
@@ -136,7 +135,7 @@ pub(super) fn next(mut input: &str, finished: bool) -> Result<Option<(&str, Valu
             && !(*k == "name" && args.get("x").is_some()));
         if !parens
             && (input.is_empty()
-                || (signature(token).is_some() && !matches!(next, Some("text" | "question" | "key" | "app_name"))))
+                || (signature(token).is_some() && !matches!(next, Some("text" | "key" | "app_name"))))
         {
             if !finished && token.len() == input.len() && token != "next" { return Ok(None); }
             break;

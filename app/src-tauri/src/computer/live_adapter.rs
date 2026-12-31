@@ -407,6 +407,11 @@ async fn run_omni(
         run.checkpoint.question = Some(question.clone());
         return Ok(Some(question));
     }
+    if report.takeover.is_some() && !report.result.is_empty() {
+        run.checkpoint.context.shared.push_str(&format!("\n{}\n", report.result));
+        // The earlier draft predates Qwen's finish. Let Terra see the handoff first.
+        if let Some(plan) = desktop.parallel { plan.for_review = true; }
+    }
     Ok(report.takeover.is_none().then_some(report.result))
 }
 
