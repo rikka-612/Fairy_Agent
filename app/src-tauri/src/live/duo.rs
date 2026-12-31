@@ -593,7 +593,7 @@ impl Voice {
     }
 }
 
-pub(in crate::live) fn keyboard(
+pub(in crate::live) fn text_input(
     app: &AppHandle,
     session: u64,
     key: VideoKey,

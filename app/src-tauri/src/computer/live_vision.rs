@@ -526,13 +526,6 @@ impl Vision {
         Self::preview(target, geometry, image, jpeg, edge)
     }
 
-    // A direct action may have opened or dismissed a dialog.
-    pub(crate) async fn foreground_image(&self) -> Result<String, String> {
-        let target = live_window::front()
-            .ok_or("没有可读取的前台窗口")?;
-        self.next_frame(target, Instant::now(), false).await.map(|(image, _)| image)
-    }
-
     pub(crate) async fn chat_image(&self, target: WindowTarget) -> Result<String, String> {
         self.read_frame(target, None, move |_, image, _, geometry| {
             Self::preview(target, geometry, image, None, CHAT_EDGE).map(|(jpeg, _)| jpeg)

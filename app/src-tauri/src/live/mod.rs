@@ -316,24 +316,27 @@ pub(crate) fn speech_final(
     {
         v.pulse(true);
     }
+    let key = settings::session_key(app)?;
     let mut first = None;
+    let mut text = Some(text).filter(|s| !s.trim().is_empty());
     transact(app, session, |s| {
         if s.microphone.as_deref() != Some(id) {
             return Err("语音会话已结束".into());
         }
         s.speaking = more;
-        if !text.trim().is_empty() {
+        if key.is_none() && let Some(words) = text.take() {
             #[cfg(any(windows, target_os = "macos"))]
-            {
-                s.prepare_voice(app, &text, false);
-            }
-            first = s.hear(id, text, target);
+            s.prepare_voice(app, &words, false);
+            first = s.hear(id, words, target);
         } else {
             #[cfg(any(windows, target_os = "macos"))]
             s.dialogue.clear_partial();
         }
         Ok(())
     })?;
+    if let (Some(key), Some(words)) = (key, text) {
+        session::speech::duo::text_input(app, session, key, words, target)?;
+    }
     if let Some(turn) = first {
         tauri::async_runtime::spawn(route_speech(app.clone(), session, turn));
     }
@@ -363,16 +366,9 @@ async fn text_decision(app: &AppHandle, session: u64, input: &session::speech::I
 }
 
 async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::Input) {
-    enum Answer { Realtime(session::speech::Decision), Text(String) }
     let service = app.state::<Service>();
     loop {
         let id = input.id;
-        let decide = async {
-            match settings::session_key(&app)? {
-                Some(key) => input.realtime(&app, session, &key).await.map(Answer::Realtime),
-                None => text_decision(&app, session, &input).await.map(Answer::Text),
-            }
-        };
         let obsolete = async {
             loop {
                 let changed = service.1.notified();
@@ -396,15 +392,11 @@ async fn route_speech(app: AppHandle, session: u64, mut input: session::speech::
                 return
             },
             _=tokio::time::sleep(Duration::from_secs(20))=>Err("timeout".into()),
-            r=decide=>r,
+            r=text_decision(&app, session, &input)=>r,
         };
         let mut outcome = (None, None);
         if transact(&app, session, |s| {
-            outcome = match result {
-                Ok(Answer::Text(raw)) => s.resolve_voice(id, Ok(&raw)),
-                Ok(Answer::Realtime(d)) => s.resolve_turn(id, Ok(d), None),
-                Err(e) => s.resolve_turn(id, Err(&e), None),
-            };
+            outcome = s.resolve_voice(id, result.as_deref().map_err(String::as_str));
             Ok(())
         })
         .is_err()
@@ -458,8 +450,8 @@ fn submit(app: &AppHandle, session: u64, message: String) -> Result<View, String
     if let Some(v) = vision(app) {
         v.pulse(true);
     }
-    if let Some(key) = settings::session_key(app)? && key.model == settings::Video::Qwen {
-        return session::speech::duo::keyboard(app,session,key,message,target);
+    if let Some(key) = settings::session_key(app)? {
+        return session::speech::duo::text_input(app, session, key, message, target);
     }
     let mut first = None;
     let view = transact(app, session, |s| {

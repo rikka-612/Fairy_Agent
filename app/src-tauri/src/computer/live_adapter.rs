@@ -401,15 +401,11 @@ async fn run_omni(
         "target":crate::live::trace::window(desktop.target)}));
     let report = realtime::local(app, connecting, &run.key, &run.stop, &run.goal, None, pending, &mut desktop).await?;
     trace.record("omni_decision",
-        json!({"handoff":report.takeover.is_some(),"question":report.question.is_some(),"inputs":desktop.history.len()}),
-        || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover,"question":report.question}));
-    if let Some(question) = report.question {
-        run.checkpoint.question = Some(question.clone());
-        return Ok(Some(question));
-    }
+        json!({"handoff":report.takeover.is_some(),"inputs":desktop.history.len()}),
+        || json!({"goal":run.goal,"result":report.result,"takeover_reason":report.takeover}));
     if report.takeover.is_some() && !report.result.is_empty() {
         run.checkpoint.context.shared.push_str(&format!("\n{}\n", report.result));
-        // The earlier draft predates Qwen's finish. Let Terra see the handoff first.
+        // The earlier draft predates the operator's finish. Let Terra see the handoff first.
         if let Some(plan) = desktop.parallel { plan.for_review = true; }
     }
     Ok(report.takeover.is_none().then_some(report.result))
@@ -454,11 +450,6 @@ async fn run_segment(
             Ok(None) => {}
         }
         run.checkpoint.warmup = None;
-        if let Some(plan) = parallel {
-            for question in &plan.questions {
-                run.checkpoint.context.shared.push_str(&format!("实时模型曾请求协助：{question}\n"));
-            }
-        }
         run.handoff(app)?;
         crate::live::wait_dispatch(app, &run.key).await?;
         let front = live_front().filter(|w| !w.is_desktop());

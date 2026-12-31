@@ -1,4 +1,4 @@
-//! Text actions for the Qwen desktop operator. The chat and executor protocols stay separate.
+//! Text actions for the realtime desktop operator. The chat and executor protocols stay separate.
 use serde_json::{Value, json};
 
 // One positional order for both the wire description and the parser.
